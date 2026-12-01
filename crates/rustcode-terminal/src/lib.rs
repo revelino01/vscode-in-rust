@@ -1240,6 +1240,24 @@ impl TerminalInstance {
     }
 }
 
+/// Creates PTY backends for new terminals. The default spawns a local OS PTY; remote
+/// windows install a spawner that opens the shell on the remote host instead.
+pub trait PtySpawner: Send + Sync {
+    fn spawn_pty(
+        &self,
+        shell: Option<&str>,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Box<dyn PtyBackend>, String>;
+
+    /// Label for terminals created by this spawner (e.g. `SSH: build-box`), if any.
+    fn label(&self) -> Option<String> {
+        None
+    }
+}
+
 pub struct TerminalManager {
     terminals: Vec<TerminalInstance>,
     active_index: Option<usize>,
@@ -1247,6 +1265,7 @@ pub struct TerminalManager {
     tabs: Vec<TerminalTab>,
     active_tab_index: Option<usize>,
     next_tab_id: u32,
+    pty_spawner: Option<Arc<dyn PtySpawner>>,
 }
 
 impl Default for TerminalManager {
@@ -1264,6 +1283,38 @@ impl TerminalManager {
             tabs: Vec::new(),
             active_tab_index: None,
             next_tab_id: 1,
+            pty_spawner: None,
+        }
+    }
+
+    /// Install (or clear) the spawner used for new PTY terminals.
+    pub fn set_pty_spawner(&mut self, spawner: Option<Arc<dyn PtySpawner>>) {
+        self.pty_spawner = spawner;
+    }
+
+    /// Label of the installed PTY spawner (e.g. the remote authority), if any.
+    pub fn pty_spawner_label(&self) -> Option<String> {
+        self.pty_spawner.as_ref().and_then(|s| s.label())
+    }
+
+    /// Spawn a shell PTY for an existing terminal, honoring the installed spawner.
+    pub fn spawn_pty_for_terminal(&mut self, id: &str, rows: u16, cols: u16) -> Result<(), String> {
+        let spawner = self.pty_spawner.clone();
+        let inst = self
+            .terminal_mut(id)
+            .ok_or_else(|| format!("Terminal '{id}' missing"))?;
+        match spawner {
+            None => inst.spawn_pty_shell(rows, cols),
+            Some(spawner) => {
+                let rows = rows.max(1);
+                let cols = cols.max(1);
+                let shell = (!inst.shell.trim().is_empty()).then(|| inst.shell.clone());
+                let backend =
+                    spawner.spawn_pty(shell.as_deref(), &inst.cwd, &inst.env_vars, rows, cols)?;
+                let _ = inst.resize(rows, cols);
+                inst.attach_pty(backend);
+                Ok(())
+            }
         }
     }
 
@@ -1307,8 +1358,16 @@ impl TerminalManager {
     ) -> Result<&TerminalInstance, String> {
         let resolved_cwd = cwd.unwrap_or_else(|| PathBuf::from("."));
         let env = BTreeMap::new();
-        let backend =
-            PortablePtyBackend::spawn_shell(shell, Some(&resolved_cwd), &env, rows, cols)?;
+        let backend: Box<dyn PtyBackend> = match &self.pty_spawner {
+            Some(spawner) => spawner.spawn_pty(shell, &resolved_cwd, &env, rows, cols)?,
+            None => Box::new(PortablePtyBackend::spawn_shell(
+                shell,
+                Some(&resolved_cwd),
+                &env,
+                rows,
+                cols,
+            )?),
+        };
         let rows = rows.max(1);
         let cols = cols.max(1);
 
@@ -1321,7 +1380,7 @@ impl TerminalManager {
 
         let mut inst = TerminalInstance::new(&id, title, shell_str, resolved_cwd);
         let _ = inst.resize(rows, cols);
-        inst.attach_pty(Box::new(backend));
+        inst.attach_pty(backend);
 
         self.terminals.push(inst);
         self.active_index = Some(self.terminals.len() - 1);

@@ -328,6 +328,20 @@ impl RemoteUri {
         Ok(Self::new(authority, percent_decode(path)))
     }
 
+    /// Parse a workspace path of the form `vscode-remote://<authority>/<raw path>` whose
+    /// path part is *not* percent-encoded (as carried in workbench `PathBuf`s).
+    pub fn parse_workspace_path(text: &str) -> Result<Self, AuthorityParseError> {
+        let normalized = text.replace('\\', "/");
+        let rest = normalized
+            .strip_prefix("vscode-remote://")
+            .ok_or_else(|| err(text, "expected vscode-remote:// path"))?;
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        Ok(Self::new(RemoteAuthority::parse(authority)?, path))
+    }
+
     /// Whether a string is a `vscode-remote://` URI.
     pub fn is_remote_uri(text: &str) -> bool {
         text.starts_with("vscode-remote://")

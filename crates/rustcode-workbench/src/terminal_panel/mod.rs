@@ -245,11 +245,7 @@ impl TerminalPanelView {
                 rustcode_terminal::DEFAULT_TERMINAL_COLS,
             )
         };
-        let spawn_res = self
-            .manager
-            .terminal_mut(&id)
-            .ok_or_else(|| format!("Split terminal '{}' missing", id))?
-            .spawn_pty_shell(rows, cols);
+        let spawn_res = self.manager.spawn_pty_for_terminal(&id, rows, cols);
         if let Err(err) = spawn_res {
             self.manager.close_terminal(&id);
             return Err(err);

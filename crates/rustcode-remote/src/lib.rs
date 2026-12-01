@@ -20,6 +20,7 @@ pub mod protocol;
 pub mod server;
 pub mod ssh;
 pub mod transport;
+pub mod workspace;
 
 pub use authority::{AuthorityParseError, RemoteAuthority, RemoteUri, REMOTE_SCHEME};
 pub use client::{
@@ -38,3 +39,4 @@ pub use protocol::{
 pub use server::{RemoteServer, ServerConfig, ServerSession};
 pub use ssh::{SshConfig, SshTarget};
 pub use transport::{locate_server_binary, open_transport, CommandSpec, OpenedTransport, TransportSpec};
+pub use workspace::{mount_prefix, workspace_path, RemotePtySpawner, RemoteWorkspaceFs};

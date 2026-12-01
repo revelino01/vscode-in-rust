@@ -14,6 +14,7 @@ pub mod profiles;
 pub mod render;
 pub mod storage;
 pub mod theme;
+pub mod workspace_fs;
 
 pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole, AccessibleState};
 pub use commands::{CommandCallback, CommandRegistry};

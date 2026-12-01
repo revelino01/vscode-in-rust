@@ -1,0 +1,33 @@
+{
+  "contents": {
+    "rustcode/workbench": {
+      "activityBar.explorer": "Explorer",
+      "activityBar.search": "Suchen",
+      "activityBar.scm": "Quellcodeverwaltung",
+      "activityBar.debug": "Ausführen und Debuggen",
+      "activityBar.extensions": "Erweiterungen",
+      "activityBar.testing": "Testen",
+      "explorer.title": "DATEI-EXPLORER",
+      "search.title": "SUCHEN",
+      "scm.title": "QUELLCODEVERWALTUNG",
+      "scm.titleBranch": "QUELLCODEVERWALTUNG: {0}",
+      "debug.title": "AUSFÜHREN UND DEBUGGEN",
+      "debug.titleConfig": "AUSFÜHREN UND DEBUGGEN: {0}",
+      "extensions.title": "ERWEITERUNGEN",
+      "testing.title": "TESTEN",
+      "statusBar.noProblems": "Keine Probleme",
+      "statusBar.problemsSummary": "{0} Fehler, {1} Warnungen",
+      "statusBar.gitBranch": "Git-Branch: {0}",
+      "commandPalette.placeholder": "Befehl eingeben oder suchen...",
+      "commandPalette.filePlaceholder": "Dateien nach Namen suchen...",
+      "menuBar.file": "Datei",
+      "menuBar.edit": "Bearbeiten",
+      "menuBar.selection": "Auswahl",
+      "menuBar.view": "Ansicht",
+      "menuBar.go": "Gehe zu",
+      "menuBar.run": "Ausführen",
+      "menuBar.terminal": "Terminal",
+      "menuBar.help": "Hilfe"
+    }
+  }
+}

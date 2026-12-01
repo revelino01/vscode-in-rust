@@ -1,11 +1,12 @@
 //! In-editor Find and Replace widget, match engine, and layout/rendering helpers.
 
 use crate::cursor::{Position, Range};
-use crate::model::piece_table::PieceTable;
+use crate::model::piece_table::{str_display_width, PieceTable};
 use regex::{Regex, RegexBuilder};
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, Shadow, WorkbenchThemeStyles,
+    render_ime_preedit, FontMetrics, GlyphRun, ImeComposition, Point, Quad, Rect, Rgba, Scene,
+    Shadow, WorkbenchThemeStyles,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -70,6 +71,7 @@ pub struct FindReplaceWidget {
     pub current_match: Option<usize>,
     pub error: Option<String>,
     pub search_origin_offset: usize,
+    pub ime_composition: Option<ImeComposition>,
 }
 
 impl FindReplaceWidget {
@@ -119,6 +121,72 @@ impl FindReplaceWidget {
         self.current_match = None;
         self.error = None;
         self.focus = FindReplaceFocus::FindInput;
+        self.ime_composition = None;
+    }
+
+    pub fn set_ime_preedit(&mut self, text: String, cursor: Option<(usize, usize)>) {
+        if text.is_empty() {
+            self.ime_composition = None;
+        } else {
+            self.ime_composition = Some(ImeComposition::new(text, cursor));
+        }
+    }
+
+    pub fn clear_ime_preedit(&mut self) {
+        self.ime_composition = None;
+    }
+
+    /// Commit IME text into whichever field is currently focused, returning `true` when the
+    /// search query changed so the caller can recompute matches.
+    pub fn commit_ime(&mut self, text: &str) -> bool {
+        self.ime_composition = None;
+        if text.is_empty() {
+            return false;
+        }
+        match self.focus {
+            FindReplaceFocus::FindInput => {
+                self.query.push_str(text);
+                true
+            }
+            FindReplaceFocus::ReplaceInput => {
+                self.replacement.push_str(text);
+                false
+            }
+        }
+    }
+
+    pub fn ime_cursor_area(&self, editor_bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !self.is_visible || !editor_bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let layout = self.compute_layout(editor_bounds, font);
+        let (rect, text) = match self.focus {
+            FindReplaceFocus::FindInput => (layout.find_input_rect, self.query.as_str()),
+            FindReplaceFocus::ReplaceInput => (
+                layout.replace_input_rect.unwrap_or(layout.find_input_rect),
+                self.replacement.as_str(),
+            ),
+        };
+        if !rect.is_finite_positive() {
+            return None;
+        }
+        let base_w = str_display_width(text) as f32 * font.char_width;
+        let preedit_w = self
+            .ime_composition
+            .as_ref()
+            .filter(|c| !c.text.is_empty())
+            .map_or(0.0, |c| {
+                let (_, end) = c.selection_range();
+                str_display_width(&c.text[..end]) as f32 * font.char_width
+            });
+        let caret_x = (rect.min_x() + 4.0 + base_w + preedit_w)
+            .clamp(rect.min_x(), (rect.max_x() - 2.0).max(rect.min_x()));
+        Some(Rect::from_xywh(
+            caret_x,
+            rect.min_y(),
+            font.char_width.max(2.0),
+            rect.height().max(font.line_height),
+        ))
     }
 
     pub fn status_text(&self) -> String {
@@ -447,8 +515,14 @@ impl FindReplaceWidget {
                 .with_border(theme.command_palette_border, 1.0)
                 .with_corner_radius(4.0),
         );
+        theme.push_contrast_outline(scene, layout.widget_rect, false);
 
-        let draw_input = |scene: &mut Scene, rect: Rect, text: &str, focused: bool| {
+        let active_preedit = self.ime_composition.as_ref().filter(|c| !c.text.is_empty());
+        let draw_input = |scene: &mut Scene,
+                          rect: Rect,
+                          text: &str,
+                          focused: bool,
+                          preedit: Option<&ImeComposition>| {
             if !rect.is_finite_positive() {
                 return;
             }
@@ -463,20 +537,40 @@ impl FindReplaceWidget {
                     .with_border(border, 1.0)
                     .with_corner_radius(2.0),
             );
+            if focused {
+                theme.push_contrast_outline(scene, rect, true);
+            }
             if rect.width() > 6.0 && rect.height() > 4.0 {
                 let text_x = rect.min_x() + 4.0;
                 let text_y = rect.min_y() + ((rect.height() - font.line_height) / 2.0).max(0.0);
                 let avail_w = (rect.max_x() - text_x - 2.0).max(0.0);
                 let text_h = font.line_height.min((rect.max_y() - text_y).max(0.0));
+                let text_w = (str_display_width(text) as f32 * font.char_width).min(avail_w);
                 if !text.is_empty() && avail_w > 0.0 && text_h > 0.0 {
-                    let run_w = font.text_width(text).min(avail_w);
                     scene.push_text(GlyphRun::new(
                         text.to_string(),
                         Point::new(text_x, text_y),
-                        Rect::from_xywh(text_x, text_y, run_w, text_h),
+                        Rect::from_xywh(text_x, text_y, text_w, text_h),
                         theme.command_palette_fg,
                         font.font_size,
                     ));
+                }
+                if focused {
+                    if let Some(comp) = preedit {
+                        let pre_x = text_x + text_w;
+                        let clip = Rect::from_xywh(text_x, rect.min_y(), avail_w, rect.height());
+                        render_ime_preedit(
+                            scene,
+                            comp,
+                            pre_x,
+                            text_y,
+                            clip,
+                            font,
+                            theme.command_palette_fg,
+                            theme.command_palette_fg,
+                            theme.editor_cursor,
+                        );
+                    }
                 }
             }
         };
@@ -518,6 +612,7 @@ impl FindReplaceWidget {
             layout.find_input_rect,
             &self.query,
             self.focus == FindReplaceFocus::FindInput,
+            active_preedit,
         );
         draw_button(scene, layout.case_rect, "Aa", self.case_sensitive);
         draw_button(scene, layout.whole_word_rect, "ab", self.whole_word);
@@ -561,6 +656,7 @@ impl FindReplaceWidget {
                     rep_in,
                     &self.replacement,
                     self.focus == FindReplaceFocus::ReplaceInput,
+                    active_preedit,
                 );
             }
             // Render "Replace All" before "Replace" so reverse scene-text search for
@@ -857,5 +953,29 @@ mod tests {
                     && run.bounds.height() >= 0.0
             );
         }
+    }
+
+    #[test]
+    fn test_find_replace_ime_preedit_commit_and_cursor_area() {
+        let mut widget = FindReplaceWidget::new();
+        widget.open_find(None, 0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let editor_bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+
+        let base_area = widget.ime_cursor_area(editor_bounds, &font).unwrap();
+        widget.set_ime_preedit("nihao".to_string(), Some((0, 2)));
+        let comp_area = widget.ime_cursor_area(editor_bounds, &font).unwrap();
+        assert!(comp_area.min_x() > base_area.min_x());
+
+        let mut scene = Scene::new();
+        widget.render(editor_bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("nihao"));
+        // Query remains unmodified during preedit
+        assert!(widget.query.is_empty());
+
+        assert!(widget.commit_ime("你好"));
+        assert_eq!(widget.query, "你好");
+        assert!(widget.ime_composition.is_none());
     }
 }

@@ -211,5 +211,9 @@
   {
     "key": "ctrl+shift+n",
     "command": "workbench.action.newWindow"
+  },
+  {
+    "key": "alt+f1",
+    "command": "editor.action.accessibilityHelp"
   }
 ]

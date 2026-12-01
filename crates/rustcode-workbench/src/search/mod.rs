@@ -15,6 +15,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -51,6 +52,7 @@ pub struct SearchView {
     pub last_action: Option<SearchAction>,
     pub last_error: Option<String>,
     pub last_replace_result: Option<WorkspaceReplaceResult>,
+    pub localizer: Localizer,
 }
 
 impl Default for SearchView {
@@ -72,6 +74,7 @@ impl SearchView {
             last_action: None,
             last_error: None,
             last_replace_result: None,
+            localizer: Localizer::default(),
         }
     }
 
@@ -197,7 +200,7 @@ impl View for SearchView {
         let header_h = 28.0;
         let header_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), header_h);
         scene.push_text(GlyphRun::new(
-            "SEARCH".to_string(),
+            self.localizer.t("search.title", "SEARCH"),
             Point::new(bounds.min_x() + 12.0, cur_y + (header_h - font.line_height) / 2.0),
             header_rect,
             theme.sidebar_header_fg,
@@ -224,7 +227,7 @@ impl View for SearchView {
 
         if self.query.query.is_empty() {
             scene.push_text(GlyphRun::new(
-                "Search...".to_string(),
+                self.localizer.t("search.placeholder", "Search..."),
                 Point::new(text_x, text_y),
                 input_rect,
                 theme.tab_inactive_fg,

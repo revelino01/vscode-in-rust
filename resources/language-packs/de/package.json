@@ -1,0 +1,25 @@
+{
+  "name": "rustcode-language-pack-de",
+  "publisher": "rustcode",
+  "version": "1.0.0",
+  "displayName": "German Language Pack for RustCode",
+  "description": "Language pack extension for German (Deutsch)",
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "contributes": {
+    "localizations": [
+      {
+        "languageId": "de",
+        "languageName": "German",
+        "localizedLanguageName": "Deutsch",
+        "translations": [
+          {
+            "id": "vscode",
+            "path": "./translations/vscode.de.json"
+          }
+        ]
+      }
+    ]
+  }
+}

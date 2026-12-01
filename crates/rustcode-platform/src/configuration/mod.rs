@@ -78,10 +78,13 @@ impl ConfigurationService {
                 },
                 "guides": {
                     "bracketPairs": true
-                }
+                },
+                "accessibilitySupport": "auto"
             },
             "workbench": {
                 "colorTheme": "Default Dark+",
+                "preferredHighContrastColorTheme": "Default High Contrast",
+                "preferredHighContrastLightColorTheme": "Default High Contrast Light",
                 "iconTheme": "vs-seti",
                 "productIconTheme": "Default",
                 "sideBar": {
@@ -115,7 +118,8 @@ impl ConfigurationService {
                 "autoCheckUpdates": true
             },
             "window": {
-                "zoomLevel": 0
+                "zoomLevel": 0,
+                "autoDetectHighContrast": true
             },
             "breadcrumbs": {
                 "enabled": true

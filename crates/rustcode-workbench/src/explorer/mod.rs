@@ -10,6 +10,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad,
     Rect, Scene, View, WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use rustcode_protocols::lsp::LspCommand;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -721,6 +722,7 @@ pub struct FileExplorerView {
     pub contributed_trees: SharedContributedTrees,
     pub drag_state: Option<ExplorerDragState>,
     pub hovered_drop_dir: Option<PathBuf>,
+    pub localizer: Localizer,
     last_bounds: RwLock<Rect>,
     last_font: RwLock<FontMetrics>,
 }
@@ -741,6 +743,7 @@ impl FileExplorerView {
             contributed_trees: Arc::new(RwLock::new(ContributedTreesState::default())),
             drag_state: None,
             hovered_drop_dir: None,
+            localizer: Localizer::default(),
             last_bounds: RwLock::new(Rect::zero()),
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
@@ -1553,7 +1556,7 @@ impl View for FileExplorerView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        "EXPLORER".to_string(),
+                        self.localizer.t("explorer.title", "EXPLORER"),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,

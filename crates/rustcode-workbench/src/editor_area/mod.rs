@@ -2280,6 +2280,22 @@ impl EditorAreaView {
             EventResult::Ignored
         }
     }
+
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let gid = self.model.active_group_id();
+        let rect = self
+            .model
+            .compute_group_rects(bounds)
+            .into_iter()
+            .find(|(id, _)| *id == gid)
+            .map(|(_, r)| r)
+            .unwrap_or(bounds);
+        let content_rect = self.content_rect_for_group(gid, rect);
+        self.active_editor()?.ime_cursor_area(content_rect, font)
+    }
 }
 
 
@@ -2810,11 +2826,23 @@ impl View for EditorAreaView {
                 let content_rect = self.content_rect_for_group(gid, rect);
                 self.route_event_to_group_content(gid, event, content_rect)
             }
-            InputEvent::ImePreedit { .. } => EventResult::Ignored,
-            InputEvent::ImeCommit(text) => {
-                if text.is_empty() {
-                    return EventResult::Ignored;
+            InputEvent::ImeEnabled | InputEvent::ImeDisabled | InputEvent::ImePreedit { .. } => {
+                let gid = self.model.active_group_id();
+                let rect = self
+                    .model
+                    .compute_group_rects(bounds)
+                    .into_iter()
+                    .find(|(id, _)| *id == gid)
+                    .map(|(_, r)| r)
+                    .unwrap_or(bounds);
+                let content_rect = self.content_rect_for_group(gid, rect);
+                if let Some(editor) = self.active_editor_mut() {
+                    editor.handle_event(event, content_rect)
+                } else {
+                    EventResult::Ignored
                 }
+            }
+            InputEvent::ImeCommit(text) => {
                 let gid = self.model.active_group_id();
                 let rect = self
                     .model
@@ -2829,7 +2857,7 @@ impl View for EditorAreaView {
                 } else {
                     EventResult::Ignored
                 };
-                if res == EventResult::Consumed {
+                if res == EventResult::Consumed && !text.is_empty() {
                     self.sync_dirty_states();
                     if let Some(uri) = self
                         .model

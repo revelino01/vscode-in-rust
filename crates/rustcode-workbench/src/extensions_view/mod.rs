@@ -21,6 +21,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent, MouseButton, Point,
     Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
@@ -169,6 +170,7 @@ pub struct ExtensionsSidebarView {
     pub installer: Option<Arc<ExtensionInstaller>>,
     pub client: Option<Arc<MarketplaceClient>>,
     pub last_action: Option<ExtensionsViewAction>,
+    pub localizer: Localizer,
     pub click_targets: RwLock<Vec<(Rect, ExtensionsClickTarget)>>,
     live_search_query: Option<String>,
     last_font: RwLock<FontMetrics>,
@@ -209,6 +211,7 @@ impl ExtensionsSidebarView {
             installer: None,
             client: None,
             last_action: None,
+            localizer: Localizer::default(),
             click_targets: RwLock::new(Vec::new()),
             live_search_query: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
@@ -917,7 +920,7 @@ impl View for ExtensionsSidebarView {
         // 2. Header (28.0 px)
         let header_h = 28.0;
         scene.push_text(GlyphRun::new(
-            "EXTENSIONS".to_string(),
+            self.localizer.t("extensions.title", "EXTENSIONS"),
             Point::new(bounds.min_x() + 12.0, cur_y + 6.0),
             Rect::from_xywh(
                 bounds.min_x() + 12.0,

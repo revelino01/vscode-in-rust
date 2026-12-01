@@ -12,14 +12,14 @@ pub mod wgpu_surface;
 
 pub use color::{Hsla, Rgba};
 pub use event::{
-    ClickTracker, EventResult, InputEvent, KeyCode, KeyEvent, MouseButton, MouseEvent,
-    MouseMoveEvent, ScrollEvent,
+    ClickTracker, EventResult, ImeComposition, InputEvent, KeyCode, KeyEvent, MouseButton,
+    MouseEvent, MouseMoveEvent, ScrollEvent,
 };
 pub use font::FontMetrics;
 pub use geometry::{Corners, Edges, Point, Rect, Size};
 pub use scene::{GlyphRun, Quad, Scene, SceneNode, Shadow};
 pub use surface::{MockRenderSurface, RenderSurface};
-pub use theme_style::WorkbenchThemeStyles;
+pub use theme_style::{ime_text_display_width, render_ime_preedit, WorkbenchThemeStyles};
 pub use view::{GpuiElement, View, ViewContext};
 pub use wgpu_surface::{
     clamp_corner_radii, sanitize_scale_factor, AtlasInsertResult, ClipStack, DrawCommand,

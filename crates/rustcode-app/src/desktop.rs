@@ -9,6 +9,7 @@ use crate::runtime::{apply_open_request, bootstrap_app, save_workbench_state, Bo
 use crate::RustCodeContext;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+use rustcode_platform::accessibility::AccessKitBridge;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
@@ -21,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{
     ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
 };
@@ -29,10 +30,17 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode as WinitPhysicalKeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum DesktopWakeEvent {
     RuntimeTick,
     IpcOpenRequest,
+    AccessKit(accesskit_winit::Event),
+}
+
+impl From<accesskit_winit::Event> for DesktopWakeEvent {
+    fn from(event: accesskit_winit::Event) -> Self {
+        Self::AccessKit(event)
+    }
 }
 
 /// Translate `winit::keyboard::ModifiersState` into RustCode `Modifiers`.
@@ -168,6 +176,8 @@ pub fn winit_key_to_keycode(
             }
             None
         }
+        // Dead keys must never emit a character by falling back to physical key codes.
+        Key::Dead(_) => None,
         _ => {
             if let Some(PhysicalKey::Code(code)) = physical_key {
                 physical_key_to_char(code).map(KeyCode::Char)
@@ -186,6 +196,9 @@ pub fn translate_winit_key_event(
     state: ElementState,
     modifiers: Modifiers,
 ) -> Option<InputEvent> {
+    if matches!(logical_key, Key::Dead(_)) {
+        return None;
+    }
     let key = winit_key_to_keycode(logical_key, physical_key, modifiers)?;
     let mut key_ev = KeyEvent::new(key, modifiers);
     if !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
@@ -204,7 +217,7 @@ pub fn translate_winit_key_event(
     })
 }
 
-/// Translate `winit::event::Ime` into `InputEvent::ImePreedit` / `InputEvent::ImeCommit`.
+/// Translate `winit::event::Ime` into RustCode IME `InputEvent` variants.
 pub fn translate_winit_ime(ime: &Ime) -> Option<InputEvent> {
     match ime {
         Ime::Preedit(text, cursor) => Some(InputEvent::ImePreedit {
@@ -212,7 +225,8 @@ pub fn translate_winit_ime(ime: &Ime) -> Option<InputEvent> {
             cursor: *cursor,
         }),
         Ime::Commit(text) => Some(InputEvent::ImeCommit(text.clone())),
-        Ime::Enabled | Ime::Disabled => None,
+        Ime::Enabled => Some(InputEvent::ImeEnabled),
+        Ime::Disabled => Some(InputEvent::ImeDisabled),
     }
 }
 
@@ -303,6 +317,11 @@ struct ManagedDesktopWindow {
     window: WorkbenchWindow,
     os_window: Arc<Window>,
     surface: Option<WgpuRenderSurface>,
+    accesskit_adapter: accesskit_winit::Adapter,
+    accesskit_bridge: AccessKitBridge,
+    accesskit_active: bool,
+    last_ime_allowed: bool,
+    last_ime_cursor_area: Option<Rect>,
     modifiers: Modifiers,
     cursor_pos: Point,
     click_tracker: ClickTracker,
@@ -311,6 +330,32 @@ struct ManagedDesktopWindow {
     bounds: Rect,
     attached_webviews: HashSet<String>,
     shutdown_done: bool,
+}
+
+fn sync_ime_state(win: &mut ManagedDesktopWindow) {
+    let allowed = win.window.is_editable_focused();
+    if allowed != win.last_ime_allowed {
+        win.os_window.set_ime_allowed(allowed);
+        win.last_ime_allowed = allowed;
+        if !allowed {
+            win.last_ime_cursor_area = None;
+        }
+    }
+    if allowed && win.bounds.is_finite_positive() {
+        let area = win.window.ime_cursor_area(win.bounds);
+        if area != win.last_ime_cursor_area {
+            if let Some(r) = area {
+                win.os_window.set_ime_cursor_area(
+                    LogicalPosition::new(f64::from(r.min_x()), f64::from(r.min_y())),
+                    LogicalSize::new(
+                        f64::from(r.width().max(1.0)),
+                        f64::from(r.height().max(1.0)),
+                    ),
+                );
+            }
+            win.last_ime_cursor_area = area;
+        }
+    }
 }
 
 impl ManagedDesktopWindow {
@@ -368,14 +413,24 @@ impl DesktopApp {
     ) -> Result<WindowId, String> {
         let attrs = WindowAttributes::default()
             .with_title("RustCode")
-            .with_inner_size(LogicalSize::new(1280.0, 800.0));
+            .with_inner_size(LogicalSize::new(1280.0, 800.0))
+            .with_visible(false);
 
         let created = Arc::new(
             event_loop
                 .create_window(attrs)
                 .map_err(|e| format!("Failed to create desktop window: {e}"))?,
         );
-        created.set_ime_allowed(true);
+        // `accesskit_winit::Adapter` must be created while the window is still hidden.
+        let accesskit_adapter = accesskit_winit::Adapter::with_event_loop_proxy(
+            event_loop,
+            &created,
+            self.proxy.clone(),
+        );
+        created.set_visible(true);
+
+        let ime_allowed = wb_window.is_editable_focused();
+        created.set_ime_allowed(ime_allowed);
         let scale = sanitize_scale_factor(created.scale_factor() as f32);
         let phys = created.inner_size();
         let bounds = safe_logical_bounds(phys.width, phys.height, scale);
@@ -407,23 +462,27 @@ impl DesktopApp {
         let logical_id = self.window_manager.register_window(roots);
         let winit_id = created.id();
         self.logical_to_winit.insert(logical_id, winit_id);
-        self.windows.insert(
-            winit_id,
-            ManagedDesktopWindow {
-                logical_id,
-                window: wb_window,
-                os_window: created,
-                surface,
-                modifiers: Modifiers::none(),
-                cursor_pos: Point::zero(),
-                click_tracker: ClickTracker::default(),
-                start_instant: Instant::now(),
-                scale_factor: scale,
-                bounds,
-                attached_webviews,
-                shutdown_done: false,
-            },
-        );
+        let mut managed = ManagedDesktopWindow {
+            logical_id,
+            window: wb_window,
+            os_window: created,
+            surface,
+            accesskit_adapter,
+            accesskit_bridge: AccessKitBridge::new(),
+            accesskit_active: false,
+            last_ime_allowed: ime_allowed,
+            last_ime_cursor_area: None,
+            modifiers: Modifiers::none(),
+            cursor_pos: Point::zero(),
+            click_tracker: ClickTracker::default(),
+            start_instant: Instant::now(),
+            scale_factor: scale,
+            bounds,
+            attached_webviews,
+            shutdown_done: false,
+        };
+        sync_ime_state(&mut managed);
+        self.windows.insert(winit_id, managed);
         Ok(winit_id)
     }
 
@@ -588,6 +647,35 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             DesktopWakeEvent::IpcOpenRequest => {
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
+            }
+            DesktopWakeEvent::AccessKit(ak_event) => {
+                if let Some(win) = self.windows.get_mut(&ak_event.window_id) {
+                    match ak_event.window_event {
+                        accesskit_winit::WindowEvent::InitialTreeRequested => {
+                            win.accesskit_active = true;
+                            let bounds = if win.bounds.is_finite_positive() {
+                                win.bounds
+                            } else {
+                                Rect::from_xywh(0.0, 0.0, 1280.0, 800.0)
+                            };
+                            let tree = win.window.accessibility_tree(bounds);
+                            let update = win.accesskit_bridge.build_full_update(&tree);
+                            win.accesskit_adapter.update_if_active(|| update);
+                        }
+                        accesskit_winit::WindowEvent::ActionRequested(req) => {
+                            if let Some(action) = AccessKitBridge::map_action_request(&req) {
+                                if win.window.dispatch_accessibility_action(action) {
+                                    sync_ime_state(win);
+                                    win.request_redraw();
+                                }
+                            }
+                        }
+                        accesskit_winit::WindowEvent::AccessibilityDeactivated => {
+                            win.accesskit_active = false;
+                            win.accesskit_bridge.reset_diff_state();
+                        }
+                    }
+                }
             }
         }
     }

@@ -250,6 +250,42 @@ impl ScrollEvent {
     }
 }
 
+/// Active IME preedit composition string and optional byte-offset selection range.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ImeComposition {
+    pub text: String,
+    pub cursor: Option<(usize, usize)>,
+}
+
+impl ImeComposition {
+    /// Construct a normalized `ImeComposition`, clamping `cursor` byte offsets to valid UTF-8 boundaries.
+    pub fn new(text: impl Into<String>, cursor: Option<(usize, usize)>) -> Self {
+        let text = text.into();
+        let clamped = cursor.map(|(a, b)| {
+            let start = clamp_utf8_boundary(&text, a.min(b));
+            let end = clamp_utf8_boundary(&text, a.max(b));
+            (start, end)
+        });
+        Self {
+            text,
+            cursor: clamped,
+        }
+    }
+
+    /// Return the normalized `(start, end)` byte range of the selected/cursor sub-range within `text`.
+    pub fn selection_range(&self) -> (usize, usize) {
+        self.cursor.unwrap_or((self.text.len(), self.text.len()))
+    }
+}
+
+fn clamp_utf8_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum InputEvent {
     KeyDown(KeyEvent),
@@ -258,6 +294,8 @@ pub enum InputEvent {
     MouseUp(MouseEvent),
     MouseMove(MouseMoveEvent),
     ScrollWheel(ScrollEvent),
+    ImeEnabled,
+    ImeDisabled,
     ImePreedit {
         text: String,
         cursor: Option<(usize, usize)>,

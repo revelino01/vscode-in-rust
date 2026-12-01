@@ -5,6 +5,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Rgba,
     Scene, Shadow, View, WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use rustcode_protocols::dap::{
     load_launch_json, ContinuedEventBody, DapClient, DapError, DapMessage, LaunchConfigError,
     LaunchConfiguration, OutputEventBody, Scope, SourceBreakpoint, StackFrame, StoppedEventBody,
@@ -365,6 +366,7 @@ pub struct DebugSidebarView {
     pub callstack_collapsed: bool,
     pub breakpoints_collapsed: bool,
     pub last_action: Option<DebugViewAction>,
+    pub localizer: Localizer,
     pub click_targets: RwLock<Vec<(Rect, DebugViewAction)>>,
 }
 
@@ -388,6 +390,7 @@ impl DebugSidebarView {
             callstack_collapsed: false,
             breakpoints_collapsed: false,
             last_action: None,
+            localizer: Localizer::default(),
             click_targets: RwLock::new(Vec::new()),
         }
     }
@@ -695,8 +698,12 @@ impl View for DebugSidebarView {
         );
 
         let header_title = match self.active_launch_configuration() {
-            Some(cfg) => format!("RUN AND DEBUG: {}", cfg.name),
-            None => "RUN AND DEBUG".to_string(),
+            Some(cfg) => self.localizer.localize(
+                "debug.titleConfig",
+                "RUN AND DEBUG: {0}",
+                &[cfg.name.as_str()],
+            ),
+            None => self.localizer.t("debug.title", "RUN AND DEBUG"),
         };
         scene.push_text(GlyphRun::new(
             header_title,

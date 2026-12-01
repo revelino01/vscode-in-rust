@@ -1,8 +1,57 @@
 //! Pure-Rust semantic accessibility tree primitives for GPUI views.
 
+pub mod accesskit_bridge;
+
+pub use accesskit_bridge::{
+    map_role_to_accesskit, AccessKitBridge, AccessibilityAction, NodeIdRegistry,
+};
+
 use crate::render::geometry::{Point, Rect};
 use serde::{Deserialize, Serialize};
 use std::fmt;
+
+/// Screen-reader live region politeness level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AccessibleLive {
+    Off,
+    Polite,
+    Assertive,
+}
+
+/// Text selection range within a node's `value`, expressed as UTF-8 byte offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct AccessibleTextSelection {
+    pub anchor: usize,
+    pub focus: usize,
+}
+
+/// Configures `editor.accessibilitySupport` behavior (`auto` | `on` | `off`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessibilitySupport {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl AccessibilitySupport {
+    pub fn from_config_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "on" => Self::On,
+            "off" => Self::Off,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AccessibleRole {
@@ -110,6 +159,10 @@ pub struct AccessibleNode {
     pub state: AccessibleState,
     pub actions: Vec<String>,
     pub children: Vec<AccessibleNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<AccessibleLive>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_selection: Option<AccessibleTextSelection>,
 }
 
 impl AccessibleNode {
@@ -129,6 +182,8 @@ impl AccessibleNode {
             state: AccessibleState::default(),
             actions: Vec::new(),
             children: Vec::new(),
+            live: None,
+            text_selection: None,
         }
     }
 
@@ -169,6 +224,16 @@ impl AccessibleNode {
 
     pub fn with_read_only(mut self, read_only: bool) -> Self {
         self.state.read_only = read_only;
+        self
+    }
+
+    pub fn with_live(mut self, live: AccessibleLive) -> Self {
+        self.live = Some(live);
+        self
+    }
+
+    pub fn with_text_selection(mut self, anchor: usize, focus: usize) -> Self {
+        self.text_selection = Some(AccessibleTextSelection { anchor, focus });
         self
     }
 
@@ -428,16 +493,12 @@ mod tests {
     #[test]
     fn test_hit_test_reverse_paint_order_and_miss() {
         let tree = sample_tree();
-        // Overlap between editor.main (100..700, 50..450) and commandPalette.input (210..490, 50..78):
-        // later overlay wins.
         let hit_overlay = tree.hit_test(Point::new(250.0, 60.0)).unwrap();
         assert_eq!(hit_overlay.id, "commandPalette.input");
 
-        // Inside minimap (616..700, 50..450), outside command palette (200..500)
         let hit_minimap = tree.hit_test(Point::new(650.0, 100.0)).unwrap();
         assert_eq!(hit_minimap.id, "editor.minimap");
 
-        // Outside window bounds
         assert!(tree.hit_test(Point::new(900.0, 100.0)).is_none());
     }
 

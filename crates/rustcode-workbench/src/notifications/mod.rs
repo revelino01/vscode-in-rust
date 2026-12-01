@@ -4,10 +4,11 @@ use parking_lot::RwLock;
 use rustcode_ext_host::window::{
     ExtNotificationState, ExtPromptKind, ExtPromptState, NotificationSeverity,
 };
-use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
+use rustcode_platform::accessibility::{AccessibleLive, AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene,
-    Shadow, View, WorkbenchThemeStyles,
+    ime_text_display_width, render_ime_preedit, EventResult, FontMetrics, GlyphRun,
+    ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene, Shadow, View,
+    WorkbenchThemeStyles,
 };
 use serde_json::Value;
 use std::collections::HashSet;
@@ -85,7 +86,43 @@ impl NotificationsOverlay {
                 deduped.push(notif.clone());
             }
         }
+        // Preserve built-in workbench notifications until explicitly dismissed
+        for existing in self.notifications.read().iter() {
+            if existing.id.starts_with("builtin:")
+                && !existing.dismissed
+                && seen.insert(existing.id.clone())
+            {
+                deduped.push(existing.clone());
+            }
+        }
         *self.notifications.write() = deduped;
+    }
+
+    pub fn push_builtin_info(&self, id: &str, message: &str, actions: &[&str]) {
+        let mut guard = self.notifications.write();
+        guard.retain(|n| n.id != id);
+        guard.push(ExtNotificationState {
+            id: id.to_string(),
+            severity: NotificationSeverity::Info,
+            message: message.to_string(),
+            detail: None,
+            modal: false,
+            items: actions
+                .iter()
+                .map(|t| rustcode_ext_host::window::NotificationActionItem {
+                    title: (*t).to_string(),
+                    is_close_affordance: false,
+                    raw: serde_json::json!(*t),
+                })
+                .collect(),
+            selected_action: None,
+            dismissed: false,
+            resolved: false,
+        });
+    }
+
+    pub fn dismiss_local(&self, id: &str) {
+        self.remove_local(id);
     }
 
     pub fn notifications(&self) -> Vec<ExtNotificationState> {
@@ -331,7 +368,8 @@ impl NotificationsOverlay {
 
             let mut container =
                 AccessibleNode::new(node_id.clone(), role, card.message.clone(), card.card_rect)
-                    .with_description(sev_label);
+                    .with_description(sev_label)
+                    .with_live(AccessibleLive::Polite);
 
             if let Some(detail) = &card.detail {
                 if let Some(d_rect) = card.detail_rect {
@@ -718,6 +756,8 @@ pub struct PromptOverlay {
     active: Arc<RwLock<Option<ActivePromptUi>>>,
     pub last_action: Option<PromptUiAction>,
     last_font: RwLock<FontMetrics>,
+    pub ime_composition: RwLock<Option<ImeComposition>>,
+    pub ime_enabled: bool,
 }
 
 impl Default for PromptOverlay {
@@ -732,7 +772,93 @@ impl PromptOverlay {
             active: Arc::new(RwLock::new(None)),
             last_action: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            ime_composition: RwLock::new(None),
+            ime_enabled: false,
         }
+    }
+
+    pub fn open_builtin_quick_pick(
+        &self,
+        id: &str,
+        title: Option<String>,
+        place_holder: Option<String>,
+        items: Vec<Value>,
+    ) {
+        let filtered_indices = (0..items.len()).collect();
+        *self.ime_composition.write() = None;
+        *self.active.write() = Some(ActivePromptUi {
+            id: id.to_string(),
+            client_id: None,
+            kind: ActivePromptKind::QuickPick {
+                items,
+                filtered_indices,
+                selected_index: 0,
+                picked_indices: HashSet::new(),
+                can_pick_many: false,
+                filter_query: String::new(),
+                place_holder,
+                title,
+                has_on_did_select_item: false,
+            },
+        });
+    }
+
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        let guard = self.active.read();
+        let prompt = guard.as_ref()?;
+        let dialog_rect = Self::compute_dialog_bounds(bounds);
+        if !dialog_rect.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let mut cur_y = dialog_rect.min_y() + 8.0;
+        let title_opt = match &prompt.kind {
+            ActivePromptKind::QuickPick { title, .. } | ActivePromptKind::InputBox { title, .. } => {
+                title.as_deref()
+            }
+        };
+        if title_opt.is_some_and(|s| !s.is_empty()) {
+            cur_y = (cur_y + font.line_height + 6.0).min(dialog_rect.max_y());
+        }
+        let input_h = 30.0f32.min((dialog_rect.max_y() - cur_y).max(0.0));
+        let input_rect = Rect::from_xywh(
+            dialog_rect.min_x() + 10.0,
+            cur_y,
+            (dialog_rect.width() - 20.0).max(0.0),
+            input_h,
+        )
+        .clamp_to_bounds(dialog_rect);
+        let typed = match &prompt.kind {
+            ActivePromptKind::QuickPick { filter_query, .. } => filter_query.clone(),
+            ActivePromptKind::InputBox {
+                input_text,
+                password,
+                ..
+            } => {
+                if *password {
+                    "*".repeat(input_text.chars().count())
+                } else {
+                    input_text.clone()
+                }
+            }
+        };
+        let base_w = ime_text_display_width(&typed) as f32 * font.char_width;
+        let preedit_w = self
+            .ime_composition
+            .read()
+            .as_ref()
+            .filter(|c| !c.text.is_empty())
+            .map_or(0.0, |c| {
+                let (_, sel_end) = c.selection_range();
+                ime_text_display_width(&c.text[..sel_end]) as f32 * font.char_width
+            });
+        let caret_x = (input_rect.min_x() + 8.0 + base_w + preedit_w)
+            .clamp(input_rect.min_x(), (input_rect.max_x() - 2.0).max(input_rect.min_x()));
+        Some(Rect::from_xywh(
+            caret_x,
+            input_rect.min_y(),
+            font.char_width.max(2.0),
+            input_rect.height().max(font.line_height),
+        ))
     }
 
     pub fn weak_state(&self) -> Weak<RwLock<Option<ActivePromptUi>>> {
@@ -761,6 +887,12 @@ impl PromptOverlay {
     pub fn sync_prompts(&self, active_prompts: &[ExtPromptState]) {
         let next = active_prompts.iter().find(|p| !p.resolved);
         let mut guard = self.active.write();
+        if guard
+            .as_ref()
+            .is_some_and(|cur| cur.id.starts_with("builtin:"))
+        {
+            return;
+        }
         match next {
             None => {
                 *guard = None;
@@ -1010,6 +1142,9 @@ impl View for PromptOverlay {
                 .with_border(theme.command_palette_border, 1.0)
                 .with_corner_radius(6.0),
         );
+        theme.push_contrast_outline(scene, dialog_rect, true);
+        let ime_guard = self.ime_composition.read();
+        let active_preedit = ime_guard.as_ref().filter(|c| !c.text.is_empty());
 
         match &prompt.kind {
             ActivePromptKind::QuickPick {
@@ -1063,25 +1198,42 @@ impl View for PromptOverlay {
 
                 let (display_str, display_color) = if !filter_query.is_empty() {
                     (filter_query.clone(), theme.command_palette_fg)
+                } else if active_preedit.is_some() {
+                    (String::new(), theme.command_palette_fg)
                 } else if let Some(ph) = place_holder {
                     (ph.clone(), theme.tab_inactive_fg)
                 } else {
                     (String::new(), theme.command_palette_fg)
                 };
 
-                if !display_str.is_empty() {
-                    let tx = (input_rect.min_x() + 8.0).min(input_rect.max_x());
-                    let ty =
-                        input_rect.min_y() + ((input_rect.height() - font.line_height) * 0.5).max(0.0);
-                    let tr = Rect::from_xywh(
-                        tx,
-                        ty,
-                        (input_rect.max_x() - tx - 6.0).max(0.0),
-                        font.line_height.min(input_rect.height()),
-                    )
-                    .clamp_to_bounds(input_rect);
+                let tx = (input_rect.min_x() + 8.0).min(input_rect.max_x());
+                let ty =
+                    input_rect.min_y() + ((input_rect.height() - font.line_height) * 0.5).max(0.0);
+                let avail_w = (input_rect.max_x() - tx - 6.0).max(0.0);
+                let tr = Rect::from_xywh(
+                    tx,
+                    ty,
+                    avail_w,
+                    font.line_height.min(input_rect.height()),
+                )
+                .clamp_to_bounds(input_rect);
+                if !display_str.is_empty() && avail_w > 0.0 {
                     scene.push_finite_text(
                         GlyphRun::new(display_str, Point::new(tx, ty), tr, display_color, font.font_size),
+                    );
+                }
+                if let Some(comp) = active_preedit {
+                    let pre_x = tx + ime_text_display_width(filter_query) as f32 * font.char_width;
+                    render_ime_preedit(
+                        scene,
+                        comp,
+                        pre_x,
+                        ty,
+                        input_rect,
+                        font,
+                        theme.command_palette_fg,
+                        theme.command_palette_fg,
+                        theme.editor_cursor,
                     );
                 }
 
@@ -1201,13 +1353,15 @@ impl View for PromptOverlay {
                         input_text.clone()
                     };
                     (s, theme.command_palette_fg)
+                } else if active_preedit.is_some() {
+                    (String::new(), theme.command_palette_fg)
                 } else if let Some(ph) = place_holder {
                     (ph.clone(), theme.tab_inactive_fg)
                 } else {
                     (String::new(), theme.command_palette_fg)
                 };
 
-                if !shown.is_empty() && input_rect.width() > 8.0 && input_rect.height() > 0.0 {
+                if input_rect.width() > 8.0 && input_rect.height() > 0.0 {
                     let tx = (input_rect.min_x() + 8.0).min(input_rect.max_x());
                     let ty = input_rect.min_y()
                         + ((input_rect.height() - font.line_height) * 0.5).max(0.0);
@@ -1218,9 +1372,30 @@ impl View for PromptOverlay {
                         font.line_height.min(input_rect.height()),
                     )
                     .clamp_to_bounds(input_rect);
-                    scene.push_finite_text(
-                        GlyphRun::new(shown, Point::new(tx, ty), tr, color, font.font_size),
-                    );
+                    if !shown.is_empty() {
+                        scene.push_finite_text(
+                            GlyphRun::new(shown, Point::new(tx, ty), tr, color, font.font_size),
+                        );
+                    }
+                    if let Some(comp) = active_preedit {
+                        let base = if *password {
+                            "*".repeat(input_text.chars().count())
+                        } else {
+                            input_text.clone()
+                        };
+                        let pre_x = tx + ime_text_display_width(&base) as f32 * font.char_width;
+                        render_ime_preedit(
+                            scene,
+                            comp,
+                            pre_x,
+                            ty,
+                            input_rect,
+                            font,
+                            theme.command_palette_fg,
+                            theme.command_palette_fg,
+                            theme.editor_cursor,
+                        );
+                    }
                 }
 
                 cur_y = (input_rect.max_y() + 8.0).min(dialog_rect.max_y());
@@ -1532,6 +1707,60 @@ impl View for PromptOverlay {
                                     value: item,
                                 });
                             }
+                        }
+                    }
+                }
+                EventResult::Consumed
+            }
+            InputEvent::ImeEnabled => {
+                self.ime_enabled = true;
+                EventResult::Consumed
+            }
+            InputEvent::ImeDisabled => {
+                self.ime_enabled = false;
+                *self.ime_composition.write() = None;
+                EventResult::Consumed
+            }
+            InputEvent::ImePreedit { text, cursor } => {
+                *self.ime_composition.write() = if text.is_empty() {
+                    None
+                } else {
+                    Some(ImeComposition::new(text.clone(), *cursor))
+                };
+                EventResult::Consumed
+            }
+            InputEvent::ImeCommit(text) => {
+                *self.ime_composition.write() = None;
+                if text.is_empty() {
+                    return EventResult::Consumed;
+                }
+                let mut guard = self.active.write();
+                let Some(prompt) = guard.as_mut() else {
+                    return EventResult::Ignored;
+                };
+                match &mut prompt.kind {
+                    ActivePromptKind::QuickPick {
+                        items,
+                        filtered_indices,
+                        selected_index,
+                        filter_query,
+                        ..
+                    } => {
+                        filter_query.push_str(text);
+                        refilter_quick_pick(items, filter_query, filtered_indices, selected_index);
+                    }
+                    ActivePromptKind::InputBox {
+                        input_text,
+                        has_validate_input,
+                        ..
+                    } => {
+                        input_text.push_str(text);
+                        if *has_validate_input {
+                            self.last_action = Some(PromptUiAction::ValidateInput {
+                                id: prompt.id.clone(),
+                                client_id: prompt.client_id.clone(),
+                                value: input_text.clone(),
+                            });
                         }
                     }
                 }

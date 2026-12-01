@@ -7,9 +7,10 @@ use rustcode_ext_host::testing::{
 };
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Scene, View,
+    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -104,6 +105,7 @@ pub fn decode_test_uri_to_path(uri: &str) -> Option<PathBuf> {
 pub struct TestingSidebarView {
     state: RwLock<TestingSidebarState>,
     pub last_action: Option<TestingAction>,
+    pub localizer: Localizer,
     last_font: RwLock<FontMetrics>,
 }
 
@@ -118,6 +120,7 @@ impl TestingSidebarView {
         Self {
             state: RwLock::new(TestingSidebarState::default()),
             last_action: None,
+            localizer: Localizer::default(),
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
     }
@@ -448,7 +451,11 @@ impl View for TestingSidebarView {
         }
         *self.last_font.write() = font.clone();
 
-        scene.push_finite_quad(Quad::new(bounds).with_background(theme.sidebar_bg));
+        scene.push_finite_quad(
+            Quad::new(bounds)
+                .with_background(theme.sidebar_bg)
+                .with_border_edges(theme.sidebar_border, Edges::new(0.0, 1.0, 0.0, 0.0)),
+        );
 
         let layout = self.compute_layout(bounds, font);
         let selected_id = self.selected_item_id();
@@ -469,7 +476,7 @@ impl View for TestingSidebarView {
                 .clamp_to_bounds(layout.header_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
-                        "TESTING".to_string(),
+                        self.localizer.t("testing.title", "TESTING"),
                         Point::new(title_x, title_y),
                         tr,
                         theme.sidebar_header_fg,

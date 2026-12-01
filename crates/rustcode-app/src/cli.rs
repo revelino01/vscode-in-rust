@@ -41,6 +41,7 @@ pub struct CliOptions {
     pub reuse_window: bool,
     pub user_data_dir: Option<PathBuf>,
     pub extensions_dir: Option<PathBuf>,
+    pub locale: Option<String>,
     pub disable_extensions: bool,
 }
 
@@ -115,6 +116,7 @@ Options:
                               Open file at 1-based line and optional column
       --user-data-dir <DIR>   Override user data/config directory
       --extensions-dir <DIR>  Override user extensions directory
+      --locale <LOCALE>       Set display language locale (e.g. en, de, zh-tw)
       --disable-extensions    Disable loading and running extensions"
 }
 
@@ -185,6 +187,18 @@ where
                 }
                 opts.extensions_dir = Some(PathBuf::from(val));
             }
+            "--locale" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue(s.to_string()))?;
+                let val_str = val
+                    .to_str()
+                    .ok_or_else(|| CliError::EmptyValue(s.to_string()))?;
+                if val_str.trim().is_empty() {
+                    return Err(CliError::EmptyValue(s.to_string()));
+                }
+                opts.locale = Some(val_str.trim().to_string());
+            }
             _ if s.starts_with("--goto=") => {
                 let val = &s["--goto=".len()..];
                 opts.goto.push(parse_goto_spec(val)?);
@@ -202,6 +216,13 @@ where
                     return Err(CliError::EmptyValue("--extensions-dir".to_string()));
                 }
                 opts.extensions_dir = Some(PathBuf::from(val));
+            }
+            _ if s.starts_with("--locale=") => {
+                let val = s["--locale=".len()..].trim();
+                if val.is_empty() {
+                    return Err(CliError::EmptyValue("--locale".to_string()));
+                }
+                opts.locale = Some(val.to_string());
             }
             _ if s.starts_with('-') && s.len() > 1 => {
                 return Err(CliError::UnknownFlag(s.to_string()));
@@ -459,5 +480,29 @@ mod tests {
         assert!(reuse.reuse_window);
         assert!(!reuse.new_window);
         assert_eq!(reuse.startup_mode(true), StartupMode::Desktop);
+    }
+
+    #[test]
+    fn test_cli_locale_flag_parsing_and_errors() {
+        let opts = match parse_cli_args(["--locale", "de", "--headless"]).unwrap() {
+            CliAction::Run(o) => o,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(opts.locale.as_deref(), Some("de"));
+
+        let opts_eq = match parse_cli_args(["--locale=zh-TW"]).unwrap() {
+            CliAction::Run(o) => o,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(opts_eq.locale.as_deref(), Some("zh-TW"));
+
+        assert_eq!(
+            parse_cli_args(["--locale"]).unwrap_err(),
+            CliError::MissingValue("--locale".to_string())
+        );
+        assert_eq!(
+            parse_cli_args(["--locale="]).unwrap_err(),
+            CliError::EmptyValue("--locale".to_string())
+        );
     }
 }

@@ -850,7 +850,16 @@ impl ServerSession {
     /// Returns `true` when shutdown was requested explicitly.
     pub async fn wait(mut self) -> bool {
         let requested = tokio::select! {
-            _ = self.mux.closed() => false,
+            _ = self.mux.closed() => {
+                // A client typically disconnects as soon as `server.shutdown` is acknowledged,
+                // which can beat the (deliberately delayed) shutdown signal; give it a moment.
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(500),
+                    self.shutdown_rx.wait_for(|requested| *requested),
+                )
+                .await;
+                *self.shutdown_rx.borrow()
+            }
             changed = self.shutdown_rx.changed() => changed.is_ok() && *self.shutdown_rx.borrow(),
         };
         self.mux.shutdown();

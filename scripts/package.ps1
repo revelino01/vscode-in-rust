@@ -21,7 +21,7 @@ $Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
 $PackageName = "${TargetName}-${Version}-windows-${Arch}"
 $BundleDir = Join-Path $DistDir $PackageName
 
-$CargoBuildArgs = @("build", "--release", "-j", "$Jobs", "--bin", "rustcode")
+$CargoBuildArgs = @("build", "--release", "-j", "$Jobs", "--bin", "rustcode", "--bin", "rustcode-server")
 if ($Desktop) {
     $CargoBuildArgs += @("--features", "desktop")
 }
@@ -68,6 +68,11 @@ if (Test-Path $ReleaseBin) {
     Write-Host "==> Bundling release binary..."
     Copy-Item -Path $ReleaseBin -Destination (Join-Path $BundleDir "bin\rustcode.exe")
     $ReleaseDir = Split-Path -Parent $ReleaseBin
+    # Headless remote server (Remote-SSH / Dev Containers / tunnels).
+    $ServerBin = Join-Path $ReleaseDir "rustcode-server.exe"
+    if (Test-Path $ServerBin) {
+        Copy-Item -Path $ServerBin -Destination (Join-Path $BundleDir "bin\rustcode-server.exe")
+    }
     $WebView2Dll = Join-Path $ReleaseDir "WebView2Loader.dll"
     if ((-not (Test-Path $WebView2Dll)) -and $Desktop) {
         $BuildDir = Join-Path $ReleaseDir "build"

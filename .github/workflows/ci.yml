@@ -104,6 +104,12 @@ jobs:
       - name: Run Phase 10 Extension Compatibility suite (all tiers)
         run: node tests/phase10-ext-compat/runner.js --tier all
 
+      - name: Run Phase 11 E2E syntax checks
+        run: node tests/phase11-e2e/runner.js --syntax-check
+
+      - name: Run Phase 11 E2E suite (remote loopback, tasks/merge, accesskit/IME/i18n)
+        run: node tests/phase11-e2e/runner.js --tier all
+
       - name: Run Clippy (default features)
         run: cargo clippy -j 2 --workspace --all-targets -- -D warnings
 
@@ -132,6 +138,7 @@ jobs:
             if (-not ($entries | Where-Object { $_ -like '*/bin/rustcode.exe' })) { throw "Missing bin/rustcode.exe in archive" }
             if (-not ($entries | Where-Object { $_ -like '*/resources/*' })) { throw "Missing resources/ in archive" }
             if (-not ($entries | Where-Object { $_ -like '*/ext-host-js/*' })) { throw "Missing ext-host-js/ in archive" }
+            if (-not ($entries | Where-Object { $_ -like '*/bin/rustcode-server.exe' })) { throw "Missing bin/rustcode-server.exe in archive" }
           } finally {
             $archive.Dispose()
           }
@@ -151,4 +158,5 @@ jobs:
           echo "${contents}" | grep -q '/bin/rustcode$'
           echo "${contents}" | grep -q '/resources/'
           echo "${contents}" | grep -q '/ext-host-js/'
+          echo "${contents}" | grep -q '/bin/rustcode-server$'
           echo "${contents}" | grep -q '/share/applications/rustcode\.desktop$'

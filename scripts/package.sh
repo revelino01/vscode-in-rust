@@ -103,7 +103,7 @@ PACKAGE_NAME="${TARGET_NAME}-${VERSION}-${OS}-${ARCH}"
 BUNDLE_DIR="${DIST_DIR}/${PACKAGE_NAME}"
 BIN_NAME="${TARGET_NAME}${BIN_EXT}"
 
-CARGO_BUILD_ARGS=(build --release -j "${JOBS}" --bin "${TARGET_NAME}")
+CARGO_BUILD_ARGS=(build --release -j "${JOBS}" --bin "${TARGET_NAME}" --bin rustcode-server)
 if [ "${DESKTOP}" = "true" ]; then
     CARGO_BUILD_ARGS+=(--features desktop)
 fi
@@ -148,6 +148,16 @@ fi
 if [ -f "${BUNDLE_DIR}/bin/${BIN_NAME}" ] && [ -z "${BIN_EXT}" ]; then
     chmod +x "${BUNDLE_DIR}/bin/${BIN_NAME}"
 fi
+
+# Headless remote server (Remote-SSH / Dev Containers / tunnels), next to the app binary.
+SERVER_BIN="rustcode-server${BIN_EXT}"
+for candidate in "${TARGET_DIR}/release/${SERVER_BIN}" "${REPO_ROOT}/target/release/${SERVER_BIN}"; do
+    if [ -f "${candidate}" ]; then
+        cp "${candidate}" "${BUNDLE_DIR}/bin/"
+        [ -z "${BIN_EXT}" ] && chmod +x "${BUNDLE_DIR}/bin/${SERVER_BIN}"
+        break
+    fi
+done
 
 # Bundle resources
 echo "==> Bundling resources and extension host shims..."

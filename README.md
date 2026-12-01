@@ -36,6 +36,8 @@ A ground-up, high-performance Rust rewrite of Visual Studio Code. **RustCode** a
 | **Language, Debug & Git** | **Auto-LSP (`gopls`+4), DAP (`launch.json`) & `GitCliBackend`** | Auto-attached LSP servers (`rust-analyzer`, `typescript-language-server`, `pyright`, `gopls`) + `formatOnSave`, `.vscode/launch.json` DAP sessions, real `git` CLI SCM, and Myers O(ND) diff |
 | **Terminal & WebViews** | **`portable-pty` + `alacritty_terminal` & `wry` (`desktop`)** | Real PTY + VT100/xterm grid emulation (`PtyBackend`) and OS system WebViews (`WebviewBackend` via `wry` + `postMessage`), both with deterministic headless test fallbacks |
 | **Persistence & OS UX** | **`rusqlite` + `rfd` + `arboard` + `dirs`** | SQLite workspace/tab/`Memento` persistence (`SqliteStorageService`), native open/save dialogs, OS clipboard, and XDG/AppData path resolution |
+| **Remote Development** | **`rustcode-remote` + headless `rustcode-server`** | One `Content-Length` + MessagePack tunnel multiplexing remote filesystem, file watching, exec, PTY terminals, LSP/DAP and the Node extension host; carried over OpenSSH stdio (Remote-SSH), `docker exec` (Dev Containers / attached containers), TCP with connection tokens, or a local `--stdio` child |
+| **Accessibility & I18n** | **`accesskit` + `accesskit_winit` (`desktop`), `sys-locale`** | `AccessibilityTree` → `accesskit::TreeUpdate` (incremental diffs, editor text runs, live regions) for Windows UIA / Linux AT-SPI / macOS NSAccessibility; IME composition; High Contrast themes; `Localizer` + `package.nls*.json` + language packs |
 
 ---
 
@@ -53,12 +55,17 @@ vscode-in-rust/
 │   │                           #          SignatureHelp/Peek/SemanticTokens/InlayHints/CodeLens/DocumentLinks, FindReplaceWidget, Folding,
 │   │                           #          WordWrapMode, TextMate `.tmLanguage` + `tree-sitter` (`desktop`) + 14 built-in grammars
 │   ├── rustcode-terminal/      # Terminal: `PtyBackend` (`HeadlessPtyBackend` / `PortablePtyBackend`), `alacritty_terminal` VT100/xterm grid, split/tab sessions
-│   ├── rustcode-protocols/     # Layer 5: Shared bounded `codec`, auto-LSP 3.17 (incl. SignatureHelp/SemanticTokens/Rename/Hierarchy + `gopls`), DAP + `launch.json`, `GitBackend` / `GitCliBackend`
+│   ├── rustcode-protocols/     # Layer 5: Shared bounded `codec`, auto-LSP 3.17 (incl. SignatureHelp/SemanticTokens/Rename/Hierarchy + `gopls`) with pluggable
+│   │                           #          `LspServerLauncher`, DAP + `launch.json`, `GitBackend` / `GitCliBackend` (branches, tags, stash, blame, file history, index stages)
+│   ├── rustcode-remote/        # Layer 5: Remote development — multiplexed tunnel (`mux`/`protocol`), headless `rustcode-server` (`--stdio` / `--listen`),
+│   │                           #          `RemoteClient` (remote FS, processes, `RemotePty`, remote LSP/DAP/ext host), OpenSSH + `~/.ssh/config`,
+│   │                           #          `devcontainer.json` + Docker CLI orchestration, `vscode-remote://` authorities, `workspace_fs` mount bridge
 │   ├── rustcode-ext-host/      # Layer 4: Extension manifests (20 `contributes.*` incl. `viewsContainers`/`jsonValidation`/`iconThemes`), `RpcBridge` & `NodeExtHostProcess`, Unix `setsid`/`killpg` isolation,
 │   │                           #          30 `ProviderType`s, 17 managers + profiler/watchdog, Open VSX marketplace (14 curated + auto-updater/packs), VSIX installer & `compat_suite`
 │   ├── rustcode-workbench/     # Layer 3: ActivityBar, Explorer CRUD/D&D & TreeViews (checkboxes + welcome views), `ripgrep`/`nucleo` Search, TestingSidebarView,
 │   │                           #          Title Bar & `ContextMenuRegistry` (`submenus`/`when` clauses), Secondary Sidebar, Panel Bottom/Left/Right + Sashes,
-│   │                           #          Split EditorGrid + Tab D&D, Call/Type Hierarchy & Refactor Preview, Zoom/Zen, WebViews & Extension Detail `wry` UI
+│   │                           #          Split EditorGrid + Tab D&D, Call/Type Hierarchy & Refactor Preview, Zoom/Zen, WebViews & Extension Detail `wry` UI,
+│   │                           #          `tasks.json` runner, Git ref pickers/inline blame/Timeline, 3-way Merge Editor, Remote menus, Localizer-driven chrome
 │   └── rustcode-app/           # Layer 6: CLI (`-n`/`-r`/`-g`), `WindowManager` & `SingleInstanceIpc` multi-window host, Tokio `RuntimeLoop` + ExtHost watchdog,
 │                               #          `winit` desktop loop (`desktop`), `RustCodeContext` (`ProfileManager`, OS keyring secrets), binary (`src/main.rs`), benches & tests
 ├── ext-host-js/
@@ -68,12 +75,13 @@ vscode-in-rust/
 │   ├── node-compat/            # 9 Node.js compat polyfills (`events`, `fs`, `path`, `buffer`, `url`, `util`, `os`, `crypto`, `child_process`)
 │   └── test.js                 # JavaScript extension host suite (`ext-host-js/test.js`)
 ├── .github/workflows/ci.yml    # Windows (`windows-latest`) & Linux (`ubuntu-latest`) CI: tests, E2E suites, clippy, benches & packaging
-├── resources/                  # Default Dark+/Light+ themes, Linux keymaps, 1 sample extension (`hello-world`), `rustcode.desktop`
+├── resources/                  # Default Dark+/Light+ & High Contrast (dark/light) themes, Linux keymaps, `de` language pack, sample extension, `rustcode.desktop`
 ├── scripts/                    # Release packaging scripts: `scripts/package.ps1` (Windows `.zip`) & `scripts/package.sh` (Linux/macOS `.tar.gz`)
 ├── tests/phase7-e2e/           # Standalone Phase 7 opaque-box E2E harness (Tiers 1–4, excluded from root Cargo `[workspace]`)
 ├── tests/phase8-e2e/           # Standalone Phase 8 opaque-box E2E harness (Tiers 1–4 + JS, excluded from root Cargo `[workspace]`)
 ├── tests/phase9-e2e/           # Standalone Phase 9 E2E harness (LSP refactoring, snippets, 100 MB virtualization, chrome D&D, multi-window IPC)
 ├── tests/phase10-ext-compat/   # Standalone Phase 10 real-`.vsix` ecosystem & API compatibility harness (14 fixtures, JS + Tiers 1–4 + security audit)
+├── tests/phase11-e2e/          # Standalone Phase 11 harness: loopback Remote-SSH/TCP/stdio `rustcode-server`, tasks/git/merge, accesskit parity, IME, i18n
 ├── docs/                       # Architecture, contributing guide, and extension compatibility matrix
 └── rustcode-implementation-plan.md # Master implementation plan & progress tracker
 ```
@@ -141,18 +149,20 @@ See [rustcode-implementation-plan.md](rustcode-implementation-plan.md) for the c
 - [x] **Phase 10 M3 — Rich Marketplace UX & Profiles**: Full Open VSX detail view HTML/UI (`extensions_view/detail.rs` for README, changelog, dependencies), extension packs (`install_with_pack`), pre-release channel toggle, auto-updates (`ExtensionAutoUpdater`), install-from-`.vsix` (`install_from_vsix_file`), `.vscode/extensions.json` workspace recommendations (`WorkspaceExtensionsRecommendations`), icon/product-icon theme resolution (`IconTheme`/`ProductIconTheme`), and VS Code **Profiles** (`ProfileManager` snapshot/switch/export/import of settings, keybindings, and extensions)
 - [x] **Phase 10 M4 — Automated Real-`.vsix` Compatibility Harness (`tests/phase10-ext-compat/`)**: Automated CI harness exercising 14 `.vsix` fixtures (`One Dark Pro`, `Tokyo Night`, `Material Icon Theme`, `Prettier`, `ESLint`, `rust-analyzer`, `Python`, `GitLens`, `Tailwind CSS`, `Error Lens`, `Todo Tree`, `YAML`, `TOML`, `Markdown All in One`), JS API tests (`tier1_phase10_api.test.js`), Tiers 1–4 Rust + security boundary suites, CI integration (`.github/workflows/ci.yml`), and verified `docs/extension-compat-matrix.md` scores (`4/4` syntax checks, `5/5` test targets / `14` checks passing)
 
-### Future — Full Roadmap to v1.0 (Phases 11–12)
+### Completed (Phase 11 — Remote Development, Tasks/Git Merge & Accessibility/I18n)
+- [x] **Phase 11 M1 — Remote Development (`crates/rustcode-remote/` + `rustcode-server`)**: One framed tunnel (`Content-Length` + MessagePack `Frame`s) multiplexing request/response RPC, notifications and byte channels; headless `rustcode-server` (`--stdio` for SSH / `docker exec`, `--listen host:port` with connection tokens) serving remote filesystem + watching, `exec`, process and PTY channels and the remote Node extension host; `RemoteClient` exposing a remote `FileSystemProvider`, `RemotePty` (`PtyBackend`), remote `LspClient`/`DapClient`/`NodeExtHostProcess` over channels, and `RemoteLspLauncher` (language servers on the remote host with `vscode-remote://` ⇄ `file://` URI translation); Remote-SSH through the system OpenSSH client (`~/.ssh/config` hosts incl. `Include`/wildcards, `BatchMode`, platform probe + atomic server install); Dev Containers (`devcontainer.json` discovery/JSONC parsing, `${localEnv:…}` substitution, Docker build/run/reuse with VS Code labels, lifecycle hooks, `docker exec` tunnel) and Attach to Running Container; `vscode-remote://` authorities (`ssh-remote+`, `dev-container+`, `attached-container+`, `tcp+`); `workspace_fs` mounts so Explorer (lazy remote expansion), editors/save, integrated terminals (`PtySpawner`) and LSP transparently run remotely; remote indicator + `Remote: Show Remote Menu`, `Remote-SSH: Connect to Host...`, `Dev Containers: Reopen in Container`/`Attach to Running Container...`, `Remote: Connect to Tunnel...`/`Close Remote Connection` with background connects; CLI `--remote <authority>` / `--folder-uri vscode-remote://...`; `vscode.env.remoteName`
+- [x] **Phase 11 M2 — `.vscode/tasks.json`, Git Blame/Branches & 3-Way Merge Editor**: JSONC `tasks.json` 2.0.0 (shell/process, args quoting, options/env/shell, groups, `dependsOn` + `dependsOrder` with cycle detection, OS overrides, presentation, background matchers) with VS Code variable substitution; real-process `TaskRunner` streaming to Output channels with terminate/restart/re-run and problem matchers (`$gcc`, `$tsc`, `$rustc`, … + inline/base) feeding the Problems panel; `Tasks: Run Task`/`Run Build Task` (`Ctrl+Shift+B`)/`Run Test Task`/`Terminate`/`Restart`/`Configure` commands and a running-task status item; `GitBackend` branches (ahead/behind), checkout/create/delete, tags, stash push/apply/pop/drop, `git blame --porcelain` (uncommitted lines), `git log --follow` timeline and index stages 1/2/3; Git ref quick picks, inline current-line blame (`git.blame.editorDecoration.enabled`) + status bar blame, Explorer Timeline; conflict-marker parser (diff3/zdiff3, CRLF, malformed reporting), `MergeEditorModel` (Accept Current/Incoming/Both/Both-incoming-first/Manual, accept-all, navigation, undo, complete merge + stage) and 3-pane `MergeEditorView`, plus inline CodeLens `Accept Current Change | Accept Incoming Change | Accept Both Changes | Compare Changes` and `merge-conflict.*` commands
+- [x] **Phase 11 M3 — Native OS Accessibility (`accesskit`), IME & Localization (i18n)**: `AccessKitBridge` converting `AccessibilityTree` to `accesskit::TreeUpdate` (stable hashed `NodeId`s, full role mapping, labels/values/bounds/states/actions, incremental diffs, editor text runs + text selection, polite live regions) and mapping `ActionRequest`s back to workbench actions; `accesskit_winit` adapter in the `desktop` loop (created before the window is shown); `editor.accessibilitySupport` + `Show Accessibility Help` (`Alt+F1`); full IME composition (`Ime::Enabled/Disabled`, `set_ime_allowed`, `set_ime_cursor_area`, inline underlined preedit, atomic multi-cursor commit as one undo step, CJK/emoji widths, QuickInput/Find widget routing, dead keys); Default High Contrast / High Contrast Light themes with `contrastBorder`/`contrastActiveBorder`, OS detection (`SPI_GETHIGHCONTRAST`) and `Preferences: Toggle High Contrast Theme`; `Localizer` (`{0}` formatting, `zh-tw → zh → en` fallback, CLI `--locale` → `argv.json` → OS locale), `package.nls*.json` `%key%` substitution, `contributes.localizations` language packs (`resources/language-packs/de`), `Configure Display Language`, localized core chrome, and `vscode.l10n`
+- [x] **Phase 11 M4 — Phase 11 Verification (`tests/phase11-e2e/`)**: Standalone harness with its own `rustcode-server` and an OpenSSH stand-in (`fake-ssh`) driving real Remote-SSH command lines: SSH/TCP/stdio loopback remote windows (Explorer, edit + save, remote terminal, remote extension host `env.remoteName`/`l10n`), dev container planning, `tasks.json` → Problems, real-git branches/tags/stash/blame/timeline and 3-way merge completion, `accesskit` tree parity + incremental updates + action round-trips, IME, High Contrast, German language pack + `nls`, and adversarial tunnel frames, 20 MiB/64× concurrent remote I/O, tunnel loss, malformed conflicts and failing tasks (`4/4` syntax checks, `5/5` targets [1 JS + 4 Rust] / 21 Rust tests)
+
+> **Known Phase 11 limits:** Remote-SSH relies on key/agent authentication (`BatchMode=yes`, no interactive password prompt) and auto-installs the server only when the remote OS/arch matches the local build (otherwise set `remote.SSH.serverPath`); Dev Containers support `image`/`build` configs (not `dockerComposeFile` or Features installation) and need a Linux `rustcode-server` build in `RUSTCODE_CONTAINER_SERVER_BIN` when the host is not Linux; the remote extension host is opt-in (`remote.extensionHostLocation: "remote"`) and expects extensions at the same paths on the remote host.
+
+### Future — Full Roadmap to v1.0 (Phase 12)
 
 #### Anti-Drift Guardrails
 - **No Silent Stack Substitutions**: Locked-in engines (`winit`/`wgpu`/`cosmic-text`, live Node.js `NodeExtHostProcess`, `alacritty_terminal` + real PTY, `wry`, TextMate `.tmLanguage` + `tree-sitter`, real `git` CLI, `ripgrep`/`nucleo`, `rusqlite`/`arboard`/`rfd`/`dirs`, `accesskit`) MUST NOT be silently replaced by stubs; any change requires an explicit plan amendment first.
 - **Trait & Feature-Gate Isolation**: Keep deterministic headless/`Mock*` backends behind trait boundaries (`RenderSurface`, `PtyBackend`, `WebviewBackend`, `GitBackend`, `StorageBackend`, `ClipboardBackend`, `FileDialogBackend`, `AccessibilityBackend`) for CI tests while wiring real engines in the `desktop` app.
 - **Mandatory Milestone Exit Gate**: Every milestone requires zero stack drift, passing workspace/`compat_suite`/`ext-host-js`/`phase7-e2e`/phase E2E suites, `0` Windows & Linux `clippy -D warnings` (default + `desktop` features), and synchronized tracker updates across all docs.
-
-#### Phase 11: Remote Development, Tasks/Git Merge & Accessibility/I18n (Planned)
-- [ ] **Phase 11 M1 — Remote Development (`rustcode-remote` — SSH & Dev Containers)**: Headless `rustcode-server` binary over SSH (`vscode-remote://ssh-remote+...`) and `devcontainer.json` discovery/attach, multiplexing remote `FileSystemProvider`, remote `NodeExtHostProcess`, remote LSP/DAP, and remote PTY terminal over a single framed tunnel
-- [ ] **Phase 11 M2 — `.vscode/tasks.json`, Git Blame/Branches & 3-Way Merge Editor**: Full `tasks.json` runner with Problem Matchers feeding the Problems panel, Git branch/stash/tag picker & inline blame/timeline annotations, and a 3-way visual Merge Conflict Editor (`Accept Current` / `Accept Incoming` / `Accept Both` / `Compare`)
-- [ ] **Phase 11 M3 — Native OS Accessibility (`accesskit`), IME & Localization (i18n)**: Bridge `AccessibilityTree` (`crates/rustcode-platform/src/accessibility.rs`) to native OS screen readers via **`accesskit`** (Windows UIA, Linux AT-SPI, macOS NSAccessibility), full CJK/dead-key IME composition overlay in `winit` + `cosmic-text`, High Contrast themes, and VS Code `nls.json` localization packs
-- [ ] **Phase 11 M4 — Phase 11 Verification (`tests/phase11-e2e/`)**: Loopback SSH/`rustcode-server` remote workspace E2E, `tasks.json` + 3-way merge conflict tests, and `accesskit` tree parity checks
 
 #### Phase 12: v1.0 Production Hardening, Performance Budgets & Release Engineering (Planned)
 - [ ] **Phase 12 M1 — Performance Budget Enforcement & Soak Testing**: Enforce CI performance budgets against real desktop/headless workloads (`< 500 ms` cold start to interactive GPU window, `< 120 MB` idle RAM, `< 350 MB` 20-file RAM, `< 3 ms` keystroke latency, `< 50 ms` 1 MB file open, `< 1 s` 100K-file search, 120 FPS frame pacing, `< 80 MB` binary size) and long-session leak checks
@@ -177,6 +187,16 @@ cargo run --bin rustcode -j 2 --features desktop -- --goto src/main.rs:42:10
 
 # Custom user-data/extensions directories & extension isolation
 rustcode --user-data-dir /path/to/data --extensions-dir /path/to/exts --disable-extensions ./workspace
+
+# Remote development (Phase 11): SSH host, dev container, tunnel, display language
+rustcode --remote ssh-remote+build-box /home/me/project
+rustcode --folder-uri vscode-remote://ssh-remote+me@build-box:2222/srv/app
+rustcode --remote tcp+127.0.0.1:8000            # rustcode-server --listen 127.0.0.1:8000
+rustcode --locale de ./workspace
+
+# Headless remote server (installed automatically over SSH when platforms match)
+rustcode-server --stdio
+rustcode-server --listen 0.0.0.0:8000 --connection-token-file ~/.rustcode-server/token
 ```
 
 **Supported CLI Options (`crates/rustcode-app/src/cli.rs`):**
@@ -189,6 +209,9 @@ rustcode --user-data-dir /path/to/data --extensions-dir /path/to/exts --disable-
 - `--user-data-dir <DIR>`: Override the default user data/config directory (`dirs::config_dir()/rustcode`).
 - `--extensions-dir <DIR>`: Override the default user extensions directory.
 - `--disable-extensions`: Disable scanning and spawning extension host extensions.
+- `--remote <AUTHORITY>`: Open `[PATH...]` on a remote: `ssh-remote+[user@]host[:port]`, `dev-container+<hex>`, `attached-container+<hex>`, `tcp+host:port`, or `local-server`.
+- `--folder-uri <URI>`: Open a `vscode-remote://<authority>/<path>` folder (repeatable).
+- `--locale <LOCALE>`: Display language (overrides `argv.json` and the OS locale).
 - `-V, --version` / `-h, --help`: Print version or CLI usage information.
 
 > **Linux Desktop System Dependencies (Ubuntu/Debian):** Building with `--features desktop` on Linux requires `pkg-config`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libxdo-dev`, `libasound2-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, and `libssl-dev` (see `.github/workflows/ci.yml`).
@@ -198,6 +221,8 @@ rustcode --user-data-dir /path/to/data --extensions-dir /path/to/exts --disable-
 ## 🧪 Building, Testing, CI & Packaging
 
 **Stage 3 Verified Results (Phases 0–10):** **655/655** default (**664/664** `--features desktop`) workspace tests across **8 crates** (`rustcode-app` 41 [17 lib + 24 integration] / 43 desktop, `rustcode-base` 14, `rustcode-editor` 156 / 158 desktop, `rustcode-ext-host` 143 [96 lib + 47 `compat_suite`], `rustcode-platform` 63 / 67 desktop, `rustcode-protocols` 39, `rustcode-terminal` 15, `rustcode-workbench` 184 / 185 desktop), **33/33 `ext-host-js/test.js`** `[Test]` sections, **286/286** (`10/10` targets) opaque-box `tests/phase7-e2e/` regression tests, **30/30** (`8/8` targets, `5/5` syntax checks) `tests/phase8-e2e/` tests, **12** (`5/5` targets [1 JS + 11 Rust], `4/4` syntax checks) `tests/phase9-e2e/` tests, **14** (`5/5` targets [4 JS + 10 Rust], `4/4` syntax checks) `tests/phase10-ext-compat/` real-`.vsix` compatibility & security checks, **0 `clippy` warnings** (`-D warnings`) on **Windows (`x86_64-pc-windows-gnu`, default + `--features desktop`)** and **Linux (`x86_64-unknown-linux-gnu`)**, compiled workspace benchmarks (`cargo bench --workspace --no-run -j 2`, plus prior `editor_latency` `36 ns` & `large_file` `43.75 ms` / `111 ns` / `4.59 ms` baselines), and standalone `rustcode` CLI smoke checks (`--help`, `--version`, `--headless`).
+
+**Phase 11 Verification:** `cargo test --workspace` (default and `desktop` features) green with the new `rustcode-remote` crate (unit + `loopback` + `workspace_mount` suites against the real `rustcode-server`), `rustcode-app` `remote_window` integration tests, and the M2/M3 workbench, editor and platform suites; `0` `clippy -D warnings` (default + `--features desktop`) on Windows; `node ext-host-js/test.js` passing; `tests/phase11-e2e/` `4/4` syntax checks and `5/5` targets (1 JS + 4 Rust tiers, 21 Rust tests); and the Phase 7/8/9/10 E2E suites still passing (`10/10`, `8/8`, `5/5`, `5/5` targets).
 
 ```bash
 # Clone the repository
@@ -221,6 +246,8 @@ node tests/phase9-e2e/runner.js --syntax-check
 node tests/phase9-e2e/runner.js --tier all
 node tests/phase10-ext-compat/runner.js --syntax-check
 node tests/phase10-ext-compat/runner.js --tier all
+node tests/phase11-e2e/runner.js --syntax-check
+node tests/phase11-e2e/runner.js --tier all
 
 # Lint workspace cleanly on Windows host (default + desktop) and Linux cross-target (warnings treated as errors)
 cargo clippy -j 2 --workspace --all-targets -- -D warnings
@@ -241,7 +268,7 @@ pwsh -File ./scripts/package.ps1 -Build -Jobs 2
 pwsh -File ./scripts/package.ps1 -Build -Desktop -Jobs 2
 ```
 
-> **Standalone E2E Suites (`tests/phase7-e2e/`, `tests/phase8-e2e/`, `tests/phase9-e2e/`, `tests/phase10-ext-compat/`):** All four suites live in isolated standalone Cargo `[workspace]` manifests outside root `Cargo.toml` and expose unified Node runners (`runner.js --syntax-check`, `--tier 1|2|3|4|all`, `--filter`, `--json`). `.github/workflows/ci.yml` executes the full workspace, JS, Phase 7/8/9/10 E2E, `clippy`, benchmark, and `package.ps1` / `package.sh` matrix on both `windows-latest` and `ubuntu-latest`.
+> **Standalone E2E Suites (`tests/phase7-e2e/`, `tests/phase8-e2e/`, `tests/phase9-e2e/`, `tests/phase10-ext-compat/`, `tests/phase11-e2e/`):** All five suites live in isolated standalone Cargo `[workspace]` manifests outside root `Cargo.toml` and expose unified Node runners (`runner.js --syntax-check`, `--tier 1|2|3|4|all`, `--filter`, `--json`). `.github/workflows/ci.yml` executes the full workspace, JS, Phase 7/8/9/10/11 E2E, `clippy`, benchmark, and `package.ps1` / `package.sh` matrix on both `windows-latest` and `ubuntu-latest`.
 
 ---
 

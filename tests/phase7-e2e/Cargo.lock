@@ -3,6 +3,15 @@
 version = 4
 
 [[package]]
+name = "accesskit"
+version = "0.25.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e883d1d28c5fd5568c79ed2d2bd48d9f2fd3945c8974ed0f53690ceddb051be"
+dependencies = [
+ "uuid",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1175,6 +1184,7 @@ dependencies = [
  "rustcode-ext-host",
  "rustcode-platform",
  "rustcode-protocols",
+ "rustcode-remote",
  "rustcode-workbench",
  "serde",
  "serde_json",
@@ -1231,6 +1241,7 @@ dependencies = [
 name = "rustcode-platform"
 version = "0.1.0"
 dependencies = [
+ "accesskit",
  "arboard",
  "dirs",
  "notify",
@@ -1238,9 +1249,13 @@ dependencies = [
  "rustcode-base",
  "serde",
  "serde_json",
+ "sys-locale",
  "thiserror 2.0.21",
  "tokio",
+ "unicode-segmentation",
+ "unicode-width",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1248,6 +1263,23 @@ name = "rustcode-protocols"
 version = "0.1.0"
 dependencies = [
  "parking_lot",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "rustcode-remote"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rmp-serde",
+ "rustcode-base",
+ "rustcode-ext-host",
+ "rustcode-platform",
+ "rustcode-protocols",
+ "rustcode-terminal",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1280,6 +1312,7 @@ dependencies = [
  "rustcode-ext-host",
  "rustcode-platform",
  "rustcode-protocols",
+ "rustcode-remote",
  "rustcode-terminal",
  "serde",
  "serde_json",
@@ -1476,6 +1509,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "sys-locale"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eab9a99a024a169fe8a903cf9d4a3b3601109bcc13bd9e3c6fff259138626c4"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

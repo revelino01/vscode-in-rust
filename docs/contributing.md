@@ -25,3 +25,15 @@ Welcome! RustCode is a community-driven project to build the fastest, lightest V
 
 - Follow standard `cargo fmt` and `cargo clippy`.
 - Keep diffs focused and cleanly documented.
+
+
+## Phase 11 Verification
+
+```bash
+node tests/phase11-e2e/runner.js --syntax-check
+node tests/phase11-e2e/runner.js --tier all
+```
+
+The Phase 11 harness builds its own `rustcode-server` and a `fake-ssh` OpenSSH stand-in, so the
+Remote-SSH, TCP-tunnel and stdio loopback tiers need no `sshd`; Docker is not required (dev
+container tests cover discovery and planning).

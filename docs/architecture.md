@@ -23,7 +23,8 @@ flowchart BT
     protocols["rustcode-protocols\n(Shared Codec, LSP 3.17 Phase 9 + gopls, DAP + launch.json, GitBackend + GitCliBackend)"]
     exthost["rustcode-ext-host\n(RpcBridge, NodeExtHostProcess, Process Isolation, 30 Providers, 17 Managers, Marketplace)"]
     workbench["rustcode-workbench\n(26 Modules: Chrome, Sashes, Tab/Explorer D&D, ContextMenus, Hierarchy, RefactorPreview, WebViews)"]
-    app["rustcode-app\n(CLI -n/-r/-g, MultiWindow, SingleInstanceIpc, RuntimeLoop, winit Desktop, RustCodeContext)"]
+    remote["rustcode-remote\n(Tunnel Mux, rustcode-server, RemoteClient/FS/PTY/LSP/ExtHost, SSH, Dev Containers)"]
+    app["rustcode-app\n(CLI -n/-r/-g/--remote, MultiWindow, SingleInstanceIpc, RuntimeLoop, RemoteSession, winit Desktop)"]
 
     platform --> base
     editor --> base
@@ -43,6 +44,13 @@ flowchart BT
     app --> protocols
     app --> exthost
     app --> workbench
+    remote --> base
+    remote --> platform
+    remote --> protocols
+    remote --> terminal
+    remote --> exthost
+    workbench --> remote
+    app --> remote
 ```
 
 *(Note: `rustcode-ext-host` declares `[dev-dependencies]` on `rustcode-editor` and `rustcode-workbench` for `tests/compat_suite.rs`, and `rustcode-app` declares `[dev-dependencies]` on `rustcode-terminal`. `rustcode-protocols` depends only on `serde`, `serde_json`, `tokio`, `parking_lot`, and `thiserror`; `rustcode-terminal` depends only on `alacritty_terminal`, `parking_lot`, `portable-pty`, and `serde`.)*
@@ -175,7 +183,7 @@ Application CLI, live Tokio runtime loop, native `winit` desktop host, and end-t
 - **`src/main.rs`**: Binary entry point (`rustcode`); routes zero-arg / `--headless` through `MockRenderSurface` (preserving `"Rendered GPUI Scene:"` & `"Bootstrap completed successfully."` stdout) or `--gui` / `[PATH...]` / `--goto` into `desktop::run_desktop_event_loop` when compiled with `--features desktop`.
 - **`tests/integration_tests.rs`** & **`benches/`** (`startup_time.rs`, `memory_footprint.rs`, sharing `rustcode_platform::bench_support::BenchmarkStats` with `rustcode-editor/benches/editor_latency.rs`).
 
-### 9. CI & Standalone E2E Suites (`.github/workflows/ci.yml`, `tests/phase7-e2e/`, `tests/phase8-e2e/`, `tests/phase9-e2e/`, `tests/phase10-ext-compat/`)
+### 9. CI & Standalone E2E Suites (`.github/workflows/ci.yml`, `tests/phase7-e2e/`, `tests/phase8-e2e/`, `tests/phase9-e2e/`, `tests/phase10-ext-compat/`, `tests/phase11-e2e/`)
 - **`.github/workflows/ci.yml`**: Matrix workflow on `windows-latest` and `ubuntu-latest` executing default + `--features desktop` workspace tests (`xvfb-run` on Linux), `compat_suite`, `ext-host-js/test.js`, `tests/phase7-e2e/`, `tests/phase8-e2e/`, `tests/phase9-e2e/`, `tests/phase10-ext-compat/`, `clippy -D warnings` (default, `--features desktop`, and Windows->Linux `x86_64-unknown-linux-gnu` cross-target), `cargo bench --workspace --no-run`, and `scripts/package.ps1` / `scripts/package.sh` packaging verification.
 - **`tests/phase7-e2e/`, `tests/phase8-e2e/`, `tests/phase9-e2e/`, & `tests/phase10-ext-compat/`**: Isolated standalone Cargo workspaces outside root `Cargo.toml` providing opaque-box Tier 1–4 Rust + JS E2E suites and real-`.vsix` extension compatibility harnesses.
 
@@ -297,10 +305,18 @@ Phase 10 (`M1–M4`) completes remaining high-frequency `vscode.*` APIs, 7 new m
 
 ---
 
-## Planned Post-Phase 10 Architecture (Phases 11–12) & Anti-Drift Guardrails
+## Implemented Phase 11 Architecture (Remote Development, Tasks/Merge & Accessibility/I18n)
 
-Following Phase 10, **Phases 11–12** advance RustCode to **`v1.0.0` GA** without replacing the 8-crate layered design:
-- **Phase 11 (Remote, Tasks/Merge & OS Accessibility):** Introduces **`rustcode-remote`** (`rustcode-server` over SSH & `devcontainer.json` multiplexing FS, `NodeExtHostProcess`, LSP/DAP, and PTY), `.vscode/tasks.json` + 3-way visual Merge Editor, native **`accesskit`** screen-reader bridge (`AccessibilityTree` -> Windows UIA / Linux AT-SPI / macOS NSAccessibility), CJK IME, and `nls.json` i18n.
+| Milestone | Target Crates / Paths | Implementation |
+|---|---|---|
+| **M1 — Remote Development** | `crates/rustcode-remote/`, `rustcode-platform::workspace_fs`, `rustcode-terminal::PtySpawner`, `rustcode-protocols::lsp::LspServerLauncher`, `rustcode-app::remote`, `rustcode-workbench::remote` | A single tunnel (`Content-Length`-framed MessagePack `Frame`s) is multiplexed by `Mux` into RPC, notifications and byte channels. `rustcode-server` (`--stdio` / `--listen` + connection token) serves `fs.*` (+ watchers), `process.exec`, `process.spawn`, `pty.*` and `extHost.spawn`. On the client, `RemoteWorkspaceFs` is mounted at `vscode-remote://<authority>` so `FileSystemService`, `TextDocument`, Explorer (lazy remote expansion) and save paths route through the tunnel; `RemotePtySpawner` opens integrated terminals remotely; `RemoteLspLauncher` starts language servers remotely and rewrites `vscode-remote://` ⇄ `file://` URIs; `RemoteClient::spawn_node_ext_host` runs the extension host remotely (`remote.extensionHostLocation`). Transports: OpenSSH stdio (`~/.ssh/config`, platform probe + install), `docker exec` for Dev Containers (`devcontainer.json` → Docker CLI build/run/reuse + lifecycle hooks) and attached containers, TCP, local child. `RuntimeLoop` connects in the background and drives the status bar remote indicator. |
+| **M2 — Tasks, Git & Merge** | `rustcode-workbench::{tasks, merge_editor}`, `rustcode-editor::merge`, `rustcode-protocols::git`, `rustcode-ext-host::tasks::problem_matcher` | `tasks.json` parser/variables/dependency graph → `TaskRunner` real processes → Output channels + problem matchers → Problems panel; `GitBackend` refs/stash/blame/history/index stages → pickers, inline blame, Timeline; conflict parser → editor CodeLens + `MergeEditorModel`/`MergeEditorView` → complete merge + stage. |
+| **M3 — Accessibility, IME & I18n** | `rustcode-platform::{accessibility::accesskit_bridge, i18n, theme}`, `rustcode-app::desktop`, `rustcode-editor::view`, `resources/themes/hc_*.json`, `resources/language-packs/` | `AccessibilityTree` → `AccessKitBridge` incremental `TreeUpdate`s → `accesskit_winit::Adapter` (UIA / AT-SPI / NSAccessibility) and `ActionRequest` → `AccessibilityAction` → workbench; IME preedit/commit pipeline with `set_ime_cursor_area`; High Contrast themes + OS detection; `Localizer` + `package.nls*.json` + language packs + `vscode.l10n`. |
+| **M4 — Verification** | `tests/phase11-e2e/` | Harness-built `rustcode-server` + `fake-ssh` (OpenSSH stand-in) loopback remote windows, tasks/git/merge, accesskit parity, IME, i18n and adversarial suites wired into CI. |
+
+## Planned Post-Phase 11 Architecture (Phase 12) & Anti-Drift Guardrails
+
+Following Phase 11, **Phase 12** advances RustCode to **`v1.0.0` GA** without replacing the layered crate design:
 - **Phase 12 (`v1.0.0` GA):** Enforces desktop CI performance budgets (`< 500 ms` cold start, `< 120 MB` idle RSS, `< 3 ms` keystroke, 120 FPS, `< 80 MB` binary), adds **Workspace Trust** (Restricted Mode), macOS (`darwin`) CI targets, signed OS installers + delta auto-updater, and VS Code import wizard.
 
 ### Anti-Drift Guardrails

@@ -3759,6 +3759,7 @@ dependencies = [
  "rustcode-ext-host",
  "rustcode-platform",
  "rustcode-protocols",
+ "rustcode-remote",
  "rustcode-terminal",
  "rustcode-workbench",
  "serde",

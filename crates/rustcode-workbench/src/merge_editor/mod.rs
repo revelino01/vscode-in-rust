@@ -457,15 +457,11 @@ pub fn synthesize_conflict_markers(
         }
     }
 
-    if !current.ends_with('\n') && !incoming.ends_with('\n') && out.ends_with('\n') && parsed_trailing_is_only_marker_newline(&out) == false {
-        // Keep trailing newline around markers so parse_merge_conflicts handles cleanly.
-    }
     out
 }
 
-fn parsed_trailing_is_only_marker_newline(_s: &str) -> bool {
-    true
-}
+/// One rendered row: `(line number, text, Some((conflict index, is_current, is_incoming)))`.
+type MergeDisplayRow = (usize, String, Option<(usize, bool, bool)>);
 
 /// Action emitted by `MergeEditorView` when user clicks buttons or completes the merge.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -613,6 +609,7 @@ impl MergeEditorView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_button_pill(
     scene: &mut Scene,
     targets: &mut Vec<MergeHitTarget>,
@@ -874,7 +871,7 @@ fn render_side_pane(
     }
 
     // Build visual lines mapping conflict lines directly for side-by-side sync
-    let mut rows: Vec<(usize, String, Option<(usize, bool, bool)>)> = Vec::new();
+    let mut rows: Vec<MergeDisplayRow> = Vec::new();
     let parsed = &model.parse_result;
     let mut cursor = 0usize;
     let mut disp_line = 1usize;

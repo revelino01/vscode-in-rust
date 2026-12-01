@@ -1945,7 +1945,7 @@ fn format_command_preview(cmd: &str, args: &[TaskArg]) -> String {
     if args.is_empty() {
         cmd.to_string()
     } else {
-        let rendered: Vec<String> = args.iter().map(|a| format_shell_arg(a)).collect();
+        let rendered: Vec<String> = args.iter().map(format_shell_arg).collect();
         format!("{cmd} {}", rendered.join(" "))
     }
 }

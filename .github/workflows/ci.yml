@@ -9,6 +9,11 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  # Build-size settings (Phase 12 M0): no incremental cache in CI, and one shared target dir so
+  # the standalone E2E harness workspaces reuse the root workspace's compiled dependencies
+  # instead of each rebuilding wgpu/wry/tree-sitter/SQLite into tests/<harness>/target.
+  CARGO_INCREMENTAL: 0
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
   ci:
@@ -122,6 +127,18 @@ jobs:
 
       - name: Compile benchmarks
         run: cargo bench --workspace --no-run -j 2
+
+      - name: Report build size (target/)
+        if: always()
+        shell: bash
+        run: |
+          echo "== target/ size after the steps above =="
+          du -sh "${CARGO_TARGET_DIR}" 2>/dev/null || true
+          du -sh "${CARGO_TARGET_DIR}"/debug "${CARGO_TARGET_DIR}"/debug/build "${CARGO_TARGET_DIR}"/debug/deps "${CARGO_TARGET_DIR}"/debug/incremental "${CARGO_TARGET_DIR}"/release 2>/dev/null || true
+          echo "== largest package build dirs =="
+          du -s "${CARGO_TARGET_DIR}"/debug/build/* 2>/dev/null | sort -rn | head -15 || true
+          echo "== stray per-harness target dirs (should be empty) =="
+          du -sh tests/*/target 2>/dev/null || echo "none"
 
       - name: Package release bundle & verify artifact (Windows)
         if: runner.os == 'Windows'

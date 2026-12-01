@@ -21,3 +21,15 @@ rustcode-terminal = { path = "../../crates/rustcode-terminal" }
 rustcode-protocols = { path = "../../crates/rustcode-protocols" }
 parking_lot = "0.12"
 tokio = { version = "1", features = ["full"] }
+
+# Build-size profile (Phase 12 M0, mirrors the root workspace): debug builds and tests keep line tables for our own
+# crates (readable panics/backtraces) but drop full DWARF/PDB debug info, which was most of
+# `target/`; third-party dependencies and build scripts carry no debug info at all.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false

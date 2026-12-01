@@ -2,6 +2,8 @@
 name = "rustcode-app"
 version = "0.1.0"
 edition = "2021"
+# All integration tests link into one binary (tests/main.rs) to save disk & link time.
+autotests = false
 description = "RustCode desktop editor application and GPUI bootstrap"
 authors = ["RustCode Contributors"]
 license = "MIT"
@@ -46,4 +48,6 @@ harness = false
 name = "memory_footprint"
 harness = false
 
-
+[[test]]
+name = "integration"
+path = "tests/main.rs"

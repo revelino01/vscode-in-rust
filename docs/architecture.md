@@ -317,6 +317,7 @@ Phase 10 (`M1–M4`) completes remaining high-frequency `vscode.*` APIs, 7 new m
 ## Planned Post-Phase 11 Architecture (Phase 12) & Anti-Drift Guardrails
 
 Following Phase 11, **Phase 12** advances RustCode to **`v1.0.0` GA** without replacing the layered crate design:
+- **Phase 12 M0 (early):** CI stabilization (Linux `EPERM` I/O-error mapping test, Windows editor timing test, Windows Phase 8 ConPTY `cd` test, Node 24 actions) plus a build-size budget. Landed so far: dev profile with line tables only and no dependency debug info, one integration-test binary per crate, a shared CI target dir across harness workspaces, `CARGO_INCREMENTAL=0`, and a CI `target/` size report.
 - **Phase 12 (`v1.0.0` GA):** Enforces desktop CI performance budgets (`< 500 ms` cold start, `< 120 MB` idle RSS, `< 3 ms` keystroke, 120 FPS, `< 80 MB` binary), adds **Workspace Trust** (Restricted Mode), macOS (`darwin`) CI targets, signed OS installers + delta auto-updater, and VS Code import wizard.
 
 ### Anti-Drift Guardrails

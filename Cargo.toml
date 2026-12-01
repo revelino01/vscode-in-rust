@@ -24,3 +24,14 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 
+# Build-size profile (Phase 12 M0): debug builds and tests keep line tables for our own
+# crates (readable panics/backtraces) but drop full DWARF/PDB debug info, which was most of
+# `target/`; third-party dependencies and build scripts carry no debug info at all.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false

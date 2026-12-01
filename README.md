@@ -165,6 +165,14 @@ See [rustcode-implementation-plan.md](rustcode-implementation-plan.md) for the c
 - **Mandatory Milestone Exit Gate**: Every milestone requires zero stack drift, passing workspace/`compat_suite`/`ext-host-js`/`phase7-e2e`/phase E2E suites, `0` Windows & Linux `clippy -D warnings` (default + `desktop` features), and synchronized tracker updates across all docs.
 
 #### Phase 12: v1.0 Production Hardening, Performance Budgets & Release Engineering (Planned)
+- [ ] **Phase 12 M0 — CI Stabilization & Build-Size Budget (early milestone)**: Restore a green `.github/workflows/ci.yml` on both runners. Findings from CI runs `46696685767` (`77f7241`, Phase 11) and `46111457768` (`ab984a8`, Phase 10):
+  - [ ] **Linux `cargo test --workspace` (pre-existing):** `rustcode-ext-host` `provider::bridge::tests::test_map_io_error_platform_codes` — `map_io_error(io::Error::from_raw_os_error(1))` does not start with `EPERM:` on Linux; this fails the first test step, so every later Linux step is skipped.
+  - [ ] **Windows `cargo test --workspace --features desktop`:** `rustcode-editor` `view::tests::test_editor_view_phase9_m2_snippets_langcfg_sticky_brackets_large_file` asserts a `< 100 ms` wall-clock budget that the unoptimized test build misses on shared runners; move timing budgets out of unit tests and into Criterion/M1 budgets.
+  - [ ] **Windows Phase 8 E2E (pre-existing):** `tests/phase8-e2e` `tier2_m4_pty_webview::t2_m4_portable_pty_interactive_shell_echo_cwd_and_exit` never sees the `cd` output in the ConPTY grid (`PTY shell working directory must persist across commands`); failed on `ab984a8`, not reached on `77f7241`. Likely the ConPTY cursor-position query (`ESC[6n`) going unanswered.
+  - [ ] **Node 20 deprecation:** `actions/checkout@v4` and `actions/setup-node@v4` run on deprecated Node 20 (forced onto Node 24); move to Node 24-based major versions.
+  - [ ] **Not yet exercised on CI:** everything after those failures has not run on CI since Phase 10: Linux desktop tests, `compat_suite`, `ext-host-js`, Phase 7–11 E2E including `tests/phase11-e2e/`, both clippy gates, the Linux cross-target clippy, benches and packaging. Because no job has succeeded, `Swatinem/rust-cache` has never saved a cache.
+  - [x] **Build-size reductions (landed; not yet measured on CI):** `[profile.dev]` `debug = "line-tables-only"` for workspace crates with `debug = false` for dependencies and build scripts (root and all five harness workspaces); one integration-test binary per crate (`rustcode-app`, `rustcode-remote` `tests/main.rs`); CI `CARGO_INCREMENTAL=0` and one shared `CARGO_TARGET_DIR` so harnesses reuse compiled dependencies; always-on `Report build size (target/)` CI step.
+  - [ ] **Build-size budget:** once CI is green, record the reported `target/` size as a baseline and fail CI when it regresses.
 - [ ] **Phase 12 M1 — Performance Budget Enforcement & Soak Testing**: Enforce CI performance budgets against real desktop/headless workloads (`< 500 ms` cold start to interactive GPU window, `< 120 MB` idle RAM, `< 350 MB` 20-file RAM, `< 3 ms` keystroke latency, `< 50 ms` 1 MB file open, `< 1 s` 100K-file search, 120 FPS frame pacing, `< 80 MB` binary size) and long-session leak checks
 - [ ] **Phase 12 M2 — Security Audit, Workspace Trust & Crash Recovery**: VS Code **Workspace Trust** (Restricted Mode gating untrusted workspace tasks/extensions/local settings), `.vsix` & path-sandbox security audit, OS keyring secret encryption, and crash-dump/panic recovery with dirty-buffer hot-exit restore
 - [ ] **Phase 12 M3 — macOS Support, Native OS Installers & Signed Auto-Updater**: Add macOS (`aarch64-apple-darwin` & `x86_64-apple-darwin`) to CI; ship signed native installers (Windows MSI/Inno Setup + `winget` + *"Open with RustCode"* context menu, Linux `.deb`/`.rpm`/`AppImage`/`Flatpak`, macOS `.dmg`/`.app`) and delta auto-updater
@@ -228,6 +236,12 @@ rustcode-server --listen 0.0.0.0:8000 --connection-token-file ~/.rustcode-server
 # Clone the repository
 git clone https://github.com/revelino01/vscode-in-rust.git
 cd vscode-in-rust
+
+# Build-size tips: the dev profile keeps only line tables for workspace crates and no debug info for
+# dependencies (root Cargo.toml). Point the standalone E2E harnesses at the root target dir so they
+# reuse compiled dependencies instead of building their own copies, and prefer check/clippy while iterating:
+export CARGO_TARGET_DIR="$PWD/target"   # PowerShell: $env:CARGO_TARGET_DIR = "$PWD\target"
+cargo check -j 2 --workspace --all-targets
 
 # Run all workspace unit and integration tests (headless default & desktop feature; use -j 2 on Windows)
 cargo test -j 2 --workspace

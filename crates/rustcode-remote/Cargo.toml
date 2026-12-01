@@ -2,6 +2,8 @@
 name = "rustcode-remote"
 version = "0.1.0"
 edition = "2021"
+# All integration tests link into one binary (tests/main.rs) to save disk & link time.
+autotests = false
 description = "RustCode remote development: multiplexed tunnel protocol, headless rustcode-server, SSH and Dev Container transports"
 
 [lib]
@@ -23,6 +25,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
 
 [dev-dependencies]
 uuid = { version = "1", features = ["v4"] }

@@ -820,6 +820,10 @@ pub fn bootstrap_app(
         RuntimeLoop::new_with_shared_loader(runtime_cfg, shared_ext_loader)?;
     runtime_loop.register_contributed_command_stubs(&mut window);
 
+    if let Some(target) = crate::remote::remote_target(opts)? {
+        runtime_loop.connect_remote(&mut window, &target.authority, &target.paths)?;
+    }
+
     Ok(BootstrappedApp {
         context,
         window,
@@ -859,6 +863,9 @@ pub struct RuntimeLoop {
     watchdog: ExtHostWatchdog,
     pending_heartbeat_result: PendingHeartbeatSlot,
     watchdog_warning_shown: bool,
+    remote_session: Option<crate::remote::RemoteSession>,
+    remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
+    remote_was_connected: bool,
 }
 
 impl RuntimeLoop {
@@ -913,7 +920,133 @@ impl RuntimeLoop {
             watchdog: ExtHostWatchdog::default(),
             pending_heartbeat_result: Arc::new(Mutex::new(None)),
             watchdog_warning_shown: false,
+            remote_session: None,
+            remote_ext_host_child: None,
+            remote_was_connected: false,
         })
+    }
+
+    /// Connect this window to a remote host (SSH, Dev Container, TCP, local server),
+    /// mount its filesystem and open `paths` (remote paths; empty = server default folder).
+    pub fn connect_remote(
+        &mut self,
+        window: &mut WorkbenchWindow,
+        authority: &rustcode_remote::RemoteAuthority,
+        paths: &[String],
+    ) -> Result<(), String> {
+        self.close_remote(window);
+        crate::remote::set_remote_indicator(
+            window,
+            &rustcode_remote::RemoteConnectionState::Connecting {
+                label: authority.label(),
+            },
+        );
+        let settings = crate::remote::remote_settings(&window.config);
+        let session =
+            match crate::remote::RemoteSession::connect(self.runtime.handle(), authority, &settings) {
+                Ok(session) => session,
+                Err(err) => {
+                    crate::remote::set_remote_indicator(
+                        window,
+                        &rustcode_remote::RemoteConnectionState::Disconnected {
+                            label: authority.label(),
+                            reason: err.clone(),
+                        },
+                    );
+                    return Err(err);
+                }
+            };
+        self.attach_remote_session(window, session, paths);
+        Ok(())
+    }
+
+    /// Attach an already-connected [`crate::remote::RemoteSession`] to this window.
+    pub fn attach_remote_session(
+        &mut self,
+        window: &mut WorkbenchWindow,
+        session: crate::remote::RemoteSession,
+        paths: &[String],
+    ) {
+        session.attach(window, paths);
+        self.remote_was_connected = true;
+        self.remote_session = Some(session);
+        // Restart the extension host so it follows `remote.extensionHostLocation`.
+        if !self.config.disable_extensions && self.ext_host_process.is_some() {
+            let _ = self.restart_ext_host(window);
+        }
+    }
+
+    /// Close the remote connection (if any) and return to a local window.
+    pub fn close_remote(&mut self, window: &mut WorkbenchWindow) {
+        if let Some(child) = self.remote_ext_host_child.take() {
+            let _ = child.kill();
+        }
+        if let Some(session) = self.remote_session.take() {
+            session.close(window);
+        }
+        self.remote_was_connected = false;
+    }
+
+    /// The active remote session, if this is a remote window.
+    pub fn remote_session(&self) -> Option<&crate::remote::RemoteSession> {
+        self.remote_session.as_ref()
+    }
+
+    fn process_remote(&mut self, window: &mut WorkbenchWindow) {
+        let Some(session) = &self.remote_session else {
+            return;
+        };
+        let connected = session.connection.client.is_connected();
+        if connected != self.remote_was_connected {
+            self.remote_was_connected = connected;
+            session.refresh_indicator(window);
+            if !connected {
+                push_warning_notification(
+                    window,
+                    format!(
+                        "Disconnected from {}. Remote files are unavailable until you reconnect.",
+                        session.connection.label()
+                    ),
+                );
+            }
+        }
+    }
+
+    fn spawn_remote_ext_host(&mut self, window: &WorkbenchWindow) -> Option<bool> {
+        let session = self.remote_session.as_ref()?;
+        let location: String = window
+            .config
+            .get("remote.extensionHostLocation")
+            .unwrap_or_else(|| "local".to_string());
+        if location != "remote" {
+            return None;
+        }
+        let bridge = Arc::clone(window.language_bridge.as_ref()?);
+        let client = Arc::clone(&session.connection.client);
+        let options = rustcode_remote::RemoteExtHostOptions {
+            cwd: session.connection.default_folder.clone(),
+            wire_format: self.config.ext_host_wire_format,
+            ..Default::default()
+        };
+        let result = rustcode_remote::workspace::block_on_handle(
+            self.runtime.handle(),
+            Duration::from_secs(60),
+            async move { client.spawn_node_ext_host(Arc::clone(&bridge), options).await.map(|r| (r, bridge)) },
+        );
+        match result {
+            Ok(((proc, child), bridge)) => {
+                self.ext_host_process = Some(proc);
+                self.remote_ext_host_child = Some(child);
+                self.ext_host_last_healthy_at = Some(Instant::now());
+                bridge.push_initial_state();
+                Some(true)
+            }
+            Err(err) => {
+                eprintln!("Warning: could not start the remote extension host: {err}");
+                self.ext_host_spawn_failed_permanently = true;
+                Some(false)
+            }
+        }
     }
 
     pub fn watchdog_health(&self) -> WatchdogHealth {
@@ -1083,6 +1216,9 @@ impl RuntimeLoop {
 
         // 5. Drive NodeExtHostProcess auto-activation & bounded crash recovery
         self.process_ext_host(window);
+
+        // 6. Track remote tunnel health for the status bar remote indicator
+        self.process_remote(window);
     }
 
     fn process_fs_events(&mut self, window: &mut WorkbenchWindow) {
@@ -1439,6 +1575,9 @@ impl RuntimeLoop {
         {
             return false;
         }
+        if let Some(spawned) = self.spawn_remote_ext_host(window) {
+            return spawned;
+        }
         let Some(bridge) = window.language_bridge.as_ref() else {
             return false;
         };
@@ -1538,6 +1677,7 @@ impl RuntimeLoop {
                 drop(proc);
             }
         }
+        self.close_remote(window);
     }
 
     /// Gracefully shut down watcher and child processes from an async context.

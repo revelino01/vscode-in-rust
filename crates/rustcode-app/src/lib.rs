@@ -4,6 +4,7 @@ pub mod cli;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod multi_window;
+pub mod remote;
 pub mod runtime;
 
 use parking_lot::Mutex;

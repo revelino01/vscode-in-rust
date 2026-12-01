@@ -19,6 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use crate::breadcrumbs::{BreadcrumbItem, BreadcrumbKind, BreadcrumbsAction, BreadcrumbsBar};
+use crate::merge_editor::{MergeEditorAction, MergeEditorView};
 use crate::notebook::NotebookEditorView;
 use crate::refactor_preview::{FileUndoSnapshot, WorkspaceEditUndoEntry};
 use crate::settings_ui::SettingsUiView;
@@ -636,6 +637,7 @@ pub enum EditorAreaAction {
         direction: SplitDirection,
     },
     GroupClosed(usize),
+    MergeEditor(MergeEditorAction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -668,6 +670,7 @@ pub struct EditorAreaView {
     pub split_editors: HashMap<(usize, String), EditorView>,
     primary_editor_group: HashMap<String, usize>,
     pub diff_editors: HashMap<String, DiffEditorView>,
+    pub merge_editors: HashMap<String, MergeEditorView>,
     pub webviews: HashMap<String, WebviewEditorView>,
     pub split_webviews: HashMap<(usize, String), WebviewEditorView>,
     primary_webview_group: HashMap<String, usize>,
@@ -709,6 +712,7 @@ impl EditorAreaView {
             split_editors: HashMap::new(),
             primary_editor_group: HashMap::new(),
             diff_editors: HashMap::new(),
+            merge_editors: HashMap::new(),
             webviews: HashMap::new(),
             split_webviews: HashMap::new(),
             primary_webview_group: HashMap::new(),
@@ -879,6 +883,9 @@ impl EditorAreaView {
             }
             if let Some(diff) = self.diff_editors.remove(&old_uri) {
                 self.diff_editors.insert(new_uri.clone(), diff);
+            }
+            if let Some(merge) = self.merge_editors.remove(&old_uri) {
+                self.merge_editors.insert(new_uri.clone(), merge);
             }
             if let Some(wv) = self.webviews.remove(&old_uri) {
                 self.webviews.insert(new_uri.clone(), wv);
@@ -1664,6 +1671,7 @@ impl EditorAreaView {
         }
 
         self.diff_editors.retain(|u, _| open_uris.contains(u));
+        self.merge_editors.retain(|u, _| open_uris.contains(u));
         self.settings_views.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
@@ -1733,6 +1741,25 @@ impl EditorAreaView {
         self.retain_open_resources();
         self.sync_editor_focus();
         self.sync_breadcrumbs(None);
+    }
+
+    pub fn open_merge_editor(&mut self, uri: &str, title: &str, view: MergeEditorView) {
+        let group = self.model.current_group();
+        group.open_tab(uri, title, false);
+        self.merge_editors.insert(uri.to_string(), view);
+        self.retain_open_resources();
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
+    pub fn active_merge_editor(&self) -> Option<&MergeEditorView> {
+        let uri = self.model.current_group_ref().active_tab()?.uri.as_str();
+        self.merge_editors.get(uri)
+    }
+
+    pub fn active_merge_editor_mut(&mut self) -> Option<&mut MergeEditorView> {
+        let uri = self.model.current_group_ref().active_tab()?.uri.clone();
+        self.merge_editors.get_mut(&uri)
     }
 
     pub fn open_webview(
@@ -2237,6 +2264,12 @@ impl EditorAreaView {
 
         if let Some(diff_view) = self.diff_editors.get_mut(&uri) {
             diff_view.handle_event(event, content_rect)
+        } else if let Some(merge_view) = self.merge_editors.get_mut(&uri) {
+            let res = merge_view.handle_event(event, content_rect);
+            if let Some(act) = merge_view.take_last_action() {
+                self.last_action = Some(EditorAreaAction::MergeEditor(act));
+            }
+            res
         } else if let Some(webview) = self.webview_for_group_mut(group_id, &uri) {
             webview.handle_event(event, content_rect)
         } else if let Some(settings_view) = self.settings_views.get_mut(&uri) {
@@ -2410,6 +2443,8 @@ impl View for EditorAreaView {
             if let Some(tab) = group.active_tab() {
                 if let Some(diff_view) = self.diff_editors.get(&tab.uri) {
                     diff_view.render(content_rect, theme, font, scene);
+                } else if let Some(merge_view) = self.merge_editors.get(&tab.uri) {
+                    merge_view.render(content_rect, theme, font, scene);
                 } else if let Some(webview) = self.webview_for_group(group_id, &tab.uri) {
                     webview.render(content_rect, theme, font, scene);
                 } else if let Some(settings_view) = self.settings_views.get(&tab.uri) {

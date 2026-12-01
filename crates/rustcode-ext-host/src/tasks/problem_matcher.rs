@@ -47,6 +47,33 @@ pub enum ProblemPatternSpec {
     MultiLine(Vec<ProblemPattern>),
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum BackgroundPatternSpec {
+    Regexp(String),
+    Object { regexp: String },
+}
+
+impl BackgroundPatternSpec {
+    pub fn as_regexp(&self) -> &str {
+        match self {
+            Self::Regexp(s) => s.as_str(),
+            Self::Object { regexp } => regexp.as_str(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BackgroundMatcher {
+    #[serde(default)]
+    pub active_on_start: Option<bool>,
+    #[serde(default)]
+    pub begins_pattern: Option<BackgroundPatternSpec>,
+    #[serde(default)]
+    pub ends_pattern: Option<BackgroundPatternSpec>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProblemMatcherContribution {
@@ -64,6 +91,8 @@ pub struct ProblemMatcherContribution {
     pub file_location: Option<serde_json::Value>,
     #[serde(default)]
     pub pattern: Option<ProblemPatternSpec>,
+    #[serde(default)]
+    pub background: Option<BackgroundMatcher>,
 }
 
 #[derive(Clone)]
@@ -113,6 +142,17 @@ impl ProblemMatcherRegistry {
                 owner: Some("typescript".to_string()),
                 source: Some("ts".to_string()),
                 severity: Some("error".to_string()),
+                background: Some(BackgroundMatcher {
+                    active_on_start: Some(true),
+                    begins_pattern: Some(BackgroundPatternSpec::Regexp(
+                        r"^\s*(?:\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM)?\s*-\s*)?(?:Starting compilation in watch mode|File change detected\. Starting incremental compilation)\.\.\."
+                            .to_string(),
+                    )),
+                    ends_pattern: Some(BackgroundPatternSpec::Regexp(
+                        r"^\s*(?:\d{1,2}:\d{2}:\d{2}\s*(?:AM|PM)?\s*-\s*)?Found \d+ errors?\. Watching for file changes\."
+                            .to_string(),
+                    )),
+                }),
                 ..Default::default()
             },
             ProblemMatcherContribution {
@@ -207,28 +247,102 @@ impl ProblemMatcherRegistry {
         self.matchers.read().get(&Self::normalize_name(name)).cloned()
     }
 
-    fn resolve_contribution(&self, name: &str) -> Result<ProblemMatcherContribution, String> {
+    fn merge_with_base(
+        &self,
+        entry: ProblemMatcherContribution,
+        map: &HashMap<String, ProblemMatcherContribution>,
+    ) -> ProblemMatcherContribution {
+        if let Some(base_name) = &entry.base {
+            let base_key = Self::normalize_name(base_name);
+            if let Some(base) = map.get(&base_key).cloned() {
+                let base = if base.base.is_some() {
+                    self.merge_with_base(base, map)
+                } else {
+                    base
+                };
+                return ProblemMatcherContribution {
+                    name: entry.name.or(base.name),
+                    base: entry.base,
+                    owner: entry.owner.or(base.owner),
+                    source: entry.source.or(base.source),
+                    severity: entry.severity.or(base.severity),
+                    file_location: entry.file_location.or(base.file_location),
+                    pattern: entry.pattern.or(base.pattern),
+                    background: entry.background.or(base.background),
+                };
+            }
+        }
+        entry
+    }
+
+    pub fn resolve_contribution(&self, name: &str) -> Result<ProblemMatcherContribution, String> {
         let key = Self::normalize_name(name);
         let map = self.matchers.read();
         let entry = map
             .get(&key)
             .cloned()
             .ok_or_else(|| format!("Unknown problem matcher '{}'", name))?;
-        if let Some(base_name) = &entry.base {
+        Ok(self.merge_with_base(entry, &map))
+    }
+
+    pub fn resolve_contribution_inline(
+        &self,
+        contrib: &ProblemMatcherContribution,
+    ) -> Result<ProblemMatcherContribution, String> {
+        let map = self.matchers.read();
+        if let Some(base_name) = &contrib.base {
             let base_key = Self::normalize_name(base_name);
-            if let Some(base) = map.get(&base_key) {
-                return Ok(ProblemMatcherContribution {
-                    name: entry.name.or_else(|| base.name.clone()),
-                    base: entry.base,
-                    owner: entry.owner.or_else(|| base.owner.clone()),
-                    source: entry.source.or_else(|| base.source.clone()),
-                    severity: entry.severity.or_else(|| base.severity.clone()),
-                    file_location: entry.file_location.or_else(|| base.file_location.clone()),
-                    pattern: entry.pattern.or_else(|| base.pattern.clone()),
-                });
+            if !map.contains_key(&base_key) {
+                return Err(format!("Unknown base problem matcher '{}'", base_name));
             }
         }
-        Ok(entry)
+        Ok(self.merge_with_base(contrib.clone(), &map))
+    }
+
+    pub fn resolve_owner_for_name(&self, name: &str) -> Option<String> {
+        self.resolve_contribution(name)
+            .ok()
+            .and_then(|c| c.owner.or(c.name))
+            .map(|s| Self::normalize_name(&s))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn resolve_owner_for_contribution(&self, contrib: &ProblemMatcherContribution) -> Option<String> {
+        self.resolve_contribution_inline(contrib)
+            .ok()
+            .and_then(|c| c.owner.or(c.name).or(c.source))
+            .map(|s| Self::normalize_name(&s))
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn compile_background(
+        &self,
+        contrib: &ProblemMatcherContribution,
+    ) -> Result<Option<(bool, Option<Regex>, Option<Regex>)>, String> {
+        let resolved = self.resolve_contribution_inline(contrib)?;
+        let Some(bg) = resolved.background else {
+            return Ok(None);
+        };
+        let active_on_start = bg.active_on_start.unwrap_or(false);
+        let begins = match bg.begins_pattern {
+            Some(spec) => Some(
+                RegexBuilder::new(spec.as_regexp())
+                    .size_limit(REGEX_SIZE_LIMIT_BYTES)
+                    .build()
+                    .map_err(|e| format!("Invalid background beginsPattern regex: {}", e))?,
+            ),
+            None => None,
+        };
+        let ends = match bg.ends_pattern {
+            Some(spec) => Some(
+                RegexBuilder::new(spec.as_regexp())
+                    .size_limit(REGEX_SIZE_LIMIT_BYTES)
+                    .build()
+                    .map_err(|e| format!("Invalid background endsPattern regex: {}", e))?,
+            ),
+            None => None,
+        };
+        Ok(Some((active_on_start, begins, ends)))
     }
 
     fn compile_contribution(
@@ -292,7 +406,34 @@ impl ProblemMatcherRegistry {
         output: &str,
     ) -> Result<(String, HashMap<String, Vec<LspDiagnostic>>), String> {
         let contrib = self.resolve_contribution(matcher_name)?;
-        let compiled = self.compile_contribution(matcher_name, &contrib)?;
+        self.parse_output_resolved(matcher_name, &contrib, workspace_root, output)
+    }
+
+    pub fn parse_output_contribution(
+        &self,
+        contrib: &ProblemMatcherContribution,
+        workspace_root: Option<&Path>,
+        output: &str,
+    ) -> Result<(String, HashMap<String, Vec<LspDiagnostic>>), String> {
+        let resolved = self.resolve_contribution_inline(contrib)?;
+        let fallback_name = resolved
+            .name
+            .as_deref()
+            .or(resolved.owner.as_deref())
+            .or(resolved.source.as_deref())
+            .unwrap_or("task");
+        self.parse_output_resolved(fallback_name, &resolved, workspace_root, output)
+    }
+
+    fn parse_output_resolved(
+        &self,
+        matcher_name: &str,
+        contrib: &ProblemMatcherContribution,
+        workspace_root: Option<&Path>,
+        output: &str,
+    ) -> Result<(String, HashMap<String, Vec<LspDiagnostic>>), String> {
+        let compiled = self.compile_contribution(matcher_name, contrib)?;
+        let effective_base = resolve_file_location_base(contrib.file_location.as_ref(), workspace_root);
         let mut by_uri: HashMap<String, Vec<LspDiagnostic>> = HashMap::new();
         if compiled.patterns.is_empty() {
             return Ok((compiled.owner, by_uri));
@@ -327,6 +468,26 @@ impl ProblemMatcherRegistry {
                 if let Some(g) = pat.file.and_then(|i| caps.get(i)) {
                     acc_file = Some(g.as_str().trim().to_string());
                 }
+                if let Some(g) = pat.location.and_then(|i| caps.get(i)) {
+                    let nums: Vec<u32> = g
+                        .as_str()
+                        .split(|c: char| !c.is_ascii_digit())
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse::<u32>().ok())
+                        .collect();
+                    if let Some(&l) = nums.first() {
+                        acc_line = l.max(1);
+                    }
+                    if let Some(&c) = nums.get(1) {
+                        acc_col = c.max(1);
+                    }
+                    if let Some(&el) = nums.get(2) {
+                        acc_end_line = Some(el.max(1));
+                    }
+                    if let Some(&ec) = nums.get(3) {
+                        acc_end_col = Some(ec.max(1));
+                    }
+                }
                 if let Some(g) = pat.line.and_then(|i| caps.get(i)) {
                     acc_line = g.as_str().parse::<u32>().unwrap_or(1).max(1);
                 }
@@ -355,7 +516,7 @@ impl ProblemMatcherRegistry {
 
             if matched_all {
                 if let (Some(file_str), Some(message)) = (acc_file, acc_msg) {
-                    let uri = resolve_problem_file_uri(&file_str, workspace_root);
+                    let uri = resolve_problem_file_uri(&file_str, effective_base.as_deref());
                     let start = LspPosition::new(acc_line.saturating_sub(1), acc_col.saturating_sub(1));
                     let end = LspPosition::new(
                         acc_end_line.unwrap_or(acc_line).saturating_sub(1),
@@ -393,6 +554,53 @@ impl ProblemMatcherRegistry {
             diagnostics.set_diagnostics(&owner, &uri, diags);
         }
         Ok(total)
+    }
+
+    pub fn apply_contribution_output_to_diagnostics(
+        &self,
+        contrib: &ProblemMatcherContribution,
+        workspace_root: Option<&Path>,
+        output: &str,
+        diagnostics: &DiagnosticCollectionManager,
+    ) -> Result<(String, usize), String> {
+        let (owner, by_uri) = self.parse_output_contribution(contrib, workspace_root, output)?;
+        let mut total = 0usize;
+        for (uri, diags) in by_uri {
+            total += diags.len();
+            diagnostics.set_diagnostics(&owner, &uri, diags);
+        }
+        Ok((owner, total))
+    }
+}
+
+fn resolve_file_location_base(
+    file_location: Option<&serde_json::Value>,
+    workspace_root: Option<&Path>,
+) -> Option<std::path::PathBuf> {
+    let base_fallback = workspace_root.map(Path::to_path_buf);
+    let Some(loc) = file_location else {
+        return base_fallback;
+    };
+    match loc {
+        serde_json::Value::String(mode) if mode == "absolute" => None,
+        serde_json::Value::Array(arr) => {
+            let mode = arr.first().and_then(|v| v.as_str()).unwrap_or("");
+            if mode == "absolute" {
+                return None;
+            }
+            if let Some(sub) = arr.get(1).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+                let sub_path = Path::new(sub);
+                if sub_path.is_absolute() {
+                    return Some(sub_path.to_path_buf());
+                }
+                if let Some(root) = workspace_root {
+                    return Some(root.join(sub_path));
+                }
+                return Some(sub_path.to_path_buf());
+            }
+            base_fallback
+        }
+        _ => base_fallback,
     }
 }
 

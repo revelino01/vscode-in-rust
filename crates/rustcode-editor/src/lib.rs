@@ -10,6 +10,7 @@ pub mod document;
 pub mod find_replace;
 pub mod folding;
 pub mod language_config;
+pub mod merge;
 pub mod model;
 pub mod snippets;
 pub mod syntax;
@@ -33,6 +34,10 @@ pub use find_replace::{
     FindMatch, FindReplaceClickTarget, FindReplaceFocus, FindReplaceLayout, FindReplaceWidget,
 };
 pub use folding::{FoldingModel, FoldingRange, FoldingRangeKind};
+pub use merge::{
+    parse_merge_conflicts, ConflictErrorKind, ConflictLineRange, ConflictParseError,
+    ConflictParseResult, ConflictRegion,
+};
 pub use language_config::{
     AutoClosingPair, CommentRule, EnterActionSpec, EnterIndentKind, IndentationRule,
     LanguageConfiguration, LanguageConfigurationRegistry, OnEnterRule,

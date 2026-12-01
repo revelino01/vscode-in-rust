@@ -2,7 +2,8 @@
 
 pub mod problem_matcher;
 pub use problem_matcher::{
-    ProblemMatcherContribution, ProblemMatcherRegistry, ProblemPattern, ProblemPatternSpec,
+    BackgroundMatcher, BackgroundPatternSpec, ProblemMatcherContribution, ProblemMatcherRegistry,
+    ProblemPattern, ProblemPatternSpec,
 };
 
 use crate::rpc::RpcBridge;

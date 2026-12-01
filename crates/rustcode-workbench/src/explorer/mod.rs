@@ -10,6 +10,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad,
     Rect, Scene, View, WorkbenchThemeStyles,
 };
+use rustcode_protocols::git::{format_relative_time_now, CommitInfo};
 use rustcode_protocols::lsp::LspCommand;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -339,6 +340,20 @@ pub enum ExplorerAction {
         command: String,
         arguments: Vec<Value>,
     },
+    SelectTimelineCommit {
+        file_path: PathBuf,
+        commit: CommitInfo,
+    },
+}
+
+pub const TIMELINE_BUILTIN_VIEW_ID: &str = "__builtin__.timeline";
+
+#[derive(Debug, Clone, Default)]
+pub struct TimelineSectionState {
+    pub collapsed: bool,
+    pub file_path: Option<PathBuf>,
+    pub commits: Vec<CommitInfo>,
+    pub selected_hash: Option<String>,
 }
 
 // --- Contributed TreeView Model ---
@@ -719,6 +734,7 @@ pub struct FileExplorerView {
     pub input_mode: ExplorerInputMode,
     pub scroll_top: f32,
     pub contributed_trees: SharedContributedTrees,
+    pub timeline: TimelineSectionState,
     pub drag_state: Option<ExplorerDragState>,
     pub hovered_drop_dir: Option<PathBuf>,
     last_bounds: RwLock<Rect>,
@@ -739,6 +755,7 @@ impl FileExplorerView {
             input_mode: ExplorerInputMode::None,
             scroll_top: 0.0,
             contributed_trees: Arc::new(RwLock::new(ContributedTreesState::default())),
+            timeline: TimelineSectionState::default(),
             drag_state: None,
             hovered_drop_dir: None,
             last_bounds: RwLock::new(Rect::zero()),
@@ -748,6 +765,16 @@ impl FileExplorerView {
 
     pub fn is_input_active(&self) -> bool {
         !matches!(self.input_mode, ExplorerInputMode::None)
+    }
+
+    pub fn set_timeline(&mut self, file_path: Option<PathBuf>, commits: Vec<CommitInfo>) {
+        self.timeline.file_path = file_path;
+        self.timeline.commits = commits;
+        if let Some(ref sel) = self.timeline.selected_hash {
+            if !self.timeline.commits.iter().any(|c| &c.hash == sel) {
+                self.timeline.selected_hash = None;
+            }
+        }
     }
 
     pub fn flattened_rows(&self) -> Vec<ExplorerRow> {
@@ -1218,7 +1245,7 @@ impl FileExplorerView {
             Option<String>,
             Vec<(ContributedTreeNode, usize, bool)>,
         );
-        let contrib_snapshots: Vec<ContribSnapshot> = {
+        let mut contrib_snapshots: Vec<ContribSnapshot> = {
             let guard = self.contributed_trees.read();
             guard
                 .visible_views()
@@ -1238,6 +1265,59 @@ impl FileExplorerView {
                 })
                 .collect()
         };
+
+        if self.timeline.file_path.is_some() || !self.timeline.commits.is_empty() {
+            let flat_items = if self.timeline.collapsed {
+                Vec::new()
+            } else if self.timeline.commits.is_empty() {
+                vec![(
+                    ContributedTreeNode {
+                        node_id: "__empty__".to_string(),
+                        rpc_element_id: "__empty__".to_string(),
+                        label: "No commits yet".to_string(),
+                        description: None,
+                        tooltip: None,
+                        collapsible_state: TreeItemCollapsibleState::None,
+                        command: None,
+                        resource_uri: None,
+                        checkbox_state: None,
+                    },
+                    0usize,
+                    false,
+                )]
+            } else {
+                self.timeline
+                    .commits
+                    .iter()
+                    .map(|c| {
+                        let rel = format_relative_time_now(c.timestamp);
+                        let short_msg = c.message.lines().next().unwrap_or(&c.message);
+                        (
+                            ContributedTreeNode {
+                                node_id: c.hash.clone(),
+                                rpc_element_id: c.hash.clone(),
+                                label: format!("{}  •  {}, {}", short_msg, c.author, rel),
+                                description: Some(format!("{} • {}", c.author, rel)),
+                                tooltip: Some(format!("{}\n{}", c.hash, c.message)),
+                                collapsible_state: TreeItemCollapsibleState::None,
+                                command: None,
+                                resource_uri: None,
+                                checkbox_state: None,
+                            },
+                            0usize,
+                            false,
+                        )
+                    })
+                    .collect()
+            };
+            contrib_snapshots.push((
+                TIMELINE_BUILTIN_VIEW_ID.to_string(),
+                "TIMELINE".to_string(),
+                self.timeline.collapsed,
+                self.timeline.selected_hash.clone(),
+                flat_items,
+            ));
+        }
 
         let (file_tree_rect, contrib_rects) = if contrib_snapshots.is_empty() {
             (body_rect, Vec::new())
@@ -1937,6 +2017,34 @@ impl View for FileExplorerView {
 
                 // Contributed TreeView sections
                 for sec in &layout.contrib_sections {
+                    if sec.view_id == TIMELINE_BUILTIN_VIEW_ID {
+                        if sec.header_rect.contains(mouse.position) {
+                            self.timeline.collapsed = !self.timeline.collapsed;
+                            return EventResult::Consumed;
+                        }
+                        for (node, _depth, _expanded, item_rect) in &sec.items {
+                            if item_rect.contains(mouse.position) {
+                                if let Some(commit) = self
+                                    .timeline
+                                    .commits
+                                    .iter()
+                                    .find(|c| c.hash == node.node_id)
+                                    .cloned()
+                                {
+                                    if let Some(fp) = self.timeline.file_path.clone() {
+                                        self.timeline.selected_hash = Some(commit.hash.clone());
+                                        self.last_action =
+                                            Some(ExplorerAction::SelectTimelineCommit {
+                                                file_path: fp,
+                                                commit,
+                                            });
+                                    }
+                                }
+                                return EventResult::Consumed;
+                            }
+                        }
+                        continue;
+                    }
                     if sec.header_rect.contains(mouse.position) {
                         let mut guard = self.contributed_trees.write();
                         if let Some(view) = guard.views.get_mut(&sec.view_id) {
@@ -2832,5 +2940,54 @@ mod tests {
         assert!(sub_a.exists());
 
         let _ = std::fs::remove_dir_all(&root_dir);
+    }
+
+    #[test]
+    fn test_explorer_timeline_renders_and_emits_select_commit() {
+        let mut view = FileExplorerView::default();
+        let file = PathBuf::from("/repo/src/lib.rs");
+        view.set_timeline(
+            Some(file.clone()),
+            vec![
+                CommitInfo {
+                    hash: "abc1234".to_string(),
+                    author: "Alice".to_string(),
+                    message: "feat: add timeline".to_string(),
+                    timestamp: 1_700_000_000,
+                },
+                CommitInfo {
+                    hash: "def5678".to_string(),
+                    author: "Bob".to_string(),
+                    message: "init".to_string(),
+                    timestamp: 1_699_999_000,
+                },
+            ],
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 600.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("v TIMELINE"));
+        assert!(scene.contains_text("feat: add timeline"));
+
+        let layout = view.compute_layout(bounds, &font);
+        let sec = layout
+            .contrib_sections
+            .iter()
+            .find(|s| s.view_id == TIMELINE_BUILTIN_VIEW_ID)
+            .unwrap();
+        let first_rect = sec.items[0].3;
+        let pt = Point::new(first_rect.min_x() + 10.0, first_rect.min_y() + 6.0);
+        assert_eq!(
+            view.handle_event(&InputEvent::MouseDown(MouseEvent::new(pt, MouseButton::Left)), bounds),
+            EventResult::Consumed
+        );
+        assert!(matches!(
+            view.last_action,
+            Some(ExplorerAction::SelectTimelineCommit { file_path, commit })
+                if file_path == file && commit.hash == "abc1234"
+        ));
     }
 }

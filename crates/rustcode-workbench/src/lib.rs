@@ -17,6 +17,7 @@ pub mod explorer;
 pub mod extensions_view;
 pub mod hierarchy;
 pub mod layout;
+pub mod merge_editor;
 pub mod notebook;
 pub mod notifications;
 pub mod output_panel;
@@ -28,6 +29,7 @@ pub mod search;
 pub mod settings_ui;
 pub mod statusbar;
 pub mod terminal_panel;
+pub mod tasks;
 pub mod testing;
 pub mod titlebar;
 pub mod webview;
@@ -54,6 +56,10 @@ pub use extensions_view::{
 };
 pub use hierarchy::{FlatHierarchyRow, HierarchyAction, HierarchyItemNode, HierarchyMode, HierarchyView};
 pub use layout::WorkbenchLayout;
+pub use merge_editor::{
+    resolve_all_conflicts_in_text, resolve_conflict_in_text, synthesize_conflict_markers,
+    ConflictResolution, MergeEditorAction, MergeEditorModel, MergeEditorView, MergeError,
+};
 pub use notebook::{
     CellKind, CellOutput, KernelValue, NotebookAction, NotebookCell, NotebookClickTarget,
     NotebookDocument, NotebookEditorView, NotebookKernel,
@@ -79,6 +85,14 @@ pub use settings_ui::{
 };
 pub use statusbar::{
     StatusBar, StatusBarAction, StatusBarAlignment, StatusBarItem, StatusBarView,
+};
+pub use tasks::{
+    default_tasks_json_template, expand_task_variables, load_tasks_json, parse_tasks_json,
+    resolve_dependency_order, DependsOnSpec, DependsOrder, ProblemMatcherEntry,
+    ProblemMatcherField, ShellOptions, TaskArg, TaskArgQuoting, TaskDefinition, TaskError,
+    TaskExecutionSnapshot, TaskGroupKind, TaskGroupSpec, TaskOptions, TaskOsOverride,
+    TaskOutputEvent, TaskPanelKind, TaskPresentation, TaskQuotedArg, TaskRevealKind,
+    TaskRunOptions, TaskRunStatus, TaskRunner, TaskType, TaskVariableContext, TasksConfigFile,
 };
 pub use terminal_panel::{TerminalAction, TerminalClickTarget, TerminalPanelView};
 pub use testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView, TestingTreeRow};

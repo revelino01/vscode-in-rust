@@ -117,6 +117,24 @@ impl DiagnosticCollectionManager {
         result
     }
 
+    pub fn get_all_diagnostics_with_owners(&self) -> HashMap<String, Vec<LspDiagnostic>> {
+        let mut result: HashMap<String, Vec<LspDiagnostic>> = HashMap::new();
+        let guard = self.collections.read();
+        for (owner, map) in guard.iter() {
+            for (uri, diags) in map {
+                let entry = result.entry(uri.clone()).or_default();
+                for d in diags {
+                    let mut owned = d.clone();
+                    if !owner.is_empty() {
+                        owned.source = Some(owner.clone());
+                    }
+                    entry.push(owned);
+                }
+            }
+        }
+        result
+    }
+
     pub fn handle_rpc_message(&self, method: &str, params: &serde_json::Value) -> bool {
         self.handle_rpc_call(method, params).is_ok()
     }

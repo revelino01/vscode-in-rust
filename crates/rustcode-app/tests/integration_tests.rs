@@ -3266,6 +3266,210 @@ fn test_e2e_custom_editor_in_split_pane_with_phase6_features() {
         .is_some());
 }
 
+#[test]
+fn test_phase11_m2_tasks_git_blame_timeline_and_merge_editor_end_to_end() {
+    use rustcode_platform::render::Rect;
+    use rustcode_protocols::git::GitStatusKind;
+    use rustcode_workbench::statusbar::STATUS_GIT_BLAME_ID;
+    use std::path::PathBuf;
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp_path = std::env::temp_dir().join(format!(
+        "rustcode_p11_m2_e2e_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let _guard = TempDir(tmp_path.clone());
+    std::fs::create_dir_all(&tmp_path).unwrap();
+
+    // Verify all new commands registered
+    let app = RustCodeContext::new();
+    for cmd in [
+        "workbench.action.tasks.runTask",
+        "workbench.action.tasks.build",
+        "workbench.action.tasks.test",
+        "workbench.action.tasks.terminate",
+        "workbench.action.tasks.restartTask",
+        "workbench.action.tasks.reRunTask",
+        "workbench.action.tasks.configureTaskRunner",
+        "workbench.action.tasks.configureDefaultBuildTask",
+        "git.checkout",
+        "git.branch",
+        "git.deleteBranch",
+        "git.createTag",
+        "git.deleteTag",
+        "git.stash",
+        "git.stashIncludeUntracked",
+        "git.stashPop",
+        "git.stashApply",
+        "git.stashDrop",
+        "merge-conflict.accept.current",
+        "merge-conflict.accept.incoming",
+        "merge-conflict.accept.both",
+        "merge-conflict.accept.all-current",
+        "merge-conflict.accept.all-incoming",
+        "merge-conflict.next",
+        "merge-conflict.previous",
+        "merge-conflict.compare",
+        "merge.openMergeEditor",
+        "mergeEditor.acceptMerge",
+    ] {
+        assert!(app.commands.has_command(cmd), "missing command: {cmd}");
+    }
+
+    let mut window = app.create_window();
+    let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+    let mut surface = MockRenderSurface::new(1280.0, 800.0);
+
+    // Part A: Configure default build task, overwrite with echo diagnostic, dispatch Ctrl+Shift+B
+    let tasks_file = tmp_path.join(".vscode").join("tasks.json");
+    window.open_workspace(&tmp_path);
+    app.commands
+        .execute("workbench.action.tasks.configureDefaultBuildTask", None)
+        .unwrap();
+    window.sync_all();
+    assert!(tasks_file.exists());
+
+    let echo_diag = if cfg!(windows) {
+        "echo src/app.ts(2,1): error TS2304: Cannot find name 'foo'."
+    } else {
+        "printf 'src/app.ts(2,1): error TS2304: Cannot find name foo.\\n'"
+    };
+    let custom_tasks = serde_json::json!({
+        "version": "2.0.0",
+        "tasks": [
+            {
+                "label": "tsc-build",
+                "type": "shell",
+                "command": echo_diag,
+                "group": { "kind": "build", "isDefault": true },
+                "problemMatcher": ["$tsc"]
+            }
+        ]
+    })
+    .to_string();
+    std::fs::write(&tasks_file, custom_tasks).unwrap();
+    window.load_workspace_tasks();
+
+    let ctrl_shift_b = InputEvent::KeyDown(KeyEvent::new(
+        KeyCode::Char('b'),
+        Modifiers {
+            ctrl: true,
+            shift: true,
+            alt: false,
+            meta: false,
+        },
+    ));
+    assert_eq!(
+        window.dispatch_event(&ctrl_shift_b, bounds),
+        EventResult::Consumed
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        window.poll_runtime_events();
+        if window.view.problems_panel.total_errors() >= 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(window.view.problems_panel.total_errors(), 1);
+    assert!(window.view.output_panel.channels.contains_key("task:tsc-build"));
+
+    // Part B + C: Real git repo with history, blame, timeline, and conflict resolution
+    if Command::new("git").arg("--version").output().is_err() {
+        return;
+    }
+    let git_repo = tmp_path.join("repo");
+    std::fs::create_dir_all(&git_repo).unwrap();
+    let git = |args: &[&str]| {
+        Command::new("git")
+            .args(args)
+            .current_dir(&git_repo)
+            .output()
+            .unwrap()
+    };
+    assert!(git(&["init"]).status.success());
+    git(&["config", "user.name", "Alice"]);
+    git(&["config", "user.email", "alice@example.com"]);
+    git(&["config", "core.autocrlf", "false"]);
+
+    let code_file = git_repo.join("mod.rs");
+    std::fs::write(&code_file, "fn v() -> i32 { 1 }\n").unwrap();
+    assert!(git(&["add", "mod.rs"]).status.success());
+    assert!(git(&["commit", "-m", "initial commit"]).status.success());
+
+    // Branch + conflict setup
+    assert!(git(&["checkout", "-b", "feature"]).status.success());
+    std::fs::write(&code_file, "fn v() -> i32 { 2 }\n").unwrap();
+    assert!(git(&["commit", "-am", "feature change"]).status.success());
+    let main_branch = if git(&["rev-parse", "--verify", "main"]).status.success() {
+        "main"
+    } else {
+        "master"
+    };
+    assert!(git(&["checkout", main_branch]).status.success());
+    std::fs::write(&code_file, "fn v() -> i32 { 3 }\n").unwrap();
+    assert!(git(&["commit", "-am", "main change"]).status.success());
+
+    // Verify Blame + Timeline on committed file before merge conflict
+    window.open_workspace(&git_repo);
+    window.open_path(&code_file, false);
+    window.sync_all();
+    assert!(window
+        .view
+        .status_bar
+        .model
+        .item(STATUS_GIT_BLAME_ID)
+        .is_some_and(|i| i.text.contains("Alice")));
+    assert_eq!(window.view.explorer.timeline.commits.len(), 2);
+
+    // Inline blame toggle via command
+    app.commands.execute("git.toggleInlineBlame", None).unwrap();
+    window.sync_all();
+    assert!(window.effective_inline_blame_enabled());
+    let scene = window.render(&mut surface);
+    assert!(scene.contains_text("TIMELINE"));
+
+    // Create real conflict & verify SCM Merge Changes + MergeEditorView resolution + acceptMerge
+    let merge = git(&["merge", "feature"]);
+    assert!(!merge.status.success());
+    let _ = window.view.refresh_scm();
+    assert!(window
+        .view
+        .scm_view
+        .repo
+        .changes
+        .iter()
+        .any(|c| c.status == GitStatusKind::Conflicted));
+
+    app.commands.execute("merge.openMergeEditor", None).unwrap();
+    window.sync_all();
+    assert!(window.view.editor_area.active_merge_editor().is_some());
+
+    app.commands
+        .execute("merge-conflict.accept.incoming", None)
+        .unwrap();
+    window.sync_all();
+    app.commands.execute("mergeEditor.acceptMerge", None).unwrap();
+    window.sync_all();
+
+    assert_eq!(std::fs::read_to_string(&code_file).unwrap(), "fn v() -> i32 { 2 }\n");
+    let status_out = String::from_utf8_lossy(&git(&["status", "--porcelain"]).stdout).into_owned();
+    assert!(!status_out.contains("UU"), "status still conflicted: {status_out}");
+}
+
+
 
 
 

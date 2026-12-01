@@ -622,6 +622,40 @@ impl RustCodeContext {
             json!({ "closeOtherEditors": true }),
         );
 
+        for (cmd_id, key) in [
+            ("workbench.action.tasks.runTask", "runTask"),
+            ("workbench.action.tasks.build", "buildTask"),
+            ("workbench.action.tasks.test", "testTask"),
+            ("workbench.action.tasks.terminate", "terminateTask"),
+            ("workbench.action.tasks.restartTask", "restartTask"),
+            ("workbench.action.tasks.reRunTask", "reRunTask"),
+            ("workbench.action.tasks.configureTaskRunner", "configureTaskRunner"),
+            ("workbench.action.tasks.configureDefaultBuildTask", "configureDefaultBuildTask"),
+            ("git.checkout", "gitCheckout"),
+            ("git.branch", "gitBranch"),
+            ("git.deleteBranch", "gitDeleteBranch"),
+            ("git.createTag", "gitCreateTag"),
+            ("git.deleteTag", "gitDeleteTag"),
+            ("git.stash", "gitStash"),
+            ("git.stashIncludeUntracked", "gitStashIncludeUntracked"),
+            ("git.stashPop", "gitStashPop"),
+            ("git.stashApply", "gitStashApply"),
+            ("git.stashDrop", "gitStashDrop"),
+            ("git.toggleInlineBlame", "gitToggleInlineBlame"),
+            ("merge-conflict.accept.current", "mergeAcceptCurrent"),
+            ("merge-conflict.accept.incoming", "mergeAcceptIncoming"),
+            ("merge-conflict.accept.both", "mergeAcceptBoth"),
+            ("merge-conflict.accept.all-current", "mergeAcceptAllCurrent"),
+            ("merge-conflict.accept.all-incoming", "mergeAcceptAllIncoming"),
+            ("merge-conflict.next", "mergeNextConflict"),
+            ("merge-conflict.previous", "mergePrevConflict"),
+            ("merge-conflict.compare", "mergeCompare"),
+            ("merge.openMergeEditor", "openMergeEditor"),
+            ("mergeEditor.acceptMerge", "acceptMerge"),
+        ] {
+            self.register_queue_command(&mut store, cmd_id, json!({ key: true }));
+        }
+
         let register_layout_cmd = |store: &mut DisposableStore,
                                  cmd_id: &'static str,
                                  mutator: fn(&mut rustcode_workbench::layout::WorkbenchLayout),

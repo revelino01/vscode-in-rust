@@ -211,5 +211,9 @@
   {
     "key": "ctrl+shift+n",
     "command": "workbench.action.newWindow"
+  },
+  {
+    "key": "ctrl+shift+b",
+    "command": "workbench.action.tasks.build"
   }
 ]

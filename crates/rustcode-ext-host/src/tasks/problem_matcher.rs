@@ -104,6 +104,9 @@ struct CompiledMatcher {
     patterns: Vec<(ProblemPattern, Regex)>,
 }
 
+/// `(activeOnStart, beginsPattern, endsPattern)` for a background problem matcher.
+pub type CompiledBackgroundPatterns = (bool, Option<Regex>, Option<Regex>);
+
 #[derive(Clone, Default)]
 pub struct ProblemMatcherRegistry {
     matchers: Arc<RwLock<HashMap<String, ProblemMatcherContribution>>>,
@@ -315,10 +318,12 @@ impl ProblemMatcherRegistry {
             .filter(|s| !s.is_empty())
     }
 
+    /// Compile a matcher's `background` section into
+    /// `(activeOnStart, beginsPattern, endsPattern)`.
     pub fn compile_background(
         &self,
         contrib: &ProblemMatcherContribution,
-    ) -> Result<Option<(bool, Option<Regex>, Option<Regex>)>, String> {
+    ) -> Result<Option<CompiledBackgroundPatterns>, String> {
         let resolved = self.resolve_contribution_inline(contrib)?;
         let Some(bg) = resolved.background else {
             return Ok(None);

@@ -239,8 +239,10 @@ pub enum ProblemMatcherEntry {
 #[serde(untagged)]
 pub enum ProblemMatcherField {
     Single(String),
-    Inline(Box<ProblemMatcherContribution>),
+    // `Multiple` must be tried before `Inline`: serde can deserialize a struct from a JSON
+    // array positionally, which would turn `["$gcc", "$tsc"]` into one bogus inline matcher.
     Multiple(Vec<ProblemMatcherEntry>),
+    Inline(Box<ProblemMatcherContribution>),
 }
 
 impl ProblemMatcherField {

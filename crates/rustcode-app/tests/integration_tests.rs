@@ -191,9 +191,9 @@ fn test_end_to_end_gpui_presentation_layer() {
             bounds,
         );
     }
-    // Filtered results should contain toggleSidebar
+    // Filtered results should rank toggleSidebar first (other commands may fuzzy-match too)
     let palette = window.view.command_palette.as_ref().unwrap();
-    assert_eq!(palette.model.results().len(), 1);
+    assert!(!palette.model.results().is_empty());
     assert_eq!(
         palette.model.selected_item().unwrap().command_id,
         "workbench.action.toggleSidebar"
@@ -3384,7 +3384,12 @@ fn test_phase11_m2_tasks_git_blame_timeline_and_merge_editor_end_to_end() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert_eq!(window.view.problems_panel.total_errors(), 1);
-    assert!(window.view.output_panel.channels.contains_key("task:tsc-build"));
+    assert!(window
+        .view
+        .output_panel
+        .channels
+        .iter()
+        .any(|c| c.id == "task:tsc-build"));
 
     // Part B + C: Real git repo with history, blame, timeline, and conflict resolution
     if Command::new("git").arg("--version").output().is_err() {

@@ -9,12 +9,20 @@ use crate::extensions_view::{
 };
 use crate::hierarchy::{HierarchyAction, HierarchyMode};
 use crate::layout::LayoutHandle;
+use crate::merge_editor::{
+    resolve_all_conflicts_in_text, resolve_conflict_in_text, ConflictResolution,
+    MergeEditorAction, MergeEditorModel, MergeEditorView,
+};
 use crate::notifications::{NotificationUiAction, PromptUiAction};
 use crate::output_panel::OutputAction;
 use crate::quickinput::{CommandPalette, CommandPaletteView, PaletteItem};
 use crate::refactor_preview::{RefactorPreviewAction, WorkspaceEditUndoStack};
 use crate::scm::ScmAction;
 use crate::search::{SearchAction, SearchInputFocus, WorkspaceReplaceResult};
+use crate::tasks::{
+    default_tasks_json_template, load_tasks_json, TaskOutputEvent, TaskRevealKind, TaskRunner,
+    TaskVariableContext,
+};
 use crate::terminal_panel::TerminalAction;
 use crate::testing::TestingAction;
 use crate::titlebar::TitleBarAction;
@@ -23,10 +31,10 @@ use parking_lot::Mutex;
 use rustcode_base::context_key::ContextKeyService;
 use rustcode_base::disposable::DisposableStore;
 use rustcode_editor::{
-    CompletionItem, CompletionItemKind as EditorCompletionKind, EditorAction, EditorCodeLens,
-    EditorDocumentLink, EditorInlayHint, LspHoverInfo, PeekKind, PeekLocationItem, Position,
-    Range, RangeEdit, SemanticTokenSpan, SignatureEntry, SignatureParamInfo, TextDocument,
-    WordWrapMode,
+    parse_merge_conflicts, CompletionItem, CompletionItemKind as EditorCompletionKind,
+    EditorAction, EditorCodeLens, EditorDocumentLink, EditorInlayHint, LspHoverInfo, PeekKind,
+    PeekLocationItem, Position, Range, RangeEdit, SemanticTokenSpan, SignatureEntry,
+    SignatureParamInfo, TextDocument, WordWrapMode,
 };
 use rustcode_ext_host::manifest::{
     CustomEditorContribution, JsonValidationRegistry, ViewContribution,
@@ -60,6 +68,7 @@ use rustcode_protocols::dap::{
     DapClient, DapError, DapMessage, InitializeRequestArguments, LaunchRequestKind,
     LaunchVariableContext, Scope, StackFrame, StoppedEventBody, Thread, Variable,
 };
+use rustcode_protocols::git::{format_relative_time_now, BlameLine};
 use rustcode_protocols::lsp::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, CodeAction,
     CodeActionContext, CodeLens, CompletionItemKind as LspCompletionKind, DecodedSemanticToken,
@@ -217,9 +226,45 @@ pub struct WorkbenchWindow {
     last_hover_request: Option<(String, Position)>,
     synced_debug_console_len: usize,
     last_synced_color_theme: Option<String>,
+    pub task_runner: TaskRunner,
+    pending_local_prompt: Option<PendingLocalPrompt>,
+    blame_cache: HashMap<PathBuf, CachedFileBlame>,
+    last_blame_cursor_line: Option<(String, usize)>,
+    last_timeline_file: Option<PathBuf>,
+    last_git_head_oid: Option<String>,
+    pub inline_blame_enabled: bool,
+    inline_blame_override: Option<bool>,
+    pub blame_statusbar_enabled: bool,
     pub pending_new_window_request: bool,
     pub pending_window_close_request: bool,
     pub pending_ext_host_restart_request: bool,
+}
+
+#[derive(Debug, Clone)]
+enum PendingLocalPrompt {
+    TaskRunPick,
+    TaskBuildPick,
+    TaskTestPick,
+    TaskTerminatePick,
+    TaskRestartPick,
+    GitCheckoutPick,
+    GitCreateBranchInput,
+    GitDeleteBranchPick,
+    GitCreateTagNameInput,
+    GitCreateTagMessageInput { tag_name: String },
+    GitDeleteTagPick,
+    GitStashMessageInput { include_untracked: bool },
+    GitStashPopPick,
+    GitStashApplyPick,
+    GitStashDropPick,
+}
+
+#[derive(Debug, Clone)]
+struct CachedFileBlame {
+    head_oid: String,
+    doc_version: u64,
+    lines: HashMap<usize, BlameLine>,
+    formatted: HashMap<usize, String>,
 }
 
 impl Default for WorkbenchWindow {
@@ -299,6 +344,15 @@ impl WorkbenchWindow {
             last_hover_request: None,
             synced_debug_console_len: 0,
             last_synced_color_theme: initial_theme,
+            task_runner: TaskRunner::default(),
+            pending_local_prompt: None,
+            blame_cache: HashMap::new(),
+            last_blame_cursor_line: None,
+            last_timeline_file: None,
+            last_git_head_oid: None,
+            inline_blame_enabled: false,
+            inline_blame_override: None,
+            blame_statusbar_enabled: true,
             pending_new_window_request: false,
             pending_window_close_request: false,
             pending_ext_host_restart_request: false,
@@ -521,6 +575,21 @@ impl WorkbenchWindow {
         self.view.terminal_panel.default_shell = self
             .config
             .get_for_resource::<String>(shell_setting_key, active_path.as_deref());
+        self.task_runner.configured_shell = self.view.terminal_panel.default_shell.clone();
+
+        let blame_setting = self
+            .config
+            .get_for_resource::<bool>("git.blame.editorDecoration.enabled", active_path.as_deref())
+            .unwrap_or(false);
+        self.inline_blame_enabled = self.inline_blame_override.unwrap_or(blame_setting);
+        self.blame_statusbar_enabled = self
+            .config
+            .get_for_resource::<bool>("git.blame.statusBarItem.enabled", active_path.as_deref())
+            .unwrap_or(true);
+        let inline_enabled = self.inline_blame_enabled;
+        self.view.editor_area.for_each_editor_mut(|_, ed| {
+            ed.set_inline_blame_enabled(inline_enabled);
+        });
     }
 
     pub fn open_settings(&mut self) {
@@ -1906,6 +1975,7 @@ impl WorkbenchWindow {
     }
 
     pub fn sync_all(&mut self) {
+        self.poll_tasks();
         self.drain_pending_command_effects();
         self.drain_pending_lsp_results();
         self.drain_pending_dap_events();
@@ -1913,6 +1983,7 @@ impl WorkbenchWindow {
         self.sync_focus_context_keys();
         self.sync_configuration();
         self.wire_clipboard_on_open_editors();
+        self.sync_git_blame_and_timeline();
     }
 
     pub fn poll_runtime_events(&mut self) {
@@ -1987,10 +2058,14 @@ impl WorkbenchWindow {
     }
 
     pub fn sync_diagnostics(&mut self) {
-        let Some(bridge) = self.language_bridge.clone() else {
-            return;
-        };
-        let all_diags = bridge.get_all_diagnostics();
+        let mut all_diags: HashMap<String, Vec<LspDiagnostic>> = self
+            .language_bridge
+            .as_ref()
+            .map(|b| b.get_all_diagnostics())
+            .unwrap_or_default();
+        for (uri, task_diags) in self.task_runner.diagnostics.get_all_diagnostics_with_owners() {
+            all_diags.entry(uri).or_default().extend(task_diags);
+        }
         let prev_uris: Vec<String> = self.synced_diagnostics.keys().cloned().collect();
         for uri in prev_uris {
             if !all_diags.contains_key(&uri) {
@@ -2133,8 +2208,11 @@ impl WorkbenchWindow {
         let _ = self.view.open_workspace_git(&root_buf);
         let _ = self.view.debug_sidebar.load_launch_json(&root_buf);
         let _ = self.storage_backend.add_recent_workspace(&root_buf);
+        self.load_workspace_tasks();
+        self.invalidate_git_caches();
         self.sync_configuration();
         self.sync_focus_context_keys();
+        self.sync_git_blame_and_timeline();
     }
 
     pub fn open_path(&mut self, path: &Path, is_preview: bool) -> bool {
@@ -2519,6 +2597,9 @@ impl WorkbenchWindow {
             ScmAction::Commit { message } => {
                 self.view.scm_view.commit_with_message(message)?;
             }
+            ScmAction::OpenMergeEditor(path) => {
+                self.open_merge_editor_for_path(path);
+            }
             ScmAction::OpenDiff {
                 path,
                 title,
@@ -2538,6 +2619,8 @@ impl WorkbenchWindow {
         }
         self.view.scm_view.last_action = None;
         self.view.sync_scm_status_bar();
+        self.invalidate_git_caches();
+        self.sync_git_blame_and_timeline();
         Ok(())
     }
 
@@ -4390,7 +4473,16 @@ impl WorkbenchWindow {
                     self.navigate_to_definition_locations(&[loc]);
                 }
                 EditorAction::ExecuteCodeLens { command, arguments } => {
-                    if let Some(bridge) = &self.language_bridge {
+                    if command.starts_with("merge-conflict.")
+                        || command.starts_with("merge.")
+                        || command.starts_with("mergeEditor.")
+                    {
+                        let conflict_id = arguments
+                            .first()
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize);
+                        self.handle_merge_command(&command, conflict_id);
+                    } else if let Some(bridge) = &self.language_bridge {
                         if bridge.is_js_command(&command) {
                             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                                 let b = Arc::clone(bridge);
@@ -4771,7 +4863,16 @@ impl WorkbenchWindow {
                 }
             }
             WorkbenchAction::PromptAction(act) => {
-                if let Some(bridge) = &self.language_bridge {
+                let is_local = match &act {
+                    PromptUiAction::SubmitQuickPick { id, .. }
+                    | PromptUiAction::SelectQuickPickItem { id, .. }
+                    | PromptUiAction::SubmitInputBox { id, .. }
+                    | PromptUiAction::ValidateInput { id, .. }
+                    | PromptUiAction::Cancel { id } => id.starts_with("local:"),
+                };
+                if is_local {
+                    self.handle_local_prompt_action(act);
+                } else if let Some(bridge) = &self.language_bridge {
                     match act {
                         PromptUiAction::SubmitQuickPick { id, value } => {
                             let _ = bridge.window_manager.respond_prompt(&id, Some(value));
@@ -4898,6 +4999,9 @@ impl WorkbenchWindow {
                     self.view.editor_area.rename_tab(&from, &to);
                     self.sync_focus_context_keys();
                 }
+                ExplorerAction::SelectTimelineCommit { file_path, commit } => {
+                    self.open_timeline_commit_diff(&file_path, &commit);
+                }
                 ExplorerAction::OpenFile(_)
                 | ExplorerAction::ToggleDir(_)
                 | ExplorerAction::CreateFile(_)
@@ -4905,6 +5009,11 @@ impl WorkbenchWindow {
                 | ExplorerAction::Renamed { .. }
                 | ExplorerAction::Deleted(_) => {}
             },
+            WorkbenchAction::MergeEditor(act) => {
+                if let MergeEditorAction::CompleteMerge { .. } = act {
+                    self.complete_active_merge_editor();
+                }
+            }
             WorkbenchAction::HierarchyAction(act) => match act {
                 HierarchyAction::NavigateTo { uri, range } => {
                     let loc = LspLocation {
@@ -5799,12 +5908,78 @@ impl WorkbenchWindow {
                     self.sync_configuration();
                 }
             }
+            "workbench.action.tasks.runTask"
+            | "workbench.action.tasks.build"
+            | "workbench.action.tasks.test"
+            | "workbench.action.tasks.terminate"
+            | "workbench.action.tasks.restartTask"
+            | "workbench.action.tasks.reRunTask"
+            | "workbench.action.tasks.configureTaskRunner"
+            | "workbench.action.tasks.configureDefaultBuildTask" => {
+                self.handle_task_command(command_id);
+            }
+            "git.checkout"
+            | "git.branch"
+            | "git.deleteBranch"
+            | "git.createTag"
+            | "git.deleteTag"
+            | "git.stash"
+            | "git.stashIncludeUntracked"
+            | "git.stashPop"
+            | "git.stashApply"
+            | "git.stashDrop"
+            | "git.toggleInlineBlame" => {
+                self.handle_git_command(command_id);
+            }
+            "merge-conflict.accept.current"
+            | "merge-conflict.accept.incoming"
+            | "merge-conflict.accept.both"
+            | "merge-conflict.accept.all-current"
+            | "merge-conflict.accept.all-incoming"
+            | "merge-conflict.next"
+            | "merge-conflict.previous"
+            | "merge-conflict.compare"
+            | "merge.openMergeEditor"
+            | "mergeEditor.acceptMerge" => {
+                self.handle_merge_command(command_id, None);
+            }
             _ => {}
         }
     }
 
     fn format_command_palette_label(cmd_id: &str) -> String {
         match cmd_id {
+            "workbench.action.tasks.runTask" => "Tasks: Run Task".to_string(),
+            "workbench.action.tasks.build" => "Tasks: Run Build Task".to_string(),
+            "workbench.action.tasks.test" => "Tasks: Run Test Task".to_string(),
+            "workbench.action.tasks.terminate" => "Tasks: Terminate Task".to_string(),
+            "workbench.action.tasks.restartTask" => "Tasks: Restart Running Task".to_string(),
+            "workbench.action.tasks.reRunTask" => "Tasks: Rerun Last Task".to_string(),
+            "workbench.action.tasks.configureTaskRunner" => "Tasks: Configure Task".to_string(),
+            "workbench.action.tasks.configureDefaultBuildTask" => {
+                "Tasks: Configure Default Build Task".to_string()
+            }
+            "git.checkout" => "Git: Checkout to...".to_string(),
+            "git.branch" => "Git: Create Branch...".to_string(),
+            "git.deleteBranch" => "Git: Delete Branch...".to_string(),
+            "git.createTag" => "Git: Create Tag".to_string(),
+            "git.deleteTag" => "Git: Delete Tag".to_string(),
+            "git.stash" => "Git: Stash".to_string(),
+            "git.stashIncludeUntracked" => "Git: Stash (Include Untracked)".to_string(),
+            "git.stashPop" => "Git: Pop Stash...".to_string(),
+            "git.stashApply" => "Git: Apply Stash...".to_string(),
+            "git.stashDrop" => "Git: Drop Stash...".to_string(),
+            "git.toggleInlineBlame" => "Git: Toggle Current Line Blame".to_string(),
+            "merge-conflict.accept.current" => "Merge Conflict: Accept Current".to_string(),
+            "merge-conflict.accept.incoming" => "Merge Conflict: Accept Incoming".to_string(),
+            "merge-conflict.accept.both" => "Merge Conflict: Accept Both".to_string(),
+            "merge-conflict.accept.all-current" => "Merge Conflict: Accept All Current".to_string(),
+            "merge-conflict.accept.all-incoming" => "Merge Conflict: Accept All Incoming".to_string(),
+            "merge-conflict.next" => "Merge Conflict: Next Conflict".to_string(),
+            "merge-conflict.previous" => "Merge Conflict: Previous Conflict".to_string(),
+            "merge-conflict.compare" => "Merge Conflict: Compare Current Conflict".to_string(),
+            "merge.openMergeEditor" => "Merge: Open Merge Editor".to_string(),
+            "mergeEditor.acceptMerge" => "Merge Editor: Complete Merge".to_string(),
             "workbench.view.extensions" => "View: Show Extensions".to_string(),
             "workbench.extensions.action.showInstalledExtensions" => {
                 "Extensions: Show Installed".to_string()
@@ -6270,6 +6445,1119 @@ impl WorkbenchWindow {
     pub fn preview_workspace_edit(&mut self, title: impl Into<String>, edit: WorkspaceEdit) {
         self.view.refactor_preview.open(title, edit);
     }
+
+    pub fn load_workspace_tasks(&mut self) {
+        let root = self
+            .view
+            .workspace
+            .folders
+            .first()
+            .map(|f| f.path.clone());
+        let Some(root_path) = root else {
+            self.task_runner.config = None;
+            self.task_runner.workspace_root = None;
+            return;
+        };
+        let tasks_file = root_path.join(".vscode").join("tasks.json");
+        self.task_runner.workspace_root = Some(root_path.clone());
+        if tasks_file.exists() {
+            match load_tasks_json(&root_path) {
+                Ok(cfg) => self.task_runner.set_tasks_config(cfg, Some(root_path)),
+                Err(err) => {
+                    self.task_runner.config = None;
+                    self.view.output_panel.ensure_channel("workbench.tasks", "Tasks");
+                    self.view
+                        .output_panel
+                        .append("workbench.tasks", &format!("Failed to parse tasks.json: {err}\n"));
+                }
+            }
+        } else {
+            self.task_runner.config = None;
+        }
+    }
+
+    pub fn build_task_variable_context(&self) -> TaskVariableContext {
+        let workspace_folder = self
+            .view
+            .workspace
+            .folders
+            .first()
+            .map(|f| f.path.clone())
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+
+        let active_tab_uri = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone());
+
+        let active_file = active_tab_uri
+            .as_deref()
+            .filter(|u| !u.starts_with("diff://") && !u.starts_with("merge://") && !u.starts_with("timeline://") && !u.starts_with("merge-compare://"))
+            .map(rustcode_platform::file_uri_to_path);
+
+        let (line_number, selected_text) = if let Some(ed) = self.view.editor_area.active_editor() {
+            let sel = ed.cursor_state.primary();
+            let ln = sel.active.line + 1;
+            let text = if !sel.is_empty() {
+                let start = sel.start();
+                let end = sel.end();
+                let buf = ed.buffer.read();
+                let s_off = buf.position_to_offset(start.line, start.column);
+                let e_off = buf.position_to_offset(end.line, end.column);
+                Some(buf.get_range(s_off, e_off))
+            } else {
+                None
+            };
+            (Some(ln), text)
+        } else {
+            (None, None)
+        };
+
+        TaskVariableContext {
+            workspace_folder,
+            active_file,
+            line_number,
+            selected_text,
+            cwd: None,
+            env_overrides: std::collections::HashMap::new(),
+            config: Some(self.config.clone()),
+        }
+    }
+
+    pub fn poll_tasks(&mut self) {
+        self.task_runner.poll();
+        let events = self.task_runner.take_pending_events();
+        for ev in events {
+            match ev {
+                TaskOutputEvent::TaskStarted {
+                    channel_id,
+                    channel_name,
+                    clear,
+                    reveal,
+                    focus,
+                    echo_line,
+                    ..
+                } => {
+                    self.view.output_panel.ensure_channel(&channel_id, &channel_name);
+                    if clear {
+                        self.view.output_panel.clear_channel(&channel_id);
+                    }
+                    if let Some(line) = echo_line {
+                        self.view.output_panel.append(&channel_id, &line);
+                    }
+                    if reveal == TaskRevealKind::Always {
+                        self.view.layout.mutate(|l| {
+                            l.panel_visible = true;
+                            l.set_panel_tab("output");
+                        });
+                        self.view.output_panel.select_channel(&channel_id);
+                        if focus {
+                            self.view.focused_region = FocusedRegion::Panel;
+                        }
+                    }
+                }
+                TaskOutputEvent::OutputChunk {
+                    channel_id, text, ..
+                } => {
+                    self.view.output_panel.append(&channel_id, &text);
+                }
+                TaskOutputEvent::TaskEnded {
+                    channel_id,
+                    label,
+                    status,
+                    exit_code,
+                    ..
+                } => {
+                    let msg = match exit_code {
+                        Some(code) => format!("\n * Task '{label}' finished ({status:?}, exit code {code})\n"),
+                        None => format!("\n * Task '{label}' finished ({status:?})\n"),
+                    };
+                    self.view.output_panel.append(&channel_id, &msg);
+                }
+            }
+        }
+        self.view
+            .status_bar
+            .model
+            .set_running_tasks(self.task_runner.running_task_count());
+        if self.task_runner.take_diagnostics_dirty() {
+            self.sync_diagnostics();
+        }
+    }
+
+    fn run_task_by_label(&mut self, label: &str) {
+        let ctx = self.build_task_variable_context();
+        if let Err(err) = self.task_runner.start_task(label, &ctx) {
+            self.view.output_panel.ensure_channel("workbench.tasks", "Tasks");
+            self.view
+                .output_panel
+                .append("workbench.tasks", &format!("Failed to start task '{label}': {err}\n"));
+        }
+        self.poll_tasks();
+    }
+
+    fn handle_task_command(&mut self, command_id: &str) {
+        match command_id {
+            "workbench.action.tasks.runTask" => {
+                self.load_workspace_tasks();
+                let tasks = self.task_runner.list_tasks();
+                if tasks.is_empty() {
+                    self.handle_task_command("workbench.action.tasks.configureTaskRunner");
+                    return;
+                }
+                let items: Vec<serde_json::Value> = tasks
+                    .iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "label": t.label,
+                            "description": t.detail.as_deref().unwrap_or(t.command.as_deref().unwrap_or("")),
+                        })
+                    })
+                    .collect();
+                self.pending_local_prompt = Some(PendingLocalPrompt::TaskRunPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "tasks.run",
+                    Some("Tasks: Run Task".to_string()),
+                    Some("Select the task to run".to_string()),
+                    items,
+                );
+            }
+            "workbench.action.tasks.build" => {
+                self.load_workspace_tasks();
+                if let Some(label) = self
+                    .task_runner
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.default_build_task())
+                    .map(|t| t.label.clone())
+                {
+                    self.run_task_by_label(&label);
+                    return;
+                }
+                let builds = self
+                    .task_runner
+                    .config
+                    .as_ref()
+                    .map(|c| c.build_tasks().into_iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let candidates = if builds.is_empty() {
+                    self.task_runner.list_tasks()
+                } else {
+                    builds
+                };
+                if candidates.is_empty() {
+                    self.handle_task_command("workbench.action.tasks.configureDefaultBuildTask");
+                    return;
+                }
+                let items = candidates
+                    .iter()
+                    .map(|t| serde_json::json!({ "label": t.label, "description": t.detail.as_deref().unwrap_or("") }))
+                    .collect();
+                self.pending_local_prompt = Some(PendingLocalPrompt::TaskBuildPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "tasks.build",
+                    Some("Tasks: Run Build Task".to_string()),
+                    Some("Select build task".to_string()),
+                    items,
+                );
+            }
+            "workbench.action.tasks.test" => {
+                self.load_workspace_tasks();
+                if let Some(label) = self
+                    .task_runner
+                    .config
+                    .as_ref()
+                    .and_then(|c| c.default_test_task())
+                    .map(|t| t.label.clone())
+                {
+                    self.run_task_by_label(&label);
+                    return;
+                }
+                let tests = self
+                    .task_runner
+                    .config
+                    .as_ref()
+                    .map(|c| c.test_tasks().into_iter().cloned().collect::<Vec<_>>())
+                    .unwrap_or_default();
+                let candidates = if tests.is_empty() {
+                    self.task_runner.list_tasks()
+                } else {
+                    tests
+                };
+                if candidates.is_empty() {
+                    return;
+                }
+                let items = candidates
+                    .iter()
+                    .map(|t| serde_json::json!({ "label": t.label, "description": t.detail.as_deref().unwrap_or("") }))
+                    .collect();
+                self.pending_local_prompt = Some(PendingLocalPrompt::TaskTestPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "tasks.test",
+                    Some("Tasks: Run Test Task".to_string()),
+                    Some("Select test task".to_string()),
+                    items,
+                );
+            }
+            "workbench.action.tasks.terminate" => {
+                self.poll_tasks();
+                let active = self.task_runner.active_executions();
+                if active.len() == 1 {
+                    let _ = self.task_runner.terminate_execution(&active[0].exec_id);
+                    self.poll_tasks();
+                } else if !active.is_empty() {
+                    let items = active
+                        .iter()
+                        .map(|e| serde_json::json!({ "label": e.label, "description": e.exec_id, "execId": e.exec_id }))
+                        .collect();
+                    self.pending_local_prompt = Some(PendingLocalPrompt::TaskTerminatePick);
+                    self.view.prompt_overlay.open_local_quick_pick(
+                        "tasks.terminate",
+                        Some("Tasks: Terminate Task".to_string()),
+                        Some("Select a running task to terminate".to_string()),
+                        items,
+                    );
+                }
+            }
+            "workbench.action.tasks.restartTask" => {
+                self.poll_tasks();
+                let active = self.task_runner.active_executions();
+                if active.len() == 1 {
+                    let ctx = self.build_task_variable_context();
+                    let _ = self.task_runner.restart_execution(&active[0].exec_id, &ctx);
+                    self.poll_tasks();
+                } else if !active.is_empty() {
+                    let items = active
+                        .iter()
+                        .map(|e| serde_json::json!({ "label": e.label, "description": e.exec_id, "execId": e.exec_id }))
+                        .collect();
+                    self.pending_local_prompt = Some(PendingLocalPrompt::TaskRestartPick);
+                    self.view.prompt_overlay.open_local_quick_pick(
+                        "tasks.restart",
+                        Some("Tasks: Restart Running Task".to_string()),
+                        Some("Select a running task to restart".to_string()),
+                        items,
+                    );
+                } else {
+                    let ctx = self.build_task_variable_context();
+                    let _ = self.task_runner.rerun_last(&ctx);
+                    self.poll_tasks();
+                }
+            }
+            "workbench.action.tasks.reRunTask" => {
+                let ctx = self.build_task_variable_context();
+                let _ = self.task_runner.rerun_last(&ctx);
+                self.poll_tasks();
+            }
+            "workbench.action.tasks.configureTaskRunner"
+            | "workbench.action.tasks.configureDefaultBuildTask" => {
+                let default_build = command_id == "workbench.action.tasks.configureDefaultBuildTask";
+                let root = self
+                    .view
+                    .workspace
+                    .folders
+                    .first()
+                    .map(|f| f.path.clone())
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+                let vscode_dir = root.join(".vscode");
+                let _ = std::fs::create_dir_all(&vscode_dir);
+                let tasks_path = vscode_dir.join("tasks.json");
+                if !tasks_path.exists() {
+                    let _ = std::fs::write(&tasks_path, default_tasks_json_template(default_build));
+                }
+                self.load_workspace_tasks();
+                self.open_path(&tasks_path, false);
+            }
+            _ => {}
+        }
+    }
+
+    pub fn effective_inline_blame_enabled(&self) -> bool {
+        self.inline_blame_override.unwrap_or(self.inline_blame_enabled)
+    }
+
+    pub fn invalidate_git_caches(&mut self) {
+        self.blame_cache.clear();
+        self.last_blame_cursor_line = None;
+        self.last_timeline_file = None;
+    }
+
+    pub fn sync_git_blame_and_timeline(&mut self) {
+        let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
+            self.view.status_bar.model.set_git_blame(None, None);
+            self.view.explorer.set_timeline(None, Vec::new());
+            return;
+        };
+
+        let head_oid = format!(
+            "{}@{}",
+            self.view.scm_view.repo.current_branch.name,
+            self.view
+                .scm_view
+                .repo
+                .commits
+                .first()
+                .map(|c| c.hash.as_str())
+                .unwrap_or("")
+        );
+        if self.last_git_head_oid.as_deref() != Some(head_oid.as_str()) {
+            self.last_git_head_oid = Some(head_oid.clone());
+            self.invalidate_git_caches();
+        }
+
+        let active_uri = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
+            .filter(|u| self.view.editor_area.any_editor_for_uri(u).is_some());
+
+        let Some(uri) = active_uri else {
+            self.view.status_bar.model.set_git_blame(None, None);
+            if self.last_timeline_file.take().is_some() {
+                self.view.explorer.set_timeline(None, Vec::new());
+            }
+            return;
+        };
+
+        let file_path = rustcode_platform::file_uri_to_path(&uri);
+        let repo_root = self.view.scm_view.repo.root.clone();
+        let rel_path = rustcode_platform::path_strip_prefix(&file_path, &repo_root)
+            .unwrap_or_else(|| file_path.clone());
+
+        if self.last_timeline_file.as_ref() != Some(&file_path) {
+            self.last_timeline_file = Some(file_path.clone());
+            let commits = backend.file_history(&rel_path, 50).unwrap_or_default();
+            self.view
+                .explorer
+                .set_timeline(Some(file_path.clone()), commits);
+        }
+
+        let (cursor_line, doc_version) = if let Some(ed) = self.view.editor_area.active_editor() {
+            let line = ed.cursor_state.primary().active.line;
+            let ver = ed
+                .document
+                .as_ref()
+                .map(|d| d.read().version_id)
+                .unwrap_or_else(|| ed.undo_stack.past_len() as u64 ^ (ed.buffer.read().len() as u64));
+            (line, ver)
+        } else {
+            (0, 0)
+        };
+
+        let cache_miss = self
+            .blame_cache
+            .get(&file_path)
+            .is_none_or(|c| c.head_oid != head_oid || c.doc_version != doc_version);
+
+        if cache_miss {
+            let blame_lines = backend.blame(&rel_path).unwrap_or_default();
+            let mut lines_map = HashMap::new();
+            let mut formatted_map = HashMap::new();
+            for bl in blame_lines {
+                if bl.line == 0 {
+                    continue;
+                }
+                let text = if bl.is_uncommitted {
+                    "Not Committed Yet".to_string()
+                } else {
+                    let rel_t = format_relative_time_now(bl.author_time);
+                    if bl.summary.is_empty() {
+                        format!("{}, {}", bl.author, rel_t)
+                    } else {
+                        format!("{}, {} • {}", bl.author, rel_t, bl.summary)
+                    }
+                };
+                formatted_map.insert(bl.line - 1, text);
+                lines_map.insert(bl.line, bl);
+            }
+            self.blame_cache.insert(
+                file_path.clone(),
+                CachedFileBlame {
+                    head_oid,
+                    doc_version,
+                    lines: lines_map,
+                    formatted: formatted_map,
+                },
+            );
+            self.last_blame_cursor_line = None;
+        }
+
+        let inline_enabled = self.effective_inline_blame_enabled();
+        let formatted_annotations = self
+            .blame_cache
+            .get(&file_path)
+            .map(|c| c.formatted.clone())
+            .unwrap_or_default();
+        if let Some(ed) = self.view.editor_area.active_editor_mut() {
+            ed.set_inline_blame_enabled(inline_enabled);
+            if cache_miss {
+                ed.set_blame_annotations(formatted_annotations);
+            }
+        }
+
+        if self.last_blame_cursor_line.as_ref() != Some(&(uri.clone(), cursor_line)) || cache_miss
+        {
+            self.last_blame_cursor_line = Some((uri, cursor_line));
+            if self.blame_statusbar_enabled {
+                if let Some(cached) = self.blame_cache.get(&file_path) {
+                    if let Some(summary) = cached.formatted.get(&cursor_line) {
+                        let tooltip = cached.lines.get(&(cursor_line + 1)).map(|bl| {
+                            if bl.is_uncommitted {
+                                "Uncommitted changes".to_string()
+                            } else {
+                                format!(
+                                    "{} ({}) — {}",
+                                    bl.author,
+                                    &bl.commit_hash[..bl.commit_hash.len().min(8)],
+                                    bl.summary
+                                )
+                            }
+                        });
+                        self.view
+                            .status_bar
+                            .model
+                            .set_git_blame(Some(summary), tooltip.as_deref());
+                    } else {
+                        self.view.status_bar.model.set_git_blame(None, None);
+                    }
+                }
+            } else {
+                self.view.status_bar.model.set_git_blame(None, None);
+            }
+        }
+    }
+
+    fn open_timeline_commit_diff(
+        &mut self,
+        file_path: &Path,
+        commit: &rustcode_protocols::git::CommitInfo,
+    ) {
+        let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
+            return;
+        };
+        let repo_root = self.view.scm_view.repo.root.clone();
+        let rel = rustcode_platform::path_strip_prefix(file_path, &repo_root)
+            .unwrap_or_else(|| file_path.to_path_buf());
+        let parent_rev = format!("{}^", commit.hash);
+        let original = backend
+            .show_at_revision(&parent_rev, &rel)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let modified = backend
+            .show_at_revision(&commit.hash, &rel)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let short_hash = &commit.hash[..commit.hash.len().min(7)];
+        let name = file_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        let uri = format!(
+            "timeline://{}/{}",
+            short_hash,
+            rel.to_string_lossy().replace('\\', "/")
+        );
+        let title = format!("{} ({})", name, short_hash);
+        self.view
+            .editor_area
+            .open_diff(&uri, &title, &original, &modified);
+        self.view
+            .editor_area
+            .sync_breadcrumbs(Some(&self.view.workspace));
+        self.view.focused_region = FocusedRegion::Editor;
+        self.sync_focus_context_keys();
+    }
+
+    fn handle_git_command(&mut self, command_id: &str) {
+        if command_id == "git.toggleInlineBlame" {
+            self.inline_blame_override = Some(!self.effective_inline_blame_enabled());
+            self.sync_configuration();
+            self.sync_git_blame_and_timeline();
+            return;
+        }
+        let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
+            return;
+        };
+        match command_id {
+            "git.checkout" => {
+                let mut items = vec![serde_json::json!({
+                    "label": "$(add) Create new branch...",
+                    "description": "Create and checkout a new branch",
+                    "kind": "createBranch"
+                })];
+                if let Ok(branches) = backend.list_branches() {
+                    for b in branches {
+                        let mut desc = if b.is_remote {
+                            "remote branch".to_string()
+                        } else {
+                            "branch".to_string()
+                        };
+                        if b.is_current {
+                            desc.push_str(" • current");
+                        }
+                        if b.ahead > 0 || b.behind > 0 {
+                            desc.push_str(&format!(" • ↑{} ↓{}", b.ahead, b.behind));
+                        }
+                        items.push(serde_json::json!({
+                            "label": b.name,
+                            "description": desc,
+                            "target": b.name,
+                            "kind": "branch"
+                        }));
+                    }
+                }
+                if let Ok(tags) = backend.list_tags() {
+                    for t in tags {
+                        items.push(serde_json::json!({
+                            "label": t.name,
+                            "description": t.message.unwrap_or_else(|| "tag".to_string()),
+                            "target": t.name,
+                            "kind": "tag"
+                        }));
+                    }
+                }
+                self.pending_local_prompt = Some(PendingLocalPrompt::GitCheckoutPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "git.checkout",
+                    Some("Git: Checkout to...".to_string()),
+                    Some("Select a branch or tag to checkout".to_string()),
+                    items,
+                );
+            }
+            "git.branch" => {
+                self.pending_local_prompt = Some(PendingLocalPrompt::GitCreateBranchInput);
+                self.view.prompt_overlay.open_local_input_box(
+                    "git.createBranch",
+                    Some("Git: Create Branch".to_string()),
+                    Some("Branch name".to_string()),
+                    Some("feature/my-branch".to_string()),
+                    None,
+                );
+            }
+            "git.deleteBranch" => {
+                let branches = backend.list_branches().unwrap_or_default();
+                let items: Vec<serde_json::Value> = branches
+                    .into_iter()
+                    .filter(|b| !b.is_remote && !b.is_current)
+                    .map(|b| serde_json::json!({ "label": b.name, "description": "local branch" }))
+                    .collect();
+                if items.is_empty() {
+                    return;
+                }
+                self.pending_local_prompt = Some(PendingLocalPrompt::GitDeleteBranchPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "git.deleteBranch",
+                    Some("Git: Delete Branch".to_string()),
+                    Some("Select a branch to delete".to_string()),
+                    items,
+                );
+            }
+            "git.createTag" => {
+                self.pending_local_prompt = Some(PendingLocalPrompt::GitCreateTagNameInput);
+                self.view.prompt_overlay.open_local_input_box(
+                    "git.createTagName",
+                    Some("Git: Create Tag".to_string()),
+                    Some("Tag name".to_string()),
+                    Some("v1.0.0".to_string()),
+                    None,
+                );
+            }
+            "git.deleteTag" => {
+                let tags = backend.list_tags().unwrap_or_default();
+                let items: Vec<serde_json::Value> = tags
+                    .into_iter()
+                    .map(|t| serde_json::json!({ "label": t.name, "description": t.message.unwrap_or_default() }))
+                    .collect();
+                if items.is_empty() {
+                    return;
+                }
+                self.pending_local_prompt = Some(PendingLocalPrompt::GitDeleteTagPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "git.deleteTag",
+                    Some("Git: Delete Tag".to_string()),
+                    Some("Select a tag to delete".to_string()),
+                    items,
+                );
+            }
+            "git.stash" | "git.stashIncludeUntracked" => {
+                let include_untracked = command_id == "git.stashIncludeUntracked";
+                self.pending_local_prompt =
+                    Some(PendingLocalPrompt::GitStashMessageInput { include_untracked });
+                self.view.prompt_overlay.open_local_input_box(
+                    "git.stash",
+                    Some(if include_untracked {
+                        "Git: Stash (Include Untracked)".to_string()
+                    } else {
+                        "Git: Stash".to_string()
+                    }),
+                    Some("Optional stash message".to_string()),
+                    Some("WIP description (leave blank for default)".to_string()),
+                    None,
+                );
+            }
+            "git.stashPop" | "git.stashApply" | "git.stashDrop" => {
+                let stashes = backend.stash_list().unwrap_or_default();
+                if stashes.is_empty() {
+                    return;
+                }
+                let items: Vec<serde_json::Value> = stashes
+                    .into_iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "label": format!("stash@{{{}}}: {}", s.index, s.message),
+                            "description": s.branch.unwrap_or_default(),
+                            "stashIndex": s.index,
+                        })
+                    })
+                    .collect();
+                self.pending_local_prompt = Some(match command_id {
+                    "git.stashPop" => PendingLocalPrompt::GitStashPopPick,
+                    "git.stashApply" => PendingLocalPrompt::GitStashApplyPick,
+                    _ => PendingLocalPrompt::GitStashDropPick,
+                });
+                self.view.prompt_overlay.open_local_quick_pick(
+                    command_id,
+                    Some(match command_id {
+                        "git.stashPop" => "Git: Pop Stash".to_string(),
+                        "git.stashApply" => "Git: Apply Stash".to_string(),
+                        _ => "Git: Drop Stash".to_string(),
+                    }),
+                    Some("Select a stash entry".to_string()),
+                    items,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_local_prompt_action(&mut self, act: PromptUiAction) {
+        self.view.prompt_overlay.close_local_prompt();
+        match act {
+            PromptUiAction::Cancel { .. } => {
+                self.pending_local_prompt = None;
+            }
+            PromptUiAction::SubmitQuickPick { value, .. } => {
+                let state = self.pending_local_prompt.take();
+                match state {
+                    Some(PendingLocalPrompt::TaskRunPick)
+                    | Some(PendingLocalPrompt::TaskBuildPick)
+                    | Some(PendingLocalPrompt::TaskTestPick) => {
+                        if let Some(label) = value.get("label").and_then(|v| v.as_str()) {
+                            self.run_task_by_label(label);
+                        }
+                    }
+                    Some(PendingLocalPrompt::TaskTerminatePick) => {
+                        if let Some(eid) = value.get("execId").and_then(|v| v.as_str()) {
+                            let _ = self.task_runner.terminate_execution(eid);
+                            self.poll_tasks();
+                        }
+                    }
+                    Some(PendingLocalPrompt::TaskRestartPick) => {
+                        if let Some(eid) = value.get("execId").and_then(|v| v.as_str()) {
+                            let ctx = self.build_task_variable_context();
+                            let _ = self.task_runner.restart_execution(eid, &ctx);
+                            self.poll_tasks();
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitCheckoutPick) => {
+                        if value.get("kind").and_then(|v| v.as_str()) == Some("createBranch") {
+                            self.handle_git_command("git.branch");
+                        } else if let Some(target) = value
+                            .get("target")
+                            .or_else(|| value.get("label"))
+                            .and_then(|v| v.as_str())
+                        {
+                            if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned()
+                            {
+                                match backend.checkout(target) {
+                                    Ok(()) => self.after_git_ref_mutation(),
+                                    Err(err) => {
+                                        self.view.scm_view.status_message = Some(err.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitDeleteBranchPick) => {
+                        if let Some(name) = value.get("label").and_then(|v| v.as_str()) {
+                            if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned()
+                            {
+                                if let Err(err) = backend.delete_branch(name, false) {
+                                    self.view.scm_view.status_message = Some(err.to_string());
+                                } else {
+                                    self.after_git_ref_mutation();
+                                }
+                            }
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitDeleteTagPick) => {
+                        if let Some(name) = value.get("label").and_then(|v| v.as_str()) {
+                            if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned()
+                            {
+                                if let Err(err) = backend.delete_tag(name) {
+                                    self.view.scm_view.status_message = Some(err.to_string());
+                                } else {
+                                    self.after_git_ref_mutation();
+                                }
+                            }
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitStashPopPick)
+                    | Some(PendingLocalPrompt::GitStashApplyPick)
+                    | Some(PendingLocalPrompt::GitStashDropPick) => {
+                        let idx = value
+                            .get("stashIndex")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as usize;
+                        if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() {
+                            let res = match state {
+                                Some(PendingLocalPrompt::GitStashPopPick) => backend.stash_pop(idx),
+                                Some(PendingLocalPrompt::GitStashApplyPick) => {
+                                    backend.stash_apply(idx)
+                                }
+                                _ => backend.stash_drop(idx),
+                            };
+                            if let Err(err) = res {
+                                self.view.scm_view.status_message = Some(err.to_string());
+                            } else {
+                                self.after_git_ref_mutation();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PromptUiAction::SubmitInputBox { value, .. } => {
+                let state = self.pending_local_prompt.take();
+                let trimmed = value.trim();
+                match state {
+                    Some(PendingLocalPrompt::GitCreateBranchInput) => {
+                        if !trimmed.is_empty() {
+                            if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned()
+                            {
+                                if let Err(err) = backend.create_branch(trimmed, true) {
+                                    self.view.scm_view.status_message = Some(err.to_string());
+                                } else {
+                                    self.after_git_ref_mutation();
+                                }
+                            }
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitCreateTagNameInput) => {
+                        if !trimmed.is_empty() {
+                            self.pending_local_prompt =
+                                Some(PendingLocalPrompt::GitCreateTagMessageInput {
+                                    tag_name: trimmed.to_string(),
+                                });
+                            self.view.prompt_overlay.open_local_input_box(
+                                "git.createTagMsg",
+                                Some(format!("Tag '{}' Message", trimmed)),
+                                Some("Optional annotation message (leave empty for lightweight tag)".to_string()),
+                                Some("Release notes".to_string()),
+                                None,
+                            );
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitCreateTagMessageInput { tag_name }) => {
+                        if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() {
+                            let msg = (!trimmed.is_empty()).then_some(trimmed);
+                            if let Err(err) = backend.create_tag(&tag_name, msg) {
+                                self.view.scm_view.status_message = Some(err.to_string());
+                            } else {
+                                self.after_git_ref_mutation();
+                            }
+                        }
+                    }
+                    Some(PendingLocalPrompt::GitStashMessageInput { include_untracked }) => {
+                        if let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() {
+                            let msg = (!trimmed.is_empty()).then_some(trimmed);
+                            if let Err(err) = backend.stash_push(msg, include_untracked) {
+                                self.view.scm_view.status_message = Some(err.to_string());
+                            } else {
+                                self.after_git_ref_mutation();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            PromptUiAction::SelectQuickPickItem { .. } | PromptUiAction::ValidateInput { .. } => {}
+        }
+    }
+
+    fn after_git_ref_mutation(&mut self) {
+        let _ = self.view.refresh_scm();
+        self.view.sync_scm_status_bar();
+        self.invalidate_git_caches();
+        let active_paths: Vec<PathBuf> = self
+            .view
+            .editor_area
+            .editors
+            .keys()
+            .map(|u| rustcode_platform::file_uri_to_path(u))
+            .collect();
+        for p in active_paths {
+            let _ = self.refresh_open_file_from_disk(&p);
+        }
+        self.sync_git_blame_and_timeline();
+    }
+
+    pub fn open_merge_editor_for_path(&mut self, path: &Path) {
+        let repo_root = self.view.scm_view.repo.root.clone();
+        let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
+        let rel = rustcode_platform::path_strip_prefix(&cleaned, &repo_root).unwrap_or(cleaned);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+
+        let model = if let Some(backend) = self.view.scm_view.git_backend.as_ref() {
+            match MergeEditorModel::open_with_backend(backend.as_ref(), &repo_root, &rel_str) {
+                Ok(m) => m,
+                Err(_) => {
+                    let abs = repo_root.join(&rel);
+                    let txt = std::fs::read_to_string(&abs).unwrap_or_default();
+                    MergeEditorModel::from_conflict_text(abs, rel_str.clone(), &txt)
+                }
+            }
+        } else {
+            let abs = repo_root.join(&rel);
+            let txt = std::fs::read_to_string(&abs).unwrap_or_default();
+            MergeEditorModel::from_conflict_text(abs, rel_str.clone(), &txt)
+        };
+
+        let uri = format!("merge://{}", rel_str);
+        let file_name = rel
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("conflict");
+        let title = format!("{} (Merge)", file_name);
+        self.view
+            .editor_area
+            .open_merge_editor(&uri, &title, MergeEditorView::new(model));
+        self.view
+            .editor_area
+            .sync_breadcrumbs(Some(&self.view.workspace));
+        self.view.focused_region = FocusedRegion::Editor;
+        self.sync_focus_context_keys();
+    }
+
+    fn complete_active_merge_editor(&mut self) {
+        let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
+            return;
+        };
+        let result = if let Some(mv) = self.view.editor_area.active_merge_editor() {
+            mv.model.complete_merge(backend.as_ref()).map(|()| mv.model.file_path.clone())
+        } else {
+            return;
+        };
+        match result {
+            Ok(file_path) => {
+                self.after_git_ref_mutation();
+                let _ = self.refresh_open_file_from_disk(&file_path);
+            }
+            Err(err) => {
+                self.view.scm_view.status_message = Some(err.to_string());
+            }
+        }
+    }
+
+    pub fn handle_merge_command(&mut self, command_id: &str, conflict_arg: Option<usize>) {
+        match command_id {
+            "merge.openMergeEditor" => {
+                if let Some(tab) = self.view.editor_area.model.current_group_ref().active_tab() {
+                    let p = rustcode_platform::file_uri_to_path(&tab.uri);
+                    self.open_merge_editor_for_path(&p);
+                }
+                return;
+            }
+            "mergeEditor.acceptMerge" => {
+                self.complete_active_merge_editor();
+                return;
+            }
+            _ => {}
+        }
+
+        if let Some(mv) = self.view.editor_area.active_merge_editor_mut() {
+            let cid = conflict_arg.or(mv.model.active_conflict).unwrap_or(0);
+            match command_id {
+                "merge-conflict.accept.current" => {
+                    let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptCurrent);
+                }
+                "merge-conflict.accept.incoming" => {
+                    let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptIncoming);
+                }
+                "merge-conflict.accept.both" => {
+                    let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptBoth);
+                }
+                "merge-conflict.accept.all-current" => {
+                    mv.model.accept_all_current();
+                }
+                "merge-conflict.accept.all-incoming" => {
+                    mv.model.accept_all_incoming();
+                }
+                "merge-conflict.next" => {
+                    mv.model.next_unresolved();
+                }
+                "merge-conflict.previous" => {
+                    mv.model.previous_unresolved();
+                }
+                "merge-conflict.compare" => {
+                    mv.emit_compare_for_conflict(cid);
+                    if let Some(MergeEditorAction::CompareConflict {
+                        relative_path,
+                        current_label,
+                        incoming_label,
+                        current_text,
+                        incoming_text,
+                    }) = mv.take_last_action()
+                    {
+                        let uri = format!("merge-compare://{}", relative_path);
+                        let title = format!("{} ({} ↔ {})", relative_path, current_label, incoming_label);
+                        self.view
+                            .editor_area
+                            .open_diff(&uri, &title, &current_text, &incoming_text);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        let active_uri = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone());
+
+        let (text, cursor_line) = if let Some(ed) = self.view.editor_area.active_editor() {
+            (ed.text(), ed.cursor_state.primary().active.line)
+        } else {
+            return;
+        };
+
+        let parsed = parse_merge_conflicts(&text);
+        if parsed.regions.is_empty() {
+            return;
+        }
+
+        let target_idx = conflict_arg
+            .filter(|&i| i < parsed.regions.len())
+            .or_else(|| {
+                parsed
+                    .regions
+                    .iter()
+                    .find(|r| r.range.contains_line(cursor_line))
+                    .map(|r| r.id)
+            })
+            .unwrap_or(0);
+
+        match command_id {
+            "merge-conflict.next" => {
+                let next_region = parsed
+                    .regions
+                    .iter()
+                    .find(|r| r.header_line > cursor_line)
+                    .unwrap_or(&parsed.regions[0]);
+                let line = next_region.header_line;
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.cursor_state.clear_secondary_cursors();
+                    ed.cursor_state.set_primary(Position::new(line, 0));
+                    ed.ensure_line_visible(line);
+                }
+            }
+            "merge-conflict.previous" => {
+                let prev_region = parsed
+                    .regions
+                    .iter()
+                    .rev()
+                    .find(|r| r.header_line < cursor_line)
+                    .unwrap_or_else(|| parsed.regions.last().unwrap());
+                let line = prev_region.header_line;
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.cursor_state.clear_secondary_cursors();
+                    ed.cursor_state.set_primary(Position::new(line, 0));
+                    ed.ensure_line_visible(line);
+                }
+            }
+            "merge-conflict.compare" => {
+                let region = &parsed.regions[target_idx];
+                let cur_label = if region.current_label.is_empty() {
+                    "Current"
+                } else {
+                    region.current_label.as_str()
+                };
+                let inc_label = if region.incoming_label.is_empty() {
+                    "Incoming"
+                } else {
+                    region.incoming_label.as_str()
+                };
+                let diff_uri = format!(
+                    "merge-compare://{}#conflict-{}",
+                    active_uri.as_deref().unwrap_or("buffer"),
+                    region.id
+                );
+                let title = format!("{} ↔ {} (Conflict {})", cur_label, inc_label, region.id + 1);
+                self.view.editor_area.open_diff(
+                    &diff_uri,
+                    &title,
+                    &region.current_text,
+                    &region.incoming_text,
+                );
+                self.view.focused_region = FocusedRegion::Editor;
+            }
+            "merge-conflict.accept.current"
+            | "merge-conflict.accept.incoming"
+            | "merge-conflict.accept.both" => {
+                let res = match command_id {
+                    "merge-conflict.accept.current" => ConflictResolution::AcceptCurrent,
+                    "merge-conflict.accept.incoming" => ConflictResolution::AcceptIncoming,
+                    _ => ConflictResolution::AcceptBoth,
+                };
+                if let Some((updated, landing_line)) = resolve_conflict_in_text(&text, target_idx, &res) {
+                    if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                        replace_editor_buffer_text(ed, &updated);
+                        ed.cursor_state.set_primary(Position::new(landing_line, 0));
+                    }
+                    self.sync_document_lifecycle();
+                }
+            }
+            "merge-conflict.accept.all-current" | "merge-conflict.accept.all-incoming" => {
+                let res = if command_id == "merge-conflict.accept.all-current" {
+                    ConflictResolution::AcceptCurrent
+                } else {
+                    ConflictResolution::AcceptIncoming
+                };
+                if let Some(updated) = resolve_all_conflicts_in_text(&text, &res) {
+                    if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                        replace_editor_buffer_text(ed, &updated);
+                        ed.cursor_state.set_primary(Position::new(0, 0));
+                    }
+                    self.sync_document_lifecycle();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &str) -> bool {
+    let end_pos = {
+        let buf = ed.buffer.read();
+        let (l, c) = buf.offset_to_position(buf.len());
+        Position::new(l, c)
+    };
+    ed.apply_text_edits(&[RangeEdit {
+        range: Range::new(Position::new(0, 0), end_pos),
+        new_text: new_text.to_string(),
+    }])
 }
 
 #[cfg(test)]

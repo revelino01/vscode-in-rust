@@ -28,6 +28,7 @@ use crate::document::TextDocument;
 use crate::find_replace::{FindReplaceClickTarget, FindReplaceFocus, FindReplaceWidget};
 use crate::folding::FoldingModel;
 use crate::language_config::{LanguageConfiguration, LanguageConfigurationRegistry};
+use crate::merge::{parse_merge_conflicts, ConflictRegion};
 use crate::model::piece_table::{
     display_col_to_utf16_col, display_x_col_to_utf16_col, grapheme_display_width,
     str_display_width, utf16_col_to_byte_offset, utf16_col_to_display_col, PieceTable,
@@ -46,7 +47,7 @@ use rustcode_platform::render::{
     Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
@@ -477,6 +478,10 @@ pub struct EditorView {
     pub sticky_scroll_enabled: bool,
     pub sticky_scroll_max_lines: usize,
     pub bracket_color_config: BracketColorConfig,
+    pub inline_blame_enabled: bool,
+    pub blame_annotations: HashMap<usize, String>,
+    pub merge_conflicts: Vec<ConflictRegion>,
+    merge_code_lenses: Vec<EditorCodeLens>,
     language_id: Option<String>,
     clipboard_buffer: Arc<Mutex<String>>,
     clipboard_read: Option<ClipboardReadFn>,
@@ -502,7 +507,7 @@ impl EditorView {
             let buf = buffer.read();
             folding_model.compute_from_buffer(&buf, None);
         }
-        Self {
+        let mut view = Self {
             buffer,
             cursor_state: CursorState::new(),
             undo_stack: UndoRedoStack::new(),
@@ -545,6 +550,10 @@ impl EditorView {
             sticky_scroll_enabled: true,
             sticky_scroll_max_lines: 5,
             bracket_color_config: BracketColorConfig::default(),
+            inline_blame_enabled: false,
+            blame_annotations: HashMap::new(),
+            merge_conflicts: Vec::new(),
+            merge_code_lenses: Vec::new(),
             language_id: None,
             clipboard_buffer: Arc::new(Mutex::new(String::new())),
             clipboard_read: None,
@@ -561,7 +570,9 @@ impl EditorView {
             cursor_undo_snapshots: Vec::new(),
             cursor_redo_snapshots: Vec::new(),
             last_render_bounds: Mutex::new(None),
-        }
+        };
+        view.refresh_merge_conflicts();
+        view
     }
 
     pub fn toggle_breakpoint(&mut self, line: usize) -> bool {
@@ -1131,6 +1142,72 @@ impl EditorView {
         self.code_lenses = lenses;
     }
 
+    pub fn set_inline_blame_enabled(&mut self, enabled: bool) {
+        self.inline_blame_enabled = enabled;
+    }
+
+    pub fn set_blame_annotations(&mut self, annotations: HashMap<usize, String>) {
+        self.blame_annotations = annotations;
+    }
+
+    pub fn refresh_merge_conflicts(&mut self) {
+        let should_parse = !self.merge_conflicts.is_empty()
+            || !self.merge_code_lenses.is_empty()
+            || self.buffer.read().to_string().contains("<<<<<<<");
+        if !should_parse {
+            return;
+        }
+        let text = self.buffer.read().to_string();
+        let parsed = parse_merge_conflicts(&text);
+        self.set_merge_conflicts(parsed.regions);
+    }
+
+    pub fn set_merge_conflicts(&mut self, conflicts: Vec<ConflictRegion>) {
+        let mut lenses = Vec::with_capacity(conflicts.len() * 4);
+        for c in &conflicts {
+            let cid = serde_json::json!(c.id);
+            lenses.push(EditorCodeLens {
+                line: c.header_line,
+                title: "Accept Current Change".to_string(),
+                command: Some("merge-conflict.accept.current".to_string()),
+                arguments: vec![cid.clone()],
+            });
+            lenses.push(EditorCodeLens {
+                line: c.header_line,
+                title: "Accept Incoming Change".to_string(),
+                command: Some("merge-conflict.accept.incoming".to_string()),
+                arguments: vec![cid.clone()],
+            });
+            lenses.push(EditorCodeLens {
+                line: c.header_line,
+                title: "Accept Both Changes".to_string(),
+                command: Some("merge-conflict.accept.both".to_string()),
+                arguments: vec![cid.clone()],
+            });
+            lenses.push(EditorCodeLens {
+                line: c.header_line,
+                title: "Compare Changes".to_string(),
+                command: Some("merge-conflict.compare".to_string()),
+                arguments: vec![cid],
+            });
+        }
+        self.merge_conflicts = conflicts;
+        self.merge_code_lenses = lenses;
+    }
+
+    fn effective_code_lenses(&self) -> Vec<EditorCodeLens> {
+        if self.merge_code_lenses.is_empty() {
+            self.code_lenses.clone()
+        } else if self.code_lenses.is_empty() {
+            self.merge_code_lenses.clone()
+        } else {
+            let mut combined = Vec::with_capacity(self.code_lenses.len() + self.merge_code_lenses.len());
+            combined.extend(self.code_lenses.iter().cloned());
+            combined.extend(self.merge_code_lenses.iter().cloned());
+            combined
+        }
+    }
+
     pub fn set_document_links(&mut self, links: Vec<EditorDocumentLink>) {
         self.document_links = links;
     }
@@ -1435,6 +1512,7 @@ impl EditorView {
             };
             self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts);
             self.sync_highlighter_on_edit(Some(primary_before.line));
+            self.refresh_merge_conflicts();
             if let Some(doc) = &self.document {
                 doc.write().mark_edited();
             }
@@ -1567,6 +1645,7 @@ impl EditorView {
         }
 
         self.sync_highlighter_on_edit(Some(min_affected_line));
+        self.refresh_merge_conflicts();
         if let Some(doc) = &self.document {
             doc.write().mark_edited();
         }
@@ -2214,6 +2293,7 @@ impl EditorView {
             self.clamp_scroll_top();
 
             self.sync_highlighter_on_edit(None);
+            self.refresh_merge_conflicts();
             if let Some(doc) = &self.document {
                 doc.write().mark_edited();
             }
@@ -2302,6 +2382,7 @@ impl EditorView {
             self.clamp_scroll_top();
 
             self.sync_highlighter_on_edit(None);
+            self.refresh_merge_conflicts();
             if let Some(doc) = &self.document {
                 doc.write().mark_edited();
             }
@@ -2385,6 +2466,7 @@ impl EditorView {
         self.folding_model.unfold_containing(new_line);
 
         self.sync_highlighter_on_edit(None);
+        self.refresh_merge_conflicts();
         if let Some(doc) = &self.document {
             doc.write().mark_edited();
         }
@@ -2594,6 +2676,7 @@ impl EditorView {
         self.clamp_scroll_top();
 
         self.sync_highlighter_on_edit(None);
+        self.refresh_merge_conflicts();
         if let Some(doc) = &self.document {
             doc.write().mark_edited();
         }
@@ -4080,6 +4163,19 @@ impl View for EditorView {
                 );
             }
 
+            // Merge conflict region highlights (Current / Base / Incoming)
+            if !self.merge_conflicts.is_empty() {
+                if let Some(bg) = conflict_tint_for_line(&self.merge_conflicts, line_idx) {
+                    let hl_rect = Rect::from_xywh(
+                        bounds.min_x() + gutter_w,
+                        line_y,
+                        code_area_w,
+                        font.line_height,
+                    );
+                    scene.push_finite_quad(Quad::new(hl_rect).with_background(bg));
+                }
+            }
+
             // Bracket indent guides for this line
             if seg.is_first_segment && self.bracket_color_config.guides_enabled {
                 for g in bracket_guides.iter().filter(|g| g.line == line_idx) {
@@ -4423,12 +4519,15 @@ impl View for EditorView {
                 }
             }
 
-            // 5d2. Inline Inlay Hints, CodeLens badges, and Document Link underlines
+            // 5d2. Inline Inlay Hints, CodeLens badges, Document Link underlines, and Git Blame
             if seg.is_last_segment
                 && (!self.inlay_hints.is_empty()
                     || !self.code_lenses.is_empty()
-                    || !self.document_links.is_empty())
+                    || !self.merge_code_lenses.is_empty()
+                    || !self.document_links.is_empty()
+                    || (self.inline_blame_enabled && line_idx == primary_pos.line))
             {
+                let effective_lenses = self.effective_code_lenses();
                 render_inline_annotations(
                     line_idx,
                     &line_content,
@@ -4437,11 +4536,45 @@ impl View for EditorView {
                     scroll_left,
                     code_clip_rect,
                     &self.inlay_hints,
-                    &self.code_lenses,
+                    &effective_lenses,
                     &self.document_links,
                     font,
                     scene,
                 );
+
+                if self.inline_blame_enabled && line_idx == primary_pos.line {
+                    if let Some(blame_text) = self
+                        .blame_annotations
+                        .get(&line_idx)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let line_vis = utf16_col_to_display_col(&line_content, line_utf16_len);
+                        let mut bx =
+                            text_area_x + (line_vis as f32 - scroll_left + 3.0) * font.char_width;
+                        for lens in effective_lenses.iter().filter(|l| l.line == line_idx) {
+                            bx += font.text_width(&lens.title) + 16.0;
+                        }
+                        let bw = font.text_width(blame_text);
+                        let blame_rect = Rect::from_xywh(
+                            bx,
+                            line_y + 1.0,
+                            bw,
+                            (font.line_height - 2.0).max(4.0),
+                        );
+                        if blame_rect.max_x() >= code_clip_rect.min_x()
+                            && blame_rect.min_x() <= code_clip_rect.max_x()
+                            && blame_rect.is_finite_positive()
+                        {
+                            scene.push_finite_text(GlyphRun::new(
+                                blame_text.clone(),
+                                Point::new(bx, line_y + 1.0),
+                                blame_rect,
+                                Rgba::new(0.56, 0.59, 0.65, 0.65),
+                                font.font_size * 0.88,
+                            ));
+                        }
+                    }
+                }
             }
 
             // 5e. Cursors on this visual segment
@@ -5054,8 +5187,10 @@ impl View for EditorView {
                         && !mouse.modifiers.ctrl
                         && !mouse.modifiers.alt
                         && !mouse.modifiers.meta
-                        && self.code_lenses.iter().any(|l| l.line == target.line)
+                        && (self.code_lenses.iter().any(|l| l.line == target.line)
+                            || self.merge_code_lenses.iter().any(|l| l.line == target.line))
                     {
+                        let effective_lenses = self.effective_code_lenses();
                         let line_content = self
                             .buffer
                             .read()
@@ -5082,7 +5217,7 @@ impl View for EditorView {
                             line_y,
                             bounds.min_x() + gutter_w + 8.0,
                             self.scroll_left,
-                            &self.code_lenses,
+                            &effective_lenses,
                             &font,
                         ) {
                             if let Some(cmd) = &lens.command {
@@ -6657,6 +6792,33 @@ pub fn get_builtin_completions(
     }
 
     items
+}
+
+fn conflict_tint_for_line(conflicts: &[ConflictRegion], line_idx: usize) -> Option<Rgba> {
+    for c in conflicts {
+        if line_idx == c.header_line {
+            return Some(Rgba::new(0.14, 0.48, 0.36, 0.38));
+        }
+        if c.current_range.contains_line(line_idx) {
+            return Some(Rgba::new(0.14, 0.48, 0.36, 0.20));
+        }
+        if c.base_marker_line == Some(line_idx) {
+            return Some(Rgba::new(0.42, 0.36, 0.16, 0.32));
+        }
+        if c.base_range.is_some_and(|r| r.contains_line(line_idx)) {
+            return Some(Rgba::new(0.42, 0.36, 0.16, 0.16));
+        }
+        if line_idx == c.separator_line {
+            return Some(Rgba::new(0.35, 0.38, 0.44, 0.28));
+        }
+        if c.incoming_range.contains_line(line_idx) {
+            return Some(Rgba::new(0.18, 0.38, 0.65, 0.20));
+        }
+        if line_idx == c.end_marker_line {
+            return Some(Rgba::new(0.18, 0.38, 0.65, 0.38));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -10174,6 +10336,54 @@ mod tests {
         let mut big_scene = Scene::new();
         big_view.render(bounds, &theme, &font, &mut big_scene);
         assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+    }
+
+    #[test]
+    fn test_merge_conflict_decorations_codelens_and_inline_blame() {
+        let src = "fn main() {\n<<<<<<< HEAD\n    let a = 1;\n=======\n    let a = 2;\n>>>>>>> feat\n}\n";
+        let mut view = EditorView::from_str(src);
+        assert_eq!(view.merge_conflicts.len(), 1);
+        assert_eq!(view.merge_code_lenses.len(), 4);
+
+        let mut blame = HashMap::new();
+        blame.insert(2usize, "Alice, 5 minutes ago • Fix conflict".to_string());
+        view.set_blame_annotations(blame);
+        view.set_inline_blame_enabled(true);
+        view.cursor_state.set_primary(Position::new(2, 0));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == "Accept Current Change"));
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == "Accept Incoming Change"));
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.contains("Alice, 5 minutes ago")));
+
+        // Click first CodeLens ("Accept Current Change") on line 1
+        let text_area_x = bounds.min_x() + view.gutter_width(&font) + 8.0;
+        let line1_vis = view.buffer.read().get_line_content(1).unwrap().chars().count();
+        let lens_x = text_area_x + (line1_vis as f32 + 2.5) * font.char_width;
+        let line1_y = font.line_height * 1.5;
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(lens_x, line1_y), MouseButton::Left)),
+            bounds,
+        );
+        assert!(matches!(
+            view.take_last_action(),
+            Some(EditorAction::ExecuteCodeLens { command, .. })
+                if command == "merge-conflict.accept.current"
+        ));
     }
 }
 

@@ -7,6 +7,8 @@ use rustcode_platform::render::{
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_GIT_BRANCH_ID: &str = "workbench.status.gitBranch";
+pub const STATUS_GIT_BLAME_ID: &str = "workbench.status.gitBlame";
+pub const STATUS_TASKS_ID: &str = "workbench.status.tasks";
 pub const STATUS_PROBLEMS_ID: &str = "workbench.status.problems";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,13 +60,46 @@ impl StatusBar {
             self.set_item(StatusBarItem {
                 id: STATUS_GIT_BRANCH_ID.to_string(),
                 text: format!("$(git-branch) {}{}", name, suffix),
-                tooltip: Some(format!("Git Branch: {}", name)),
-                command: Some("workbench.view.scm".to_string()),
+                tooltip: Some(format!("Git Branch: {} (Click to Checkout)", name)),
+                command: Some("git.checkout".to_string()),
                 alignment: StatusBarAlignment::Left,
                 priority: 200,
             });
         } else {
             self.remove_item(STATUS_GIT_BRANCH_ID);
+        }
+    }
+
+    /// Updates or removes the built-in Git blame status bar item (`"workbench.status.gitBlame"`).
+    pub fn set_git_blame(&mut self, text: Option<&str>, tooltip: Option<&str>) {
+        if let Some(summary) = text.map(str::trim).filter(|s| !s.is_empty()) {
+            self.set_item(StatusBarItem {
+                id: STATUS_GIT_BLAME_ID.to_string(),
+                text: summary.to_string(),
+                tooltip: tooltip.map(str::to_string),
+                command: Some("git.toggleInlineBlame".to_string()),
+                alignment: StatusBarAlignment::Right,
+                priority: 150,
+            });
+        } else {
+            self.remove_item(STATUS_GIT_BLAME_ID);
+        }
+    }
+
+    /// Updates or removes the running tasks counter (`"workbench.status.tasks"`).
+    pub fn set_running_tasks(&mut self, count: usize) {
+        if count > 0 {
+            let suffix = if count == 1 { "task" } else { "tasks" };
+            self.set_item(StatusBarItem {
+                id: STATUS_TASKS_ID.to_string(),
+                text: format!("$(tools) {} {}", count, suffix),
+                tooltip: Some(format!("{} running {} (Click to terminate)", count, suffix)),
+                command: Some("workbench.action.tasks.terminate".to_string()),
+                alignment: StatusBarAlignment::Left,
+                priority: 180,
+            });
+        } else {
+            self.remove_item(STATUS_TASKS_ID);
         }
     }
 
@@ -272,7 +307,25 @@ mod tests {
         let item = bar.item(STATUS_GIT_BRANCH_ID).unwrap();
         assert_eq!(item.text, "$(git-branch) main");
         assert_eq!(item.alignment, StatusBarAlignment::Left);
-        assert_eq!(item.command.as_deref(), Some("workbench.view.scm"));
+        assert_eq!(item.command.as_deref(), Some("git.checkout"));
+
+        bar.set_git_blame(Some("Alice, 2 hours ago • Fix parser"), Some("Commit abc123"));
+        assert_eq!(
+            bar.item(STATUS_GIT_BLAME_ID).unwrap().text,
+            "Alice, 2 hours ago • Fix parser"
+        );
+        bar.set_git_blame(None, None);
+        assert!(bar.item(STATUS_GIT_BLAME_ID).is_none());
+
+        bar.set_running_tasks(2);
+        let tasks_item = bar.item(STATUS_TASKS_ID).unwrap();
+        assert_eq!(tasks_item.text, "$(tools) 2 tasks");
+        assert_eq!(
+            tasks_item.command.as_deref(),
+            Some("workbench.action.tasks.terminate")
+        );
+        bar.set_running_tasks(0);
+        assert!(bar.item(STATUS_TASKS_ID).is_none());
 
         bar.set_git_branch(Some("feature/m5"), true);
         assert_eq!(bar.item(STATUS_GIT_BRANCH_ID).unwrap().text, "$(git-branch) feature/m5*");

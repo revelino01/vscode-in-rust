@@ -86,9 +86,9 @@ pub use scm::{
 };
 pub use secrets::{ExtHostSecretManager, SecretChangeEvent, SecretChangeListener};
 pub use tasks::{
-    ExtHostTaskManager, ExtTaskEvent, ExtTaskExecutionState, ExtTaskProviderInfo,
-    ProblemMatcherContribution, ProblemMatcherRegistry, ProblemPattern, ProblemPatternSpec,
-    TaskEventListener,
+    BackgroundMatcher, BackgroundPatternSpec, ExtHostTaskManager, ExtTaskEvent,
+    ExtTaskExecutionState, ExtTaskProviderInfo, ProblemMatcherContribution, ProblemMatcherRegistry,
+    ProblemPattern, ProblemPatternSpec, TaskEventListener,
 };
 pub use terminal::{
     ExtHostTerminalManager, ExtTerminalEvent, ExtTerminalShellExecutionRecord,

@@ -12,7 +12,11 @@ pub use dap::{
     StackFrame, StoppedEventBody, Thread, Variable,
 };
 pub use git::{
-    BranchInfo, CommitInfo, GitStatusEntry, GitStatusKind, ScmRepository,
+    format_relative_time, format_relative_time_now, parse_for_each_ref_branches,
+    parse_git_blame_porcelain, parse_git_stash_list, parse_git_tags, BlameLine, BranchInfo,
+    CommitInfo, GitBackend, GitBranchEntry, GitCliBackend, GitError, GitStashEntry,
+    GitStatusEntry, GitStatusKind, GitStatusSnapshot, GitTagEntry, InMemoryGitBackend,
+    ScmRepository,
 };
 
 #[cfg(test)]

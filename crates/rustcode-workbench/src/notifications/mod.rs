@@ -757,12 +757,16 @@ impl PromptOverlay {
     }
 
     /// Synchronize with active prompts from `ExtHostWindowManager`.
-    /// Preserves local interactive typing/selection state when the current prompt ID remains active.
+    /// Preserves local interactive typing/selection state when the current prompt ID remains active,
+    /// and preserves active `"local:"` workbench prompts when no extension host prompt is active.
     pub fn sync_prompts(&self, active_prompts: &[ExtPromptState]) {
         let next = active_prompts.iter().find(|p| !p.resolved);
         let mut guard = self.active.write();
         match next {
             None => {
+                if guard.as_ref().is_some_and(|p| p.id.starts_with("local:")) {
+                    return;
+                }
                 *guard = None;
             }
             Some(ext) => {
@@ -771,6 +775,73 @@ impl PromptOverlay {
                     *guard = Some(ActivePromptUi::from_ext(ext));
                 }
             }
+        }
+    }
+
+    pub fn open_local_quick_pick(
+        &self,
+        local_id: &str,
+        title: Option<String>,
+        place_holder: Option<String>,
+        items: Vec<Value>,
+    ) {
+        let id = if local_id.starts_with("local:") {
+            local_id.to_string()
+        } else {
+            format!("local:{}", local_id)
+        };
+        let filtered_indices = (0..items.len()).collect();
+        let mut guard = self.active.write();
+        *guard = Some(ActivePromptUi {
+            id,
+            client_id: None,
+            kind: ActivePromptKind::QuickPick {
+                items,
+                filtered_indices,
+                selected_index: 0,
+                picked_indices: HashSet::new(),
+                can_pick_many: false,
+                filter_query: String::new(),
+                place_holder,
+                title,
+                has_on_did_select_item: false,
+            },
+        });
+    }
+
+    pub fn open_local_input_box(
+        &self,
+        local_id: &str,
+        title: Option<String>,
+        prompt: Option<String>,
+        place_holder: Option<String>,
+        value: Option<String>,
+    ) {
+        let id = if local_id.starts_with("local:") {
+            local_id.to_string()
+        } else {
+            format!("local:{}", local_id)
+        };
+        let mut guard = self.active.write();
+        *guard = Some(ActivePromptUi {
+            id,
+            client_id: None,
+            kind: ActivePromptKind::InputBox {
+                prompt,
+                place_holder,
+                input_text: value.unwrap_or_default(),
+                password: false,
+                title,
+                has_validate_input: false,
+                validation_message: None,
+            },
+        });
+    }
+
+    pub fn close_local_prompt(&self) {
+        let mut guard = self.active.write();
+        if guard.as_ref().is_some_and(|p| p.id.starts_with("local:")) {
+            *guard = None;
         }
     }
 
@@ -1112,7 +1183,12 @@ impl View for PromptOverlay {
                     }
                     if let Some(item) = items.get(item_idx) {
                         let label = quick_pick_item_label(item);
-                        let text = if *can_pick_many {
+                        let desc = item
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let mut text = if *can_pick_many {
                             let mark = if picked_indices.contains(&item_idx) {
                                 "[x] "
                             } else {
@@ -1122,6 +1198,10 @@ impl View for PromptOverlay {
                         } else {
                             label
                         };
+                        if let Some(d) = desc {
+                            text.push_str("  —  ");
+                            text.push_str(d);
+                        }
                         let tx = (row_rect.min_x() + 8.0).min(row_rect.max_x());
                         let ty = row_rect.min_y()
                             + ((row_rect.height() - font.line_height) * 0.5).max(0.0);

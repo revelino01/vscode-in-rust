@@ -5,11 +5,12 @@ use crate::context_menu::{ContextMenuRegistry, MenuLocation, WorkbenchContextMen
 use crate::debug::{
     DebugConsoleView, DebugSidebarView, DebugToolbarAction, DebugToolbarView, DebugViewAction,
 };
-use crate::editor_area::EditorAreaView;
+use crate::editor_area::{EditorAreaAction, EditorAreaView};
 use crate::explorer::{ExplorerAction, FileExplorerView};
 use crate::extensions_view::{ExtensionsSidebarView, ExtensionsViewAction};
 use crate::hierarchy::{HierarchyAction, HierarchyView};
 use crate::layout::{PanelPosition, SharedWorkbenchLayout};
+use crate::merge_editor::MergeEditorAction;
 use crate::notifications::{
     NotificationUiAction, NotificationsOverlay, PromptOverlay, PromptUiAction,
 };
@@ -89,6 +90,7 @@ pub enum WorkbenchAction {
     ExplorerAction(ExplorerAction),
     HierarchyAction(HierarchyAction),
     RefactorPreviewAction(RefactorPreviewAction),
+    MergeEditor(MergeEditorAction),
     SidebarToggled(bool),
     SecondarySidebarToggled(bool),
     PanelToggled(bool),
@@ -432,6 +434,28 @@ impl WorkbenchView {
                     self.last_action = Some(WorkbenchAction::ExplorerAction(other));
                 }
             }
+        }
+    }
+
+    fn process_editor_area_action(&mut self) {
+        if let Some(EditorAreaAction::MergeEditor(act)) = self.editor_area.last_action.take() {
+            if let MergeEditorAction::CompareConflict {
+                ref relative_path,
+                ref current_label,
+                ref incoming_label,
+                ref current_text,
+                ref incoming_text,
+            } = act
+            {
+                let uri = format!("merge-compare://{}", relative_path);
+                let title = format!(
+                    "{} ({} ↔ {})",
+                    relative_path, current_label, incoming_label
+                );
+                self.editor_area
+                    .open_diff(&uri, &title, current_text, incoming_text);
+            }
+            self.last_action = Some(WorkbenchAction::MergeEditor(act));
         }
     }
 
@@ -2505,6 +2529,7 @@ impl View for WorkbenchView {
                 } else if regions.editor_area.contains(mouse.position) {
                     self.focused_region = FocusedRegion::Editor;
                     let res = self.editor_area.handle_event(event, regions.editor_area);
+                    self.process_editor_area_action();
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     // Sync editor gutter breakpoint clicks to debug session
                     if let Some(tab) = self.editor_area.model.current_group_ref().active_tab() {
@@ -2547,6 +2572,7 @@ impl View for WorkbenchView {
                 match self.focused_region {
                     FocusedRegion::Editor => {
                         let res = self.editor_area.handle_event(event, regions.editor_area);
+                        self.process_editor_area_action();
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                         res
                     }

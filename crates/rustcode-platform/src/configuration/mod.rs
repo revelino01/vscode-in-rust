@@ -108,7 +108,15 @@ impl ConfigurationService {
                 }
             },
             "git": {
-                "enableSmartCommit": false
+                "enableSmartCommit": false,
+                "blame": {
+                    "editorDecoration": {
+                        "enabled": false
+                    },
+                    "statusBarItem": {
+                        "enabled": true
+                    }
+                }
             },
             "extensions": {
                 "autoUpdate": "true",

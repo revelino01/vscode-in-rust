@@ -22,6 +22,7 @@ pub enum ScmAction {
     StageAll,
     UnstageAll,
     DiscardChanges(PathBuf),
+    OpenMergeEditor(PathBuf),
     OpenDiff {
         path: PathBuf,
         title: String,
@@ -37,12 +38,14 @@ enum ScmClickTarget {
     UnstageAllButton,
     CommitInput,
     ToggleStaged,
+    ToggleMergeChanges,
     ToggleChanges,
     ToggleUntracked,
     StageItem(usize),
     UnstageItem(usize),
     StageUntrackedItem(usize),
     DiscardItem(usize),
+    RowMerge(usize),
     RowStaged(usize),
     RowChanges(usize),
     RowUntracked(usize),
@@ -54,6 +57,7 @@ pub struct ScmView {
     pub commit_message: String,
     pub commit_input_focused: bool,
     pub staged_collapsed: bool,
+    pub merge_collapsed: bool,
     pub changes_collapsed: bool,
     pub untracked_collapsed: bool,
     pub scroll_top: f32,
@@ -80,6 +84,7 @@ impl ScmView {
             commit_message: String::new(),
             commit_input_focused: false,
             staged_collapsed: false,
+            merge_collapsed: false,
             changes_collapsed: false,
             untracked_collapsed: false,
             scroll_top: 0.0,
@@ -411,8 +416,65 @@ impl View for ScmView {
 
         cur_y += 4.0;
 
-        // 5. Tree Section: STAGED CHANGES
+        // Partition changes into conflicted ("MERGE CHANGES") and regular changes ("CHANGES")
+        let merge_indices: Vec<usize> = self
+            .repo
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.status == GitStatusKind::Conflicted)
+            .map(|(i, _)| i)
+            .collect();
+        let regular_indices: Vec<usize> = self
+            .repo
+            .changes
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.status != GitStatusKind::Conflicted)
+            .map(|(i, _)| i)
+            .collect();
+
+        // 5a. Tree Section: MERGE CHANGES (when conflicted files exist)
         let section_h = 24.0;
+        if !merge_indices.is_empty() {
+            let merge_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
+            targets.push((merge_hdr_rect, ScmClickTarget::ToggleMergeChanges));
+            scene.push_quad(Quad::new(merge_hdr_rect).with_background(theme.panel_bg));
+            let arrow = if self.merge_collapsed { "▶" } else { "▼" };
+            let merge_title = format!("{} MERGE CHANGES ({})", arrow, merge_indices.len());
+            scene.push_text(GlyphRun::new(
+                merge_title,
+                Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
+                Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
+                theme.sidebar_header_fg,
+                font.font_size * 0.8,
+            ));
+            cur_y += section_h;
+
+            if !self.merge_collapsed {
+                for &idx in &merge_indices {
+                    let entry = &self.repo.changes[idx];
+                    let row_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), 22.0);
+                    targets.push((row_rect, ScmClickTarget::RowMerge(idx)));
+
+                    let btn_stage = Rect::from_xywh(bounds.max_x() - 24.0, cur_y + 2.0, 18.0, 18.0);
+                    targets.push((btn_stage, ScmClickTarget::StageItem(idx)));
+                    scene.push_text(GlyphRun::new(
+                        "+".to_string(),
+                        Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
+                        btn_stage,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.85,
+                    ));
+
+                    self.render_file_row(row_rect, entry, bounds, theme, font, scene);
+                    cur_y += 22.0;
+                }
+            }
+            cur_y += 6.0;
+        }
+
+        // 5b. Tree Section: STAGED CHANGES
         let staged_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         targets.push((staged_hdr_rect, ScmClickTarget::ToggleStaged));
 
@@ -457,7 +519,7 @@ impl View for ScmView {
 
         scene.push_quad(Quad::new(changes_hdr_rect).with_background(theme.panel_bg));
         let arrow = if self.changes_collapsed { "▶" } else { "▼" };
-        let changes_title = format!("{} CHANGES ({})", arrow, self.repo.changes.len());
+        let changes_title = format!("{} CHANGES ({})", arrow, regular_indices.len());
         scene.push_text(GlyphRun::new(
             changes_title,
             Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
@@ -468,7 +530,8 @@ impl View for ScmView {
         cur_y += section_h;
 
         if !self.changes_collapsed {
-            for (idx, entry) in self.repo.changes.iter().enumerate() {
+            for &idx in &regular_indices {
+                let entry = &self.repo.changes[idx];
                 let row_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), 22.0);
                 targets.push((row_rect, ScmClickTarget::RowChanges(idx)));
 
@@ -577,6 +640,10 @@ impl View for ScmView {
                                 self.staged_collapsed = !self.staged_collapsed;
                                 return EventResult::Consumed;
                             }
+                            ScmClickTarget::ToggleMergeChanges => {
+                                self.merge_collapsed = !self.merge_collapsed;
+                                return EventResult::Consumed;
+                            }
                             ScmClickTarget::ToggleChanges => {
                                 self.changes_collapsed = !self.changes_collapsed;
                                 return EventResult::Consumed;
@@ -614,6 +681,13 @@ impl View for ScmView {
                                     if let Err(err) = self.discard_file(&entry.path) {
                                         self.status_message = Some(err.to_string());
                                     }
+                                }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::RowMerge(idx) => {
+                                if let Some(entry) = self.repo.changes.get(idx).cloned() {
+                                    self.last_action =
+                                        Some(ScmAction::OpenMergeEditor(entry.path));
                                 }
                                 return EventResult::Consumed;
                             }

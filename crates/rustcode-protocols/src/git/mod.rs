@@ -45,11 +45,103 @@ pub struct BranchInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitBranchEntry {
+    pub name: String,
+    pub is_current: bool,
+    pub is_remote: bool,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    pub commit_oid: Option<String>,
+    pub subject: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitTagEntry {
+    pub name: String,
+    pub target_oid: String,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GitStashEntry {
+    pub index: usize,
+    pub selector: String,
+    pub branch: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BlameLine {
+    pub line: usize,
+    pub commit_hash: String,
+    pub author: String,
+    pub author_time: u64,
+    pub summary: String,
+    pub is_uncommitted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CommitInfo {
     pub hash: String,
     pub author: String,
     pub message: String,
     pub timestamp: u64,
+}
+
+/// Formats a UNIX epoch timestamp (seconds) into a human-friendly relative time string.
+pub fn format_relative_time(timestamp_secs: u64, now_secs: u64) -> String {
+    if timestamp_secs == 0 || now_secs <= timestamp_secs {
+        return "just now".to_string();
+    }
+    let diff = now_secs - timestamp_secs;
+    if diff < 60 {
+        "just now".to_string()
+    } else if diff < 3600 {
+        let mins = diff / 60;
+        if mins == 1 {
+            "1 minute ago".to_string()
+        } else {
+            format!("{} minutes ago", mins)
+        }
+    } else if diff < 86_400 {
+        let hours = diff / 3600;
+        if hours == 1 {
+            "1 hour ago".to_string()
+        } else {
+            format!("{} hours ago", hours)
+        }
+    } else if diff < 2_592_000 {
+        let days = diff / 86_400;
+        if days == 1 {
+            "1 day ago".to_string()
+        } else {
+            format!("{} days ago", days)
+        }
+    } else if diff < 31_536_000 {
+        let months = diff / 2_592_000;
+        if months == 1 {
+            "1 month ago".to_string()
+        } else {
+            format!("{} months ago", months)
+        }
+    } else {
+        let years = diff / 31_536_000;
+        if years == 1 {
+            "1 year ago".to_string()
+        } else {
+            format!("{} years ago", years)
+        }
+    }
+}
+
+/// Formats a UNIX epoch timestamp (seconds) relative to current system time.
+pub fn format_relative_time_now(timestamp_secs: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(timestamp_secs);
+    format_relative_time(timestamp_secs, now)
 }
 
 /// Snapshot returned by `GitBackend::status`.
@@ -102,6 +194,22 @@ pub trait GitBackend: Send + Sync {
     fn discard(&self, path: &Path) -> Result<(), GitError>;
     fn commit(&self, message: &str) -> Result<CommitInfo, GitError>;
     fn log(&self, limit: usize) -> Result<Vec<CommitInfo>, GitError>;
+    fn list_branches(&self) -> Result<Vec<GitBranchEntry>, GitError>;
+    fn checkout(&self, target: &str) -> Result<(), GitError>;
+    fn create_branch(&self, name: &str, checkout: bool) -> Result<(), GitError>;
+    fn delete_branch(&self, name: &str, force: bool) -> Result<(), GitError>;
+    fn list_tags(&self) -> Result<Vec<GitTagEntry>, GitError>;
+    fn create_tag(&self, name: &str, message: Option<&str>) -> Result<(), GitError>;
+    fn delete_tag(&self, name: &str) -> Result<(), GitError>;
+    fn stash_list(&self) -> Result<Vec<GitStashEntry>, GitError>;
+    fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<(), GitError>;
+    fn stash_apply(&self, index: usize) -> Result<(), GitError>;
+    fn stash_pop(&self, index: usize) -> Result<(), GitError>;
+    fn stash_drop(&self, index: usize) -> Result<(), GitError>;
+    fn blame(&self, path: &Path) -> Result<Vec<BlameLine>, GitError>;
+    fn file_history(&self, path: &Path, limit: usize) -> Result<Vec<CommitInfo>, GitError>;
+    fn show_stage(&self, path: &Path, stage: u8) -> Result<Option<String>, GitError>;
+    fn show_at_revision(&self, rev: &str, path: &Path) -> Result<Option<String>, GitError>;
 }
 
 /// SCM repository tracking working tree, staged index, branches, and commit operations.
@@ -370,23 +478,91 @@ impl ScmRepository {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+struct InMemoryGitExtras {
+    branches: Vec<GitBranchEntry>,
+    tags: Vec<GitTagEntry>,
+    stashes: Vec<GitStashEntry>,
+    stash_snapshots: Vec<(Vec<GitStatusEntry>, Vec<GitStatusEntry>)>,
+    blame_by_path: HashMap<PathBuf, Vec<BlameLine>>,
+    history_by_path: HashMap<PathBuf, Vec<CommitInfo>>,
+    stages_by_path: HashMap<(PathBuf, u8), String>,
+    revisions_by_path: HashMap<(String, PathBuf), String>,
+}
+
 /// Deterministic in-memory `GitBackend` backed by `ScmRepository` for headless/unit tests.
 pub struct InMemoryGitBackend {
     root: PathBuf,
     repo: RwLock<ScmRepository>,
+    extras: RwLock<InMemoryGitExtras>,
 }
 
 impl InMemoryGitBackend {
     pub fn new(repo: ScmRepository) -> Self {
         let root = repo.root.clone();
+        let mut extras = InMemoryGitExtras::default();
+        if !repo.current_branch.name.trim().is_empty() {
+            extras.branches.push(GitBranchEntry {
+                name: repo.current_branch.name.clone(),
+                is_current: true,
+                is_remote: false,
+                upstream: repo.current_branch.upstream.clone(),
+                ahead: 0,
+                behind: 0,
+                commit_oid: repo.commits.last().map(|c| c.hash.clone()),
+                subject: repo.commits.last().map(|c| c.message.clone()),
+            });
+        }
         Self {
             root,
             repo: RwLock::new(repo),
+            extras: RwLock::new(extras),
         }
     }
 
     pub fn snapshot(&self) -> ScmRepository {
         self.repo.read().clone()
+    }
+
+    pub fn set_branches(&self, branches: Vec<GitBranchEntry>) {
+        self.extras.write().branches = branches;
+    }
+
+    pub fn set_tags(&self, tags: Vec<GitTagEntry>) {
+        self.extras.write().tags = tags;
+    }
+
+    pub fn set_blame(&self, path: impl AsRef<Path>, lines: Vec<BlameLine>) {
+        self.extras
+            .write()
+            .blame_by_path
+            .insert(path.as_ref().to_path_buf(), lines);
+    }
+
+    pub fn set_file_history(&self, path: impl AsRef<Path>, commits: Vec<CommitInfo>) {
+        self.extras
+            .write()
+            .history_by_path
+            .insert(path.as_ref().to_path_buf(), commits);
+    }
+
+    pub fn set_stage_content(&self, path: impl AsRef<Path>, stage: u8, content: impl Into<String>) {
+        self.extras
+            .write()
+            .stages_by_path
+            .insert((path.as_ref().to_path_buf(), stage), content.into());
+    }
+
+    pub fn set_revision_content(
+        &self,
+        rev: impl Into<String>,
+        path: impl AsRef<Path>,
+        content: impl Into<String>,
+    ) {
+        self.extras
+            .write()
+            .revisions_by_path
+            .insert((rev.into(), path.as_ref().to_path_buf()), content.into());
     }
 }
 
@@ -482,6 +658,289 @@ impl GitBackend for InMemoryGitBackend {
     fn log(&self, limit: usize) -> Result<Vec<CommitInfo>, GitError> {
         let repo = self.repo.read();
         Ok(repo.commits.iter().rev().take(limit).cloned().collect())
+    }
+
+    fn list_branches(&self) -> Result<Vec<GitBranchEntry>, GitError> {
+        Ok(self.extras.read().branches.clone())
+    }
+
+    fn checkout(&self, target: &str) -> Result<(), GitError> {
+        let target = target.trim();
+        if target.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git checkout".to_string(),
+                code: Some(1),
+                stderr: "Empty checkout target".to_string(),
+            });
+        }
+        let mut extras = self.extras.write();
+        let branch_exists = extras.branches.iter().any(|b| b.name == target);
+        let tag_exists = extras.tags.iter().any(|t| t.name == target);
+        if !branch_exists && !tag_exists {
+            return Err(GitError::CommandFailed {
+                command: format!("git checkout {}", target),
+                code: Some(1),
+                stderr: format!("pathspec '{}' did not match any ref", target),
+            });
+        }
+        let mut upstream = None;
+        for b in &mut extras.branches {
+            b.is_current = b.name == target && !b.is_remote;
+            if b.is_current {
+                upstream = b.upstream.clone();
+            }
+        }
+        let mut repo = self.repo.write();
+        repo.current_branch.name = if branch_exists {
+            target.to_string()
+        } else {
+            "(detached)".to_string()
+        };
+        repo.current_branch.upstream = upstream;
+        Ok(())
+    }
+
+    fn create_branch(&self, name: &str, checkout: bool) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git branch".to_string(),
+                code: Some(1),
+                stderr: "Branch name cannot be empty".to_string(),
+            });
+        }
+        let mut extras = self.extras.write();
+        if extras
+            .branches
+            .iter()
+            .any(|b| !b.is_remote && b.name == trimmed)
+        {
+            return Err(GitError::CommandFailed {
+                command: format!("git branch {}", trimmed),
+                code: Some(128),
+                stderr: format!("a branch named '{}' already exists", trimmed),
+            });
+        }
+        if checkout {
+            for b in &mut extras.branches {
+                b.is_current = false;
+            }
+        }
+        extras.branches.push(GitBranchEntry {
+            name: trimmed.to_string(),
+            is_current: checkout,
+            is_remote: false,
+            upstream: None,
+            ahead: 0,
+            behind: 0,
+            commit_oid: None,
+            subject: None,
+        });
+        if checkout {
+            let mut repo = self.repo.write();
+            repo.current_branch.name = trimmed.to_string();
+            repo.current_branch.upstream = None;
+        }
+        Ok(())
+    }
+
+    fn delete_branch(&self, name: &str, _force: bool) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        let mut extras = self.extras.write();
+        if extras
+            .branches
+            .iter()
+            .any(|b| b.is_current && b.name == trimmed)
+        {
+            return Err(GitError::CommandFailed {
+                command: format!("git branch -d {}", trimmed),
+                code: Some(1),
+                stderr: format!("Cannot delete checked-out branch '{}'", trimmed),
+            });
+        }
+        let before = extras.branches.len();
+        extras.branches.retain(|b| b.is_remote || b.name != trimmed);
+        if extras.branches.len() == before {
+            return Err(GitError::CommandFailed {
+                command: format!("git branch -d {}", trimmed),
+                code: Some(1),
+                stderr: format!("branch '{}' not found", trimmed),
+            });
+        }
+        Ok(())
+    }
+
+    fn list_tags(&self) -> Result<Vec<GitTagEntry>, GitError> {
+        Ok(self.extras.read().tags.clone())
+    }
+
+    fn create_tag(&self, name: &str, message: Option<&str>) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git tag".to_string(),
+                code: Some(1),
+                stderr: "Tag name cannot be empty".to_string(),
+            });
+        }
+        let mut extras = self.extras.write();
+        if extras.tags.iter().any(|t| t.name == trimmed) {
+            return Err(GitError::CommandFailed {
+                command: format!("git tag {}", trimmed),
+                code: Some(128),
+                stderr: format!("tag '{}' already exists", trimmed),
+            });
+        }
+        let head_oid = self
+            .repo
+            .read()
+            .commits
+            .last()
+            .map(|c| c.hash.clone())
+            .unwrap_or_else(|| "0000000".to_string());
+        extras.tags.push(GitTagEntry {
+            name: trimmed.to_string(),
+            target_oid: head_oid,
+            message: message.map(str::trim).filter(|s| !s.is_empty()).map(ToString::to_string),
+        });
+        Ok(())
+    }
+
+    fn delete_tag(&self, name: &str) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        let mut extras = self.extras.write();
+        let before = extras.tags.len();
+        extras.tags.retain(|t| t.name != trimmed);
+        if extras.tags.len() == before {
+            return Err(GitError::CommandFailed {
+                command: format!("git tag -d {}", trimmed),
+                code: Some(1),
+                stderr: format!("tag '{}' not found", trimmed),
+            });
+        }
+        Ok(())
+    }
+
+    fn stash_list(&self) -> Result<Vec<GitStashEntry>, GitError> {
+        Ok(self.extras.read().stashes.clone())
+    }
+
+    fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<(), GitError> {
+        let mut repo = self.repo.write();
+        let mut extras = self.extras.write();
+        if repo.changes.is_empty() && (!include_untracked || repo.untracked.is_empty()) {
+            return Ok(());
+        }
+        let changes = std::mem::take(&mut repo.changes);
+        let untracked = if include_untracked {
+            std::mem::take(&mut repo.untracked)
+        } else {
+            Vec::new()
+        };
+        let branch = (!repo.current_branch.name.is_empty()).then(|| repo.current_branch.name.clone());
+        let msg = message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("WIP")
+            .to_string();
+        extras.stash_snapshots.insert(0, (changes, untracked));
+        extras.stashes.insert(
+            0,
+            GitStashEntry {
+                index: 0,
+                selector: "stash@{0}".to_string(),
+                branch,
+                message: msg,
+            },
+        );
+        for (idx, s) in extras.stashes.iter_mut().enumerate() {
+            s.index = idx;
+            s.selector = format!("stash@{{{}}}", idx);
+        }
+        Ok(())
+    }
+
+    fn stash_apply(&self, index: usize) -> Result<(), GitError> {
+        let extras = self.extras.read();
+        let Some((changes, untracked)) = extras.stash_snapshots.get(index) else {
+            return Err(GitError::CommandFailed {
+                command: format!("git stash apply stash@{{{}}}", index),
+                code: Some(1),
+                stderr: format!("stash@{{{}}} is not a valid reference", index),
+            });
+        };
+        let mut repo = self.repo.write();
+        repo.changes.extend(changes.clone());
+        repo.untracked.extend(untracked.clone());
+        Ok(())
+    }
+
+    fn stash_pop(&self, index: usize) -> Result<(), GitError> {
+        self.stash_apply(index)?;
+        self.stash_drop(index)
+    }
+
+    fn stash_drop(&self, index: usize) -> Result<(), GitError> {
+        let mut extras = self.extras.write();
+        if index >= extras.stashes.len() {
+            return Err(GitError::CommandFailed {
+                command: format!("git stash drop stash@{{{}}}", index),
+                code: Some(1),
+                stderr: format!("stash@{{{}}} is not a valid reference", index),
+            });
+        }
+        extras.stashes.remove(index);
+        if index < extras.stash_snapshots.len() {
+            extras.stash_snapshots.remove(index);
+        }
+        for (idx, s) in extras.stashes.iter_mut().enumerate() {
+            s.index = idx;
+            s.selector = format!("stash@{{{}}}", idx);
+        }
+        Ok(())
+    }
+
+    fn blame(&self, path: &Path) -> Result<Vec<BlameLine>, GitError> {
+        Ok(self
+            .extras
+            .read()
+            .blame_by_path
+            .get(path)
+            .cloned()
+            .unwrap_or_default())
+    }
+
+    fn file_history(&self, path: &Path, limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let extras = self.extras.read();
+        if let Some(hist) = extras.history_by_path.get(path) {
+            return Ok(hist.iter().take(limit).cloned().collect());
+        }
+        let repo = self.repo.read();
+        Ok(repo.commits.iter().rev().take(limit).cloned().collect())
+    }
+
+    fn show_stage(&self, path: &Path, stage: u8) -> Result<Option<String>, GitError> {
+        Ok(self
+            .extras
+            .read()
+            .stages_by_path
+            .get(&(path.to_path_buf(), stage))
+            .cloned())
+    }
+
+    fn show_at_revision(&self, rev: &str, path: &Path) -> Result<Option<String>, GitError> {
+        if rev == "HEAD" {
+            return self.show_head(path);
+        }
+        Ok(self
+            .extras
+            .read()
+            .revisions_by_path
+            .get(&(rev.to_string(), path.to_path_buf()))
+            .cloned())
     }
 }
 
@@ -789,6 +1248,267 @@ impl GitBackend for GitCliBackend {
         let raw = String::from_utf8_lossy(&out.stdout);
         Ok(parse_git_log_records(&raw))
     }
+
+    fn list_branches(&self) -> Result<Vec<GitBranchEntry>, GitError> {
+        let stdout = self.run_git_checked(&[
+            "for-each-ref",
+            "--format=%(HEAD)%1f%(refname)%1f%(refname:short)%1f%(upstream:short)%1f%(upstream:track,nobracket)%1f%(objectname:short)%1f%(subject)%1f%(symref)%1e",
+            "refs/heads",
+            "refs/remotes",
+        ])?;
+        let raw = String::from_utf8_lossy(&stdout);
+        Ok(parse_for_each_ref_branches(&raw))
+    }
+
+    fn checkout(&self, target: &str) -> Result<(), GitError> {
+        let trimmed = target.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git checkout".to_string(),
+                code: Some(1),
+                stderr: "Checkout target cannot be empty".to_string(),
+            });
+        }
+        self.run_git_checked(&["checkout", trimmed])?;
+        Ok(())
+    }
+
+    fn create_branch(&self, name: &str, checkout: bool) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git branch".to_string(),
+                code: Some(1),
+                stderr: "Branch name cannot be empty".to_string(),
+            });
+        }
+        if checkout {
+            self.run_git_checked(&["checkout", "-b", trimmed])?;
+        } else {
+            self.run_git_checked(&["branch", trimmed])?;
+        }
+        Ok(())
+    }
+
+    fn delete_branch(&self, name: &str, force: bool) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git branch -d".to_string(),
+                code: Some(1),
+                stderr: "Branch name cannot be empty".to_string(),
+            });
+        }
+        let flag = if force { "-D" } else { "-d" };
+        self.run_git_checked(&["branch", flag, trimmed])?;
+        Ok(())
+    }
+
+    fn list_tags(&self) -> Result<Vec<GitTagEntry>, GitError> {
+        let stdout = self.run_git_checked(&[
+            "for-each-ref",
+            "--sort=-creatordate",
+            "--format=%(refname:short)%1f%(objectname:short)%1f%(subject)%1e",
+            "refs/tags",
+        ])?;
+        let raw = String::from_utf8_lossy(&stdout);
+        Ok(parse_git_tags(&raw))
+    }
+
+    fn create_tag(&self, name: &str, message: Option<&str>) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git tag".to_string(),
+                code: Some(1),
+                stderr: "Tag name cannot be empty".to_string(),
+            });
+        }
+        if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
+            self.run_git_checked(&["tag", "-a", trimmed, "-m", msg])?;
+        } else {
+            self.run_git_checked(&["tag", trimmed])?;
+        }
+        Ok(())
+    }
+
+    fn delete_tag(&self, name: &str) -> Result<(), GitError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(GitError::CommandFailed {
+                command: "git tag -d".to_string(),
+                code: Some(1),
+                stderr: "Tag name cannot be empty".to_string(),
+            });
+        }
+        self.run_git_checked(&["tag", "-d", trimmed])?;
+        Ok(())
+    }
+
+    fn stash_list(&self) -> Result<Vec<GitStashEntry>, GitError> {
+        let stdout = self.run_git_checked(&["stash", "list", "--format=%gd%x1f%gs%x1e"])?;
+        let raw = String::from_utf8_lossy(&stdout);
+        Ok(parse_git_stash_list(&raw))
+    }
+
+    fn stash_push(&self, message: Option<&str>, include_untracked: bool) -> Result<(), GitError> {
+        let mut args = vec!["stash", "push"];
+        if include_untracked {
+            args.push("-u");
+        }
+        let msg_trimmed = message.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(m) = msg_trimmed {
+            args.push("-m");
+            args.push(m);
+        }
+        self.run_git_checked(&args)?;
+        Ok(())
+    }
+
+    fn stash_apply(&self, index: usize) -> Result<(), GitError> {
+        let selector = format!("stash@{{{}}}", index);
+        self.run_git_checked(&["stash", "apply", &selector])?;
+        Ok(())
+    }
+
+    fn stash_pop(&self, index: usize) -> Result<(), GitError> {
+        let selector = format!("stash@{{{}}}", index);
+        self.run_git_checked(&["stash", "pop", &selector])?;
+        Ok(())
+    }
+
+    fn stash_drop(&self, index: usize) -> Result<(), GitError> {
+        let selector = format!("stash@{{{}}}", index);
+        self.run_git_checked(&["stash", "drop", &selector])?;
+        Ok(())
+    }
+
+    fn blame(&self, path: &Path) -> Result<Vec<BlameLine>, GitError> {
+        let rel = self.to_repo_relative_path(path);
+        let out = self.run_git(&["blame", "--porcelain", "--", &rel])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if is_not_a_git_repo_stderr(&stderr) {
+                return Err(GitError::NotAGitRepository(self.repo_root.clone()));
+            }
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("no such path")
+                || lower.contains("cannot stat path")
+                || lower.contains("does not exist in")
+                || lower.contains("bad revision")
+                || lower.contains("has only 0 lines")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(GitError::CommandFailed {
+                command: format!("git blame --porcelain -- {}", rel),
+                code: out.status.code(),
+                stderr,
+            });
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_git_blame_porcelain(&raw))
+    }
+
+    fn file_history(&self, path: &Path, limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rel = self.to_repo_relative_path(path);
+        let limit_str = limit.to_string();
+        let out = self.run_git(&[
+            "log",
+            "--follow",
+            "-n",
+            &limit_str,
+            "--format=%H%x1f%an <%ae>%x1f%at%x1f%s%x1e",
+            "--",
+            &rel,
+        ])?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            if is_not_a_git_repo_stderr(&stderr) {
+                return Err(GitError::NotAGitRepository(self.repo_root.clone()));
+            }
+            let lower = stderr.to_ascii_lowercase();
+            if lower.contains("does not have any commits yet")
+                || lower.contains("bad default revision 'head'")
+                || lower.contains("unknown revision")
+                || lower.contains("ambiguous argument")
+            {
+                return Ok(Vec::new());
+            }
+            return Err(GitError::CommandFailed {
+                command: format!("git log --follow -- {}", rel),
+                code: out.status.code(),
+                stderr,
+            });
+        }
+        let raw = String::from_utf8_lossy(&out.stdout);
+        Ok(parse_git_log_records(&raw))
+    }
+
+    fn show_stage(&self, path: &Path, stage: u8) -> Result<Option<String>, GitError> {
+        if !(1..=3).contains(&stage) {
+            return Err(GitError::CommandFailed {
+                command: format!("git show :{}:...", stage),
+                code: Some(1),
+                stderr: format!("invalid git index stage {} (expected 1..=3)", stage),
+            });
+        }
+        let rel = self.to_repo_relative_path(path);
+        let spec = format!(":{}:{}", stage, rel);
+        let out = self.run_git(&["show", &spec])?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if is_not_a_git_repo_stderr(&stderr) {
+            return Err(GitError::NotAGitRepository(self.repo_root.clone()));
+        }
+        let lower = stderr.to_ascii_lowercase();
+        if lower.contains("does not exist")
+            || lower.contains("is in the index, but not at stage")
+            || lower.contains("exists on disk, but not in")
+            || lower.contains("not in the index")
+            || lower.contains("invalid object name")
+            || lower.contains("path '")
+        {
+            return Ok(None);
+        }
+        Err(GitError::CommandFailed {
+            command: format!("git show {}", spec),
+            code: out.status.code(),
+            stderr,
+        })
+    }
+
+    fn show_at_revision(&self, rev: &str, path: &Path) -> Result<Option<String>, GitError> {
+        let rel = self.to_repo_relative_path(path);
+        let spec = format!("{}:{}", rev.trim(), rel);
+        let out = self.run_git(&["show", &spec])?;
+        if out.status.success() {
+            return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if is_not_a_git_repo_stderr(&stderr) {
+            return Err(GitError::NotAGitRepository(self.repo_root.clone()));
+        }
+        let lower = stderr.to_ascii_lowercase();
+        if is_missing_head_object_stderr(&stderr)
+            || lower.contains("does not exist")
+            || lower.contains("invalid object name")
+            || lower.contains("bad revision")
+            || lower.contains("ambiguous argument")
+        {
+            return Ok(None);
+        }
+        Err(GitError::CommandFailed {
+            command: format!("git show {}", spec),
+            code: out.status.code(),
+            stderr,
+        })
+    }
 }
 
 fn is_not_a_git_repo_stderr(stderr: &str) -> bool {
@@ -828,6 +1548,215 @@ fn parse_git_log_records(raw: &str) -> Vec<CommitInfo> {
         }
     }
     commits
+}
+
+/// Parses `git for-each-ref` branch output formatted with `%1f` and `%1e`.
+pub fn parse_for_each_ref_branches(raw: &str) -> Vec<GitBranchEntry> {
+    let mut branches = Vec::new();
+    for record in raw.split('\x1e') {
+        let trimmed = record.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\x1f').collect();
+        if parts.len() < 7 {
+            continue;
+        }
+        let head_marker = parts[0].trim();
+        let full_refname = parts[1].trim();
+        let short_name = parts[2].trim();
+        let upstream_raw = parts[3].trim();
+        let track_raw = parts[4].trim();
+        let commit_oid_raw = parts[5].trim();
+        let subject_raw = parts[6].trim();
+        let symref = parts.get(7).map(|s| s.trim()).unwrap_or("");
+
+        let is_remote = full_refname.starts_with("refs/remotes/");
+        if is_remote && (!symref.is_empty() || short_name.ends_with("/HEAD")) {
+            continue;
+        }
+        if short_name.is_empty() {
+            continue;
+        }
+
+        let (ahead, behind) = parse_upstream_track_counts(track_raw);
+        branches.push(GitBranchEntry {
+            name: short_name.to_string(),
+            is_current: head_marker == "*",
+            is_remote,
+            upstream: (!upstream_raw.is_empty()).then(|| upstream_raw.to_string()),
+            ahead,
+            behind,
+            commit_oid: (!commit_oid_raw.is_empty()).then(|| commit_oid_raw.to_string()),
+            subject: (!subject_raw.is_empty()).then(|| subject_raw.to_string()),
+        });
+    }
+    branches
+}
+
+fn parse_upstream_track_counts(track: &str) -> (u32, u32) {
+    let mut ahead = 0u32;
+    let mut behind = 0u32;
+    for clause in track.split(',') {
+        let c = clause.trim();
+        if let Some(num) = c.strip_prefix("ahead ") {
+            ahead = num.trim().parse::<u32>().unwrap_or(0);
+        } else if let Some(num) = c.strip_prefix("behind ") {
+            behind = num.trim().parse::<u32>().unwrap_or(0);
+        }
+    }
+    (ahead, behind)
+}
+
+/// Parses `git for-each-ref refs/tags` output formatted with `%1f` and `%1e`.
+pub fn parse_git_tags(raw: &str) -> Vec<GitTagEntry> {
+    let mut tags = Vec::new();
+    for record in raw.split('\x1e') {
+        let trimmed = record.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\x1f').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let name = parts[0].trim();
+        if name.is_empty() {
+            continue;
+        }
+        let target_oid = parts[1].trim().to_string();
+        let msg = parts
+            .get(2)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        tags.push(GitTagEntry {
+            name: name.to_string(),
+            target_oid,
+            message: msg,
+        });
+    }
+    tags
+}
+
+/// Parses `git stash list --format=%gd%x1f%gs%x1e` output.
+pub fn parse_git_stash_list(raw: &str) -> Vec<GitStashEntry> {
+    let mut entries = Vec::new();
+    for record in raw.split('\x1e') {
+        let trimmed = record.trim_matches(|c| c == '\r' || c == '\n');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.splitn(2, '\x1f').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let selector = parts[0].trim().to_string();
+        let raw_msg = parts[1].trim();
+        let index = selector
+            .strip_prefix("stash@{")
+            .and_then(|s| s.strip_suffix('}'))
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(entries.len());
+
+        let (branch, message) = if let Some(rest) = raw_msg.strip_prefix("WIP on ") {
+            if let Some((br, msg)) = rest.split_once(':') {
+                (Some(br.trim().to_string()), msg.trim().to_string())
+            } else {
+                (None, raw_msg.to_string())
+            }
+        } else if let Some(rest) = raw_msg.strip_prefix("On ") {
+            if let Some((br, msg)) = rest.split_once(':') {
+                (Some(br.trim().to_string()), msg.trim().to_string())
+            } else {
+                (None, raw_msg.to_string())
+            }
+        } else {
+            (None, raw_msg.to_string())
+        };
+
+        entries.push(GitStashEntry {
+            index,
+            selector,
+            branch,
+            message,
+        });
+    }
+    entries
+}
+
+/// Parses `git blame --porcelain` output into per-line `BlameLine` records.
+pub fn parse_git_blame_porcelain(raw: &str) -> Vec<BlameLine> {
+    #[derive(Clone, Default)]
+    struct CommitMeta {
+        author: String,
+        author_time: u64,
+        summary: String,
+    }
+
+    let mut result = Vec::new();
+    let mut cache: HashMap<String, CommitMeta> = HashMap::new();
+    let mut current_hash: Option<String> = None;
+    let mut current_line: usize = 0;
+
+    for raw_line in raw.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.starts_with('\t') {
+            if let Some(hash) = current_hash.take() {
+                let is_uncommitted = !hash.is_empty() && hash.bytes().all(|b| b == b'0');
+                let meta = cache.get(&hash).cloned().unwrap_or_default();
+                let author = if is_uncommitted {
+                    "Not Committed Yet".to_string()
+                } else if meta.author.is_empty() {
+                    "Unknown".to_string()
+                } else {
+                    meta.author
+                };
+                let summary = if is_uncommitted && meta.summary.is_empty() {
+                    "Uncommitted changes".to_string()
+                } else {
+                    meta.summary
+                };
+                result.push(BlameLine {
+                    line: current_line.max(1),
+                    commit_hash: hash,
+                    author,
+                    author_time: meta.author_time,
+                    summary,
+                    is_uncommitted,
+                });
+            }
+            continue;
+        }
+
+        if current_hash.is_none() {
+            let mut parts = line.split_whitespace();
+            if let (Some(hash), Some(_orig), Some(final_l)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                if hash.len() >= 40 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    if let Ok(line_no) = final_l.parse::<usize>() {
+                        current_hash = Some(hash.to_string());
+                        current_line = line_no;
+                        cache.entry(hash.to_string()).or_default();
+                        continue;
+                    }
+                }
+            }
+        } else if let Some(ref hash) = current_hash {
+            if let Some(author) = line.strip_prefix("author ") {
+                cache.entry(hash.clone()).or_default().author = author.trim().to_string();
+            } else if let Some(ts) = line.strip_prefix("author-time ") {
+                if let Ok(val) = ts.trim().parse::<u64>() {
+                    cache.entry(hash.clone()).or_default().author_time = val;
+                }
+            } else if let Some(summary) = line.strip_prefix("summary ") {
+                cache.entry(hash.clone()).or_default().summary = summary.trim().to_string();
+            }
+        }
+    }
+
+    result
 }
 
 fn status_kind_from_porcelain_char(ch: char, is_unmerged: bool) -> Option<GitStatusKind> {
@@ -1371,5 +2300,199 @@ mod tests {
         run_git_helper(dir, &["checkout", "--detach", "HEAD"]);
         let snap_detached = backend.status().unwrap();
         assert_eq!(snap_detached.branch.name, "(detached)");
+    }
+
+    fn git_on_path() -> bool {
+        let mut cmd = Command::new("git");
+        cmd.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        cmd.output().is_ok_and(|o| o.status.success())
+    }
+
+    #[test]
+    fn test_pure_git_parsers_branches_tags_stash_blame_relative_time() {
+        // 1. Branches parser (local + remote + ahead/behind + symref skipped)
+        let raw_branches = concat!(
+            "*\x1frefs/heads/main\x1fmain\x1forigin/main\x1fahead 2, behind 1\x1fabcd123\x1ffeat: root\x1f\x1e",
+            " \x1frefs/heads/dev\x1fdev\x1f\x1f\x1f1122334\x1fwip\x1f\x1e",
+            " \x1frefs/remotes/origin/HEAD\x1forigin/HEAD\x1f\x1f\x1fabcd123\x1f\x1frefs/remotes/origin/main\x1e",
+            " \x1frefs/remotes/origin/feature\x1forigin/feature\x1f\x1f\x1f5566778\x1fremote work\x1f\x1e"
+        );
+        let branches = parse_for_each_ref_branches(raw_branches);
+        assert_eq!(branches.len(), 3);
+        assert_eq!(branches[0].name, "main");
+        assert!(branches[0].is_current);
+        assert!(!branches[0].is_remote);
+        assert_eq!(branches[0].upstream.as_deref(), Some("origin/main"));
+        assert_eq!(branches[0].ahead, 2);
+        assert_eq!(branches[0].behind, 1);
+        assert_eq!(branches[1].name, "dev");
+        assert!(!branches[1].is_current);
+        assert!(branches[2].is_remote);
+        assert_eq!(branches[2].name, "origin/feature");
+
+        // 2. Tags parser
+        let raw_tags = "v1.0.0\x1fabcd123\x1fRelease 1.0\x1ev0.1.0\x1f0011223\x1f\x1e";
+        let tags = parse_git_tags(raw_tags);
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[0].name, "v1.0.0");
+        assert_eq!(tags[0].message.as_deref(), Some("Release 1.0"));
+        assert_eq!(tags[1].name, "v0.1.0");
+        assert_eq!(tags[1].message, None);
+
+        // 3. Stash list parser
+        let raw_stash = "stash@{0}\x1fOn main: save work\x1estash@{1}\x1fWIP on dev: abc1234 draft\x1e";
+        let stashes = parse_git_stash_list(raw_stash);
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(stashes[0].index, 0);
+        assert_eq!(stashes[0].branch.as_deref(), Some("main"));
+        assert_eq!(stashes[0].message, "save work");
+        assert_eq!(stashes[1].index, 1);
+        assert_eq!(stashes[1].branch.as_deref(), Some("dev"));
+        assert_eq!(stashes[1].message, "abc1234 draft");
+
+        // 4. Blame porcelain parser (commit cache + uncommitted lines)
+        let sha_a = "1111111111111111111111111111111111111111";
+        let sha_zero = "0000000000000000000000000000000000000000";
+        let raw_blame = format!(
+            "{sha_a} 1 1 2\n\
+             author Alice\n\
+             author-mail <alice@example.com>\n\
+             author-time 1700000000\n\
+             summary initial commit\n\
+             filename src/main.rs\n\
+             \tfn main() {{\n\
+             {sha_a} 2 2\n\
+             \t\tprintln!(\"hi\");\n\
+             {sha_zero} 3 3 1\n\
+             author Not Committed Yet\n\
+             author-mail <not.committed.yet>\n\
+             author-time 1700000500\n\
+             summary Version of src/main.rs from working tree\n\
+             filename src/main.rs\n\
+             \t}}\n"
+        );
+        let blame = parse_git_blame_porcelain(&raw_blame);
+        assert_eq!(blame.len(), 3);
+        assert_eq!(blame[0].line, 1);
+        assert_eq!(blame[0].author, "Alice");
+        assert_eq!(blame[0].summary, "initial commit");
+        assert!(!blame[0].is_uncommitted);
+        assert_eq!(blame[1].line, 2);
+        assert_eq!(blame[1].author, "Alice");
+        assert_eq!(blame[2].line, 3);
+        assert!(blame[2].is_uncommitted);
+        assert_eq!(blame[2].author, "Not Committed Yet");
+
+        // 5. Relative time formatting
+        assert_eq!(format_relative_time(1000, 1020), "just now");
+        assert_eq!(format_relative_time(1000, 1180), "3 minutes ago");
+        assert_eq!(format_relative_time(1000, 8200), "2 hours ago");
+        assert_eq!(format_relative_time(1000, 1000 + 86_400 * 5), "5 days ago");
+    }
+
+    #[test]
+    fn test_git_cli_backend_branches_tags_stash_blame_timeline_stages() {
+        if !git_on_path() {
+            return;
+        }
+        let temp = TempDirGuard::new("rustcode_git_p11_m2");
+        let dir = &temp.0;
+
+        run_git_helper(dir, &["init", "-b", "main"]);
+        run_git_helper(dir, &["config", "user.name", "Alice"]);
+        run_git_helper(dir, &["config", "user.email", "alice@example.com"]);
+        run_git_helper(dir, &["config", "commit.gpgsign", "false"]);
+
+        let backend = GitCliBackend::new(dir);
+        let file = dir.join("app.rs");
+        std::fs::write(&file, "fn main() {\n    let a = 1;\n}\n").unwrap();
+        backend.stage(Path::new("app.rs")).unwrap();
+        let c1 = backend.commit("initial app").unwrap();
+
+        std::fs::write(&file, "fn main() {\n    let a = 1;\n    let b = 2;\n}\n").unwrap();
+        backend.stage(Path::new("app.rs")).unwrap();
+        let _c2 = backend.commit("add b").unwrap();
+
+        // Branches: create, list, checkout, delete
+        backend.create_branch("feature/test", true).unwrap();
+        let branches = backend.list_branches().unwrap();
+        assert!(branches.iter().any(|b| b.name == "main" && !b.is_current));
+        assert!(branches.iter().any(|b| b.name == "feature/test" && b.is_current));
+        backend.checkout("main").unwrap();
+        assert_eq!(backend.current_branch().unwrap().name, "main");
+        backend.delete_branch("feature/test", false).unwrap();
+        assert!(!backend.list_branches().unwrap().iter().any(|b| b.name == "feature/test"));
+
+        // Tags: create, list, delete
+        backend.create_tag("v0.1.0", Some("First release")).unwrap();
+        let tags = backend.list_tags().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].name, "v0.1.0");
+        backend.delete_tag("v0.1.0").unwrap();
+        assert!(backend.list_tags().unwrap().is_empty());
+
+        // Stash: push (including untracked), list, apply, drop, pop
+        std::fs::write(&file, "fn main() {\n    let a = 99;\n    let b = 2;\n}\n").unwrap();
+        std::fs::write(dir.join("notes.txt"), "scratch\n").unwrap();
+        backend.stash_push(Some("wip work"), true).unwrap();
+        assert!(!dir.join("notes.txt").exists());
+        let stashes = backend.stash_list().unwrap();
+        assert_eq!(stashes.len(), 1);
+        assert!(stashes[0].message.contains("wip work"));
+        backend.stash_pop(0).unwrap();
+        assert!(dir.join("notes.txt").exists());
+        assert!(backend.stash_list().unwrap().is_empty());
+        let _ = std::fs::remove_file(dir.join("notes.txt"));
+
+        // Blame: committed + uncommitted lines
+        std::fs::write(&file, "fn main() {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n}\n").unwrap();
+        let blame = backend.blame(Path::new("app.rs")).unwrap();
+        assert_eq!(blame.len(), 5);
+        assert_eq!(blame[0].author, "Alice");
+        assert!(!blame[0].is_uncommitted);
+        assert!(blame[3].is_uncommitted);
+        assert_eq!(blame[3].author, "Not Committed Yet");
+
+        // Restore clean working tree and test file_history + show_at_revision
+        backend.discard(Path::new("app.rs")).unwrap();
+        let history = backend.file_history(Path::new("app.rs"), 10).unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].message, "add b");
+        assert_eq!(history[1].message, "initial app");
+        let old_src = backend.show_at_revision(&c1.hash, Path::new("app.rs")).unwrap().unwrap();
+        assert!(!old_src.contains("let b = 2;"));
+
+        // Conflict stages (:1:, :2:, :3:)
+        backend.create_branch("theirs", true).unwrap();
+        std::fs::write(&file, "fn main() {\n    let val = \"theirs\";\n}\n").unwrap();
+        backend.stage(Path::new("app.rs")).unwrap();
+        backend.commit("theirs edit").unwrap();
+
+        backend.checkout("main").unwrap();
+        std::fs::write(&file, "fn main() {\n    let val = \"ours\";\n}\n").unwrap();
+        backend.stage(Path::new("app.rs")).unwrap();
+        backend.commit("ours edit").unwrap();
+
+        let mut merge_cmd = Command::new("git");
+        merge_cmd.arg("-C").arg(dir).args(["merge", "theirs"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            merge_cmd.creation_flags(0x0800_0000);
+        }
+        let merge_out = merge_cmd.output().unwrap();
+        assert!(!merge_out.status.success());
+
+        let base_s = backend.show_stage(Path::new("app.rs"), 1).unwrap().unwrap();
+        let ours_s = backend.show_stage(Path::new("app.rs"), 2).unwrap().unwrap();
+        let theirs_s = backend.show_stage(Path::new("app.rs"), 3).unwrap().unwrap();
+        assert!(base_s.contains("let a = 1;"));
+        assert!(ours_s.contains("\"ours\""));
+        assert!(theirs_s.contains("\"theirs\""));
     }
 }

@@ -16,6 +16,25 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use rustcode_platform::workspace_fs;
+
+/// Directory levels loaded eagerly for remote workspace folders.
+const REMOTE_EAGER_DEPTH: usize = 2;
+
+/// Whether an entry exists without following symlinks (local) or at all (remote).
+fn entry_exists(path: &Path) -> bool {
+    if workspace_fs::is_mounted_path(path) {
+        workspace_fs::exists(path)
+    } else {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+}
+
+/// Join a child name onto a directory, using `/` for remote paths.
+fn join_entry(dir: &Path, name: &str) -> PathBuf {
+    workspace_fs::join(dir, name)
+}
+
 #[derive(Debug, Clone)]
 pub struct FileTreeNode {
     pub path: PathBuf,
@@ -62,20 +81,27 @@ impl FileTreeNode {
     }
 
     pub fn from_path_with_depth(path: PathBuf, depth: usize, max_depth: usize) -> Self {
-        if path.is_dir() {
+        // Remote (`vscode-remote://`) folders cost a round trip per directory, so they are
+        // loaded a few levels deep and expanded lazily (see `FileExplorer::toggle_expanded`).
+        let max_depth = if workspace_fs::is_mounted_path(&path) {
+            max_depth.min(depth + REMOTE_EAGER_DEPTH)
+        } else {
+            max_depth
+        };
+        if workspace_fs::is_dir(&path) {
             let mut node = Self::new_dir(path.clone());
             if depth >= max_depth {
                 return node;
             }
-            if let Ok(entries) = std::fs::read_dir(&path) {
+            if let Ok(entries) = workspace_fs::read_dir(&path) {
                 let mut children = Vec::new();
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let name = entry.file_name().to_string_lossy().to_string();
+                for entry in entries {
+                    let p = entry.path;
+                    let name = entry.name;
                     if crate::search::engine::is_ignored_directory(&name) {
                         continue;
                     }
-                    if p.is_dir() {
+                    if entry.kind == workspace_fs::WorkspaceEntryKind::Directory {
                         children.push(Self::from_path_with_depth(p, depth + 1, max_depth));
                     } else {
                         children.push(Self::new_file(p));
@@ -149,7 +175,7 @@ impl FileExplorer {
                 .roots
                 .iter()
                 .map(|r| {
-                    if r.path.exists() {
+                    if workspace_fs::exists(&r.path) {
                         FileTreeNode::from_path(r.path.clone())
                     } else {
                         r.clone()
@@ -165,6 +191,31 @@ impl FileExplorer {
             self.expanded_paths.remove(path);
         } else {
             self.expanded_paths.insert(path.clone());
+            self.load_lazy_children(path);
+        }
+    }
+
+    /// Load children of a remote directory that was beyond the eager depth.
+    fn load_lazy_children(&mut self, target: &Path) {
+        if !workspace_fs::is_mounted_path(target) {
+            return;
+        }
+        fn visit(node: &mut FileTreeNode, target: &Path) -> bool {
+            if rustcode_platform::paths_equivalent(&node.path, target) {
+                if node.is_dir && node.children.as_ref().is_some_and(|c| c.is_empty()) {
+                    let loaded = FileTreeNode::from_path_with_depth(node.path.clone(), 0, 15);
+                    node.children = loaded.children;
+                }
+                return true;
+            }
+            node.children
+                .as_mut()
+                .is_some_and(|children| children.iter_mut().any(|c| visit(c, target)))
+        }
+        for root in &mut self.roots {
+            if visit(root, target) {
+                break;
+            }
         }
     }
 
@@ -883,10 +934,10 @@ impl FileExplorerView {
             return false;
         };
 
-        let res = if is_dir || target_path.is_dir() {
-            std::fs::remove_dir_all(&target_path)
+        let res = if is_dir || workspace_fs::is_dir(&target_path) {
+            workspace_fs::remove_dir_all(&target_path)
         } else {
-            std::fs::remove_file(&target_path)
+            workspace_fs::remove_file(&target_path)
         };
 
         self.input_mode = ExplorerInputMode::None;
@@ -914,8 +965,8 @@ impl FileExplorerView {
                     };
                     return;
                 }
-                let new_path = target_dir.join(&buffer);
-                if std::fs::symlink_metadata(&new_path).is_ok() {
+                let new_path = join_entry(&target_dir, &buffer);
+                if entry_exists(&new_path) {
                     self.input_mode = ExplorerInputMode::NewFile {
                         target_dir,
                         buffer,
@@ -923,7 +974,7 @@ impl FileExplorerView {
                     };
                     return;
                 }
-                if let Err(e) = std::fs::write(&new_path, "") {
+                if let Err(e) = workspace_fs::write(&new_path, "") {
                     self.input_mode = ExplorerInputMode::NewFile {
                         target_dir,
                         buffer,
@@ -948,8 +999,8 @@ impl FileExplorerView {
                     };
                     return;
                 }
-                let new_path = target_dir.join(&buffer);
-                if std::fs::symlink_metadata(&new_path).is_ok() {
+                let new_path = join_entry(&target_dir, &buffer);
+                if entry_exists(&new_path) {
                     self.input_mode = ExplorerInputMode::NewFolder {
                         target_dir,
                         buffer,
@@ -957,7 +1008,7 @@ impl FileExplorerView {
                     };
                     return;
                 }
-                if let Err(e) = std::fs::create_dir_all(&new_path) {
+                if let Err(e) = workspace_fs::create_dir_all(&new_path) {
                     self.input_mode = ExplorerInputMode::NewFolder {
                         target_dir,
                         buffer,
@@ -995,9 +1046,9 @@ impl FileExplorerView {
                     self.input_mode = ExplorerInputMode::None;
                     return;
                 };
-                let new_path = parent.join(&buffer);
+                let new_path = join_entry(parent, &buffer);
                 if !rustcode_platform::paths_equivalent(&target_path, &new_path)
-                    && std::fs::symlink_metadata(&new_path).is_ok()
+                    && entry_exists(&new_path)
                 {
                     self.input_mode = ExplorerInputMode::Rename {
                         target_path,
@@ -1007,7 +1058,7 @@ impl FileExplorerView {
                     };
                     return;
                 }
-                if let Err(e) = std::fs::rename(&target_path, &new_path) {
+                if let Err(e) = workspace_fs::rename(&target_path, &new_path) {
                     self.input_mode = ExplorerInputMode::Rename {
                         target_path,
                         buffer,
@@ -1044,10 +1095,10 @@ impl FileExplorerView {
 
     /// Move `src` (file or folder) into `target_dir`, guarding against cycles and collisions.
     pub fn move_entry(&mut self, src: &Path, target_dir: &Path) -> Result<PathBuf, String> {
-        if !src.exists() {
+        if !workspace_fs::exists(src) {
             return Err("Source path does not exist".to_string());
         }
-        if !target_dir.is_dir() {
+        if !workspace_fs::is_dir(target_dir) {
             return Err("Target path is not a directory".to_string());
         }
         if rustcode_platform::paths_equivalent(src, target_dir)
@@ -1058,14 +1109,14 @@ impl FileExplorerView {
         let Some(file_name) = src.file_name() else {
             return Err("Source path has no file name".to_string());
         };
-        let dest = target_dir.join(file_name);
+        let dest = join_entry(target_dir, &file_name.to_string_lossy());
         if rustcode_platform::paths_equivalent(src, &dest) {
             return Err("Source is already in the target directory".to_string());
         }
-        if dest.exists() {
+        if workspace_fs::exists(&dest) {
             return Err("Target destination already exists".to_string());
         }
-        std::fs::rename(src, &dest).map_err(|e| format!("Failed moving entry: {e}"))?;
+        workspace_fs::rename(src, &dest).map_err(|e| format!("Failed moving entry: {e}"))?;
         self.model.update_paths_after_rename(src, &dest);
         self.model.expanded_paths.insert(target_dir.to_path_buf());
         self.model.refresh_from_disk();

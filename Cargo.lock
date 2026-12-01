@@ -3857,6 +3857,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcode-remote"
+version = "0.1.0"
+dependencies = [
+ "parking_lot",
+ "rmp-serde",
+ "rustcode-base",
+ "rustcode-ext-host",
+ "rustcode-platform",
+ "rustcode-protocols",
+ "rustcode-terminal",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "rustcode-terminal"
 version = "0.1.0"
 dependencies = [

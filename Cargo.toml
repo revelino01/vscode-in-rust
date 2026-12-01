@@ -8,6 +8,7 @@ members = [
     "crates/rustcode-protocols",
     "crates/rustcode-ext-host",
     "crates/rustcode-workbench",
+    "crates/rustcode-remote",
     "crates/rustcode-app",
 ]
 

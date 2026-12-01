@@ -1,0 +1,317 @@
+//! Transports that carry the tunnel byte stream: a child process's stdio
+//! (`ssh`, `docker exec`, local `rustcode-server --stdio`) or a TCP socket.
+
+use crate::protocol::RemoteError;
+use parking_lot::Mutex;
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::process::{Child, Command};
+
+pub type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
+pub type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+const STDERR_TAIL_LINES: usize = 40;
+
+/// A program + arguments to spawn as the tunnel carrier.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandSpec {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl CommandSpec {
+    pub fn new(program: impl Into<String>) -> Self {
+        Self {
+            program: program.into(),
+            ..Default::default()
+        }
+    }
+
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    /// Human-readable command line (for logs / error messages).
+    pub fn display(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .map(|a| {
+                if a.contains(' ') {
+                    format!("\"{a}\"")
+                } else {
+                    a.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// How to reach a `rustcode-server`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportSpec {
+    /// Spawn a command whose stdin/stdout carry the tunnel.
+    Command {
+        spec: CommandSpec,
+        description: String,
+    },
+    /// Connect to `rustcode-server --listen` over TCP.
+    Tcp {
+        host: String,
+        port: u16,
+        connection_token: Option<String>,
+    },
+}
+
+impl TransportSpec {
+    pub fn description(&self) -> String {
+        match self {
+            Self::Command { description, .. } => description.clone(),
+            Self::Tcp { host, port, .. } => format!("tcp {host}:{port}"),
+        }
+    }
+}
+
+/// An open transport: the tunnel streams plus the carrier process (if any).
+pub struct OpenedTransport {
+    streams: Option<(BoxedReader, BoxedWriter)>,
+    child: Option<Child>,
+    stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    pub connection_token: Option<String>,
+    pub description: String,
+}
+
+impl std::fmt::Debug for OpenedTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OpenedTransport")
+            .field("description", &self.description)
+            .field("has_child", &self.child.is_some())
+            .finish()
+    }
+}
+
+impl OpenedTransport {
+    /// Wrap already-connected streams (tests, in-process loopback).
+    pub fn from_streams<R, W>(reader: R, writer: W, description: impl Into<String>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        Self {
+            streams: Some((Box::new(reader), Box::new(writer))),
+            child: None,
+            stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            connection_token: None,
+            description: description.into(),
+        }
+    }
+
+    pub fn take_streams(&mut self) -> Option<(BoxedReader, BoxedWriter)> {
+        self.streams.take()
+    }
+
+    pub fn stderr_tail(&self) -> Vec<String> {
+        self.stderr_tail.lock().iter().cloned().collect()
+    }
+
+    pub fn child_id(&self) -> Option<u32> {
+        self.child.as_ref().and_then(Child::id)
+    }
+
+    pub fn kill(&mut self) {
+        if let Some(child) = self.child.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+impl Drop for OpenedTransport {
+    fn drop(&mut self) {
+        self.kill();
+    }
+}
+
+/// Open a transport.
+pub async fn open_transport(spec: &TransportSpec) -> Result<OpenedTransport, RemoteError> {
+    match spec {
+        TransportSpec::Command { spec, description } => spawn_command_transport(spec, description),
+        TransportSpec::Tcp {
+            host,
+            port,
+            connection_token,
+        } => {
+            let stream = tokio::net::TcpStream::connect((host.as_str(), *port))
+                .await
+                .map_err(|e| {
+                    RemoteError::new(
+                        RemoteError::UNAVAILABLE,
+                        format!("cannot connect to {host}:{port}: {e}"),
+                    )
+                })?;
+            let _ = stream.set_nodelay(true);
+            let (r, w) = stream.into_split();
+            let mut opened = OpenedTransport::from_streams(r, w, format!("tcp {host}:{port}"));
+            opened.connection_token = connection_token.clone();
+            Ok(opened)
+        }
+    }
+}
+
+fn spawn_command_transport(spec: &CommandSpec, description: &str) -> Result<OpenedTransport, RemoteError> {
+    let mut cmd = Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (k, v) in &spec.env {
+        cmd.env(k, v);
+    }
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd.spawn().map_err(|e| {
+        RemoteError::new(
+            RemoteError::UNAVAILABLE,
+            format!("failed to start '{}': {e}", spec.display()),
+        )
+    })?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| RemoteError::internal("transport stdin unavailable"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| RemoteError::internal("transport stdout unavailable"))?;
+    let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+    if let Some(stderr) = child.stderr.take() {
+        let tail = Arc::clone(&stderr_tail);
+        tokio::spawn(async move {
+            let mut lines = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = lines.next_line().await {
+                let mut guard = tail.lock();
+                if guard.len() >= STDERR_TAIL_LINES {
+                    guard.pop_front();
+                }
+                guard.push_back(line);
+            }
+        });
+    }
+    Ok(OpenedTransport {
+        streams: Some((Box::new(stdout), Box::new(stdin))),
+        child: Some(child),
+        stderr_tail,
+        connection_token: None,
+        description: description.to_string(),
+    })
+}
+
+/// Executable name of the server for the current platform.
+pub fn server_binary_name() -> &'static str {
+    if cfg!(windows) {
+        "rustcode-server.exe"
+    } else {
+        "rustcode-server"
+    }
+}
+
+/// Locate the local `rustcode-server` binary: `$RUSTCODE_SERVER_BIN`, next to the
+/// running executable (or its parent, for `deps/` test binaries), then `PATH`.
+pub fn locate_server_binary() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RUSTCODE_SERVER_BIN").map(PathBuf::from) {
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut dir = exe.parent().map(Path::to_path_buf);
+        for _ in 0..2 {
+            if let Some(d) = dir.clone() {
+                let candidate = d.join(server_binary_name());
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+                dir = d.parent().map(Path::to_path_buf);
+            }
+        }
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(server_binary_name()))
+        .find(|p| p.is_file())
+}
+
+/// Spec that launches a local `rustcode-server --stdio` (loopback remote).
+pub fn local_server_spec(server_binary: &Path, extra_args: &[String]) -> TransportSpec {
+    TransportSpec::Command {
+        spec: CommandSpec::new(server_binary.display().to_string())
+            .arg("--stdio")
+            .args(extra_args.iter().cloned()),
+        description: "local rustcode-server".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_spec_display_quotes_spaces() {
+        let spec = CommandSpec::new("ssh").arg("-T").arg("my host");
+        assert_eq!(spec.display(), "ssh -T \"my host\"");
+    }
+
+    #[test]
+    fn local_server_spec_uses_stdio() {
+        let spec = local_server_spec(Path::new("/opt/rustcode-server"), &["--node".into(), "/n".into()]);
+        match spec {
+            TransportSpec::Command { spec, .. } => {
+                assert_eq!(spec.args, vec!["--stdio", "--node", "/n"]);
+            }
+            _ => panic!("expected command transport"),
+        }
+    }
+
+    #[tokio::test]
+    async fn failing_command_reports_unavailable() {
+        let spec = TransportSpec::Command {
+            spec: CommandSpec::new("rustcode-definitely-missing-binary-xyz"),
+            description: "missing".into(),
+        };
+        let err = open_transport(&spec).await.unwrap_err();
+        assert_eq!(err.code, RemoteError::UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn tcp_connect_failure_reports_unavailable() {
+        // Bind then drop to obtain a port that is (very likely) closed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let err = open_transport(&TransportSpec::Tcp {
+            host: "127.0.0.1".into(),
+            port,
+            connection_token: None,
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, RemoteError::UNAVAILABLE);
+    }
+}

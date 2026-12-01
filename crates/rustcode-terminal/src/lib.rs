@@ -119,7 +119,8 @@ fn find_in_path(prog: &str) -> bool {
     }
 }
 
-pub(crate) fn resolve_shell_program(shell: &str) -> String {
+/// Resolve a user-configured shell (or the platform default when empty) to an executable.
+pub fn resolve_shell_program(shell: &str) -> String {
     #[cfg(windows)]
     {
         if !shell.is_empty() {

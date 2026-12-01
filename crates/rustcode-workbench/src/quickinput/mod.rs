@@ -3,9 +3,11 @@
 use crate::search::engine::{parse_nucleo_pattern, score_nucleo_match};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher};
 use rustcode_platform::render::{
-    EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Scene, Shadow,
-    View, WorkbenchThemeStyles,
+    ime_text_display_width, render_ime_preedit, EventResult, FontMetrics, GlyphRun,
+    ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Scene, Shadow, View,
+    WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::path::PathBuf;
@@ -407,6 +409,9 @@ pub enum PaletteAction {
 pub struct CommandPaletteView {
     pub model: CommandPalette,
     pub last_action: Option<PaletteAction>,
+    pub localizer: Localizer,
+    pub ime_composition: Option<ImeComposition>,
+    pub ime_enabled: bool,
 }
 
 impl Default for CommandPaletteView {
@@ -420,7 +425,51 @@ impl CommandPaletteView {
         Self {
             model,
             last_action: None,
+            localizer: Localizer::default(),
+            ime_composition: None,
+            ime_enabled: false,
         }
+    }
+
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let input_h = 36.0f32.min(bounds.height());
+        let prompt_x = (bounds.min_x() + 12.0).min(bounds.max_x());
+        let text_y = bounds.min_y() + ((input_h - font.line_height) / 2.0).max(0.0);
+        let max_input_x = (bounds.max_x() - 6.0).max(prompt_x);
+
+        let (prompt_str, display_query) =
+            if let Some(stripped) = self.model.query.strip_prefix('>') {
+                ("> ", stripped)
+            } else if let Some(stripped) = self.model.query.strip_prefix('#') {
+                ("# ", stripped)
+            } else if let Some(stripped) = self.model.query.strip_prefix('@') {
+                ("@ ", stripped)
+            } else if let Some(stripped) = self.model.query.strip_prefix(':') {
+                (": ", stripped)
+            } else {
+                ("> ", self.model.query.as_str())
+            };
+        let prompt_w = font.text_width(prompt_str);
+        let query_w = ime_text_display_width(display_query) as f32 * font.char_width;
+        let preedit_w = self
+            .ime_composition
+            .as_ref()
+            .filter(|c| !c.text.is_empty())
+            .map_or(0.0, |c| {
+                let (_, sel_end) = c.selection_range();
+                ime_text_display_width(&c.text[..sel_end]) as f32 * font.char_width
+            });
+        let x = (prompt_x + prompt_w + query_w + preedit_w)
+            .clamp(bounds.min_x(), (max_input_x - 2.0).max(bounds.min_x()));
+        Some(Rect::from_xywh(
+            x,
+            text_y,
+            font.char_width.max(2.0),
+            font.line_height.min(bounds.height()).max(1.0),
+        ))
     }
 }
 
@@ -444,13 +493,14 @@ impl View for CommandPaletteView {
             color: rustcode_platform::render::Rgba::new(0.0, 0.0, 0.0, 0.4),
         });
 
-        // Popup background with rounded border
+        // Popup background with rounded border + High Contrast outline when configured
         scene.push_quad(
             Quad::new(bounds)
                 .with_background(theme.command_palette_bg)
                 .with_border(theme.command_palette_border, 1.0)
                 .with_corner_radius(6.0),
         );
+        theme.push_contrast_outline(scene, bounds, true);
 
         // Input container (clamped to bounds height)
         let input_h = 36.0f32.min(bounds.height());
@@ -487,11 +537,12 @@ impl View for CommandPaletteView {
             ));
         }
 
-        // Query text
+        // Query text or placeholder
         let query_x = (prompt_x + prompt_w).min(max_input_x);
-        let query_w = font
-            .text_width(display_query)
+        let query_w = (ime_text_display_width(display_query) as f32 * font.char_width)
             .min((max_input_x - query_x).max(0.0));
+        let active_preedit = self.ime_composition.as_ref().filter(|c| !c.text.is_empty());
+
         if !display_query.is_empty() && query_w > 0.0 && text_h > 0.0 {
             scene.push_text(GlyphRun::new(
                 display_query.to_string(),
@@ -500,14 +551,63 @@ impl View for CommandPaletteView {
                 theme.command_palette_fg,
                 font.font_size,
             ));
+        } else if display_query.is_empty() && active_preedit.is_none() && text_h > 0.0 {
+            let placeholder = match self.model.mode {
+                QuickInputMode::Command => self
+                    .localizer
+                    .t("commandPalette.placeholder", "Type a command or search..."),
+                QuickInputMode::File => self
+                    .localizer
+                    .t("commandPalette.filePlaceholder", "Search files by name..."),
+                QuickInputMode::WorkspaceSymbol => self
+                    .localizer
+                    .t("commandPalette.symbolPlaceholder", "Search workspace symbols..."),
+                QuickInputMode::DocumentSymbol => self
+                    .localizer
+                    .t("commandPalette.docSymbolPlaceholder", "Go to symbol in editor..."),
+                QuickInputMode::Line => self
+                    .localizer
+                    .t("commandPalette.linePlaceholder", "Type a line number to go to..."),
+            };
+            let ph_w = (ime_text_display_width(&placeholder) as f32 * font.char_width)
+                .min((max_input_x - query_x).max(0.0));
+            if ph_w > 0.0 {
+                scene.push_text(GlyphRun::new(
+                    placeholder,
+                    Point::new(query_x, text_y),
+                    Rect::from_xywh(query_x, text_y, ph_w, text_h),
+                    theme.tab_inactive_fg,
+                    font.font_size,
+                ));
+            }
         }
 
-        // Blinking cursor after query
-        let cursor_x = (query_x + query_w).min((bounds.max_x() - 4.0).max(bounds.min_x()));
-        let cursor_w = 2.0f32.min((bounds.max_x() - cursor_x).max(0.0));
-        if cursor_w > 0.0 && text_h > 0.0 {
-            let cursor_rect = Rect::from_xywh(cursor_x, text_y, cursor_w, text_h);
-            scene.push_quad(Quad::new(cursor_rect).with_background(theme.editor_cursor));
+        // Inline IME preedit or regular cursor
+        if let Some(comp) = active_preedit {
+            let clip = Rect::from_xywh(
+                query_x,
+                bounds.min_y(),
+                (max_input_x - query_x).max(0.0),
+                input_h,
+            );
+            render_ime_preedit(
+                scene,
+                comp,
+                query_x + query_w,
+                text_y,
+                clip,
+                font,
+                theme.command_palette_fg,
+                theme.command_palette_fg,
+                theme.editor_cursor,
+            );
+        } else {
+            let cursor_x = (query_x + query_w).min((bounds.max_x() - 4.0).max(bounds.min_x()));
+            let cursor_w = 2.0f32.min((bounds.max_x() - cursor_x).max(0.0));
+            if cursor_w > 0.0 && text_h > 0.0 {
+                let cursor_rect = Rect::from_xywh(cursor_x, text_y, cursor_w, text_h);
+                scene.push_quad(Quad::new(cursor_rect).with_background(theme.editor_cursor));
+            }
         }
 
         // Divider line below input
@@ -781,6 +881,31 @@ impl View for CommandPaletteView {
                     }
                 }
                 EventResult::Ignored
+            }
+            InputEvent::ImeEnabled => {
+                self.ime_enabled = true;
+                EventResult::Consumed
+            }
+            InputEvent::ImeDisabled => {
+                self.ime_enabled = false;
+                self.ime_composition = None;
+                EventResult::Consumed
+            }
+            InputEvent::ImePreedit { text, cursor } => {
+                if text.is_empty() {
+                    self.ime_composition = None;
+                } else {
+                    self.ime_composition = Some(ImeComposition::new(text.clone(), *cursor));
+                }
+                EventResult::Consumed
+            }
+            InputEvent::ImeCommit(text) => {
+                self.ime_composition = None;
+                if !text.is_empty() {
+                    self.model.query.push_str(text);
+                    self.model.refilter();
+                }
+                EventResult::Consumed
             }
             _ => EventResult::Ignored,
         }

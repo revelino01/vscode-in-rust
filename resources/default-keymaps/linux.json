@@ -215,5 +215,9 @@
   {
     "key": "ctrl+shift+b",
     "command": "workbench.action.tasks.build"
+  },
+  {
+    "key": "alt+f1",
+    "command": "editor.action.accessibilityHelp"
   }
 ]

@@ -1,7 +1,11 @@
 //! VS Code extension manifest parser (`package.json`) and loader.
 
+use rustcode_platform::i18n::{
+    locale_fallback_chain, normalize_locale_tag, parse_nls_bundle_json, RegisteredLanguagePack,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -71,6 +75,27 @@ pub struct Contributions {
     pub icon_themes: Option<Vec<IconThemeContribution>>,
     #[serde(rename = "productIconThemes", default)]
     pub product_icon_themes: Option<Vec<ProductIconThemeContribution>>,
+    #[serde(default)]
+    pub localizations: Option<Vec<LocalizationContribution>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalizationTranslation {
+    pub id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalizationContribution {
+    pub language_id: String,
+    #[serde(default)]
+    pub language_name: Option<String>,
+    #[serde(default)]
+    pub localized_language_name: Option<String>,
+    #[serde(default)]
+    pub translations: Vec<LocalizationTranslation>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -462,6 +487,50 @@ impl LoadedExtension {
             && (self.id().eq_ignore_ascii_case(trimmed)
                 || self.manifest.name.eq_ignore_ascii_case(trimmed))
     }
+
+    /// Extract contributed language packs from `contributes.localizations`.
+    pub fn localization_packs(&self) -> Vec<RegisteredLanguagePack> {
+        let Some(localizations) = self
+            .manifest
+            .contributes
+            .as_ref()
+            .and_then(|c| c.localizations.as_ref())
+        else {
+            return Vec::new();
+        };
+        let ext_id = self.id();
+        localizations
+            .iter()
+            .filter_map(|loc| {
+                let lang_id = normalize_locale_tag(&loc.language_id);
+                if lang_id.is_empty() {
+                    return None;
+                }
+                let vscode_path = loc
+                    .translations
+                    .iter()
+                    .find(|t| t.id.eq_ignore_ascii_case("vscode"))
+                    .map(|t| {
+                        let rel = t.path.trim_start_matches("./").trim_start_matches(".\\");
+                        self.root_dir.join(rel)
+                    });
+                Some(RegisteredLanguagePack {
+                    language_id: lang_id.clone(),
+                    language_name: loc
+                        .language_name
+                        .clone()
+                        .unwrap_or_else(|| lang_id.clone()),
+                    localized_language_name: loc
+                        .localized_language_name
+                        .clone()
+                        .or_else(|| loc.language_name.clone())
+                        .unwrap_or(lang_id),
+                    extension_id: ext_id.clone(),
+                    vscode_translation_path: vscode_path,
+                })
+            })
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -533,15 +602,41 @@ impl ExtensionLoader {
         serde_json::from_str(json_str).map_err(|e| format!("Failed to parse extension manifest: {}", e))
     }
 
-    /// Load extension from directory containing package.json.
+    /// Parse manifest from JSON string and substitute `%key%` placeholders using `nls`.
+    pub fn parse_manifest_with_nls(
+        json_str: &str,
+        nls: &HashMap<String, String>,
+    ) -> Result<ExtensionManifest, String> {
+        if nls.is_empty() {
+            return Self::parse_manifest(json_str);
+        }
+        let mut root: Value = serde_json::from_str(json_str)
+            .map_err(|e| format!("Failed to parse extension manifest: {}", e))?;
+        apply_nls_to_manifest_value(&mut root, nls);
+        serde_json::from_value(root)
+            .map_err(|e| format!("Failed to parse extension manifest: {}", e))
+    }
+
+    /// Load extension from directory containing package.json using default English nls.
     pub fn load_from_dir<P: AsRef<Path>>(&mut self, dir: P) -> Result<&LoadedExtension, String> {
-        let manifest_path = dir.as_ref().join("package.json");
+        self.load_from_dir_for_locale(dir, "en")
+    }
+
+    /// Load extension from directory and resolve `package.nls*.json` for `locale`.
+    pub fn load_from_dir_for_locale<P: AsRef<Path>>(
+        &mut self,
+        dir: P,
+        locale: &str,
+    ) -> Result<&LoadedExtension, String> {
+        let dir_path = dir.as_ref();
+        let manifest_path = dir_path.join("package.json");
         let content = std::fs::read_to_string(&manifest_path)
             .map_err(|e| format!("Could not read {}: {}", manifest_path.display(), e))?;
 
-        let manifest = Self::parse_manifest(&content)?;
+        let nls = load_package_nls_table(dir_path, locale);
+        let manifest = Self::parse_manifest_with_nls(&content, &nls)?;
         self.extensions.push(LoadedExtension {
-            root_dir: dir.as_ref().to_path_buf(),
+            root_dir: dir_path.to_path_buf(),
             manifest,
             is_activated: false,
         });
@@ -627,6 +722,104 @@ impl ExtensionLoader {
     pub fn snapshot_for(&self, extension_id: &str) -> Option<ExtensionSnapshot> {
         self.loaded_extension(extension_id)
             .map(ExtensionSnapshot::from_loaded)
+    }
+}
+
+/// Load and merge `package.nls.json` + locale-chain `package.nls.<locale>.json` files from `dir`.
+pub fn load_package_nls_table(dir: &Path, locale: &str) -> HashMap<String, String> {
+    let mut table = HashMap::new();
+    let dir_entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|entry| entry.path()))
+        .collect();
+
+    let load_matching_file = |filename: &str, out: &mut HashMap<String, String>| {
+        let matched = dir_entries.iter().find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(filename))
+        });
+        if let Some(path) = matched {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(parsed) = parse_nls_bundle_json(&raw) {
+                    out.extend(parsed);
+                }
+            }
+        }
+    };
+
+    load_matching_file("package.nls.json", &mut table);
+    for loc in locale_fallback_chain(locale).into_iter().rev() {
+        load_matching_file(&format!("package.nls.{loc}.json"), &mut table);
+    }
+    table
+}
+
+/// Replace `%key%` tokens inside a string using `nls`, leaving unknown placeholders untouched.
+pub fn substitute_nls_placeholders(input: &str, nls: &HashMap<String, String>) -> String {
+    if nls.is_empty() || !input.contains('%') {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if let Some(rel_end) = input[i + 1..].find('%') {
+                let key = &input[i + 1..i + 1 + rel_end];
+                if !key.is_empty() && !key.contains('\n') {
+                    if let Some(replacement) = nls.get(key) {
+                        out.push_str(replacement);
+                        i += 2 + rel_end;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn substitute_nls_in_json_value(value: &mut Value, nls: &HashMap<String, String>) {
+    match value {
+        Value::String(s) => {
+            *s = substitute_nls_placeholders(s, nls);
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                substitute_nls_in_json_value(item, nls);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                substitute_nls_in_json_value(v, nls);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Apply `%key%` localization to `displayName`, `description`, and all nested strings under
+/// `contributes` in a parsed extension `package.json` value.
+pub fn apply_nls_to_manifest_value(root: &mut Value, nls: &HashMap<String, String>) {
+    if nls.is_empty() {
+        return;
+    }
+    let Some(obj) = root.as_object_mut() else {
+        return;
+    };
+    for top_field in ["displayName", "description"] {
+        if let Some(val @ Value::String(_)) = obj.get_mut(top_field) {
+            substitute_nls_in_json_value(val, nls);
+        }
+    }
+    if let Some(contributes) = obj.get_mut("contributes") {
+        substitute_nls_in_json_value(contributes, nls);
     }
 }
 
@@ -857,5 +1050,128 @@ mod tests {
         assert_eq!(cloned.snapshots().len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_manifest_package_nls_placeholder_substitution_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("rustcode_nls_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{
+                "name": "nls-sample",
+                "publisher": "rustcode",
+                "version": "1.0.0",
+                "displayName": "%ext.displayName%",
+                "description": "%ext.description%",
+                "contributes": {
+                    "commands": [
+                        { "command": "sample.run", "title": "%cmd.run.title%", "category": "%cmd.cat%" }
+                    ],
+                    "views": {
+                        "explorer": [
+                            { "id": "sample.view", "name": "%view.name%" }
+                        ]
+                    },
+                    "menus": {
+                        "editor/context": [
+                            { "command": "sample.run", "title": "%cmd.run.title%" }
+                        ]
+                    },
+                    "configuration": {
+                        "title": "%cfg.title%",
+                        "properties": {
+                            "sample.flag": {
+                                "type": "boolean",
+                                "description": "%cfg.flag.desc%"
+                            }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("package.nls.json"),
+            r#"{
+                "ext.displayName": "Sample Extension",
+                "ext.description": { "message": "Default EN description", "comment": ["desc"] },
+                "cmd.run.title": "Run Sample",
+                "cmd.cat": "Sample",
+                "view.name": "Sample Tree",
+                "cfg.title": "Sample Config",
+                "cfg.flag.desc": { "message": "Enable flag", "comment": ["config"] }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package.nls.zh.json"),
+            r#"{
+                "ext.displayName": "示例扩展",
+                "cmd.run.title": "运行示例"
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("package.nls.zh-tw.json"),
+            r#"{
+                "cmd.run.title": "執行範例"
+            }"#,
+        )
+        .unwrap();
+
+        let mut loader = ExtensionLoader::new();
+        let ext = loader.load_from_dir_for_locale(&dir, "zh-TW").unwrap();
+        assert_eq!(ext.manifest.display_name.as_deref(), Some("示例扩展"));
+        assert_eq!(
+            ext.manifest.description.as_deref(),
+            Some("Default EN description")
+        );
+        let contrib = ext.manifest.contributes.as_ref().unwrap();
+        assert_eq!(
+            contrib.commands.as_ref().unwrap()[0].title,
+            "執行範例"
+        );
+        assert_eq!(
+            contrib.commands.as_ref().unwrap()[0].category.as_deref(),
+            Some("Sample")
+        );
+        assert_eq!(
+            contrib.views.as_ref().unwrap()["explorer"][0].name,
+            "Sample Tree"
+        );
+        assert_eq!(
+            contrib.configuration.as_ref().unwrap()["properties"]["sample.flag"]["description"],
+            "Enable flag"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_manifest_contributes_localizations_and_language_pack_discovery() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let pack_dir = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("resources/language-packs/de");
+
+        let mut loader = ExtensionLoader::new();
+        let ext = loader.load_from_dir_for_locale(&pack_dir, "de").unwrap();
+        let packs = ext.localization_packs();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].language_id, "de");
+        assert_eq!(packs[0].language_name, "German");
+        assert_eq!(packs[0].localized_language_name, "Deutsch");
+        assert!(packs[0]
+            .vscode_translation_path
+            .as_ref()
+            .unwrap()
+            .exists());
     }
 }

@@ -1,9 +1,10 @@
 //! Activity Bar icon strip, view containers, and GPUI ActivityBarView component.
 
 use rustcode_platform::render::{
-    EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
+    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +89,7 @@ pub enum ActivityBarAction {
 pub struct ActivityBarView {
     pub model: ActivityBar,
     pub last_action: Option<ActivityBarAction>,
+    pub localizer: Localizer,
 }
 
 impl Default for ActivityBarView {
@@ -101,6 +103,23 @@ impl ActivityBarView {
         Self {
             model,
             last_action: None,
+            localizer: Localizer::default(),
+        }
+    }
+
+    pub fn localized_title(&self, item: &ActivityBarItem) -> String {
+        let key = match item.view_container_id.as_str() {
+            "explorer" => Some("activityBar.explorer"),
+            "search" => Some("activityBar.search"),
+            "scm" => Some("activityBar.scm"),
+            "debug" => Some("activityBar.debug"),
+            "extensions" => Some("activityBar.extensions"),
+            "testing" => Some("activityBar.testing"),
+            _ => None,
+        };
+        match key {
+            Some(k) => self.localizer.t(k, &item.title),
+            None => item.title.clone(),
         }
     }
 
@@ -129,8 +148,9 @@ impl View for ActivityBarView {
         font: &FontMetrics,
         scene: &mut Scene,
     ) {
-        // Background
+        // Background + optional High Contrast right edge border
         scene.push_quad(Quad::new(bounds).with_background(theme.activity_bar_bg));
+        theme.push_contrast_edges(scene, bounds, Edges::new(0.0, 1.0, 0.0, 0.0));
 
         let slot_h = 48.0;
         for (idx, item) in self.model.items.iter().enumerate() {

@@ -1,6 +1,6 @@
 //! Theme service loading VS Code theme JSON files.
 
-use crate::configuration::ConfigurationService;
+use crate::configuration::{ConfigurationService, ConfigurationTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -9,12 +9,61 @@ const EMBEDDED_DARK_PLUS_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_plus.json");
 const EMBEDDED_LIGHT_PLUS_JSON: &str =
     include_str!("../../../../resources/default-themes/light_plus.json");
+const EMBEDDED_HC_BLACK_JSON: &str =
+    include_str!("../../../../resources/themes/hc_black.json");
+const EMBEDDED_HC_LIGHT_JSON: &str =
+    include_str!("../../../../resources/themes/hc_light.json");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeKind {
     Dark,
     Light,
     HighContrast,
+    HighContrastLight,
+}
+
+impl ThemeKind {
+    pub fn is_high_contrast(self) -> bool {
+        matches!(self, Self::HighContrast | Self::HighContrastLight)
+    }
+
+    pub fn is_light(self) -> bool {
+        matches!(self, Self::Light | Self::HighContrastLight)
+    }
+}
+
+/// Detect whether the host OS currently has High Contrast mode enabled.
+///
+/// On Windows, queries `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` via `windows-sys`.
+/// Other platforms return `false`.
+pub fn detect_os_high_contrast() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            SystemParametersInfoW, SPI_GETHIGHCONTRAST,
+        };
+        let mut hc = HIGHCONTRASTW {
+            cbSize: std::mem::size_of::<HIGHCONTRASTW>() as u32,
+            dwFlags: 0,
+            lpszDefaultScheme: std::ptr::null_mut(),
+        };
+        // SAFETY: `hc` is initialized with `cbSize = size_of::<HIGHCONTRASTW>()` and
+        // `SystemParametersInfoW` writes only `dwFlags` and `lpszDefaultScheme` within `hc`.
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                hc.cbSize,
+                (&mut hc as *mut HIGHCONTRASTW).cast(),
+                0,
+            )
+        };
+        ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +184,7 @@ pub struct ThemeService {
     active_icon_theme_id: Option<String>,
     product_icon_themes: HashMap<String, ProductIconTheme>,
     active_product_icon_theme_id: Option<String>,
+    previous_non_hc_theme: Option<String>,
 }
 
 impl Default for ThemeService {
@@ -153,6 +203,7 @@ impl ThemeService {
             active_icon_theme_id: Some("vs-seti".to_string()),
             product_icon_themes: HashMap::new(),
             active_product_icon_theme_id: Some("Default".to_string()),
+            previous_non_hc_theme: None,
         };
         let _ = svc.register_builtin_themes(None);
         svc.register_builtin_icon_themes();
@@ -271,10 +322,56 @@ impl ThemeService {
         &mut self,
         config: &ConfigurationService,
     ) -> Result<bool, String> {
+        self.sync_with_configuration_and_os(config, detect_os_high_contrast())
+    }
+
+    /// Synchronize active themes with `ConfigurationService`, honoring `window.autoDetectHighContrast`
+    /// when `os_high_contrast` is `true`.
+    pub fn sync_with_configuration_and_os(
+        &mut self,
+        config: &ConfigurationService,
+        os_high_contrast: bool,
+    ) -> Result<bool, String> {
         let Some(theme_name) = config.get::<String>("workbench.colorTheme") else {
             return Ok(false);
         };
-        self.set_theme_by_name(&theme_name)?;
+        let auto_hc = config
+            .get::<bool>("window.autoDetectHighContrast")
+            .unwrap_or(true);
+        if auto_hc && os_high_contrast {
+            let base_kind = self
+                .get_theme(&theme_name)
+                .map(|t| t.kind)
+                .unwrap_or(self.current_theme.kind);
+            if !base_kind.is_high_contrast() {
+                self.previous_non_hc_theme = Some(
+                    self.get_theme(&theme_name)
+                        .map(|t| t.name.clone())
+                        .unwrap_or_else(|| theme_name.clone()),
+                );
+                let preferred = if base_kind.is_light() {
+                    config
+                        .get::<String>("workbench.preferredHighContrastLightColorTheme")
+                        .unwrap_or_else(|| "Default High Contrast Light".to_string())
+                } else {
+                    config
+                        .get::<String>("workbench.preferredHighContrastColorTheme")
+                        .unwrap_or_else(|| "Default High Contrast".to_string())
+                };
+                if self.set_theme_by_name(&preferred).is_err() {
+                    self.set_theme_by_name(&theme_name)?;
+                }
+            } else {
+                self.set_theme_by_name(&theme_name)?;
+            }
+        } else {
+            if let Some(t) = self.get_theme(&theme_name) {
+                if !t.kind.is_high_contrast() {
+                    self.previous_non_hc_theme = Some(t.name.clone());
+                }
+            }
+            self.set_theme_by_name(&theme_name)?;
+        }
         if let Some(icon_theme) = config.get::<String>("workbench.iconTheme") {
             let norm = normalize_theme_key(&icon_theme);
             if self.icon_themes.contains_key(&norm) {
@@ -288,6 +385,49 @@ impl ThemeService {
             }
         }
         Ok(true)
+    }
+
+    /// Toggle between the current normal color theme and the preferred High Contrast theme,
+    /// updating `workbench.colorTheme` in `config` (User scope).
+    pub fn toggle_high_contrast(
+        &mut self,
+        config: &ConfigurationService,
+    ) -> Result<String, String> {
+        let target_name = if self.current_theme.kind.is_high_contrast() {
+            self.previous_non_hc_theme
+                .clone()
+                .filter(|prev| {
+                    self.get_theme(prev)
+                        .is_some_and(|t| !t.kind.is_high_contrast())
+                })
+                .unwrap_or_else(|| {
+                    if self.current_theme.kind == ThemeKind::HighContrastLight {
+                        "Default Light+".to_string()
+                    } else {
+                        "Default Dark+".to_string()
+                    }
+                })
+        } else {
+            self.previous_non_hc_theme = Some(self.current_theme.name.clone());
+            if self.current_theme.kind.is_light() {
+                config
+                    .get::<String>("workbench.preferredHighContrastLightColorTheme")
+                    .unwrap_or_else(|| "Default High Contrast Light".to_string())
+            } else {
+                config
+                    .get::<String>("workbench.preferredHighContrastColorTheme")
+                    .unwrap_or_else(|| "Default High Contrast".to_string())
+            }
+        };
+
+        self.set_theme_by_name(&target_name)?;
+        let active_name = self.current_theme.name.clone();
+        config.update(
+            "workbench.colorTheme",
+            serde_json::Value::String(active_name.clone()),
+            ConfigurationTarget::User,
+        )?;
+        Ok(active_name)
     }
 
     pub fn register_icon_theme(&mut self, theme: IconTheme) {
@@ -485,29 +625,31 @@ impl ThemeService {
         Ok(theme)
     }
 
-    /// Register built-in Dark+ and Light+ themes from `themes_dir` (if provided and files exist),
-    /// falling back to `resources/default-themes` or embedded theme definitions.
+    /// Register built-in Dark+, Light+, High Contrast, and High Contrast Light themes
+    /// from `themes_dir` (if provided and files exist), falling back to `resources/default-themes`,
+    /// `resources/themes`, or embedded theme definitions.
     pub fn register_builtin_themes(&mut self, themes_dir: Option<&Path>) -> Result<(), String> {
         let fallback_dir = Path::new("resources").join("default-themes");
+        let hc_fallback_dir = Path::new("resources").join("themes");
         let dir_opt = themes_dir.or_else(|| fallback_dir.is_dir().then_some(fallback_dir.as_path()));
+        let hc_dir_opt =
+            themes_dir.or_else(|| hc_fallback_dir.is_dir().then_some(hc_fallback_dir.as_path()));
 
-        let dark_theme = match dir_opt.map(|d| d.join("dark_plus.json")) {
-            Some(path) if path.is_file() => self.load_theme_from_disk(&path)?,
-            _ => {
-                let parsed = Self::parse_theme_json(EMBEDDED_DARK_PLUS_JSON)?;
-                self.register_theme(parsed.clone());
-                parsed
+        let mut load_or_embed = |dir: Option<&Path>, file: &str, embedded: &str| -> Result<ColorTheme, String> {
+            match dir.map(|d| d.join(file)) {
+                Some(path) if path.is_file() => self.load_theme_from_disk(&path),
+                _ => {
+                    let parsed = Self::parse_theme_json(embedded)?;
+                    self.register_theme(parsed.clone());
+                    Ok(parsed)
+                }
             }
         };
 
-        let light_theme = match dir_opt.map(|d| d.join("light_plus.json")) {
-            Some(path) if path.is_file() => self.load_theme_from_disk(&path)?,
-            _ => {
-                let parsed = Self::parse_theme_json(EMBEDDED_LIGHT_PLUS_JSON)?;
-                self.register_theme(parsed.clone());
-                parsed
-            }
-        };
+        let dark_theme = load_or_embed(dir_opt, "dark_plus.json", EMBEDDED_DARK_PLUS_JSON)?;
+        let light_theme = load_or_embed(dir_opt, "light_plus.json", EMBEDDED_LIGHT_PLUS_JSON)?;
+        let hc_black_theme = load_or_embed(hc_dir_opt, "hc_black.json", EMBEDDED_HC_BLACK_JSON)?;
+        let hc_light_theme = load_or_embed(hc_dir_opt, "hc_light.json", EMBEDDED_HC_LIGHT_JSON)?;
 
         for alias in ["Default Dark+", "Dark+", "dark_plus"] {
             self.register_alias(alias, &dark_theme.name);
@@ -515,8 +657,23 @@ impl ThemeService {
         for alias in ["Default Light+", "Light+", "light_plus"] {
             self.register_alias(alias, &light_theme.name);
         }
+        for alias in [
+            "Default High Contrast",
+            "Default High Contrast Dark",
+            "High Contrast",
+            "hc_black",
+        ] {
+            self.register_alias(alias, &hc_black_theme.name);
+        }
+        for alias in [
+            "Default High Contrast Light",
+            "High Contrast Light",
+            "hc_light",
+        ] {
+            self.register_alias(alias, &hc_light_theme.name);
+        }
 
-        // Refresh active theme if it corresponds to one of the built-in dark/light themes
+        // Refresh active theme if it corresponds to one of the built-in themes
         let active_key = normalize_theme_key(&self.current_theme.name);
         if active_key == normalize_theme_key("Default Dark+")
             || active_key == normalize_theme_key(&dark_theme.name)
@@ -526,6 +683,10 @@ impl ThemeService {
             || active_key == normalize_theme_key(&light_theme.name)
         {
             self.current_theme = light_theme;
+        } else if active_key == normalize_theme_key(&hc_black_theme.name) {
+            self.current_theme = hc_black_theme;
+        } else if active_key == normalize_theme_key(&hc_light_theme.name) {
+            self.current_theme = hc_light_theme;
         }
 
         Ok(())
@@ -539,7 +700,8 @@ impl ThemeService {
         let name = raw.name.unwrap_or_else(|| "Custom Theme".to_string());
         let kind = match raw.theme_type.as_deref() {
             Some("light") => ThemeKind::Light,
-            Some("hc") | Some("hcDark") | Some("hcLight") => ThemeKind::HighContrast,
+            Some("hcLight") | Some("hc-light") => ThemeKind::HighContrastLight,
+            Some("hc") | Some("hcDark") | Some("hc-black") => ThemeKind::HighContrast,
             _ => ThemeKind::Dark,
         };
 
@@ -833,5 +995,55 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_high_contrast_themes_kind_auto_detect_and_toggle() {
+        let mut themes = ThemeService::new();
+        let hc_dark = themes.get_theme("Default High Contrast").unwrap().clone();
+        assert_eq!(hc_dark.kind, ThemeKind::HighContrast);
+        assert!(hc_dark.kind.is_high_contrast());
+        assert!(!hc_dark.kind.is_light());
+        assert_eq!(hc_dark.colors.get("contrastBorder").map(String::as_str), Some("#6fc3df"));
+        assert_eq!(
+            hc_dark.colors.get("contrastActiveBorder").map(String::as_str),
+            Some("#f38518")
+        );
+
+        let hc_light = themes.get_theme("Default High Contrast Light").unwrap().clone();
+        assert_eq!(hc_light.kind, ThemeKind::HighContrastLight);
+        assert!(hc_light.kind.is_high_contrast());
+        assert!(hc_light.kind.is_light());
+        assert_eq!(hc_light.colors.get("contrastBorder").map(String::as_str), Some("#0f4a85"));
+
+        // autoDetectHighContrast with os_high_contrast=true switches to preferred HC theme
+        let cfg = ConfigurationService::new();
+        themes.sync_with_configuration_and_os(&cfg, true).unwrap();
+        assert_eq!(themes.current().name, "Default High Contrast");
+        assert_eq!(themes.current().kind, ThemeKind::HighContrast);
+
+        // Toggle back restores previous non-HC Dark theme
+        let restored = themes.toggle_high_contrast(&cfg).unwrap();
+        assert!(restored.contains("Dark"));
+        assert_eq!(themes.current().kind, ThemeKind::Dark);
+
+        // Switching to Light+ then toggling HC picks High Contrast Light
+        cfg.update(
+            "workbench.colorTheme",
+            json!("Default Light+"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+        themes.sync_with_configuration_and_os(&cfg, false).unwrap();
+        assert_eq!(themes.current().kind, ThemeKind::Light);
+
+        let hc_light_name = themes.toggle_high_contrast(&cfg).unwrap();
+        assert_eq!(hc_light_name, "Default High Contrast Light");
+        assert_eq!(themes.current().kind, ThemeKind::HighContrastLight);
+
+        // Toggle back returns to Light+
+        let back = themes.toggle_high_contrast(&cfg).unwrap();
+        assert_eq!(themes.current().kind, ThemeKind::Light);
+        assert!(back.contains("Light"));
     }
 }

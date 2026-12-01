@@ -1,9 +1,10 @@
 //! Status bar item management, sorting, and GPUI StatusBarView component.
 
 use rustcode_platform::render::{
-    EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
+    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
 
 pub const STATUS_GIT_BRANCH_ID: &str = "workbench.status.gitBranch";
@@ -134,6 +135,7 @@ pub enum StatusBarAction {
 pub struct StatusBarView {
     pub model: StatusBar,
     pub last_action: Option<StatusBarAction>,
+    pub localizer: Localizer,
 }
 
 impl Default for StatusBarView {
@@ -147,7 +149,34 @@ impl StatusBarView {
         Self {
             model,
             last_action: None,
+            localizer: Localizer::default(),
         }
+    }
+
+    pub fn localized_item_tooltip(&self, item: &StatusBarItem) -> Option<String> {
+        let raw = item.tooltip.as_deref()?;
+        if item.id == STATUS_PROBLEMS_ID && raw.eq_ignore_ascii_case("No problems") {
+            return Some(self.localizer.t("statusBar.noProblems", raw));
+        }
+        if item.id == STATUS_GIT_BRANCH_ID {
+            if let Some(branch) = raw.strip_prefix("Git Branch: ") {
+                return Some(
+                    self.localizer
+                        .localize("statusBar.gitBranch", "Git Branch: {0}", &[branch]),
+                );
+            }
+        }
+        Some(raw.to_string())
+    }
+
+    pub fn localized_item_text(&self, item: &StatusBarItem) -> String {
+        if item.id == STATUS_PROBLEMS_ID && item.text == "$(error) 0  $(warning) 0" {
+            let translated = self.localizer.t("statusBar.noProblems", "");
+            if !translated.is_empty() {
+                return translated;
+            }
+        }
+        item.text.clone()
     }
 
     pub fn item_rects(&self, bounds: Rect, font: &FontMetrics) -> Vec<(StatusBarItem, Rect)> {
@@ -156,19 +185,23 @@ impl StatusBarView {
         // Left items
         let mut cur_x = bounds.min_x() + 8.0;
         for item in self.model.left_items() {
-            let w = font.text_width(&item.text);
+            let mut localized = item.clone();
+            localized.text = self.localized_item_text(item);
+            let w = font.text_width(&localized.text);
             let rect = Rect::from_xywh(cur_x, bounds.min_y(), w, bounds.height());
-            result.push((item.clone(), rect));
+            result.push((localized, rect));
             cur_x += w + 14.0;
         }
 
         // Right items
         let mut right_x = bounds.max_x() - 8.0;
         for item in self.model.right_items() {
-            let w = font.text_width(&item.text);
+            let mut localized = item.clone();
+            localized.text = self.localized_item_text(item);
+            let w = font.text_width(&localized.text);
             right_x -= w;
             let rect = Rect::from_xywh(right_x, bounds.min_y(), w, bounds.height());
-            result.push((item.clone(), rect));
+            result.push((localized, rect));
             right_x -= 14.0;
         }
 
@@ -184,8 +217,9 @@ impl View for StatusBarView {
         font: &FontMetrics,
         scene: &mut Scene,
     ) {
-        // Status bar background quad
+        // Status bar background quad + optional High Contrast top edge border
         scene.push_quad(Quad::new(bounds).with_background(theme.statusbar_bg));
+        theme.push_contrast_edges(scene, bounds, Edges::new(1.0, 0.0, 0.0, 0.0));
 
         let rects = self.item_rects(bounds, font);
         for (item, rect) in rects {

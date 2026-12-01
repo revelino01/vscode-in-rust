@@ -318,6 +318,39 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             SettingsValueType::Object,
             serde_json::json!({ "**/node_modules": true, "**/target": true }),
         ),
+        // Phase 11 M3: accessibility & high contrast
+        SettingsItem::new(
+            "editor.accessibilitySupport",
+            "Editor",
+            "Accessibility Support",
+            "Controls whether the editor runs in screen reader accessibility mode.",
+            SettingsValueType::Enum(vec!["auto".into(), "on".into(), "off".into()]),
+            Value::from("auto"),
+        ),
+        SettingsItem::new(
+            "window.autoDetectHighContrast",
+            "Window",
+            "Auto Detect High Contrast",
+            "Controls whether high contrast theme is automatically activated based on the OS.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
+            "workbench.preferredHighContrastColorTheme",
+            "Workbench",
+            "Preferred High Contrast Color Theme",
+            "Specifies the color theme used in high contrast mode.",
+            SettingsValueType::String,
+            Value::from("Default High Contrast"),
+        ),
+        SettingsItem::new(
+            "workbench.preferredHighContrastLightColorTheme",
+            "Workbench",
+            "Preferred High Contrast Light Color Theme",
+            "Specifies the color theme used in light high contrast mode.",
+            SettingsValueType::String,
+            Value::from("Default High Contrast Light"),
+        ),
     ]
 }
 
@@ -1516,7 +1549,7 @@ mod tests {
     fn test_settings_ui_category_and_search_filtering() {
         let mut view = SettingsUiView::default();
 
-        // Top-level category: editor (11 items)
+        // Top-level category: editor (12 items incl. accessibilitySupport)
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
         let editor_items: Vec<_> = view
             .state
@@ -1524,7 +1557,7 @@ mod tests {
             .into_iter()
             .map(|i| i.key.as_str())
             .collect();
-        assert_eq!(editor_items.len(), 11);
+        assert_eq!(editor_items.len(), 12);
         assert!(editor_items.contains(&"editor.fontSize"));
 
         // Combined category + search
@@ -1542,7 +1575,7 @@ mod tests {
 
         // Clear search while category remains selected
         view.handle_action(SettingsUiAction::Search(String::new()));
-        assert_eq!(view.state.get_filtered().len(), 11);
+        assert_eq!(view.state.get_filtered().len(), 12);
 
         // Nested categories
         view.handle_action(SettingsUiAction::SelectCategory("editor.font".into()));
@@ -2231,10 +2264,10 @@ mod tests {
         let mut view = SettingsUiView::default();
         view.handle_action(SettingsUiAction::Open);
 
-        // Initial render populates last_content_height for all 24 items (1920.0)
+        // Initial render populates last_content_height for all 28 items (2240.0)
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert_eq!(*view.last_content_height.read(), 24.0 * 80.0);
+        assert_eq!(*view.last_content_height.read(), 28.0 * 80.0);
 
         // Filter down to 1 item and scroll BEFORE calling render() again
         view.handle_action(SettingsUiAction::Search("minimap".into()));
@@ -2247,14 +2280,14 @@ mod tests {
         assert_eq!(res, EventResult::Consumed);
         assert_eq!(view.scroll_top, 0.0);
 
-        // Also verify SelectCategory("editor") clamps to 11 items (880 - 660 = 220) before render()
+        // Also verify SelectCategory("editor") clamps to 12 items (960 - 660 = 300) before render()
         view.handle_action(SettingsUiAction::Search(String::new()));
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
         view.handle_event(
             &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(500.0, 300.0), 0.0, -10000.0)),
             bounds,
         );
-        assert_eq!(view.scroll_top, 11.0 * 80.0 - 660.0);
+        assert_eq!(view.scroll_top, 12.0 * 80.0 - 660.0);
     }
 
     #[test]

@@ -40,11 +40,14 @@ use crate::syntax::{GrammarRegistry, SemanticTokenSpan, SyntaxHighlighter};
 use crate::syntax::SyntaxScope;
 use crate::viewmodel::{DiagnosticSeverity, EditorDiagnostic};
 use parking_lot::{Mutex, RwLock};
-use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole, AccessibleState};
+use rustcode_platform::accessibility::{
+    AccessibilitySupport, AccessibleLive, AccessibleNode, AccessibleRole, AccessibleState,
+    AccessibleTextSelection,
+};
 use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    render_ime_preedit, Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent,
+    KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
 use std::collections::{BTreeSet, HashMap};
@@ -482,6 +485,10 @@ pub struct EditorView {
     pub blame_annotations: HashMap<usize, String>,
     pub merge_conflicts: Vec<ConflictRegion>,
     merge_code_lenses: Vec<EditorCodeLens>,
+    pub ime_composition: Option<ImeComposition>,
+    pub ime_enabled: bool,
+    pub accessibility_support: AccessibilitySupport,
+    a11y_line_state: Arc<Mutex<Option<(usize, String)>>>,
     language_id: Option<String>,
     clipboard_buffer: Arc<Mutex<String>>,
     clipboard_read: Option<ClipboardReadFn>,
@@ -554,6 +561,10 @@ impl EditorView {
             blame_annotations: HashMap::new(),
             merge_conflicts: Vec::new(),
             merge_code_lenses: Vec::new(),
+            ime_composition: None,
+            ime_enabled: false,
+            accessibility_support: AccessibilitySupport::Auto,
+            a11y_line_state: Arc::new(Mutex::new(None)),
             language_id: None,
             clipboard_buffer: Arc::new(Mutex::new(String::new())),
             clipboard_read: None,
@@ -867,26 +878,78 @@ impl EditorView {
         self.minimap_rect_with_gutter(bounds, self.gutter_width(&FontMetrics::default_monospace()))
     }
 
+    pub fn accessibility_help_text(&self) -> String {
+        format!(
+            "RustCode Accessibility Help: Alt+F1 opens this help. Arrow keys move cursor, Tab indents or switches Find inputs, Ctrl+F finds, Ctrl+H replaces, Ctrl+Shift+P opens Command Palette. Setting editor.accessibilitySupport is currently {:?}.",
+            self.accessibility_support
+        )
+    }
+
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !self.is_focused || !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        if self.find_replace.is_visible {
+            return self.find_replace.ime_cursor_area(bounds, font);
+        }
+
+        let buf = self.buffer.read();
+        let gutter_w = self.gutter_width(font);
+        let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
+        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
+        let total_rows = visual.total_rows().max(1);
+        let max_scroll_top = total_rows.saturating_sub(1) as f32;
+        let scroll_top = if self.scroll_top.is_finite() {
+            self.scroll_top.clamp(0.0, max_scroll_top)
+        } else {
+            0.0
+        };
+        let scroll_left = if matches!(self.word_wrap, WordWrapMode::On | WordWrapMode::Bounded)
+            || !self.scroll_left.is_finite()
+        {
+            0.0
+        } else {
+            self.scroll_left.clamp(0.0, 1_000_000.0)
+        };
+
+        let primary_pos = self.primary_position();
+        let (vis_row, vis_col) = visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
+        let preedit_cols = self
+            .ime_composition
+            .as_ref()
+            .filter(|c| !c.text.is_empty())
+            .map_or(0, |c| {
+                let (_, sel_end) = c.selection_range();
+                str_display_width(&c.text[..sel_end])
+            });
+
+        let text_area_x = bounds.min_x() + gutter_w + 8.0;
+        let raw_x = text_area_x + (vis_col as f32 + preedit_cols as f32 - scroll_left) * font.char_width;
+        let raw_y = bounds.min_y() + (vis_row as f32 - scroll_top) * font.line_height;
+        let x = raw_x.clamp(bounds.min_x(), (bounds.max_x() - 2.0).max(bounds.min_x()));
+        let y = raw_y.clamp(
+            bounds.min_y(),
+            (bounds.max_y() - font.line_height).max(bounds.min_y()),
+        );
+        Some(Rect::from_xywh(
+            x,
+            y,
+            font.char_width.max(2.0),
+            font.line_height.max(1.0),
+        ))
+    }
+
+    pub fn last_ime_cursor_area(&self) -> Option<Rect> {
+        let guard = self.last_render_bounds.lock();
+        let (bounds, font) = guard.as_ref()?;
+        self.ime_cursor_area(*bounds, font)
+    }
+
     pub fn accessibility_node(&self, id: &str, bounds: Rect, font: &FontMetrics) -> AccessibleNode {
         let safe_bounds = if bounds.is_finite() {
             Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), bounds.height())
         } else {
             Rect::zero()
-        };
-        let (line_count, text) = {
-            let buf = self.buffer.read();
-            let count = buf.line_count();
-            let full = buf.to_string();
-            let truncated = if full.len() > 4096 {
-                let mut end = 4096;
-                while !full.is_char_boundary(end) {
-                    end -= 1;
-                }
-                full[..end].to_string()
-            } else {
-                full
-            };
-            (count, truncated)
         };
 
         let (name, lang_id, is_dirty) = if let Some(doc) = &self.document {
@@ -904,6 +967,91 @@ impl EditorView {
         };
 
         let pos = self.primary_position();
+        let primary_sel = self.cursor_state.primary();
+
+        let (line_count, visible_text, text_selection, current_line_text) = {
+            let buf = self.buffer.read();
+            let count = buf.line_count().max(1);
+            let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
+
+            if self.accessibility_support == AccessibilitySupport::Off {
+                (count, String::new(), None, cur_line)
+            } else {
+                let visible_rows = if safe_bounds.height() > 0.0
+                    && font.is_finite()
+                    && font.line_height > 0.0
+                {
+                    ((safe_bounds.height() / font.line_height).ceil() as usize).clamp(1, 200)
+                } else {
+                    40
+                };
+                let scroll_top_line = if self.scroll_top.is_finite() && self.scroll_top > 0.0 {
+                    (self.scroll_top.floor() as usize).min(count.saturating_sub(1))
+                } else {
+                    0
+                };
+                let mut start_line = scroll_top_line.min(pos.line);
+                let mut end_line = (scroll_top_line.saturating_add(visible_rows))
+                    .max(pos.line.saturating_add(1))
+                    .min(count);
+                // Keep window bounded around caret if viewport is very tall or scrolled far away
+                if end_line.saturating_sub(start_line) > 200 {
+                    start_line = pos.line.saturating_sub(80);
+                    end_line = (pos.line + 120).min(count);
+                }
+
+                let mut window = String::new();
+                let mut line_offsets: Vec<(usize, usize, String)> =
+                    Vec::with_capacity(end_line.saturating_sub(start_line));
+                const MAX_WINDOW_BYTES: usize = 8192;
+                for l in start_line..end_line {
+                    let content = buf.get_line_content(l).unwrap_or_default();
+                    let sep = if l > start_line { 1 } else { 0 };
+                    if window.len() + sep + content.len() > MAX_WINDOW_BYTES && !line_offsets.is_empty()
+                    {
+                        break;
+                    }
+                    if sep > 0 {
+                        window.push('\n');
+                    }
+                    let line_start_byte = window.len();
+                    if window.len() + content.len() > MAX_WINDOW_BYTES {
+                        let mut take = MAX_WINDOW_BYTES.saturating_sub(window.len());
+                        while take > 0 && !content.is_char_boundary(take) {
+                            take -= 1;
+                        }
+                        let clipped = &content[..take];
+                        window.push_str(clipped);
+                        line_offsets.push((l, line_start_byte, clipped.to_string()));
+                        break;
+                    } else {
+                        window.push_str(&content);
+                        line_offsets.push((l, line_start_byte, content));
+                    }
+                }
+
+                let pos_to_window_byte = |p: Position| -> usize {
+                    if let Some((_, start_b, lstr)) =
+                        line_offsets.iter().find(|(li, _, _)| *li == p.line)
+                    {
+                        start_b + utf16_col_to_byte_offset(lstr, p.column)
+                    } else if p.line < start_line {
+                        0
+                    } else {
+                        window.len()
+                    }
+                };
+                let anchor = pos_to_window_byte(primary_sel.anchor);
+                let focus = pos_to_window_byte(primary_sel.active);
+                (
+                    count,
+                    window,
+                    Some(AccessibleTextSelection { anchor, focus }),
+                    cur_line,
+                )
+            }
+        };
+
         let dirty_suffix = if is_dirty { ", modified" } else { "" };
         let description = format!(
             "Ln {}, Col {}, {} lines, {}{}",
@@ -915,10 +1063,46 @@ impl EditorView {
         );
 
         let mut node = AccessibleNode::new(id, AccessibleRole::TextEditor, name, safe_bounds)
-            .with_value(text)
             .with_description(description)
             .with_state(AccessibleState::default().with_focused(self.is_focused))
             .with_actions(["focus", "edit", "scroll"]);
+        if self.accessibility_support != AccessibilitySupport::Off {
+            node = node.with_value(visible_text);
+            if let Some(sel) = text_selection {
+                node = node.with_text_selection(sel.anchor, sel.focus);
+            }
+        }
+
+        // Polite live region announcing cursor-line changes when accessibility support is enabled
+        if self.accessibility_support != AccessibilitySupport::Off {
+            let announcement = {
+                let mut guard = self.a11y_line_state.lock();
+                let next_msg = match guard.as_ref() {
+                    Some((prev_line, prev_msg)) if *prev_line == pos.line => prev_msg.clone(),
+                    Some(_) => format!("Line {}: {}", pos.line + 1, current_line_text),
+                    None => String::new(),
+                };
+                *guard = Some((pos.line, next_msg.clone()));
+                next_msg
+            };
+            if !announcement.is_empty() {
+                let live_bounds = Rect::from_xywh(
+                    safe_bounds.min_x(),
+                    safe_bounds.min_y(),
+                    safe_bounds.width().min(1.0).max(1.0),
+                    1.0,
+                );
+                node.add_child(
+                    AccessibleNode::new(
+                        format!("{}-live-line", id),
+                        AccessibleRole::StaticText,
+                        announcement,
+                        live_bounds,
+                    )
+                    .with_live(AccessibleLive::Polite),
+                );
+            }
+        }
 
         if let Some(mm_rect) = self.minimap_rect_with_gutter(safe_bounds, self.gutter_width(font)) {
             let max_line = line_count.max(1);
@@ -4310,8 +4494,114 @@ impl View for EditorView {
                 }
             }
 
+            let active_preedit = self.ime_composition.as_ref().filter(|c| {
+                self.is_focused && !self.find_replace.is_visible && !c.text.is_empty()
+            });
+            let caret_byte_for_ime = active_preedit
+                .filter(|_| line_idx == primary_pos.line)
+                .and_then(|comp| {
+                    let cb = utf16_col_to_byte_offset(&line_content, primary_pos.column);
+                    if cb >= seg.byte_start
+                        && cb <= seg.byte_end
+                        && (seg.is_last_segment || cb < seg.byte_end)
+                    {
+                        Some((comp, cb))
+                    } else {
+                        None
+                    }
+                });
+            let ime_preedit_w = caret_byte_for_ime.map_or(0.0, |(comp, _)| {
+                str_display_width(&comp.text) as f32 * font.char_width
+            });
+
             // 5c. Text content for this visual segment
             if !seg_text.is_empty() {
+                let push_slice = |scene: &mut Scene,
+                                  b0: usize,
+                                  b1: usize,
+                                  color: Rgba,
+                                  bold: bool,
+                                  italic: bool,
+                                  underline: bool| {
+                    if b1 <= b0
+                        || !line_content.is_char_boundary(b0)
+                        || !line_content.is_char_boundary(b1)
+                    {
+                        return;
+                    }
+                    let base_x = |b: usize| {
+                        let vis = str_display_width(&line_content[seg.byte_start..b]);
+                        text_area_x + (vis as f32 - scroll_left) * font.char_width
+                    };
+                    if let Some((_, cb)) = caret_byte_for_ime {
+                        if b1 <= cb {
+                            push_clipped_code_glyph_run(
+                                scene,
+                                &line_content[b0..b1],
+                                base_x(b0),
+                                line_y,
+                                color,
+                                font,
+                                bold,
+                                italic,
+                                underline,
+                                code_clip_rect,
+                            );
+                        } else if b0 >= cb {
+                            push_clipped_code_glyph_run(
+                                scene,
+                                &line_content[b0..b1],
+                                base_x(b0) + ime_preedit_w,
+                                line_y,
+                                color,
+                                font,
+                                bold,
+                                italic,
+                                underline,
+                                code_clip_rect,
+                            );
+                        } else {
+                            push_clipped_code_glyph_run(
+                                scene,
+                                &line_content[b0..cb],
+                                base_x(b0),
+                                line_y,
+                                color,
+                                font,
+                                bold,
+                                italic,
+                                underline,
+                                code_clip_rect,
+                            );
+                            push_clipped_code_glyph_run(
+                                scene,
+                                &line_content[cb..b1],
+                                base_x(cb) + ime_preedit_w,
+                                line_y,
+                                color,
+                                font,
+                                bold,
+                                italic,
+                                underline,
+                                code_clip_rect,
+                            );
+                        }
+                    } else {
+                        push_clipped_code_glyph_run(
+                            scene,
+                            &line_content[b0..b1],
+                            base_x(b0),
+                            line_y,
+                            color,
+                            font,
+                            bold,
+                            italic,
+                            underline,
+                            code_clip_rect,
+                        );
+                    }
+                };
+
                 let mut rendered_tokens = false;
                 let mut highlighter_guard = self.syntax_highlighter.lock();
                 if let Some(highlighter) = highlighter_guard.as_mut() {
@@ -4333,22 +4623,14 @@ impl View for EditorView {
                                 && line_content.is_char_boundary(last_byte)
                                 && line_content.is_char_boundary(span_start)
                             {
-                                let gap_text = &line_content[last_byte..span_start];
-                                let gap_start_vis =
-                                    str_display_width(&line_content[seg.byte_start..last_byte]);
-                                let gap_x = text_area_x
-                                    + (gap_start_vis as f32 - scroll_left) * font.char_width;
-                                push_clipped_code_glyph_run(
+                                push_slice(
                                     scene,
-                                    gap_text,
-                                    gap_x,
-                                    line_y,
+                                    last_byte,
+                                    span_start,
                                     theme.editor_foreground,
-                                    font,
                                     false,
                                     false,
                                     false,
-                                    code_clip_rect,
                                 );
                                 last_byte = span_start;
                             }
@@ -4358,23 +4640,15 @@ impl View for EditorView {
                                 && line_content.is_char_boundary(span_start)
                                 && line_content.is_char_boundary(span_end)
                             {
-                                let span_text = &line_content[span_start..span_end];
-                                let span_start_vis =
-                                    str_display_width(&line_content[seg.byte_start..span_start]);
-                                let span_x = text_area_x
-                                    + (span_start_vis as f32 - scroll_left) * font.char_width;
                                 let span_color = span.color.unwrap_or(theme.editor_foreground);
-                                push_clipped_code_glyph_run(
+                                push_slice(
                                     scene,
-                                    span_text,
-                                    span_x,
-                                    line_y,
+                                    span_start,
+                                    span_end,
                                     span_color,
-                                    font,
                                     span.metadata.is_bold(),
                                     span.metadata.is_italic(),
                                     span.metadata.is_underline(),
-                                    code_clip_rect,
                                 );
                                 last_byte = span_end;
                             } else {
@@ -4383,22 +4657,14 @@ impl View for EditorView {
                         }
 
                         if last_byte < seg.byte_end && line_content.is_char_boundary(last_byte) {
-                            let tail_text = &line_content[last_byte..seg.byte_end];
-                            let tail_start_vis =
-                                str_display_width(&line_content[seg.byte_start..last_byte]);
-                            let tail_x = text_area_x
-                                + (tail_start_vis as f32 - scroll_left) * font.char_width;
-                            push_clipped_code_glyph_run(
+                            push_slice(
                                 scene,
-                                tail_text,
-                                tail_x,
-                                line_y,
+                                last_byte,
+                                seg.byte_end,
                                 theme.editor_foreground,
-                                font,
                                 false,
                                 false,
                                 false,
-                                code_clip_rect,
                             );
                         }
                     }
@@ -4406,18 +4672,14 @@ impl View for EditorView {
                 drop(highlighter_guard);
 
                 if !rendered_tokens {
-                    let text_x = text_area_x - scroll_left * font.char_width;
-                    push_clipped_code_glyph_run(
+                    push_slice(
                         scene,
-                        seg_text,
-                        text_x,
-                        line_y,
+                        seg.byte_start,
+                        seg.byte_end,
                         theme.editor_foreground,
-                        font,
                         false,
                         false,
                         false,
-                        code_clip_rect,
                     );
                 }
 
@@ -4434,8 +4696,16 @@ impl View for EditorView {
                             let ch_str = &line_content[bspan.byte_start..bspan.byte_end];
                             let start_vis =
                                 str_display_width(&line_content[seg.byte_start..bspan.byte_start]);
-                            let bx =
-                                text_area_x + (start_vis as f32 - scroll_left) * font.char_width;
+                            let shift = if caret_byte_for_ime
+                                .is_some_and(|(_, cb)| bspan.byte_start >= cb)
+                            {
+                                ime_preedit_w
+                            } else {
+                                0.0
+                            };
+                            let bx = text_area_x
+                                + (start_vis as f32 - scroll_left) * font.char_width
+                                + shift;
                             push_clipped_code_glyph_run(
                                 scene,
                                 ch_str,
@@ -4451,6 +4721,23 @@ impl View for EditorView {
                         }
                     }
                 }
+            }
+
+            // 5c3. Inline IME preedit composition overlay with underlines
+            if let Some((comp, cb)) = caret_byte_for_ime {
+                let pre_vis = str_display_width(&line_content[seg.byte_start..cb]);
+                let pre_x = text_area_x + (pre_vis as f32 - scroll_left) * font.char_width;
+                render_ime_preedit(
+                    scene,
+                    comp,
+                    pre_x,
+                    line_y,
+                    code_clip_rect,
+                    font,
+                    theme.editor_foreground,
+                    theme.editor_foreground,
+                    theme.editor_cursor,
+                );
             }
 
             // Collapsed fold summary badge (" ...") on folded header lines
@@ -4588,12 +4875,23 @@ impl View for EditorView {
                                 && sel.active.column < seg.utf16_end
                         };
                         if on_seg {
+                            if caret_byte_for_ime.is_some() && sel.active == primary_pos {
+                                continue;
+                            }
+                            let extra_shift = if caret_byte_for_ime.is_some()
+                                && sel.active.column >= primary_pos.column
+                            {
+                                ime_preedit_w
+                            } else {
+                                0.0
+                            };
                             let visual_col = utf16_col_to_display_col(
                                 seg_text,
                                 sel.active.column.saturating_sub(seg.utf16_start),
                             );
                             let cursor_x = text_area_x
-                                + (visual_col as f32 - scroll_left) * font.char_width;
+                                + (visual_col as f32 - scroll_left) * font.char_width
+                                + extra_shift;
                             let cursor_rect =
                                 Rect::from_xywh(cursor_x, line_y, 2.0, font.line_height);
                             scene.push_finite_quad(
@@ -4849,6 +5147,9 @@ impl View for EditorView {
         if self.context_menu.is_visible {
             self.context_menu.render(bounds, theme, font, scene);
         }
+
+        // 10. High Contrast editor pane outline when configured
+        theme.push_contrast_outline(scene, bounds, self.is_focused);
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
@@ -5776,16 +6077,22 @@ impl View for EditorView {
                         KeyCode::Char(c)
                             if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
                         {
-                            let ch = if key.modifiers.shift {
-                                c.to_ascii_uppercase()
-                            } else {
-                                *c
+                            let s = match &key.text {
+                                Some(txt) if !txt.is_empty() => txt.clone(),
+                                _ => {
+                                    let ch = if key.modifiers.shift {
+                                        c.to_ascii_uppercase()
+                                    } else {
+                                        *c
+                                    };
+                                    ch.to_string()
+                                }
                             };
-                            let s = ch.to_string();
                             self.insert_text(&s);
+                            let first_ch = s.chars().next().unwrap_or(*c);
 
-                            if ch == '.' || ch == ':' || ch == '/' {
-                                self.trigger_suggest(Some(ch));
+                            if first_ch == '.' || first_ch == ':' || first_ch == '/' {
+                                self.trigger_suggest(Some(first_ch));
                             } else {
                                 let new_pos = self.primary_position();
                                 let trigger_pos = self.autocomplete.trigger_position;
@@ -6168,9 +6475,53 @@ impl View for EditorView {
                     EventResult::Ignored
                 }
             }
+            InputEvent::ImeEnabled => {
+                self.ime_enabled = true;
+                if self.is_focused {
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            InputEvent::ImeDisabled => {
+                self.ime_enabled = false;
+                let had_preedit =
+                    self.ime_composition.take().is_some() || self.find_replace.ime_composition.is_some();
+                self.find_replace.clear_ime_preedit();
+                if self.is_focused || had_preedit {
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            InputEvent::ImePreedit { text, cursor } => {
+                if !self.is_focused {
+                    return EventResult::Ignored;
+                }
+                if self.find_replace.is_visible {
+                    self.find_replace.set_ime_preedit(text.clone(), *cursor);
+                } else if text.is_empty() {
+                    self.ime_composition = None;
+                } else {
+                    self.ime_composition = Some(ImeComposition::new(text.clone(), *cursor));
+                }
+                EventResult::Consumed
+            }
             InputEvent::ImeCommit(text) => {
-                if self.is_focused && !text.is_empty() {
+                if !self.is_focused {
+                    return EventResult::Ignored;
+                }
+                if self.find_replace.is_visible {
+                    if self.find_replace.commit_ime(text) {
+                        self.recompute_find_matches(true);
+                    }
+                    return EventResult::Consumed;
+                }
+                let was_composing = self.ime_composition.take().is_some();
+                if !text.is_empty() {
                     self.insert_text(text);
+                    EventResult::Consumed
+                } else if was_composing {
                     EventResult::Consumed
                 } else {
                     EventResult::Ignored
@@ -10384,6 +10735,138 @@ mod tests {
             Some(EditorAction::ExecuteCodeLens { command, .. })
                 if command == "merge-conflict.accept.current"
         ));
+    }
+
+    #[test]
+    fn test_editor_ime_preedit_render_cancel_and_cjk_cursor_area() {
+        let mut view = EditorView::from_str("ab");
+        view.set_primary_position(Position::new(0, 1));
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        assert_eq!(
+            view.handle_event(&InputEvent::ImeEnabled, bounds),
+            EventResult::Consumed
+        );
+        assert!(view.ime_enabled);
+
+        let before_area = view.ime_cursor_area(bounds, &font).unwrap();
+        let initial_undo_len = view.undo_stack.past_len();
+
+        // Start CJK + emoji preedit with selected sub-range ("中🚀")
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::ImePreedit {
+                    text: "中🚀x".to_string(),
+                    cursor: Some((0, "中🚀".len())),
+                },
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        // Must NOT touch PieceTable or undo stack before Commit
+        assert_eq!(view.text(), "ab");
+        assert_eq!(view.undo_stack.past_len(), initial_undo_len);
+
+        // Cursor area advances by wide display columns (中=2 + 🚀=2 => 4 cells)
+        let during_area = view.ime_cursor_area(bounds, &font).unwrap();
+        assert!(
+            (during_area.min_x() - (before_area.min_x() + 4.0 * font.char_width)).abs() < 0.01
+        );
+
+        // Scene renders inline preedit, splits/shifts trailing "b", and emits underline quads
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("中🚀x"));
+        assert!(scene.contains_text("a"));
+        assert!(scene.contains_text("b"));
+        let runs = scene.glyph_runs();
+        let b_run = runs.iter().find(|r| r.text == "b").unwrap();
+        let a_run = runs.iter().find(|r| r.text == "a").unwrap();
+        // "b" is shifted past "中🚀x" (2 + 2 + 1 = 5 display columns)
+        assert!(b_run.origin.x >= a_run.origin.x + 6.0 * font.char_width - 0.1);
+        // Base 1px underline + 2.5px thick sub-range underline present
+        assert!(scene.quads().iter().any(|q| (q.bounds.height() - 1.0).abs() < 0.01));
+        assert!(scene.quads().iter().any(|q| (q.bounds.height() - 2.5).abs() < 0.01));
+
+        // Empty preedit cancels cleanly
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::ImePreedit {
+                    text: String::new(),
+                    cursor: None,
+                },
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(view.ime_composition.is_none());
+        assert_eq!(view.text(), "ab");
+    }
+
+    #[test]
+    fn test_editor_ime_commit_replaces_multicursors_as_single_undo_step() {
+        let mut view = EditorView::from_str("foo one\nfoo two\n");
+        // Select "one" on line 0 and add cursor at end of "two" on line 1
+        view.cursor_state.selections = vec![
+            Selection::new(Position::new(0, 4), Position::new(0, 7)),
+            Selection::new(Position::new(1, 4), Position::new(1, 7)),
+        ];
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 400.0);
+
+        view.handle_event(
+            &InputEvent::ImePreedit {
+                text: "漢字".to_string(),
+                cursor: Some((0, "漢字".len())),
+            },
+            bounds,
+        );
+        assert_eq!(view.text(), "foo one\nfoo two\n");
+
+        assert_eq!(
+            view.handle_event(&InputEvent::ImeCommit("漢字".to_string()), bounds),
+            EventResult::Consumed
+        );
+        assert!(view.ime_composition.is_none());
+        assert_eq!(view.text(), "foo 漢字\nfoo 漢字\n");
+
+        // Single undo restores both replacements atomically
+        assert!(view.undo());
+        assert_eq!(view.text(), "foo one\nfoo two\n");
+    }
+
+    #[test]
+    fn test_editor_accessibility_visible_window_selection_and_live_line() {
+        let mut view = EditorView::from_str("alpha\nbeta\ngamma\n");
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 100.0);
+        let font = FontMetrics::default_monospace();
+
+        view.cursor_state.selections =
+            vec![Selection::new(Position::new(0, 1), Position::new(0, 4))];
+        let node0 = view.accessibility_node("editor-1", bounds, &font);
+        assert_eq!(node0.role, AccessibleRole::TextEditor);
+        assert!(node0.value.as_deref().unwrap().contains("alpha"));
+        assert_eq!(
+            node0.text_selection,
+            Some(AccessibleTextSelection { anchor: 1, focus: 4 })
+        );
+        // First capture establishes baseline without spamming live-line announcement
+        assert!(node0.find_by_id("editor-1-live-line").is_none());
+
+        // Move caret to line 1 -> emits polite live region with line text
+        view.set_primary_position(Position::new(1, 2));
+        let node1 = view.accessibility_node("editor-1", bounds, &font);
+        let live = node1.find_by_id("editor-1-live-line").unwrap();
+        assert_eq!(live.live, Some(AccessibleLive::Polite));
+        assert_eq!(live.name, "Line 2: beta");
+
+        // Turning off accessibility support suppresses visible text & selection
+        view.accessibility_support = AccessibilitySupport::Off;
+        let node_off = view.accessibility_node("editor-1", bounds, &font);
+        assert!(node_off.value.is_none());
+        assert!(node_off.text_selection.is_none());
+        assert!(node_off.find_by_id("editor-1-live-line").is_none());
     }
 }
 

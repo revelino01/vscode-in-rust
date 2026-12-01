@@ -32,12 +32,15 @@ use parking_lot::RwLock;
 use rustcode_base::context_key::ContextKeyService;
 use rustcode_ext_host::manifest::ViewContainerContribution;
 use rustcode_ext_host::webview::{WebviewOptions, WebviewViewState};
-use rustcode_platform::accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole};
+use rustcode_platform::accessibility::{
+    AccessibilityTree, AccessibleLive, AccessibleNode, AccessibleRole,
+};
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
     Rgba, Scene, View, WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -131,6 +134,8 @@ pub struct WorkbenchView {
     pub focused_region: FocusedRegion,
     pub last_action: Option<WorkbenchAction>,
     pub pending_settings_open: Arc<AtomicBool>,
+    pub localizer: Localizer,
+    pub live_announcement: Option<String>,
     pub(crate) cached_config: Option<ConfigurationService>,
     pub(crate) pending_ext_status_bar: RwLock<Option<Vec<StatusBarItem>>>,
 }
@@ -188,8 +193,83 @@ impl WorkbenchView {
             focused_region: FocusedRegion::Editor,
             last_action: None,
             pending_settings_open: Arc::new(AtomicBool::new(false)),
+            localizer: Localizer::default(),
+            live_announcement: None,
             cached_config: None,
             pending_ext_status_bar: RwLock::new(None),
+        }
+    }
+
+    /// Update the active `Localizer` across the workbench shell and child views.
+    pub fn set_localizer(&mut self, localizer: Localizer) {
+        self.localizer = localizer.clone();
+        self.title_bar.localizer = localizer.clone();
+        self.activity_bar.localizer = localizer.clone();
+        self.explorer.localizer = localizer.clone();
+        self.scm_view.localizer = localizer.clone();
+        self.search_view.localizer = localizer.clone();
+        self.extensions_view.localizer = localizer.clone();
+        self.testing_view.localizer = localizer.clone();
+        self.status_bar.localizer = localizer.clone();
+        if let Some(palette) = &mut self.command_palette {
+            palette.localizer = localizer;
+        }
+    }
+
+    /// Update the polite live-region announcement text exposed to screen readers.
+    pub fn announce_live(&mut self, message: impl Into<String>) {
+        self.live_announcement = Some(message.into());
+    }
+
+    /// Whether an editable text widget currently holds focus so OS IME should be allowed.
+    pub fn is_editable_focused(&self) -> bool {
+        if self.prompt_overlay.is_open() || self.is_command_palette_open {
+            return true;
+        }
+        match self.focused_region {
+            FocusedRegion::Editor => self.editor_area.active_editor().is_some(),
+            FocusedRegion::Panel => {
+                self.layout.panel_visible
+                    && self.layout.active_panel_tab == "terminal"
+                    && self.terminal_panel.is_focused
+            }
+            FocusedRegion::Sidebar => {
+                self.layout.sidebar_visible
+                    && (self.explorer.is_input_active()
+                        || self.scm_view.commit_input_focused
+                        || self.extensions_view.search_focused
+                        || matches!(
+                            self.layout.active_sidebar_view.as_str(),
+                            "search" | "workbench.view.search"
+                        ))
+            }
+            _ => false,
+        }
+    }
+
+    /// Compute the active IME caret rectangle in window pixel coordinates for OS candidate placement.
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let regions = self.compute_regions(bounds);
+        if self.prompt_overlay.is_open() {
+            return self.prompt_overlay.ime_cursor_area(bounds, font);
+        }
+        if self.is_command_palette_open {
+            if let Some(palette) = &self.command_palette {
+                return palette.ime_cursor_area(regions.command_palette, font);
+            }
+        }
+        match self.focused_region {
+            FocusedRegion::Panel
+                if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
+            {
+                let content_rect = Self::panel_content_rect(regions.panel);
+                self.terminal_panel.ime_cursor_area(content_rect, font)
+            }
+            FocusedRegion::Editor => self.editor_area.ime_cursor_area(regions.editor_area, font),
+            _ => None,
         }
     }
 
@@ -277,11 +357,19 @@ impl WorkbenchView {
             .for_each_editor_for_uri_mut(uri, |editor| editor.set_diagnostics(diags.clone()));
         self.problems_panel.set_file_diagnostics(uri, diags);
         let badge_text = self.problems_panel.status_badge_text();
-        let tooltip = format!(
-            "{} errors, {} warnings",
-            self.problems_panel.total_errors(),
-            self.problems_panel.total_warnings()
-        );
+        let err_count = self.problems_panel.total_errors();
+        let warn_count = self.problems_panel.total_warnings();
+        let tooltip = if err_count == 0 && warn_count == 0 {
+            self.localizer.t("statusBar.noProblems", "0 errors, 0 warnings")
+        } else {
+            let e_str = err_count.to_string();
+            let w_str = warn_count.to_string();
+            self.localizer.localize(
+                "statusBar.problemsSummary",
+                "{0} errors, {1} warnings",
+                &[&e_str, &w_str],
+            )
+        };
         self.status_bar.model.set_item(StatusBarItem {
             id: "workbench.status.problems".to_string(),
             text: badge_text,
@@ -298,8 +386,9 @@ impl WorkbenchView {
         self.update_problems(uri, editor_diags);
     }
 
-    pub fn open_command_palette(&mut self, palette_view: CommandPaletteView) {
+    pub fn open_command_palette(&mut self, mut palette_view: CommandPaletteView) {
         self.editor_area.clear_all_drag_state();
+        palette_view.localizer = self.localizer.clone();
         self.command_palette = Some(palette_view);
         self.is_command_palette_open = true;
         self.focused_region = FocusedRegion::CommandPalette;
@@ -1140,7 +1229,7 @@ impl WorkbenchView {
                 let mut btn = AccessibleNode::new(
                     format!("activityBar.{}", item.id),
                     AccessibleRole::Button,
-                    item.title.clone(),
+                    self.activity_bar.localized_title(item),
                     slot_rect,
                 )
                 .with_selected(idx == self.activity_bar.model.active_item_index)
@@ -1562,11 +1651,13 @@ impl WorkbenchView {
                 "Status Bar",
                 regions.status_bar,
             );
-            let item_rects = if let Some(merged) = self.merged_status_bar() {
-                StatusBarView::new(merged).item_rects(regions.status_bar, font)
-            } else {
-                self.status_bar.item_rects(regions.status_bar, font)
-            };
+            let merged_view = self.merged_status_bar().map(|merged| {
+                let mut view = StatusBarView::new(merged);
+                view.localizer = self.localizer.clone();
+                view
+            });
+            let active_sb = merged_view.as_ref().unwrap_or(&self.status_bar);
+            let item_rects = active_sb.item_rects(regions.status_bar, font);
             for (item, rect) in item_rects {
                 let role = if item.command.is_some() {
                     AccessibleRole::Button
@@ -1579,8 +1670,8 @@ impl WorkbenchView {
                     item.text.clone(),
                     rect,
                 );
-                if let Some(tooltip) = &item.tooltip {
-                    item_node = item_node.with_description(tooltip.clone());
+                if let Some(tooltip) = active_sb.localized_item_tooltip(&item) {
+                    item_node = item_node.with_description(tooltip);
                 }
                 if item.command.is_some() {
                     item_node = item_node.with_action("press");
@@ -1683,6 +1774,21 @@ impl WorkbenchView {
         // 8. Interactive prompt overlay (showQuickPick / showInputBox)
         if let Some(prompt_node) = self.prompt_overlay.accessibility_node(safe_bounds, font) {
             root.add_child(prompt_node);
+        }
+
+        // 9. Workbench polite live-region announcements (e.g. Accessibility Help / HC toggle)
+        if let Some(msg) = &self.live_announcement {
+            if !msg.is_empty() {
+                root.add_child(
+                    AccessibleNode::new(
+                        "workbench.liveAnnouncement",
+                        AccessibleRole::StaticText,
+                        msg.clone(),
+                        Rect::from_xywh(safe_bounds.min_x(), safe_bounds.min_y(), 1.0, 1.0),
+                    )
+                    .with_live(AccessibleLive::Polite),
+                );
+            }
         }
 
         AccessibilityTree::new(root)
@@ -1958,6 +2064,22 @@ impl View for WorkbenchView {
                 theme.panel_border
             };
             scene.push_finite_quad(Quad::new(sash_rect).with_background(color));
+        }
+
+        // 6d. High Contrast focus outline on active workbench region when configured
+        if theme.has_contrast_border() {
+            let focus_rect = match self.focused_region {
+                FocusedRegion::Sidebar if self.layout.sidebar_visible => Some(regions.sidebar),
+                FocusedRegion::Editor => Some(regions.editor_area),
+                FocusedRegion::Panel if self.layout.panel_visible => Some(regions.panel),
+                FocusedRegion::CommandPalette if self.is_command_palette_open => {
+                    Some(regions.command_palette)
+                }
+                _ => None,
+            };
+            if let Some(r) = focus_rect {
+                theme.push_contrast_outline(scene, r, true);
+            }
         }
 
         // 7. Command Palette modal overlay
@@ -2768,18 +2890,34 @@ impl View for WorkbenchView {
                     res
                 }
             }
-            InputEvent::ImePreedit { .. } => EventResult::Ignored,
-            InputEvent::ImeCommit(text) => {
-                if self.focused_region == FocusedRegion::Editor && !text.is_empty() {
+            InputEvent::ImeEnabled | InputEvent::ImeDisabled | InputEvent::ImePreedit { .. } => {
+                match self.focused_region {
+                    FocusedRegion::Editor => self.editor_area.handle_event(event, regions.editor_area),
+                    FocusedRegion::Panel
+                        if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
+                    {
+                        let content_rect = Self::panel_content_rect(regions.panel);
+                        self.terminal_panel.handle_event(event, content_rect)
+                    }
+                    _ => EventResult::Ignored,
+                }
+            }
+            InputEvent::ImeCommit(text) => match self.focused_region {
+                FocusedRegion::Editor => {
                     let res = self.editor_area.handle_event(event, regions.editor_area);
-                    if res == EventResult::Consumed {
+                    if res == EventResult::Consumed && !text.is_empty() {
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     }
                     res
-                } else {
-                    EventResult::Ignored
                 }
-            }
+                FocusedRegion::Panel
+                    if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
+                {
+                    let content_rect = Self::panel_content_rect(regions.panel);
+                    self.terminal_panel.handle_event(event, content_rect)
+                }
+                _ => EventResult::Ignored,
+            },
         }
     }
 }
@@ -3926,7 +4064,14 @@ mod tests {
             text: "ni".to_string(),
             cursor: Some((0, 2)),
         };
-        assert_eq!(wb.handle_event(&preedit, bounds), EventResult::Ignored);
+        assert_eq!(wb.handle_event(&preedit, bounds), EventResult::Consumed);
+        assert!(wb
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .ime_composition
+            .is_some());
+        assert_eq!(wb.editor_area.active_editor().unwrap().text(), "hello ");
 
         let commit = InputEvent::ImeCommit("你好".to_string());
         assert_eq!(wb.handle_event(&commit, bounds), EventResult::Consumed);
@@ -3941,6 +4086,38 @@ mod tests {
             .active_tab()
             .unwrap()
             .is_dirty);
+    }
+
+    #[test]
+    fn test_workbench_localization_routes_core_ui_with_german_bundle() {
+        let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let bundle_path = manifest_dir
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("resources/language-packs/de/translations/vscode.de.json");
+
+        let mut wb = WorkbenchView::new();
+        let localizer = Localizer::new("de");
+        localizer.load_bundle_file("de", &bundle_path).unwrap();
+        wb.set_localizer(localizer);
+        // The custom title/menu bar is hidden by default; show it to check menu labels.
+        wb.layout.toggle_title_bar();
+        assert!(wb.layout.title_bar_visible);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene);
+
+        assert!(scene.contains_text("Datei"));
+        assert!(scene.contains_text("DATEI-EXPLORER"));
+
+        let tree = wb.accessibility_tree(bounds, &font);
+        let search_btn = tree.find_by_id("activityBar.workbench.view.search").unwrap();
+        assert_eq!(search_btn.name, "Suchen");
     }
 
     #[test]

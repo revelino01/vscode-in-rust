@@ -3,8 +3,8 @@
 use parking_lot::RwLock;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect,
-    Rgba, Scene, View, WorkbenchThemeStyles,
+    Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent,
+    Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_terminal::{TerminalGridSnapshot, TerminalManager};
 use std::collections::HashMap;
@@ -69,6 +69,8 @@ pub struct TerminalPanelView {
     pub default_shell: Option<String>,
     pub last_action: Option<TerminalAction>,
     pub click_targets: RwLock<Vec<(Rect, TerminalClickTarget)>>,
+    pub ime_composition: Option<ImeComposition>,
+    pub ime_enabled: bool,
     last_font: RwLock<FontMetrics>,
     last_body_height: RwLock<f32>,
     last_layout_bounds: RwLock<Option<Rect>>,
@@ -97,10 +99,44 @@ impl TerminalPanelView {
             default_shell: None,
             last_action: None,
             click_targets: RwLock::new(Vec::new()),
+            ime_composition: None,
+            ime_enabled: false,
             last_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
             last_layout_bounds: RwLock::new(None),
         }
+    }
+
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !self.is_focused || !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let layout = self.compute_layout(bounds, font);
+        let term = self.manager.active_terminal()?;
+        let active_id = term.id.as_str();
+        let pane_rect = layout
+            .pane_rects
+            .iter()
+            .find(|(id, _)| id == active_id)
+            .map(|(_, r)| *r)
+            .unwrap_or(layout.body_rect);
+        let pad_x = 10.0f32;
+        let line_h = font.line_height.max(1.0);
+        let snap = term.grid_snapshot();
+        if term.has_pty() || (term.input_buffer.is_empty() && snapshot_has_vt_formatting(&snap)) {
+            let cx = (pane_rect.min_x() + pad_x + snap.cursor_col as f32 * font.char_width)
+                .clamp(pane_rect.min_x(), (pane_rect.max_x() - 2.0).max(pane_rect.min_x()));
+            let cy = (pane_rect.min_y() + snap.cursor_row as f32 * line_h)
+                .clamp(pane_rect.min_y(), (pane_rect.max_y() - line_h).max(pane_rect.min_y()));
+            return Some(Rect::from_xywh(cx, cy, font.char_width.max(2.0), line_h));
+        }
+        let prompt = term.prompt_prefix();
+        let prompt_w = font.text_width(&prompt);
+        let input_w = font.text_width(term.input_before_cursor());
+        let cx = (pane_rect.min_x() + pad_x + prompt_w + input_w)
+            .clamp(pane_rect.min_x(), (pane_rect.max_x() - 2.0).max(pane_rect.min_x()));
+        let cy = (pane_rect.max_y() - line_h).max(pane_rect.min_y());
+        Some(Rect::from_xywh(cx, cy, font.char_width.max(2.0), line_h))
     }
 
     pub fn with_default_cwd(mut self, cwd: PathBuf) -> Self {
@@ -1045,6 +1081,7 @@ impl View for TerminalPanelView {
         }
 
         *self.click_targets.write() = self.build_click_targets(&layout);
+        theme.push_contrast_outline(scene, bounds, self.is_focused);
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
@@ -1389,6 +1426,59 @@ impl View for TerminalPanelView {
                         }
                     }
                 }
+            }
+            InputEvent::ImeEnabled => {
+                self.ime_enabled = true;
+                if self.is_focused {
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            InputEvent::ImeDisabled => {
+                self.ime_enabled = false;
+                self.ime_composition = None;
+                if self.is_focused {
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
+            }
+            InputEvent::ImePreedit { text, cursor } => {
+                if !self.is_focused {
+                    return EventResult::Ignored;
+                }
+                self.ime_composition = if text.is_empty() {
+                    None
+                } else {
+                    Some(ImeComposition::new(text.clone(), *cursor))
+                };
+                EventResult::Consumed
+            }
+            InputEvent::ImeCommit(text) => {
+                self.ime_composition = None;
+                if !self.is_focused {
+                    return EventResult::Ignored;
+                }
+                if !text.is_empty() {
+                    if let Some(term) = self.manager.active_terminal_mut() {
+                        let term_id = term.id.clone();
+                        if term.has_pty() {
+                            if !term.exited {
+                                let _ = term.send_pty_str(text);
+                                term.grid_mut().scroll_to_bottom();
+                                let _ = term.poll_pty();
+                                self.auto_scroll.insert(term_id, true);
+                                return EventResult::Consumed;
+                            }
+                        } else {
+                            term.insert_str(text);
+                            self.auto_scroll.insert(term_id, true);
+                            return EventResult::Consumed;
+                        }
+                    }
+                }
+                EventResult::Consumed
             }
             _ => EventResult::Ignored,
         }

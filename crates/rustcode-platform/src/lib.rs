@@ -8,6 +8,7 @@ pub mod accessibility;
 pub mod commands;
 pub mod configuration;
 pub mod fs;
+pub mod i18n;
 pub mod keybindings;
 pub mod os_ux;
 pub mod profiles;
@@ -16,7 +17,11 @@ pub mod storage;
 pub mod theme;
 pub mod workspace_fs;
 
-pub use accessibility::{AccessibilityTree, AccessibleNode, AccessibleRole, AccessibleState};
+pub use accessibility::{
+    map_role_to_accesskit, AccessKitBridge, AccessibilityAction, AccessibilitySupport,
+    AccessibilityTree, AccessibleLive, AccessibleNode, AccessibleRole, AccessibleState,
+    AccessibleTextSelection, NodeIdRegistry,
+};
 pub use commands::{CommandCallback, CommandRegistry};
 pub use configuration::{
     ConfigurationChangeEvent, ConfigurationInspection, ConfigurationService, ConfigurationTarget,
@@ -28,6 +33,11 @@ pub use fs::{
     FileSystemWatcher,
 };
 
+pub use i18n::{
+    format_nls_message, locale_fallback_chain, normalize_locale_tag, parse_nls_bundle_json,
+    read_argv_locale, resolve_locale, resolve_locale_with_sources, write_argv_locale, Localizer,
+    RegisteredLanguagePack,
+};
 pub use keybindings::{KeyChord, KeyCombo, KeybindingService, Modifiers, ResolvedKeybinding};
 #[cfg(feature = "desktop")]
 pub use os_ux::RfdFileDialogBackend;
@@ -43,10 +53,10 @@ pub use profiles::{
 };
 pub use render::geometry::MAX_RECT_COORD;
 pub use render::{
-    Corners, Edges, EventResult, FontMetrics, GlyphRun, GpuiElement, Hsla, InputEvent, KeyCode,
-    KeyEvent, MockRenderSurface, MouseButton, MouseEvent, MouseMoveEvent, Point, Quad, Rect,
-    RenderSurface, Rgba, Scene, SceneNode, ScrollEvent, Shadow, Size, View, ViewContext,
-    WorkbenchThemeStyles,
+    ime_text_display_width, render_ime_preedit, Corners, Edges, EventResult, FontMetrics, GlyphRun,
+    GpuiElement, Hsla, ImeComposition, InputEvent, KeyCode, KeyEvent, MockRenderSurface,
+    MouseButton, MouseEvent, MouseMoveEvent, Point, Quad, Rect, RenderSurface, Rgba, Scene,
+    SceneNode, ScrollEvent, Shadow, Size, View, ViewContext, WorkbenchThemeStyles,
 };
 #[cfg(feature = "desktop")]
 pub use storage::SqliteStorageService;
@@ -55,8 +65,8 @@ pub use storage::{
     StorageBackend, StorageError, DEFAULT_MAX_RECENT_WORKSPACES,
 };
 pub use theme::{
-    ColorTheme, IconDefinition, IconTheme, ProductIconDefinition, ProductIconTheme, ThemeKind,
-    ThemeService, TokenColorRule,
+    detect_os_high_contrast, ColorTheme, IconDefinition, IconTheme, ProductIconDefinition,
+    ProductIconTheme, ThemeKind, ThemeService, TokenColorRule,
 };
 
 #[doc(hidden)]

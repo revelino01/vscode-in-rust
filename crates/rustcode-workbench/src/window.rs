@@ -48,7 +48,9 @@ use rustcode_ext_host::provider::{LanguageFeatureBridge, ProviderType};
 use rustcode_ext_host::tasks::ProblemMatcherRegistry;
 use rustcode_ext_host::terminal::{ExtTerminalEvent, ExtTerminalLifecycleEvent};
 use rustcode_ext_host::webview::{CustomEditorEvent, WebviewEvent, WebviewOptions};
-use rustcode_platform::accessibility::AccessibilityTree;
+use rustcode_platform::accessibility::{
+    AccessibilityAction, AccessibilitySupport, AccessibilityTree,
+};
 use rustcode_platform::commands::CommandRegistry;
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::fs::FileSystemService;
@@ -64,6 +66,7 @@ use rustcode_platform::render::{
 };
 use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
 use rustcode_platform::theme::ThemeService;
+use rustcode_platform::{write_argv_locale, Localizer};
 use rustcode_protocols::dap::{
     DapClient, DapError, DapMessage, InitializeRequestArguments, LaunchRequestKind,
     LaunchVariableContext, Scope, StackFrame, StoppedEventBody, Thread, Variable,
@@ -202,6 +205,8 @@ pub struct WorkbenchWindow {
     pub json_validation: JsonValidationRegistry,
     pub problem_matchers: ProblemMatcherRegistry,
     pub workspace_edit_undo: WorkspaceEditUndoStack,
+    pub localizer: Localizer,
+    pub argv_path: Option<PathBuf>,
     synced_output_revision: u64,
     synced_terminal_revision: u64,
     synced_webview_revision: u64,
@@ -225,7 +230,7 @@ pub struct WorkbenchWindow {
     pending_dap_snapshots: Arc<Mutex<Vec<PendingDapSnapshot>>>,
     last_hover_request: Option<(String, Position)>,
     synced_debug_console_len: usize,
-    last_synced_color_theme: Option<String>,
+    last_synced_theme_key: Option<(Option<String>, Option<bool>, Option<String>, Option<String>)>,
     pub task_runner: TaskRunner,
     pending_local_prompt: Option<PendingLocalPrompt>,
     blame_cache: HashMap<PathBuf, CachedFileBlame>,
@@ -294,7 +299,12 @@ impl WorkbenchWindow {
             suppress_command: Mutex::new(None),
         });
         let config = ConfigurationService::new();
-        let initial_theme = config.get::<String>("workbench.colorTheme");
+        let initial_theme_key = Some((
+            config.get::<String>("workbench.colorTheme"),
+            config.get::<bool>("window.autoDetectHighContrast"),
+            config.get::<String>("workbench.preferredHighContrastColorTheme"),
+            config.get::<String>("workbench.preferredHighContrastLightColorTheme"),
+        ));
 
         let mut win = Self {
             view,
@@ -320,6 +330,8 @@ impl WorkbenchWindow {
             json_validation: JsonValidationRegistry::new(),
             problem_matchers: ProblemMatcherRegistry::new(),
             workspace_edit_undo: WorkspaceEditUndoStack::new(),
+            localizer: Localizer::default(),
+            argv_path: Some(AppPaths::default().argv_file()),
             synced_output_revision: 0,
             synced_terminal_revision: 0,
             synced_webview_revision: 0,
@@ -343,7 +355,7 @@ impl WorkbenchWindow {
             pending_dap_snapshots: Arc::new(Mutex::new(Vec::new())),
             last_hover_request: None,
             synced_debug_console_len: 0,
-            last_synced_color_theme: initial_theme,
+            last_synced_theme_key: initial_theme_key,
             task_runner: TaskRunner::default(),
             pending_local_prompt: None,
             blame_cache: HashMap::new(),
@@ -432,16 +444,181 @@ impl WorkbenchWindow {
         self.sync_configuration();
     }
 
+    pub fn set_localizer(&mut self, localizer: Localizer) {
+        self.localizer = localizer.clone();
+        self.view.set_localizer(localizer);
+    }
+
+    pub fn with_localizer(mut self, localizer: Localizer) -> Self {
+        self.set_localizer(localizer);
+        self
+    }
+
+    pub fn with_argv_path(mut self, path: PathBuf) -> Self {
+        self.argv_path = Some(path);
+        self
+    }
+
+    pub fn is_editable_focused(&self) -> bool {
+        self.view.is_editable_focused()
+    }
+
+    pub fn ime_cursor_area(&self, bounds: Rect) -> Option<Rect> {
+        self.view.ime_cursor_area(bounds, &self.font_metrics)
+    }
+
+    pub fn dispatch_accessibility_action(&mut self, action: AccessibilityAction) -> bool {
+        match action {
+            AccessibilityAction::Focus { target_id }
+            | AccessibilityAction::ScrollIntoView { target_id } => {
+                self.focus_region_for_a11y_id(&target_id)
+            }
+            AccessibilityAction::Click { target_id } => {
+                if let Some(rest) = target_id.strip_prefix("activityBar.") {
+                    let view_id = self
+                        .view
+                        .activity_bar
+                        .model
+                        .items
+                        .iter()
+                        .position(|i| i.id == rest)
+                        .map(|idx| {
+                            self.view.activity_bar.set_active_index(idx);
+                            self.view.activity_bar.model.items[idx]
+                                .view_container_id
+                                .clone()
+                        });
+                    if let Some(vid) = view_id {
+                        self.view.layout.set_sidebar_view(&vid);
+                        self.view.layout.mutate(|l| l.sidebar_visible = true);
+                        self.view.focused_region = FocusedRegion::Sidebar;
+                        self.sync_focus_context_keys();
+                        return true;
+                    }
+                }
+                if let Some(rest) = target_id.strip_prefix("statusBar.") {
+                    let cmd_opt = self
+                        .view
+                        .status_bar
+                        .model
+                        .left_items()
+                        .into_iter()
+                        .chain(self.view.status_bar.model.right_items())
+                        .find(|i| i.id == rest)
+                        .and_then(|i| i.command.clone());
+                    if let Some(cmd) = cmd_opt {
+                        self.execute_command_from_dispatch(&cmd);
+                        self.handle_builtin_command_effects(&cmd);
+                        return true;
+                    }
+                }
+                if let Some(rest) = target_id.strip_prefix("notifications.") {
+                    if let Some(id_part) = rest
+                        .strip_prefix("toast.")
+                        .or_else(|| rest.strip_prefix("modal."))
+                    {
+                        if let Some((notif_id, _)) = id_part.rsplit_once(".dismiss") {
+                            if notif_id.starts_with("builtin:") {
+                                self.view.notifications.dismiss_local(notif_id);
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if target_id.ends_with("-find-next") {
+                    if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                        ed.find_next();
+                        return true;
+                    }
+                } else if target_id.ends_with("-find-prev") {
+                    if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                        ed.find_prev();
+                        return true;
+                    }
+                } else if target_id.ends_with("-find-close") {
+                    if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                        ed.close_find();
+                        return true;
+                    }
+                }
+                self.focus_region_for_a11y_id(&target_id)
+            }
+            AccessibilityAction::Expand { target_id } => {
+                if target_id.contains("sidebar") {
+                    self.view.layout.mutate(|l| l.sidebar_visible = true);
+                    self.sync_focus_context_keys();
+                    return true;
+                }
+                false
+            }
+            AccessibilityAction::Collapse { target_id } => {
+                if target_id.contains("sidebar") {
+                    self.view.layout.mutate(|l| l.sidebar_visible = false);
+                    self.sync_focus_context_keys();
+                    return true;
+                }
+                false
+            }
+            AccessibilityAction::SetValue { target_id, value } => {
+                if target_id == "commandPalette.input" {
+                    if let Some(palette) = &mut self.view.command_palette {
+                        palette.model.query = value;
+                        palette.model.refilter();
+                        return true;
+                    }
+                }
+                false
+            }
+            AccessibilityAction::SetTextSelection { .. } => {
+                self.view.focused_region = FocusedRegion::Editor;
+                self.sync_focus_context_keys();
+                true
+            }
+        }
+    }
+
+    fn focus_region_for_a11y_id(&mut self, target_id: &str) -> bool {
+        if target_id.starts_with("workbench.sidebar") || target_id.contains("sidebar") {
+            self.view.focused_region = FocusedRegion::Sidebar;
+        } else if target_id.starts_with("workbench.panel")
+            || target_id.contains("terminal")
+            || target_id.contains("output")
+        {
+            self.view.focused_region = FocusedRegion::Panel;
+        } else if target_id.starts_with("workbench.commandPalette")
+            || target_id.starts_with("commandPalette.")
+        {
+            self.view.focused_region = FocusedRegion::CommandPalette;
+        } else {
+            self.view.focused_region = FocusedRegion::Editor;
+        }
+        self.sync_focus_context_keys();
+        true
+    }
+
     pub fn accessibility_tree(&self, bounds: Rect) -> AccessibilityTree {
         self.sync_for_render();
         self.view.accessibility_tree(bounds, &self.font_metrics)
     }
 
+    fn current_theme_sync_key(
+        &self,
+    ) -> (Option<String>, Option<bool>, Option<String>, Option<String>) {
+        (
+            self.config.get::<String>("workbench.colorTheme"),
+            self.config.get::<bool>("window.autoDetectHighContrast"),
+            self.config
+                .get::<String>("workbench.preferredHighContrastColorTheme"),
+            self.config
+                .get::<String>("workbench.preferredHighContrastLightColorTheme"),
+        )
+    }
+
     pub fn sync_configuration(&mut self) {
         self.view.cached_config = Some(self.config.clone());
-        let configured_theme = self.config.get::<String>("workbench.colorTheme");
-        if configured_theme != self.last_synced_color_theme {
-            self.last_synced_color_theme = configured_theme;
+        let theme_key = Some(self.current_theme_sync_key());
+        if theme_key != self.last_synced_theme_key {
+            self.last_synced_theme_key = theme_key;
             if matches!(self.theme.sync_with_configuration(&self.config), Ok(true)) {
                 let active_theme = self.theme.current().clone();
                 self.view.editor_area.for_each_editor_mut(|_, editor| {
@@ -449,6 +626,11 @@ impl WorkbenchWindow {
                 });
             }
         }
+        let default_a11y = self
+            .config
+            .get::<String>("editor.accessibilitySupport")
+            .map(|s| AccessibilitySupport::from_config_str(&s))
+            .unwrap_or(AccessibilitySupport::Auto);
         let default_minimap = self
             .config
             .get::<bool>("editor.minimap.enabled")
@@ -559,6 +741,11 @@ impl WorkbenchWindow {
                 .get_for_resource::<bool>("editor.guides.bracketPairs", doc_path.as_deref())
                 .unwrap_or(default_bracket_guides);
             editor.set_bracket_pair_guides(bracket_guides);
+            let a11y_support = config
+                .get_for_resource::<String>("editor.accessibilitySupport", doc_path.as_deref())
+                .map(|s| AccessibilitySupport::from_config_str(&s))
+                .unwrap_or(default_a11y);
+            editor.accessibility_support = a11y_support;
         });
         self.view
             .editor_area
@@ -4848,21 +5035,75 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
             WorkbenchAction::NotificationAction(act) => {
-                if let Some(bridge) = &self.language_bridge {
-                    match act {
-                        NotificationUiAction::SelectAction { id, action_title } => {
-                            let _ = bridge.window_manager.respond_notification(
-                                &id,
-                                Some(serde_json::Value::String(action_title)),
-                            );
-                        }
-                        NotificationUiAction::Dismiss { id } => {
-                            let _ = bridge.window_manager.dismiss_notification(&id);
+                match act {
+                    NotificationUiAction::SelectAction { id, .. }
+                    | NotificationUiAction::Dismiss { id }
+                        if id.starts_with("builtin:") =>
+                    {
+                        self.view.notifications.dismiss_local(&id);
+                    }
+                    other => {
+                        if let Some(bridge) = &self.language_bridge {
+                            match other {
+                                NotificationUiAction::SelectAction { id, action_title } => {
+                                    let _ = bridge.window_manager.respond_notification(
+                                        &id,
+                                        Some(serde_json::Value::String(action_title)),
+                                    );
+                                }
+                                NotificationUiAction::Dismiss { id } => {
+                                    let _ = bridge.window_manager.dismiss_notification(&id);
+                                }
+                            }
                         }
                     }
                 }
             }
             WorkbenchAction::PromptAction(act) => {
+                match &act {
+                    PromptUiAction::SubmitQuickPick { id, value }
+                        if id == "builtin:configureLocale" =>
+                    {
+                        if let Some(lang_id) = value
+                            .get("languageId")
+                            .or_else(|| value.get("description"))
+                            .and_then(|v| v.as_str())
+                        {
+                            let write_res = if let Some(argv_path) = &self.argv_path {
+                                write_argv_locale(argv_path, lang_id)
+                            } else {
+                                Ok(())
+                            };
+                            match write_res {
+                                Ok(()) => {
+                                    let msg = self.localizer.localize(
+                                        "configureLocale.restartNotice",
+                                        "Display language set to '{0}'. Restart RustCode to apply changes.",
+                                        &[lang_id],
+                                    );
+                                    self.view.announce_live(msg.clone());
+                                    self.view.notifications.push_builtin_info(
+                                        "builtin:configureLocaleRestart",
+                                        &msg,
+                                        &[],
+                                    );
+                                }
+                                Err(err) => {
+                                    self.view.notifications.push_builtin_info(
+                                        "builtin:configureLocaleError",
+                                        &err,
+                                        &[],
+                                    );
+                                }
+                            }
+                        }
+                        return;
+                    }
+                    PromptUiAction::Cancel { id } if id.starts_with("builtin:") => {
+                        return;
+                    }
+                    _ => {}
+                }
                 let is_local = match &act {
                     PromptUiAction::SubmitQuickPick { id, .. }
                     | PromptUiAction::SelectQuickPickItem { id, .. }
@@ -5943,6 +6184,65 @@ impl WorkbenchWindow {
             | "mergeEditor.acceptMerge" => {
                 self.handle_merge_command(command_id, None);
             }
+            "editor.action.accessibilityHelp" => {
+                let help = self
+                    .view
+                    .editor_area
+                    .active_editor()
+                    .map(|ed| ed.accessibility_help_text())
+                    .unwrap_or_else(|| {
+                        "RustCode Accessibility Help: Alt+F1 opens this help. Ctrl+Shift+P opens Command Palette, Ctrl+B toggles Sidebar, Ctrl+J toggles Panel.".to_string()
+                    });
+                self.view.announce_live(help.clone());
+                self.view
+                    .notifications
+                    .push_builtin_info("builtin:accessibilityHelp", &help, &[]);
+            }
+            "workbench.action.toggleHighContrast" => {
+                if let Ok(new_theme_name) = self.theme.toggle_high_contrast(&self.config) {
+                    let active_theme = self.theme.current().clone();
+                    self.view.editor_area.for_each_editor_mut(|_, editor| {
+                        editor.set_theme(active_theme.clone());
+                    });
+                    self.last_synced_theme_key = Some(self.current_theme_sync_key());
+                    self.view
+                        .announce_live(format!("Color theme switched to {}", new_theme_name));
+                }
+            }
+            "workbench.action.configureLocale" => {
+                let current_loc = self.localizer.locale();
+                let items: Vec<serde_json::Value> = self
+                    .localizer
+                    .available_language_packs()
+                    .into_iter()
+                    .map(|pack| {
+                        let detail = if pack.language_id == current_loc {
+                            format!("{} (current)", pack.language_name)
+                        } else {
+                            pack.language_name.clone()
+                        };
+                        serde_json::json!({
+                            "label": pack.localized_language_name,
+                            "description": pack.language_id,
+                            "detail": detail,
+                            "languageId": pack.language_id,
+                        })
+                    })
+                    .collect();
+                self.view.prompt_overlay.open_builtin_quick_pick(
+                    "builtin:configureLocale",
+                    Some(
+                        self.localizer
+                            .t("configureLocale.title", "Configure Display Language"),
+                    ),
+                    Some(self.localizer.t(
+                        "configureLocale.placeholder",
+                        "Select Display Language (requires restart)",
+                    )),
+                    items,
+                );
+                self.sync_focus_context_keys();
+            }
             _ => {}
         }
     }
@@ -6006,6 +6306,11 @@ impl WorkbenchWindow {
                 "Profiles: Switch Profile".to_string()
             }
             "editor.action.startFindReplaceAction" => "Find and Replace".to_string(),
+            "editor.action.accessibilityHelp" => "Show Accessibility Help".to_string(),
+            "workbench.action.toggleHighContrast" => {
+                "Preferences: Toggle High Contrast Theme".to_string()
+            }
+            "workbench.action.configureLocale" => "Configure Display Language".to_string(),
             _ => cmd_id
                 .replace("workbench.action.files.", "")
                 .replace("workbench.action.", "")
@@ -10658,5 +10963,78 @@ mod tests {
         let mut surface = MockRenderSurface::new(1280.0, 800.0);
         let scene = window.render(&mut surface);
         assert!(scene.contains_text("Go to Definition"));
+    }
+
+    #[test]
+    fn test_window_high_contrast_toggle_accessibility_help_and_configure_locale() {
+        let dir = std::env::temp_dir().join(format!("rustcode_win_p11m3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let argv_path = dir.join("argv.json");
+
+        let localizer = Localizer::new("en");
+        localizer.register_language_pack(rustcode_platform::RegisteredLanguagePack {
+            language_id: "de".to_string(),
+            language_name: "German".to_string(),
+            localized_language_name: "Deutsch".to_string(),
+            extension_id: "rustcode.rustcode-language-pack-de".to_string(),
+            vscode_translation_path: None,
+        });
+
+        let mut window = WorkbenchWindow::default()
+            .with_localizer(localizer)
+            .with_argv_path(argv_path.clone());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        // 1. Toggle High Contrast command switches theme + announces
+        assert!(!window.theme.current().kind.is_high_contrast());
+        window.handle_builtin_command_effects("workbench.action.toggleHighContrast");
+        assert!(window.theme.current().kind.is_high_contrast());
+        let mut surface = MockRenderSurface::new(1280.0, 800.0);
+        let hc_scene = window.render(&mut surface);
+        assert!(!hc_scene.quads().is_empty());
+
+        // Toggle back restores non-HC theme
+        window.handle_builtin_command_effects("workbench.action.toggleHighContrast");
+        assert!(!window.theme.current().kind.is_high_contrast());
+
+        // 2. Accessibility Help command pushes polite notification & live announcement
+        window.handle_builtin_command_effects("editor.action.accessibilityHelp");
+        assert!(window.view.live_announcement.as_deref().unwrap().contains("Alt+F1"));
+        let a11y_tree = window.accessibility_tree(bounds);
+        let live_node = a11y_tree.find_by_id("workbench.liveAnnouncement").unwrap();
+        assert_eq!(
+            live_node.live,
+            Some(rustcode_platform::accessibility::AccessibleLive::Polite)
+        );
+        let toast = a11y_tree
+            .find_by_id("notifications.toast.builtin:accessibilityHelp")
+            .unwrap();
+        assert_eq!(
+            toast.live,
+            Some(rustcode_platform::accessibility::AccessibleLive::Polite)
+        );
+
+        // 3. Configure Display Language QuickPick + selection writes argv.json
+        window.handle_builtin_command_effects("workbench.action.configureLocale");
+        assert!(window.view.prompt_overlay.is_open());
+        assert!(window.is_editable_focused());
+
+        // ArrowDown from "en" -> "de", then Enter submits QuickPick
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert!(!window.view.prompt_overlay.is_open());
+        assert_eq!(
+            rustcode_platform::read_argv_locale(&argv_path).as_deref(),
+            Some("de")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

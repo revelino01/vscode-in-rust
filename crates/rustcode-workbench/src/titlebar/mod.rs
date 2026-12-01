@@ -8,6 +8,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
     Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MenuBarEntry {
@@ -53,6 +54,7 @@ pub struct TitleBarView {
     pub hovered_menu_index: Option<usize>,
     pub hovered_dropdown_index: Option<usize>,
     pub last_action: Option<TitleBarAction>,
+    pub localizer: Localizer,
     last_font: FontMetrics,
 }
 
@@ -75,7 +77,26 @@ impl TitleBarView {
             hovered_menu_index: None,
             hovered_dropdown_index: None,
             last_action: None,
+            localizer: Localizer::default(),
             last_font: FontMetrics::default_monospace(),
+        }
+    }
+
+    pub fn localized_menu_label(&self, menu: &TopLevelMenu) -> String {
+        let key = match menu.id.as_str() {
+            "File" => Some("menuBar.file"),
+            "Edit" => Some("menuBar.edit"),
+            "Selection" => Some("menuBar.selection"),
+            "View" => Some("menuBar.view"),
+            "Go" => Some("menuBar.go"),
+            "Run" => Some("menuBar.run"),
+            "Terminal" => Some("menuBar.terminal"),
+            "Help" => Some("menuBar.help"),
+            _ => None,
+        };
+        match key {
+            Some(k) => self.localizer.t(k, &menu.label),
+            None => menu.label.clone(),
         }
     }
 
@@ -206,7 +227,8 @@ impl TitleBarView {
         let menu_limit_x = (bar_rect.max_x() - right_controls_w).max(bar_rect.min_x());
 
         for menu in &self.menus {
-            let w = (font.text_width(&menu.label) + 14.0).max(32.0);
+            let label = self.localized_menu_label(menu);
+            let w = (font.text_width(&label) + 14.0).max(32.0);
             if x + w <= menu_limit_x {
                 menu_rects.push(Rect::from_xywh(x, bar_rect.min_y() + 2.0, w, bar_rect.height() - 4.0));
             } else {
@@ -283,7 +305,10 @@ impl TitleBarView {
         scene.push_finite_quad(
             Quad::new(layout.bar_rect)
                 .with_background(theme.activity_bar_bg)
-                .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+                .with_border_edges(
+                    theme.titlebar_border.unwrap_or(theme.panel_border),
+                    Edges::new(0.0, 0.0, 1.0, 0.0),
+                ),
         );
 
         let text_y = layout.bar_rect.min_y() + ((layout.bar_rect.height() - font.line_height) * 0.5).max(0.0);
@@ -299,7 +324,7 @@ impl TitleBarView {
                 scene.push_finite_quad(Quad::new(*rect).with_background(theme.list_hover_bg));
             }
             scene.push_finite_text(GlyphRun::new(
-                menu.label.clone(),
+                self.localized_menu_label(menu),
                 Point::new(rect.min_x() + 7.0, text_y),
                 *rect,
                 theme.sidebar_fg,

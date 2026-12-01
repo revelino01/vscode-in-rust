@@ -14,7 +14,8 @@ use rustcode_ext_host::{
     ExtWorkspaceFolder, ExtensionLoader, LanguageFeatureBridge, ProviderRegistry, RpcBridge,
 };
 use rustcode_platform::{
-    CommandRegistry, ConfigurationService, FileSystemService, KeybindingService, ThemeService,
+    CommandRegistry, ConfigurationService, FileSystemService, KeybindingService, Localizer,
+    ThemeService,
 };
 use rustcode_protocols::lsp::LspClientManager;
 use rustcode_workbench::layout::{LayoutHandle, SharedWorkbenchLayout};
@@ -43,6 +44,7 @@ pub struct RustCodeContext {
     pub recommended_extensions: Vec<String>,
     pub file_system: Arc<FileSystemService>,
     pub language_bridge: Arc<LanguageFeatureBridge>,
+    pub localizer: Localizer,
     pub disposables: Arc<Mutex<DisposableStore>>,
     window_sinks: Arc<Mutex<Vec<Weak<WindowCommandSink>>>>,
 }
@@ -111,6 +113,7 @@ impl RustCodeContext {
             .with_file_system_service(Arc::clone(&file_system))
             .with_os_env_backends(),
         );
+        let localizer = Localizer::default();
         let disposables = Arc::new(Mutex::new(DisposableStore::new()));
         let window_sinks = Arc::new(Mutex::new(Vec::new()));
 
@@ -132,6 +135,7 @@ impl RustCodeContext {
             recommended_extensions,
             file_system,
             language_bridge,
+            localizer,
             disposables,
             window_sinks,
         };
@@ -622,6 +626,21 @@ impl RustCodeContext {
             "workbench.action.closeOtherEditors",
             json!({ "closeOtherEditors": true }),
         );
+        self.register_queue_command(
+            &mut store,
+            "editor.action.accessibilityHelp",
+            json!({ "accessibilityHelp": true }),
+        );
+        self.register_queue_command(
+            &mut store,
+            "workbench.action.toggleHighContrast",
+            json!({ "toggleHighContrast": true }),
+        );
+        self.register_queue_command(
+            &mut store,
+            "workbench.action.configureLocale",
+            json!({ "configureLocale": true }),
+        );
 
         for (cmd_id, key) in [
             ("workbench.action.tasks.runTask", "runTask"),
@@ -752,7 +771,8 @@ impl RustCodeContext {
         )
         .with_config(self.config.clone())
         .with_file_system(Arc::clone(&self.file_system))
-        .with_language_bridge(Arc::clone(&self.language_bridge));
+        .with_language_bridge(Arc::clone(&self.language_bridge))
+        .with_localizer(self.localizer.clone());
 
         window.view.editor_area.language_configs = self.language_configs.clone();
         window.view.editor_area.snippet_registry = self.snippets.clone();

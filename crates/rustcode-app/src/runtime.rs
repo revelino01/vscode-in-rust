@@ -29,6 +29,7 @@ use rustcode_platform::storage::{
     StorageBackend, StorageError,
 };
 use rustcode_platform::theme::ThemeService;
+use rustcode_platform::resolve_locale;
 use rustcode_workbench::workbench_view::FocusedRegion;
 use rustcode_workbench::WorkbenchWindow;
 use serde_json::Value;
@@ -165,6 +166,15 @@ pub fn default_os_ux_backends(
 /// Discover and load extensions from `dir` (either an extensions container directory
 /// containing `<ext>/package.json` subdirectories, or a single extension directory).
 pub fn scan_extensions_dir(loader: &mut ExtensionLoader, dir: &Path) -> usize {
+    scan_extensions_dir_for_locale(loader, dir, "en")
+}
+
+/// Discover and load extensions from `dir`, applying `package.nls*.json` for `locale`.
+pub fn scan_extensions_dir_for_locale(
+    loader: &mut ExtensionLoader,
+    dir: &Path,
+    locale: &str,
+) -> usize {
     if !dir.is_dir() {
         return 0;
     }
@@ -195,7 +205,7 @@ pub fn scan_extensions_dir(loader: &mut ExtensionLoader, dir: &Path) -> usize {
         if existing_ids.contains(&ext_id) {
             return;
         }
-        if loader.load_from_dir(ext_dir).is_ok() {
+        if loader.load_from_dir_for_locale(ext_dir, locale).is_ok() {
             existing_ids.insert(ext_id);
             loaded_count += 1;
         }
@@ -219,6 +229,41 @@ pub fn scan_extensions_dir(loader: &mut ExtensionLoader, dir: &Path) -> usize {
     }
 
     loaded_count
+}
+
+fn discover_builtin_language_packs(ctx: &mut RustCodeContext, locale: &str) {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("resources").join("language-packs"));
+            candidates.push(dir.join("..").join("Resources").join("language-packs"));
+        }
+    }
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("resources")
+            .join("language-packs"),
+    );
+
+    let mut pack_loader = ExtensionLoader::new();
+    for dir in candidates {
+        if dir.is_dir() {
+            scan_extensions_dir_for_locale(&mut pack_loader, &dir, locale);
+        }
+    }
+    for ext in pack_loader.loaded_extensions() {
+        for pack in ext.localization_packs() {
+            ctx.localizer.register_language_pack(pack);
+        }
+    }
+    for ext in ctx.ext_loader.loaded_extensions() {
+        for pack in ext.localization_packs() {
+            ctx.localizer.register_language_pack(pack);
+        }
+    }
+    let _ = ctx.localizer.activate_registered_pack_for_locale();
 }
 
 fn resolve_contained_extension_path(extension_root: &Path, rel_path: &str) -> Option<PathBuf> {
@@ -396,6 +441,19 @@ pub fn load_disk_resources(
     workspace_roots: &[PathBuf],
     disable_extensions: bool,
 ) {
+    let locale = ctx.localizer.locale();
+    load_disk_resources_for_locale(ctx, app_paths, workspace_roots, disable_extensions, &locale);
+}
+
+/// Load disk resources and resolve localized extension manifests and language packs for `locale`.
+pub fn load_disk_resources_for_locale(
+    ctx: &mut RustCodeContext,
+    app_paths: &AppPaths,
+    workspace_roots: &[PathBuf],
+    disable_extensions: bool,
+    locale: &str,
+) {
+    ctx.localizer.set_locale(locale);
     {
         let mut pm = rustcode_platform::profiles::ProfileManager::new(app_paths.profiles_dir());
         let _ = pm.load_from_disk();
@@ -418,7 +476,7 @@ pub fn load_disk_resources(
     let _ = ctx.theme.register_builtin_themes(None);
 
     if !disable_extensions {
-        scan_extensions_dir(&mut ctx.ext_loader, &app_paths.extensions_dir);
+        scan_extensions_dir_for_locale(&mut ctx.ext_loader, &app_paths.extensions_dir, locale);
     }
 
     for root in workspace_roots {
@@ -430,7 +488,7 @@ pub fn load_disk_resources(
             eprintln!("Warning: {err}");
         }
         if !disable_extensions {
-            scan_extensions_dir(&mut ctx.ext_loader, &ws_paths.extensions_dir);
+            scan_extensions_dir_for_locale(&mut ctx.ext_loader, &ws_paths.extensions_dir, locale);
         }
         if let Ok(recs) = WorkspaceExtensionsRecommendations::load_from_workspace(root) {
             for rec in recs.recommendations {
@@ -450,6 +508,7 @@ pub fn load_disk_resources(
     load_extension_snippets(&mut ctx.snippets, &ctx.ext_loader);
     load_extension_language_configs(&mut ctx.language_configs, &ctx.ext_loader);
     load_extension_menus(&mut ctx.context_menus, &ctx.ext_loader);
+    discover_builtin_language_packs(ctx, locale);
     let _ = ctx.theme.sync_with_configuration(&ctx.config);
 }
 
@@ -778,7 +837,9 @@ pub fn bootstrap_app(
         .cloned()
         .collect();
 
+    let effective_locale = resolve_locale(opts.locale.as_deref(), Some(&app_paths.argv_file()));
     let mut context = RustCodeContext::new();
+    context.localizer.set_locale(&effective_locale);
     context
         .language_bridge
         .env_manager
@@ -792,11 +853,12 @@ pub fn bootstrap_app(
         ));
     }
 
-    load_disk_resources(
+    load_disk_resources_for_locale(
         &mut context,
         &app_paths,
         &workspace_dirs,
         opts.disable_extensions,
+        &effective_locale,
     );
 
     let shared_ext_loader = Arc::new(RwLock::new(context.ext_loader.clone()));
@@ -806,6 +868,7 @@ pub fn bootstrap_app(
 
     let mut window = context
         .create_window()
+        .with_argv_path(app_paths.argv_file())
         .with_storage_backend(storage_backend)
         .with_clipboard_backend(clipboard_backend)
         .with_file_dialog_backend(file_dialog_backend);
@@ -2313,5 +2376,46 @@ exports.activate = (context) => {
         load_extension_language_configs(&mut lc_reg, &loader);
         let loaded_lc = lc_reg.get("customlang").unwrap();
         assert_eq!(loaded_lc.comments.line_comment.as_deref(), Some("##"));
+    }
+
+    #[test]
+    fn test_bootstrap_locale_precedence_and_german_language_pack_discovery() {
+        let dir = std::env::temp_dir().join(format!("rustcode_boot_i18n_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let user_data = dir.join("userdata");
+        let ext_dir = dir.join("extensions");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+
+        // argv.json specifies "de"
+        std::fs::write(user_data.join("argv.json"), r#"{ "locale": "de" }"#).unwrap();
+
+        let opts = CliOptions {
+            user_data_dir: Some(user_data.clone()),
+            extensions_dir: Some(ext_dir.clone()),
+            disable_extensions: true,
+            ..CliOptions::default()
+        };
+        let app = bootstrap_app(&opts, false).unwrap();
+        assert_eq!(app.context.localizer.locale(), "de");
+        assert!(app
+            .context
+            .localizer
+            .available_language_packs()
+            .iter()
+            .any(|p| p.language_id == "de"));
+        assert_eq!(app.window.localizer.t("menuBar.file", "File"), "Datei");
+        assert_eq!(app.window.localizer.t("explorer.title", "EXPLORER"), "DATEI-EXPLORER");
+
+        // CLI --locale overrides argv.json ("en")
+        let cli_override = CliOptions {
+            locale: Some("en".to_string()),
+            ..opts
+        };
+        let app_en = bootstrap_app(&cli_override, false).unwrap();
+        assert_eq!(app_en.context.localizer.locale(), "en");
+        assert_eq!(app_en.window.localizer.t("menuBar.file", "File"), "File");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

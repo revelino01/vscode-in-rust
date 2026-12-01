@@ -94,6 +94,10 @@ impl AppPaths {
         self.user_data_dir.join("secrets")
     }
 
+    pub fn argv_file(&self) -> PathBuf {
+        self.user_data_dir.join("argv.json")
+    }
+
     pub fn ensure_user_dirs(&self) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.user_data_dir)?;
         std::fs::create_dir_all(&self.extensions_dir)?;

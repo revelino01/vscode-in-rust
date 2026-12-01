@@ -8,6 +8,7 @@ use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect,
     Scene, View, WorkbenchThemeStyles,
 };
+use rustcode_platform::Localizer;
 use rustcode_protocols::git::{
     GitBackend, GitCliBackend, GitError, GitStatusEntry, GitStatusKind, ScmRepository,
 };
@@ -63,6 +64,7 @@ pub struct ScmView {
     pub scroll_top: f32,
     pub last_action: Option<ScmAction>,
     pub status_message: Option<String>,
+    pub localizer: Localizer,
     click_targets: RwLock<Vec<(Rect, ScmClickTarget)>>,
 }
 
@@ -90,6 +92,7 @@ impl ScmView {
             scroll_top: 0.0,
             last_action: None,
             status_message: None,
+            localizer: Localizer::default(),
             click_targets: RwLock::new(Vec::new()),
         }
     }
@@ -289,8 +292,10 @@ impl View for ScmView {
 
         // Title: "SOURCE CONTROL" or "SOURCE CONTROL: <branch>"
         let title_text = match self.branch_name() {
-            Some(branch) => format!("SOURCE CONTROL: {}", branch),
-            None => "SOURCE CONTROL".to_string(),
+            Some(branch) => self
+                .localizer
+                .localize("scm.titleBranch", "SOURCE CONTROL: {0}", &[branch]),
+            None => self.localizer.t("scm.title", "SOURCE CONTROL"),
         };
         scene.push_text(GlyphRun::new(
             title_text.clone(),

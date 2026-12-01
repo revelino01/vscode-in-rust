@@ -192,6 +192,14 @@ impl RemoteSession {
                 self.handle.clone(),
                 default_folder.clone(),
             ))));
+        if let Some(bridge) = &window.language_bridge {
+            bridge
+                .lsp_manager
+                .set_launcher(Some(Arc::new(rustcode_remote::RemoteLspLauncher::new(
+                    self.connection.authority.clone(),
+                    Arc::clone(&self.connection.client),
+                ))));
+        }
 
         let mut folders = Vec::new();
         let mut files = Vec::new();
@@ -235,6 +243,9 @@ impl RemoteSession {
     /// Disconnect: restore local terminals, unmount, and close the tunnel.
     pub fn close(self, window: &mut WorkbenchWindow) {
         window.view.terminal_panel.manager.set_pty_spawner(None);
+        if let Some(bridge) = &window.language_bridge {
+            bridge.lsp_manager.set_launcher(None);
+        }
         workspace_fs::unmount(&self.mount_prefix);
         set_remote_indicator(window, &RemoteConnectionState::Local);
         let client = Arc::clone(&self.connection.client);

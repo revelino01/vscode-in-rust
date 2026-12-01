@@ -308,6 +308,52 @@ async fn remote_language_server_over_tunnel() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lsp_manager_launches_remote_server_with_uri_translation() {
+    if !node_available() {
+        eprintln!("node not available; skipping remote LSP manager test");
+        return;
+    }
+    let client = Arc::new(in_process_client(ServerConfig::default(), None).await.unwrap());
+    let dir = temp_dir("lspmgr");
+    let script = dir.join("fake-lsp.js");
+    std::fs::write(&script, FAKE_LSP).unwrap();
+    let authority = RemoteAuthority::parse("ssh-remote+lsp-host").unwrap();
+    let manager = LspClientManager::new();
+    manager.register_config(rustcode_protocols::lsp::LspServerConfig::new(
+        "fake",
+        "node",
+        vec![p(&script)],
+        vec![],
+    ));
+    manager.set_launcher(Some(Arc::new(rustcode_remote::RemoteLspLauncher::new(
+        authority.clone(),
+        Arc::clone(&client),
+    ))));
+    assert!(manager.has_custom_launcher());
+    let root = rustcode_remote::workspace_path(&authority, &p(&dir));
+    let lsp = manager
+        .ensure_server_for_language("fake", &root)
+        .await
+        .unwrap()
+        .expect("remote language server");
+    let doc = format!("{}/main.rs", root.display().to_string().replace('\\', "/"));
+    let hover = lsp
+        .send_request(
+            "textDocument/hover",
+            json!({"textDocument": {"uri": doc}, "position": {"line": 0, "character": 0}}),
+        )
+        .await
+        .unwrap();
+    let text = hover["contents"].as_str().unwrap().to_string();
+    // The server saw a file:// URI; the workbench gets the vscode-remote:// form back.
+    assert!(text.starts_with("remote hover for vscode-remote://ssh-remote+lsp-host/"), "{text}");
+    assert!(text.ends_with(&format!("main.rs on {}", if cfg!(windows) { "win32" } else { std::env::consts::OS })), "{text}");
+    let _ = lsp.shutdown().await;
+    let _ = lsp.exit().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[tokio::test]
 async fn remote_extension_host_answers_rpc() {
     if !node_available() {

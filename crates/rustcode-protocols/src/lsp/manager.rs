@@ -4,8 +4,19 @@ use super::client::{LspClient, LspError};
 use super::types::*;
 use parking_lot::RwLock;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+
+/// Future returned by [`LspServerLauncher::launch`].
+pub type LspLaunchFuture = Pin<Box<dyn Future<Output = Result<LspClient, LspError>> + Send>>;
+
+/// Starts language server processes. The default launches a local child process;
+/// remote windows install a launcher that runs the server on the remote host.
+pub trait LspServerLauncher: Send + Sync {
+    fn launch(&self, config: &LspServerConfig, cwd: Option<PathBuf>) -> LspLaunchFuture;
+}
 
 #[derive(Debug, Clone)]
 pub struct LspServerConfig {
@@ -36,6 +47,7 @@ pub struct LspClientManager {
     clients: RwLock<HashMap<String, Arc<LspClient>>>,
     failed_languages: RwLock<HashMap<String, String>>,
     start_lock: tokio::sync::Mutex<()>,
+    launcher: RwLock<Option<Arc<dyn LspServerLauncher>>>,
 }
 
 impl Default for LspClientManager {
@@ -114,7 +126,20 @@ impl LspClientManager {
             clients: RwLock::new(HashMap::new()),
             failed_languages: RwLock::new(HashMap::new()),
             start_lock: tokio::sync::Mutex::new(()),
+            launcher: RwLock::new(None),
         }
+    }
+
+    /// Install (or clear) the launcher used for new language servers. Running servers are
+    /// stopped tracking and failure caches are cleared so the next open re-launches.
+    pub fn set_launcher(&self, launcher: Option<Arc<dyn LspServerLauncher>>) {
+        *self.launcher.write() = launcher;
+        self.clients.write().clear();
+        self.failed_languages.write().clear();
+    }
+
+    pub fn has_custom_launcher(&self) -> bool {
+        self.launcher.read().is_some()
     }
 
     pub fn register_config(&self, config: LspServerConfig) {
@@ -249,8 +274,14 @@ impl LspClientManager {
                 message: format!("No LSP configuration registered for language: {}", language_id),
             })?;
 
-        let args_refs: Vec<&str> = config.args.iter().map(|s| s.as_str()).collect();
-        let client = LspClient::spawn_process(&config.command, &args_refs, cwd)?;
+        let launcher = self.launcher.read().clone();
+        let client = match launcher {
+            Some(launcher) => launcher.launch(&config, cwd).await?,
+            None => {
+                let args_refs: Vec<&str> = config.args.iter().map(|s| s.as_str()).collect();
+                LspClient::spawn_process(&config.command, &args_refs, cwd)?
+            }
+        };
         let arc_client = Arc::new(client);
 
         let init_params = InitializeParams {
@@ -684,6 +715,10 @@ impl LspClientManager {
 /// Converts a filesystem path into a normalized `file:///` URI.
 pub fn path_to_file_uri(path: &Path) -> String {
     let raw = path.to_string_lossy();
+    if raw.starts_with("vscode-remote://") {
+        // Remote workspace roots are already URIs (translated by the remote launcher).
+        return raw.replace('\\', "/");
+    }
     let without_verbatim = raw
         .strip_prefix(r"\\?\")
         .or_else(|| raw.strip_prefix("//?/"))

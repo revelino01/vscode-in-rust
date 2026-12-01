@@ -15,6 +15,7 @@ pub mod authority;
 pub mod client;
 pub mod connection;
 pub mod devcontainer;
+pub mod lsp;
 pub mod mux;
 pub mod protocol;
 pub mod server;
@@ -31,6 +32,7 @@ pub use connection::{connect, RemoteConnection, RemoteConnectionState, RemoteSet
 pub use devcontainer::{
     discover_configs, DevContainerConfig, DevContainerManager, DevContainerPlan, RunningDevContainer,
 };
+pub use lsp::RemoteLspLauncher;
 pub use mux::{ChannelReader, ChannelWriter, Mux, MuxRole};
 pub use protocol::{
     ExecOutput, RemoteDirEntry, RemoteError, RemoteFileChange, RemoteFileChangeType, RemoteFileStat,

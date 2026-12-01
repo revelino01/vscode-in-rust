@@ -44,6 +44,8 @@ const env = {
   shell: defaultShell(),
   uriScheme: 'rustcode',
   uiKind: UIKind.Desktop,
+  // `undefined` for local windows; `ssh-remote`, `dev-container`, ... in remote windows.
+  remoteName: (typeof process !== 'undefined' && process.env && process.env.RUSTCODE_REMOTE_NAME) || undefined,
   _hydrated: false,
 
   _hydrate(info) {
@@ -59,6 +61,7 @@ const env = {
     if (typeof info.shell === 'string' && info.shell) env.shell = info.shell;
     if (typeof info.uriScheme === 'string' && info.uriScheme) env.uriScheme = info.uriScheme;
     if (typeof info.uiKind === 'number') env.uiKind = info.uiKind;
+    if (typeof info.remoteName === 'string') env.remoteName = info.remoteName || undefined;
     env._hydrated = true;
     return env;
   },

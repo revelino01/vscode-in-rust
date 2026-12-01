@@ -12,6 +12,7 @@
 //! - [`authority`]: `vscode-remote://` URIs and authorities.
 
 pub mod authority;
+pub mod cli;
 pub mod client;
 pub mod connection;
 pub mod devcontainer;

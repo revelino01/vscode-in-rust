@@ -6,6 +6,7 @@ const window = require('./window');
 const workspace = require('./workspace');
 const languages = require('./languages');
 const { env, extensions } = require('./env');
+const { l10n } = require('./l10n');
 const {
   notebooks,
   NotebookCellKind,
@@ -118,6 +119,7 @@ const vscode = {
   authentication,
   env,
   extensions,
+  l10n,
   version: '1.95.0',
 };
 

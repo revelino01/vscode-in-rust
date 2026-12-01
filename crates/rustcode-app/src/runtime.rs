@@ -1197,11 +1197,16 @@ impl RuntimeLoop {
         }
         let bridge = Arc::clone(window.language_bridge.as_ref()?);
         let client = Arc::clone(&session.connection.client);
-        let options = rustcode_remote::RemoteExtHostOptions {
+        let mut options = rustcode_remote::RemoteExtHostOptions {
             cwd: session.connection.default_folder.clone(),
             wire_format: self.config.ext_host_wire_format,
             ..Default::default()
         };
+        // Surfaces as `vscode.env.remoteName` inside the remote extension host.
+        options.env.insert(
+            "RUSTCODE_REMOTE_NAME".to_string(),
+            session.connection.authority.kind().to_string(),
+        );
         let result = rustcode_remote::workspace::block_on_handle(
             self.runtime.handle(),
             Duration::from_secs(60),

@@ -314,10 +314,10 @@ impl TextDocument {
         encoding_hint: Option<TextEncoding>,
     ) -> Result<Self, FileSystemError> {
         let p = path.as_ref();
-        if !p.exists() {
+        if !rustcode_platform::workspace_fs::exists(p) {
             return Err(FileSystemError::NotFound(p.to_path_buf()));
         }
-        let raw_bytes = std::fs::read(p)?;
+        let raw_bytes = rustcode_platform::workspace_fs::read(p)?;
         let (content, encoding) = TextEncoding::decode(&raw_bytes, encoding_hint)?;
         let meta = FileSystemService::compute_metadata(p, &content)?;
 

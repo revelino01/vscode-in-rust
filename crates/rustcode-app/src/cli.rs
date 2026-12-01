@@ -42,6 +42,11 @@ pub struct CliOptions {
     pub user_data_dir: Option<PathBuf>,
     pub extensions_dir: Option<PathBuf>,
     pub disable_extensions: bool,
+    /// `--remote <authority>`: open the given paths on a remote host
+    /// (e.g. `ssh-remote+build-box`, `dev-container+<hex>`, `tcp+host:port`).
+    pub remote: Option<String>,
+    /// `--folder-uri <vscode-remote://...>`: remote folders to open.
+    pub folder_uris: Vec<String>,
 }
 
 impl CliOptions {
@@ -55,7 +60,11 @@ impl CliOptions {
         if self.headless {
             StartupMode::Headless
         } else if desktop_compiled
-            && (self.gui || !self.paths.is_empty() || !self.goto.is_empty())
+            && (self.gui
+                || !self.paths.is_empty()
+                || !self.goto.is_empty()
+                || self.remote.is_some()
+                || !self.folder_uris.is_empty())
         {
             StartupMode::Desktop
         } else {
@@ -115,7 +124,10 @@ Options:
                               Open file at 1-based line and optional column
       --user-data-dir <DIR>   Override user data/config directory
       --extensions-dir <DIR>  Override user extensions directory
-      --disable-extensions    Disable loading and running extensions"
+      --disable-extensions    Disable loading and running extensions
+      --remote <AUTHORITY>    Open PATHs on a remote (ssh-remote+HOST, dev-container+HEX,
+                              attached-container+HEX, tcp+HOST:PORT, local-server)
+      --folder-uri <URI>      Open a vscode-remote:// folder URI"
 }
 
 /// Parse arguments from `std::env::args_os()` (skipping argv[0]).
@@ -175,6 +187,34 @@ where
                     return Err(CliError::EmptyValue(s.to_string()));
                 }
                 opts.user_data_dir = Some(PathBuf::from(val));
+            }
+            "--remote" | "--folder-uri" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue(s.to_string()))?;
+                let val = val.to_string_lossy().into_owned();
+                if val.is_empty() {
+                    return Err(CliError::EmptyValue(s.to_string()));
+                }
+                if s == "--remote" {
+                    opts.remote = Some(val);
+                } else {
+                    opts.folder_uris.push(val);
+                }
+            }
+            _ if s.starts_with("--remote=") => {
+                let val = &s["--remote=".len()..];
+                if val.is_empty() {
+                    return Err(CliError::EmptyValue("--remote".to_string()));
+                }
+                opts.remote = Some(val.to_string());
+            }
+            _ if s.starts_with("--folder-uri=") => {
+                let val = &s["--folder-uri=".len()..];
+                if val.is_empty() {
+                    return Err(CliError::EmptyValue("--folder-uri".to_string()));
+                }
+                opts.folder_uris.push(val.to_string());
             }
             "--extensions-dir" => {
                 let val = iter
@@ -459,5 +499,39 @@ mod tests {
         assert!(reuse.reuse_window);
         assert!(!reuse.new_window);
         assert_eq!(reuse.startup_mode(true), StartupMode::Desktop);
+    }
+
+    #[test]
+    fn test_cli_remote_and_folder_uri_flags() {
+        let opts = match parse_cli_args(["--remote", "ssh-remote+build-box", "/home/me/proj"]).unwrap() {
+            CliAction::Run(o) => o,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(opts.remote.as_deref(), Some("ssh-remote+build-box"));
+        assert_eq!(opts.paths, vec![PathBuf::from("/home/me/proj")]);
+        assert_eq!(opts.startup_mode(true), StartupMode::Desktop);
+
+        let opts = match parse_cli_args([
+            "--folder-uri=vscode-remote://ssh-remote%2Bbox/srv/app",
+            "--remote=tcp+127.0.0.1:9000",
+        ])
+        .unwrap()
+        {
+            CliAction::Run(o) => o,
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(opts.folder_uris, vec!["vscode-remote://ssh-remote%2Bbox/srv/app"]);
+        assert_eq!(opts.remote.as_deref(), Some("tcp+127.0.0.1:9000"));
+        assert_eq!(opts.startup_mode(true), StartupMode::Desktop);
+        assert_eq!(opts.startup_mode(false), StartupMode::Headless);
+
+        assert!(matches!(
+            parse_cli_args(["--remote"]),
+            Err(CliError::MissingValue(_))
+        ));
+        assert!(matches!(
+            parse_cli_args(["--remote="]),
+            Err(CliError::EmptyValue(_))
+        ));
     }
 }

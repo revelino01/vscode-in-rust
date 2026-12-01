@@ -294,6 +294,10 @@ pub fn path_to_file_uri(path: &Path) -> String {
         if is_file_uri(s) {
             return s.to_string();
         }
+        // Remote workspace paths already are `vscode-remote://` URIs.
+        if s.starts_with("vscode-remote://") {
+            return crate::workspace_fs::normalize_remote(path);
+        }
     }
     let cleaned = strip_windows_verbatim_prefix(path.to_path_buf());
     #[cfg(windows)]
@@ -348,6 +352,9 @@ impl FileSystemService {
     /// Read file content asynchronously as a UTF-8 String.
     pub async fn read_to_string<P: AsRef<Path>>(path: P) -> Result<String, FileSystemError> {
         let p = path.as_ref();
+        if crate::workspace_fs::is_mounted_path(p) {
+            return Self::read_to_string_sync(p);
+        }
         if !p.exists() {
             return Err(FileSystemError::NotFound(p.to_path_buf()));
         }
@@ -358,6 +365,15 @@ impl FileSystemService {
     /// Read file content synchronously as a UTF-8 String.
     pub fn read_to_string_sync<P: AsRef<Path>>(path: P) -> Result<String, FileSystemError> {
         let p = path.as_ref();
+        if crate::workspace_fs::is_mounted_path(p) {
+            return crate::workspace_fs::read_to_string(p).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    FileSystemError::NotFound(p.to_path_buf())
+                } else {
+                    FileSystemError::Io(e)
+                }
+            });
+        }
         if !p.exists() {
             return Err(FileSystemError::NotFound(p.to_path_buf()));
         }
@@ -374,6 +390,9 @@ impl FileSystemService {
         content: &str,
     ) -> Result<FileMetadata, FileSystemError> {
         let target = path.as_ref();
+        if crate::workspace_fs::is_mounted_path(target) {
+            return self.write_atomic_sync(target, content);
+        }
         let parent = match target.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
@@ -432,6 +451,16 @@ impl FileSystemService {
         use std::io::Write;
 
         let target = path.as_ref();
+        if crate::workspace_fs::is_mounted_path(target) {
+            // The remote server writes the file; the tunnel serializes the operation.
+            crate::workspace_fs::write(target, content.as_bytes())?;
+            let metadata = Self::compute_metadata(target, content)?;
+            self.on_did_change.fire(FileChangeEvent {
+                path: target.to_path_buf(),
+                change_type: FileChangeType::Changed,
+            });
+            return Ok(metadata);
+        }
         let parent = match target.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
@@ -483,9 +512,13 @@ impl FileSystemService {
         content: &str,
     ) -> Result<FileMetadata, FileSystemError> {
         let target = path.as_ref();
-        let meta = std::fs::metadata(target)?;
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let size = meta.len();
+        let (mtime, size) = if crate::workspace_fs::is_mounted_path(target) {
+            let meta = crate::workspace_fs::metadata(target)?;
+            (meta.modified.unwrap_or(SystemTime::UNIX_EPOCH), meta.len)
+        } else {
+            let meta = std::fs::metadata(target)?;
+            (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len())
+        };
         let hash = hash_content(content);
 
         Ok(FileMetadata {
@@ -503,17 +536,17 @@ impl FileSystemService {
         expected: &FileMetadata,
     ) -> Result<Option<FileConflict>, FileSystemError> {
         let target = path.as_ref();
-        if !target.exists() {
+        if !crate::workspace_fs::exists(target) {
             return Ok(Some(FileConflict::DeletedOnDisk));
         }
 
-        let meta = std::fs::metadata(target)?;
-        let disk_mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        let disk_size = meta.len();
+        let meta = crate::workspace_fs::metadata(target)?;
+        let disk_mtime = meta.modified.unwrap_or(SystemTime::UNIX_EPOCH);
+        let disk_size = meta.len;
 
         // If size or mtime differs, read content and check hash
         if disk_mtime != expected.mtime || disk_size != expected.size {
-            let disk_content = std::fs::read_to_string(target)?;
+            let disk_content = crate::workspace_fs::read_to_string(target)?;
             let disk_hash = hash_content(&disk_content);
             if disk_hash != expected.hash {
                 return Ok(Some(FileConflict::ModifiedOnDisk {

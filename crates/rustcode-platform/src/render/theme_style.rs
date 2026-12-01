@@ -383,6 +383,7 @@ pub fn ime_text_display_width(s: &str) -> usize {
 
 /// Render an active IME preedit composition string inline at `(origin_x, line_y)` with a full
 /// underline and thicker underline on its selected sub-range, returning total rendered pixel width.
+#[allow(clippy::too_many_arguments)]
 pub fn render_ime_preedit(
     scene: &mut Scene,
     comp: &ImeComposition,

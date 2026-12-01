@@ -96,3 +96,83 @@ fn remote_window_explorer_editor_terminal_and_indicator() {
     assert!(window.view.terminal_panel.manager.pty_spawner_label().is_none());
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn remote_menu_and_background_tunnel_connect_from_ui_requests() {
+    use rustcode_workbench::remote::RemoteRequest;
+
+    let ctx = RustCodeContext::new();
+    let mut window = ctx.create_window();
+    let mut rt_loop = RuntimeLoop::new(RuntimeLoopConfig {
+        disable_extensions: true,
+        spawn_ext_host_on_startup: false,
+        ..Default::default()
+    })
+    .unwrap();
+    let handle = rt_loop.tokio_handle().clone();
+
+    // Remote indicator menu opens as a quick pick.
+    ctx.commands
+        .execute("workbench.action.remote.showMenu", None)
+        .unwrap();
+    window.drain_pending_command_effects();
+    assert!(window.view.prompt_overlay.is_open());
+
+    // A real rustcode-server listening on TCP (in-process).
+    let port = block_on_handle(&handle, Duration::from_secs(10), async {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = RemoteServer::new(ServerConfig::default()).serve_tcp(listener).await;
+        });
+        Ok(port)
+    })
+    .unwrap();
+
+    window.request_remote(RemoteRequest::ConnectTunnel {
+        host: "127.0.0.1".into(),
+        port,
+    });
+    rt_loop.tick(&mut window);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while rt_loop.remote_session().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        rt_loop.tick(&mut window);
+    }
+    let session = rt_loop.remote_session().expect("tunnel connected");
+    assert_eq!(session.authority().to_authority_string(), format!("tcp+127.0.0.1:{port}"));
+    assert_eq!(window.remote_label.as_deref(), Some(format!("Tunnel: 127.0.0.1:{port}").as_str()));
+    let indicator = window.view.status_bar.model.item(STATUS_REMOTE_ID).unwrap();
+    assert!(indicator.text.contains("Tunnel: 127.0.0.1"));
+    // The server's home folder (default folder) is opened as the remote workspace.
+    let folder = window.view.workspace.folders()[0].path.clone();
+    assert!(workspace_fs::is_mounted_path(&folder));
+
+    // Bad target: error surfaces on the indicator without a session.
+    window.request_remote(RemoteRequest::Close);
+    rt_loop.tick(&mut window);
+    assert!(rt_loop.remote_session().is_none());
+    assert!(window.remote_label.is_none());
+
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    window.request_remote(RemoteRequest::ConnectTunnel {
+        host: "127.0.0.1".into(),
+        port: dead_port,
+    });
+    rt_loop.tick(&mut window);
+    while rt_loop.is_remote_connecting() && std::time::Instant::now() < deadline + Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+        rt_loop.tick(&mut window);
+    }
+    assert!(rt_loop.remote_session().is_none());
+    assert!(window
+        .view
+        .status_bar
+        .model
+        .item(STATUS_REMOTE_ID)
+        .unwrap()
+        .text
+        .starts_with("$(warning) Disconnected"));
+}

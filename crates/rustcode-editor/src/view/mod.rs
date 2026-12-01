@@ -1089,7 +1089,8 @@ impl EditorView {
                 let live_bounds = Rect::from_xywh(
                     safe_bounds.min_x(),
                     safe_bounds.min_y(),
-                    safe_bounds.width().min(1.0).max(1.0),
+                    // 1x1 live region: announced by screen readers, never hit-tested.
+                    1.0,
                     1.0,
                 );
                 node.add_child(

@@ -663,7 +663,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                             win.accesskit_adapter.update_if_active(|| update);
                         }
                         accesskit_winit::WindowEvent::ActionRequested(req) => {
-                            if let Some(action) = AccessKitBridge::map_action_request(&req) {
+                            if let Some(action) = win.accesskit_bridge.map_action_request(&req) {
                                 if win.window.dispatch_accessibility_action(action) {
                                     sync_ime_state(win);
                                     win.request_redraw();
@@ -971,7 +971,8 @@ mod tests {
             translate_winit_ime(&Ime::Commit("你好".to_string())),
             Some(InputEvent::ImeCommit("你好".to_string()))
         );
-        assert_eq!(translate_winit_ime(&Ime::Enabled), None);
+        assert_eq!(translate_winit_ime(&Ime::Enabled), Some(InputEvent::ImeEnabled));
+        assert_eq!(translate_winit_ime(&Ime::Disabled), Some(InputEvent::ImeDisabled));
 
         // Mouse buttons + ClickTracker 1/2/3 detection
         assert_eq!(

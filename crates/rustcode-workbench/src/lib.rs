@@ -24,6 +24,7 @@ pub mod output_panel;
 pub mod problems;
 pub mod quickinput;
 pub mod refactor_preview;
+pub mod remote;
 pub mod scm;
 pub mod search;
 pub mod settings_ui;

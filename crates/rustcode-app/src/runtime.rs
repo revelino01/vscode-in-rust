@@ -929,6 +929,14 @@ pub struct RuntimeLoop {
     remote_session: Option<crate::remote::RemoteSession>,
     remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
     remote_was_connected: bool,
+    pending_remote_connect: Option<PendingRemoteConnect>,
+}
+
+/// A remote connect running in the background.
+struct PendingRemoteConnect {
+    authority: rustcode_remote::RemoteAuthority,
+    paths: Vec<String>,
+    rx: std::sync::mpsc::Receiver<Result<rustcode_remote::RemoteConnection, String>>,
 }
 
 impl RuntimeLoop {
@@ -986,6 +994,7 @@ impl RuntimeLoop {
             remote_session: None,
             remote_ext_host_child: None,
             remote_was_connected: false,
+            pending_remote_connect: None,
         })
     }
 
@@ -1031,6 +1040,7 @@ impl RuntimeLoop {
         paths: &[String],
     ) {
         session.attach(window, paths);
+        window.remote_label = Some(session.connection.label());
         self.remote_was_connected = true;
         self.remote_session = Some(session);
         // Restart the extension host so it follows `remote.extensionHostLocation`.
@@ -1047,7 +1057,108 @@ impl RuntimeLoop {
         if let Some(session) = self.remote_session.take() {
             session.close(window);
         }
+        window.remote_label = None;
         self.remote_was_connected = false;
+    }
+
+    /// Start connecting to `authority` in the background; the window is attached on a
+    /// later [`RuntimeLoop::tick`] once the tunnel is up (the UI stays responsive).
+    pub fn begin_remote_connect(
+        &mut self,
+        window: &mut WorkbenchWindow,
+        authority: rustcode_remote::RemoteAuthority,
+        paths: Vec<String>,
+    ) {
+        crate::remote::set_remote_indicator(
+            window,
+            &rustcode_remote::RemoteConnectionState::Connecting {
+                label: authority.label(),
+            },
+        );
+        let settings = crate::remote::remote_settings(&window.config);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let target = authority.clone();
+        self.runtime.handle().spawn(async move {
+            let result = rustcode_remote::connect(&target, &settings)
+                .await
+                .map_err(|e| format!("Could not connect to {}: {e}", target.label()));
+            let _ = tx.send(result);
+        });
+        self.pending_remote_connect = Some(PendingRemoteConnect {
+            authority,
+            paths,
+            rx,
+        });
+    }
+
+    /// Whether a background remote connect is in flight.
+    pub fn is_remote_connecting(&self) -> bool {
+        self.pending_remote_connect.is_some()
+    }
+
+    fn process_remote_requests(&mut self, window: &mut WorkbenchWindow) {
+        use rustcode_workbench::remote::RemoteRequest;
+        for request in window.take_remote_requests() {
+            match request {
+                RemoteRequest::Close => {
+                    self.pending_remote_connect = None;
+                    self.close_remote(window);
+                }
+                RemoteRequest::ReopenInContainer { folder } => self.begin_remote_connect(
+                    window,
+                    rustcode_remote::RemoteAuthority::DevContainer {
+                        local_folder: folder,
+                        config_file: None,
+                    },
+                    Vec::new(),
+                ),
+                other => match other
+                    .authority()
+                    .map(|a| rustcode_remote::RemoteAuthority::parse(&a))
+                {
+                    Some(Ok(authority)) => self.begin_remote_connect(window, authority, Vec::new()),
+                    Some(Err(err)) => push_warning_notification(window, err.to_string()),
+                    None => {}
+                },
+            }
+        }
+
+        let outcome = match &self.pending_remote_connect {
+            Some(pending) => match pending.rx.try_recv() {
+                Ok(result) => Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => None,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Some(Err("remote connection task ended unexpectedly".to_string()))
+                }
+            },
+            None => None,
+        };
+        let Some(outcome) = outcome else {
+            return;
+        };
+        let Some(pending) = self.pending_remote_connect.take() else {
+            return;
+        };
+        match outcome {
+            Ok(connection) => {
+                self.close_remote(window);
+                let session = crate::remote::RemoteSession::from_connection(
+                    self.runtime.handle().clone(),
+                    connection,
+                );
+                self.attach_remote_session(window, session, &pending.paths);
+            }
+            Err(err) => {
+                crate::remote::set_remote_indicator(
+                    window,
+                    &rustcode_remote::RemoteConnectionState::Disconnected {
+                        label: pending.authority.label(),
+                        reason: err.clone(),
+                    },
+                );
+                push_warning_notification(window, err);
+            }
+        }
     }
 
     /// The active remote session, if this is a remote window.
@@ -1280,7 +1391,8 @@ impl RuntimeLoop {
         // 5. Drive NodeExtHostProcess auto-activation & bounded crash recovery
         self.process_ext_host(window);
 
-        // 6. Track remote tunnel health for the status bar remote indicator
+        // 6. Remote requests from the UI, background connects, and tunnel health
+        self.process_remote_requests(window);
         self.process_remote(window);
     }
 

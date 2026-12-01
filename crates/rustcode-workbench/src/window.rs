@@ -230,9 +230,13 @@ pub struct WorkbenchWindow {
     pending_dap_snapshots: Arc<Mutex<Vec<PendingDapSnapshot>>>,
     last_hover_request: Option<(String, Position)>,
     synced_debug_console_len: usize,
-    last_synced_theme_key: Option<(Option<String>, Option<bool>, Option<String>, Option<String>)>,
+    last_synced_theme_key: Option<ThemeSyncKey>,
     pub task_runner: TaskRunner,
     pending_local_prompt: Option<PendingLocalPrompt>,
+    /// Remote operations requested from the UI, drained by the app runtime.
+    remote_requests: Vec<crate::remote::RemoteRequest>,
+    /// Label of the active remote connection (e.g. `SSH: build-box`), set by the app.
+    pub remote_label: Option<String>,
     blame_cache: HashMap<PathBuf, CachedFileBlame>,
     last_blame_cursor_line: Option<(String, usize)>,
     last_timeline_file: Option<PathBuf>,
@@ -244,6 +248,10 @@ pub struct WorkbenchWindow {
     pub pending_window_close_request: bool,
     pub pending_ext_host_restart_request: bool,
 }
+
+/// `(workbench.colorTheme, window.autoDetectHighContrast, preferred HC theme,
+/// preferred HC light theme)` — re-sync the theme when any of these change.
+type ThemeSyncKey = (Option<String>, Option<bool>, Option<String>, Option<String>);
 
 #[derive(Debug, Clone)]
 enum PendingLocalPrompt {
@@ -262,6 +270,11 @@ enum PendingLocalPrompt {
     GitStashPopPick,
     GitStashApplyPick,
     GitStashDropPick,
+    RemoteMenuPick,
+    RemoteSshHostPick,
+    RemoteSshHostInput,
+    RemoteContainerPick,
+    RemoteTunnelInput,
 }
 
 #[derive(Debug, Clone)]
@@ -358,6 +371,8 @@ impl WorkbenchWindow {
             last_synced_theme_key: initial_theme_key,
             task_runner: TaskRunner::default(),
             pending_local_prompt: None,
+            remote_requests: Vec::new(),
+            remote_label: None,
             blame_cache: HashMap::new(),
             last_blame_cursor_line: None,
             last_timeline_file: None,
@@ -601,9 +616,7 @@ impl WorkbenchWindow {
         self.view.accessibility_tree(bounds, &self.font_metrics)
     }
 
-    fn current_theme_sync_key(
-        &self,
-    ) -> (Option<String>, Option<bool>, Option<String>, Option<String>) {
+    fn current_theme_sync_key(&self) -> ThemeSyncKey {
         (
             self.config.get::<String>("workbench.colorTheme"),
             self.config.get::<bool>("window.autoDetectHighContrast"),
@@ -2441,9 +2454,10 @@ impl WorkbenchWindow {
                 true
             }
             Err(_) => {
-                let content = std::fs::read_to_string(&cleaned).unwrap_or_default();
+                let content =
+                    rustcode_platform::workspace_fs::read_to_string(&cleaned).unwrap_or_default();
                 self.open_file(&uri, &title, &content, is_preview);
-                cleaned.exists()
+                rustcode_platform::workspace_fs::exists(&cleaned)
             }
         }
     }
@@ -6149,6 +6163,14 @@ impl WorkbenchWindow {
                     self.sync_configuration();
                 }
             }
+            "workbench.action.remote.showMenu"
+            | "remote-ssh.connectToHost"
+            | "remote-containers.reopenInContainer"
+            | "remote-containers.attachToRunningContainer"
+            | "workbench.action.remote.connectToTunnel"
+            | "workbench.action.remote.close" => {
+                self.handle_remote_command(command_id);
+            }
             "workbench.action.tasks.runTask"
             | "workbench.action.tasks.build"
             | "workbench.action.tasks.test"
@@ -6311,6 +6333,9 @@ impl WorkbenchWindow {
                 "Preferences: Toggle High Contrast Theme".to_string()
             }
             "workbench.action.configureLocale" => "Configure Display Language".to_string(),
+            id if crate::remote::remote_command_title(id).is_some() => {
+                crate::remote::remote_command_title(id).unwrap_or(id).to_string()
+            }
             _ => cmd_id
                 .replace("workbench.action.files.", "")
                 .replace("workbench.action.", "")
@@ -6902,6 +6927,106 @@ impl WorkbenchWindow {
                 .append("workbench.tasks", &format!("Failed to start task '{label}': {err}\n"));
         }
         self.poll_tasks();
+    }
+
+    /// Queue a remote operation for the app runtime.
+    pub fn request_remote(&mut self, request: crate::remote::RemoteRequest) {
+        self.remote_requests.push(request);
+    }
+
+    /// Drain queued remote operations (called by the app runtime each tick).
+    pub fn take_remote_requests(&mut self) -> Vec<crate::remote::RemoteRequest> {
+        std::mem::take(&mut self.remote_requests)
+    }
+
+    fn handle_remote_command(&mut self, command_id: &str) {
+        let local_folder = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.clone())
+            .filter(|p| !rustcode_platform::workspace_fs::is_mounted_path(p));
+        match command_id {
+            "workbench.action.remote.showMenu" => {
+                let has_devcontainer = local_folder
+                    .as_deref()
+                    .is_some_and(crate::remote::has_devcontainer);
+                let items =
+                    crate::remote::remote_menu_items(self.remote_label.as_deref(), has_devcontainer);
+                self.pending_local_prompt = Some(PendingLocalPrompt::RemoteMenuPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "remote.menu",
+                    Some("Remote".to_string()),
+                    Some("Select an option to open a Remote Window".to_string()),
+                    items,
+                );
+            }
+            "remote-ssh.connectToHost" => {
+                let items = crate::remote::ssh_host_items(&crate::remote::configured_ssh_hosts());
+                self.pending_local_prompt = Some(PendingLocalPrompt::RemoteSshHostPick);
+                self.view.prompt_overlay.open_local_quick_pick(
+                    "remote.sshHosts",
+                    Some("Remote-SSH: Connect to Host".to_string()),
+                    Some("Select configured SSH host or enter user@host".to_string()),
+                    items,
+                );
+            }
+            "remote-containers.reopenInContainer" => match local_folder {
+                Some(folder) if crate::remote::has_devcontainer(&folder) => {
+                    self.request_remote(crate::remote::RemoteRequest::ReopenInContainer { folder });
+                }
+                _ => {
+                    self.view.notifications.push_builtin_info(
+                        "builtin:remoteNoDevcontainer",
+                        "No .devcontainer/devcontainer.json found in the open folder.",
+                        &[],
+                    );
+                }
+            },
+            "remote-containers.attachToRunningContainer" => {
+                match crate::remote::list_running_containers() {
+                    Ok(names) if !names.is_empty() => {
+                        self.pending_local_prompt = Some(PendingLocalPrompt::RemoteContainerPick);
+                        self.view.prompt_overlay.open_local_quick_pick(
+                            "remote.containers",
+                            Some("Dev Containers: Attach to Running Container".to_string()),
+                            Some("Select the container to attach to".to_string()),
+                            crate::remote::container_items(&names),
+                        );
+                    }
+                    Ok(_) => {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:remoteNoContainers",
+                            "There are no running containers to attach to.",
+                            &[],
+                        );
+                    }
+                    Err(err) => {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:remoteDockerError",
+                            &format!("Docker is not available: {err}"),
+                            &[],
+                        );
+                    }
+                }
+            }
+            "workbench.action.remote.connectToTunnel" => {
+                self.pending_local_prompt = Some(PendingLocalPrompt::RemoteTunnelInput);
+                self.view.prompt_overlay.open_local_input_box(
+                    "remote.tunnel",
+                    Some("Remote: Connect to Tunnel".to_string()),
+                    Some("Address of a running `rustcode-server --listen` (host:port)".to_string()),
+                    Some("127.0.0.1:8000".to_string()),
+                    None,
+                );
+            }
+            "workbench.action.remote.close" if self.remote_label.is_some() => {
+                self.request_remote(crate::remote::RemoteRequest::Close);
+            }
+            _ => {}
+        }
+        self.sync_focus_context_keys();
     }
 
     fn handle_task_command(&mut self, command_id: &str) {
@@ -7537,6 +7662,35 @@ impl WorkbenchWindow {
                             }
                         }
                     }
+                    Some(PendingLocalPrompt::RemoteMenuPick) => {
+                        if let Some(cmd) = value.get("command").and_then(|v| v.as_str()) {
+                            let cmd = cmd.to_string();
+                            self.handle_remote_command(&cmd);
+                        }
+                    }
+                    Some(PendingLocalPrompt::RemoteSshHostPick) => {
+                        if value.get("kind").and_then(|v| v.as_str()) == Some("input") {
+                            self.pending_local_prompt = Some(PendingLocalPrompt::RemoteSshHostInput);
+                            self.view.prompt_overlay.open_local_input_box(
+                                "remote.sshHost",
+                                Some("Remote-SSH: Add New SSH Host".to_string()),
+                                Some("Enter SSH Connection Command".to_string()),
+                                Some("ssh user@host -p 22".to_string()),
+                                None,
+                            );
+                        } else if let Some(host) = value.get("host").and_then(|v| v.as_str()) {
+                            self.request_remote(crate::remote::RemoteRequest::ConnectSsh {
+                                host: host.to_string(),
+                            });
+                        }
+                    }
+                    Some(PendingLocalPrompt::RemoteContainerPick) => {
+                        if let Some(name) = value.get("container").and_then(|v| v.as_str()) {
+                            self.request_remote(crate::remote::RemoteRequest::AttachContainer {
+                                container: name.to_string(),
+                            });
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -7589,6 +7743,36 @@ impl WorkbenchWindow {
                             } else {
                                 self.after_git_ref_mutation();
                             }
+                        }
+                    }
+                    Some(PendingLocalPrompt::RemoteSshHostInput) => {
+                        match crate::remote::parse_ssh_destination(trimmed) {
+                            Some(host) => {
+                                self.request_remote(crate::remote::RemoteRequest::ConnectSsh { host })
+                            }
+                            None if !trimmed.is_empty() => {
+                                self.view.notifications.push_builtin_info(
+                                    "builtin:remoteSshInvalid",
+                                    &format!("'{trimmed}' is not a valid SSH destination (expected user@host[:port])."),
+                                    &[],
+                                );
+                            }
+                            None => {}
+                        }
+                    }
+                    Some(PendingLocalPrompt::RemoteTunnelInput) => {
+                        match crate::remote::parse_tunnel_target(trimmed) {
+                            Some((host, port)) => self.request_remote(
+                                crate::remote::RemoteRequest::ConnectTunnel { host, port },
+                            ),
+                            None if !trimmed.is_empty() => {
+                                self.view.notifications.push_builtin_info(
+                                    "builtin:remoteTunnelInvalid",
+                                    &format!("'{trimmed}' is not a valid tunnel address (expected host:port)."),
+                                    &[],
+                                );
+                            }
+                            None => {}
                         }
                     }
                     _ => {}

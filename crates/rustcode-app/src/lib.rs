@@ -642,6 +642,10 @@ impl RustCodeContext {
             json!({ "configureLocale": true }),
         );
 
+        for (cmd_id, _title) in rustcode_workbench::remote::REMOTE_COMMANDS {
+            self.register_queue_command(&mut store, cmd_id, json!({ "remoteCommand": cmd_id }));
+        }
+
         for (cmd_id, key) in [
             ("workbench.action.tasks.runTask", "runTask"),
             ("workbench.action.tasks.build", "buildTask"),

@@ -107,6 +107,8 @@ Status: **parity** = behaves like VS Code for everyday use; **partial** = presen
 
 ## Post-1.0 follow-ups
 
+These, plus the native-window, font and visual-parity work found while preparing the GUI build, are scheduled as **Phase 13** in `rustcode-implementation-plan.md`.
+
 1. Keybindings editor (`workbench.action.openGlobalKeybindings`) and theme picker (`selectTheme`).
 2. Editor history: navigate back/forward, reopen closed editor, next/previous editor, open recent.
 3. Line commands: delete lines, select all highlights, indent/outdent commands, marker navigation (F8).

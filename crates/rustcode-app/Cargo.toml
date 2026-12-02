@@ -14,6 +14,11 @@ default-run = "rustcode"
 name = "rustcode"
 path = "src/main.rs"
 
+# Release helper: signing keys, signed update manifests and binary deltas (docs/release.md).
+[[bin]]
+name = "rustcode-update-tool"
+path = "src/bin/rustcode-update-tool.rs"
+
 [features]
 default = []
 desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle"]
@@ -30,6 +35,13 @@ parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "rt", "macros", "time", "sync"] }
+# Signed delta auto-updater (Phase 12 M3)
+base64 = "0.22"
+ed25519-dalek = "2"
+flate2 = "1"
+getrandom = "0.2"
+semver = "1"
+sha2 = "0.10"
 winit = { version = "0.30", optional = true }
 accesskit_winit = { version = "0.34.2", optional = true }
 raw-window-handle = { version = "0.6", optional = true }

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.rustcode.RustCode</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>RustCode</name>
+  <summary>High-performance Rust rewrite of Visual Studio Code</summary>
+  <description>
+    <p>
+      RustCode keeps VS Code's layout, keybindings, settings schema and extension ecosystem
+      while running on a native Rust core: GPU rendering with winit and wgpu, piece-table text
+      buffers, a Node.js extension host, real PTY terminals, Git, LSP and DAP integration, and
+      remote development over SSH and Dev Containers.
+    </p>
+  </description>
+  <launchable type="desktop-id">rustcode.desktop</launchable>
+  <url type="homepage">https://github.com/revelino01/vscode-in-rust</url>
+  <url type="bugtracker">https://github.com/revelino01/vscode-in-rust/issues</url>
+  <developer id="dev.rustcode">
+    <name>RustCode Contributors</name>
+  </developer>
+  <categories>
+    <category>Development</category>
+    <category>TextEditor</category>
+    <category>IDE</category>
+  </categories>
+  <provides>
+    <binary>rustcode</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="1.0.0" date="2026-12-02" />
+  </releases>
+</component>

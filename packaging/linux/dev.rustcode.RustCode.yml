@@ -1,0 +1,46 @@
+# Flatpak manifest for RustCode (Phase 12 M3). Not built in CI.
+#
+# Packages the prebuilt Linux tarball from a GitHub release (scripts/package.sh output).
+# Build locally with:
+#   flatpak-builder --user --install build-dir packaging/linux/dev.rustcode.RustCode.yml
+# Update `url` and `sha256` below for each release (see docs/release.md).
+app-id: dev.rustcode.RustCode
+runtime: org.gnome.Platform
+runtime-version: '47'
+sdk: org.gnome.Sdk
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.node22
+command: rustcode
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --socket=pulseaudio
+  - --device=dri
+  - --filesystem=host
+  - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.freedesktop.Flatpak
+  - --env=PATH=/app/bin:/usr/bin:/usr/lib/sdk/node22/bin
+modules:
+  - name: node
+    buildsystem: simple
+    build-commands:
+      - /usr/lib/sdk/node22/install.sh
+  - name: rustcode
+    buildsystem: simple
+    build-commands:
+      - mkdir -p /app/lib/rustcode /app/bin
+      - cp -a bin resources ext-host-js /app/lib/rustcode/
+      - ln -s /app/lib/rustcode/bin/rustcode /app/bin/rustcode
+      - ln -s /app/lib/rustcode/bin/rustcode-server /app/bin/rustcode-server
+      - install -D -m 0644 share/applications/rustcode.desktop /app/share/applications/dev.rustcode.RustCode.desktop
+      - sed -i 's/^Icon=rustcode$/Icon=dev.rustcode.RustCode/' /app/share/applications/dev.rustcode.RustCode.desktop
+      - install -D -m 0644 resources/icons/rustcode.svg /app/share/icons/hicolor/scalable/apps/dev.rustcode.RustCode.svg
+      - install -D -m 0644 dev.rustcode.RustCode.metainfo.xml /app/share/metainfo/dev.rustcode.RustCode.metainfo.xml
+    sources:
+      - type: archive
+        url: https://github.com/revelino01/vscode-in-rust/releases/download/v1.0.0/rustcode-1.0.0-linux-x86_64.tar.gz
+        sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      - type: file
+        path: dev.rustcode.RustCode.metainfo.xml

@@ -1,0 +1,14 @@
+Package: rustcode
+Version: @VERSION@
+Section: devel
+Priority: optional
+Architecture: @DEB_ARCH@
+Maintainer: RustCode Contributors <noreply@github.com>
+Installed-Size: @INSTALLED_SIZE_KB@
+Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libwebkit2gtk-4.1-0, libxkbcommon0, libxkbcommon-x11-0, libasound2 | libasound2t64, git
+Recommends: nodejs (>= 18)
+Homepage: https://github.com/revelino01/vscode-in-rust
+Description: High-performance Rust rewrite of Visual Studio Code
+ RustCode is a code editor that keeps VS Code's look, keybindings, settings
+ schema and extension ecosystem while running on a native Rust core
+ (winit + wgpu rendering, piece-table buffers, Node.js extension host).

@@ -1,0 +1,5 @@
+#!/bin/sh
+# AppImage entry point for RustCode (Phase 12 M3).
+HERE="$(dirname "$(readlink -f "$0")")"
+export RUSTCODE_INSTALL_ROOT="${HERE}/usr/lib/rustcode"
+exec "${HERE}/usr/lib/rustcode/bin/rustcode" "$@"

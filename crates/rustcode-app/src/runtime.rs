@@ -951,6 +951,9 @@ pub fn bootstrap_app(
     };
     let mut runtime_loop =
         RuntimeLoop::new_with_shared_loader(runtime_cfg, shared_ext_loader)?;
+    runtime_loop
+        .updater
+        .set_updates_dir(app_paths.user_data_dir.join("updates"));
     runtime_loop.register_contributed_command_stubs(&mut window);
 
     if let Some(target) = crate::remote::remote_target(opts)? {
@@ -1002,6 +1005,8 @@ pub struct RuntimeLoop {
     pending_remote_connect: Option<PendingRemoteConnect>,
     deferred_trust_events: Vec<String>,
     last_known_trusted: Option<bool>,
+    /// Signed delta auto-updater (`update.*` commands and timed checks).
+    pub updater: crate::updater::UpdateController,
 }
 
 /// A remote connect running in the background.
@@ -1069,6 +1074,7 @@ impl RuntimeLoop {
             pending_remote_connect: None,
             deferred_trust_events: Vec::new(),
             last_known_trusted: None,
+            updater: crate::updater::UpdateController::new(),
         })
     }
 
@@ -1506,6 +1512,196 @@ impl RuntimeLoop {
         // 6. Remote requests from the UI, background connects, and tunnel health
         self.process_remote_requests(window);
         self.process_remote(window);
+
+        // 7. Auto-updater: commands, timed checks, finished checks
+        self.process_updates(window);
+    }
+
+    fn update_settings(
+        window: &WorkbenchWindow,
+    ) -> (crate::updater::UpdateMode, crate::updater::UpdateChannel, String) {
+        let mode = window
+            .config
+            .get::<String>("update.mode")
+            .map(|m| crate::updater::UpdateMode::parse(&m))
+            .unwrap_or_default();
+        let channel = window
+            .config
+            .get::<String>("update.channel")
+            .map(|c| crate::updater::UpdateChannel::parse(&c))
+            .unwrap_or_default();
+        let feed = window
+            .config
+            .get::<String>("update.feedUrl")
+            .unwrap_or_default();
+        (mode, channel, feed)
+    }
+
+    fn start_update_check(&mut self, window: &WorkbenchWindow, manual: bool) {
+        let (mode, channel, feed) = Self::update_settings(window);
+        let Some(cfg) = self.updater.config_for(mode, channel, &feed) else {
+            if manual {
+                window.view.notifications.push_builtin_info(
+                    "builtin:update",
+                    "Updates are not available in this session (no user data directory).",
+                    &[],
+                );
+            }
+            return;
+        };
+        self.updater.start_check(
+            cfg,
+            manual,
+            Arc::new(crate::updater::CurlTransport),
+            Arc::new(crate::updater::TarExtractor),
+        );
+    }
+
+    /// Handle `update.*` commands, run timed checks per `update.mode`, and surface results.
+    fn process_updates(&mut self, window: &mut WorkbenchWindow) {
+        use crate::updater::{UpdateMode, UpdateOutcome};
+
+        let requests = std::mem::take(&mut window.pending_update_requests);
+        for request in requests {
+            match request.as_str() {
+                "update.checkForUpdate" => {
+                    if Self::update_settings(window).0 == UpdateMode::None {
+                        window.view.notifications.push_builtin_info(
+                            "builtin:update",
+                            "Updates are disabled (update.mode is \"none\").",
+                            &[],
+                        );
+                    } else if self.updater.is_checking() {
+                        window.view.notifications.push_builtin_info(
+                            "builtin:update",
+                            "Checking for updates...",
+                            &[],
+                        );
+                    } else {
+                        self.start_update_check(window, true);
+                    }
+                }
+                "update.restartToUpdate" => self.restart_to_update(window),
+                "update.showReleaseNotes" => {
+                    if let Some((version, notes)) = self.updater.latest_notes().cloned() {
+                        let body = if notes.trim().is_empty() {
+                            format!(
+                                "# RustCode {version}\n\nNo release notes were published for this version.\n"
+                            )
+                        } else {
+                            format!("# RustCode {version}\n\n{notes}\n")
+                        };
+                        window.open_file(
+                            "rustcode://release-notes",
+                            &format!("Release Notes: {version}"),
+                            &body,
+                            false,
+                        );
+                    } else {
+                        window.view.notifications.push_builtin_info(
+                            "builtin:update",
+                            "No release notes yet. Run \"Check for Updates\" first.",
+                            &[],
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let (mode, _, _) = Self::update_settings(window);
+        if self.updater.wants_auto_check(mode, Instant::now()) {
+            self.start_update_check(window, false);
+        }
+
+        let Some(result) = self.updater.poll() else {
+            return;
+        };
+        match result.outcome {
+            Ok(UpdateOutcome::Ready(staged)) => {
+                window.view.notifications.push_builtin_info(
+                    "builtin:updateReady",
+                    &format!(
+                        "RustCode {} is ready to install. Restart to update.",
+                        staged.version
+                    ),
+                    &["Restart to Update", "Release Notes"],
+                );
+                window
+                    .view
+                    .status_bar
+                    .model
+                    .set_item(rustcode_workbench::statusbar::StatusBarItem {
+                        id: "workbench.status.update".to_string(),
+                        text: "$(sync) Restart to Update".to_string(),
+                        tooltip: Some(format!("RustCode {} has been downloaded", staged.version)),
+                        command: Some("update.restartToUpdate".to_string()),
+                        alignment: rustcode_workbench::statusbar::StatusBarAlignment::Right,
+                        priority: 10,
+                    });
+            }
+            Ok(UpdateOutcome::AvailableNotifyOnly { version, reason, .. }) => {
+                window.view.notifications.push_builtin_info(
+                    "builtin:updateAvailable",
+                    &format!(
+                        "RustCode {version} is available. It cannot be installed automatically: {reason}."
+                    ),
+                    &["Release Notes"],
+                );
+            }
+            Ok(UpdateOutcome::UpToDate { latest }) => {
+                if result.manual {
+                    window.view.notifications.push_builtin_info(
+                        "builtin:update",
+                        &format!("RustCode is up to date (latest release: {latest})."),
+                        &[],
+                    );
+                }
+            }
+            Err(err) => {
+                if result.manual {
+                    window.view.notifications.push_builtin_info(
+                        "builtin:update",
+                        &format!("Checking for updates failed: {err}"),
+                        &[],
+                    );
+                }
+            }
+        }
+    }
+
+    /// Hand the staged update to its own binary (which swaps the install after we exit), flush
+    /// hot-exit backups and state, then exit.
+    fn restart_to_update(&mut self, window: &mut WorkbenchWindow) {
+        let Some(staged) = self.updater.staged().cloned() else {
+            window.view.notifications.push_builtin_info(
+                "builtin:update",
+                "No update has been downloaded yet.",
+                &[],
+            );
+            return;
+        };
+        let install_root = std::env::current_exe()
+            .ok()
+            .and_then(|exe| crate::updater::install_root_for_exe(&exe));
+        let Some(install_root) = install_root else {
+            window.view.notifications.push_builtin_info(
+                "builtin:update",
+                "Cannot locate the RustCode installation to update.",
+                &[],
+            );
+            return;
+        };
+        if let Err(err) = crate::updater::spawn_apply_helper(&staged, &install_root) {
+            window.view.notifications.push_builtin_info(
+                "builtin:update",
+                &format!("Could not start the update: {err}"),
+                &[],
+            );
+            return;
+        }
+        self.shutdown(window);
+        std::process::exit(0);
     }
 
     fn process_fs_events(&mut self, window: &mut WorkbenchWindow) {

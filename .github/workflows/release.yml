@@ -1,0 +1,229 @@
+name: Release
+
+# Builds release binaries and native installers for every platform, writes the signed update
+# feed (manifest + deltas from the previous release) and publishes a GitHub Release.
+# Triggered by pushing a `v*` tag (or manually). See docs/release.md for the required secrets.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to (re)build and publish, e.g. v1.0.0'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    name: Build (${{ matrix.platform }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: win32-x64
+            target: x86_64-pc-windows-msvc
+          - os: ubuntu-latest
+            platform: linux-x64
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            platform: darwin-arm64
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            platform: darwin-x64
+            target: x86_64-apple-darwin
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Linux build and packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
+            librsvg2-dev librsvg2-bin libxdo-dev libasound2-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libssl-dev rpm
+          curl -fsSL -o "${RUNNER_TEMP}/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "${RUNNER_TEMP}/appimagetool"
+          echo "APPIMAGETOOL=${RUNNER_TEMP}/appimagetool" >> "${GITHUB_ENV}"
+
+      - name: Install Windows packaging tools
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          dotnet tool install --global wix --version 5.0.2
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        shell: bash
+        run: cargo build --release -j 2 --target ${{ matrix.target }} --features rustcode-app/desktop --bin rustcode --bin rustcode-server
+
+      - name: Package bundle (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          arch="${{ matrix.target }}"; arch="${arch%%-*}"
+          RUSTCODE_RELEASE_DIR="target/${{ matrix.target }}/release" RUSTCODE_PACKAGE_ARCH="${arch}" \
+            bash scripts/package.sh --version "${RELEASE_TAG#v}"
+
+      - name: Package bundle (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = "$PWD\target\${{ matrix.target }}"
+          pwsh -File scripts/package.ps1 -Version "$($env:RELEASE_TAG.TrimStart('v'))"
+
+      - name: Build installers (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          LINUX_GPG_KEY: ${{ secrets.LINUX_GPG_KEY }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          arch="${{ matrix.target }}"; arch="${arch%%-*}"
+          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
+          bash scripts/package-installers.sh --version "${RELEASE_TAG#v}" \
+            --bundle-dir "dist/rustcode-${RELEASE_TAG#v}-${os}-${arch}"
+
+      - name: Build installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.WINDOWS_SIGNING_CERT_BASE64 }}
+          WINDOWS_SIGNING_CERT_PASSWORD: ${{ secrets.WINDOWS_SIGNING_CERT_PASSWORD }}
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          pwsh -File scripts/package-installers.ps1 -Version $version `
+            -ReleaseBaseUrl "https://github.com/${{ github.repository }}/releases/download/$($env:RELEASE_TAG)"
+
+      - name: Collect release assets
+        shell: bash
+        run: |
+          mkdir -p release-assets
+          cp dist/*.zip dist/*.tar.gz release-assets/ 2>/dev/null || true
+          cp -R dist/installers/. release-assets/
+          # Per-platform package used by the update feed.
+          pkg="$(ls dist/*.zip dist/*.tar.gz 2>/dev/null | head -n 1)"
+          echo "${{ matrix.platform }}=$(basename "${pkg}")" > release-assets/update-package-${{ matrix.platform }}.txt
+          ls -la release-assets
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v5
+        with:
+          name: release-${{ matrix.platform }}
+          path: release-assets/
+          if-no-files-found: error
+
+  publish:
+    name: Update feed & GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v5
+        with:
+          pattern: release-*
+          path: assets
+          merge-multiple: true
+
+      - name: Build rustcode-update-tool
+        run: cargo build --release -j 2 -p rustcode-app --bin rustcode-update-tool
+
+      - name: Generate deltas from the previous release
+        shell: bash
+        run: |
+          tool=target/release/rustcode-update-tool
+          prev_tag="$(gh release list --repo "${{ github.repository }}" --exclude-drafts --limit 20 --json tagName --jq '.[].tagName' | grep -v "^${RELEASE_TAG}$" | head -n 1 || true)"
+          echo "previous release: ${prev_tag:-none}"
+          : > assets/delta-args.txt
+          if [ -n "${prev_tag}" ]; then
+            mkdir -p prev
+            for map in assets/update-package-*.txt; do
+              platform="$(cut -d= -f1 "${map}")"; pkg="$(cut -d= -f2 "${map}")"
+              prev_pkg="$(echo "${pkg}" | sed "s/${RELEASE_TAG#v}/${prev_tag#v}/")"
+              if gh release download "${prev_tag}" --repo "${{ github.repository }}" --pattern "${prev_pkg}" --dir prev 2>/dev/null; then
+                delta="assets/${platform}-${prev_tag#v}-to-${RELEASE_TAG#v}.delta"
+                "${tool}" make-delta "prev/${prev_pkg}" "assets/${pkg}" "${delta}"
+                echo "--delta ${platform}:${prev_tag#v}=${delta}" >> assets/delta-args.txt
+              fi
+            done
+          fi
+
+      - name: Write and sign the update manifest
+        shell: bash
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          tool=target/release/rustcode-update-tool
+          version="${RELEASE_TAG#v}"
+          channel=stable
+          case "${version}" in *-*) channel=insiders ;; esac
+          platform_args=()
+          for map in assets/update-package-*.txt; do
+            platform="$(cut -d= -f1 "${map}")"; pkg="$(cut -d= -f2 "${map}")"
+            platform_args+=(--platform "${platform}=assets/${pkg}")
+          done
+          read -r -a delta_args < <(tr '\n' ' ' < assets/delta-args.txt)
+          git log -1 --format=%B > notes.md
+          "${tool}" manifest --version "${version}" --pub-date "$(date -u +%Y-%m-%d)" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${RELEASE_TAG}" \
+            --notes-file notes.md --out "assets/manifest-${channel}.json" \
+            "${platform_args[@]}" ${delta_args[@]+"${delta_args[@]}"}
+          if [ -n "${UPDATE_SIGNING_KEY}" ]; then
+            "${tool}" sign "assets/manifest-${channel}.json"
+          else
+            echo "::warning::UPDATE_SIGNING_KEY is not set; the update manifest is unsigned and clients will not install it"
+          fi
+          rm -f assets/update-package-*.txt assets/delta-args.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: RustCode ${{ env.RELEASE_TAG }}
+          prerelease: ${{ contains(env.RELEASE_TAG, '-') }}
+          generate_release_notes: true
+          files: assets/**/*

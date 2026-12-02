@@ -7,6 +7,7 @@ pub mod desktop;
 pub mod multi_window;
 pub mod remote;
 pub mod runtime;
+pub mod updater;
 
 use parking_lot::Mutex;
 use rustcode_base::context_key::ContextKeyService;
@@ -85,6 +86,11 @@ impl RustCodeContext {
         let keybindings = KeybindingService::new();
         let _ = keybindings.load_keybindings_json(include_str!(
             "../../../resources/default-keymaps/linux.json"
+        ));
+        // macOS adds VS Code's Cmd-based defaults on top of the Ctrl chords, so both work.
+        #[cfg(target_os = "macos")]
+        let _ = keybindings.load_keybindings_json(include_str!(
+            "../../../resources/default-keymaps/macos.json"
         ));
         let context_keys = ContextKeyService::new();
         let theme = ThemeService::new();
@@ -672,6 +678,13 @@ impl RustCodeContext {
             "workbench.trust.revoke",
             json!({ "trustRevoke": true }),
         );
+        for (cmd_id, payload) in [
+            ("update.checkForUpdate", json!({ "updateCheck": true })),
+            ("update.restartToUpdate", json!({ "updateRestart": true })),
+            ("update.showReleaseNotes", json!({ "updateReleaseNotes": true })),
+        ] {
+            self.register_queue_command(&mut store, cmd_id, payload);
+        }
 
         for (cmd_id, _title) in rustcode_workbench::remote::REMOTE_COMMANDS {
             self.register_queue_command(&mut store, cmd_id, json!({ "remoteCommand": cmd_id }));

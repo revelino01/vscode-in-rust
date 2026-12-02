@@ -51,6 +51,10 @@ fn run_headless(opts: &CliOptions) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // A staged update relaunches the new binary in apply mode (see updater::spawn_apply_helper).
+    if let Some(code) = rustcode_app::updater::run_apply_helper_if_requested() {
+        return ExitCode::from(u8::try_from(code).unwrap_or(1));
+    }
     let action = match parse_env_args() {
         Ok(action) => action,
         Err(err) => {

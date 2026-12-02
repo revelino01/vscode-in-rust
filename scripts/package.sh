@@ -6,7 +6,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${REPO_ROOT}/dist"
 TARGET_NAME="rustcode"
-VERSION="0.1.0"
+VERSION=""
 BUILD=false
 DESKTOP=false
 JOBS=2
@@ -17,7 +17,7 @@ print_usage() {
 Usage: package.sh [VERSION] [options]
 
 Options:
-  -v, --version <ver>   Package version (default: 0.1.0)
+  -v, --version <ver>   Package version (default: version in crates/rustcode-app/Cargo.toml)
   -b, --build           Build release binary before packaging
   -d, --desktop         Enable Cargo --features desktop when building
   -j, --jobs <n>        Parallel Cargo jobs (default: 2)
@@ -87,7 +87,17 @@ if ! [[ "${JOBS}" =~ ^[1-9][0-9]*$ ]]; then
     exit 2
 fi
 
-ARCH="$(uname -m)"
+if [ -z "${VERSION}" ]; then
+    VERSION="$(sed -n 's/^version *= *"\(.*\)"/\1/p' "${REPO_ROOT}/crates/rustcode-app/Cargo.toml" | head -n 1)"
+    if [ -z "${VERSION}" ]; then
+        echo "Error: could not read version from crates/rustcode-app/Cargo.toml" >&2
+        exit 1
+    fi
+fi
+
+# RUSTCODE_PACKAGE_ARCH / RUSTCODE_RELEASE_DIR let release builds package a cross-compiled target
+# (e.g. x86_64-apple-darwin built on an Apple Silicon runner).
+ARCH="${RUSTCODE_PACKAGE_ARCH:-$(uname -m)}"
 RAW_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 BIN_EXT=""
 case "${RAW_OS}" in
@@ -105,7 +115,7 @@ BIN_NAME="${TARGET_NAME}${BIN_EXT}"
 
 CARGO_BUILD_ARGS=(build --release -j "${JOBS}" --bin "${TARGET_NAME}" --bin rustcode-server)
 if [ "${DESKTOP}" = "true" ]; then
-    CARGO_BUILD_ARGS+=(--features desktop)
+    CARGO_BUILD_ARGS+=(--features rustcode-app/desktop)
 fi
 
 if [ "${BUILD}" = "true" ]; then
@@ -128,9 +138,10 @@ fi
 
 # Copy binary if prebuilt in release (honoring CARGO_TARGET_DIR), or provide build instruction
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
-if [ -f "${TARGET_DIR}/release/${BIN_NAME}" ]; then
+RELEASE_DIR="${RUSTCODE_RELEASE_DIR:-${TARGET_DIR}/release}"
+if [ -f "${RELEASE_DIR}/${BIN_NAME}" ]; then
     echo "==> Bundling release binary..."
-    cp "${TARGET_DIR}/release/${BIN_NAME}" "${BUNDLE_DIR}/bin/"
+    cp "${RELEASE_DIR}/${BIN_NAME}" "${BUNDLE_DIR}/bin/"
 elif [ -f "${REPO_ROOT}/target/release/${BIN_NAME}" ]; then
     echo "==> Bundling release binary..."
     cp "${REPO_ROOT}/target/release/${BIN_NAME}" "${BUNDLE_DIR}/bin/"
@@ -151,7 +162,7 @@ fi
 
 # Headless remote server (Remote-SSH / Dev Containers / tunnels), next to the app binary.
 SERVER_BIN="rustcode-server${BIN_EXT}"
-for candidate in "${TARGET_DIR}/release/${SERVER_BIN}" "${REPO_ROOT}/target/release/${SERVER_BIN}"; do
+for candidate in "${RELEASE_DIR}/${SERVER_BIN}" "${REPO_ROOT}/target/release/${SERVER_BIN}"; do
     if [ -f "${candidate}" ]; then
         cp "${candidate}" "${BUNDLE_DIR}/bin/"
         [ -z "${BIN_EXT}" ] && chmod +x "${BUNDLE_DIR}/bin/${SERVER_BIN}"

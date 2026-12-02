@@ -251,6 +251,8 @@ pub struct WorkbenchWindow {
     pub pending_new_window_request: bool,
     pub pending_window_close_request: bool,
     pub pending_ext_host_restart_request: bool,
+    /// `update.*` commands for the app-level updater (drained by `RuntimeLoop`).
+    pub pending_update_requests: Vec<String>,
     pub trust_service: WorkspaceTrustService,
     pub remote_trust_uris: Vec<String>,
     pending_trust_action: Option<PendingTrustAction>,
@@ -401,6 +403,7 @@ impl WorkbenchWindow {
             pending_new_window_request: false,
             pending_window_close_request: false,
             pending_ext_host_restart_request: false,
+            pending_update_requests: Vec::new(),
             trust_service: WorkspaceTrustService::assume_trusted(),
             remote_trust_uris: Vec::new(),
             pending_trust_action: None,
@@ -654,6 +657,19 @@ impl WorkbenchWindow {
                     if let Some(report_path) = self.last_crash_report_path.clone() {
                         self.open_path(&report_path, false);
                     }
+                }
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == "builtin:updateReady" || id == "builtin:updateAvailable" => {
+                self.view.notifications.dismiss_local(id);
+                if action_title.eq_ignore_ascii_case("Restart to Update") {
+                    self.pending_update_requests
+                        .push("update.restartToUpdate".to_string());
+                } else if action_title.eq_ignore_ascii_case("Release Notes") {
+                    self.pending_update_requests
+                        .push("update.showReleaseNotes".to_string());
                 }
             }
             NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
@@ -6317,6 +6333,9 @@ impl WorkbenchWindow {
             "workbench.trust.grant" => {
                 let _ = self.grant_workspace_trust();
             }
+            "update.checkForUpdate" | "update.restartToUpdate" | "update.showReleaseNotes" => {
+                self.pending_update_requests.push(command_id.to_string());
+            }
             "workbench.trust.revoke" => {
                 let _ = self.revoke_workspace_trust();
             }
@@ -6959,6 +6978,9 @@ impl WorkbenchWindow {
             "workbench.trust.manage" => "Workspaces: Manage Workspace Trust".to_string(),
             "workbench.trust.grant" => "Workspaces: Trust Workspace".to_string(),
             "workbench.trust.revoke" => "Workspaces: Revoke Workspace Trust".to_string(),
+            "update.checkForUpdate" => "Check for Updates...".to_string(),
+            "update.restartToUpdate" => "Restart to Update".to_string(),
+            "update.showReleaseNotes" => "Show Release Notes".to_string(),
             id if crate::remote::remote_command_title(id).is_some() => {
                 crate::remote::remote_command_title(id).unwrap_or(id).to_string()
             }

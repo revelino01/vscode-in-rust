@@ -607,6 +607,8 @@ pub fn resolve_ext_host_entry(override_path: Option<&Path>) -> Result<PathBuf, S
         for _ in 0..6 {
             if let Some(dir) = cur {
                 candidates.push(dir.join("ext-host-js/rpc-bridge.js"));
+                // macOS app bundle: `RustCode.app/Contents/{MacOS/rustcode, Resources/ext-host-js}`.
+                candidates.push(dir.join("Resources/ext-host-js/rpc-bridge.js"));
                 cur = dir.parent();
             } else {
                 break;

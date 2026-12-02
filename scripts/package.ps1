@@ -1,6 +1,6 @@
 # RustCode Windows Packaging Script - Creates a distribution zip bundle
 param(
-    [string]$Version = "0.1.0",
+    [string]$Version = "",
     [switch]$Build,
     [switch]$Desktop,
     [ValidateRange(1, 64)]
@@ -11,6 +11,15 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = Split-Path -Parent $ScriptDir
+if (-not $Version) {
+    # Default to the version declared in crates/rustcode-app/Cargo.toml.
+    $AppManifest = Get-Content -Raw (Join-Path $RepoRoot "crates\rustcode-app\Cargo.toml")
+    if ($AppManifest -match '(?m)^version\s*=\s*"([^"]+)"') {
+        $Version = $Matches[1]
+    } else {
+        throw "Could not read the version from crates/rustcode-app/Cargo.toml"
+    }
+}
 $DistDir = Join-Path $RepoRoot "dist"
 $TargetName = "rustcode"
 $Arch = switch ($env:PROCESSOR_ARCHITECTURE) {
@@ -23,7 +32,7 @@ $BundleDir = Join-Path $DistDir $PackageName
 
 $CargoBuildArgs = @("build", "--release", "-j", "$Jobs", "--bin", "rustcode", "--bin", "rustcode-server")
 if ($Desktop) {
-    $CargoBuildArgs += @("--features", "desktop")
+    $CargoBuildArgs += @("--features", "rustcode-app/desktop")
 }
 
 if ($Build) {

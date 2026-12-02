@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-latest]
 
     steps:
       - name: Checkout repository
@@ -60,6 +60,14 @@ jobs:
           components: clippy
           targets: x86_64-unknown-linux-gnu
 
+      - name: Setup Rust toolchain (macOS)
+        if: runner.os == 'macOS'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+          targets: x86_64-apple-darwin
+
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
@@ -75,8 +83,8 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo test -j 2 --workspace --features desktop
 
-      - name: Run workspace tests (--features desktop, Windows)
-        if: runner.os == 'Windows'
+      - name: Run workspace tests (--features desktop, Windows/macOS)
+        if: runner.os != 'Linux'
         run: cargo test -j 2 --workspace --features desktop
 
       - name: Run extension host compatibility suite
@@ -131,6 +139,10 @@ jobs:
         if: runner.os == 'Windows'
         run: cargo clippy -j 2 --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy Intel macOS cross-target check (macOS)
+        if: runner.os == 'macOS'
+        run: cargo clippy -j 2 --target x86_64-apple-darwin --workspace --all-targets -- -D warnings
+
       - name: Compile benchmarks
         run: cargo bench --workspace --no-run -j 2
 
@@ -141,16 +153,16 @@ jobs:
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo bench -j 2 -p rustcode-app --bench perf_budgets
 
-      - name: Run performance budgets benchmark (Windows)
-        if: runner.os == 'Windows'
+      - name: Run performance budgets benchmark (Windows/macOS)
+        if: runner.os != 'Linux'
         run: cargo bench -j 2 -p rustcode-app --bench perf_budgets
 
       - name: Run soak benchmark (Linux)
         if: runner.os == 'Linux'
         run: xvfb-run -a cargo bench -j 2 -p rustcode-app --bench soak
 
-      - name: Run soak benchmark (Windows)
-        if: runner.os == 'Windows'
+      - name: Run soak benchmark (Windows/macOS)
+        if: runner.os != 'Linux'
         run: cargo bench -j 2 -p rustcode-app --bench soak
 
       - name: Run editor latency benchmark
@@ -216,6 +228,55 @@ jobs:
           echo "${contents}" | grep -q '/ext-host-js/'
           echo "${contents}" | grep -q '/bin/rustcode-server$'
           echo "${contents}" | grep -q '/share/applications/rustcode\.desktop$'
+
+      - name: Package release bundle & verify artifact (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          bash scripts/package.sh --build --jobs 2
+          tarball="$(find dist -maxdepth 1 -name 'rustcode-*-darwin-*.tar.gz' | head -n 1)"
+          if [ -z "${tarball}" ]; then
+            echo "Expected macOS distribution tarball in dist/" >&2
+            exit 1
+          fi
+          contents="$(tar -tzf "${tarball}")"
+          echo "${contents}" | grep -q '/bin/rustcode$'
+          echo "${contents}" | grep -q '/bin/rustcode-server$'
+          echo "${contents}" | grep -q '/ext-host-js/'
+
+      - name: Install installer tooling (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y --no-install-recommends rpm librsvg2-bin
+          curl -fsSL -o "${RUNNER_TEMP}/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x "${RUNNER_TEMP}/appimagetool"
+          echo "APPIMAGETOOL=${RUNNER_TEMP}/appimagetool" >> "${GITHUB_ENV}"
+
+      - name: Install installer tooling (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ISCC -ErrorAction SilentlyContinue) -and -not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+          dotnet tool install --global wix --version 5.0.2
+
+      - name: Build native installers (Linux/macOS)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bash scripts/package-installers.sh
+
+      - name: Build native installers (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: pwsh -File scripts/package-installers.ps1
+
+      - name: Upload installers
+        uses: actions/upload-artifact@v5
+        with:
+          name: installers-${{ matrix.os }}
+          path: dist/installers/
+          if-no-files-found: error
 
       - name: Enforce build-size budget (target/)
         shell: bash

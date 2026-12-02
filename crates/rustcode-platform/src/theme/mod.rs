@@ -34,8 +34,8 @@ impl ThemeKind {
 
 /// Detect whether the host OS currently has High Contrast mode enabled.
 ///
-/// On Windows, queries `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` via `windows-sys`.
-/// Other platforms return `false`.
+/// On Windows, queries `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` via `windows-sys`; on
+/// macOS, reads the "Increase contrast" accessibility preference. Other platforms return `false`.
 pub fn detect_os_high_contrast() -> bool {
     #[cfg(windows)]
     {
@@ -60,7 +60,17 @@ pub fn detect_os_high_contrast() -> bool {
         };
         ok != 0 && (hc.dwFlags & HCF_HIGHCONTRASTON) != 0
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // System Settings > Accessibility > Display > Increase contrast.
+        std::process::Command::new("/usr/bin/defaults")
+            .args(["read", "com.apple.universalaccess", "increaseContrast"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "1")
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }

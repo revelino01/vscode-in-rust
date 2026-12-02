@@ -105,6 +105,11 @@ impl ConfigurationService {
                     "**/target": true
                 }
             },
+            "update": {
+                "mode": "default",
+                "channel": "stable",
+                "feedUrl": "https://github.com/revelino01/vscode-in-rust/releases/latest/download"
+            },
             "security": {
                 "workspace": {
                     "trust": {
@@ -657,7 +662,11 @@ impl ConfigurationService {
 }
 
 fn is_application_only_setting(key: &str) -> bool {
-    key == "security.workspace.trust" || key.starts_with("security.workspace.trust.")
+    // Application-scoped like in VS Code: a workspace cannot change trust or update behaviour.
+    key == "security.workspace.trust"
+        || key.starts_with("security.workspace.trust.")
+        || key == "update"
+        || key.starts_with("update.")
 }
 
 fn is_restricted_setting_key(key: &str, extra_restricted: &HashSet<String>) -> bool {

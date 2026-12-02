@@ -561,8 +561,16 @@ impl WorkbenchWindow {
             }
             let is_dirty = ed.is_dirty();
             if !is_dirty {
-                self.backup_service.remove_backup(uri);
+                // Only touch the disk for buffers this service backed up; this runs every tick.
+                if self.backup_service.is_tracked(uri) {
+                    self.backup_service.remove_backup(uri);
+                }
                 continue;
+            }
+            if let Some(doc) = &ed.document {
+                if self.backup_service.is_current(uri, doc.read().version_id) {
+                    continue;
+                }
             }
             let (file_path, encoding, eol, version, content) = if let Some(doc) = &ed.document {
                 let d = doc.read();

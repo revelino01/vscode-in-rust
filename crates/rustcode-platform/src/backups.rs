@@ -208,6 +208,24 @@ impl BackupService {
         self.inner.lock().hot_exit_mode
     }
 
+    /// Whether `uri` is already staged or persisted at `version`, so callers can skip
+    /// re-reading an unchanged buffer (which would otherwise copy and hash it every tick).
+    pub fn is_current(&self, uri: &str, version: u64) -> bool {
+        let g = self.inner.lock();
+        g.staged_fingerprints
+            .get(uri)
+            .is_some_and(|fp| fp.version == version)
+            && (g.pending.contains_key(uri) || g.persisted_uris.contains(uri))
+    }
+
+    /// Whether `uri` has a staged or persisted backup known to this service.
+    pub fn is_tracked(&self, uri: &str) -> bool {
+        let g = self.inner.lock();
+        g.staged_fingerprints.contains_key(uri)
+            || g.pending.contains_key(uri)
+            || g.persisted_uris.contains(uri)
+    }
+
     pub fn pending_count(&self) -> usize {
         self.inner.lock().pending.len()
     }

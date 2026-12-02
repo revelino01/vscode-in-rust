@@ -10684,10 +10684,18 @@ mod tests {
         );
         assert!(big_view.folding_model.ranges().is_empty());
         big_view.scroll_top = 60_000.0;
-        let t0 = Instant::now();
         let mut big_scene = Scene::new();
         big_view.render(bounds, &theme, &font, &mut big_scene);
-        assert!(t0.elapsed() < std::time::Duration::from_millis(100));
+        // Virtualization is asserted structurally (only the viewport's lines are emitted);
+        // the wall-clock frame budget lives in `benches/large_file.rs` (Phase 12 M0/M1), since
+        // unoptimized test builds on shared CI runners cannot hold a millisecond budget.
+        let big_runs = big_scene.glyph_runs();
+        assert!(!big_runs.is_empty());
+        assert!(
+            big_runs.len() < 2_000,
+            "large-file render must be virtualized, emitted {} glyph runs for 70,000 lines",
+            big_runs.len()
+        );
     }
 
     #[test]

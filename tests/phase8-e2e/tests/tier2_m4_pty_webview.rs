@@ -23,6 +23,10 @@ use rustcode_workbench::webview::{WebviewBackend, WryWebviewBackend};
 fn t2_m4_portable_pty_interactive_shell_echo_cwd_and_exit() {
     let ws = TempWorkspace::new();
     let sub_dir = ws.mkdir_all("sub_cwd");
+    // Only present inside `sub_cwd`, so the shell can prove its cwd persisted without printing a
+    // (long, wrap-prone) absolute path into the 100-column grid.
+    ws.write_file("sub_cwd/phase8_cwd_marker.txt", "marker");
+    assert!(sub_dir.is_dir());
 
     let mut mgr = TerminalManager::new();
     mgr.create_pty_terminal(
@@ -34,52 +38,80 @@ fn t2_m4_portable_pty_interactive_shell_echo_cwd_and_exit() {
     )
     .expect("PortablePtyBackend shell spawn must succeed");
     let term_id = mgr.active_terminal().unwrap().id.clone();
+    assert!(mgr.terminal(&term_id).unwrap().has_pty());
 
-    // Wait briefly for initial shell prompt, then run `echo PHASE8_PTY_OK`, `cd sub_cwd`, pwd/cd, and `exit`.
-    std::thread::sleep(Duration::from_millis(250));
-    mgr.poll_all_ptys();
-
-    let term = mgr.terminal_mut(&term_id).unwrap();
-    assert!(term.has_pty());
-    if cfg!(windows) {
-        term.send_pty_str("echo PHASE8_PTY_OK\r\n").unwrap();
-        term.send_pty_str("cd sub_cwd\r\n").unwrap();
-        term.send_pty_str("cd\r\n").unwrap();
-        term.send_pty_str("exit\r\n").unwrap();
+    let newline = if cfg!(windows) { "\r\n" } else { "\n" };
+    // Each marker is split in the typed command (`^` in cmd.exe, `""` in sh) so the echoed
+    // command line itself never matches; only the command's real output does.
+    let (echo_cmd, cwd_cmd) = if cfg!(windows) {
+        (
+            "echo PHASE8_PTY_^OK",
+            "if exist phase8_cwd_marker.txt echo PHASE8_CWD_^OK",
+        )
     } else {
-        term.send_pty_str("echo PHASE8_PTY_OK\n").unwrap();
-        term.send_pty_str("cd sub_cwd\n").unwrap();
-        term.send_pty_str("pwd\n").unwrap();
-        term.send_pty_str("exit\n").unwrap();
-    }
+        (
+            "echo PHASE8_PTY_\"\"OK",
+            "test -f phase8_cwd_marker.txt && echo PHASE8_CWD_\"\"OK",
+        )
+    };
 
-    let deadline = Instant::now() + Duration::from_secs(8);
-    let mut saw_echo = false;
-    let mut saw_cwd = false;
+    // Poll until the grid contains `needle` (or the PTY has something on screen when `needle` is
+    // empty). Commands are sent one at a time after the previous step is visible: ConPTY renders
+    // in throttled frames and answers its startup `ESC[6n` query asynchronously, so typing the
+    // whole script up front and exiting immediately can lose the final frames.
+    let wait_for = |mgr: &mut TerminalManager, needle: &str, timeout: Duration| -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            mgr.poll_all_ptys();
+            let t = mgr.terminal(&term_id).unwrap();
+            let joined = t.grid_snapshot().visible_lines().join("\n");
+            let found = if needle.is_empty() {
+                !joined.trim().is_empty()
+            } else {
+                joined.contains(needle)
+            };
+            if found {
+                return true;
+            }
+            if t.exited {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        false
+    };
+
+    // Shell prompt first (cmd.exe/PowerShell under ConPTY can take seconds on shared runners).
+    let prompt_ready = wait_for(&mut mgr, "", Duration::from_secs(15));
+    assert!(prompt_ready, "PTY shell must render an initial prompt");
+
+    let send = |mgr: &mut TerminalManager, line: &str| {
+        mgr.terminal_mut(&term_id)
+            .unwrap()
+            .send_pty_str(&format!("{line}{newline}"))
+            .unwrap();
+    };
+
+    send(&mut mgr, echo_cmd);
+    let saw_echo = wait_for(&mut mgr, "PHASE8_PTY_OK", Duration::from_secs(15));
+    assert!(saw_echo, "PTY grid must capture PHASE8_PTY_OK from interactive shell");
+
+    send(&mut mgr, "cd sub_cwd");
+    send(&mut mgr, cwd_cmd);
+    let saw_cwd = wait_for(&mut mgr, "PHASE8_CWD_OK", Duration::from_secs(15));
+    assert!(saw_cwd, "PTY shell working directory must persist across commands");
+
+    send(&mut mgr, "exit");
+    let deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_exit = false;
-
     while Instant::now() < deadline {
         mgr.poll_all_ptys();
-        let t = mgr.terminal(&term_id).unwrap();
-        let snap = t.grid_snapshot();
-        let joined = snap.visible_lines().join("\n");
-        if joined.contains("PHASE8_PTY_OK") {
-            saw_echo = true;
-        }
-        if joined.contains("sub_cwd") && sub_dir.is_dir() {
-            saw_cwd = true;
-        }
-        if t.exited {
+        if mgr.terminal(&term_id).unwrap().exited {
             saw_exit = true;
-        }
-        if saw_echo && saw_cwd && saw_exit {
             break;
         }
         std::thread::sleep(Duration::from_millis(40));
     }
-
-    assert!(saw_echo, "PTY grid must capture PHASE8_PTY_OK from interactive shell");
-    assert!(saw_cwd, "PTY shell working directory must persist across commands");
     assert!(saw_exit, "PTY exit must propagate exited state");
 }
 

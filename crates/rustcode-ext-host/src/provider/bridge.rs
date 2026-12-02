@@ -5159,6 +5159,13 @@ fn map_io_error(err: std::io::Error) -> String {
         }
     }
 
+    // `EPERM` (errno 1) is reported by std as `ErrorKind::PermissionDenied`, which would
+    // otherwise collapse into `EACCES`; Node keeps the two distinct, so check the raw errno first.
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(1) {
+        return format!("EPERM: {}", err);
+    }
+
     let code = match err.kind() {
         std::io::ErrorKind::NotFound => "ENOENT",
         std::io::ErrorKind::AlreadyExists => "EEXIST",

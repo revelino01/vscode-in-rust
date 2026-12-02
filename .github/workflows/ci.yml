@@ -26,7 +26,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Linux desktop system dependencies
         if: runner.os == 'Linux'
@@ -64,7 +64,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: '22'
 
@@ -177,3 +177,7 @@ jobs:
           echo "${contents}" | grep -q '/ext-host-js/'
           echo "${contents}" | grep -q '/bin/rustcode-server$'
           echo "${contents}" | grep -q '/share/applications/rustcode\.desktop$'
+
+      - name: Enforce build-size budget (target/)
+        shell: bash
+        run: bash scripts/check-build-size.sh "${CARGO_TARGET_DIR}"

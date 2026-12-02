@@ -128,6 +128,39 @@ jobs:
       - name: Compile benchmarks
         run: cargo bench --workspace --no-run -j 2
 
+      - name: Build release rustcode binary (for cold-start benchmark)
+        run: cargo build --release -j 2 -p rustcode-app --bin rustcode
+
+      - name: Run performance budgets benchmark (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo bench -j 2 -p rustcode-app --bench perf_budgets
+
+      - name: Run performance budgets benchmark (Windows)
+        if: runner.os == 'Windows'
+        run: cargo bench -j 2 -p rustcode-app --bench perf_budgets
+
+      - name: Run soak benchmark (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo bench -j 2 -p rustcode-app --bench soak
+
+      - name: Run soak benchmark (Windows)
+        if: runner.os == 'Windows'
+        run: cargo bench -j 2 -p rustcode-app --bench soak
+
+      - name: Run editor latency benchmark
+        run: cargo bench -j 2 -p rustcode-editor --bench editor_latency
+
+      - name: Run large file benchmark
+        run: cargo bench -j 2 -p rustcode-editor --bench large_file
+
+      - name: Upload performance budget reports
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: perf-budgets-${{ matrix.os }}
+          path: target/perf-budgets/*.json
+          if-no-files-found: ignore
+
       - name: Report build size (target/)
         if: always()
         shell: bash

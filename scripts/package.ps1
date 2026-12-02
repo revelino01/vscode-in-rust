@@ -92,6 +92,29 @@ if (Test-Path $ReleaseBin) {
     } elseif ($Desktop -and $Build) {
         throw "WebView2Loader.dll was not found alongside '$ReleaseBin' or under '$ReleaseDir\build' for -Desktop build."
     }
+
+    # Binary size budget check (Phase 12 M1: default < 80 MB for release rustcode.exe)
+    $RawBudget = if (-not [string]::IsNullOrWhiteSpace($env:RUSTCODE_BINARY_BUDGET_MB)) { $env:RUSTCODE_BINARY_BUDGET_MB.Trim() } else { "80" }
+    [double]$BinaryBudgetMb = 0
+    if (-not [double]::TryParse($RawBudget, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$BinaryBudgetMb) -or $BinaryBudgetMb -le 0) {
+        throw "Invalid RUSTCODE_BINARY_BUDGET_MB='$RawBudget' (expected a positive number)."
+    }
+
+    $BundledApp = Join-Path $BundleDir "bin\rustcode.exe"
+    $AppBytes = (Get-Item $BundledApp).Length
+    $AppMb = [math]::Round($AppBytes / 1MB, 2)
+    Write-Host "==> Binary size (rustcode.exe): $AppMb MB ($AppBytes bytes, budget: < $BinaryBudgetMb MB)"
+
+    $BundledServer = Join-Path $BundleDir "bin\rustcode-server.exe"
+    if (Test-Path $BundledServer) {
+        $ServerBytes = (Get-Item $BundledServer).Length
+        $ServerMb = [math]::Round($ServerBytes / 1MB, 2)
+        Write-Host "==> Binary size (rustcode-server.exe): $ServerMb MB ($ServerBytes bytes)"
+    }
+
+    if ($AppBytes -gt ($BinaryBudgetMb * 1MB)) {
+        throw "rustcode.exe size ($AppMb MB) exceeds RUSTCODE_BINARY_BUDGET_MB ($BinaryBudgetMb MB)."
+    }
 } elseif ($Build) {
     throw "Release binary was not produced at '$ReleaseBin' after build."
 } else {

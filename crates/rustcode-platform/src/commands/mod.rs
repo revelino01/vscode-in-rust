@@ -79,6 +79,11 @@ impl CommandRegistry {
     pub fn list_commands(&self) -> Vec<String> {
         self.commands.read().keys().cloned().collect()
     }
+
+    /// Return the total number of currently registered commands.
+    pub fn command_count(&self) -> usize {
+        self.commands.read().len()
+    }
 }
 
 #[cfg(test)]
@@ -89,6 +94,7 @@ mod tests {
     #[test]
     fn test_command_registry() {
         let registry = CommandRegistry::new();
+        assert_eq!(registry.command_count(), 0);
 
         let mut sub = registry.register("test.echo", |args| {
             let msg = args.unwrap_or(json!("default"));
@@ -96,11 +102,13 @@ mod tests {
         });
 
         assert!(registry.has_command("test.echo"));
+        assert_eq!(registry.command_count(), 1);
         let res = registry.execute("test.echo", Some(json!("hello"))).unwrap();
         assert_eq!(res, json!("hello"));
 
         sub.dispose();
         assert!(!registry.has_command("test.echo"));
+        assert_eq!(registry.command_count(), 0);
         assert!(registry.execute("test.echo", None).is_err());
     }
 

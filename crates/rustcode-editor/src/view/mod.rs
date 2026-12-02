@@ -1162,24 +1162,29 @@ impl EditorView {
     }
 
     pub fn set_document(&mut self, doc: Arc<RwLock<TextDocument>>) {
-        let (buf_arc, lang_id, text_snapshot) = {
+        let (buf_arc, lang_id) = {
             let d = doc.read();
-            (d.buffer.clone(), d.language_id.clone(), d.text())
+            (d.buffer.clone(), d.language_id.clone())
         };
         self.buffer = buf_arc;
         self.document = Some(doc);
         self.language_id = Some(lang_id.clone());
         let buf = self.buffer.read();
         self.folding_model.compute_from_buffer(&buf, Some(&lang_id));
+        drop(buf);
         #[cfg(feature = "desktop")]
         {
             if let Some(sh) = self.syntax_highlighter.lock().as_mut() {
                 if sh.has_tree_sitter() {
+                    let text_snapshot = self
+                        .document
+                        .as_ref()
+                        .map(|d| d.read().text())
+                        .unwrap_or_default();
                     sh.enable_tree_sitter(&lang_id, &text_snapshot);
                 }
             }
         }
-        let _ = text_snapshot;
     }
 
     pub fn is_large_file(&self) -> bool {
@@ -1562,6 +1567,12 @@ impl EditorView {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Self {
         Self::new(Arc::new(RwLock::new(PieceTable::from_str(content))))
+    }
+
+    /// Construct an `EditorView` directly around an existing shared `TextDocument`.
+    pub fn from_document(doc: Arc<RwLock<TextDocument>>) -> Self {
+        let buffer = doc.read().buffer.clone();
+        Self::new(buffer).with_document(doc)
     }
 
     pub fn primary_position(&self) -> Position {

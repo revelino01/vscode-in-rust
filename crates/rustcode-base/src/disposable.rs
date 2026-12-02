@@ -56,6 +56,11 @@ impl DisposableStore {
         }
     }
 
+    /// Return the number of active disposables currently tracked by this store.
+    pub fn item_count(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn is_disposed(&self) -> bool {
         self.is_disposed
     }
@@ -149,18 +154,21 @@ mod tests {
         let c2 = Arc::clone(&counter);
 
         let mut store = DisposableStore::new();
+        assert_eq!(store.item_count(), 0);
         store.add(ActionDisposable::new(move || {
             c1.store(1, Ordering::SeqCst);
         }));
         store.add(ActionDisposable::new(move || {
             c2.store(2, Ordering::SeqCst);
         }));
+        assert_eq!(store.item_count(), 2);
 
         assert_eq!(counter.load(Ordering::SeqCst), 0);
         store.dispose();
         // Since c2 was added second, c2 disposes first (sets to 2), then c1 disposes (sets to 1)
         assert_eq!(counter.load(Ordering::SeqCst), 1);
         assert!(store.is_disposed());
+        assert_eq!(store.item_count(), 0);
     }
 
     #[test]

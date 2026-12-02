@@ -9,8 +9,8 @@
 //! - Formats statistics and verifies < 3 ms keystroke latency target
 
 use rustcode_editor::PieceTable;
-use rustcode_platform::bench_support::BenchmarkStats;
-use std::time::{Duration, Instant};
+use rustcode_platform::bench_support::{BenchmarkStats, BudgetReport};
+use std::time::Instant;
 
 // Simple deterministic Pseudo-Random Number Generator (Xorshift64)
 struct SimpleRng {
@@ -142,21 +142,20 @@ fn main() {
     let query_stats = BenchmarkStats::new("5. Position/Offset Query (10K lines)", query_samples);
     query_stats.print_with_ops();
 
-    println!("-------------------------------------------------------------------------------------------------------------");
-    let mean_keystroke = typing_stats.mean();
-    let target = Duration::from_millis(3);
-    println!(
-        "Sequential keystroke typing mean: {:?} (Target: < {:?}) => {}",
-        mean_keystroke,
-        target,
-        if mean_keystroke < target { "PASSED" } else { "FAILED" }
+    let mut report = BudgetReport::new("editor_latency");
+    report.record_duration_ms(
+        "Sequential typing mean",
+        3.0,
+        Some(typing_stats.mean()),
     );
-    println!("=============================================================================================================");
+    report.record_duration_ms(
+        "Sequential typing p95",
+        3.0,
+        Some(typing_stats.percentile(95.0)),
+    );
 
-    assert!(
-        mean_keystroke < target,
-        "Keystroke typing latency {:?} exceeded target of {:?}",
-        mean_keystroke,
-        target
-    );
+    if let Err(err) = report.emit_and_check() {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
 }

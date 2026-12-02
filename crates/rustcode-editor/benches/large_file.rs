@@ -9,10 +9,10 @@
 
 use parking_lot::RwLock;
 use rustcode_editor::{EditorView, PieceTable};
-use rustcode_platform::bench_support::BenchmarkStats;
+use rustcode_platform::bench_support::{BenchmarkStats, BudgetReport};
 use rustcode_platform::render::{FontMetrics, Rect, Scene, View, WorkbenchThemeStyles};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 struct SimpleRng {
     state: u64,
@@ -107,28 +107,35 @@ fn main() {
     let theme = WorkbenchThemeStyles::dark_default();
     let font = FontMetrics::default_monospace();
 
-    let mut render_samples = Vec::with_capacity(10);
-    for _ in 0..10 {
+    // 5 warm-up frames before sampling p95 virtualized frame pacing
+    for _ in 0..5 {
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(!scene.glyph_runs().is_empty());
+    }
+
+    let mut render_samples = Vec::with_capacity(50);
+    for _ in 0..50 {
         let mut scene = Scene::new();
         let start = Instant::now();
         view.render(bounds, &theme, &font, &mut scene);
         render_samples.push(start.elapsed());
         assert!(!scene.glyph_runs().is_empty());
     }
-    let render_stats = BenchmarkStats::new("4. Virtualized Viewport Render (10 frames)", render_samples);
+    let render_stats =
+        BenchmarkStats::new("4. Virtualized Viewport Render (50 frames)", render_samples);
     render_stats.print_with_ops();
 
-    let mean_edit = edit_stats.mean();
-    let target = Duration::from_millis(3);
-    println!(
-        "Mid-file edit mean: {:?} (Target: < {:?}) => {}",
-        mean_edit,
-        target,
-        if mean_edit < target { "PASSED" } else { "FAILED" }
+    let mut report = BudgetReport::new("large_file");
+    report.record_duration_ms("Mid-file 50 MiB edit mean", 3.0, Some(edit_stats.mean()));
+    report.record_duration_ms(
+        "Virtualized large-file frame p95",
+        8.33,
+        Some(render_stats.percentile(95.0)),
     );
-    assert!(
-        mean_edit < target,
-        "100 MB mid-file edit latency {:?} exceeded < 3 ms target",
-        mean_edit
-    );
+
+    if let Err(err) = report.emit_and_check() {
+        eprintln!("{err}");
+        std::process::exit(1);
+    }
 }

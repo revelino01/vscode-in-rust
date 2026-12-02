@@ -58,7 +58,9 @@ impl FoldingModel {
     }
 
     pub fn is_foldable(&self, line: usize) -> bool {
-        self.ranges.iter().any(|r| r.start_line == line)
+        self.ranges
+            .binary_search_by_key(&line, |r| r.start_line)
+            .is_ok()
     }
 
     pub fn is_collapsed(&self, line: usize) -> bool {

@@ -5797,6 +5797,7 @@ impl WorkbenchWindow {
             "workbench.action.closeEditorsInGroup" => {
                 self.view.editor_area.close_editors_in_active_group();
                 self.sync_closed_webview_panels();
+                self.sync_document_lifecycle();
                 self.view.focused_region = FocusedRegion::Editor;
                 self.view
                     .editor_area
@@ -8035,6 +8036,39 @@ impl WorkbenchWindow {
             _ => {}
         }
     }
+
+    /// Return the number of currently tracked open documents in the lifecycle cache.
+    pub fn tracked_document_count(&self) -> usize {
+        self.tracked_documents.len()
+    }
+
+    /// Return the total number of live editor views (primary + split panes).
+    pub fn live_editor_count(&self) -> usize {
+        self.view.editor_area.editor_count()
+    }
+
+    /// Return the number of open terminal instances in the terminal panel.
+    pub fn live_terminal_count(&self) -> usize {
+        self.view.terminal_panel.manager.terminal_count()
+    }
+
+    /// Return the total number of extension-scoped disposables held by this window.
+    pub fn extension_disposable_count(&self) -> usize {
+        self.extension_disposables
+            .values()
+            .map(|store| store.item_count())
+            .sum()
+    }
+
+    /// Return the number of listeners registered on `ConfigurationService::on_did_change`.
+    pub fn config_listener_count(&self) -> usize {
+        self.config.on_did_change.listener_count()
+    }
+
+    /// Return the number of commands currently registered on this window's registry.
+    pub fn command_count(&self) -> usize {
+        self.commands.command_count()
+    }
 }
 
 fn replace_editor_buffer_text(ed: &mut rustcode_editor::EditorView, new_text: &str) -> bool {
@@ -8054,6 +8088,33 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyCode, KeyEvent, MockRenderSurface};
+
+    #[test]
+    fn test_window_observability_counts_return_to_baseline() {
+        let mut window = WorkbenchWindow::new(
+            ThemeService::new(),
+            KeybindingService::new(),
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        assert_eq!(window.live_editor_count(), 0);
+        assert_eq!(window.tracked_document_count(), 0);
+        assert_eq!(window.live_terminal_count(), 1);
+        assert_eq!(window.extension_disposable_count(), 0);
+
+        window.open_file("file:///soak_check.rs", "soak_check.rs", "fn main() {}\n", false);
+        assert_eq!(window.live_editor_count(), 1);
+        assert_eq!(window.tracked_document_count(), 1);
+
+        window.handle_builtin_command_effects("workbench.action.closeEditorsInGroup");
+        assert_eq!(window.live_editor_count(), 0);
+        assert_eq!(window.tracked_document_count(), 0);
+
+        window.handle_builtin_command_effects("workbench.action.terminal.new");
+        assert_eq!(window.live_terminal_count(), 2);
+        window.handle_builtin_command_effects("workbench.action.terminal.kill");
+        assert_eq!(window.live_terminal_count(), 1);
+    }
 
     #[test]
     fn test_workbench_window_rendering_and_keybinding_dispatch() {

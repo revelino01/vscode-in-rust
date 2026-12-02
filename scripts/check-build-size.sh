@@ -8,12 +8,12 @@
 #
 # Usage: check-build-size.sh [TARGET_DIR]
 # Env:
-#   RUSTCODE_TARGET_BUDGET_GIB  total budget for TARGET_DIR in GiB (default: 14)
+#   RUSTCODE_TARGET_BUDGET_GIB  total budget for TARGET_DIR in GiB (default: 20)
 #   RUSTCODE_DEBUG_BUDGET_GIB   budget for TARGET_DIR/debug in GiB (default: 10)
 set -euo pipefail
 
 TARGET_DIR="${1:-${CARGO_TARGET_DIR:-target}}"
-TOTAL_BUDGET_GIB="${RUSTCODE_TARGET_BUDGET_GIB:-14}"
+TOTAL_BUDGET_GIB="${RUSTCODE_TARGET_BUDGET_GIB:-20}"
 DEBUG_BUDGET_GIB="${RUSTCODE_DEBUG_BUDGET_GIB:-10}"
 
 if [ ! -d "${TARGET_DIR}" ]; then

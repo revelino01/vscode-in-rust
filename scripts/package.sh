@@ -159,6 +159,32 @@ for candidate in "${TARGET_DIR}/release/${SERVER_BIN}" "${REPO_ROOT}/target/rele
     fi
 done
 
+format_mib() {
+    awk -v bytes="$1" 'BEGIN { printf "%.2f", bytes / (1024 * 1024) }'
+}
+
+# Binary size budget check (Phase 12 M1: default < 80 MB for release rustcode executable)
+BINARY_BUDGET_MB="${RUSTCODE_BINARY_BUDGET_MB:-80}"
+if ! awk -v lim="${BINARY_BUDGET_MB}" 'BEGIN { exit !(lim ~ /^[0-9]+(\.[0-9]+)?$/ && lim + 0 > 0) }'; then
+    echo "Error: invalid RUSTCODE_BINARY_BUDGET_MB='${BINARY_BUDGET_MB}' (expected positive number)." >&2
+    exit 1
+fi
+
+if [ -f "${BUNDLE_DIR}/bin/${BIN_NAME}" ]; then
+    rustcode_bytes="$(wc -c < "${BUNDLE_DIR}/bin/${BIN_NAME}" | tr -d '[:space:]')"
+    rustcode_mb="$(format_mib "${rustcode_bytes}")"
+    echo "==> Binary size (${BIN_NAME}): ${rustcode_mb} MB (${rustcode_bytes} bytes, budget: < ${BINARY_BUDGET_MB} MB)"
+    if [ -f "${BUNDLE_DIR}/bin/${SERVER_BIN}" ]; then
+        server_bytes="$(wc -c < "${BUNDLE_DIR}/bin/${SERVER_BIN}" | tr -d '[:space:]')"
+        server_mb="$(format_mib "${server_bytes}")"
+        echo "==> Binary size (${SERVER_BIN}): ${server_mb} MB (${server_bytes} bytes)"
+    fi
+    if ! awk -v bytes="${rustcode_bytes}" -v lim="${BINARY_BUDGET_MB}" 'BEGIN { exit !(bytes <= lim * 1024 * 1024) }'; then
+        echo "Error: ${BIN_NAME} size (${rustcode_mb} MB) exceeds RUSTCODE_BINARY_BUDGET_MB (${BINARY_BUDGET_MB} MB)." >&2
+        exit 1
+    fi
+fi
+
 # Bundle resources
 echo "==> Bundling resources and extension host shims..."
 if [ -d "${REPO_ROOT}/resources" ]; then

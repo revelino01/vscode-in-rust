@@ -1900,8 +1900,7 @@ impl EditorAreaView {
                 Some(grammar.language_id()),
             )));
 
-            let mut editor = EditorView::from_str(content)
-                .with_document(doc)
+            let mut editor = EditorView::from_document(doc)
                 .with_minimap(self.minimap_enabled)
                 .with_word_wrap(self.word_wrap_mode)
                 .with_word_wrap_column(self.word_wrap_column);
@@ -2912,6 +2911,23 @@ impl View for EditorAreaView {
     }
 }
 
+impl EditorAreaView {
+    /// Return total live editor instances (primary plus split-pane editors).
+    pub fn editor_count(&self) -> usize {
+        self.editors.len() + self.split_editors.len()
+    }
+
+    /// Return the number of open editor groups.
+    pub fn group_count(&self) -> usize {
+        self.model.groups.len()
+    }
+
+    /// Return the total number of tabs across all editor groups.
+    pub fn tab_count(&self) -> usize {
+        self.model.groups.iter().map(|g| g.tabs.len()).sum()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2961,6 +2977,9 @@ mod tests {
             "pub fn hello() {}\n",
             true,
         );
+        assert_eq!(area_view.editor_count(), 2);
+        assert_eq!(area_view.group_count(), 1);
+        assert_eq!(area_view.tab_count(), 2);
 
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();

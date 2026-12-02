@@ -68,6 +68,11 @@ impl<T: Clone + Send + 'static> Emitter<T> {
     pub fn has_listeners(&self) -> bool {
         !self.state.lock().listeners.is_empty()
     }
+
+    /// Return the number of active listeners subscribed to this emitter.
+    pub fn listener_count(&self) -> usize {
+        self.state.lock().listeners.len()
+    }
 }
 
 /// Subscribable event handle (mirrors VS Code's `Event<T>`).
@@ -105,6 +110,7 @@ mod tests {
     fn test_emitter_and_event() {
         let emitter = Emitter::<String>::new();
         let event = emitter.event();
+        assert_eq!(emitter.listener_count(), 0);
 
         let received = Arc::new(Mutex::new(Vec::new()));
         let r_clone = Arc::clone(&received);
@@ -112,6 +118,7 @@ mod tests {
         let mut sub = event.attach(move |val| {
             r_clone.lock().push(val.clone());
         });
+        assert_eq!(emitter.listener_count(), 1);
 
         emitter.fire("first".to_string());
         emitter.fire("second".to_string());
@@ -120,6 +127,7 @@ mod tests {
 
         // Dispose subscription
         sub.dispose();
+        assert_eq!(emitter.listener_count(), 0);
         emitter.fire("third".to_string());
 
         assert_eq!(*received.lock(), vec!["first", "second"]);

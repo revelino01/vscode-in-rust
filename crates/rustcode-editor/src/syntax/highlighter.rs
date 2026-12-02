@@ -30,6 +30,9 @@ pub struct SyntaxHighlighter {
 }
 
 impl SyntaxHighlighter {
+    /// Maximum cached highlighted lines before eviction kicks in.
+    pub const MAX_LINE_CACHE_ENTRIES: usize = MAX_LINE_CACHE_ENTRIES;
+
     pub fn new(grammar: Arc<dyn Grammar>, theme: ColorTheme) -> Self {
         Self {
             grammar,

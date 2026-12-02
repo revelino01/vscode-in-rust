@@ -6,12 +6,14 @@ use grep_matcher::Matcher as GrepMatcher;
 use grep_regex::RegexMatcherBuilder;
 use grep_searcher::{sinks::UTF8, BinaryDetection, SearcherBuilder};
 use ignore::overrides::{Override, OverrideBuilder};
-use ignore::WalkBuilder;
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher, Utf32Str};
 use std::cmp::Reverse;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
@@ -608,6 +610,30 @@ fn build_workspace_walker(
     builder
 }
 
+fn should_include_workspace_path(
+    folder_root: &Path,
+    path: &Path,
+    file_exclude_overrides: Option<&Override>,
+    include_overrides: Option<&Override>,
+) -> bool {
+    if file_exclude_overrides.is_none() && include_overrides.is_none() {
+        return true;
+    }
+    let rel = path.strip_prefix(folder_root).unwrap_or(path);
+    let rel_norm = rel.to_string_lossy().replace('\\', "/");
+    if let Some(exc) = file_exclude_overrides {
+        if exc.matched(Path::new(&rel_norm), false).is_ignore() {
+            return false;
+        }
+    }
+    if let Some(inc) = include_overrides {
+        if !inc.matched(Path::new(&rel_norm), false).is_whitelist() {
+            return false;
+        }
+    }
+    true
+}
+
 fn collect_matching_workspace_files(
     folder: &WorkspaceFolder,
     query: &SearchQuery,
@@ -630,51 +656,90 @@ fn collect_matching_workspace_files(
             continue;
         }
         let path = entry.into_path();
-        let rel = path.strip_prefix(&folder.path).unwrap_or(&path);
-        let rel_norm = rel.to_string_lossy().replace('\\', "/");
-        if let Some(exc) = &file_exclude_overrides {
-            if exc.matched(Path::new(&rel_norm), false).is_ignore() {
-                continue;
-            }
+        if should_include_workspace_path(
+            &folder.path,
+            &path,
+            file_exclude_overrides.as_ref(),
+            include_overrides.as_ref(),
+        ) {
+            files.push(path);
         }
-        if let Some(inc) = &include_overrides {
-            if !inc.matched(Path::new(&rel_norm), false).is_whitelist() {
-                continue;
-            }
-        }
-        files.push(path);
     }
     Ok(files)
 }
 
-fn walk_and_search_folder(
-    folder: &WorkspaceFolder,
-    query: &SearchQuery,
-    matcher: &grep_regex::RegexMatcher,
-    results: &mut SearchResults,
-) -> Result<(), String> {
-    let files = collect_matching_workspace_files(folder, query)?;
-    let mut searcher = SearcherBuilder::new()
-        .binary_detection(BinaryDetection::quit(b'\x00'))
-        .line_number(true)
-        .build();
+struct FolderSearchVisitorBuilder<'s> {
+    folder: &'s WorkspaceFolder,
+    matcher: &'s grep_regex::RegexMatcher,
+    file_exclude_overrides: Option<&'s Override>,
+    include_overrides: Option<&'s Override>,
+    budget: usize,
+    approx_matches: Arc<AtomicUsize>,
+    collected: Arc<Mutex<Vec<FileSearchResult>>>,
+}
 
-    for path in files {
-        if results.total_matches >= query.max_results {
-            break;
+impl<'s> ParallelVisitorBuilder<'s> for FolderSearchVisitorBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(FolderSearchVisitor {
+            folder: self.folder,
+            matcher: self.matcher,
+            file_exclude_overrides: self.file_exclude_overrides,
+            include_overrides: self.include_overrides,
+            budget: self.budget,
+            approx_matches: Arc::clone(&self.approx_matches),
+            collected: Arc::clone(&self.collected),
+            searcher: SearcherBuilder::new()
+                .binary_detection(BinaryDetection::quit(b'\x00'))
+                .line_number(true)
+                .build(),
+            local_results: Vec::new(),
+        })
+    }
+}
+
+struct FolderSearchVisitor<'s> {
+    folder: &'s WorkspaceFolder,
+    matcher: &'s grep_regex::RegexMatcher,
+    file_exclude_overrides: Option<&'s Override>,
+    include_overrides: Option<&'s Override>,
+    budget: usize,
+    approx_matches: Arc<AtomicUsize>,
+    collected: Arc<Mutex<Vec<FileSearchResult>>>,
+    searcher: grep_searcher::Searcher,
+    local_results: Vec<FileSearchResult>,
+}
+
+impl ParallelVisitor for FolderSearchVisitor<'_> {
+    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
+        let current_total = self.approx_matches.load(Ordering::Relaxed);
+        if current_total >= self.budget {
+            return WalkState::Quit;
+        }
+        let Ok(entry) = entry else {
+            return WalkState::Continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            return WalkState::Continue;
+        }
+        let path = entry.into_path();
+        if !should_include_workspace_path(
+            &self.folder.path,
+            &path,
+            self.file_exclude_overrides,
+            self.include_overrides,
+        ) {
+            return WalkState::Continue;
         }
 
+        let remaining = self.budget.saturating_sub(current_total);
         let mut file_matches = Vec::new();
-        let current_total = results.total_matches;
-        let max_results = query.max_results;
-
-        let search_res = searcher.search_path(
-            matcher,
+        let search_res = self.searcher.search_path(
+            self.matcher,
             &path,
             UTF8(|line_number, line| {
                 let clean_line = line.trim_end_matches(&['\r', '\n'][..]);
                 let mut stop = false;
-                let _ = matcher.find_iter(clean_line.as_bytes(), |m| {
+                let _ = self.matcher.find_iter(clean_line.as_bytes(), |m| {
                     let prefix = clean_line.get(..m.start()).unwrap_or("");
                     let matched = clean_line.get(m.start()..m.end()).unwrap_or("");
                     let start_col = prefix.chars().count();
@@ -687,7 +752,7 @@ fn walk_and_search_folder(
                         line_content: clean_line.to_string(),
                     });
 
-                    if current_total + file_matches.len() >= max_results {
+                    if file_matches.len() >= remaining {
                         stop = true;
                         false
                     } else {
@@ -699,27 +764,95 @@ fn walk_and_search_folder(
         );
 
         // Skip unreadable or invalid-UTF-8 files cleanly without aborting the workspace search.
-        if search_res.is_err() {
-            continue;
+        if search_res.is_err() || file_matches.is_empty() {
+            return WalkState::Continue;
         }
 
-        if !file_matches.is_empty() {
-            results.total_matches += file_matches.len();
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            let relative_path = folder
-                .relative_path(&path)
-                .unwrap_or_else(|| PathBuf::from(&file_name));
+        self.approx_matches
+            .fetch_add(file_matches.len(), Ordering::Relaxed);
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let relative_path = self
+            .folder
+            .relative_path(&path)
+            .unwrap_or_else(|| PathBuf::from(&file_name));
 
-            results.file_results.push(FileSearchResult {
-                folder_name: folder.name.clone(),
-                folder_path: folder.path.clone(),
-                file_path: path,
-                relative_path,
-                matches: file_matches,
-            });
+        self.local_results.push(FileSearchResult {
+            folder_name: self.folder.name.clone(),
+            folder_path: self.folder.path.clone(),
+            file_path: path,
+            relative_path,
+            matches: file_matches,
+        });
+
+        WalkState::Continue
+    }
+}
+
+impl Drop for FolderSearchVisitor<'_> {
+    fn drop(&mut self) {
+        if !self.local_results.is_empty() {
+            if let Ok(mut guard) = self.collected.lock() {
+                guard.append(&mut self.local_results);
+            }
+        }
+    }
+}
+
+fn walk_and_search_folder(
+    folder: &WorkspaceFolder,
+    query: &SearchQuery,
+    matcher: &grep_regex::RegexMatcher,
+    results: &mut SearchResults,
+) -> Result<(), String> {
+    let budget = query.max_results.saturating_sub(results.total_matches);
+    if budget == 0 {
+        return Ok(());
+    }
+
+    let (walk_exclude_overrides, file_exclude_overrides) =
+        build_exclude_overrides(&folder.path, &query.files_to_exclude)?;
+    let include_overrides = build_include_overrides(&folder.path, &query.files_to_include)?;
+
+    let walk_parallel = build_workspace_walker(
+        &folder.path,
+        query.include_hidden,
+        query.use_gitignore,
+        walk_exclude_overrides,
+    )
+    .build_parallel();
+
+    let collected = Arc::new(Mutex::new(Vec::new()));
+    let mut builder = FolderSearchVisitorBuilder {
+        folder,
+        matcher,
+        file_exclude_overrides: file_exclude_overrides.as_ref(),
+        include_overrides: include_overrides.as_ref(),
+        budget,
+        approx_matches: Arc::new(AtomicUsize::new(0)),
+        collected: Arc::clone(&collected),
+    };
+    walk_parallel.visit(&mut builder);
+
+    let mut folder_results = match collected.lock() {
+        Ok(mut guard) => std::mem::take(&mut *guard),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    folder_results.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
+
+    for mut file_res in folder_results {
+        if results.total_matches >= query.max_results {
+            break;
+        }
+        let remaining = query.max_results - results.total_matches;
+        if file_res.matches.len() > remaining {
+            file_res.matches.truncate(remaining);
+        }
+        if !file_res.matches.is_empty() {
+            results.total_matches += file_res.matches.len();
+            results.file_results.push(file_res);
         }
     }
 

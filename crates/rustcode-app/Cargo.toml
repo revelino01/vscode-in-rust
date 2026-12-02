@@ -48,6 +48,14 @@ harness = false
 name = "memory_footprint"
 harness = false
 
+[[bench]]
+name = "perf_budgets"
+harness = false
+
+[[bench]]
+name = "soak"
+harness = false
+
 [[test]]
 name = "integration"
 path = "tests/main.rs"

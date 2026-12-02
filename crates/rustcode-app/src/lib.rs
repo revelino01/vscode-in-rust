@@ -834,6 +834,20 @@ impl RustCodeContext {
         self.window_sinks.lock().push(Arc::downgrade(&window.command_sink));
         window
     }
+
+    /// Return the number of active (undropped) window command sinks registered on this context.
+    pub fn window_sink_count(&self) -> usize {
+        self.window_sinks
+            .lock()
+            .iter()
+            .filter(|sink| sink.strong_count() > 0)
+            .count()
+    }
+
+    /// Return the number of context-level disposables currently retained.
+    pub fn disposable_count(&self) -> usize {
+        self.disposables.lock().item_count()
+    }
 }
 
 #[cfg(test)]
@@ -856,9 +870,16 @@ mod tests {
         assert!(app.commands.has_command("workbench.action.closeEditorsInGroup"));
         assert_eq!(app.config.get::<u32>("editor.fontSize"), Some(14));
 
+        let initial_sinks = app.window_sink_count();
+        assert_eq!(initial_sinks, 0);
+        assert!(app.disposable_count() > 0);
+
         let window = app.create_window();
+        assert_eq!(app.window_sink_count(), 1);
         assert!(window.view.layout.sidebar_visible);
         assert!(window.language_bridge.is_some());
+        drop(window);
+        assert_eq!(app.window_sink_count(), 0);
     }
 
     #[test]

@@ -9,6 +9,11 @@ use rustcode_protocols::lsp::types::{LspLocation, LspPosition, LspRange, SymbolI
 use std::cmp::Reverse;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
+
+fn cached_regex<'a>(cell: &'a OnceLock<Regex>, pattern: &str) -> &'a Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("static symbol regex must compile"))
+}
 
 /// Extract symbols from source document content based on file extension and token patterns.
 pub fn search_document_symbols(content: &str, file_path: &Path) -> Vec<SymbolInformation> {
@@ -152,15 +157,33 @@ fn walk_and_extract_symbols(
 }
 
 fn extract_rust_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
+    static FN_RE: OnceLock<Regex> = OnceLock::new();
+    static STRUCT_RE: OnceLock<Regex> = OnceLock::new();
+    static ENUM_RE: OnceLock<Regex> = OnceLock::new();
+    static TRAIT_RE: OnceLock<Regex> = OnceLock::new();
+    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    static CONST_RE: OnceLock<Regex> = OnceLock::new();
+    static MOD_RE: OnceLock<Regex> = OnceLock::new();
+    static IMPL_RE: OnceLock<Regex> = OnceLock::new();
+
     let mut symbols = Vec::new();
-    let fn_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:const\s+)?(?:unsafe\s+)?fn\s+(\w+)").unwrap();
-    let struct_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)").unwrap();
-    let enum_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(\w+)").unwrap();
-    let trait_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?trait\s+(\w+)").unwrap();
-    let type_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(\w+)").unwrap();
-    let const_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(\w+)").unwrap();
-    let mod_re = Regex::new(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)").unwrap();
-    let impl_re = Regex::new(r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:]+\s+for\s+)?(\w+)").unwrap();
+    let fn_re = cached_regex(
+        &FN_RE,
+        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:const\s+)?(?:unsafe\s+)?fn\s+(\w+)",
+    );
+    let struct_re = cached_regex(
+        &STRUCT_RE,
+        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)",
+    );
+    let enum_re = cached_regex(&ENUM_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(\w+)");
+    let trait_re = cached_regex(&TRAIT_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?trait\s+(\w+)");
+    let type_re = cached_regex(&TYPE_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(\w+)");
+    let const_re = cached_regex(&CONST_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(\w+)");
+    let mod_re = cached_regex(&MOD_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)");
+    let impl_re = cached_regex(
+        &IMPL_RE,
+        r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:]+\s+for\s+)?(\w+)",
+    );
 
     let mut current_container: Option<String> = None;
 
@@ -209,13 +232,29 @@ fn extract_rust_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
 }
 
 fn extract_js_ts_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
+    static FN_RE: OnceLock<Regex> = OnceLock::new();
+    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
+    static INTERFACE_RE: OnceLock<Regex> = OnceLock::new();
+    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
+    static ENUM_RE: OnceLock<Regex> = OnceLock::new();
+    static CONST_FN_RE: OnceLock<Regex> = OnceLock::new();
+
     let mut symbols = Vec::new();
-    let fn_re = Regex::new(r"^\s*(?:export\s+)?(?:async\s+)?function\s+([\w$]+)").unwrap();
-    let class_re = Regex::new(r"^\s*(?:export\s+)?(?:default\s+)?class\s+([\w$]+)").unwrap();
-    let interface_re = Regex::new(r"^\s*(?:export\s+)?interface\s+([\w$]+)").unwrap();
-    let type_re = Regex::new(r"^\s*(?:export\s+)?type\s+([\w$]+)").unwrap();
-    let enum_re = Regex::new(r"^\s*(?:export\s+)?enum\s+([\w$]+)").unwrap();
-    let const_fn_re = Regex::new(r"^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>").unwrap();
+    let fn_re = cached_regex(
+        &FN_RE,
+        r"^\s*(?:export\s+)?(?:async\s+)?function\s+([\w$]+)",
+    );
+    let class_re = cached_regex(
+        &CLASS_RE,
+        r"^\s*(?:export\s+)?(?:default\s+)?class\s+([\w$]+)",
+    );
+    let interface_re = cached_regex(&INTERFACE_RE, r"^\s*(?:export\s+)?interface\s+([\w$]+)");
+    let type_re = cached_regex(&TYPE_RE, r"^\s*(?:export\s+)?type\s+([\w$]+)");
+    let enum_re = cached_regex(&ENUM_RE, r"^\s*(?:export\s+)?enum\s+([\w$]+)");
+    let const_fn_re = cached_regex(
+        &CONST_FN_RE,
+        r"^\s*(?:export\s+)?(?:const|let|var)\s+([\w$]+)\s*=\s*(?:async\s*)?(?:\([^)]*\)|[\w$]+)\s*=>",
+    );
 
     let mut current_class: Option<String> = None;
 
@@ -252,9 +291,12 @@ fn extract_js_ts_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
 }
 
 fn extract_python_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
+    static DEF_RE: OnceLock<Regex> = OnceLock::new();
+    static CLASS_RE: OnceLock<Regex> = OnceLock::new();
+
     let mut symbols = Vec::new();
-    let def_re = Regex::new(r"^\s*(?:async\s+)?def\s+(\w+)").unwrap();
-    let class_re = Regex::new(r"^\s*class\s+(\w+)").unwrap();
+    let def_re = cached_regex(&DEF_RE, r"^\s*(?:async\s+)?def\s+(\w+)");
+    let class_re = cached_regex(&CLASS_RE, r"^\s*class\s+(\w+)");
 
     let mut current_class: Option<String> = None;
 
@@ -284,9 +326,12 @@ fn extract_python_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
 }
 
 fn extract_go_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
+    static FN_RE: OnceLock<Regex> = OnceLock::new();
+    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
+
     let mut symbols = Vec::new();
-    let fn_re = Regex::new(r"^\s*func\s+(?:\([^)]*\)\s+)?(\w+)").unwrap();
-    let type_re = Regex::new(r"^\s*type\s+(\w+)\s+(struct|interface)").unwrap();
+    let fn_re = cached_regex(&FN_RE, r"^\s*func\s+(?:\([^)]*\)\s+)?(\w+)");
+    let type_re = cached_regex(&TYPE_RE, r"^\s*type\s+(\w+)\s+(struct|interface)");
 
     for (line_idx, line) in content.lines().enumerate() {
         let line_num = line_idx as u32;

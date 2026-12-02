@@ -276,7 +276,9 @@ pub fn render_minimap(
         && block_h.is_finite()
     {
         let mut highlighter_guard = syntax_highlighter.lock();
-        if total_lines < crate::LARGE_FILE_LINE_THRESHOLD
+        // Only pre-warm the full file when all lines fit in the highlighter's cache;
+        // otherwise every frame would evict and re-tokenize lines above the cache cap.
+        if total_lines <= SyntaxHighlighter::MAX_LINE_CACHE_ENTRIES
             && buf.len() < crate::LARGE_FILE_BYTE_THRESHOLD
         {
             if let Some(highlighter) = highlighter_guard.as_mut() {

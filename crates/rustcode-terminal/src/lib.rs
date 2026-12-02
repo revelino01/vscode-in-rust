@@ -1496,6 +1496,16 @@ impl TerminalManager {
         &self.tabs
     }
 
+    /// Return the number of active terminal instances managed by this registry.
+    pub fn terminal_count(&self) -> usize {
+        self.terminals.len()
+    }
+
+    /// Return the number of open terminal tabs tracked by this manager.
+    pub fn tab_count(&self) -> usize {
+        self.tabs.len()
+    }
+
     pub fn active_tab(&self) -> Option<&TerminalTab> {
         self.active_tab_index.and_then(|idx| self.tabs.get(idx))
     }
@@ -1802,6 +1812,8 @@ mod tests {
             .id
             .clone();
         assert_eq!(mgr.tabs().len(), 2);
+        assert_eq!(mgr.tab_count(), 2);
+        assert_eq!(mgr.terminal_count(), 2);
         assert_eq!(mgr.active_tab_index(), Some(1));
 
         assert!(mgr.set_active_tab(0));
@@ -1832,6 +1844,8 @@ mod tests {
 
         assert_eq!(mgr.close_active_terminal(), Some(t1_id));
         assert_eq!(mgr.tabs().len(), 1);
+        assert_eq!(mgr.tab_count(), 1);
+        assert_eq!(mgr.terminal_count(), 1);
         assert_eq!(mgr.active_terminal().unwrap().id, t2_id);
     }
 

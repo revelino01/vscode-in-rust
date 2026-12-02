@@ -2,6 +2,7 @@
 
 pub mod cli;
 pub mod crash_recovery;
+pub mod migration;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod multi_window;
@@ -678,6 +679,18 @@ impl RustCodeContext {
             "workbench.trust.revoke",
             json!({ "trustRevoke": true }),
         );
+        self.register_queue_command(
+            &mut store,
+            "workbench.action.importVSCodeSettings",
+            json!({ "importVSCode": true }),
+        );
+        for (cmd_id, payload) in [
+            ("editor.action.toggleWordWrap", json!({ "toggleWordWrap": true })),
+            ("editor.action.toggleMinimap", json!({ "toggleMinimap": true })),
+            ("workbench.action.closeAllEditors", json!({ "closeAllEditors": true })),
+        ] {
+            self.register_queue_command(&mut store, cmd_id, payload);
+        }
         for (cmd_id, payload) in [
             ("update.checkForUpdate", json!({ "updateCheck": true })),
             ("update.restartToUpdate", json!({ "updateRestart": true })),

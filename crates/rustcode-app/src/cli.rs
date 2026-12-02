@@ -48,6 +48,13 @@ pub struct CliOptions {
     pub remote: Option<String>,
     /// `--folder-uri <vscode-remote://...>`: remote folders to open.
     pub folder_uris: Vec<String>,
+    /// `--import-vscode`: import settings, keybindings, snippets, tasks and extensions from
+    /// VS Code and exit.
+    pub import_vscode: bool,
+    /// `--from <SOURCE>` for `--import-vscode` (`code`, `insiders`, `vscodium`, `portable`, or a path).
+    pub import_from: Option<String>,
+    /// `--dry-run` for `--import-vscode`: report without writing or installing anything.
+    pub dry_run: bool,
 }
 
 impl CliOptions {
@@ -129,7 +136,12 @@ Options:
       --disable-extensions    Disable loading and running extensions
       --remote <AUTHORITY>    Open PATHs on a remote (ssh-remote+HOST, dev-container+HEX,
                               attached-container+HEX, tcp+HOST:PORT, local-server)
-      --folder-uri <URI>      Open a vscode-remote:// folder URI"
+      --folder-uri <URI>      Open a vscode-remote:// folder URI
+      --import-vscode         Import settings, keybindings, snippets, tasks and extensions
+                              from VS Code, then exit
+      --from <SOURCE>         With --import-vscode: code, insiders, vscodium, portable, or a
+                              path to a VS Code User directory
+      --dry-run               With --import-vscode: show what would be imported"
 }
 
 /// Parse arguments from `std::env::args_os()` (skipping argv[0]).
@@ -172,6 +184,18 @@ where
             "-n" | "--new-window" => opts.new_window = true,
             "-r" | "--reuse-window" => opts.reuse_window = true,
             "--disable-extensions" => opts.disable_extensions = true,
+            "--import-vscode" => opts.import_vscode = true,
+            "--dry-run" => opts.dry_run = true,
+            "--from" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue(s.to_string()))?;
+                let val = val.to_string_lossy().into_owned();
+                if val.trim().is_empty() {
+                    return Err(CliError::EmptyValue(s.to_string()));
+                }
+                opts.import_from = Some(val);
+            }
             "-g" | "--goto" => {
                 let val = iter
                     .next()

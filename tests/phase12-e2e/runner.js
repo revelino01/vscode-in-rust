@@ -31,7 +31,7 @@ function parseArgs(argv) {
       opts.json = true;
     } else if (arg === '--tier') {
       if (i + 1 >= argv.length) {
-        throw new Error('--tier requires a value (1, 2, 3, or all)');
+        throw new Error('--tier requires a value (1, 2, 3, 4, or all)');
       }
       opts.tier = argv[++i];
     } else if (arg.startsWith('--tier=')) {
@@ -48,8 +48,8 @@ function parseArgs(argv) {
     }
   }
 
-  if (!['1', '2', '3', 'all'].includes(opts.tier)) {
-    throw new Error(`Invalid --tier value "${opts.tier}". Expected 1, 2, 3, or all.`);
+  if (!['1', '2', '3', '4', 'all'].includes(opts.tier)) {
+    throw new Error(`Invalid --tier value "${opts.tier}". Expected 1, 2, 3, 4, or all.`);
   }
 
   return opts;
@@ -220,7 +220,7 @@ function runSyntaxChecks(env, jsonMode) {
 }
 
 function runTiers(opts, env) {
-  const selectedTiers = opts.tier === 'all' ? [1, 2, 3] : [Number(opts.tier)];
+  const selectedTiers = opts.tier === 'all' ? [1, 2, 3, 4] : [Number(opts.tier)];
   const tierResults = [];
   let totalChecks = 0;
   let totalPassed = 0;
@@ -330,7 +330,7 @@ function printHelp() {
       'Usage: node tests/phase12-e2e/runner.js [options]',
       '',
       'Options:',
-      '  --tier <1|2|3|all>   Select E2E tier to run (default: all)',
+      '  --tier <1|2|3|4|all> Select E2E tier to run (default: all)',
       '  --syntax-check       Run node --check, cargo test --no-run, and cargo clippy',
       '  --filter <substr>    Forward test name filter to Rust and JS tests',
       '  --json               Output machine-readable JSON summary',

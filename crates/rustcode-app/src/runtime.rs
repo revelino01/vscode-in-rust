@@ -508,6 +508,15 @@ pub fn load_disk_resources_for_locale(
     load_extension_themes(&mut ctx.theme, &ctx.ext_loader);
     load_extension_phase10_contribs(ctx);
     load_extension_snippets(&mut ctx.snippets, &ctx.ext_loader);
+    // User snippets (`<user data>/snippets`, VS Code layout; filled by the VS Code import).
+    crate::migration::load_user_snippets(
+        &mut ctx.snippets,
+        &crate::migration::user_snippets_dir(app_paths),
+        &[
+            "plaintext", "rust", "javascript", "typescript", "python", "json", "markdown", "go", "c",
+            "cpp", "html", "css", "toml", "yaml",
+        ],
+    );
     load_extension_language_configs(&mut ctx.language_configs, &ctx.ext_loader);
     load_extension_menus(&mut ctx.context_menus, &ctx.ext_loader);
     discover_builtin_language_packs(ctx, locale);
@@ -954,6 +963,21 @@ pub fn bootstrap_app(
     runtime_loop
         .updater
         .set_updates_dir(app_paths.user_data_dir.join("updates"));
+    runtime_loop.app_paths = Some(app_paths.clone());
+    // First run: offer to import from VS Code when it is installed and RustCode has no settings.
+    if opts.gui && !app_paths.settings_file.exists() {
+        let installs = crate::migration::discover_installs(&crate::migration::HostEnv::from_process());
+        if let Some(install) = installs.first() {
+            window.view.notifications.push_builtin_info(
+                "builtin:importVSCode",
+                &format!(
+                    "Welcome to RustCode! Import your settings, keybindings and extensions from {}?",
+                    install.name
+                ),
+                &["Import", "Not Now"],
+            );
+        }
+    }
     runtime_loop.register_contributed_command_stubs(&mut window);
 
     if let Some(target) = crate::remote::remote_target(opts)? {
@@ -1007,6 +1031,10 @@ pub struct RuntimeLoop {
     last_known_trusted: Option<bool>,
     /// Signed delta auto-updater (`update.*` commands and timed checks).
     pub updater: crate::updater::UpdateController,
+    /// User data paths for the VS Code import (set by `bootstrap_app`).
+    pub app_paths: Option<AppPaths>,
+    /// Background Open VSX installs started by the VS Code import.
+    migration_installs: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<(String, String)>)>>,
 }
 
 /// A remote connect running in the background.
@@ -1075,6 +1103,8 @@ impl RuntimeLoop {
             deferred_trust_events: Vec::new(),
             last_known_trusted: None,
             updater: crate::updater::UpdateController::new(),
+            app_paths: None,
+            migration_installs: None,
         })
     }
 
@@ -1515,6 +1545,126 @@ impl RuntimeLoop {
 
         // 7. Auto-updater: commands, timed checks, finished checks
         self.process_updates(window);
+
+        // 8. VS Code import requests and background extension installs
+        self.process_migration(window);
+    }
+
+    /// Handle `workbench.action.importVSCodeSettings` and the steps chosen in its prompt.
+    fn process_migration(&mut self, window: &mut WorkbenchWindow) {
+        use crate::migration::{
+            discover_installs, flatten_setting_keys, import_from, HostEnv, ImportOptions,
+            ImportTarget,
+        };
+
+        if let Some(rx) = &self.migration_installs {
+            match rx.try_recv() {
+                Ok((installed, unavailable)) => {
+                    self.migration_installs = None;
+                    let mut message = format!(
+                        "Installed {} extension(s) from Open VSX. Reload the window to activate them.",
+                        installed.len()
+                    );
+                    if !unavailable.is_empty() {
+                        let ids: Vec<&str> = unavailable.iter().map(|(id, _)| id.as_str()).collect();
+                        message.push_str(&format!(" Not available on Open VSX: {}.", ids.join(", ")));
+                    }
+                    window
+                        .view
+                        .notifications
+                        .push_builtin_info("builtin:importVSCodeExtensions", &message, &[]);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.migration_installs = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let requests = std::mem::take(&mut window.pending_migration_requests);
+        if requests.is_empty() {
+            return;
+        }
+        let Some(app_paths) = self.app_paths.clone() else {
+            window.view.notifications.push_builtin_info(
+                "builtin:importVSCode",
+                "Importing from VS Code is not available in this session.",
+                &[],
+            );
+            return;
+        };
+        let installs = discover_installs(&HostEnv::from_process());
+        let Some(install) = installs.first().cloned() else {
+            window.view.notifications.push_builtin_info(
+                "builtin:importVSCode",
+                "No VS Code, VS Code Insiders or VSCodium settings were found on this machine.",
+                &[],
+            );
+            return;
+        };
+        for request in requests {
+            let options = match request.as_str() {
+                "prompt" => {
+                    window.view.notifications.push_builtin_modal(
+                        "builtin:importVSCodePrompt",
+                        rustcode_ext_host::window::NotificationSeverity::Info,
+                        &format!("Import your settings from {}?", install.name),
+                        Some(&format!(
+                            "Settings, keybindings, user snippets and tasks from {} are merged into RustCode (existing files are backed up). \"Import Everything\" also installs your extensions from Open VSX.",
+                            install.user_dir.display()
+                        )),
+                        &["Import Everything", "Settings and Keybindings Only", "Preview"],
+                    );
+                    continue;
+                }
+                "importAll" => ImportOptions::default(),
+                "importSettings" => ImportOptions {
+                    snippets: false,
+                    tasks: false,
+                    extensions: false,
+                    ..ImportOptions::default()
+                },
+                "dryRun" => ImportOptions {
+                    dry_run: true,
+                    ..ImportOptions::default()
+                },
+                _ => continue,
+            };
+            let target = ImportTarget::from_app_paths(&app_paths);
+            let known = flatten_setting_keys(
+                &rustcode_platform::configuration::ConfigurationService::new().get_all(),
+            );
+            let report = import_from(&install, &target, options, &known);
+            if !options.dry_run {
+                let _ = window.config.load_user_settings_from_disk(&target.settings_file);
+                let _ = window
+                    .keybindings
+                    .load_user_keybindings_from_disk(&target.keybindings_file);
+                window.sync_configuration();
+            }
+            window.view.notifications.push_builtin_info(
+                "builtin:importVSCodeResult",
+                &report.summary(),
+                &[],
+            );
+            if options.extensions && !options.dry_run && !report.extensions.is_empty() && self.migration_installs.is_none() {
+                let extensions = report.extensions.clone();
+                let extensions_dir = app_paths.extensions_dir.clone();
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                        return;
+                    };
+                    let client = Arc::new(rustcode_ext_host::marketplace::MarketplaceClient::new(
+                        "https://open-vsx.org/api",
+                        Arc::new(rustcode_ext_host::marketplace::CurlHttpTransport::new()),
+                    ));
+                    let installer =
+                        rustcode_ext_host::marketplace::ExtensionInstaller::new(client, &extensions_dir);
+                    let result = runtime.block_on(crate::migration::install_extensions(&installer, &extensions));
+                    let _ = tx.send(result);
+                });
+                self.migration_installs = Some(rx);
+            }
+        }
     }
 
     fn update_settings(

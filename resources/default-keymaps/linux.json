@@ -219,5 +219,13 @@
   {
     "key": "alt+f1",
     "command": "editor.action.accessibilityHelp"
+  },
+  {
+    "key": "alt+z",
+    "command": "editor.action.toggleWordWrap"
+  },
+  {
+    "key": "ctrl+k ctrl+w",
+    "command": "workbench.action.closeAllEditors"
   }
 ]

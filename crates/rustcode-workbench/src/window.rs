@@ -253,6 +253,9 @@ pub struct WorkbenchWindow {
     pub pending_ext_host_restart_request: bool,
     /// `update.*` commands for the app-level updater (drained by `RuntimeLoop`).
     pub pending_update_requests: Vec<String>,
+    /// VS Code import steps (`prompt`, `importAll`, `importSettings`, `dryRun`), drained by
+    /// `RuntimeLoop`.
+    pub pending_migration_requests: Vec<String>,
     pub trust_service: WorkspaceTrustService,
     pub remote_trust_uris: Vec<String>,
     pending_trust_action: Option<PendingTrustAction>,
@@ -404,6 +407,7 @@ impl WorkbenchWindow {
             pending_window_close_request: false,
             pending_ext_host_restart_request: false,
             pending_update_requests: Vec::new(),
+            pending_migration_requests: Vec::new(),
             trust_service: WorkspaceTrustService::assume_trusted(),
             remote_trust_uris: Vec::new(),
             pending_trust_action: None,
@@ -657,6 +661,22 @@ impl WorkbenchWindow {
                     if let Some(report_path) = self.last_crash_report_path.clone() {
                         self.open_path(&report_path, false);
                     }
+                }
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == "builtin:importVSCode" || id == "builtin:importVSCodePrompt" => {
+                self.view.notifications.dismiss_local(id);
+                let step = match action_title.as_str() {
+                    "Import" => Some("prompt"),
+                    "Import Everything" => Some("importAll"),
+                    "Settings and Keybindings Only" => Some("importSettings"),
+                    "Preview" => Some("dryRun"),
+                    _ => None,
+                };
+                if let Some(step) = step {
+                    self.pending_migration_requests.push(step.to_string());
                 }
             }
             NotificationUiAction::SelectAction {
@@ -6333,6 +6353,52 @@ impl WorkbenchWindow {
             "workbench.trust.grant" => {
                 let _ = self.grant_workspace_trust();
             }
+            "workbench.action.importVSCodeSettings" => {
+                self.pending_migration_requests.push("prompt".to_string());
+            }
+            "editor.action.toggleWordWrap" => {
+                let wrapped = self
+                    .config
+                    .get::<String>("editor.wordWrap")
+                    .is_some_and(|mode| mode != "off");
+                let next = if wrapped { "off" } else { "on" };
+                let _ = self.config.update(
+                    "editor.wordWrap",
+                    serde_json::json!(next),
+                    rustcode_platform::configuration::ConfigurationTarget::User,
+                );
+                self.sync_configuration();
+            }
+            "editor.action.toggleMinimap" => {
+                let enabled = self
+                    .config
+                    .get::<bool>("editor.minimap.enabled")
+                    .unwrap_or(true);
+                let _ = self.config.update(
+                    "editor.minimap.enabled",
+                    serde_json::json!(!enabled),
+                    rustcode_platform::configuration::ConfigurationTarget::User,
+                );
+                self.sync_configuration();
+            }
+            "workbench.action.closeAllEditors" => {
+                // Close group by group with the same bookkeeping as "Close All Editors in Group".
+                let max_rounds = self.view.editor_area.group_count().max(1) * 2;
+                for _ in 0..max_rounds {
+                    let Some(idx) = self
+                        .view
+                        .editor_area
+                        .model
+                        .groups
+                        .iter()
+                        .position(|g| !g.tabs.is_empty())
+                    else {
+                        break;
+                    };
+                    self.view.editor_area.model.focus_group_index(idx);
+                    self.handle_builtin_command_effects("workbench.action.closeEditorsInGroup");
+                }
+            }
             "update.checkForUpdate" | "update.restartToUpdate" | "update.showReleaseNotes" => {
                 self.pending_update_requests.push(command_id.to_string());
             }
@@ -6979,6 +7045,12 @@ impl WorkbenchWindow {
             "workbench.trust.grant" => "Workspaces: Trust Workspace".to_string(),
             "workbench.trust.revoke" => "Workspaces: Revoke Workspace Trust".to_string(),
             "update.checkForUpdate" => "Check for Updates...".to_string(),
+            "workbench.action.importVSCodeSettings" => {
+                "Preferences: Import Settings from VS Code...".to_string()
+            }
+            "editor.action.toggleWordWrap" => "View: Toggle Word Wrap".to_string(),
+            "editor.action.toggleMinimap" => "View: Toggle Minimap".to_string(),
+            "workbench.action.closeAllEditors" => "View: Close All Editors".to_string(),
             "update.restartToUpdate" => "Restart to Update".to_string(),
             "update.showReleaseNotes" => "Show Release Notes".to_string(),
             id if crate::remote::remote_command_title(id).is_some() => {
@@ -8791,6 +8863,34 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyCode, KeyEvent, MockRenderSurface};
+
+    #[test]
+    fn test_toggle_word_wrap_minimap_and_close_all_editors() {
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///a.rs", "a.rs", "fn a() {}\n", false);
+        window.open_file("file:///b.rs", "b.rs", "fn b() {}\n", false);
+        window.handle_builtin_command_effects("workbench.action.splitEditor");
+        assert!(window.view.editor_area.tab_count() >= 2);
+
+        let before_wrap = window.config.get::<String>("editor.wordWrap");
+        window.handle_builtin_command_effects("editor.action.toggleWordWrap");
+        let after_wrap = window.config.get::<String>("editor.wordWrap");
+        assert_ne!(before_wrap, after_wrap);
+        window.handle_builtin_command_effects("editor.action.toggleWordWrap");
+        assert_eq!(window.config.get::<String>("editor.wordWrap").as_deref(), Some("off"));
+
+        let minimap = window.config.get::<bool>("editor.minimap.enabled").unwrap_or(true);
+        window.handle_builtin_command_effects("editor.action.toggleMinimap");
+        assert_eq!(window.config.get::<bool>("editor.minimap.enabled"), Some(!minimap));
+
+        window.handle_builtin_command_effects("workbench.action.closeAllEditors");
+        assert_eq!(window.view.editor_area.tab_count(), 0);
+        assert_eq!(window.live_editor_count(), 0);
+        assert_eq!(
+            WorkbenchWindow::format_command_palette_label("workbench.action.closeAllEditors"),
+            "View: Close All Editors"
+        );
+    }
 
     #[test]
     fn test_window_observability_counts_return_to_baseline() {

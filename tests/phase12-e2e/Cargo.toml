@@ -1,0 +1,28 @@
+[workspace]
+
+[package]
+name = "phase12-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+rustcode-app = { path = "../../crates/rustcode-app" }
+rustcode-workbench = { path = "../../crates/rustcode-workbench" }
+rustcode-editor = { path = "../../crates/rustcode-editor" }
+rustcode-ext-host = { path = "../../crates/rustcode-ext-host" }
+rustcode-platform = { path = "../../crates/rustcode-platform" }
+rustcode-remote = { path = "../../crates/rustcode-remote" }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.6.1", default-features = false, features = ["deflate"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.dev.build-override]
+debug = false

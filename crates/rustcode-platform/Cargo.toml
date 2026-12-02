@@ -38,6 +38,8 @@ rfd = { version = "0.15", optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_UI_Accessibility",
@@ -46,6 +48,9 @@ windows-sys = { version = "0.61", features = [
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
 
 
 

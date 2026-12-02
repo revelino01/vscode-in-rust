@@ -181,9 +181,11 @@ const _configCache = {
 };
 
 let _workspaceFolders = [];
+let _isWorkspaceTrusted = true;
 const _openDocuments = new Map();
 
 const _onDidChangeWorkspaceFolders = new EventEmitter();
+const _onDidGrantWorkspaceTrust = new EventEmitter();
 const _onDidChangeConfiguration = new EventEmitter();
 const _onDidOpenTextDocument = new EventEmitter();
 const _onDidChangeTextDocument = new EventEmitter();
@@ -736,6 +738,10 @@ const workspace = {
     return _workspaceFolders.slice();
   },
 
+  get isTrusted() {
+    return _isWorkspaceTrusted;
+  },
+
   get name() {
     return _workspaceFolders.length > 0 ? _workspaceFolders[0].name : undefined;
   },
@@ -935,6 +941,7 @@ const workspace = {
 
   // Events
   onDidChangeWorkspaceFolders: _onDidChangeWorkspaceFolders.event,
+  onDidGrantWorkspaceTrust: _onDidGrantWorkspaceTrust.event,
   onDidChangeConfiguration: _onDidChangeConfiguration.event,
   onDidOpenTextDocument: _onDidOpenTextDocument.event,
   onDidCloseTextDocument: _onDidCloseTextDocument.event,
@@ -1021,6 +1028,28 @@ rpc.createEvent('workspace.onDidChangeWorkspaceFolders')((payload) => {
   const diff = applyWorkspaceFoldersList(list);
   if (diff.added.length > 0 || diff.removed.length > 0) {
     _onDidChangeWorkspaceFolders.fire(diff);
+  }
+});
+
+rpc.createEvent('workspace.onDidChangeTrust')((payload) => {
+  const next = payload && typeof payload === 'object' && typeof payload.isTrusted === 'boolean'
+    ? payload.isTrusted
+    : Boolean(payload);
+  const prev = _isWorkspaceTrusted;
+  _isWorkspaceTrusted = next;
+  if (!prev && next) {
+    _onDidGrantWorkspaceTrust.fire();
+  }
+});
+
+rpc.createEvent('workspace.onDidGrantWorkspaceTrust')((payload) => {
+  const next = payload && typeof payload === 'object' && typeof payload.isTrusted === 'boolean'
+    ? payload.isTrusted
+    : true;
+  const prev = _isWorkspaceTrusted;
+  _isWorkspaceTrusted = next;
+  if (!prev && next) {
+    _onDidGrantWorkspaceTrust.fire();
   }
 });
 
@@ -1152,10 +1181,20 @@ if (rpc.hasSyncTransport()) {
       upsertDocumentProxy(d);
     }
   }
+  const initialTrusted = rpc.callSync('workspace.isTrusted');
+  if (typeof initialTrusted === 'boolean') {
+    _isWorkspaceTrusted = initialTrusted;
+  }
 }
 
 if (typeof rpc.registerInitHook === 'function') {
   rpc.registerInitHook(async () => {
+    try {
+      const trusted = await rpc.call('workspace.isTrusted');
+      if (typeof trusted === 'boolean') {
+        _isWorkspaceTrusted = trusted;
+      }
+    } catch (_) {}
     try {
       const folders = await rpc.call('workspace.getWorkspaceFolders');
       if (Array.isArray(folders) && _workspaceFolders.length === 0) {

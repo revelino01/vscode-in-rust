@@ -15,6 +15,7 @@ fn build_task_runs_depends_on_and_feeds_problems_panel() {
     let (ctx, mut window, _rt) = headless_window();
     let ws = TempWorkspace::new("p11_tasks_window");
     window.open_workspace(ws.path());
+    window.grant_workspace_trust().unwrap();
     let tasks = serde_json::json!({
         "version": "2.0.0",
         "tasks": [

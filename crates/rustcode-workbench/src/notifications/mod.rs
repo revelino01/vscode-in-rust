@@ -99,14 +99,48 @@ impl NotificationsOverlay {
     }
 
     pub fn push_builtin_info(&self, id: &str, message: &str, actions: &[&str]) {
+        self.push_builtin_notification(id, NotificationSeverity::Info, message, None, false, actions);
+    }
+
+    pub fn push_builtin_toast(
+        &self,
+        id: &str,
+        severity: NotificationSeverity,
+        message: &str,
+        detail: Option<&str>,
+        actions: &[&str],
+    ) {
+        self.push_builtin_notification(id, severity, message, detail, false, actions);
+    }
+
+    pub fn push_builtin_modal(
+        &self,
+        id: &str,
+        severity: NotificationSeverity,
+        message: &str,
+        detail: Option<&str>,
+        actions: &[&str],
+    ) {
+        self.push_builtin_notification(id, severity, message, detail, true, actions);
+    }
+
+    fn push_builtin_notification(
+        &self,
+        id: &str,
+        severity: NotificationSeverity,
+        message: &str,
+        detail: Option<&str>,
+        modal: bool,
+        actions: &[&str],
+    ) {
         let mut guard = self.notifications.write();
         guard.retain(|n| n.id != id);
         guard.push(ExtNotificationState {
             id: id.to_string(),
-            severity: NotificationSeverity::Info,
+            severity,
             message: message.to_string(),
-            detail: None,
-            modal: false,
+            detail: detail.map(str::to_string),
+            modal,
             items: actions
                 .iter()
                 .map(|t| rustcode_ext_host::window::NotificationActionItem {

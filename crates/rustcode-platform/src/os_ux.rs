@@ -94,6 +94,18 @@ impl AppPaths {
         self.user_data_dir.join("secrets")
     }
 
+    pub fn trusted_folders_file(&self) -> PathBuf {
+        self.user_data_dir.join("trusted-folders.json")
+    }
+
+    pub fn backups_dir(&self) -> PathBuf {
+        self.user_data_dir.join("Backups")
+    }
+
+    pub fn crashes_dir(&self) -> PathBuf {
+        self.user_data_dir.join("crashes")
+    }
+
     pub fn argv_file(&self) -> PathBuf {
         self.user_data_dir.join("argv.json")
     }
@@ -458,9 +470,261 @@ fn encode_secret_filename(account: &str) -> String {
     out
 }
 
-/// Desktop secret storage backend backed by OS user secret directories (with Windows DPAPI
-/// when enabled via `use_native_os_keyring`, falling back deterministically to mode-0600 files
-/// inside `AppPaths::secrets_dir()` when a headless environment lacks a keyring daemon).
+const SECRET_ENVELOPE_DPAPI_PREFIX: &str = "RCSEC1:";
+const SECRET_ENVELOPE_OBFUSCATED_PREFIX: &str = "RCSEC0:";
+const RCSEC0_MASK: &[u8] = b"RustCode-RCSEC0-Obfuscation-v1!";
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = chunk.get(1).copied().unwrap_or(0);
+        let b2 = chunk.get(2).copied().unwrap_or(0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn decode_base64_char(b: u8) -> Result<u8, String> {
+    match b {
+        b'A'..=b'Z' => Ok(b - b'A'),
+        b'a'..=b'z' => Ok(b - b'a' + 26),
+        b'0'..=b'9' => Ok(b - b'0' + 52),
+        b'+' => Ok(62),
+        b'/' => Ok(63),
+        _ => Err(format!("Invalid base64 character '{}'", b as char)),
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if filtered.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
+    let total_chunks = filtered.len() / 4;
+    for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
+        let is_last = idx + 1 == total_chunks;
+        if chunk[0] == b'=' || chunk[1] == b'=' {
+            return Err("Invalid base64 padding".to_string());
+        }
+        let v0 = decode_base64_char(chunk[0])?;
+        let v1 = decode_base64_char(chunk[1])?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if chunk[2] == b'=' {
+            if chunk[3] != b'=' || !is_last {
+                return Err("Invalid base64 padding".to_string());
+            }
+            continue;
+        }
+        let v2 = decode_base64_char(chunk[2])?;
+        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+        if chunk[3] == b'=' {
+            if !is_last {
+                return Err("Invalid base64 padding".to_string());
+            }
+            continue;
+        }
+        let v3 = decode_base64_char(chunk[3])?;
+        out.push(((v2 & 0x03) << 6) | v3);
+    }
+    Ok(out)
+}
+
+fn xor_rcsec0(bytes: &[u8]) -> Vec<u8> {
+    bytes
+        .iter()
+        .enumerate()
+        .map(|(i, b)| b ^ RCSEC0_MASK[i % RCSEC0_MASK.len()])
+        .collect()
+}
+
+/// Encode a secret into an obfuscated `RCSEC0:` envelope (NOT cryptographic encryption;
+/// protected only by Unix 0600 file permissions when no OS keyring daemon is available).
+#[cfg(any(not(windows), test))]
+fn encode_rcsec0_envelope(value: &str) -> String {
+    let obfuscated = xor_rcsec0(value.as_bytes());
+    format!(
+        "{}{}",
+        SECRET_ENVELOPE_OBFUSCATED_PREFIX,
+        encode_base64(&obfuscated)
+    )
+}
+
+fn decode_rcsec0_envelope(payload_b64: &str) -> Result<String, String> {
+    let obfuscated = decode_base64(payload_b64)?;
+    let raw = xor_rcsec0(&obfuscated);
+    String::from_utf8(raw).map_err(|e| format!("Decoded RCSEC0 secret is not UTF-8: {}", e))
+}
+
+#[cfg(windows)]
+fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(plaintext.len())
+            .map_err(|_| "Secret exceeds maximum DPAPI payload size".to_string())?,
+        pbData: if plaintext.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            plaintext.as_ptr().cast_mut()
+        },
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    // SAFETY: `data_in` references `plaintext` (or null with cbData == 0) for the call;
+    // DPAPI allocates `data_out.pbData`, which we copy out and free via `LocalFree`.
+    let ok = unsafe {
+        CryptProtectData(
+            &data_in,
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err("Windows DPAPI CryptProtectData failed".to_string());
+    }
+    if data_out.pbData.is_null() {
+        return Ok(Vec::new());
+    }
+    let len = data_out.cbData as usize;
+    // SAFETY: `CryptProtectData` succeeded and returned `cbData` bytes at `pbData`.
+    let out = if len > 0 {
+        unsafe { std::slice::from_raw_parts(data_out.pbData, len) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    // SAFETY: Buffer was allocated by `CryptProtectData` and must be freed with `LocalFree`.
+    let _ = unsafe { LocalFree(data_out.pbData.cast()) };
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn dpapi_decrypt(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Cryptography::{
+        CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    };
+
+    let data_in = CRYPT_INTEGER_BLOB {
+        cbData: u32::try_from(ciphertext.len())
+            .map_err(|_| "Encrypted secret exceeds maximum DPAPI payload size".to_string())?,
+        pbData: if ciphertext.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            ciphertext.as_ptr().cast_mut()
+        },
+    };
+    let mut data_out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    // SAFETY: `data_in` references `ciphertext` (or null with cbData == 0) for the call;
+    // DPAPI allocates `data_out.pbData`, which we copy out and free via `LocalFree`.
+    let ok = unsafe {
+        CryptUnprotectData(
+            &data_in,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            CRYPTPROTECT_UI_FORBIDDEN,
+            &mut data_out,
+        )
+    };
+    if ok == 0 {
+        return Err("Windows DPAPI CryptUnprotectData failed".to_string());
+    }
+    if data_out.pbData.is_null() {
+        return Ok(Vec::new());
+    }
+    let len = data_out.cbData as usize;
+    // SAFETY: `CryptUnprotectData` succeeded and returned `cbData` bytes at `pbData`.
+    let out = if len > 0 {
+        unsafe { std::slice::from_raw_parts(data_out.pbData, len) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    // SAFETY: Buffer was allocated by `CryptUnprotectData` and must be freed with `LocalFree`.
+    let _ = unsafe { LocalFree(data_out.pbData.cast()) };
+    Ok(out)
+}
+
+#[cfg(windows)]
+fn encode_file_secret_envelope(value: &str) -> Result<String, String> {
+    let encrypted = dpapi_encrypt(value.as_bytes())?;
+    Ok(format!(
+        "{}{}",
+        SECRET_ENVELOPE_DPAPI_PREFIX,
+        encode_base64(&encrypted)
+    ))
+}
+
+#[cfg(not(windows))]
+fn encode_file_secret_envelope(value: &str) -> Result<String, String> {
+    Ok(encode_rcsec0_envelope(value))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DecodedSecretFile {
+    Envelope(String),
+    LegacyPlaintext(String),
+}
+
+fn decode_file_secret_envelope(raw: &str) -> Result<DecodedSecretFile, String> {
+    let trimmed = raw.trim_end_matches(&['\r', '\n'][..]);
+    if let Some(payload) = trimmed.strip_prefix(SECRET_ENVELOPE_DPAPI_PREFIX) {
+        #[cfg(windows)]
+        {
+            let encrypted = decode_base64(payload)?;
+            let plain_bytes = dpapi_decrypt(&encrypted)?;
+            let plain = String::from_utf8(plain_bytes)
+                .map_err(|e| format!("Decrypted DPAPI secret is not UTF-8: {}", e))?;
+            return Ok(DecodedSecretFile::Envelope(plain));
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = payload;
+            return Err("Secret uses Windows DPAPI envelope (RCSEC1) and cannot be decrypted on this platform".to_string());
+        }
+    }
+    if let Some(payload) = trimmed.strip_prefix(SECRET_ENVELOPE_OBFUSCATED_PREFIX) {
+        return decode_rcsec0_envelope(payload).map(DecodedSecretFile::Envelope);
+    }
+    Ok(DecodedSecretFile::LegacyPlaintext(raw.to_string()))
+}
+
+/// Desktop secret storage backend backed by the OS keyring (`secret-tool` on Linux,
+/// `/usr/bin/security` Keychain on macOS, DPAPI on Windows) with versioned file fallback
+/// inside `AppPaths::secrets_dir()`:
+/// - Windows: `RCSEC1:<base64>` encrypted via user-scoped DPAPI (`CryptProtectData`).
+/// - Unix fallback (when headless / no keyring daemon): mode `0600` file using `RCSEC0:<base64>`
+///   (obfuscated, explicitly not cryptographically encrypted).
+/// - Legacy plaintext `.sec` files are transparently migrated on read.
 #[derive(Debug, Clone)]
 pub struct OsKeyringSecretStorageBackend {
     service_name: String,
@@ -479,7 +743,9 @@ impl OsKeyringSecretStorageBackend {
         }
     }
 
-    /// Create a strictly file-vault-backed secret store without shelling out to OS helpers.
+    /// Create a strictly file-vault-backed secret store without shelling out to OS helpers
+    /// (`secret-tool` / `security`). Still uses Windows DPAPI (`RCSEC1`) on Windows and
+    /// `RCSEC0` (mode 0600) on Unix so secrets are never written in plaintext.
     pub fn file_backed_only(service_name: impl Into<String>, secrets_dir: impl AsRef<Path>) -> Self {
         Self {
             service_name: service_name.into(),
@@ -501,6 +767,18 @@ impl OsKeyringSecretStorageBackend {
         self.secrets_dir.join(encode_secret_filename(account))
     }
 
+    fn write_fallback_file(&self, path: &Path, value: &str) -> Result<(), String> {
+        let encoded = encode_file_secret_envelope(value)?;
+        std::fs::create_dir_all(&self.secrets_dir).map_err(|e| e.to_string())?;
+        std::fs::write(path, encoded.as_bytes()).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(())
+    }
+
     #[cfg(target_os = "linux")]
     fn try_native_get(&self, account: &str) -> Option<String> {
         if !self.use_native_keyring {
@@ -517,8 +795,37 @@ impl OsKeyringSecretStorageBackend {
         }
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn try_native_get(&self, account: &str) -> Option<String> {
+        if !self.use_native_keyring {
+            return None;
+        }
+        let out = std::process::Command::new("/usr/bin/security")
+            .args([
+                "find-generic-password",
+                "-s",
+                &self.service_name,
+                "-a",
+                account,
+                "-w",
+            ])
+            .output()
+            .ok()?;
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let stripped = text
+                .strip_suffix("\r\n")
+                .or_else(|| text.strip_suffix('\n'))
+                .unwrap_or(&text);
+            Some(stripped.to_string())
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn try_native_get(&self, _account: &str) -> Option<String> {
+        let _ = self.use_native_keyring;
         None
     }
 
@@ -551,7 +858,33 @@ impl OsKeyringSecretStorageBackend {
         child.wait().map(|s| s.success()).unwrap_or(false)
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn try_native_set(&self, account: &str, value: &str) -> bool {
+        if !self.use_native_keyring || value.contains('\0') {
+            return false;
+        }
+        // Trade-off: `/usr/bin/security add-generic-password -w <secret>` exposes `<secret>` in
+        // argv while the short-lived child process runs (matching VS Code's keytar fallback);
+        // values containing NUL bytes cannot pass via argv and fall back to the RCSEC0 file store.
+        std::process::Command::new("/usr/bin/security")
+            .args([
+                "add-generic-password",
+                "-U",
+                "-s",
+                &self.service_name,
+                "-a",
+                account,
+                "-w",
+                value,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn try_native_set(&self, _account: &str, _value: &str) -> bool {
         let _ = self.use_native_keyring;
         false
@@ -567,7 +900,17 @@ impl OsKeyringSecretStorageBackend {
             .output();
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    fn try_native_delete(&self, account: &str) {
+        if !self.use_native_keyring {
+            return;
+        }
+        let _ = std::process::Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-s", &self.service_name, "-a", account])
+            .output();
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     fn try_native_delete(&self, _account: &str) {}
 }
 
@@ -583,12 +926,22 @@ impl SecretStorageBackend for OsKeyringSecretStorageBackend {
         }
         let path = self.secret_file_path(account);
         match std::fs::read_to_string(&path) {
-            Ok(content) => {
-                self.cache
-                    .write()
-                    .insert(account.to_string(), content.clone());
-                Ok(Some(content))
-            }
+            Ok(raw) => match decode_file_secret_envelope(&raw)? {
+                DecodedSecretFile::Envelope(val) => {
+                    self.cache.write().insert(account.to_string(), val.clone());
+                    Ok(Some(val))
+                }
+                DecodedSecretFile::LegacyPlaintext(val) => {
+                    // Transparently migrate legacy plaintext `.sec` files on read.
+                    if self.try_native_set(account, &val) {
+                        let _ = std::fs::remove_file(&path);
+                    } else {
+                        let _ = self.write_fallback_file(&path, &val);
+                    }
+                    self.cache.write().insert(account.to_string(), val.clone());
+                    Ok(Some(val))
+                }
+            },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(format!("Failed to read secret file '{}': {}", path.display(), err)),
         }
@@ -599,17 +952,13 @@ impl SecretStorageBackend for OsKeyringSecretStorageBackend {
         self.cache
             .write()
             .insert(account.to_string(), value.to_string());
-        let _ = self.try_native_set(account, value);
-
-        std::fs::create_dir_all(&self.secrets_dir).map_err(|e| e.to_string())?;
         let path = self.secret_file_path(account);
-        std::fs::write(&path, value).map_err(|e| e.to_string())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if self.try_native_set(account, value) {
+            // Do not keep a duplicate file copy on disk when the OS keyring accepted it.
+            let _ = std::fs::remove_file(&path);
+            return Ok(());
         }
-        Ok(())
+        self.write_fallback_file(&path, value)
     }
 
     fn delete_secret(&self, account: &str) -> Result<(), String> {
@@ -743,6 +1092,15 @@ mod tests {
         os_vault
             .set_secret("github.copilot/token:user/../../../escape", "tok_xyz")
             .unwrap();
+        let secret_file = app_paths
+            .secrets_dir()
+            .join(encode_secret_filename("github.copilot/token:user/../../../escape"));
+        let on_disk = std::fs::read_to_string(&secret_file).unwrap();
+        assert!(!on_disk.contains("tok_xyz"), "secret must never be stored in plaintext");
+        #[cfg(windows)]
+        assert!(on_disk.starts_with(SECRET_ENVELOPE_DPAPI_PREFIX));
+        #[cfg(not(windows))]
+        assert!(on_disk.starts_with(SECRET_ENVELOPE_OBFUSCATED_PREFIX));
         let reloaded =
             OsKeyringSecretStorageBackend::file_backed_only("rustcode", app_paths.secrets_dir());
         assert_eq!(
@@ -761,5 +1119,61 @@ mod tests {
             .is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_secret_envelope_format_and_legacy_migration() {
+        let env = encode_rcsec0_envelope("token-alpha\nwith-utf8-✓");
+        assert!(env.starts_with(SECRET_ENVELOPE_OBFUSCATED_PREFIX));
+        assert!(!env.contains("token-alpha"));
+        assert_eq!(
+            decode_file_secret_envelope(&env).unwrap(),
+            DecodedSecretFile::Envelope("token-alpha\nwith-utf8-✓".to_string())
+        );
+        assert!(decode_base64("not!valid").is_err());
+
+        // Legacy plaintext migration on read
+        let dir =
+            std::env::temp_dir().join(format!("rustcode_sec_mig_{}", uuid::Uuid::new_v4()));
+        let app_paths = AppPaths::for_user_data_dir(&dir);
+        std::fs::create_dir_all(app_paths.secrets_dir()).unwrap();
+        let legacy_file = app_paths
+            .secrets_dir()
+            .join(encode_secret_filename("legacy.account"));
+        std::fs::write(&legacy_file, "plaintext-legacy-secret").unwrap();
+
+        let store =
+            OsKeyringSecretStorageBackend::file_backed_only("rustcode", app_paths.secrets_dir());
+        let read = store.get_secret("legacy.account").unwrap();
+        assert_eq!(read.as_deref(), Some("plaintext-legacy-secret"));
+
+        let migrated_disk = std::fs::read_to_string(&legacy_file).unwrap();
+        assert!(!migrated_disk.contains("plaintext-legacy-secret"));
+        #[cfg(windows)]
+        assert!(migrated_disk.starts_with(SECRET_ENVELOPE_DPAPI_PREFIX));
+        #[cfg(not(windows))]
+        assert!(migrated_disk.starts_with(SECRET_ENVELOPE_OBFUSCATED_PREFIX));
+
+        let store2 =
+            OsKeyringSecretStorageBackend::file_backed_only("rustcode", app_paths.secrets_dir());
+        assert_eq!(
+            store2.get_secret("legacy.account").unwrap().as_deref(),
+            Some("plaintext-legacy-secret")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_dpapi_secret_round_trip() {
+        let encrypted = dpapi_encrypt(b"super-secret-dpapi-payload-123").unwrap();
+        assert_ne!(encrypted.as_slice(), b"super-secret-dpapi-payload-123");
+        let decrypted = dpapi_decrypt(&encrypted).unwrap();
+        assert_eq!(decrypted, b"super-secret-dpapi-payload-123");
+
+        let empty_enc = dpapi_encrypt(b"").unwrap();
+        assert_eq!(dpapi_decrypt(&empty_enc).unwrap(), b"");
+
+        assert!(dpapi_decrypt(b"corrupt-dpapi-blob").is_err());
     }
 }

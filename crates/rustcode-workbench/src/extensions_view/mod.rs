@@ -12,7 +12,7 @@ pub use detail::{
 };
 
 use parking_lot::RwLock;
-use rustcode_ext_host::manifest::LoadedExtension;
+use rustcode_ext_host::manifest::{ExtensionLoader, ExtensionSnapshot, LoadedExtension};
 use rustcode_ext_host::marketplace::{
     curated_catalog, search_curated_catalog, ExtensionInstaller, ExtensionMetadata,
     ExtensionUpdateAvailable, MarketplaceClient, MarketplaceError, SearchResponse,
@@ -163,6 +163,7 @@ pub struct ExtensionsSidebarView {
     pub recommended_extensions: Vec<String>,
     pub available_updates: HashMap<String, String>,
     pub pre_release_ids: HashSet<String>,
+    pub trust_disabled_ids: HashSet<String>,
     pub selected_id: Option<String>,
     pub status_message: Option<String>,
     pub is_loading: bool,
@@ -204,6 +205,7 @@ impl ExtensionsSidebarView {
             recommended_extensions: Vec::new(),
             available_updates: HashMap::new(),
             pre_release_ids: HashSet::new(),
+            trust_disabled_ids: HashSet::new(),
             selected_id: None,
             status_message: None,
             is_loading: false,
@@ -258,6 +260,51 @@ impl ExtensionsSidebarView {
             self.pre_release_ids.insert(key);
         } else {
             self.pre_release_ids.remove(&key);
+        }
+    }
+
+    pub fn is_extension_disabled_by_trust(&self, id: &str) -> bool {
+        self.trust_disabled_ids.contains(&id.trim().to_ascii_lowercase())
+    }
+
+    pub fn sync_trust_disabled_from_loader(&mut self, is_trusted: bool, loader: &ExtensionLoader) {
+        self.trust_disabled_ids.clear();
+        if is_trusted {
+            return;
+        }
+        for ext in loader.loaded_extensions() {
+            if !ext.is_supported_in_untrusted_workspace() {
+                self.trust_disabled_ids.insert(ext.id().to_ascii_lowercase());
+            }
+        }
+    }
+
+    pub fn sync_trust_disabled_from_snapshots(&mut self, is_trusted: bool, snapshots: &[ExtensionSnapshot]) {
+        self.trust_disabled_ids.clear();
+        if is_trusted {
+            return;
+        }
+        for snap in snapshots {
+            let cap = snap
+                .package_json
+                .get("capabilities")
+                .and_then(|c| c.get("untrustedWorkspaces"))
+                .and_then(|u| u.get("supported"));
+            let supported = match cap {
+                Some(serde_json::Value::Bool(true)) => true,
+                Some(serde_json::Value::Bool(false)) => false,
+                Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("limited") => true,
+                Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+                Some(serde_json::Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+                _ => snap
+                    .package_json
+                    .get("main")
+                    .and_then(|m| m.as_str())
+                    .is_none_or(|s| s.trim().is_empty()),
+            };
+            if !supported {
+                self.trust_disabled_ids.insert(snap.id.to_ascii_lowercase());
+            }
         }
     }
 
@@ -1105,6 +1152,8 @@ impl View for ExtensionsSidebarView {
                         );
 
                         // Line 1: Display Name + Version + Disabled tag
+                        let disabled_by_trust = self.is_extension_disabled_by_trust(&item.id);
+                        let is_effectively_enabled = item.enabled && !disabled_by_trust;
                         let title_avail = (bounds.width() - 90.0).max(40.0);
                         let title_text =
                             truncate_text_to_width(&item.display_name, title_avail, font, 0.9);
@@ -1113,7 +1162,7 @@ impl View for ExtensionsSidebarView {
                                 title_text,
                                 Point::new(bounds.min_x() + 10.0, y + 4.0),
                                 Rect::from_xywh(bounds.min_x() + 10.0, y + 4.0, title_avail, font.line_height),
-                                if item.enabled {
+                                if is_effectively_enabled {
                                     theme.sidebar_fg
                                 } else {
                                     theme.tab_inactive_fg
@@ -1123,12 +1172,14 @@ impl View for ExtensionsSidebarView {
                             .with_style(true, false, false),
                         );
 
-                        let ver_label = if item.enabled {
+                        let ver_label = if disabled_by_trust {
+                            format!("v{} (Disabled in Restricted Mode)", item.version)
+                        } else if item.enabled {
                             format!("v{}", item.version)
                         } else {
                             format!("v{} (Disabled)", item.version)
                         };
-                        let ver_color = if item.enabled {
+                        let ver_color = if is_effectively_enabled {
                             theme.tab_inactive_fg
                         } else {
                             theme.editor_warning_foreground

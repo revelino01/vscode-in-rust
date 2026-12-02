@@ -1,6 +1,7 @@
 //! RustCode application service container and GPUI window bootstrap.
 
 pub mod cli;
+pub mod crash_recovery;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod multi_window;
@@ -357,6 +358,21 @@ impl RustCodeContext {
         );
         self.register_queue_command(
             &mut store,
+            "workbench.action.files.saveAs",
+            json!({ "saved": true }),
+        );
+        self.register_queue_command(
+            &mut store,
+            "workbench.action.files.newUntitledFile",
+            json!({ "untitled": "created" }),
+        );
+        self.register_queue_command(
+            &mut store,
+            "workbench.action.files.revert",
+            json!({ "reverted": true }),
+        );
+        self.register_queue_command(
+            &mut store,
             "workbench.action.closeActiveEditor",
             json!({ "closed": true }),
         );
@@ -641,6 +657,21 @@ impl RustCodeContext {
             "workbench.action.configureLocale",
             json!({ "configureLocale": true }),
         );
+        self.register_queue_command(
+            &mut store,
+            "workbench.trust.manage",
+            json!({ "trustManage": true }),
+        );
+        self.register_queue_command(
+            &mut store,
+            "workbench.trust.grant",
+            json!({ "trustGrant": true }),
+        );
+        self.register_queue_command(
+            &mut store,
+            "workbench.trust.revoke",
+            json!({ "trustRevoke": true }),
+        );
 
         for (cmd_id, _title) in rustcode_workbench::remote::REMOTE_COMMANDS {
             self.register_queue_command(&mut store, cmd_id, json!({ "remoteCommand": cmd_id }));
@@ -831,6 +862,7 @@ impl RustCodeContext {
             }
         }
 
+        window.sync_extension_trust_state(&self.ext_loader);
         self.window_sinks.lock().push(Arc::downgrade(&window.command_sink));
         window
     }

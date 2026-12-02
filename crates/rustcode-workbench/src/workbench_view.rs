@@ -26,6 +26,7 @@ use crate::statusbar::{StatusBar, StatusBarAction, StatusBarAlignment, StatusBar
 use crate::terminal_panel::{TerminalAction, TerminalPanelView};
 use crate::testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView};
 use crate::titlebar::{TitleBarAction, TitleBarView};
+use crate::trust_ui::TrustManagerAction;
 use crate::webview::{WebviewEditorView, WebviewElementKind};
 use crate::workspace::Workspace;
 use parking_lot::RwLock;
@@ -94,6 +95,7 @@ pub enum WorkbenchAction {
     HierarchyAction(HierarchyAction),
     RefactorPreviewAction(RefactorPreviewAction),
     MergeEditor(MergeEditorAction),
+    TrustAction(TrustManagerAction),
     SidebarToggled(bool),
     SecondarySidebarToggled(bool),
     PanelToggled(bool),
@@ -138,6 +140,8 @@ pub struct WorkbenchView {
     pub live_announcement: Option<String>,
     pub(crate) cached_config: Option<ConfigurationService>,
     pub(crate) pending_ext_status_bar: RwLock<Option<Vec<StatusBarItem>>>,
+    pub is_restricted_mode: bool,
+    pub trust_banner_rects: RwLock<Option<(Rect, Rect)>>,
 }
 
 impl Default for WorkbenchView {
@@ -197,6 +201,8 @@ impl WorkbenchView {
             live_announcement: None,
             cached_config: None,
             pending_ext_status_bar: RwLock::new(None),
+            is_restricted_mode: false,
+            trust_banner_rects: RwLock::new(None),
         }
     }
 
@@ -429,6 +435,40 @@ impl WorkbenchView {
         self.focused_region = FocusedRegion::Editor;
     }
 
+    pub fn open_trust_manager(
+        &mut self,
+        trust_service: rustcode_platform::trust::WorkspaceTrustService,
+        folders: Vec<String>,
+    ) {
+        self.editor_area.open_trust_manager(trust_service, folders);
+        self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+        self.focused_region = FocusedRegion::Editor;
+    }
+
+    pub fn split_trust_banner_rect(&self, editor_rect: Rect) -> (Option<Rect>, Rect) {
+        const BANNER_H: f32 = 28.0;
+        if self.is_restricted_mode
+            && editor_rect.is_finite_positive()
+            && editor_rect.height() > 80.0
+        {
+            let banner = Rect::from_xywh(
+                editor_rect.min_x(),
+                editor_rect.min_y(),
+                editor_rect.width(),
+                BANNER_H,
+            );
+            let body = Rect::from_xywh(
+                editor_rect.min_x(),
+                editor_rect.min_y() + BANNER_H,
+                editor_rect.width(),
+                (editor_rect.height() - BANNER_H).max(0.0),
+            );
+            (Some(banner), body)
+        } else {
+            (None, editor_rect)
+        }
+    }
+
     pub fn open_notebook(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
         self.editor_area.open_notebook(uri, title, content, is_preview);
         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
@@ -527,24 +567,30 @@ impl WorkbenchView {
     }
 
     fn process_editor_area_action(&mut self) {
-        if let Some(EditorAreaAction::MergeEditor(act)) = self.editor_area.last_action.take() {
-            if let MergeEditorAction::CompareConflict {
-                ref relative_path,
-                ref current_label,
-                ref incoming_label,
-                ref current_text,
-                ref incoming_text,
-            } = act
-            {
-                let uri = format!("merge-compare://{}", relative_path);
-                let title = format!(
-                    "{} ({} ↔ {})",
-                    relative_path, current_label, incoming_label
-                );
-                self.editor_area
-                    .open_diff(&uri, &title, current_text, incoming_text);
+        match self.editor_area.last_action.take() {
+            Some(EditorAreaAction::MergeEditor(act)) => {
+                if let MergeEditorAction::CompareConflict {
+                    ref relative_path,
+                    ref current_label,
+                    ref incoming_label,
+                    ref current_text,
+                    ref incoming_text,
+                } = act
+                {
+                    let uri = format!("merge-compare://{}", relative_path);
+                    let title = format!(
+                        "{} ({} ↔ {})",
+                        relative_path, current_label, incoming_label
+                    );
+                    self.editor_area
+                        .open_diff(&uri, &title, current_text, incoming_text);
+                }
+                self.last_action = Some(WorkbenchAction::MergeEditor(act));
             }
-            self.last_action = Some(WorkbenchAction::MergeEditor(act));
+            Some(EditorAreaAction::Trust(act)) => {
+                self.last_action = Some(WorkbenchAction::TrustAction(act));
+            }
+            _ => {}
         }
     }
 
@@ -1856,17 +1902,76 @@ impl View for WorkbenchView {
             }
         }
 
-        // 4. Editor area & Floating Debug Toolbar
-        self.editor_area.render(regions.editor_area, theme, font, scene);
+        // 4. Editor area (with optional Restricted Mode banner) & Floating Debug Toolbar
+        let (banner_opt, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+        if let Some(banner_rect) = banner_opt {
+            scene.push_finite_quad(
+                Quad::new(banner_rect)
+                    .with_background(theme.panel_bg)
+                    .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+            );
+            let manage_w = (font.text_width("Manage") + 16.0).max(66.0);
+            let trust_w = (font.text_width("Trust") + 16.0).max(58.0);
+            let manage_rect = Rect::from_xywh(
+                banner_rect.max_x() - manage_w - 8.0,
+                banner_rect.min_y() + 4.0,
+                manage_w,
+                20.0,
+            );
+            let trust_rect = Rect::from_xywh(
+                manage_rect.min_x() - trust_w - 6.0,
+                banner_rect.min_y() + 4.0,
+                trust_w,
+                20.0,
+            );
+            let text_w = (trust_rect.min_x() - banner_rect.min_x() - 18.0).max(20.0);
+            scene.push_finite_text(GlyphRun::new(
+                "Restricted Mode is intended for safe code browsing.".to_string(),
+                Point::new(banner_rect.min_x() + 10.0, banner_rect.min_y() + 5.0),
+                Rect::from_xywh(banner_rect.min_x() + 10.0, banner_rect.min_y() + 5.0, text_w, font.line_height),
+                theme.editor_warning_foreground,
+                font.font_size * 0.86,
+            ));
+            scene.push_finite_quad(
+                Quad::new(trust_rect)
+                    .with_background(theme.command_palette_selected_bg)
+                    .with_corner_radius(2.0),
+            );
+            scene.push_finite_text(GlyphRun::new(
+                "Trust".to_string(),
+                Point::new(trust_rect.min_x() + 8.0, trust_rect.min_y() + 2.0),
+                trust_rect,
+                theme.activity_bar_fg,
+                font.font_size * 0.82,
+            ));
+            scene.push_finite_quad(
+                Quad::new(manage_rect)
+                    .with_background(theme.editor_background)
+                    .with_border(theme.panel_border, 1.0)
+                    .with_corner_radius(2.0),
+            );
+            scene.push_finite_text(GlyphRun::new(
+                "Manage".to_string(),
+                Point::new(manage_rect.min_x() + 8.0, manage_rect.min_y() + 2.0),
+                manage_rect,
+                theme.editor_foreground,
+                font.font_size * 0.82,
+            ));
+            *self.trust_banner_rects.write() = Some((trust_rect, manage_rect));
+        } else {
+            *self.trust_banner_rects.write() = None;
+        }
+
+        self.editor_area.render(eff_editor_rect, theme, font, scene);
 
         if self.pending_settings_open.load(Ordering::SeqCst)
             && !self.editor_area.settings_views.contains_key("rustcode://settings")
         {
             let tab_bar_h = 35.0;
             let tab_rect = Rect::from_xywh(
-                regions.editor_area.min_x(),
-                regions.editor_area.min_y(),
-                100.0f32.min(regions.editor_area.width()),
+                eff_editor_rect.min_x(),
+                eff_editor_rect.min_y(),
+                100.0f32.min(eff_editor_rect.width()),
                 tab_bar_h,
             );
             if tab_rect.is_finite_positive() {
@@ -1883,10 +1988,10 @@ impl View for WorkbenchView {
                 ));
             }
             let content_rect = Rect::from_xywh(
-                regions.editor_area.min_x(),
-                regions.editor_area.min_y() + tab_bar_h,
-                regions.editor_area.width(),
-                (regions.editor_area.height() - tab_bar_h).max(0.0),
+                eff_editor_rect.min_x(),
+                eff_editor_rect.min_y() + tab_bar_h,
+                eff_editor_rect.width(),
+                (eff_editor_rect.height() - tab_bar_h).max(0.0),
             );
             if content_rect.is_finite_positive() {
                 let mut settings_view = SettingsUiView::default();
@@ -1899,7 +2004,7 @@ impl View for WorkbenchView {
         }
 
         if self.debug_toolbar.is_visible {
-            let tb_bounds = self.debug_toolbar.toolbar_bounds(regions.editor_area);
+            let tb_bounds = self.debug_toolbar.toolbar_bounds(eff_editor_rect);
             self.debug_toolbar.render(tb_bounds, theme, font, scene);
         }
 
@@ -2320,16 +2425,17 @@ impl View for WorkbenchView {
                             return EventResult::Consumed;
                         }
                     } else if regions.editor_area.contains(mouse.position) {
+                        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                         self.focused_region = FocusedRegion::Editor;
-                        if self.editor_area.tab_bar_contains(regions.editor_area, mouse.position) {
-                            let _ = self.editor_area.handle_event(event, regions.editor_area);
+                        if self.editor_area.tab_bar_contains(eff_editor_rect, mouse.position) {
+                            let _ = self.editor_area.handle_event(event, eff_editor_rect);
                             self.open_context_menu_at(
                                 MenuLocation::EditorTitleContext,
                                 mouse.position,
                                 None,
                             );
                         } else {
-                            let _ = self.editor_area.handle_event(event, regions.editor_area);
+                            let _ = self.editor_area.handle_event(event, eff_editor_rect);
                             if let Some(ed) = self.editor_area.active_editor_mut() {
                                 ed.context_menu.close();
                             }
@@ -2649,8 +2755,25 @@ impl View for WorkbenchView {
                     }
                     EventResult::Consumed
                 } else if regions.editor_area.contains(mouse.position) {
+                    let (banner_opt, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                    if let Some(banner_rect) = banner_opt {
+                        if banner_rect.contains(mouse.position) {
+                            if let Some((trust_rect, manage_rect)) = *self.trust_banner_rects.read() {
+                                if trust_rect.contains(mouse.position) {
+                                    self.last_action = Some(WorkbenchAction::ExecuteCommand(
+                                        "workbench.trust.grant".to_string(),
+                                    ));
+                                } else if manage_rect.contains(mouse.position) {
+                                    self.last_action = Some(WorkbenchAction::ExecuteCommand(
+                                        "workbench.trust.manage".to_string(),
+                                    ));
+                                }
+                            }
+                            return EventResult::Consumed;
+                        }
+                    }
                     self.focused_region = FocusedRegion::Editor;
-                    let res = self.editor_area.handle_event(event, regions.editor_area);
+                    let res = self.editor_area.handle_event(event, eff_editor_rect);
                     self.process_editor_area_action();
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     // Sync editor gutter breakpoint clicks to debug session
@@ -2693,7 +2816,8 @@ impl View for WorkbenchView {
 
                 match self.focused_region {
                     FocusedRegion::Editor => {
-                        let res = self.editor_area.handle_event(event, regions.editor_area);
+                        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                        let res = self.editor_area.handle_event(event, eff_editor_rect);
                         self.process_editor_area_action();
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                         res
@@ -2817,10 +2941,13 @@ impl View for WorkbenchView {
                         "terminal" => self.terminal_panel.handle_event(event, content_rect),
                         _ => EventResult::Ignored,
                     }
-                } else if regions.editor_area.contains(scroll.position) {
-                    self.editor_area.handle_event(event, regions.editor_area)
                 } else {
-                    EventResult::Ignored
+                    let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                    if eff_editor_rect.contains(scroll.position) {
+                        self.editor_area.handle_event(event, eff_editor_rect)
+                    } else {
+                        EventResult::Ignored
+                    }
                 }
             }
             InputEvent::MouseMove(mouse) => {
@@ -2832,9 +2959,10 @@ impl View for WorkbenchView {
                     let _ = self.explorer.handle_event(event, regions.sidebar);
                     return EventResult::Consumed;
                 }
+                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 let dragging = self.editor_area.is_minimap_or_sash_dragging();
-                if dragging || regions.editor_area.contains(mouse.position) {
-                    self.editor_area.handle_event(event, regions.editor_area)
+                if dragging || eff_editor_rect.contains(mouse.position) {
+                    self.editor_area.handle_event(event, eff_editor_rect)
                 } else {
                     EventResult::Ignored
                 }
@@ -2843,13 +2971,14 @@ impl View for WorkbenchView {
                 if self.active_sash.take().is_some() {
                     return EventResult::Consumed;
                 }
+                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 if self.explorer.drag_state.is_some() {
-                    if regions.editor_area.contains(mouse.position) {
+                    if eff_editor_rect.contains(mouse.position) {
                         if let Some(drag) = self.explorer.take_active_drag() {
                             if !drag.is_dir {
                                 if let Some(gid) = self
                                     .editor_area
-                                    .group_id_at_point(regions.editor_area, mouse.position)
+                                    .group_id_at_point(eff_editor_rect, mouse.position)
                                 {
                                     self.editor_area.focus_group(gid);
                                 }
@@ -2879,7 +3008,7 @@ impl View for WorkbenchView {
                 }
                 let any_dragging = self.editor_area.is_minimap_or_sash_dragging();
                 let res = if any_dragging || self.focused_region == FocusedRegion::Editor {
-                    self.editor_area.handle_event(event, regions.editor_area)
+                    self.editor_area.handle_event(event, eff_editor_rect)
                 } else {
                     EventResult::Ignored
                 };
@@ -2892,7 +3021,10 @@ impl View for WorkbenchView {
             }
             InputEvent::ImeEnabled | InputEvent::ImeDisabled | InputEvent::ImePreedit { .. } => {
                 match self.focused_region {
-                    FocusedRegion::Editor => self.editor_area.handle_event(event, regions.editor_area),
+                    FocusedRegion::Editor => {
+                        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                        self.editor_area.handle_event(event, eff_editor_rect)
+                    }
                     FocusedRegion::Panel
                         if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
                     {
@@ -2904,7 +3036,8 @@ impl View for WorkbenchView {
             }
             InputEvent::ImeCommit(text) => match self.focused_region {
                 FocusedRegion::Editor => {
-                    let res = self.editor_area.handle_event(event, regions.editor_area);
+                    let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                    let res = self.editor_area.handle_event(event, eff_editor_rect);
                     if res == EventResult::Consumed && !text.is_empty() {
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     }

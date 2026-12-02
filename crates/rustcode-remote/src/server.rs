@@ -33,6 +33,10 @@ pub struct ServerConfig {
     pub node_binary: Option<PathBuf>,
     /// Override for `ext-host-js/rpc-bridge.js` used by `extHost.spawn`.
     pub ext_host_entry: Option<PathBuf>,
+    /// Optional allowed filesystem roots for `fs.*` RPCs. When empty, normal authenticated
+    /// remote filesystem access is allowed; when non-empty, all `fs.*` operations canonicalize
+    /// paths and reject traversal or symlinks escaping these roots.
+    pub fs_roots: Vec<PathBuf>,
 }
 
 struct ProcessHandle {
@@ -51,6 +55,162 @@ struct ServerHandler {
     ptys: Mutex<HashMap<u32, Arc<Mutex<PortablePtyBackend>>>>,
     watchers: Mutex<HashMap<u64, WatchHandle>>,
     shutdown_tx: watch::Sender<bool>,
+}
+
+fn is_remote_symlink(path: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            && std::fs::read_link(path).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Whether a link's own metadata (`symlink_metadata`) describes a directory link (Windows
+/// directory symlink or junction), which must be removed with `remove_dir`. Unix symlinks are
+/// always removed with `remove_file`.
+fn is_directory_link(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+        (meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+fn lexical_normalize_remote(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    out
+}
+
+fn canonicalize_remote_prefix(path: &Path) -> Result<PathBuf, RemoteError> {
+    let normalized = lexical_normalize_remote(path);
+    let mut suffix = Vec::new();
+    let mut cur = normalized.as_path();
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let canon = std::fs::canonicalize(cur).map_err(|e| {
+                    RemoteError::new(
+                        RemoteError::NO_PERMISSIONS,
+                        format!("cannot resolve path '{}': {e}", cur.display()),
+                    )
+                })?;
+                let mut resolved = rustcode_platform::fs::strip_windows_verbatim_prefix(canon);
+                for seg in suffix.into_iter().rev() {
+                    resolved.push(seg);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match (cur.file_name(), cur.parent()) {
+                    (Some(name), Some(parent)) => {
+                        suffix.push(name.to_os_string());
+                        cur = parent;
+                    }
+                    _ => return Ok(normalized),
+                }
+            }
+            Err(e) => return Err(RemoteError::from_io(&e, "resolve path")),
+        }
+    }
+}
+
+fn canonical_remote_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .map(|root| {
+            let abs = if root.is_absolute() {
+                root.clone()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(root))
+                    .unwrap_or_else(|_| root.clone())
+            };
+            std::fs::canonicalize(&abs)
+                .map(rustcode_platform::fs::strip_windows_verbatim_prefix)
+                .unwrap_or_else(|_| {
+                    rustcode_platform::fs::strip_windows_verbatim_prefix(lexical_normalize_remote(&abs))
+                })
+        })
+        .collect()
+}
+
+/// Validate and optionally sandbox a `fs.*` path against configured `fs_roots`.
+pub fn resolve_remote_fs_path(
+    raw: &str,
+    fs_roots: &[PathBuf],
+    follow_leaf_symlink: bool,
+) -> Result<PathBuf, RemoteError> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(RemoteError::invalid_params("invalid empty or NUL path"));
+    }
+    let path = rustcode_platform::fs::strip_windows_verbatim_prefix(PathBuf::from(raw));
+    if fs_roots.is_empty() {
+        return Ok(lexical_normalize_remote(&path));
+    }
+    let roots = canonical_remote_roots(fs_roots);
+    let candidate = if path.is_absolute() {
+        path
+    } else if roots.len() == 1 {
+        roots[0].join(&path)
+    } else {
+        return Err(RemoteError::invalid_params(format!(
+            "relative path '{raw}' requires an absolute path when multiple fs_roots are configured"
+        )));
+    };
+    let normalized = lexical_normalize_remote(&candidate);
+    let check_path = if follow_leaf_symlink {
+        canonicalize_remote_prefix(&normalized)?
+    } else if let (Some(parent), Some(name)) = (normalized.parent(), normalized.file_name()) {
+        canonicalize_remote_prefix(parent)?.join(name)
+    } else {
+        canonicalize_remote_prefix(&normalized)?
+    };
+    if roots
+        .iter()
+        .any(|root| rustcode_platform::path_starts_with(&check_path, root))
+    {
+        Ok(check_path)
+    } else {
+        Err(RemoteError::new(
+            RemoteError::NO_PERMISSIONS,
+            format!("path '{raw}' escapes configured remote fs_roots"),
+        ))
+    }
 }
 
 fn param_str(params: &Value, key: &str) -> Result<String, RemoteError> {
@@ -122,18 +282,46 @@ fn read_dir_entries(path: &Path) -> Result<Vec<RemoteDirEntry>, RemoteError> {
     Ok(entries)
 }
 
-fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+fn copy_recursive_with_roots(
+    from: &Path,
+    to: &Path,
+    canon_roots: &[PathBuf],
+) -> std::io::Result<()> {
+    let link_meta = std::fs::symlink_metadata(from)?;
+    if link_meta.file_type().is_symlink() || is_remote_symlink(from) {
+        if canon_roots.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("refusing to copy symlink '{}'", from.display()),
+            ));
+        }
+        let target = std::fs::canonicalize(from).map(rustcode_platform::fs::strip_windows_verbatim_prefix)?;
+        if !canon_roots
+            .iter()
+            .any(|root| rustcode_platform::path_starts_with(&target, root))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("symlink '{}' target escapes fs_roots", from.display()),
+            ));
+        }
+    }
     let meta = std::fs::metadata(from)?;
     if meta.is_dir() {
         std::fs::create_dir_all(to)?;
         for entry in std::fs::read_dir(from)? {
             let entry = entry?;
-            copy_recursive(&entry.path(), &to.join(entry.file_name()))?;
+            copy_recursive_with_roots(&entry.path(), &to.join(entry.file_name()), canon_roots)?;
         }
         Ok(())
     } else {
         std::fs::copy(from, to).map(|_| ())
     }
+}
+
+#[cfg(test)]
+fn copy_recursive(from: &Path, to: &Path) -> std::io::Result<()> {
+    copy_recursive_with_roots(from, to, &[])
 }
 
 fn hostname() -> String {
@@ -278,21 +466,24 @@ impl ServerHandler {
                 Ok(Reply::value(json!({})))
             }
             "fs.stat" => {
-                let path = PathBuf::from(param_str(&params, "path")?);
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, true)?;
                 let stat = tokio::task::spawn_blocking(move || stat_path(&path))
                     .await
                     .map_err(|e| RemoteError::internal(e.to_string()))??;
                 Ok(Reply::value(serde_json::to_value(stat).unwrap_or(Value::Null)))
             }
             "fs.readFile" => {
-                let path = param_str(&params, "path")?;
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, true)?;
                 let bytes = tokio::fs::read(&path)
                     .await
-                    .map_err(|e| RemoteError::from_io(&e, &format!("readFile {path}")))?;
+                    .map_err(|e| RemoteError::from_io(&e, &format!("readFile {raw}")))?;
                 Ok(Reply::with_bytes(json!({"size": bytes.len()}), bytes))
             }
             "fs.writeFile" => {
-                let path = PathBuf::from(param_str(&params, "path")?);
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, true)?;
                 let create = param_bool(&params, "create", true);
                 let overwrite = param_bool(&params, "overwrite", true);
                 let mkdirp = param_bool(&params, "mkdirp", false);
@@ -332,29 +523,39 @@ impl ServerHandler {
                 Ok(Reply::value(json!({"size": bytes.len()})))
             }
             "fs.readDir" => {
-                let path = PathBuf::from(param_str(&params, "path")?);
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, true)?;
                 let entries = tokio::task::spawn_blocking(move || read_dir_entries(&path))
                     .await
                     .map_err(|e| RemoteError::internal(e.to_string()))??;
                 Ok(Reply::value(serde_json::to_value(entries).unwrap_or(Value::Null)))
             }
             "fs.mkdir" => {
-                let path = param_str(&params, "path")?;
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, false)?;
                 let result = if param_bool(&params, "recursive", true) {
                     tokio::fs::create_dir_all(&path).await
                 } else {
                     tokio::fs::create_dir(&path).await
                 };
-                result.map_err(|e| RemoteError::from_io(&e, &format!("mkdir {path}")))?;
+                result.map_err(|e| RemoteError::from_io(&e, &format!("mkdir {raw}")))?;
                 Ok(Reply::value(json!({})))
             }
             "fs.delete" => {
-                let path = PathBuf::from(param_str(&params, "path")?);
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, false)?;
                 let recursive = param_bool(&params, "recursive", false);
                 let meta = tokio::fs::symlink_metadata(&path)
                     .await
                     .map_err(|e| RemoteError::from_io(&e, "delete"))?;
-                let result = if meta.is_dir() {
+                let result = if meta.file_type().is_symlink() || is_remote_symlink(&path) {
+                    // Remove the link itself, never the target it points at.
+                    if is_directory_link(&meta) {
+                        tokio::fs::remove_dir(&path).await
+                    } else {
+                        tokio::fs::remove_file(&path).await
+                    }
+                } else if meta.is_dir() {
                     if recursive {
                         tokio::fs::remove_dir_all(&path).await
                     } else {
@@ -367,41 +568,59 @@ impl ServerHandler {
                 Ok(Reply::value(json!({})))
             }
             "fs.rename" => {
-                let from = param_str(&params, "from")?;
-                let to = param_str(&params, "to")?;
+                let from_raw = param_str(&params, "from")?;
+                let to_raw = param_str(&params, "to")?;
+                let from = resolve_remote_fs_path(&from_raw, &self.config.fs_roots, false)?;
+                let to = resolve_remote_fs_path(&to_raw, &self.config.fs_roots, false)?;
                 if !param_bool(&params, "overwrite", false) && tokio::fs::metadata(&to).await.is_ok()
                 {
                     return Err(RemoteError::new(
                         RemoteError::EXISTS,
-                        format!("{to} already exists"),
+                        format!("{to_raw} already exists"),
                     ));
                 }
                 tokio::fs::rename(&from, &to)
                     .await
-                    .map_err(|e| RemoteError::from_io(&e, &format!("rename {from} -> {to}")))?;
+                    .map_err(|e| RemoteError::from_io(&e, &format!("rename {from_raw} -> {to_raw}")))?;
                 Ok(Reply::value(json!({})))
             }
             "fs.copy" => {
-                let from = PathBuf::from(param_str(&params, "from")?);
-                let to = PathBuf::from(param_str(&params, "to")?);
+                let from_raw = param_str(&params, "from")?;
+                let to_raw = param_str(&params, "to")?;
+                let from = resolve_remote_fs_path(&from_raw, &self.config.fs_roots, true)?;
+                let to = resolve_remote_fs_path(&to_raw, &self.config.fs_roots, false)?;
+                let canon_roots = canonical_remote_roots(&self.config.fs_roots);
                 if !param_bool(&params, "overwrite", false) && to.exists() {
                     return Err(RemoteError::new(
                         RemoteError::EXISTS,
                         format!("{} already exists", to.display()),
                     ));
                 }
-                tokio::task::spawn_blocking(move || copy_recursive(&from, &to))
+                tokio::task::spawn_blocking(move || copy_recursive_with_roots(&from, &to, &canon_roots))
                     .await
                     .map_err(|e| RemoteError::internal(e.to_string()))?
                     .map_err(|e| RemoteError::from_io(&e, "copy"))?;
                 Ok(Reply::value(json!({})))
             }
             "fs.realpath" => {
-                let path = param_str(&params, "path")?;
-                let real = tokio::fs::canonicalize(&path)
+                let raw = param_str(&params, "path")?;
+                let candidate = resolve_remote_fs_path(&raw, &self.config.fs_roots, true)?;
+                let real = tokio::fs::canonicalize(&candidate)
                     .await
                     .map_err(|e| RemoteError::from_io(&e, "realpath"))?;
                 let real = rustcode_platform::fs::strip_windows_verbatim_prefix(real);
+                if !self.config.fs_roots.is_empty() {
+                    let roots = canonical_remote_roots(&self.config.fs_roots);
+                    if !roots
+                        .iter()
+                        .any(|r| rustcode_platform::path_starts_with(&real, r))
+                    {
+                        return Err(RemoteError::new(
+                            RemoteError::NO_PERMISSIONS,
+                            format!("realpath '{}' escapes configured fs_roots", real.display()),
+                        ));
+                    }
+                }
                 Ok(Reply::value(json!({"path": real.display().to_string()})))
             }
             "fs.watch" => {
@@ -409,7 +628,8 @@ impl ServerHandler {
                     .get("id")
                     .and_then(Value::as_u64)
                     .ok_or_else(|| RemoteError::invalid_params("missing watch id"))?;
-                let path = PathBuf::from(param_str(&params, "path")?);
+                let raw = param_str(&params, "path")?;
+                let path = resolve_remote_fs_path(&raw, &self.config.fs_roots, true)?;
                 let recursive = param_bool(&params, "recursive", true);
                 let mut watcher =
                     FileSystemWatcher::new().map_err(|e| RemoteError::internal(e.to_string()))?;
@@ -974,5 +1194,39 @@ mod tests {
         copy_recursive(&dir.join("src"), &dir.join("dst")).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("dst/nested/f.txt")).unwrap(), "x");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_remote_fs_path_enforces_roots_and_nul() {
+        let base = std::env::temp_dir().join(format!("rustcode-remote-sec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("ws");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("ok.txt"), "ok").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        let roots = vec![root.clone()];
+        assert!(resolve_remote_fs_path("", &roots, true).is_err());
+        assert!(resolve_remote_fs_path("a\0b", &roots, true).is_err());
+        assert!(resolve_remote_fs_path("ok.txt", &roots, true).is_ok());
+        let trav = format!("{}/../outside/secret.txt", root.display());
+        assert_eq!(
+            resolve_remote_fs_path(&trav, &roots, true).unwrap_err().code,
+            RemoteError::NO_PERMISSIONS
+        );
+        assert_eq!(
+            resolve_remote_fs_path(&outside.join("secret.txt").to_string_lossy(), &roots, true)
+                .unwrap_err()
+                .code,
+            RemoteError::NO_PERMISSIONS
+        );
+
+        // Without roots configured, legitimate absolute paths still resolve while NUL/empty fail
+        assert!(resolve_remote_fs_path(&outside.join("secret.txt").to_string_lossy(), &[], true).is_ok());
+        assert!(resolve_remote_fs_path("bad\0path", &[], true).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

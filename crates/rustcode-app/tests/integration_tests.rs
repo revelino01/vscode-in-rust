@@ -3334,6 +3334,7 @@ fn test_phase11_m2_tasks_git_blame_timeline_and_merge_editor_end_to_end() {
     // Part A: Configure default build task, overwrite with echo diagnostic, dispatch Ctrl+Shift+B
     let tasks_file = tmp_path.join(".vscode").join("tasks.json");
     window.open_workspace(&tmp_path);
+    window.grant_workspace_trust().unwrap();
     app.commands
         .execute("workbench.action.tasks.configureDefaultBuildTask", None)
         .unwrap();

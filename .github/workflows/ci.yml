@@ -115,6 +115,12 @@ jobs:
       - name: Run Phase 11 E2E suite (remote loopback, tasks/merge, accesskit/IME/i18n)
         run: node tests/phase11-e2e/runner.js --tier all
 
+      - name: Run Phase 12 E2E syntax checks
+        run: node tests/phase12-e2e/runner.js --syntax-check
+
+      - name: Run Phase 12 E2E suite (workspace trust, security audit, secrets/crash recovery)
+        run: node tests/phase12-e2e/runner.js --tier all
+
       - name: Run Clippy (default features)
         run: cargo clippy -j 2 --workspace --all-targets -- -D warnings
 

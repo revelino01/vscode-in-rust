@@ -293,6 +293,7 @@ async fn t2_m5_launch_json_and_live_mock_stdio_dap_session() {
 
     let mut window = WorkbenchWindow::default().with_dap_client(dap);
     window.open_workspace(ws.path());
+    window.grant_workspace_trust().unwrap();
     assert!(!window.view.debug_toolbar.is_visible);
     assert_eq!(window.view.debug_sidebar.launch_configurations.len(), 1);
 

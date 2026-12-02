@@ -565,6 +565,13 @@ impl ContextKeyService {
         }
     }
 
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.keys.read().get(key) {
+            Some(Value::Bool(b)) => Some(*b),
+            _ => None,
+        }
+    }
+
     pub fn remove(&self, key: &str) {
         self.keys.write().remove(key);
     }

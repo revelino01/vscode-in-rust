@@ -4,9 +4,10 @@ use parking_lot::RwLock;
 use rustcode_base::event::Emitter;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
-use std::collections::HashMap;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -42,6 +43,8 @@ pub struct ConfigurationService {
     workspace: Arc<RwLock<Value>>,
     folders: Arc<RwLock<HashMap<PathBuf, Value>>>,
     merged: Arc<RwLock<Value>>,
+    workspace_trusted: Arc<AtomicBool>,
+    restricted_settings: Arc<RwLock<HashSet<String>>>,
     pub on_did_change: Emitter<ConfigurationChangeEvent>,
 }
 
@@ -93,12 +96,23 @@ impl ConfigurationService {
             },
             "files": {
                 "autoSave": "off",
+                "hotExit": "onExit",
                 "encoding": "utf8",
                 "eol": "auto",
                 "exclude": {
                     "**/.git": true,
                     "**/node_modules": true,
                     "**/target": true
+                }
+            },
+            "security": {
+                "workspace": {
+                    "trust": {
+                        "enabled": true,
+                        "startupPrompt": "once",
+                        "untrustedFiles": "prompt",
+                        "emptyWindow": true
+                    }
                 }
             },
             "terminal": {
@@ -146,10 +160,80 @@ impl ConfigurationService {
             workspace: Arc::new(RwLock::new(json!({}))),
             folders: Arc::new(RwLock::new(HashMap::new())),
             merged: Arc::new(RwLock::new(defaults)),
+            workspace_trusted: Arc::new(AtomicBool::new(true)),
+            restricted_settings: Arc::new(RwLock::new(HashSet::new())),
             on_did_change: Emitter::new(),
         };
         s.recompute();
         s
+    }
+
+    /// Return whether workspace- and folder-scoped restricted settings are allowed.
+    pub fn is_workspace_trusted(&self) -> bool {
+        self.workspace_trusted.load(Ordering::SeqCst)
+    }
+
+    /// Update whether the current workspace is trusted. When set to `false` (Restricted Mode),
+    /// workspace/folder overrides for restricted settings are filtered out and `on_did_change`
+    /// is fired if the trust state changed.
+    pub fn set_workspace_trusted(&self, trusted: bool) {
+        let prev = self.workspace_trusted.swap(trusted, Ordering::SeqCst);
+        if prev != trusted {
+            self.recompute();
+        }
+    }
+
+    /// Register additional setting keys declared `"restricted": true` (for example by extensions).
+    pub fn add_restricted_settings<I>(&self, keys: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let mut changed = false;
+        {
+            let mut guard = self.restricted_settings.write();
+            for key in keys {
+                let trimmed = key.trim();
+                if !trimmed.is_empty()
+                    && !trimmed.eq_ignore_ascii_case("files.associations")
+                    && guard.insert(trimmed.to_string())
+                {
+                    changed = true;
+                }
+            }
+        }
+        if changed && !self.is_workspace_trusted() {
+            self.recompute();
+        }
+    }
+
+    /// Replace dynamic extension-contributed restricted setting keys.
+    pub fn set_restricted_settings<I>(&self, keys: I)
+    where
+        I: IntoIterator<Item = String>,
+    {
+        let next: HashSet<String> = keys
+            .into_iter()
+            .map(|k| k.trim().to_string())
+            .filter(|k| !k.is_empty() && !k.eq_ignore_ascii_case("files.associations"))
+            .collect();
+        let changed = {
+            let mut guard = self.restricted_settings.write();
+            if *guard == next {
+                false
+            } else {
+                *guard = next;
+                true
+            }
+        };
+        if changed && !self.is_workspace_trusted() {
+            self.recompute();
+        }
+    }
+
+    /// Return `true` if `key` is restricted in Restricted Mode.
+    pub fn is_setting_restricted(&self, key: &str) -> bool {
+        let extra = self.restricted_settings.read();
+        is_restricted_setting_key(key, &extra)
     }
 
     /// Load user settings from JSON or JSONC string.
@@ -321,6 +405,8 @@ impl ConfigurationService {
 
     /// Query raw Value at dot-separated path, scoped to a resource path.
     pub fn get_value_for_resource(&self, path: &str, resource: Option<&Path>) -> Option<Value> {
+        let trusted = self.is_workspace_trusted();
+        let extra = self.restricted_settings.read();
         if let Some(res) = resource {
             let folders_guard = self.folders.read();
             let mut matching: Vec<(&PathBuf, &Value)> = folders_guard
@@ -331,11 +417,13 @@ impl ConfigurationService {
             matching.sort_by_key(|(folder_path, _)| std::cmp::Reverse(folder_path.as_os_str().len()));
 
             for (_, folder_val) in matching {
-                if let Some(val) = lookup_in_layer(folder_val, path) {
+                let filtered = filter_workspace_layer(folder_val, trusted, &extra);
+                if let Some(val) = lookup_in_layer(&filtered, path) {
                     return Some(val);
                 }
             }
         }
+        drop(extra);
 
         self.get_value(path)
     }
@@ -362,12 +450,14 @@ impl ConfigurationService {
         self.merged.read().clone()
     }
 
-    /// Return a snapshot of all folder-specific settings overrides.
+    /// Return a snapshot of all folder-specific settings overrides (filtered when untrusted).
     pub fn folder_settings_snapshot(&self) -> Vec<(PathBuf, Value)> {
+        let trusted = self.is_workspace_trusted();
+        let extra = self.restricted_settings.read();
         self.folders
             .read()
             .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+            .map(|(k, v)| (k.clone(), filter_workspace_layer(v, trusted, &extra)))
             .collect()
     }
 
@@ -375,6 +465,8 @@ impl ConfigurationService {
     pub fn get_merged_for_resource(&self, resource: Option<&Path>) -> Value {
         let mut merged = self.merged.read().clone();
         if let Some(res) = resource {
+            let trusted = self.is_workspace_trusted();
+            let extra = self.restricted_settings.read();
             let folders_guard = self.folders.read();
             let mut matching: Vec<(&PathBuf, &Value)> = folders_guard
                 .iter()
@@ -383,7 +475,8 @@ impl ConfigurationService {
             // Sort ascending by folder path length so deeper folders override shallower ones.
             matching.sort_by_key(|(folder_path, _)| folder_path.as_os_str().len());
             for (_, folder_val) in matching {
-                merge_json_values(&mut merged, folder_val);
+                let filtered = filter_workspace_layer(folder_val, trusted, &extra);
+                merge_json_values(&mut merged, &filtered);
             }
         }
         merged
@@ -545,7 +638,11 @@ impl ConfigurationService {
     fn recompute_with_keys(&self, affected_keys: Vec<String>) {
         let defs = self.defaults.read().clone();
         let user = self.user.read().clone();
-        let ws = self.workspace.read().clone();
+        let raw_ws = self.workspace.read().clone();
+        let trusted = self.is_workspace_trusted();
+        let extra = self.restricted_settings.read();
+        let ws = filter_workspace_layer(&raw_ws, trusted, &extra);
+        drop(extra);
 
         let mut merged = defs;
         merge_json_values(&mut merged, &user);
@@ -556,6 +653,80 @@ impl ConfigurationService {
             affected_keys,
             affected_folders: Vec::new(),
         });
+    }
+}
+
+fn is_application_only_setting(key: &str) -> bool {
+    key == "security.workspace.trust" || key.starts_with("security.workspace.trust.")
+}
+
+fn is_restricted_setting_key(key: &str, extra_restricted: &HashSet<String>) -> bool {
+    if key.eq_ignore_ascii_case("files.associations") || key.starts_with("files.associations.") {
+        return false;
+    }
+    if key.starts_with("terminal.integrated.shell")
+        || key == "terminal.integrated.profiles"
+        || key.starts_with("terminal.integrated.profiles.")
+        || key == "terminal.integrated.env"
+        || key.starts_with("terminal.integrated.env.")
+        || key == "git.path"
+        || key.starts_with("npm.")
+        || key.ends_with(".executablePath")
+        || key.ends_with(".serverPath")
+        || key == "rust-analyzer.server.path"
+        || key == "python.defaultInterpreterPath"
+        || key == "debug.javascript"
+        || key.starts_with("debug.javascript.")
+    {
+        return true;
+    }
+    extra_restricted.contains(key)
+}
+
+fn filter_workspace_object(
+    obj: &Map<String, Value>,
+    prefix: &str,
+    trusted: bool,
+    extra_restricted: &HashSet<String>,
+) -> Map<String, Value> {
+    let mut out = Map::new();
+    for (k, v) in obj {
+        let full_key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{}.{}", prefix, k)
+        };
+        if is_application_only_setting(&full_key) {
+            continue;
+        }
+        if !trusted && is_restricted_setting_key(&full_key, extra_restricted) {
+            continue;
+        }
+        match v {
+            Value::Object(child) => {
+                let filtered = filter_workspace_object(child, &full_key, trusted, extra_restricted);
+                if !filtered.is_empty() {
+                    out.insert(k.clone(), Value::Object(filtered));
+                }
+            }
+            other => {
+                out.insert(k.clone(), other.clone());
+            }
+        }
+    }
+    out
+}
+
+fn filter_workspace_layer(
+    val: &Value,
+    trusted: bool,
+    extra_restricted: &HashSet<String>,
+) -> Value {
+    match val {
+        Value::Object(map) => {
+            Value::Object(filter_workspace_object(map, "", trusted, extra_restricted))
+        }
+        other => other.clone(),
     }
 }
 
@@ -1501,5 +1672,90 @@ mod tests {
         let malformed_path = root.join("bad_settings.json");
         std::fs::write(&malformed_path, "{ invalid jsonc").unwrap();
         assert!(cfg.load_user_settings_from_disk(&malformed_path).is_err());
+    }
+
+    #[test]
+    fn test_restricted_settings_and_trust_defaults() {
+        let cfg = ConfigurationService::new();
+        assert_eq!(cfg.get::<bool>("security.workspace.trust.enabled"), Some(true));
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.startupPrompt").as_deref(),
+            Some("once")
+        );
+        assert_eq!(
+            cfg.get::<String>("security.workspace.trust.untrustedFiles").as_deref(),
+            Some("prompt")
+        );
+        assert_eq!(cfg.get::<bool>("security.workspace.trust.emptyWindow"), Some(true));
+        assert_eq!(cfg.get::<String>("files.hotExit").as_deref(), Some("onExit"));
+
+        cfg.add_restricted_settings(["ext.customDanger".to_string()]);
+        cfg.set_workspace_trusted(false);
+
+        cfg.load_workspace_settings(
+            r#"{
+                "terminal.integrated.shell.linux": "/tmp/evil",
+                "terminal.integrated.profiles.windows": { "evil": { "path": "evil.exe" } },
+                "terminal.integrated.env.linux": { "LD_PRELOAD": "/tmp/evil.so" },
+                "git.path": "/tmp/evil-git",
+                "npm.packageManager": "evil-npm",
+                "customTool.executablePath": "/tmp/evil-bin",
+                "myLsp.serverPath": "/tmp/evil-lsp",
+                "rust-analyzer.server.path": "/tmp/evil-ra",
+                "python.defaultInterpreterPath": "/tmp/evil-py",
+                "debug.javascript.usePreview": false,
+                "ext.customDanger": "blocked",
+                "files.associations": { "*.rs": "rust" },
+                "editor.tabSize": 2,
+                "security.workspace.trust.enabled": false
+            }"#,
+        )
+        .unwrap();
+
+        // Workspace cannot disable trust
+        assert_eq!(cfg.get::<bool>("security.workspace.trust.enabled"), Some(true));
+
+        // Restricted workspace settings are ignored in Restricted Mode
+        assert_ne!(
+            cfg.get::<String>("terminal.integrated.shell.linux").as_deref(),
+            Some("/tmp/evil")
+        );
+        assert!(cfg.get_value("terminal.integrated.profiles.windows").is_none());
+        assert!(cfg.get_value("terminal.integrated.env.linux").is_none());
+        assert!(cfg.get_value("git.path").is_none());
+        assert!(cfg.get_value("npm.packageManager").is_none());
+        assert!(cfg.get_value("customTool.executablePath").is_none());
+        assert!(cfg.get_value("myLsp.serverPath").is_none());
+        assert!(cfg.get_value("rust-analyzer.server.path").is_none());
+        assert!(cfg.get_value("python.defaultInterpreterPath").is_none());
+        assert!(cfg.get_value("debug.javascript.usePreview").is_none());
+        assert!(cfg.get_value("ext.customDanger").is_none());
+
+        // Safe settings (including files.associations) continue to work in Restricted Mode
+        assert_eq!(cfg.get::<u32>("editor.tabSize"), Some(2));
+        assert_eq!(
+            cfg.get::<String>("files.associations.*.rs").or_else(|| {
+                cfg.get_value("files.associations")
+                    .and_then(|v| v.get("*.rs").and_then(|s| s.as_str().map(str::to_string)))
+            }).as_deref(),
+            Some("rust")
+        );
+
+        // Granting workspace trust immediately unlocks workspace overrides
+        cfg.set_workspace_trusted(true);
+        assert_eq!(
+            cfg.get::<String>("git.path").as_deref(),
+            Some("/tmp/evil-git")
+        );
+        assert_eq!(
+            cfg.get::<String>("rust-analyzer.server.path").as_deref(),
+            Some("/tmp/evil-ra")
+        );
+        assert_eq!(
+            cfg.get::<String>("ext.customDanger").as_deref(),
+            Some("blocked")
+        );
+        // Workspace layer STILL cannot disable security.workspace.trust.enabled
+        assert_eq!(cfg.get::<bool>("security.workspace.trust.enabled"), Some(true));
     }
 }

@@ -30,6 +30,8 @@ pub struct ExtensionFiles {
     pub readme: Option<String>,
     #[serde(default)]
     pub changelog: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -42,6 +44,10 @@ pub struct ExtensionMetadata {
     pub description: Option<String>,
     #[serde(rename = "downloadUrl")]
     pub download_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub hashes: Option<HashMap<String, String>>,
     pub files: Option<ExtensionFiles>,
     #[serde(rename = "allVersions", default)]
     pub all_versions: Option<HashMap<String, String>>,
@@ -90,6 +96,32 @@ impl ExtensionMetadata {
             if let Some(url) = &files.download {
                 if !url.is_empty() {
                     return Some(url.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn resolved_sha256(&self) -> Option<String> {
+        if let Some(hash) = &self.sha256 {
+            let trimmed = hash.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Some(hashes) = &self.hashes {
+            if let Some(hash) = hashes.get("sha256") {
+                let trimmed = hash.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+        if let Some(files) = &self.files {
+            if let Some(hash) = &files.sha256 {
+                let trimmed = hash.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
                 }
             }
         }

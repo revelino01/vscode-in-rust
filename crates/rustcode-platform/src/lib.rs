@@ -5,6 +5,7 @@
 //! and theme styling (`ThemeService`).
 
 pub mod accessibility;
+pub mod backups;
 pub mod commands;
 pub mod configuration;
 pub mod fs;
@@ -15,6 +16,7 @@ pub mod profiles;
 pub mod render;
 pub mod storage;
 pub mod theme;
+pub mod trust;
 pub mod workspace_fs;
 
 pub use accessibility::{
@@ -22,6 +24,7 @@ pub use accessibility::{
     AccessibilityTree, AccessibleLive, AccessibleNode, AccessibleRole, AccessibleState,
     AccessibleTextSelection, NodeIdRegistry,
 };
+pub use backups::{workspace_backup_hash, BackupEntry, BackupService, HotExitMode};
 pub use commands::{CommandCallback, CommandRegistry};
 pub use configuration::{
     ConfigurationChangeEvent, ConfigurationInspection, ConfigurationService, ConfigurationTarget,
@@ -67,6 +70,10 @@ pub use storage::{
 pub use theme::{
     detect_os_high_contrast, ColorTheme, IconDefinition, IconTheme, ProductIconDefinition,
     ProductIconTheme, ThemeKind, ThemeService, TokenColorRule,
+};
+pub use trust::{
+    normalize_trust_folder_identifier, StartupPromptMode, TrustChangeEvent, TrustSettings,
+    TrustUriKind, TrustedFolderEntry, UntrustedFilesMode, WorkspaceTrustService,
 };
 
 #[doc(hidden)]

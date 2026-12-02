@@ -20,6 +20,7 @@ Options:
   --connection-token <token>     Token clients must present (TCP mode)
   --connection-token-file <f>    Read the token from a file
   --without-connection-token     Allow TCP connections without a token (unsafe)
+  --fs-root <path>               Restrict remote fs.* operations to this root (repeatable)
   --node <path>                  Node.js binary for the remote extension host
   --ext-host-entry <path>        ext-host-js/rpc-bridge.js entry script
   --version                      Print version and exit
@@ -33,6 +34,7 @@ struct Args {
     without_token: bool,
     node: Option<PathBuf>,
     entry: Option<PathBuf>,
+    fs_roots: Vec<PathBuf>,
 }
 
 fn parse_args<I: Iterator<Item = String>>(argv: I) -> Result<Option<Args>, String> {
@@ -59,6 +61,7 @@ fn parse_args<I: Iterator<Item = String>>(argv: I) -> Result<Option<Args>, Strin
                 args.token = Some(token.trim().to_string());
             }
             "--without-connection-token" => args.without_token = true,
+            "--fs-root" => args.fs_roots.push(PathBuf::from(value("--fs-root")?)),
             "--node" => args.node = Some(PathBuf::from(value("--node")?)),
             "--ext-host-entry" => args.entry = Some(PathBuf::from(value("--ext-host-entry")?)),
             other => return Err(format!("unknown argument '{other}'\n\n{USAGE}")),
@@ -116,6 +119,7 @@ pub fn run<I: Iterator<Item = String>>(argv: I) -> i32 {
         connection_token: args.token.clone(),
         node_binary: args.node.clone(),
         ext_host_entry: args.entry.clone(),
+        fs_roots: args.fs_roots.clone(),
     };
     runtime.block_on(async move {
         if args.stdio {

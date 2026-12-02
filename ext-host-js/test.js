@@ -2148,6 +2148,29 @@ exec.end(true, 200);
     assert(pong.pong === true && pong.memory && typeof pong.memory.rssBytes === 'number', 'extHost.ping failed');
     const diag = rpc.getModuleResolutionDiagnostics();
     assert(diag.hookInstalled === true && diag.mode === 'native-node' && diag.nativeBuiltinsAvailable === true, 'module resolution diagnostics failed');
+
+    // 5. Workspace Trust: workspace.isTrusted + workspace.onDidGrantWorkspaceTrust + webview.asWebviewUri
+    let grantEvents = 0;
+    const trustDisp = vscode.workspace.onDidGrantWorkspaceTrust(() => {
+      grantEvents += 1;
+    });
+    rpc.dispatchNotification('workspace.onDidChangeTrust', { isTrusted: false });
+    assert(vscode.workspace.isTrusted === false, 'workspace.isTrusted should become false on Restricted Mode');
+    rpc.dispatchNotification('workspace.onDidGrantWorkspaceTrust', { isTrusted: true });
+    assert(vscode.workspace.isTrusted === true, 'workspace.isTrusted should become true on trust grant');
+    assert(grantEvents === 1, 'onDidGrantWorkspaceTrust should fire once on grant');
+    // Repeated grant notification must not double-fire
+    rpc.dispatchNotification('workspace.onDidGrantWorkspaceTrust', { isTrusted: true });
+    assert(grantEvents === 1, 'onDidGrantWorkspaceTrust should not double-fire');
+    trustDisp.dispose();
+
+    const samplePanel = vscode.window.createWebviewPanel('phase12.sec', 'SecPanel', 1, {
+      enableScripts: false,
+      localResourceRoots: [vscode.Uri.file('/tmp/assets')],
+    });
+    const mappedUri = samplePanel.webview.asWebviewUri(vscode.Uri.file('/tmp/assets/app.js'));
+    assert(mappedUri.scheme === 'rustcode-webview' && mappedUri.path.endsWith('/assets/app.js'), 'asWebviewUri should map file URI to rustcode-webview');
+    samplePanel.dispose();
   }
 
   console.log('All JavaScript extension host tests passed successfully!');

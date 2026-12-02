@@ -5,7 +5,10 @@ use crate::multi_window::{
     OpenRequest, SingleInstanceBind, SingleInstanceIpc, SingleInstanceIpcServer, WindowManager,
     WindowRouteDecision,
 };
-use crate::runtime::{apply_open_request, bootstrap_app, save_workbench_state, BootstrappedApp, RuntimeLoop};
+use crate::runtime::{
+    apply_open_request, bootstrap_app, finalize_window_hot_exit, save_workbench_state,
+    BootstrappedApp, RuntimeLoop,
+};
 use crate::RustCodeContext;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -507,9 +510,11 @@ impl DesktopApp {
     }
 
     fn close_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        let will_exit = self.windows.len() <= 1;
         if let Some(mut win) = self.windows.remove(&window_id) {
             if !win.shutdown_done {
                 win.shutdown_done = true;
+                finalize_window_hot_exit(&mut win.window, will_exit);
                 let _ = save_workbench_state(&win.window);
             }
             self.logical_to_winit.remove(&win.logical_id);
@@ -530,6 +535,7 @@ impl DesktopApp {
             for w in self.windows.values_mut() {
                 if !w.shutdown_done {
                     w.shutdown_done = true;
+                    finalize_window_hot_exit(&mut w.window, true);
                     let _ = save_workbench_state(&w.window);
                 }
             }

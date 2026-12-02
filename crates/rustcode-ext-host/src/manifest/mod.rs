@@ -37,7 +37,137 @@ pub struct ExtensionManifest {
     pub license: Option<String>,
     #[serde(default)]
     pub repository: Option<Value>,
+    #[serde(default)]
+    pub capabilities: Option<ExtensionCapabilities>,
     pub contributes: Option<Contributions>,
+}
+
+/// How an extension operates inside an untrusted workspace (`capabilities.untrustedWorkspaces`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UntrustedWorkspacesSupport {
+    Supported,
+    Limited,
+    #[default]
+    Unsupported,
+}
+
+impl Serialize for UntrustedWorkspacesSupport {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Supported => serializer.serialize_bool(true),
+            Self::Unsupported => serializer.serialize_bool(false),
+            Self::Limited => serializer.serialize_str("limited"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for UntrustedWorkspacesSupport {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = Value::deserialize(deserializer)?;
+        match val {
+            Value::Bool(true) => Ok(Self::Supported),
+            Value::Bool(false) => Ok(Self::Unsupported),
+            Value::String(ref s) if s.eq_ignore_ascii_case("limited") => Ok(Self::Limited),
+            Value::String(ref s) if s.eq_ignore_ascii_case("true") => Ok(Self::Supported),
+            Value::String(ref s) if s.eq_ignore_ascii_case("false") => Ok(Self::Unsupported),
+            _ => Err(serde::de::Error::custom(
+                "expected boolean or \"limited\" for untrustedWorkspaces.supported",
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct UntrustedWorkspacesCapability {
+    #[serde(default)]
+    pub supported: Option<UntrustedWorkspacesSupport>,
+    #[serde(default)]
+    pub restricted_configurations: Vec<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtensionCapabilities {
+    #[serde(default)]
+    pub untrusted_workspaces: Option<UntrustedWorkspacesCapability>,
+}
+
+impl ExtensionManifest {
+    /// Resolve untrusted-workspace compatibility from `capabilities.untrustedWorkspaces`.
+    /// Extensions without executable `main` entry points (themes, grammars, language packs)
+    /// are treated as supported in Restricted Mode when `capabilities.untrustedWorkspaces` is omitted.
+    pub fn untrusted_workspace_support(&self) -> UntrustedWorkspacesSupport {
+        if let Some(cap) = self
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.untrusted_workspaces.as_ref())
+            .and_then(|u| u.supported)
+        {
+            return cap;
+        }
+        if self.main.as_deref().is_none_or(|m| m.trim().is_empty()) {
+            UntrustedWorkspacesSupport::Supported
+        } else {
+            UntrustedWorkspacesSupport::Unsupported
+        }
+    }
+
+    /// Returns `true` if this extension is permitted to activate in Restricted Mode (`true` or `"limited"`).
+    pub fn is_supported_in_untrusted_workspace(&self) -> bool {
+        !matches!(
+            self.untrusted_workspace_support(),
+            UntrustedWorkspacesSupport::Unsupported
+        )
+    }
+
+    /// Collect all setting keys marked `"restricted": true` in `contributes.configuration`
+    /// plus any `capabilities.untrustedWorkspaces.restrictedConfigurations`.
+    pub fn restricted_configuration_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |key: &str| {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() && !out.iter().any(|k: &String| k == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        };
+
+        if let Some(cap) = self
+            .capabilities
+            .as_ref()
+            .and_then(|c| c.untrusted_workspaces.as_ref())
+        {
+            for k in &cap.restricted_configurations {
+                push_unique(k);
+            }
+        }
+
+        if let Some(cfg) = self.contributes.as_ref().and_then(|c| c.configuration.as_ref()) {
+            let schemas: Vec<&Value> = match cfg {
+                Value::Array(arr) => arr.iter().collect(),
+                obj @ Value::Object(_) => vec![obj],
+                _ => Vec::new(),
+            };
+            for schema in schemas {
+                if let Some(props) = schema.get("properties").and_then(|v| v.as_object()) {
+                    for (key, def) in props {
+                        if def.get("restricted").and_then(|v| v.as_bool()) == Some(true) {
+                            push_unique(key);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -488,6 +618,18 @@ impl LoadedExtension {
                 || self.manifest.name.eq_ignore_ascii_case(trimmed))
     }
 
+    pub fn is_supported_in_untrusted_workspace(&self) -> bool {
+        self.manifest.is_supported_in_untrusted_workspace()
+    }
+
+    pub fn untrusted_workspace_support(&self) -> UntrustedWorkspacesSupport {
+        self.manifest.untrusted_workspace_support()
+    }
+
+    pub fn restricted_configuration_keys(&self) -> Vec<String> {
+        self.manifest.restricted_configuration_keys()
+    }
+
     /// Extract contributed language packs from `contributes.localizations`.
     pub fn localization_packs(&self) -> Vec<RegisteredLanguagePack> {
         let Some(localizations) = self
@@ -653,6 +795,31 @@ impl ExtensionLoader {
                     || ext.manifest.activation_events.contains(&event.to_string())
             })
             .collect()
+    }
+
+    /// Find extensions eligible to activate for `event` given current workspace trust.
+    pub fn extensions_for_event_with_trust(
+        &self,
+        event: &str,
+        is_workspace_trusted: bool,
+    ) -> Vec<&LoadedExtension> {
+        self.extensions_for_event(event)
+            .into_iter()
+            .filter(|ext| is_workspace_trusted || ext.is_supported_in_untrusted_workspace())
+            .collect()
+    }
+
+    /// Collect all restricted configuration keys contributed by loaded extensions.
+    pub fn restricted_configuration_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for ext in &self.extensions {
+            for k in ext.restricted_configuration_keys() {
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys
     }
 
     pub fn loaded_extensions(&self) -> &[LoadedExtension] {
@@ -1173,5 +1340,80 @@ mod tests {
             .as_ref()
             .unwrap()
             .exists());
+    }
+
+    #[test]
+    fn test_manifest_untrusted_workspaces_and_restricted_configuration_parsing() {
+        let limited_json = r#"{
+            "name": "limited-ext",
+            "publisher": "pub",
+            "version": "1.0.0",
+            "main": "./dist/ext.js",
+            "capabilities": {
+                "untrustedWorkspaces": {
+                    "supported": "limited",
+                    "description": "Server path disabled when untrusted",
+                    "restrictedConfigurations": ["limitedExt.binaryPath"]
+                }
+            },
+            "contributes": {
+                "configuration": {
+                    "title": "Limited Ext",
+                    "properties": {
+                        "limitedExt.enable": { "type": "boolean", "default": true },
+                        "limitedExt.secretToolPath": { "type": "string", "restricted": true }
+                    }
+                }
+            }
+        }"#;
+        let limited = ExtensionLoader::parse_manifest(limited_json).unwrap();
+        assert_eq!(
+            limited.untrusted_workspace_support(),
+            UntrustedWorkspacesSupport::Limited
+        );
+        assert!(limited.is_supported_in_untrusted_workspace());
+        let restricted = limited.restricted_configuration_keys();
+        assert!(restricted.contains(&"limitedExt.binaryPath".to_string()));
+        assert!(restricted.contains(&"limitedExt.secretToolPath".to_string()));
+        assert!(!restricted.contains(&"limitedExt.enable".to_string()));
+
+        let blocked = ExtensionLoader::parse_manifest(
+            r#"{
+                "name": "blocked-ext",
+                "publisher": "pub",
+                "version": "1.0.0",
+                "main": "./ext.js",
+                "capabilities": { "untrustedWorkspaces": { "supported": false } }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            blocked.untrusted_workspace_support(),
+            UntrustedWorkspacesSupport::Unsupported
+        );
+        assert!(!blocked.is_supported_in_untrusted_workspace());
+
+        let allowed = ExtensionLoader::parse_manifest(
+            r#"{
+                "name": "safe-ext",
+                "publisher": "pub",
+                "version": "1.0.0",
+                "main": "./ext.js",
+                "capabilities": { "untrustedWorkspaces": { "supported": true } }
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            allowed.untrusted_workspace_support(),
+            UntrustedWorkspacesSupport::Supported
+        );
+        assert!(allowed.is_supported_in_untrusted_workspace());
+
+        // Theme/declarative extension without main is always supported even without capabilities field
+        let declarative = ExtensionLoader::parse_manifest(
+            r#"{ "name": "theme-only", "publisher": "pub", "version": "1.0.0" }"#,
+        )
+        .unwrap();
+        assert!(declarative.is_supported_in_untrusted_workspace());
     }
 }

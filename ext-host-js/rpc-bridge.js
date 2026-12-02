@@ -949,6 +949,15 @@ const rpc = {
       options: options || {},
       cspSource: 'rustcode-webview:',
       asWebviewUri(uri) {
+        if (!uri) return uri;
+        const parsed = typeof uri === 'string' ? Uri.file(uri) : uri;
+        if (parsed && parsed.scheme === 'file' && typeof parsed.path === 'string') {
+          return Uri.from({
+            scheme: 'rustcode-webview',
+            authority: 'local',
+            path: parsed.path,
+          });
+        }
         return uri;
       },
     };

@@ -23,9 +23,11 @@ use crate::merge_editor::{MergeEditorAction, MergeEditorView};
 use crate::notebook::NotebookEditorView;
 use crate::refactor_preview::{FileUndoSnapshot, WorkspaceEditUndoEntry};
 use crate::settings_ui::SettingsUiView;
+use crate::trust_ui::{TrustManagerAction, TrustManagerView};
 use crate::webview::WebviewEditorView;
 use crate::workspace::Workspace;
 use rustcode_platform::configuration::ConfigurationService;
+use rustcode_platform::trust::WorkspaceTrustService;
 
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -638,6 +640,7 @@ pub enum EditorAreaAction {
     },
     GroupClosed(usize),
     MergeEditor(MergeEditorAction),
+    Trust(TrustManagerAction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -676,6 +679,7 @@ pub struct EditorAreaView {
     primary_webview_group: HashMap<String, usize>,
     pub closed_webview_panels: Vec<String>,
     pub settings_views: HashMap<String, SettingsUiView>,
+    pub trust_views: HashMap<String, TrustManagerView>,
     pub notebooks: HashMap<String, NotebookEditorView>,
     pub grammar_registry: Arc<GrammarRegistry>,
     pub language_configs: LanguageConfigurationRegistry,
@@ -718,6 +722,7 @@ impl EditorAreaView {
             primary_webview_group: HashMap::new(),
             closed_webview_panels: Vec::new(),
             settings_views: HashMap::new(),
+            trust_views: HashMap::new(),
             notebooks: HashMap::new(),
             grammar_registry: Arc::new(GrammarRegistry::new()),
             language_configs: LanguageConfigurationRegistry::new(),
@@ -1449,6 +1454,23 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    pub fn open_trust_manager(
+        &mut self,
+        trust_service: WorkspaceTrustService,
+        folders: Vec<String>,
+    ) {
+        let uri = "rustcode://trust";
+        let group = self.model.current_group();
+        group.open_tab(uri, "Workspace Trust", false);
+        let view = self
+            .trust_views
+            .entry(uri.to_string())
+            .or_insert_with(|| TrustManagerView::new(trust_service.clone()));
+        view.sync_from_service(trust_service, folders);
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
     pub fn split_active_group(&mut self, direction: SplitDirection) -> usize {
         let prev_gid = self.model.active_group_id();
         let active_uri = self
@@ -1673,6 +1695,7 @@ impl EditorAreaView {
         self.diff_editors.retain(|u, _| open_uris.contains(u));
         self.merge_editors.retain(|u, _| open_uris.contains(u));
         self.settings_views.retain(|u, _| open_uris.contains(u));
+        self.trust_views.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -1886,12 +1909,20 @@ impl EditorAreaView {
         self.model.current_group().open_tab(uri, title, is_preview);
 
         if !self.editors.contains_key(uri) {
-            let path_buf = Some(rustcode_platform::file_uri_to_path(uri));
+            let path_buf = if uri.starts_with("untitled:")
+                || uri.starts_with("settings://")
+                || uri.starts_with("rustcode://")
+            {
+                None
+            } else {
+                Some(rustcode_platform::file_uri_to_path(uri))
+            };
 
             let grammar = if let Some(p) = &path_buf {
                 self.grammar_registry.get_for_path(p)
             } else {
-                self.grammar_registry.get_by_id("plaintext").unwrap()
+                self.grammar_registry
+                    .get_for_path(std::path::Path::new(title))
             };
 
             let doc = Arc::new(RwLock::new(TextDocument::new(
@@ -2273,6 +2304,12 @@ impl EditorAreaView {
             webview.handle_event(event, content_rect)
         } else if let Some(settings_view) = self.settings_views.get_mut(&uri) {
             settings_view.handle_event(event, content_rect)
+        } else if let Some(trust_view) = self.trust_views.get_mut(&uri) {
+            let res = trust_view.handle_event(event, content_rect);
+            if let Some(act) = trust_view.take_last_action() {
+                self.last_action = Some(EditorAreaAction::Trust(act));
+            }
+            res
         } else if let Some(notebook) = self.notebooks.get_mut(&uri) {
             let res = notebook.handle_event(event, content_rect);
             self.sync_dirty_states();
@@ -2464,6 +2501,8 @@ impl View for EditorAreaView {
                     webview.render(content_rect, theme, font, scene);
                 } else if let Some(settings_view) = self.settings_views.get(&tab.uri) {
                     settings_view.render(content_rect, theme, font, scene);
+                } else if let Some(trust_view) = self.trust_views.get(&tab.uri) {
+                    trust_view.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {

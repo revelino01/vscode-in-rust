@@ -11,7 +11,36 @@ const {
   WorkspaceEdit,
   LogLevel,
   DataTransfer,
+  Uri,
 } = require('./types');
+
+function serializeWebviewOptions(options) {
+  if (!options || typeof options !== 'object') return {};
+  const copy = { ...options };
+  if (Array.isArray(options.localResourceRoots)) {
+    copy.localResourceRoots = options.localResourceRoots.map((entry) => {
+      if (typeof entry === 'string') return entry;
+      if (entry && typeof entry === 'object') {
+        return entry.fsPath || entry.path || (typeof entry.toString === 'function' ? entry.toString() : '');
+      }
+      return '';
+    }).filter(Boolean);
+  }
+  return copy;
+}
+
+function toWebviewResourceUri(uri) {
+  if (!uri) return uri;
+  const parsed = typeof uri === 'string' ? Uri.file(uri) : uri;
+  if (parsed && parsed.scheme === 'file' && typeof parsed.path === 'string') {
+    return Uri.from({
+      scheme: 'rustcode-webview',
+      authority: 'local',
+      path: parsed.path,
+    });
+  }
+  return uri;
+}
 const workspace = require('./workspace');
 
 class StatusBarItemProxy {
@@ -710,8 +739,15 @@ const window = {
   // Webview
   createWebviewPanel(viewType, title, showOptions = {}, options = {}) {
     const id = `webview_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-    rpc.fireAndForget('window.createWebviewPanel', { id, viewType, title, showOptions, options });
-    return rpc.createWebviewPanelProxy(id, viewType, title, options);
+    const normalizedOptions = serializeWebviewOptions(options);
+    rpc.fireAndForget('window.createWebviewPanel', {
+      id,
+      viewType,
+      title,
+      showOptions,
+      options: normalizedOptions,
+    });
+    return rpc.createWebviewPanelProxy(id, viewType, title, normalizedOptions);
   },
 
   // WebviewView (Sidebar / Panel contributed views)
@@ -722,8 +758,9 @@ const window = {
     if (!provider || typeof provider.resolveWebviewView !== 'function') {
       throw new Error('registerWebviewViewProvider requires provider.resolveWebviewView()');
     }
-    _webviewViewProviders.set(viewId, { provider, options });
-    rpc.fireAndForget('window.registerWebviewViewProvider', { viewId, options });
+    const normalizedOptions = serializeWebviewOptions(options);
+    _webviewViewProviders.set(viewId, { provider, options: normalizedOptions });
+    rpc.fireAndForget('window.registerWebviewViewProvider', { viewId, options: normalizedOptions });
     return new Disposable(() => {
       _webviewViewProviders.delete(viewId);
       _webviewViews.delete(viewId);
@@ -832,8 +869,8 @@ const window = {
           await rpc.call('window.postMessageToWebviewView', { viewId, message });
           return true;
         },
-        asWebviewUri(uri) { return uri; },
-        cspSource: 'https://*.vscode-cdn.net',
+        asWebviewUri(uri) { return toWebviewResourceUri(uri); },
+        cspSource: 'rustcode-webview:',
       },
       _msgEmitter: msgEmitter,
     };

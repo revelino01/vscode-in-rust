@@ -753,4 +753,183 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&temp_root);
     }
+
+    #[test]
+    fn test_vsix_zip_slip_ads_symlink_and_zip_bomb_rejected() {
+        use super::downloader::{sha256_hex, VsixUnpackLimits};
+
+        // 1. Verify SHA-256 against known NIST vectors ("", "abc")
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let build_malicious_zip = |bad_entry: Option<&str>, symlink: bool, big_zeros: Option<usize>| -> Vec<u8> {
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut buffer);
+                let stored =
+                    SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+                zip.start_file("extension/package.json", stored).unwrap();
+                zip.write_all(br#"{"name":"bad","publisher":"evil","version":"1.0.0"}"#)
+                    .unwrap();
+
+                if let Some(entry) = bad_entry {
+                    zip.start_file(entry, stored).unwrap();
+                    zip.write_all(b"pwn").unwrap();
+                }
+                if symlink {
+                    zip.add_symlink("extension/link.txt", "../../etc/passwd", stored)
+                        .unwrap();
+                }
+                if let Some(size) = big_zeros {
+                    let deflated = SimpleFileOptions::default()
+                        .compression_method(zip::CompressionMethod::Deflated);
+                    zip.start_file("extension/bomb.bin", deflated).unwrap();
+                    zip.write_all(&vec![0u8; size]).unwrap();
+                }
+                zip.finish().unwrap();
+            }
+            buffer.into_inner()
+        };
+
+        let temp_root = unique_temp_dir("rustcode_vsix_security");
+        let opts = [
+            "../escape.txt",
+            "extension/../../escape.txt",
+            "/etc/passwd",
+            r"extension\backslash.txt",
+            "C:drive.txt",
+            "C:/abs.txt",
+            "extension/file.txt:ads:$DATA",
+        ];
+        for entry in opts {
+            let vsix = build_malicious_zip(Some(entry), false, None);
+            let out = temp_root.join("out_bad");
+            let res = ExtensionDownloader::unpack_vsix(&vsix, &out);
+            assert!(
+                matches!(res, Err(MarketplaceError::Archive(_))),
+                "expected Archive error for {}",
+                entry
+            );
+            assert!(!out.exists(), "failed unpack must not create target dir for {}", entry);
+        }
+
+        // Symlink entry inside VSIX rejected
+        let sym_vsix = build_malicious_zip(None, true, None);
+        let out_sym = temp_root.join("out_sym");
+        assert!(matches!(
+            ExtensionDownloader::unpack_vsix(&sym_vsix, &out_sym),
+            Err(MarketplaceError::Archive(_))
+        ));
+        assert!(!out_sym.exists());
+
+        // Zip bomb rejected by compression ratio limit (512 KiB of zeros deflated < 1 KiB -> >500x ratio)
+        let bomb_vsix = build_malicious_zip(None, false, Some(512 * 1024));
+        let out_bomb = temp_root.join("out_bomb");
+        assert!(matches!(
+            ExtensionDownloader::unpack_vsix(&bomb_vsix, &out_bomb),
+            Err(MarketplaceError::Archive(_))
+        ));
+        assert!(!out_bomb.exists());
+
+        // Tight total-byte and max-entry limits rejected cleanly
+        let benign = create_test_vsix(
+            r#"{"name":"ok","publisher":"pub","version":"1.0.0"}"#,
+            None,
+        );
+        let out_tight = temp_root.join("out_tight");
+        assert!(matches!(
+            ExtensionDownloader::unpack_vsix_with_limits(
+                &benign,
+                &out_tight,
+                VsixUnpackLimits {
+                    max_entries: 1,
+                    ..Default::default()
+                }
+            ),
+            Err(MarketplaceError::Archive(_))
+        ));
+        assert!(matches!(
+            ExtensionDownloader::unpack_vsix_with_limits(
+                &benign,
+                &out_tight,
+                VsixUnpackLimits {
+                    max_total_uncompressed_bytes: 10,
+                    ..Default::default()
+                }
+            ),
+            Err(MarketplaceError::Archive(_))
+        ));
+        assert!(!out_tight.exists());
+
+        let _ = std::fs::remove_dir_all(&temp_root);
+    }
+
+    #[tokio::test]
+    async fn test_marketplace_sha256_verification_and_identifier_sanitisation() {
+        use super::downloader::sha256_hex;
+
+        let temp_ext_dir = unique_temp_dir("rustcode_vsix_sha256");
+        let transport = Arc::new(MockHttpTransport::new());
+        let dl_url = "https://open-vsx.org/api/pub/tool/1.0.0/file/tool.vsix";
+        let vsix = create_test_vsix(
+            r#"{"name":"tool","publisher":"pub","version":"1.0.0"}"#,
+            None,
+        );
+        let good_sha = sha256_hex(&vsix);
+
+        transport.set_response(
+            "https://open-vsx.org/api/pub/tool",
+            serde_json::to_vec(&json!({
+                "namespace": "pub",
+                "name": "tool",
+                "version": "1.0.0",
+                "files": {
+                    "download": dl_url,
+                    "sha256": good_sha
+                }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(dl_url, vsix.clone());
+
+        let client = Arc::new(MarketplaceClient::new("https://open-vsx.org/api", transport.clone()));
+        let installer = ExtensionInstaller::new(client, &temp_ext_dir);
+        let installed = installer
+            .install_from_marketplace("pub", "tool", None)
+            .await
+            .unwrap();
+        assert_eq!(installed.manifest.name, "tool");
+
+        // Wrong SHA-256 fails cleanly without modifying install dir
+        assert!(matches!(
+            installer.install_from_vsix_with_sha256(&vsix, Some(&"0".repeat(64)), None),
+            Err(MarketplaceError::Archive(_))
+        ));
+
+        // Reserved OS device name and ADS in publisher/name rejected
+        let ads_vsix = create_test_vsix(
+            r#"{"name":"foo:bar","publisher":"pub","version":"1.0.0"}"#,
+            None,
+        );
+        assert!(matches!(
+            installer.install_from_vsix(&ads_vsix, None),
+            Err(MarketplaceError::InvalidManifest(_))
+        ));
+        let con_vsix = create_test_vsix(
+            r#"{"name":"good","publisher":"CON","version":"1.0.0"}"#,
+            None,
+        );
+        assert!(matches!(
+            installer.install_from_vsix(&con_vsix, None),
+            Err(MarketplaceError::InvalidManifest(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&temp_ext_dir);
+    }
 }

@@ -29,7 +29,9 @@ pub use diff::{
     myers_diff, DiffCell, DiffChange, DiffEditorView, DiffModel, DiffOpKind, DiffViewMode, EditOp,
     InlineDiffRow, SideBySideDiffRow,
 };
-pub use document::{AutoSaveConfig, AutoSaveMode, AutoSaveService, TextDocument, TextEncoding};
+pub use document::{
+    AutoSaveConfig, AutoSaveMode, AutoSaveService, EndOfLine, TextDocument, TextEncoding,
+};
 pub use find_replace::{
     FindMatch, FindReplaceClickTarget, FindReplaceFocus, FindReplaceLayout, FindReplaceWidget,
 };

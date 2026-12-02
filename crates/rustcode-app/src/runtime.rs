@@ -12,6 +12,7 @@ use rustcode_ext_host::marketplace::WorkspaceExtensionsRecommendations;
 use rustcode_ext_host::rpc::{NodeExtHostConfig, NodeExtHostProcess, RpcWireFormat};
 use rustcode_ext_host::runtime_health::{ExtHostWatchdog, WatchdogHealth};
 use rustcode_ext_host::window::NotificationSeverity;
+use rustcode_platform::backups::{BackupService, HotExitMode};
 use rustcode_platform::fs::{
     file_uri_to_path, is_file_uri, path_to_file_uri, strip_windows_verbatim_prefix,
     FileChangeEvent, FileChangeType, FileSystemWatcher,
@@ -29,6 +30,7 @@ use rustcode_platform::storage::{
     StorageBackend, StorageError,
 };
 use rustcode_platform::theme::ThemeService;
+use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::resolve_locale;
 use rustcode_workbench::workbench_view::FocusedRegion;
 use rustcode_workbench::WorkbenchWindow;
@@ -509,6 +511,8 @@ pub fn load_disk_resources_for_locale(
     load_extension_language_configs(&mut ctx.language_configs, &ctx.ext_loader);
     load_extension_menus(&mut ctx.context_menus, &ctx.ext_loader);
     discover_builtin_language_packs(ctx, locale);
+    ctx.config
+        .add_restricted_settings(ctx.ext_loader.restricted_configuration_keys());
     let _ = ctx.theme.sync_with_configuration(&ctx.config);
 }
 
@@ -786,6 +790,26 @@ fn apply_paths_and_goto(
     }
 }
 
+/// Finalize dirty-buffer backups on window close or application shutdown per `files.hotExit`.
+pub fn finalize_window_hot_exit(window: &mut WorkbenchWindow, app_exiting: bool) {
+    window.sync_hot_exit_config();
+    match window.hot_exit_mode() {
+        HotExitMode::Off => {
+            window.backup_service.clear_workspace_backups();
+        }
+        HotExitMode::OnExit => {
+            if app_exiting {
+                window.flush_backups();
+            } else {
+                window.backup_service.clear_workspace_backups();
+            }
+        }
+        HotExitMode::OnExitAndWindowClose => {
+            window.flush_backups();
+        }
+    }
+}
+
 /// Apply CLI positional `[path...]` and `--goto <file:line[:col]>` arguments to `window`.
 pub fn apply_cli_targets(window: &mut WorkbenchWindow, opts: &CliOptions, restore_saved: bool) {
     apply_paths_and_goto(window, &opts.paths, &opts.goto, restore_saved, opts.gui);
@@ -866,14 +890,60 @@ pub fn bootstrap_app(
         .language_bridge
         .set_extension_loader(Arc::clone(&shared_ext_loader));
 
+    let trust_service = WorkspaceTrustService::from_app_paths(&app_paths);
+    let initial_ws_root = workspace_dirs.first().map(PathBuf::as_path);
+    let backup_service = Arc::new(BackupService::from_app_paths(&app_paths, initial_ws_root));
+    crate::crash_recovery::install_panic_hook(
+        app_paths.crashes_dir(),
+        Arc::clone(&backup_service),
+    );
     let mut window = context
         .create_window()
         .with_argv_path(app_paths.argv_file())
+        .with_trust_service(trust_service)
+        .with_backup_service(backup_service)
         .with_storage_backend(storage_backend)
         .with_clipboard_backend(clipboard_backend)
         .with_file_dialog_backend(file_dialog_backend);
 
     apply_cli_targets(&mut window, opts, true);
+    window.sync_workspace_backup_root();
+    let prior_crashes =
+        crate::crash_recovery::detect_unacknowledged_crashes(&app_paths.crashes_dir());
+    let has_cli_files = !opts.goto.is_empty() || opts.paths.iter().any(|p| !p.is_dir());
+    let restored_backups = if !has_cli_files || !prior_crashes.is_empty() {
+        window.restore_workspace_backups()
+    } else {
+        0
+    };
+    if !prior_crashes.is_empty() {
+        window.last_crash_report_path = prior_crashes.last().map(|c| c.path.clone());
+        let latest_name = prior_crashes
+            .last()
+            .map(|c| c.file_name.as_str())
+            .unwrap_or("crash-report.txt");
+        let detail = format!(
+            "Crash report saved to '{}'. Restored {} unsaved buffer(s).",
+            latest_name, restored_backups
+        );
+        window.view.notifications.push_builtin_toast(
+            "builtin:crashRecovery",
+            NotificationSeverity::Warning,
+            "RustCode recovered from a previous crash.",
+            Some(&detail),
+            &["Open Crash Report", "Dismiss"],
+        );
+        let _ = crate::crash_recovery::acknowledge_crash_reports(
+            &app_paths.crashes_dir(),
+            &prior_crashes,
+        );
+    }
+    window.sync_backups();
+    window.sync_workspace_trust();
+    window.sync_extension_trust_state(&shared_ext_loader.read());
+    if opts.gui {
+        let _ = window.maybe_show_startup_trust_prompt();
+    }
 
     let runtime_cfg = RuntimeLoopConfig {
         disable_extensions: opts.disable_extensions,
@@ -930,6 +1000,8 @@ pub struct RuntimeLoop {
     remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
     remote_was_connected: bool,
     pending_remote_connect: Option<PendingRemoteConnect>,
+    deferred_trust_events: Vec<String>,
+    last_known_trusted: Option<bool>,
 }
 
 /// A remote connect running in the background.
@@ -995,6 +1067,8 @@ impl RuntimeLoop {
             remote_ext_host_child: None,
             remote_was_connected: false,
             pending_remote_connect: None,
+            deferred_trust_events: Vec::new(),
+            last_known_trusted: None,
         })
     }
 
@@ -1039,8 +1113,35 @@ impl RuntimeLoop {
         session: crate::remote::RemoteSession,
         paths: &[String],
     ) {
+        let remote_auth = session.connection.authority.to_authority_string();
+        let default_remote_folder = session
+            .connection
+            .default_folder
+            .clone()
+            .unwrap_or_default();
+        let remote_uris: Vec<String> = if paths.is_empty() {
+            let trimmed = default_remote_folder.trim_start_matches('/');
+            vec![if trimmed.is_empty() {
+                format!("vscode-remote://{remote_auth}/")
+            } else {
+                format!("vscode-remote://{remote_auth}/{trimmed}")
+            }]
+        } else {
+            paths
+                .iter()
+                .map(|p| {
+                    let trimmed = p.trim_start_matches('/');
+                    if trimmed.is_empty() {
+                        format!("vscode-remote://{remote_auth}/")
+                    } else {
+                        format!("vscode-remote://{remote_auth}/{trimmed}")
+                    }
+                })
+                .collect()
+        };
         session.attach(window, paths);
         window.remote_label = Some(session.connection.label());
+        window.set_remote_trust_uris(remote_uris);
         self.remote_was_connected = true;
         self.remote_session = Some(session);
         // Restart the extension host so it follows `remote.extensionHostLocation`.
@@ -1058,6 +1159,7 @@ impl RuntimeLoop {
             session.close(window);
         }
         window.remote_label = None;
+        window.set_remote_trust_uris(Vec::new());
         self.remote_was_connected = false;
     }
 
@@ -1390,6 +1492,11 @@ impl RuntimeLoop {
         // 3. Sync AutoSaveService config, document edits, focus change, and timer ticks
         self.process_auto_save(window);
 
+        // 3b. Sync hotExit setting, stage dirty buffers, and flush debounced backups
+        window.sync_hot_exit_config();
+        window.sync_backups();
+        window.backup_service.flush_due();
+
         // 4. Poll WorkbenchWindow runtime events (PTY, LSP, DAP, Webview IPC, commands)
         window.poll_runtime_events();
 
@@ -1600,6 +1707,20 @@ impl RuntimeLoop {
     }
 
     fn process_ext_host(&mut self, window: &mut WorkbenchWindow) {
+        let is_trusted = window.is_workspace_trusted();
+        let became_trusted = self.last_known_trusted == Some(false) && is_trusted;
+        self.last_known_trusted = Some(is_trusted);
+        if became_trusted {
+            let loader = self.ext_loader.read();
+            window.sync_extension_trust_state(&loader);
+            drop(loader);
+            let deferred = std::mem::take(&mut self.deferred_trust_events);
+            for ev in deferred {
+                self.trigger_activation_event(window, &ev);
+            }
+            self.trigger_activation_event(window, "*");
+        }
+
         if window.pending_ext_host_restart_request {
             window.pending_ext_host_restart_request = false;
             let _ = self.restart_ext_host(window);
@@ -1793,19 +1914,35 @@ impl RuntimeLoop {
 
     /// Trigger activation for all loaded extensions matching `event` (e.g. `"*"`,
     /// `"onLanguage:rust"`, `"onCommand:ext.hello"`), without blocking the UI thread.
+    /// Unsupported extensions in Restricted Mode are withheld until trust is granted.
     pub fn trigger_activation_event(&mut self, window: &WorkbenchWindow, event: &str) {
         if self.config.disable_extensions {
             return;
         }
-        let matching_ids: Vec<(String, bool)> = {
+        let is_trusted = window.is_workspace_trusted();
+        let (matching_ids, any_withheld_by_trust): (Vec<(String, bool)>, bool) = {
             let loader = self.ext_loader.read();
-            loader
-                .extensions_for_event(event)
-                .into_iter()
-                .filter(|ext| !ext.is_activated)
-                .map(|ext| (ext.id(), ext.manifest.main.is_some()))
-                .collect()
+            let all_matches = loader.extensions_for_event(event);
+            let mut withheld = false;
+            let mut eligible = Vec::new();
+            for ext in all_matches {
+                if ext.is_activated {
+                    continue;
+                }
+                if !is_trusted && !ext.is_supported_in_untrusted_workspace() {
+                    withheld = true;
+                    continue;
+                }
+                eligible.push((ext.id(), ext.manifest.main.is_some()));
+            }
+            (eligible, withheld)
         };
+
+        if any_withheld_by_trust
+            && !self.deferred_trust_events.iter().any(|e| e == event)
+        {
+            self.deferred_trust_events.push(event.to_string());
+        }
 
         if matching_ids.is_empty() {
             return;
@@ -1846,7 +1983,9 @@ impl RuntimeLoop {
     /// Gracefully shut down watcher and child processes synchronously.
     pub fn shutdown(&mut self, window: &mut WorkbenchWindow) {
         self.ext_host_shutting_down = true;
+        finalize_window_hot_exit(window, true);
         let _ = save_workbench_state(window);
+        crate::crash_recovery::clear_panic_hook_target();
         if let Some(mut watcher) = self.watcher.take() {
             watcher.dispose();
         }
@@ -2534,5 +2673,188 @@ exports.activate = (context) => {
         assert_eq!(app_en.window.localizer.t("menuBar.file", "File"), "File");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_untrusted_extension_blocked_in_restricted_mode_and_activates_on_grant_without_reload() {
+        let tmp = TempDirGuard::new("rustcode_rt_trust_reactivate");
+        let ws_dir = tmp.path.join("untrusted_ws");
+        let ext_dir = tmp.path.join("restricted-ext");
+        std::fs::create_dir_all(&ws_dir).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("package.json"),
+            r#"{
+                "name": "untrusted-blocked",
+                "publisher": "TestPub",
+                "version": "1.0.0",
+                "main": "./ext.js",
+                "activationEvents": ["*"],
+                "capabilities": { "untrustedWorkspaces": { "supported": false } }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("ext.js"),
+            "exports.activate = () => ({ trustedOk: true });\n",
+        )
+        .unwrap();
+
+        let mut ctx = RustCodeContext::new();
+        ctx.ext_loader.load_from_dir(&ext_dir).unwrap();
+        let shared_loader = Arc::new(RwLock::new(ctx.ext_loader.clone()));
+        ctx.language_bridge
+            .set_extension_loader(Arc::clone(&shared_loader));
+
+        let mut win = ctx
+            .create_window()
+            .with_trust_service(rustcode_platform::trust::WorkspaceTrustService::in_memory());
+        win.open_workspace(&ws_dir);
+        win.sync_extension_trust_state(&shared_loader.read());
+        assert!(!win.is_workspace_trusted());
+        assert!(win
+            .view
+            .extensions_view
+            .is_extension_disabled_by_trust("TestPub.untrusted-blocked"));
+
+        let mut rt_loop = RuntimeLoop::new_with_shared_loader(
+            RuntimeLoopConfig {
+                disable_extensions: false,
+                ..Default::default()
+            },
+            Arc::clone(&shared_loader),
+        )
+        .unwrap();
+
+        // First tick in Restricted Mode must NOT activate the unsupported extension
+        rt_loop.tick(&mut win);
+        assert!(!shared_loader.read().is_activated("TestPub.untrusted-blocked"));
+
+        // Grant trust -> next tick activates immediately without window reload!
+        win.grant_workspace_trust().unwrap();
+        assert!(!win
+            .view
+            .extensions_view
+            .is_extension_disabled_by_trust("TestPub.untrusted-blocked"));
+        rt_loop.tick(&mut win);
+        if rt_loop.is_ext_host_running() {
+            for _ in 0..60 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                rt_loop.tick(&mut win);
+                if shared_loader.read().is_activated("TestPub.untrusted-blocked") {
+                    break;
+                }
+            }
+            assert!(shared_loader.read().is_activated("TestPub.untrusted-blocked"));
+        }
+    }
+
+    #[test]
+    fn test_bootstrap_hot_exit_modes_and_crash_recovery_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_rt_crash_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let user_data = tmp.join("user-data");
+        let ext_dir = tmp.join("extensions");
+        let ws = tmp.join("workspace");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("a.rs");
+        std::fs::write(&file_a, "fn a() {}\n").unwrap();
+
+        let opts = CliOptions {
+            paths: vec![ws.clone()],
+            user_data_dir: Some(user_data.clone()),
+            extensions_dir: Some(ext_dir.clone()),
+            disable_extensions: true,
+            ..CliOptions::default()
+        };
+
+        // 1. Hot exit onExit preserves dirty edits across shutdown -> restart
+        {
+            let mut app = bootstrap_app(&opts, false).unwrap();
+            assert!(app.window.open_path(&file_a, false));
+            if let Some(ed) = app.window.view.editor_area.active_editor_mut() {
+                ed.insert_text("// unsaved\n");
+            }
+            app.window.view.editor_area.sync_dirty_states();
+            app.window.sync_document_lifecycle();
+            app.runtime_loop.shutdown(&mut app.window);
+        }
+
+        {
+            let mut app2 = bootstrap_app(&opts, false).unwrap();
+            let uri_a = path_to_file_uri(&file_a);
+            let ed = app2.window.view.editor_area.any_editor_for_uri(&uri_a).unwrap();
+            assert!(ed.is_dirty());
+            assert_eq!(ed.text(), "// unsaved\nfn a() {}\n");
+
+            // 2. Setting files.hotExit = "off" clears backups on clean shutdown
+            app2.window
+                .config
+                .set_global("files.hotExit", serde_json::json!("off"));
+            app2.runtime_loop.shutdown(&mut app2.window);
+        }
+
+        {
+            let mut app3 = bootstrap_app(&opts, false).unwrap();
+            let uri_a = path_to_file_uri(&file_a);
+            if let Some(ed) = app3.window.view.editor_area.any_editor_for_uri(&uri_a) {
+                assert!(!ed.is_dirty());
+                assert_eq!(ed.text(), "fn a() {}\n");
+            }
+
+            // 3. Simulated panic with untitled dirty buffer -> next startup shows crash toast & restores buffer
+            let untitled_uri = app3.window.new_untitled_file();
+            if let Some(ed) = app3.window.view.editor_area.active_editor_mut() {
+                ed.insert_text("lost-before-crash");
+            }
+            app3.window.view.editor_area.sync_dirty_states();
+            app3.window.sync_document_lifecycle();
+
+            let _crash_guard = crate::crash_recovery::ScopedCrashTargetGuard::enter(
+                user_data.join("crashes"),
+                Arc::clone(&app3.window.backup_service),
+            );
+            let res = std::panic::catch_unwind(|| {
+                panic!("boom inside workspace");
+            });
+            assert!(res.is_err());
+            drop(_crash_guard);
+            crate::crash_recovery::clear_panic_hook_target();
+
+            let mut recovered_app = bootstrap_app(&opts, false).unwrap();
+            assert!(recovered_app
+                .window
+                .view
+                .notifications
+                .notifications()
+                .iter()
+                .any(|n| n.id == "builtin:crashRecovery"));
+            let restored = recovered_app
+                .window
+                .view
+                .editor_area
+                .any_editor_for_uri(&untitled_uri)
+                .unwrap();
+            assert!(restored.is_dirty());
+            assert_eq!(restored.text(), "lost-before-crash");
+            recovered_app.runtime_loop.shutdown(&mut recovered_app.window);
+        }
+
+        // Subsequent clean startup should NOT show already-acknowledged crash notification
+        let mut clean_next = bootstrap_app(&opts, false).unwrap();
+        assert!(!clean_next
+            .window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == "builtin:crashRecovery"));
+        clean_next.runtime_loop.shutdown(&mut clean_next.window);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -19,6 +19,7 @@ use crate::quickinput::{CommandPalette, CommandPaletteView, PaletteItem};
 use crate::refactor_preview::{RefactorPreviewAction, WorkspaceEditUndoStack};
 use crate::scm::ScmAction;
 use crate::search::{SearchAction, SearchInputFocus, WorkspaceReplaceResult};
+use crate::statusbar::{StatusBarAlignment, StatusBarItem};
 use crate::tasks::{
     default_tasks_json_template, load_tasks_json, TaskOutputEvent, TaskRevealKind, TaskRunner,
     TaskVariableContext,
@@ -26,6 +27,7 @@ use crate::tasks::{
 use crate::terminal_panel::TerminalAction;
 use crate::testing::TestingAction;
 use crate::titlebar::TitleBarAction;
+use crate::trust_ui::TrustManagerAction;
 use crate::workbench_view::{FocusedRegion, WorkbenchAction, WorkbenchView};
 use parking_lot::Mutex;
 use rustcode_base::context_key::ContextKeyService;
@@ -34,7 +36,7 @@ use rustcode_editor::{
     parse_merge_conflicts, CompletionItem, CompletionItemKind as EditorCompletionKind,
     EditorAction, EditorCodeLens, EditorDocumentLink, EditorInlayHint, LspHoverInfo, PeekKind,
     PeekLocationItem, Position, Range, RangeEdit, SemanticTokenSpan, SignatureEntry,
-    SignatureParamInfo, TextDocument, WordWrapMode,
+    SignatureParamInfo, TextDocument, TextEncoding, WordWrapMode, EndOfLine,
 };
 use rustcode_ext_host::manifest::{
     CustomEditorContribution, JsonValidationRegistry, ViewContribution,
@@ -51,6 +53,7 @@ use rustcode_ext_host::webview::{CustomEditorEvent, WebviewEvent, WebviewOptions
 use rustcode_platform::accessibility::{
     AccessibilityAction, AccessibilitySupport, AccessibilityTree,
 };
+use rustcode_platform::backups::{BackupEntry, BackupService, HotExitMode};
 use rustcode_platform::commands::CommandRegistry;
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::fs::FileSystemService;
@@ -66,6 +69,7 @@ use rustcode_platform::render::{
 };
 use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
 use rustcode_platform::theme::ThemeService;
+use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::{write_argv_locale, Localizer};
 use rustcode_protocols::dap::{
     DapClient, DapError, DapMessage, InitializeRequestArguments, LaunchRequestKind,
@@ -247,6 +251,20 @@ pub struct WorkbenchWindow {
     pub pending_new_window_request: bool,
     pub pending_window_close_request: bool,
     pub pending_ext_host_restart_request: bool,
+    pub trust_service: WorkspaceTrustService,
+    pub remote_trust_uris: Vec<String>,
+    pending_trust_action: Option<PendingTrustAction>,
+    pub backup_service: Arc<BackupService>,
+    pub last_crash_report_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone)]
+enum PendingTrustAction {
+    RunTask(String),
+    RunBuildTask,
+    RunTestTask,
+    RunDebugSession(Option<usize>),
+    ReopenInContainer(PathBuf),
 }
 
 /// `(workbench.colorTheme, window.autoDetectHighContrast, preferred HC theme,
@@ -383,10 +401,528 @@ impl WorkbenchWindow {
             pending_new_window_request: false,
             pending_window_close_request: false,
             pending_ext_host_restart_request: false,
+            trust_service: WorkspaceTrustService::assume_trusted(),
+            remote_trust_uris: Vec::new(),
+            pending_trust_action: None,
+            backup_service: Arc::new(BackupService::in_memory()),
+            last_crash_report_path: None,
         };
         win.sync_configuration();
+        win.sync_workspace_trust();
         win.sync_focus_context_keys();
         win
+    }
+
+    pub fn with_trust_service(mut self, trust_service: WorkspaceTrustService) -> Self {
+        self.set_trust_service(trust_service);
+        self
+    }
+
+    pub fn set_trust_service(&mut self, trust_service: WorkspaceTrustService) {
+        self.trust_service = trust_service;
+        self.sync_workspace_trust();
+    }
+
+    pub fn with_backup_service(mut self, backup_service: Arc<BackupService>) -> Self {
+        self.set_backup_service(backup_service);
+        self
+    }
+
+    pub fn set_backup_service(&mut self, backup_service: Arc<BackupService>) {
+        self.backup_service = backup_service;
+        self.sync_workspace_backup_root();
+        self.sync_hot_exit_config();
+    }
+
+    pub fn hot_exit_mode(&self) -> HotExitMode {
+        self.config
+            .get::<String>("files.hotExit")
+            .map(|s| HotExitMode::parse(&s))
+            .unwrap_or_default()
+    }
+
+    pub fn sync_hot_exit_config(&self) {
+        self.backup_service.set_hot_exit_mode(self.hot_exit_mode());
+    }
+
+    pub fn sync_workspace_backup_root(&self) {
+        let ws_root = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.as_path());
+        self.backup_service.set_workspace_root(ws_root);
+    }
+
+    pub fn new_untitled_file(&mut self) -> String {
+        let mut n = 1usize;
+        let (uri, title) = loop {
+            let candidate_uri = format!("untitled:Untitled-{n}");
+            let candidate_slash = format!("untitled://Untitled-{n}");
+            if self
+                .view
+                .editor_area
+                .any_editor_for_uri(&candidate_uri)
+                .is_none()
+                && self
+                    .view
+                    .editor_area
+                    .any_editor_for_uri(&candidate_slash)
+                    .is_none()
+            {
+                break (candidate_uri, format!("Untitled-{n}"));
+            }
+            n += 1;
+        };
+        self.open_file(&uri, &title, "", false);
+        self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
+            if let Some(doc) = &ed.document {
+                doc.write().path = None;
+            }
+        });
+        self.view.focused_region = FocusedRegion::Editor;
+        self.sync_document_lifecycle();
+        uri
+    }
+
+    pub fn revert_active_file(&mut self) -> bool {
+        let Some(uri) = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
+        else {
+            return false;
+        };
+        let Some(doc) = self
+            .view
+            .editor_area
+            .any_editor_for_uri(&uri)
+            .and_then(|ed| ed.document.clone())
+        else {
+            return false;
+        };
+        let reverted = {
+            let mut d = doc.write();
+            d.revert_sync(&self.file_system).is_ok()
+        };
+        if !reverted {
+            return false;
+        }
+        let registry = Arc::clone(&self.view.editor_area.grammar_registry);
+        let theme = self.theme.current().clone();
+        self.view
+            .editor_area
+            .for_each_editor_for_uri_mut(&uri, |ed| {
+                let pos = ed.primary_position();
+                let line_count = ed.buffer.read().line_count().max(1);
+                let clamped_line = pos.line.min(line_count - 1);
+                let line_utf16_len = ed
+                    .buffer
+                    .read()
+                    .get_line_content(clamped_line)
+                    .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
+                ed.set_primary_position(Position::new(clamped_line, pos.column.min(line_utf16_len)));
+                let lang = doc.read().language_id.clone();
+                ed.set_language(&lang, theme.clone(), &registry);
+                ed.recompute_folding();
+            });
+        for group in &mut self.view.editor_area.model.groups {
+            for tab in &mut group.tabs {
+                if tab.uri == uri {
+                    tab.is_dirty = false;
+                }
+            }
+        }
+        self.view.editor_area.sync_dirty_states();
+        self.view
+            .editor_area
+            .sync_breadcrumbs(Some(&self.view.workspace));
+        self.backup_service.remove_backup(&uri);
+        self.sync_document_lifecycle();
+        true
+    }
+
+    pub fn sync_backups(&self) {
+        let mut tab_titles: HashMap<String, String> = HashMap::new();
+        for group in &self.view.editor_area.model.groups {
+            for tab in &group.tabs {
+                tab_titles
+                    .entry(tab.uri.clone())
+                    .or_insert_with(|| tab.title.clone());
+            }
+        }
+        for (uri, ed) in &self.view.editor_area.editors {
+            if uri.starts_with("settings://") || uri.starts_with("rustcode://") {
+                continue;
+            }
+            let is_dirty = ed.is_dirty();
+            if !is_dirty {
+                self.backup_service.remove_backup(uri);
+                continue;
+            }
+            let (file_path, encoding, eol, version, content) = if let Some(doc) = &ed.document {
+                let d = doc.read();
+                (
+                    d.path.as_ref().map(|p| {
+                        rustcode_platform::strip_windows_verbatim_prefix(p.clone())
+                    }),
+                    d.encoding.label().to_string(),
+                    d.eol.label().to_string(),
+                    d.version_id,
+                    d.text(),
+                )
+            } else {
+                let text = ed.text();
+                (
+                    None,
+                    TextEncoding::Utf8.label().to_string(),
+                    EndOfLine::detect(&text).label().to_string(),
+                    1,
+                    text,
+                )
+            };
+            let is_untitled = uri.starts_with("untitled:") || file_path.is_none();
+            let title = tab_titles
+                .get(uri)
+                .cloned()
+                .or_else(|| {
+                    file_path
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| "Untitled".to_string());
+            self.backup_service.stage_dirty(BackupEntry {
+                uri: uri.clone(),
+                title,
+                file_path,
+                is_untitled,
+                encoding,
+                eol,
+                version,
+                content,
+                updated_at_epoch_secs: 0,
+            });
+        }
+    }
+
+    pub fn flush_backups(&self) -> usize {
+        self.sync_backups();
+        self.backup_service.flush_all()
+    }
+
+    pub fn handle_notification_action(&mut self, act: NotificationUiAction) {
+        match act {
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == "builtin:workspaceTrustPrompt" || id == "builtin:trustRequired" => {
+                self.view.notifications.dismiss_local(id);
+                if action_title.eq_ignore_ascii_case("Trust Folder")
+                    || action_title.eq_ignore_ascii_case("Trust")
+                {
+                    let _ = self.grant_workspace_trust();
+                } else if action_title.eq_ignore_ascii_case("Manage Trust") {
+                    self.open_trust_manager();
+                }
+            }
+            NotificationUiAction::Dismiss { ref id }
+                if id == "builtin:workspaceTrustPrompt" || id == "builtin:trustRequired" =>
+            {
+                self.view.notifications.dismiss_local(id);
+                self.pending_trust_action = None;
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == "builtin:crashRecovery" => {
+                self.view.notifications.dismiss_local(id);
+                if action_title.eq_ignore_ascii_case("Open Crash Report") {
+                    if let Some(report_path) = self.last_crash_report_path.clone() {
+                        self.open_path(&report_path, false);
+                    }
+                }
+            }
+            NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
+                if id.starts_with("builtin:") =>
+            {
+                self.view.notifications.dismiss_local(&id);
+            }
+            other => {
+                if let Some(bridge) = &self.language_bridge {
+                    match other {
+                        NotificationUiAction::SelectAction { id, action_title } => {
+                            let _ = bridge.window_manager.respond_notification(
+                                &id,
+                                Some(serde_json::Value::String(action_title)),
+                            );
+                        }
+                        NotificationUiAction::Dismiss { id } => {
+                            let _ = bridge.window_manager.dismiss_notification(&id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn restore_workspace_backups(&mut self) -> usize {
+        let entries = self.backup_service.load_workspace_backups();
+        if entries.is_empty() {
+            return 0;
+        }
+        let count = entries.len();
+        for entry in entries {
+            let title = if !entry.title.is_empty() {
+                entry.title.clone()
+            } else if let Some(path) = &entry.file_path {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("untitled")
+                    .to_string()
+            } else {
+                entry
+                    .uri
+                    .strip_prefix("untitled://")
+                    .or_else(|| entry.uri.strip_prefix("untitled:"))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Untitled")
+                    .to_string()
+            };
+
+            let already_open = self
+                .view
+                .editor_area
+                .any_editor_for_uri(&entry.uri)
+                .is_some();
+            if !already_open {
+                self.open_file(&entry.uri, &title, &entry.content, false);
+            } else {
+                self.view
+                    .editor_area
+                    .for_each_editor_for_uri_mut(&entry.uri, |ed| {
+                        *ed.buffer.write() =
+                            rustcode_editor::PieceTable::from_str(&entry.content);
+                    });
+            }
+
+            let encoding = TextEncoding::from_label(&entry.encoding).unwrap_or_default();
+            let eol = EndOfLine::from_label(&entry.eol);
+            let registry = Arc::clone(&self.view.editor_area.grammar_registry);
+            let active_theme = self.theme.current().clone();
+            let restored_path = if entry.is_untitled {
+                None
+            } else {
+                entry.file_path.clone()
+            };
+
+            self.view
+                .editor_area
+                .for_each_editor_for_uri_mut(&entry.uri, |ed| {
+                    if let Some(doc) = &ed.document {
+                        let lang = {
+                            let mut d = doc.write();
+                            d.path = restored_path.clone();
+                            d.encoding = encoding;
+                            d.eol = eol;
+                            d.version_id =
+                                entry.version.max(d.saved_version_id.saturating_add(1));
+                            d.is_dirty = true;
+                            d.language_id.clone()
+                        };
+                        ed.set_language(&lang, active_theme.clone(), &registry);
+                    }
+                    ed.recompute_folding();
+                });
+
+            self.backup_service.stage_dirty(entry);
+        }
+
+        self.view.editor_area.sync_dirty_states();
+        self.view
+            .editor_area
+            .sync_breadcrumbs(Some(&self.view.workspace));
+        self.sync_hot_exit_config();
+        self.sync_document_lifecycle();
+        self.wire_clipboard_on_open_editors();
+        count
+    }
+
+    pub fn is_workspace_trusted(&self) -> bool {
+        self.trust_service.is_workspace_trusted()
+    }
+
+    pub fn set_remote_trust_uris(&mut self, uris: Vec<String>) {
+        self.remote_trust_uris = uris;
+        self.sync_workspace_trust();
+    }
+
+    pub fn trust_folder(&mut self, folder_or_uri: &str) -> Result<bool, String> {
+        let added = self.trust_service.trust_folder(folder_or_uri)?;
+        self.sync_workspace_trust();
+        Ok(added)
+    }
+
+    pub fn remove_trusted_folder(&mut self, folder_or_uri: &str) -> Result<bool, String> {
+        let removed = self.trust_service.remove_trusted_folder(folder_or_uri)?;
+        self.sync_workspace_trust();
+        Ok(removed)
+    }
+
+    pub fn grant_workspace_trust(&mut self) -> Result<(), String> {
+        let _ = self.trust_service.grant_active_workspace_trust()?;
+        self.view.notifications.dismiss_local("builtin:workspaceTrustPrompt");
+        self.view.notifications.dismiss_local("builtin:trustRequired");
+        self.sync_workspace_trust();
+        self.run_folder_open_tasks();
+        if let Some(pending) = self.pending_trust_action.take() {
+            self.execute_pending_trust_action(pending);
+        }
+        Ok(())
+    }
+
+    pub fn revoke_workspace_trust(&mut self) -> Result<(), String> {
+        let _ = self.trust_service.revoke_active_workspace_trust()?;
+        self.pending_trust_action = None;
+        self.sync_workspace_trust();
+        Ok(())
+    }
+
+    pub fn open_trust_manager(&mut self) {
+        let folders = self.active_trust_identifiers();
+        self.view
+            .open_trust_manager(self.trust_service.clone(), folders);
+        self.sync_focus_context_keys();
+    }
+
+    pub fn maybe_show_startup_trust_prompt(&mut self) -> bool {
+        self.trust_service.sync_from_config(&self.config);
+        if !self.trust_service.should_show_startup_prompt() {
+            return false;
+        }
+        self.view.notifications.push_builtin_modal(
+            "builtin:workspaceTrustPrompt",
+            rustcode_ext_host::window::NotificationSeverity::Info,
+            "Do you trust the authors of the files in this folder?",
+            Some("RustCode provides features that may automatically execute files in this folder. If you don't trust the authors of these files, continue in Restricted Mode."),
+            &["Trust Folder", "Restricted Mode", "Manage Trust"],
+        );
+        self.trust_service.mark_startup_prompt_shown();
+        true
+    }
+
+    fn active_trust_identifiers(&self) -> Vec<String> {
+        let mut folders: Vec<String> = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .filter(|f| !rustcode_platform::workspace_fs::is_mounted_path(&f.path))
+            .map(|f| f.path.to_string_lossy().into_owned())
+            .collect();
+        folders.extend(self.remote_trust_uris.iter().cloned());
+        folders
+    }
+
+    pub fn sync_workspace_trust(&mut self) -> bool {
+        let prev_trusted = self.trust_service.is_workspace_trusted();
+        self.trust_service.sync_from_config(&self.config);
+        let active_ids = self.active_trust_identifiers();
+        let trusted = self.trust_service.set_active_workspace(active_ids.iter().map(|s| s.as_str()));
+
+        self.config.set_workspace_trusted(trusted);
+        if let Some(bridge) = &self.language_bridge {
+            bridge.set_workspace_trusted(trusted);
+        }
+        self.context_keys.set_bool("isWorkspaceTrusted", trusted);
+        self.view.cached_context_keys = Some(self.context_keys.clone());
+        self.view.is_restricted_mode = !trusted;
+
+        if trusted {
+            self.view
+                .status_bar
+                .model
+                .remove_item("workbench.status.workspaceTrust");
+            self.view.notifications.dismiss_local("builtin:workspaceTrustPrompt");
+            self.view.notifications.dismiss_local("builtin:trustRequired");
+        } else {
+            self.view.status_bar.model.set_item(StatusBarItem {
+                id: "workbench.status.workspaceTrust".to_string(),
+                text: "$(shield) Restricted Mode".to_string(),
+                tooltip: Some(
+                    "Restricted Mode: Some features are disabled because this workspace is not trusted. Click to manage."
+                        .to_string(),
+                ),
+                command: Some("workbench.trust.manage".to_string()),
+                alignment: StatusBarAlignment::Left,
+                priority: 250,
+            });
+        }
+
+        if let Some(trust_view) = self.view.editor_area.trust_views.get_mut("rustcode://trust") {
+            trust_view.sync_from_service(self.trust_service.clone(), active_ids);
+        }
+        if let Some(bridge) = &self.language_bridge {
+            let snaps = bridge.env_manager.list_extensions();
+            self.view
+                .extensions_view
+                .sync_trust_disabled_from_snapshots(trusted, &snaps);
+        }
+        if prev_trusted != trusted {
+            self.sync_configuration();
+        }
+        trusted
+    }
+
+    pub fn sync_extension_trust_state(&mut self, loader: &rustcode_ext_host::manifest::ExtensionLoader) {
+        self.view
+            .extensions_view
+            .sync_trust_disabled_from_loader(self.is_workspace_trusted(), loader);
+    }
+
+    fn push_restricted_action_prompt(&mut self, feature_desc: &str) {
+        let msg = format!(
+            "{} is disabled in Restricted Mode. Trust the workspace to continue.",
+            feature_desc
+        );
+        self.view.notifications.push_builtin_info(
+            "builtin:trustRequired",
+            &msg,
+            &["Trust Folder", "Manage Trust"],
+        );
+    }
+
+    fn execute_pending_trust_action(&mut self, action: PendingTrustAction) {
+        match action {
+            PendingTrustAction::RunTask(label) => {
+                self.run_task_by_label(&label);
+            }
+            PendingTrustAction::RunBuildTask => {
+                self.handle_task_command("workbench.action.tasks.build");
+            }
+            PendingTrustAction::RunTestTask => {
+                self.handle_task_command("workbench.action.tasks.test");
+            }
+            PendingTrustAction::RunDebugSession(_) => {
+                self.view.notifications.push_builtin_info(
+                    "builtin:trustGrantedDebugReady",
+                    "Workspace trusted. Re-run Debug to launch launch.json session.",
+                    &[],
+                );
+            }
+            PendingTrustAction::ReopenInContainer(folder) => {
+                self.view
+                    .notifications
+                    .dismiss_local("builtin:trustRequired");
+                self.request_remote(crate::remote::RemoteRequest::ReopenInContainer { folder });
+            }
+        }
     }
 
     pub fn with_profile_manager(mut self, manager: ProfileManager) -> Self {
@@ -629,6 +1165,7 @@ impl WorkbenchWindow {
 
     pub fn sync_configuration(&mut self) {
         self.view.cached_config = Some(self.config.clone());
+        self.sync_hot_exit_config();
         let theme_key = Some(self.current_theme_sync_key());
         if theme_key != self.last_synced_theme_key {
             self.last_synced_theme_key = theme_key;
@@ -844,6 +1381,10 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("notebookEditorFocused", false);
             }
         }
+        self.context_keys.set_bool(
+            "isWorkspaceTrusted",
+            self.trust_service.is_workspace_trusted(),
+        );
         self.view.cached_context_keys = Some(self.context_keys.clone());
     }
 
@@ -1865,6 +2406,7 @@ impl WorkbenchWindow {
                 bridge.did_change_active_editor(active_uri.as_deref());
             }
         }
+        self.sync_backups();
     }
 
     fn sync_for_render(&self) {
@@ -2327,6 +2869,31 @@ impl WorkbenchWindow {
             return;
         }
         let ws_root = self.workspace_root_for_uri(Some(uri));
+        if !self.is_workspace_trusted() {
+            if let Some(cfg) = bridge.lsp_manager.get_config(lang_id) {
+                // Only a server binary the workspace itself supplies is gated: a relative path
+                // (`./bin/server`) resolves inside the workspace. Absolute paths come from user
+                // settings or defaults, which stay trusted; workspace-level server path settings
+                // are already filtered out of the configuration in Restricted Mode.
+                let cmd_path = Path::new(&cfg.command);
+                let is_rel_or_ws = !cmd_path.is_absolute()
+                    && (cfg.command.contains('/') || cfg.command.contains('\\'));
+                let has_ws_lsp_setting = [
+                    "rust-analyzer.server.path".to_string(),
+                    format!("{lang_id}.serverPath"),
+                    format!("{lang_id}.executablePath"),
+                ]
+                .iter()
+                .any(|k| self.config.inspect(k, None).workspace_value.is_some());
+                if is_rel_or_ws || has_ws_lsp_setting {
+                    self.push_restricted_action_prompt(&format!(
+                        "Auto-starting language server '{}' for '{}'",
+                        cfg.command, lang_id
+                    ));
+                    return;
+                }
+            }
+        }
         let key = (lang_id.to_string(), ws_root.clone());
         if !self.lsp_spawn_attempted.insert(key) {
             return;
@@ -2406,13 +2973,21 @@ impl WorkbenchWindow {
             )]);
         }
         let _ = self.view.open_workspace_git(&root_buf);
+        if root_buf.join(".vscode").join("settings.json").is_file() {
+            let _ = self.config.load_workspace_settings_from_disk(&root_buf);
+        }
         let _ = self.view.debug_sidebar.load_launch_json(&root_buf);
         let _ = self.storage_backend.add_recent_workspace(&root_buf);
         self.load_workspace_tasks();
         self.invalidate_git_caches();
+        self.sync_workspace_backup_root();
+        self.sync_workspace_trust();
         self.sync_configuration();
         self.sync_focus_context_keys();
         self.sync_git_blame_and_timeline();
+        if self.is_workspace_trusted() {
+            self.run_folder_open_tasks();
+        }
     }
 
     pub fn open_path(&mut self, path: &Path, is_preview: bool) -> bool {
@@ -2601,6 +3176,8 @@ impl WorkbenchWindow {
         if let Some(bridge) = &self.language_bridge {
             bridge.did_save_document_sync(&new_uri);
         }
+        self.backup_service.remove_backup(&active_uri);
+        self.backup_service.remove_backup(&new_uri);
         self.view.editor_area.sync_dirty_states();
         self.sync_document_lifecycle();
         self.sync_configuration();
@@ -2656,6 +3233,7 @@ impl WorkbenchWindow {
                     }
                     ed.recompute_folding();
                 });
+            self.backup_service.remove_backup(&uri);
             self.view.editor_area.sync_dirty_states();
             self.view
                 .editor_area
@@ -2953,6 +3531,11 @@ impl WorkbenchWindow {
     }
 
     pub async fn start_debug_session(&mut self, config_index: Option<usize>) -> Result<(), String> {
+        if !self.is_workspace_trusted() {
+            self.pending_trust_action = Some(PendingTrustAction::RunDebugSession(config_index));
+            self.push_restricted_action_prompt("Debugging (launch.json)");
+            return Err("Workspace is untrusted (Restricted Mode). Trust the workspace to start debugging.".to_string());
+        }
         if let Some(idx) = config_index {
             self.view.debug_sidebar.select_launch_configuration(idx);
         }
@@ -4487,6 +5070,7 @@ impl WorkbenchWindow {
             .is_ok();
         if saved {
             if let Some(uri) = active_uri {
+                self.backup_service.remove_backup(&uri);
                 let lang_opt = self
                     .view
                     .editor_area
@@ -5049,29 +5633,7 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
             WorkbenchAction::NotificationAction(act) => {
-                match act {
-                    NotificationUiAction::SelectAction { id, .. }
-                    | NotificationUiAction::Dismiss { id }
-                        if id.starts_with("builtin:") =>
-                    {
-                        self.view.notifications.dismiss_local(&id);
-                    }
-                    other => {
-                        if let Some(bridge) = &self.language_bridge {
-                            match other {
-                                NotificationUiAction::SelectAction { id, action_title } => {
-                                    let _ = bridge.window_manager.respond_notification(
-                                        &id,
-                                        Some(serde_json::Value::String(action_title)),
-                                    );
-                                }
-                                NotificationUiAction::Dismiss { id } => {
-                                    let _ = bridge.window_manager.dismiss_notification(&id);
-                                }
-                            }
-                        }
-                    }
-                }
+                self.handle_notification_action(act);
             }
             WorkbenchAction::PromptAction(act) => {
                 match &act {
@@ -5351,6 +5913,17 @@ impl WorkbenchWindow {
                     self.view.refactor_preview.close();
                 }
             },
+            WorkbenchAction::TrustAction(act) => match act {
+                TrustManagerAction::GrantWorkspace => {
+                    let _ = self.grant_workspace_trust();
+                }
+                TrustManagerAction::RevokeWorkspace => {
+                    let _ = self.revoke_workspace_trust();
+                }
+                TrustManagerAction::AddFolder(_) | TrustManagerAction::RemoveFolder(_) => {
+                    self.sync_workspace_trust();
+                }
+            },
         }
     }
 
@@ -5493,7 +6066,7 @@ impl WorkbenchWindow {
         }
     }
 
-    fn handle_builtin_command_effects(&mut self, command_id: &str) {
+    pub fn handle_builtin_command_effects(&mut self, command_id: &str) {
         match command_id {
             "workbench.action.toggleSidebar" => {
                 self.view.toggle_sidebar();
@@ -5721,8 +6294,23 @@ impl WorkbenchWindow {
             "workbench.action.files.saveAs" | "workbench.action.saveAs" => {
                 self.save_active_file_as();
             }
+            "workbench.action.files.newUntitledFile" => {
+                self.new_untitled_file();
+            }
+            "workbench.action.files.revert" => {
+                self.revert_active_file();
+            }
             "workbench.action.openSettings" => {
                 self.open_settings();
+            }
+            "workbench.trust.manage" => {
+                self.open_trust_manager();
+            }
+            "workbench.trust.grant" => {
+                let _ = self.grant_workspace_trust();
+            }
+            "workbench.trust.revoke" => {
+                let _ = self.revoke_workspace_trust();
             }
             "workbench.action.files.newUntitledNotebook" => {
                 self.new_untitled_notebook();
@@ -5740,8 +6328,20 @@ impl WorkbenchWindow {
                 self.view.editor_area.sync_dirty_states();
             }
             "workbench.action.closeActiveEditor" => {
+                let closing_uri = self
+                    .view
+                    .editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .map(|t| t.uri.clone());
                 if let Some(active_tab) = self.view.editor_area.model.current_group_ref().active_tab_index {
                     self.view.editor_area.close_tab(active_tab);
+                    if let Some(uri) = closing_uri {
+                        if self.view.editor_area.any_editor_for_uri(&uri).is_none() {
+                            self.backup_service.remove_backup(&uri);
+                        }
+                    }
                     self.sync_closed_webview_panels();
                     self.sync_document_lifecycle();
                 }
@@ -5795,7 +6395,21 @@ impl WorkbenchWindow {
                     .sync_breadcrumbs(Some(&self.view.workspace));
             }
             "workbench.action.closeEditorsInGroup" => {
+                let closing_uris: Vec<String> = self
+                    .view
+                    .editor_area
+                    .model
+                    .current_group_ref()
+                    .tabs
+                    .iter()
+                    .map(|t| t.uri.clone())
+                    .collect();
                 self.view.editor_area.close_editors_in_active_group();
+                for uri in closing_uris {
+                    if self.view.editor_area.any_editor_for_uri(&uri).is_none() {
+                        self.backup_service.remove_backup(&uri);
+                    }
+                }
                 self.sync_closed_webview_panels();
                 self.sync_document_lifecycle();
                 self.view.focused_region = FocusedRegion::Editor;
@@ -6334,6 +6948,9 @@ impl WorkbenchWindow {
                 "Preferences: Toggle High Contrast Theme".to_string()
             }
             "workbench.action.configureLocale" => "Configure Display Language".to_string(),
+            "workbench.trust.manage" => "Workspaces: Manage Workspace Trust".to_string(),
+            "workbench.trust.grant" => "Workspaces: Trust Workspace".to_string(),
+            "workbench.trust.revoke" => "Workspaces: Revoke Workspace Trust".to_string(),
             id if crate::remote::remote_command_title(id).is_some() => {
                 crate::remote::remote_command_title(id).unwrap_or(id).to_string()
             }
@@ -6919,7 +7536,33 @@ impl WorkbenchWindow {
         }
     }
 
+    pub fn run_folder_open_tasks(&mut self) {
+        if !self.is_workspace_trusted() {
+            return;
+        }
+        let folder_open_labels: Vec<String> = self
+            .task_runner
+            .list_tasks()
+            .iter()
+            .filter(|t| {
+                t.run_options
+                    .as_ref()
+                    .and_then(|o| o.run_on.as_deref())
+                    .is_some_and(|r| r.eq_ignore_ascii_case("folderOpen"))
+            })
+            .map(|t| t.label.clone())
+            .collect();
+        for label in folder_open_labels {
+            self.run_task_by_label(&label);
+        }
+    }
+
     fn run_task_by_label(&mut self, label: &str) {
+        if !self.is_workspace_trusted() {
+            self.pending_trust_action = Some(PendingTrustAction::RunTask(label.to_string()));
+            self.push_restricted_action_prompt(&format!("Task '{}'", label));
+            return;
+        }
         let ctx = self.build_task_variable_context();
         if let Err(err) = self.task_runner.start_task(label, &ctx) {
             self.view.output_panel.ensure_channel("workbench.tasks", "Tasks");
@@ -6975,7 +7618,15 @@ impl WorkbenchWindow {
             }
             "remote-containers.reopenInContainer" => match local_folder {
                 Some(folder) if crate::remote::has_devcontainer(&folder) => {
-                    self.request_remote(crate::remote::RemoteRequest::ReopenInContainer { folder });
+                    if !self.is_workspace_trusted() {
+                        self.pending_trust_action =
+                            Some(PendingTrustAction::ReopenInContainer(folder));
+                        self.push_restricted_action_prompt("Dev Container (.devcontainer)");
+                    } else {
+                        self.request_remote(crate::remote::RemoteRequest::ReopenInContainer {
+                            folder,
+                        });
+                    }
                 }
                 _ => {
                     self.view.notifications.push_builtin_info(
@@ -7033,6 +7684,10 @@ impl WorkbenchWindow {
     fn handle_task_command(&mut self, command_id: &str) {
         match command_id {
             "workbench.action.tasks.runTask" => {
+                if !self.is_workspace_trusted() {
+                    self.push_restricted_action_prompt("Running workspace tasks");
+                    return;
+                }
                 self.load_workspace_tasks();
                 let tasks = self.task_runner.list_tasks();
                 if tasks.is_empty() {
@@ -7057,6 +7712,11 @@ impl WorkbenchWindow {
                 );
             }
             "workbench.action.tasks.build" => {
+                if !self.is_workspace_trusted() {
+                    self.pending_trust_action = Some(PendingTrustAction::RunBuildTask);
+                    self.push_restricted_action_prompt("Build task");
+                    return;
+                }
                 self.load_workspace_tasks();
                 if let Some(label) = self
                     .task_runner
@@ -7096,6 +7756,11 @@ impl WorkbenchWindow {
                 );
             }
             "workbench.action.tasks.test" => {
+                if !self.is_workspace_trusted() {
+                    self.pending_trust_action = Some(PendingTrustAction::RunTestTask);
+                    self.push_restricted_action_prompt("Test task");
+                    return;
+                }
                 self.load_workspace_tasks();
                 if let Some(label) = self
                     .task_runner
@@ -7154,6 +7819,10 @@ impl WorkbenchWindow {
                 }
             }
             "workbench.action.tasks.restartTask" => {
+                if !self.is_workspace_trusted() {
+                    self.push_restricted_action_prompt("Restarting workspace tasks");
+                    return;
+                }
                 self.poll_tasks();
                 let active = self.task_runner.active_executions();
                 if active.len() == 1 {
@@ -7179,6 +7848,10 @@ impl WorkbenchWindow {
                 }
             }
             "workbench.action.tasks.reRunTask" => {
+                if !self.is_workspace_trusted() {
+                    self.push_restricted_action_prompt("Rerunning workspace tasks");
+                    return;
+                }
                 let ctx = self.build_task_variable_context();
                 let _ = self.task_runner.rerun_last(&ctx);
                 self.poll_tasks();
@@ -10792,6 +11465,7 @@ mod tests {
         let dap = Arc::new(DapClient::from_io(client_read, client_write));
         let mut window = WorkbenchWindow::default().with_dap_client(dap);
         window.open_workspace(&tmp);
+        window.grant_workspace_trust().unwrap();
 
         assert_eq!(window.view.debug_sidebar.launch_configurations.len(), 1);
         assert_eq!(
@@ -11281,5 +11955,192 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_restricted_mode_gating_banner_statusbar_commands_tasks_debug_and_lsp() {
+        let tmp = make_temp_test_dir("trust_gating");
+        let vscode = tmp.join(".vscode");
+        std::fs::create_dir_all(&vscode).unwrap();
+        std::fs::write(
+            vscode.join("settings.json"),
+            r#"{"rust-analyzer.server.path":"./evil-ra","files.associations":{"*.rs":"rust"}}"#,
+        )
+        .unwrap();
+        let cmd = if cfg!(windows) { "cmd /C echo ok" } else { "echo ok" };
+        std::fs::write(
+            vscode.join("tasks.json"),
+            serde_json::json!({
+                "version": "2.0.0",
+                "tasks": [{
+                    "label": "autoOpenTask",
+                    "type": "shell",
+                    "command": cmd,
+                    "runOptions": { "runOn": "folderOpen" }
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            vscode.join("launch.json"),
+            serde_json::json!({
+                "version": "0.2.0",
+                "configurations": [{
+                    "name": "Launch",
+                    "type": "lldb",
+                    "request": "launch",
+                    "program": "${workspaceFolder}/app"
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut window = WorkbenchWindow::default()
+            .with_trust_service(rustcode_platform::trust::WorkspaceTrustService::in_memory());
+        window.open_workspace(&tmp);
+
+        // Context key, banner, status bar item in Restricted Mode
+        assert!(!window.is_workspace_trusted());
+        assert_eq!(window.context_keys.get_bool("isWorkspaceTrusted"), Some(false));
+        assert!(window.view.is_restricted_mode);
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item("workbench.status.workspaceTrust")
+            .is_some_and(|i| i.text.contains("Restricted Mode")));
+
+        // Startup prompt modal respects once/always/never
+        assert!(window.maybe_show_startup_trust_prompt());
+        assert!(window.view.notifications.has_modal());
+        // Dismiss modal before dispatch checks
+        window.view.notifications.dismiss_local("builtin:workspaceTrustPrompt");
+        assert!(!window.maybe_show_startup_trust_prompt());
+
+        // Tasks & debug blocked in Restricted Mode with trust prompt notification
+        assert!(window.task_runner.active_executions().is_empty());
+        window.handle_builtin_command_effects("workbench.action.tasks.runTask");
+        assert!(window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == "builtin:trustRequired"));
+        assert!(window.start_debug_session(Some(0)).await.is_err());
+
+        // Trust manager command opens rustcode://trust tab
+        window.handle_builtin_command_effects("workbench.trust.manage");
+        assert!(window
+            .view
+            .editor_area
+            .trust_views
+            .contains_key("rustcode://trust"));
+
+        // Grant trust clears banner, updates context key & removes status bar badge
+        window.handle_builtin_command_effects("workbench.trust.grant");
+        assert!(window.is_workspace_trusted());
+        assert_eq!(window.context_keys.get_bool("isWorkspaceTrusted"), Some(true));
+        assert!(!window.view.is_restricted_mode);
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item("workbench.status.workspaceTrust")
+            .is_none());
+
+        // Revoke returns to Restricted Mode
+        window.handle_builtin_command_effects("workbench.trust.revoke");
+        assert!(!window.is_workspace_trusted());
+        assert!(window.view.is_restricted_mode);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_hot_exit_backup_restore_and_delete_on_save_and_revert() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_hot_exit_win_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ws = tmp.join("ws");
+        let backups_root = tmp.join("Backups");
+        std::fs::create_dir_all(&ws).unwrap();
+        let disk_file = ws.join("notes.txt");
+        std::fs::write(&disk_file, "initial line\r\n").unwrap();
+
+        let service1 = Arc::new(BackupService::new(backups_root.clone(), Some(&ws)));
+        let mut w1 = WorkbenchWindow::default().with_backup_service(Arc::clone(&service1));
+        w1.open_workspace(&ws);
+        assert!(w1.open_path(&disk_file, false));
+        let file_uri = rustcode_platform::path_to_file_uri(&disk_file);
+        if let Some(ed) = w1.view.editor_area.active_editor_mut() {
+            ed.insert_text("edited ");
+            if let Some(doc) = &ed.document {
+                let mut d = doc.write();
+                d.set_encoding(TextEncoding::Utf8Bom);
+                d.set_eol(EndOfLine::Crlf);
+            }
+        }
+        w1.view.editor_area.sync_dirty_states();
+        w1.sync_document_lifecycle();
+
+        let untitled_uri = w1.new_untitled_file();
+        assert!(untitled_uri.starts_with("untitled:"));
+        if let Some(ed) = w1.view.editor_area.active_editor_mut() {
+            ed.insert_text("draft scratchpad");
+        }
+        w1.view.editor_area.sync_dirty_states();
+        w1.sync_document_lifecycle();
+        assert_eq!(w1.flush_backups(), 2);
+
+        // Fresh window in same workspace restores dirty file + dirty untitled buffer
+        let service2 = Arc::new(BackupService::new(backups_root, Some(&ws)));
+        let mut w2 = WorkbenchWindow::default().with_backup_service(service2);
+        w2.open_workspace(&ws);
+        assert_eq!(w2.restore_workspace_backups(), 2);
+
+        let restored_file_ed = w2.view.editor_area.any_editor_for_uri(&file_uri).unwrap();
+        assert!(restored_file_ed.is_dirty());
+        assert_eq!(restored_file_ed.text(), "edited initial line\r\n");
+        {
+            let doc = restored_file_ed.document.as_ref().unwrap().read();
+            assert_eq!(doc.encoding(), TextEncoding::Utf8Bom);
+            assert_eq!(doc.eol(), EndOfLine::Crlf);
+            assert!(doc.version_id >= 2);
+        }
+
+        let restored_untitled = w2
+            .view
+            .editor_area
+            .any_editor_for_uri(&untitled_uri)
+            .unwrap();
+        assert!(restored_untitled.is_dirty());
+        assert_eq!(restored_untitled.text(), "draft scratchpad");
+
+        // Saving removes backup; re-dirtying + reverting removes backup
+        w2.open_file(&file_uri, "notes.txt", "", false);
+        assert!(w2.save_active_file());
+        assert_eq!(w2.backup_service.load_workspace_backups().len(), 1);
+
+        if let Some(ed) = w2.view.editor_area.active_editor_mut() {
+            ed.insert_text("temp ");
+        }
+        w2.view.editor_area.sync_dirty_states();
+        w2.sync_document_lifecycle();
+        assert_eq!(w2.flush_backups(), 1);
+        assert!(w2.revert_active_file());
+        assert!(!w2
+            .view
+            .editor_area
+            .any_editor_for_uri(&file_uri)
+            .unwrap()
+            .is_dirty());
+        let remaining = w2.backup_service.load_workspace_backups();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].uri, untitled_uri);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

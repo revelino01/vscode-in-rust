@@ -1187,12 +1187,50 @@ impl LanguageFeatureBridge {
             "extensions.onDidChange",
             json!(self.env_manager.list_extensions()),
         );
+        self.rpc_bridge.notify(
+            "workspace.onDidChangeTrust",
+            json!({ "isTrusted": self.is_workspace_trusted() }),
+        );
+    }
+
+    /// Return whether the current workspace is trusted for extension execution and settings.
+    pub fn is_workspace_trusted(&self) -> bool {
+        self.env_manager.is_workspace_trusted()
+    }
+
+    /// Synchronize Workspace Trust state into the bridge (`EnvManager`, `ConfigurationService`,
+    /// and JS extension host notifications). When transitioning from untrusted -> trusted,
+    /// fires `workspace.onDidGrantWorkspaceTrust`.
+    pub fn set_workspace_trusted(&self, trusted: bool) {
+        let prev = self.env_manager.is_workspace_trusted();
+        self.env_manager.set_workspace_trusted(trusted);
+        self.configuration_service.set_workspace_trusted(trusted);
+        if !prev && trusted {
+            self.rpc_bridge.notify(
+                "workspace.onDidGrantWorkspaceTrust",
+                json!({ "isTrusted": true }),
+            );
+        } else if prev != trusted {
+            self.rpc_bridge.notify(
+                "workspace.onDidChangeTrust",
+                json!({ "isTrusted": trusted }),
+            );
+        }
     }
 
     pub async fn activate_extension(
         &self,
         id: &str,
     ) -> Result<crate::manifest::ExtensionSnapshot, RpcError> {
+        if !self.env_manager.is_extension_supported_in_current_workspace(id) {
+            return Err(RpcError::new(
+                "WORKSPACE_UNTRUSTED",
+                format!(
+                    "Extension '{}' is disabled in Restricted Mode because it does not support untrusted workspaces",
+                    id
+                ),
+            ));
+        }
         let initial_snap = self
             .env_manager
             .get_extension(id)
@@ -2787,7 +2825,9 @@ impl LanguageFeatureBridge {
             | "window.setWebviewHtml"
             | "window.postMessageToWebview"
             | "window.disposeWebviewPanel"
-            | "window.revealWebviewPanel" => {
+            | "window.revealWebviewPanel"
+            | "window.resolveWebviewResource"
+            | "window.asWebviewUri" => {
                 return self
                     .webview_manager
                     .handle_rpc_call(method, params.clone())
@@ -3366,6 +3406,7 @@ impl LanguageFeatureBridge {
                 Ok(serde_json::to_value(&*self.workspace_folders.read())
                     .unwrap_or_else(|_| json!([])))
             }
+            "workspace.isTrusted" => Ok(Value::Bool(self.is_workspace_trusted())),
             "workspace.getTextDocuments" => {
                 let docs: Vec<Value> = self
                     .open_documents
@@ -4116,6 +4157,15 @@ impl LanguageFeatureBridge {
                     .get("data")
                     .ok_or_else(|| "EINVAL: Missing 'data' parameter".to_string())?;
                 let p_str = path.to_string_lossy().into_owned();
+                if self.fs_root.is_some()
+                    && std::fs::symlink_metadata(&path)
+                        .is_ok_and(|m| is_symlink_or_reparse_point(&path, &m))
+                {
+                    return Err(format!(
+                        "EACCES: Refusing to write through symlink '{}'",
+                        path.display()
+                    ));
+                }
                 match data {
                     Value::String(s) => {
                         let meta = self
@@ -4409,7 +4459,7 @@ impl LanguageFeatureBridge {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "EINVAL: Missing string 'newPath' parameter".to_string())?;
                 let old_path = self.resolve_fs_link_path(old_raw)?;
-                let new_path = self.resolve_fs_path(new_raw)?;
+                let new_path = self.resolve_fs_link_path(new_raw)?;
                 std::fs::rename(&old_path, &new_path).map_err(map_io_error)?;
                 self.file_system_service.on_did_change.fire(FileChangeEvent {
                     path: old_path,
@@ -4479,6 +4529,16 @@ impl LanguageFeatureBridge {
             return Err("EINVAL: Invalid empty or NUL path".to_string());
         }
         if self.fs_root.is_some() {
+            for comp in path.components() {
+                if let Component::Normal(seg) = comp {
+                    if seg.to_string_lossy().contains(':') {
+                        return Err(format!(
+                            "EACCES: Colon / alternate data stream path '{}' is not permitted inside fs_root",
+                            path.display()
+                        ));
+                    }
+                }
+            }
             #[cfg(windows)]
             {
                 let has_prefix = path
@@ -4945,25 +5005,18 @@ fn resolve_sandbox_steps(
                         }
                     }
                     Ok(_) => {
-                        #[cfg(windows)]
-                        {
-                            if let Ok(canon_next) = std::fs::canonicalize(&next) {
-                                let canon_next = normalize_canonical_path(canon_next);
-                                if rustcode_platform::path_starts_with(&cur, canon_root)
-                                    && !rustcode_platform::path_starts_with(&canon_next, canon_root)
-                                {
-                                    return Err(format!(
-                                        "EACCES: Path '{}' escapes fs_root",
-                                        next.display()
-                                    ));
-                                }
-                                cur = canon_next;
-                            } else {
-                                cur = next;
+                        if let Ok(canon_next) = std::fs::canonicalize(&next) {
+                            let canon_next = normalize_canonical_path(canon_next);
+                            if rustcode_platform::path_starts_with(&cur, canon_root)
+                                && !rustcode_platform::path_starts_with(&canon_next, canon_root)
+                            {
+                                return Err(format!(
+                                    "EACCES: Path '{}' escapes fs_root",
+                                    next.display()
+                                ));
                             }
-                        }
-                        #[cfg(not(windows))]
-                        {
+                            cur = canon_next;
+                        } else {
                             cur = next;
                         }
                     }
@@ -6407,5 +6460,117 @@ mod tests {
         assert!(!bridge.is_js_command(cmd));
         assert!(!bridge.command_registry().has_command(cmd));
         assert!(bridge.list_js_commands().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_fs_rpc_sandbox_vs_unrestricted_absolute_access() {
+        let base = std::env::temp_dir().join(format!(
+            "rustcode_fs_sandbox_m2_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("sandbox");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "top-secret").unwrap();
+        std::fs::write(root.join("ok.txt"), "hello").unwrap();
+
+        // 1. Without fs_root, VS Code extensions retain legitimate absolute-path FS access
+        let unrestricted = LanguageFeatureBridge::with_defaults();
+        let read_out = unrestricted
+            .handle_fs_rpc(
+                "fs.readFile",
+                &json!({ "path": outside.join("secret.txt").to_string_lossy() }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(read_out, Value::String("top-secret".to_string()));
+
+        // 2. With fs_root configured, traversal / outside / ADS paths are blocked while in-root works
+        let sandboxed = LanguageFeatureBridge::with_defaults().with_fs_root(&root);
+        let read_in = sandboxed
+            .handle_fs_rpc("fs.readFile", &json!({ "path": "ok.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(read_in, Value::String("hello".to_string()));
+        assert!(sandboxed
+            .handle_fs_rpc("fs.readFile", &json!({ "path": "../outside/secret.txt" }))
+            .await
+            .is_err());
+        assert!(sandboxed
+            .handle_fs_rpc("fs.readFile", &json!({ "path": "ok.txt:ads:$DATA" }))
+            .await
+            .is_err());
+        assert!(sandboxed
+            .handle_fs_rpc("fs.readFile", &json!({ "path": "bad\0path" }))
+            .await
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_workspace_trust_bridge_activation_gating_and_grant_notification() {
+        use crate::manifest::ExtensionLoader;
+
+        let dir = std::env::temp_dir().join(format!("rustcode_bridge_trust_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let blocked_dir = dir.join("blocked-ext");
+        let safe_dir = dir.join("safe-ext");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::fs::write(
+            blocked_dir.join("package.json"),
+            r#"{"name":"blocked","publisher":"pub","version":"1.0.0","main":"./ext.js","capabilities":{"untrustedWorkspaces":{"supported":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            safe_dir.join("package.json"),
+            r#"{"name":"safe","publisher":"pub","version":"1.0.0","main":"./ext.js","capabilities":{"untrustedWorkspaces":{"supported":true}}}"#,
+        )
+        .unwrap();
+
+        let mut loader = ExtensionLoader::new();
+        loader.load_from_dir(&blocked_dir).unwrap();
+        loader.load_from_dir(&safe_dir).unwrap();
+        let shared = Arc::new(RwLock::new(loader));
+
+        let bridge = LanguageFeatureBridge::with_defaults();
+        bridge.env_manager.set_extension_loader(Arc::clone(&shared));
+        bridge.set_workspace_trusted(false);
+
+        assert_eq!(
+            bridge
+                .handle_rpc_message_result("workspace.isTrusted", &json!({}))
+                .await
+                .unwrap(),
+            Value::Bool(false)
+        );
+        // Safe extension activates in Restricted Mode; unsupported extension is blocked
+        assert!(bridge.activate_extension("pub.safe").await.is_ok());
+        let blocked_res = bridge.activate_extension("pub.blocked").await;
+        assert_eq!(blocked_res.unwrap_err().code, "WORKSPACE_UNTRUSTED");
+
+        // Granting trust emits workspace.onDidGrantWorkspaceTrust and unlocks activation
+        let _ = bridge.rpc_bridge().drain_notifications();
+        bridge.set_workspace_trusted(true);
+        let notifs = bridge.rpc_bridge().drain_notifications();
+        assert!(notifs.iter().any(|n| matches!(
+            n,
+            crate::rpc::RpcMessage::Notification { channel, data }
+                if channel == "workspace.onDidGrantWorkspaceTrust"
+                && data.get("isTrusted").and_then(|v| v.as_bool()) == Some(true)
+        )));
+        assert_eq!(
+            bridge
+                .handle_rpc_message_result("workspace.isTrusted", &json!({}))
+                .await
+                .unwrap(),
+            Value::Bool(true)
+        );
+        assert!(bridge.activate_extension("pub.blocked").await.is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

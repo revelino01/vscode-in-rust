@@ -78,13 +78,72 @@ impl ExtensionInstaller {
 
         if segment == "."
             || segment == ".."
+            || segment.starts_with('.')
+            || segment.ends_with('.')
+            || segment.ends_with(' ')
             || segment.contains('/')
             || segment.contains('\\')
             || segment.contains('\0')
+            || segment.contains(':')
             || segment.contains("..")
+            || segment.chars().any(|c| c.is_control() || c.is_whitespace())
         {
             return Err(MarketplaceError::InvalidManifest(format!(
-                "Invalid {} path segment '{}': path traversal not allowed",
+                "Invalid {} path segment '{}': unsafe characters or path traversal",
+                field, segment
+            )));
+        }
+
+        // `+` appears in semver build metadata, so versions and install folders derived from
+        // them (`publisher.name-1.0.0+build`) may contain it.
+        let allowed_chars = if field == "version" || field == "folder_name" {
+            segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+'))
+        } else {
+            segment
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        if !allowed_chars {
+            return Err(MarketplaceError::InvalidManifest(format!(
+                "Invalid {} path segment '{}': unsupported characters for install directory",
+                field, segment
+            )));
+        }
+
+        let base_upper = segment
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if matches!(
+            base_upper.as_str(),
+            "CON"
+                | "PRN"
+                | "AUX"
+                | "NUL"
+                | "COM1"
+                | "COM2"
+                | "COM3"
+                | "COM4"
+                | "COM5"
+                | "COM6"
+                | "COM7"
+                | "COM8"
+                | "COM9"
+                | "LPT1"
+                | "LPT2"
+                | "LPT3"
+                | "LPT4"
+                | "LPT5"
+                | "LPT6"
+                | "LPT7"
+                | "LPT8"
+                | "LPT9"
+        ) {
+            return Err(MarketplaceError::InvalidManifest(format!(
+                "Invalid {} path segment '{}': reserved OS device name",
                 field, segment
             )));
         }
@@ -97,6 +156,29 @@ impl ExtensionInstaller {
                 field, segment
             ))),
         }
+    }
+
+    /// Derive a sanitized, deterministic install folder name (`publisher.name-version`) from
+    /// manifest identifiers, rejecting unsafe traversal/reserved segments.
+    pub fn sanitized_install_dir_name(
+        publisher: &str,
+        name: &str,
+        version: &str,
+    ) -> Result<String, MarketplaceError> {
+        Self::validate_path_segment(publisher, true, "publisher")?;
+        Self::validate_path_segment(name, false, "name")?;
+        Self::validate_path_segment(version, true, "version")?;
+        Ok(if publisher.is_empty() {
+            if version.is_empty() {
+                name.to_string()
+            } else {
+                format!("{}-{}", name, version)
+            }
+        } else if version.is_empty() {
+            format!("{}.{}", publisher, name)
+        } else {
+            format!("{}.{}-{}", publisher, name, version)
+        })
     }
 
     fn validate_target_dir(&self, folder_name: &str) -> Result<PathBuf, MarketplaceError> {
@@ -225,25 +307,30 @@ impl ExtensionInstaller {
         vsix_bytes: &[u8],
         custom_folder_name: Option<&str>,
     ) -> Result<LoadedExtension, MarketplaceError> {
+        self.install_from_vsix_with_sha256(vsix_bytes, None, custom_folder_name)
+    }
+
+    /// Install an extension directly from raw `.vsix` bytes with optional SHA-256 verification.
+    pub fn install_from_vsix_with_sha256(
+        &self,
+        vsix_bytes: &[u8],
+        expected_sha256: Option<&str>,
+        custom_folder_name: Option<&str>,
+    ) -> Result<LoadedExtension, MarketplaceError> {
+        if let Some(expected) = expected_sha256 {
+            ExtensionDownloader::verify_sha256(vsix_bytes, expected)?;
+        }
         let manifest = ExtensionDownloader::read_manifest_from_vsix(vsix_bytes)?;
+        let derived_folder = Self::sanitized_install_dir_name(
+            &manifest.publisher,
+            &manifest.name,
+            &manifest.version,
+        )?;
 
         let folder_name = if let Some(custom) = custom_folder_name {
             custom.to_string()
         } else {
-            Self::validate_path_segment(&manifest.publisher, true, "publisher")?;
-            Self::validate_path_segment(&manifest.name, false, "name")?;
-            Self::validate_path_segment(&manifest.version, true, "version")?;
-            if manifest.publisher.is_empty() {
-                if manifest.version.is_empty() {
-                    manifest.name.clone()
-                } else {
-                    format!("{}-{}", manifest.name, manifest.version)
-                }
-            } else if manifest.version.is_empty() {
-                format!("{}.{}", manifest.publisher, manifest.name)
-            } else {
-                format!("{}.{}-{}", manifest.publisher, manifest.name, manifest.version)
-            }
+            derived_folder
         };
 
         let target_dir = self.validate_target_dir(&folder_name)?;
@@ -344,10 +431,15 @@ impl ExtensionInstaller {
         })?;
 
         let vsix_bytes = self.client.download_vsix(&download_url).await?;
-        let folder_name = format!("{}.{}-{}", namespace, name, meta.version);
+        if let Some(expected_sha256) = meta.resolved_sha256() {
+            ExtensionDownloader::verify_sha256(&vsix_bytes, &expected_sha256)?;
+        }
+
+        let folder_name = Self::sanitized_install_dir_name(namespace, name, &meta.version)?;
         let target_dir = self.validate_target_dir(&folder_name)?;
 
         let manifest = ExtensionDownloader::unpack_vsix(&vsix_bytes, &target_dir)?;
+        Self::sanitized_install_dir_name(&manifest.publisher, &manifest.name, &manifest.version)?;
         let _ = self.write_installed_meta(
             &target_dir,
             &InstalledExtensionMeta {

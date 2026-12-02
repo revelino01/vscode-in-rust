@@ -6,12 +6,15 @@
 #[cfg(feature = "desktop")]
 use parking_lot::Mutex;
 use parking_lot::RwLock;
-use rustcode_ext_host::webview::{ExtHostWebviewManager, WebviewOptions};
+use rustcode_ext_host::webview::{
+    resolve_webview_local_resource, ExtHostWebviewManager, WebviewOptions,
+};
 use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
 };
 use serde_json::Value;
+use std::path::PathBuf;
 #[cfg(feature = "desktop")]
 use std::sync::Arc;
 
@@ -182,6 +185,7 @@ unsafe impl Sync for SendSyncWryWebView {}
 pub struct WryWebviewBackend {
     html: String,
     enable_scripts: bool,
+    local_resource_roots: Vec<PathBuf>,
     bounds: Rect,
     visible: bool,
     pending_inbound: Vec<Value>,
@@ -206,12 +210,18 @@ impl WryWebviewBackend {
         Self {
             html: String::new(),
             enable_scripts,
+            local_resource_roots: Vec::new(),
             bounds: Rect::from_xywh(0.0, 0.0, 200.0, 200.0),
             visible: true,
             pending_inbound: Vec::new(),
             outbound_queue: Arc::new(Mutex::new(Vec::new())),
             webview: Mutex::new(None),
         }
+    }
+
+    pub fn with_local_resource_roots(mut self, roots: Vec<PathBuf>) -> Self {
+        self.local_resource_roots = roots;
+        self
     }
 
     pub fn is_attached(&self) -> bool {
@@ -248,10 +258,37 @@ impl WryWebviewBackend {
             self.html.clone()
         };
 
+        let allowed_roots = self.local_resource_roots.clone();
         let mut builder = wry::WebViewBuilder::new()
             .with_bounds(to_wry_rect(self.bounds))
             .with_visible(self.visible)
             .with_initialization_script(VSCODE_WEBVIEW_IPC_SHIM_JS)
+            .with_custom_protocol("rustcode-webview".to_string(), move |_id, request| {
+                use std::borrow::Cow;
+                let uri_str = request.uri().to_string();
+                match resolve_webview_local_resource(&uri_str, &allowed_roots) {
+                    Ok(resolved) => match std::fs::read(&resolved) {
+                        Ok(bytes) => wry::http::Response::builder()
+                            .status(200)
+                            .body(Cow::Owned(bytes))
+                            .unwrap_or_else(|_| {
+                                wry::http::Response::new(Cow::Borrowed(b"" as &[u8]))
+                            }),
+                        Err(_) => wry::http::Response::builder()
+                            .status(404)
+                            .body(Cow::Borrowed(b"Not found" as &[u8]))
+                            .unwrap_or_else(|_| {
+                                wry::http::Response::new(Cow::Borrowed(b"" as &[u8]))
+                            }),
+                    },
+                    Err(_) => wry::http::Response::builder()
+                        .status(403)
+                        .body(Cow::Borrowed(b"Forbidden" as &[u8]))
+                        .unwrap_or_else(|_| {
+                            wry::http::Response::new(Cow::Borrowed(b"" as &[u8]))
+                        }),
+                }
+            })
             .with_ipc_handler(move |request| {
                 let body = request.body();
                 let payload = serde_json::from_str::<Value>(body)
@@ -438,7 +475,8 @@ impl WebviewEditorView {
     where
         W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle,
     {
-        let mut wry_backend = WryWebviewBackend::with_options(self.options.enable_scripts);
+        let mut wry_backend = WryWebviewBackend::with_options(self.options.enable_scripts)
+            .with_local_resource_roots(self.options.local_resource_roots.clone());
         let prepared = Self::sanitize_html(&self.html, self.options.enable_scripts);
         wry_backend.load_html(&prepared);
         if let Some(bounds) = *self.last_bounds.read() {
@@ -449,6 +487,18 @@ impl WebviewEditorView {
         }
         self.backend = Box::new(wry_backend);
         Ok(())
+    }
+
+    /// Resolve a webview local resource against `self.options.local_resource_roots`.
+    pub fn resolve_local_resource(&self, path_or_uri: &str) -> Result<PathBuf, String> {
+        resolve_webview_local_resource(path_or_uri, &self.options.local_resource_roots)
+    }
+
+    /// Validate and read a local resource bytes strictly within `self.options.local_resource_roots`.
+    pub fn load_local_resource(&self, path_or_uri: &str) -> Result<Vec<u8>, String> {
+        let resolved = self.resolve_local_resource(path_or_uri)?;
+        std::fs::read(&resolved)
+            .map_err(|e| format!("Failed to read webview resource '{}': {}", resolved.display(), e))
     }
 
     pub fn set_html(&mut self, html: &str) {
@@ -1328,5 +1378,44 @@ mod tests {
             .unwrap();
         assert_eq!(backend.pending_inbound_messages().len(), 1);
         assert!(backend.drain_outbound_messages().is_empty());
+    }
+
+    #[test]
+    fn test_webview_editor_view_local_resource_roots_enforcement() {
+        let base = std::env::temp_dir().join(format!(
+            "rustcode_wb_wv_root_{}",
+            std::process::id()
+        ));
+        let root = base.join("assets");
+        let outside = base.join("private");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("app.js"), "console.log(1);").unwrap();
+        std::fs::write(outside.join("key.pem"), "PRIVATE").unwrap();
+
+        let view = WebviewEditorView::new(
+            "wv_res",
+            "ext.demo",
+            "Demo",
+            "<h1>Demo</h1>",
+            WebviewOptions {
+                enable_scripts: false,
+                local_resource_roots: vec![root.clone()],
+            },
+            None,
+        );
+        let bytes = view
+            .load_local_resource(&format!("rustcode-webview://local{}", rustcode_platform::path_to_file_uri(&root.join("app.js")).strip_prefix("file://").unwrap()))
+            .unwrap();
+        assert_eq!(bytes, b"console.log(1);");
+        assert!(view
+            .load_local_resource(&format!("{}/../private/key.pem", root.display()))
+            .is_err());
+        assert!(view
+            .load_local_resource(&outside.join("key.pem").to_string_lossy())
+            .is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

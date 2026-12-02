@@ -2,20 +2,247 @@
 
 use crate::rpc::RpcBridge;
 use parking_lot::RwLock;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+
+fn deserialize_local_resource_roots<'de, D>(deserializer: D) -> Result<Vec<PathBuf>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let items: Option<Vec<Value>> = Option::deserialize(deserializer)?;
+    let Some(items) = items else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let raw = match item {
+            Value::String(s) => Some(s),
+            Value::Object(ref map) => map
+                .get("fsPath")
+                .or_else(|| map.get("path"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            _ => None,
+        };
+        if let Some(s) = raw.filter(|s| !s.trim().is_empty()) {
+            let path = if rustcode_platform::is_file_uri(&s) {
+                rustcode_platform::file_uri_to_path(&s)
+            } else {
+                PathBuf::from(s)
+            };
+            out.push(rustcode_platform::strip_windows_verbatim_prefix(path));
+        }
+    }
+    Ok(out)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct WebviewOptions {
     #[serde(default)]
     pub enable_scripts: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_local_resource_roots")]
     pub local_resource_roots: Vec<PathBuf>,
+}
+
+fn has_raw_traversal_segment(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    for seg in lower.split(['/', '\\']) {
+        let decoded = seg.replace("%2e", ".");
+        if decoded == ".." {
+            return true;
+        }
+    }
+    false
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let h1 = (bytes[i + 1] as char).to_digit(16);
+            let h2 = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(d1), Some(d2)) = (h1, h2) {
+                out.push(((d1 << 4) | d2) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_webview_uri_prefix(raw: &str) -> Option<String> {
+    for prefix in ["rustcode-webview://", "vscode-webview://"] {
+        if raw
+            .get(..prefix.len())
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case(prefix))
+        {
+            let rest = &raw[prefix.len()..];
+            // Expect `<authority>/<path...>`
+            let slash = rest.find('/')?;
+            let path_part = &rest[slash..];
+            return Some(format!("file://{}", path_part));
+        }
+    }
+    None
+}
+
+fn canonicalize_existing_ancestor_checked(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    loop {
+        match std::fs::symlink_metadata(cur) {
+            Ok(_) => {
+                let canon = std::fs::canonicalize(cur).map_err(|e| {
+                    format!(
+                        "EACCES: Webview resource path '{}' could not be canonicalized (possible broken symlink): {}",
+                        cur.display(),
+                        e
+                    )
+                })?;
+                let canon = rustcode_platform::strip_windows_verbatim_prefix(canon);
+                return Ok((canon, suffix));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match (cur.file_name(), cur.parent()) {
+                (Some(name), Some(parent)) => {
+                    suffix.push(name.to_os_string());
+                    cur = parent;
+                }
+                _ => {
+                    return Err(format!(
+                        "EACCES: Webview resource path '{}' has no existing root",
+                        path.display()
+                    ))
+                }
+            },
+            Err(e) => {
+                return Err(format!(
+                    "EACCES: Failed to inspect webview resource path '{}': {}",
+                    cur.display(),
+                    e
+                ))
+            }
+        }
+    }
+}
+
+/// Resolve and sandbox a webview local resource path or URI (`file://`, `rustcode-webview://`,
+/// or filesystem path) against `local_resource_roots`.
+///
+/// Enforces VS Code security invariants:
+/// - Empty `local_resource_roots` forbids all local resource access.
+/// - Rejects NUL bytes, non-local schemes, `..` / `%2e%2e` traversal segments, and ADS `:`.
+/// - Canonicalizes both roots and targets, rejecting symlink/junction escapes outside roots.
+pub fn resolve_webview_local_resource(raw_path_or_uri: &str, roots: &[PathBuf]) -> Result<PathBuf, String> {
+    let trimmed = raw_path_or_uri.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("EINVAL: Invalid empty or NUL webview resource path".to_string());
+    }
+    let decoded_probe = percent_decode_utf8(trimmed);
+    if decoded_probe.contains('\0') || has_raw_traversal_segment(trimmed) || has_raw_traversal_segment(&decoded_probe) {
+        return Err(format!(
+            "EACCES: Webview resource '{}' rejected due to path traversal",
+            trimmed
+        ));
+    }
+
+    let candidate_path = if let Some(file_uri) = strip_webview_uri_prefix(trimmed) {
+        rustcode_platform::file_uri_to_path(&file_uri)
+    } else if rustcode_platform::is_file_uri(trimmed) {
+        rustcode_platform::file_uri_to_path(trimmed)
+    } else if trimmed.contains("://") {
+        return Err(format!(
+            "EACCES: Unsupported URI scheme in local webview resource '{}'",
+            trimmed
+        ));
+    } else {
+        PathBuf::from(trimmed)
+    };
+    let candidate_path = rustcode_platform::strip_windows_verbatim_prefix(candidate_path);
+
+    if candidate_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(format!(
+            "EACCES: Webview resource '{}' rejected due to parent directory traversal",
+            candidate_path.display()
+        ));
+    }
+    for comp in candidate_path.components() {
+        if let Component::Normal(seg) = comp {
+            if seg.to_string_lossy().contains(':') {
+                return Err(format!(
+                    "EACCES: Webview resource '{}' contains disallowed colon/ADS character",
+                    candidate_path.display()
+                ));
+            }
+        }
+    }
+    if !candidate_path.is_absolute() {
+        return Err(format!(
+            "EACCES: Webview resource '{}' must be an absolute path",
+            candidate_path.display()
+        ));
+    }
+
+    if roots.is_empty() {
+        return Err("EACCES: Webview localResourceRoots is empty; local resources are blocked".to_string());
+    }
+
+    let mut canonical_roots = Vec::new();
+    for root in roots {
+        let abs_root = if root.is_absolute() {
+            root.clone()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(root))
+                .unwrap_or_else(|_| root.clone())
+        };
+        if let Ok(canon) = std::fs::canonicalize(&abs_root) {
+            canonical_roots.push(rustcode_platform::strip_windows_verbatim_prefix(canon));
+        }
+    }
+    if canonical_roots.is_empty() {
+        return Err("EACCES: No readable directories in Webview localResourceRoots".to_string());
+    }
+
+    let (canon_base, suffix) = canonicalize_existing_ancestor_checked(&candidate_path)?;
+    let mut resolved = canon_base;
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if canonical_roots
+        .iter()
+        .any(|root| rustcode_platform::path_starts_with(&resolved, root))
+    {
+        Ok(resolved)
+    } else {
+        Err(format!(
+            "EACCES: Webview resource '{}' escapes localResourceRoots",
+            candidate_path.display()
+        ))
+    }
+}
+
+/// Convert a local filesystem path into a canonical `rustcode-webview://local/...` URI
+/// after verifying it lies within `roots`.
+pub fn path_to_webview_uri(raw_path_or_uri: &str, roots: &[PathBuf]) -> Result<String, String> {
+    let resolved = resolve_webview_local_resource(raw_path_or_uri, roots)?;
+    let file_uri = rustcode_platform::path_to_file_uri(&resolved);
+    let path_part = file_uri
+        .strip_prefix("file://")
+        .unwrap_or(file_uri.as_str());
+    Ok(format!("rustcode-webview://local{}", path_part))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -249,6 +476,36 @@ impl ExtHostWebviewManager {
             .push(Arc::new(listener));
     }
 
+    /// Resolve and validate a local resource path/URI for `panel_id` against its `localResourceRoots`.
+    pub fn resolve_local_resource(&self, panel_id: &str, path_or_uri: &str) -> Result<PathBuf, String> {
+        let roots = {
+            let guard = self.panels.read();
+            let panel = guard
+                .get(panel_id)
+                .ok_or_else(|| format!("Webview panel '{}' not found", panel_id))?;
+            if panel.is_disposed {
+                return Err(format!("Webview panel '{}' is disposed", panel_id));
+            }
+            panel.options.local_resource_roots.clone()
+        };
+        resolve_webview_local_resource(path_or_uri, &roots)
+    }
+
+    /// Map a validated local resource path/URI to a `rustcode-webview://local/...` URI for `panel_id`.
+    pub fn as_webview_uri(&self, panel_id: &str, path_or_uri: &str) -> Result<String, String> {
+        let roots = {
+            let guard = self.panels.read();
+            let panel = guard
+                .get(panel_id)
+                .ok_or_else(|| format!("Webview panel '{}' not found", panel_id))?;
+            if panel.is_disposed {
+                return Err(format!("Webview panel '{}' is disposed", panel_id));
+            }
+            panel.options.local_resource_roots.clone()
+        };
+        path_to_webview_uri(path_or_uri, &roots)
+    }
+
     /// Dispatch RPC calls from JavaScript ext-host bridge.
     pub fn handle_rpc_call(&self, method: &str, params: Value) -> Result<Value, String> {
         match method {
@@ -364,6 +621,32 @@ impl ExtHostWebviewManager {
                     view_column,
                 });
                 Ok(json!({ "revealed": true, "id": id }))
+            }
+            "window.resolveWebviewResource" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing id")?;
+                let resource = params
+                    .get("uri")
+                    .or_else(|| params.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing uri/path")?;
+                let resolved = self.resolve_local_resource(id, resource)?;
+                Ok(json!({ "path": resolved.to_string_lossy().into_owned() }))
+            }
+            "window.asWebviewUri" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing id")?;
+                let resource = params
+                    .get("uri")
+                    .or_else(|| params.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing uri/path")?;
+                let uri = self.as_webview_uri(id, resource)?;
+                Ok(json!({ "uri": uri }))
             }
             _ => Err(format!("Unknown webview RPC method '{}'", method)),
         }
@@ -1409,5 +1692,99 @@ mod tests {
         assert!(ce
             .post_message_to_session(&session.id, json!({ "type": "fail" }), &wv)
             .is_err());
+    }
+
+    #[test]
+    fn test_webview_local_resource_roots_sandbox_and_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "rustcode_wv_sandbox_{}_{}",
+            std::process::id(),
+            super::resolve_webview_local_resource("bad", &[]).is_err() as u8
+        ));
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(allowed.join("style.css"), "body{}").unwrap();
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+
+        let wv = ExtHostWebviewManager::new();
+        // Also verify Uri-like object deserialization for localResourceRoots
+        let panel_val = wv
+            .handle_rpc_call(
+                "window.createWebviewPanel",
+                json!({
+                    "id": "wv_sandbox",
+                    "viewType": "demo",
+                    "title": "Demo",
+                    "options": {
+                        "enableScripts": false,
+                        "localResourceRoots": [{ "scheme": "file", "fsPath": allowed.to_string_lossy() }]
+                    }
+                }),
+            )
+            .unwrap();
+        assert_eq!(panel_val["id"], "wv_sandbox");
+
+        // Valid resource inside root allowed (both raw path and file/rustcode-webview URI)
+        let ok_path = wv
+            .resolve_local_resource("wv_sandbox", &allowed.join("style.css").to_string_lossy())
+            .unwrap();
+        assert!(ok_path.ends_with("style.css"));
+        let wv_uri = wv
+            .as_webview_uri("wv_sandbox", &rustcode_platform::path_to_file_uri(&allowed.join("style.css")))
+            .unwrap();
+        assert!(wv_uri.starts_with("rustcode-webview://local"));
+        assert!(wv.resolve_local_resource("wv_sandbox", &wv_uri).is_ok());
+
+        // Traversal via .. and %2e%2e rejected even when pointing back outside or inside
+        let trav = format!("{}/../outside/secret.txt", allowed.to_string_lossy());
+        assert!(wv.resolve_local_resource("wv_sandbox", &trav).is_err());
+        let enc_trav = format!("file://{}/%2e%2e/outside/secret.txt", allowed.to_string_lossy());
+        assert!(wv.resolve_local_resource("wv_sandbox", &enc_trav).is_err());
+
+        // Direct outside file rejected
+        assert!(wv
+            .resolve_local_resource("wv_sandbox", &outside.join("secret.txt").to_string_lossy())
+            .is_err());
+
+        // Empty localResourceRoots blocks everything
+        wv.create_panel("wv_empty", "demo", "Empty", WebviewOptions::default());
+        assert!(wv
+            .resolve_local_resource("wv_empty", &allowed.join("style.css").to_string_lossy())
+            .is_err());
+
+        // Symlink / junction escape rejected
+        #[cfg(unix)]
+        {
+            let link = allowed.join("escape_link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            assert!(wv
+                .resolve_local_resource("wv_sandbox", &link.join("secret.txt").to_string_lossy())
+                .is_err());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let link = allowed.join("escape_junction");
+            let cmd_line = format!(
+                "\"mklink /J \"{}\" \"{}\"\"",
+                link.display(),
+                outside.display()
+            );
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/D", "/S", "/C"])
+                .raw_arg(&cmd_line)
+                .status()
+                .expect("failed to execute mklink /J");
+            assert!(status.success());
+            assert!(wv
+                .resolve_local_resource("wv_sandbox", &link.join("secret.txt").to_string_lossy())
+                .is_err());
+            let _ = std::fs::remove_dir(&link);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

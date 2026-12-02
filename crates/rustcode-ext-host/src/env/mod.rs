@@ -542,6 +542,7 @@ pub struct ExtHostEnvManager {
     environment: Arc<RwLock<ExtEnvironmentInfo>>,
     pending_events: Arc<RwLock<Vec<ExtEnvEvent>>>,
     listeners: Arc<RwLock<Vec<EnvEventListener>>>,
+    workspace_trusted: Arc<std::sync::atomic::AtomicBool>,
     revision: Arc<AtomicU64>,
 }
 
@@ -564,6 +565,7 @@ impl ExtHostEnvManager {
             environment: Arc::new(RwLock::new(ExtEnvironmentInfo::default())),
             pending_events: Arc::new(RwLock::new(Vec::new())),
             listeners: Arc::new(RwLock::new(Vec::new())),
+            workspace_trusted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             revision: Arc::new(AtomicU64::new(0)),
         }
     }
@@ -647,6 +649,46 @@ impl ExtHostEnvManager {
 
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::SeqCst)
+    }
+
+    pub fn set_workspace_trusted(&self, trusted: bool) {
+        self.workspace_trusted.store(trusted, Ordering::SeqCst);
+    }
+
+    pub fn is_workspace_trusted(&self) -> bool {
+        self.workspace_trusted.load(Ordering::SeqCst)
+    }
+
+    pub fn is_extension_supported_in_current_workspace(&self, id: &str) -> bool {
+        if self.is_workspace_trusted() {
+            return true;
+        }
+        if let Some(loader) = self.extension_loader.read().as_ref() {
+            if let Some(ext) = loader.read().loaded_extension(id) {
+                return ext.is_supported_in_untrusted_workspace();
+            }
+        }
+        let guard = self.extensions.read();
+        let Some(snap) = find_snapshot_by_id(&guard, id) else {
+            return true;
+        };
+        let cap = snap
+            .package_json
+            .get("capabilities")
+            .and_then(|c| c.get("untrustedWorkspaces"))
+            .and_then(|u| u.get("supported"));
+        match cap {
+            Some(Value::Bool(true)) => true,
+            Some(Value::Bool(false)) => false,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("limited") => true,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("true") => true,
+            Some(Value::String(s)) if s.eq_ignore_ascii_case("false") => false,
+            _ => snap
+                .package_json
+                .get("main")
+                .and_then(|m| m.as_str())
+                .is_none_or(|s| s.trim().is_empty()),
+        }
     }
 
     pub fn take_pending_events(&self) -> Vec<ExtEnvEvent> {
@@ -876,6 +918,12 @@ impl ExtHostEnvManager {
                     .or_else(|| params.get("extensionId"))
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                if !self.is_extension_supported_in_current_workspace(id) {
+                    return Err(format!(
+                        "WORKSPACE_UNTRUSTED: Extension '{}' cannot be activated in an untrusted workspace",
+                        id
+                    ));
+                }
                 let snap = self.activate_extension(id);
                 let activated = snap.is_some();
                 let resolved_id = snap

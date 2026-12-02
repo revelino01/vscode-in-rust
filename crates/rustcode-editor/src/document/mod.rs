@@ -42,7 +42,7 @@ impl TextEncoding {
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
-        let norm = label.trim().to_ascii_lowercase().replace(['_', '-'], "");
+        let norm = label.trim().to_ascii_lowercase().replace(['_', '-', ' '], "");
         match norm.as_str() {
             "utf8" => Some(Self::Utf8),
             "utf8bom" | "utf8withbom" => Some(Self::Utf8Bom),
@@ -250,8 +250,47 @@ fn looks_like_shift_jis(raw: &[u8], decoded: &str) -> bool {
                 .any(|c| ('\u{3040}'..='\u{30FF}').contains(&c)))
 }
 
+/// Line ending mode for a `TextDocument`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
+pub enum EndOfLine {
+    #[default]
+    Lf,
+    Crlf,
+}
+
+impl EndOfLine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lf => "\n",
+            Self::Crlf => "\r\n",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Lf => "LF",
+            Self::Crlf => "CRLF",
+        }
+    }
+
+    pub fn detect(text: &str) -> Self {
+        if text.contains("\r\n") {
+            Self::Crlf
+        } else {
+            Self::Lf
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label.trim().to_ascii_uppercase().as_str() {
+            "CRLF" | "\r\n" => Self::Crlf,
+            _ => Self::Lf,
+        }
+    }
+}
+
 /// A managed text document backed by a Piece Table, tracking dirty state,
-/// version history, disk metadata, encoding metadata, and file conflict status.
+/// version history, disk metadata, encoding/EOL metadata, and file conflict status.
 pub struct TextDocument {
     pub buffer: Arc<RwLock<PieceTable>>,
     pub path: Option<PathBuf>,
@@ -261,6 +300,7 @@ pub struct TextDocument {
     pub saved_version_id: u64,
     pub language_id: String,
     pub encoding: TextEncoding,
+    pub eol: EndOfLine,
     pub on_did_change_dirty: Emitter<bool>,
     pub on_did_save: Emitter<PathBuf>,
 }
@@ -286,6 +326,7 @@ impl TextDocument {
             saved_version_id: 1,
             language_id: lang,
             encoding: TextEncoding::Utf8,
+            eol: EndOfLine::detect(content),
             on_did_change_dirty: Emitter::new(),
             on_did_save: Emitter::new(),
         }
@@ -297,6 +338,14 @@ impl TextDocument {
 
     pub fn set_encoding(&mut self, encoding: TextEncoding) {
         self.encoding = encoding;
+    }
+
+    pub fn eol(&self) -> EndOfLine {
+        self.eol
+    }
+
+    pub fn set_eol(&mut self, eol: EndOfLine) {
+        self.eol = eol;
     }
 
     /// Open an existing file from disk synchronously with encoding auto-detection.
@@ -446,6 +495,7 @@ impl TextDocument {
 
         *self.buffer.write() = PieceTable::from_str(&content);
         self.encoding = encoding;
+        self.eol = EndOfLine::detect(&content);
         self.metadata = Some(meta);
         self.saved_version_id = self.version_id;
         if self.is_dirty {

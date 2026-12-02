@@ -33,6 +33,7 @@ pub mod terminal_panel;
 pub mod tasks;
 pub mod testing;
 pub mod titlebar;
+pub mod trust_ui;
 pub mod webview;
 pub mod window;
 pub mod workbench_view;
@@ -97,6 +98,7 @@ pub use tasks::{
 };
 pub use terminal_panel::{TerminalAction, TerminalClickTarget, TerminalPanelView};
 pub use testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView, TestingTreeRow};
+pub use trust_ui::{TrustHitTarget, TrustManagerAction, TrustManagerView};
 pub use webview::{ParsedWebviewNode, WebviewEditorView, WebviewElementKind};
 pub use window::WorkbenchWindow;
 pub use workbench_view::{FocusedRegion, WorkbenchAction, WorkbenchRegions, WorkbenchView};

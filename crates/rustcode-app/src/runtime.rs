@@ -1648,6 +1648,15 @@ impl RuntimeLoop {
         for run in window.take_notebook_runs() {
             let bridge = Arc::clone(&bridge);
             self.runtime.handle().spawn(async move {
+                if run.interrupt {
+                    if let Err(err) = bridge
+                        .request_notebook_interrupt(&run.controller_id, &run.uri)
+                        .await
+                    {
+                        eprintln!("Warning: could not interrupt the notebook kernel: {err}");
+                    }
+                    return;
+                }
                 let result = bridge
                     .request_notebook_execute_cells(
                         &run.controller_id,

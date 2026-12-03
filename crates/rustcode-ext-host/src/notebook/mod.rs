@@ -550,6 +550,26 @@ impl ExtHostNotebookManager {
         }
     }
 
+    /// Ask a controller to stop what it is running for a notebook.
+    pub async fn request_interrupt(
+        &self,
+        rpc_bridge: &RpcBridge,
+        controller_id: &str,
+        notebook_uri: &str,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "notebooks.interruptExecution",
+                json!({
+                    "controllerId": controller_id,
+                    "providerId": controller_id,
+                    "notebook": { "uri": notebook_uri },
+                }),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+    }
+
     pub async fn request_execute_cells(
         &self,
         rpc_bridge: &RpcBridge,

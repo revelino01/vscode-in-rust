@@ -42,6 +42,9 @@ pub enum DriverStep {
     Resize { width: f32, height: f32 },
     AssertWindowSize { width: f32, height: f32 },
     AssertFullScreen(bool),
+    /// Move the window; physical screen coordinates.
+    MoveWindow { x: i32, y: i32 },
+    AssertWindowPosition { x: i32, y: i32 },
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -936,6 +936,17 @@ fn run_driver_step(
             let full_screen = win.os_window.fullscreen().is_some();
             check(full_screen == *expected, format!("full screen is {full_screen}"))
         }
+        DriverStep::MoveWindow { x, y } => {
+            win.os_window.set_outer_position(PhysicalPosition::new(*x, *y));
+            done
+        }
+        DriverStep::AssertWindowPosition { x, y } => {
+            let position = win.os_window.outer_position().map_err(|e| e.to_string())?;
+            check(
+                (position.x - x).abs() <= 8 && (position.y - y).abs() <= 8,
+                format!("window is at {}, {}", position.x, position.y),
+            )
+        }
         DriverStep::Screenshot(name) => {
             let path = driver.report_path.with_file_name(name);
             capture_smoke_screenshot(win, &path)?;

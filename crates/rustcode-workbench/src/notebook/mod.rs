@@ -1650,10 +1650,13 @@ pub enum NotebookRequest {
     SelectKernel,
     /// Run these cells on the selected extension controller.
     Execute(Vec<usize>),
+    /// Stop what the selected extension controller is running.
+    Interrupt,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotebookClickTarget {
+    Interrupt,
     SelectKernel,
     RunAll,
     AddCode,
@@ -1744,6 +1747,17 @@ impl NotebookEditorView {
 
     pub fn take_request(&mut self) -> Option<NotebookRequest> {
         self.pending_request.take()
+    }
+
+    /// Whether an extension kernel is running cells of this notebook.
+    pub fn can_interrupt(&self) -> bool {
+        self.external_kernel.is_some() && self.document.cells.iter().any(|c| c.is_executing)
+    }
+
+    pub fn request_interrupt(&mut self) {
+        if self.can_interrupt() {
+            self.pending_request = Some(NotebookRequest::Interrupt);
+        }
     }
 
     fn request_execution(&mut self, indices: Vec<usize>) {
@@ -1955,19 +1969,22 @@ impl View for NotebookEditorView {
                 .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
         );
 
-        let toolbar_buttons: &[(&str, NotebookClickTarget)] = &[
+        let mut toolbar_buttons: Vec<(&str, NotebookClickTarget)> = vec![
             ("Run All", NotebookClickTarget::RunAll),
             ("+ Code", NotebookClickTarget::AddCode),
             ("+ Markdown", NotebookClickTarget::AddMarkdown),
             ("Clear Outputs", NotebookClickTarget::ClearOutputs),
             ("Restart Kernel", NotebookClickTarget::RestartKernel),
         ];
+        if self.can_interrupt() {
+            toolbar_buttons.insert(1, ("Interrupt", NotebookClickTarget::Interrupt));
+        }
 
         let mut btn_x = bounds.min_x() + 10.0;
         let btn_y = bounds.min_y() + 6.0;
         let btn_h = (toolbar_h - 12.0).max(18.0);
 
-        for (label, target) in toolbar_buttons {
+        for (label, target) in &toolbar_buttons {
             let btn_w = (font.text_width(label) + 16.0).max(58.0);
             if btn_x + btn_w > bounds.max_x() - 10.0 {
                 break;
@@ -2347,6 +2364,7 @@ impl View for NotebookEditorView {
                     return EventResult::Ignored;
                 };
                 match target {
+                    NotebookClickTarget::Interrupt => self.request_interrupt(),
                     NotebookClickTarget::SelectKernel => {
                         self.pending_request = Some(NotebookRequest::SelectKernel);
                     }
@@ -2526,6 +2544,13 @@ mod tests {
         );
         assert!(view.document.cells[1].outputs.is_empty());
         assert_eq!(view.take_request(), None);
+
+        // Interrupt is offered only while a cell is running.
+        view.request_interrupt();
+        assert_eq!(view.take_request(), None);
+        view.document.cells[1].is_executing = true;
+        view.request_interrupt();
+        assert_eq!(view.take_request(), Some(NotebookRequest::Interrupt));
     }
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{MouseEvent, ScrollEvent};
@@ -2835,7 +2860,8 @@ mod tests {
         // Every cell hit target must be inside body_rect (y >= 36.0 and y <= 220.0)
         for (rect, target) in view.hit_targets.read().iter() {
             match target {
-                NotebookClickTarget::SelectKernel
+                NotebookClickTarget::Interrupt
+                | NotebookClickTarget::SelectKernel
                 | NotebookClickTarget::RunAll
                 | NotebookClickTarget::AddCode
                 | NotebookClickTarget::AddMarkdown

@@ -2294,6 +2294,16 @@ impl LanguageFeatureBridge {
             .await
     }
 
+    pub async fn request_notebook_interrupt(
+        &self,
+        controller_id: &str,
+        notebook_uri: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.notebook_manager
+            .request_interrupt(&self.rpc_bridge, controller_id, notebook_uri)
+            .await
+    }
+
     pub async fn request_notebook_execute_cells(
         &self,
         controller_id: &str,

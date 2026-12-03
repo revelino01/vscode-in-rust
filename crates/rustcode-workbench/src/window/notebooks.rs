@@ -14,6 +14,8 @@ pub(super) const KERNEL_PICK: &str = "builtin:selectKernel";
 pub struct NotebookRun {
     pub controller_id: String,
     pub uri: String,
+    /// Stop the controller instead of running `cells`.
+    pub interrupt: bool,
     pub indices: Vec<usize>,
     pub cells: Vec<ExtNotebookCellData>,
 }
@@ -97,6 +99,7 @@ impl WorkbenchWindow {
             match request {
                 NotebookRequest::SelectKernel => self.show_kernel_picker(uri),
                 NotebookRequest::Execute(indices) => self.queue_notebook_run(uri, indices),
+                NotebookRequest::Interrupt => self.queue_notebook_interrupt(uri),
             }
         }
         self.apply_notebook_outputs();
@@ -128,6 +131,27 @@ impl WorkbenchWindow {
         view.external_kernel = text("controller").map(|id| ExternalKernel {
             label: text("label").unwrap_or_else(|| id.clone()),
             id,
+        });
+    }
+
+    fn queue_notebook_interrupt(&mut self, uri: String) {
+        let Some(view) = self.view.editor_area.notebooks.get_mut(&uri) else {
+            return;
+        };
+        let Some(kernel) = view.external_kernel.clone() else {
+            return;
+        };
+        // Outputs produced after this are not copied back.
+        for cell in &mut view.document.cells {
+            cell.is_executing = false;
+        }
+        self.notebook_runs.watches.retain(|watch| watch.uri != uri);
+        self.notebook_runs.pending.push(NotebookRun {
+            controller_id: kernel.id,
+            uri,
+            interrupt: true,
+            indices: Vec::new(),
+            cells: Vec::new(),
         });
     }
 
@@ -181,6 +205,7 @@ impl WorkbenchWindow {
         self.notebook_runs.pending.push(NotebookRun {
             controller_id: kernel.id,
             uri,
+            interrupt: false,
             indices: sent,
             cells,
         });

@@ -154,6 +154,16 @@ exec.end(true, 200);
   assert(executedCells[0].notebookUri === 'file:///demo.ipynb', 'executeCells did not set the notebook');
   assert(executedCells[0].document.getText() === 'x = 1', 'executeCells did not provide the document');
 
+  let interrupted = '';
+  ctrl.interruptHandler = (notebook) => {
+    interrupted = notebook.uri;
+  };
+  await rpc.handleIncomingRequest('notebooks.interruptExecution', {
+    controllerId: 'pure-rust',
+    notebook: { uri: 'file:///demo.ipynb' },
+  });
+  assert(interrupted === 'file:///demo.ipynb', 'interruptExecution did not reach the controller');
+
   ctrl.dispose();
   serDisp.dispose();
 

@@ -1,5 +1,6 @@
 [
   { "assert_window_size": { "width": 900, "height": 600 } },
+  { "assert_window_position": { "x": 40, "y": 60 } },
   { "assert_full_screen": false },
   { "assert_active_editor": "main.rs" },
   { "assert_title_contains": "main.rs" },

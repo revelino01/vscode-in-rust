@@ -92,6 +92,15 @@ async fn forwarded_port_reaches_a_service_on_the_remote_host() {
     assert_eq!(&reply, b"ping");
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn server_reports_listening_ports() {
+    let service = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let port = service.local_addr().unwrap().port();
+    let client = in_process_client(ServerConfig::default(), None).await.unwrap();
+    assert!(client.listening_ports().await.unwrap().contains(&port));
+}
+
 #[tokio::test]
 async fn handshake_reports_server_info_and_enforces_token() {
     let client = in_process_client(ServerConfig::default(), None).await.unwrap();

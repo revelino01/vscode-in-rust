@@ -58,6 +58,9 @@ impl Default for ConfigurationService {
 impl ConfigurationService {
     pub fn new() -> Self {
         let defaults = json!({
+            "remote": {
+                "autoForwardPorts": true
+            },
             "explorer": {
                 "compactFolders": true,
                 "fileNesting": {

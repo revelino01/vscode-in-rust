@@ -180,6 +180,13 @@ impl RemoteClient {
         Ok(started.elapsed())
     }
 
+    /// Ports listening on the remote host (Linux hosts only; empty elsewhere).
+    pub async fn listening_ports(&self) -> Result<Vec<u16>, RemoteError> {
+        let result = self.mux.request("tcp.listening", Value::Null).await?;
+        serde_json::from_value(result.get("ports").cloned().unwrap_or(Value::Null))
+            .map_err(|e| RemoteError::internal(e.to_string()))
+    }
+
     /// Ask the server to exit, then close the tunnel.
     pub async fn shutdown(&self) {
         let _ = self

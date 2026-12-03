@@ -1011,6 +1011,19 @@ pub fn bootstrap_app(
 
 type PendingHeartbeatSlot = Arc<Mutex<Option<(Instant, Result<u64, String>)>>>;
 
+/// How often the remote is asked which ports are listening.
+const PORT_POLL: Duration = Duration::from_secs(3);
+/// Most ports forwarded without being asked.
+const MAX_AUTO_FORWARDS: usize = 20;
+
+#[derive(Default)]
+struct PortDetection {
+    watcher: rustcode_remote::PortWatcher,
+    pending: Option<std::sync::mpsc::Receiver<Vec<u16>>>,
+    last_poll: Option<Instant>,
+    forwarded: HashSet<u16>,
+}
+
 /// Live Tokio runtime loop driving `FileSystemWatcher`, `AutoSaveService`,
 /// `NodeExtHostProcess` auto-activation/crash recovery, and `WorkbenchWindow::poll_runtime_events()`.
 pub struct RuntimeLoop {
@@ -1046,6 +1059,8 @@ pub struct RuntimeLoop {
     pending_remote_connect: Option<PendingRemoteConnect>,
     /// Local listeners of the ports forwarded from the connected remote.
     port_forwards: Vec<rustcode_remote::PortForward>,
+    /// Detection of ports that start listening on the remote.
+    port_detection: PortDetection,
     deferred_trust_events: Vec<String>,
     last_known_trusted: Option<bool>,
     /// Signed delta auto-updater (`update.*` commands and timed checks).
@@ -1120,6 +1135,7 @@ impl RuntimeLoop {
             remote_was_connected: false,
             pending_remote_connect: None,
             port_forwards: Vec::new(),
+            port_detection: PortDetection::default(),
             deferred_trust_events: Vec::new(),
             last_known_trusted: None,
             updater: crate::updater::UpdateController::new(),
@@ -1202,6 +1218,7 @@ impl RuntimeLoop {
         self.remote_session = Some(session);
         // `forwardPorts` of the dev container.
         self.port_forwards.clear();
+        self.port_detection = PortDetection::default();
         let configured = self
             .remote_session
             .as_ref()
@@ -1229,7 +1246,89 @@ impl RuntimeLoop {
         window.set_remote_trust_uris(Vec::new());
         self.remote_was_connected = false;
         self.port_forwards.clear();
+        self.port_detection = PortDetection::default();
         self.publish_ports(window);
+    }
+
+    /// `remote.autoForwardPorts`: forward ports that start listening on the remote.
+    fn detect_remote_ports(&mut self, window: &mut WorkbenchWindow) {
+        let Some(session) = &self.remote_session else {
+            return;
+        };
+        let enabled = window
+            .config
+            .get::<bool>("remote.autoForwardPorts")
+            .unwrap_or(true);
+        if !enabled {
+            return;
+        }
+        if let Some(pending) = &self.port_detection.pending {
+            match pending.try_recv() {
+                Ok(ports) => {
+                    self.port_detection.pending = None;
+                    self.apply_listening_ports(window, ports);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.port_detection.pending = None;
+                }
+            }
+            return;
+        }
+        let recent = self
+            .port_detection
+            .last_poll
+            .is_some_and(|at| at.elapsed() < PORT_POLL);
+        if recent {
+            return;
+        }
+        self.port_detection.last_poll = Some(Instant::now());
+        let client = Arc::clone(&session.connection.client);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.runtime.handle().spawn(async move {
+            if let Ok(ports) = client.listening_ports().await {
+                let _ = tx.send(ports);
+            }
+        });
+        self.port_detection.pending = Some(rx);
+    }
+
+    fn apply_listening_ports(&mut self, window: &mut WorkbenchWindow, mut ports: Vec<u16>) {
+        // When the remote is this machine, the listeners of other forwards show up too.
+        ports.retain(|port| {
+            !self
+                .port_forwards
+                .iter()
+                .any(|f| f.local_port == *port && f.remote_port != *port)
+        });
+        let (appeared, gone) = self.port_detection.watcher.update(&ports);
+        for port in gone {
+            if self.port_detection.forwarded.remove(&port) {
+                self.port_forwards.retain(|f| f.remote_port != port);
+                self.publish_ports(window);
+            }
+        }
+        for port in appeared {
+            if self.port_detection.forwarded.len() >= MAX_AUTO_FORWARDS
+                || self.port_forwards.iter().any(|f| f.remote_port == port)
+            {
+                continue;
+            }
+            self.forward_port(window, port);
+            let local = self
+                .port_forwards
+                .iter()
+                .find(|f| f.remote_port == port)
+                .map(|f| f.local_port);
+            if let Some(local) = local {
+                self.port_detection.forwarded.insert(port);
+                window.view.notifications.push_builtin_info(
+                    "builtin:autoForwardedPort",
+                    &format!("Port {port} on the remote is available at localhost:{local}."),
+                    &[],
+                );
+            }
+        }
     }
 
     fn forward_port(&mut self, window: &mut WorkbenchWindow, port: u16) {
@@ -1617,6 +1716,7 @@ impl RuntimeLoop {
         // 6. Remote requests from the UI, background connects, and tunnel health
         self.process_remote_requests(window);
         self.process_remote(window);
+        self.detect_remote_ports(window);
 
         // 7. Auto-updater: commands, timed checks, finished checks
         self.process_updates(window);

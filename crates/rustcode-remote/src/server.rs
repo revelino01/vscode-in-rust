@@ -685,6 +685,9 @@ impl ServerHandler {
                 Ok(Reply::value(json!({})))
             }
             "pty.spawn" => self.spawn_pty(mux, params).await,
+            "tcp.listening" => Ok(Reply::value(
+                json!({ "ports": crate::forward::listening_ports() }),
+            )),
             // Port forwarding reaches services on the remote host's loopback only.
             "tcp.connect" => {
                 let channel = param_u32(&params, "channel")?;

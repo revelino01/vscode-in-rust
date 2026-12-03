@@ -34,7 +34,7 @@ pub use connection::{connect, RemoteConnection, RemoteConnectionState, RemoteSet
 pub use devcontainer::{
     discover_configs, DevContainerConfig, DevContainerManager, DevContainerPlan, RunningDevContainer,
 };
-pub use forward::{forward_port, PortForward};
+pub use forward::{forward_port, PortForward, PortWatcher};
 pub use lsp::RemoteLspLauncher;
 pub use mux::{ChannelReader, ChannelWriter, Mux, MuxRole};
 pub use protocol::{

@@ -411,6 +411,7 @@ impl WorkbenchView {
     pub fn open_command_palette(&mut self, mut palette_view: CommandPaletteView) {
         self.editor_area.clear_all_drag_state();
         palette_view.localizer = self.localizer.clone();
+        palette_view.file_icons = self.explorer.file_icons.clone();
         self.command_palette = Some(palette_view);
         self.is_command_palette_open = true;
         self.focused_region = FocusedRegion::CommandPalette;
@@ -2800,11 +2801,24 @@ impl View for WorkbenchView {
                 }
 
                 if self.layout.activity_bar_visible && regions.activity_bar.contains(mouse.position) {
+                    self.activity_bar.last_action = None;
                     let res = self.activity_bar.handle_event(event, regions.activity_bar);
-                    if let Some(action) = &self.activity_bar.last_action {
+                    if let Some(action) = self.activity_bar.last_action.clone() {
                         match action {
                             ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
-                            ActivityBarAction::SelectView(v) => self.layout.set_sidebar_view(v),
+                            ActivityBarAction::SelectView(v) => self.layout.set_sidebar_view(&v),
+                            ActivityBarAction::Manage => {
+                                self.last_action = Some(WorkbenchAction::ExecuteCommand(
+                                    "workbench.action.openSettings".to_string(),
+                                ));
+                            }
+                            ActivityBarAction::Accounts => {
+                                self.notifications.push_builtin_info(
+                                    "builtin:accounts",
+                                    "No accounts are signed in. Authentication extensions add accounts here.",
+                                    &[],
+                                );
+                            }
                         }
                     }
                     res

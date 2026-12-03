@@ -135,7 +135,8 @@ fn test_end_to_end_gpui_presentation_layer() {
 
     // Verify workbench regions rendered:
     // - ActivityBar items
-    assert!(scene.contains_text("EXP"));
+    let files_icon = rustcode_platform::render::codicon("files").unwrap().to_string();
+    assert!(scene.contains_text(&files_icon));
     // - Explorer tree items
     assert!(scene.contains_text("workspace"));
     assert!(scene.contains_text("main.rs"));

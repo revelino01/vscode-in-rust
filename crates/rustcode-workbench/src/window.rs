@@ -67,7 +67,7 @@ use rustcode_platform::render::{
     default_monospace_font_family, default_ui_font_family, headless_text_measurer,
     parse_font_ligatures_value, parse_font_weight_value, EventResult, FontLigatures, FontMetrics,
     InputEvent, Rect, RenderSurface, Scene, SharedTextMeasurer, Size, View, WorkbenchThemeStyles,
-    EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT,
+    EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT, FileIcons,
 };
 use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
 use rustcode_platform::theme::ThemeService;
@@ -1480,6 +1480,33 @@ impl WorkbenchWindow {
         self.view.title_bar.title = self.formatted_window_title();
     }
 
+    /// Colours of the active theme with `workbench.colorCustomizations` applied.
+    pub fn theme_styles(&self) -> WorkbenchThemeStyles {
+        match self.config.get_value("workbench.colorCustomizations") {
+            Some(custom) if custom.as_object().is_some_and(|map| !map.is_empty()) => {
+                WorkbenchThemeStyles::from_theme(
+                    &self.theme.current().with_customizations(&custom),
+                )
+            }
+            _ => WorkbenchThemeStyles::from_theme(self.theme.current()),
+        }
+    }
+
+    /// Apply `workbench.iconTheme` to every view that draws file icons.
+    fn sync_file_icons(&mut self) {
+        let id = self.config.get::<String>("workbench.iconTheme");
+        let icons = FileIcons::for_theme(id.as_deref(), self.theme.current().kind.is_light());
+        self.view.explorer.file_icons = icons.clone();
+        self.view.editor_area.file_icons = icons.clone();
+        self.view.editor_area.breadcrumbs.file_icons = icons.clone();
+        for bar in self.view.editor_area.group_breadcrumbs.values_mut() {
+            bar.file_icons = icons.clone();
+        }
+        if let Some(palette) = self.view.command_palette.as_mut() {
+            palette.file_icons = icons;
+        }
+    }
+
     pub fn sync_configuration(&mut self) {
         self.view.cached_config = Some(self.config.clone());
         self.sync_hot_exit_config();
@@ -1500,6 +1527,7 @@ impl WorkbenchWindow {
                 });
             }
         }
+        self.sync_file_icons();
         if self.manage_title_bar_from_config {
             let style = self.title_bar_style();
             if style != self.last_title_bar_style {
@@ -5590,7 +5618,7 @@ impl WorkbenchWindow {
     pub fn build_scene(&self, size: Size) -> Scene {
         self.sync_for_render();
         let bounds = Rect::from_xywh(0.0, 0.0, size.width, size.height);
-        let theme_styles = WorkbenchThemeStyles::from_theme(self.theme.current());
+        let theme_styles = self.theme_styles();
         let mut scene = Scene::new();
 
         self.view
@@ -12945,9 +12973,9 @@ mod tests {
             )
             .unwrap();
         assert!(win.apply_os_theme_changed(false));
-        assert_eq!(win.theme.current().name, "Default Light+");
+        assert_eq!(win.theme.current().name, "Default Light Modern");
         assert!(win.apply_os_theme_changed(true));
-        assert_eq!(win.theme.current().name, "Default Dark+");
+        assert_eq!(win.theme.current().name, "Default Dark Modern");
     }
 
     #[test]

@@ -92,11 +92,11 @@ impl ConfigurationService {
                 "accessibilitySupport": "auto"
             },
             "workbench": {
-                "colorTheme": "Default Dark+",
+                "colorTheme": "Default Dark Modern",
                 "preferredHighContrastColorTheme": "Default High Contrast",
                 "preferredHighContrastLightColorTheme": "Default High Contrast Light",
-                "preferredDarkColorTheme": "Default Dark+",
-                "preferredLightColorTheme": "Default Light+",
+                "preferredDarkColorTheme": "Default Dark Modern",
+                "preferredLightColorTheme": "Default Light Modern",
                 "iconTheme": "vs-seti",
                 "productIconTheme": "Default",
                 "sideBar": {
@@ -801,7 +801,10 @@ fn lookup_in_layer_parts(cur: &Value, parts: &[&str]) -> Option<Value> {
 }
 
 fn is_leaf_object_setting(path: &str) -> bool {
-    matches!(path, "files.exclude" | "search.exclude")
+    matches!(
+        path,
+        "files.exclude" | "search.exclude" | "workbench.colorCustomizations"
+    )
         || path.ends_with(".files.exclude")
         || path.ends_with(".search.exclude")
 }
@@ -1196,7 +1199,7 @@ mod tests {
 
         assert_eq!(
             config.get::<String>("workbench.colorTheme"),
-            Some("Default Dark+".into())
+            Some("Default Dark Modern".into())
         );
         assert_eq!(
             config.get::<String>("workbench.iconTheme"),
@@ -1486,7 +1489,7 @@ mod tests {
         let cfg = ConfigurationService::new();
         let all = cfg.get_all();
         assert_eq!(all["editor"]["fontSize"], json!(14));
-        assert_eq!(all["workbench"]["colorTheme"], json!("Default Dark+"));
+        assert_eq!(all["workbench"]["colorTheme"], json!("Default Dark Modern"));
 
         cfg.load_user_settings(r#"{"editor.fontSize": 18}"#).unwrap();
         cfg.update("editor.tabSize", json!(2), ConfigurationTarget::Workspace)

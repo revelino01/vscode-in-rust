@@ -4,6 +4,7 @@ use crate::search::search_document_symbols;
 use crate::workspace::Workspace;
 use parking_lot::RwLock;
 use rustcode_platform::render::{
+    FileIcons, FILE_ICON_ADVANCE,
     measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
     InputEvent, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
@@ -38,6 +39,7 @@ pub struct BreadcrumbsBar {
     pub item_bounds: RwLock<Vec<(usize, Rect)>>,
     pub last_action: Option<BreadcrumbsAction>,
     last_font: RwLock<FontMetrics>,
+    pub file_icons: FileIcons,
 }
 
 impl Default for BreadcrumbsBar {
@@ -54,6 +56,7 @@ impl BreadcrumbsBar {
             item_bounds: RwLock::new(Vec::new()),
             last_action: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            file_icons: FileIcons::default(),
         }
     }
 
@@ -246,7 +249,13 @@ impl BreadcrumbsBar {
             if !cur_x.is_finite() || cur_x >= bounds.max_x() - 4.0 {
                 break;
             }
-            let label_w = measure_label_width(&item.label, font, item_font_size).max(8.0);
+            let icon_w = if item.kind == BreadcrumbKind::File && self.file_icons.enabled() {
+                FILE_ICON_ADVANCE
+            } else {
+                0.0
+            };
+            let label_w =
+                icon_w + measure_label_width(&item.label, font, item_font_size).max(8.0);
             let clamped_w = label_w.min((bounds.max_x() - cur_x).max(0.0));
             let rect = Rect::from_xywh(cur_x, bounds.min_y(), clamped_w, bounds.height());
             if !rect.is_finite() {
@@ -298,11 +307,25 @@ impl View for BreadcrumbsBar {
                     theme.breadcrumb_fg
                 };
 
+                let icon_w = if item.kind == BreadcrumbKind::File {
+                    self.file_icons.push(
+                        scene,
+                        &item.label,
+                        Point::new(rect.min_x(), text_y),
+                        font.line_height,
+                        item_font_size,
+                        fg,
+                    )
+                } else {
+                    0.0
+                };
+                let label_x = rect.min_x() + icon_w;
+                let label_w = (rect.width() - icon_w).max(0.0);
                 let _ = push_label_glyph_runs(
                     scene,
                     &item.label,
-                    Point::new(rect.min_x(), text_y),
-                    Rect::from_xywh(rect.min_x(), text_y, rect.width(), font.line_height),
+                    Point::new(label_x, text_y),
+                    Rect::from_xywh(label_x, text_y, label_w, font.line_height),
                     font,
                     item_font_size,
                     fg,

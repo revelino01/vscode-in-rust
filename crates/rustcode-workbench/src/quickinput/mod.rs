@@ -3,6 +3,7 @@
 use crate::search::engine::{parse_nucleo_pattern, score_nucleo_match};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher};
 use rustcode_platform::render::{
+    FileIcons,
     measure_label_width, push_label_glyph_runs, render_ime_preedit, EventResult, FontMetrics,
     GlyphRun, ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Scene, Shadow, View,
     WorkbenchThemeStyles,
@@ -412,6 +413,7 @@ pub struct CommandPaletteView {
     pub localizer: Localizer,
     pub ime_composition: Option<ImeComposition>,
     pub ime_enabled: bool,
+    pub file_icons: FileIcons,
 }
 
 impl Default for CommandPaletteView {
@@ -428,6 +430,7 @@ impl CommandPaletteView {
             localizer: Localizer::default(),
             ime_composition: None,
             ime_enabled: false,
+            file_icons: FileIcons::default(),
         }
     }
 
@@ -733,8 +736,20 @@ impl View for CommandPaletteView {
                 Some(cat) => format!("{}: {}", cat, item.label),
                 None => item.label.clone(),
             };
-            let label_x = (bounds.min_x() + 14.0).min(bounds.max_x());
+            let mut label_x = (bounds.min_x() + 14.0).min(bounds.max_x());
             let item_y = row_y + ((clamped_row_h - font.line_height) / 2.0).max(0.0);
+            if let Some(path) = item.path.as_ref().filter(|_| item.line.is_none()) {
+                if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                    label_x += self.file_icons.push(
+                        scene,
+                        name,
+                        Point::new(label_x, item_y),
+                        font.line_height,
+                        font.font_size,
+                        theme.command_palette_fg,
+                    );
+                }
+            }
             let item_h = font.line_height.min((bounds.max_y() - item_y).max(0.0));
             let avail_label_w = (bounds.max_x() - label_x - 8.0).max(0.0);
             let label_w = measure_label_width(&display_str, font, font.font_size).min(avail_label_w);

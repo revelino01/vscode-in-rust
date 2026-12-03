@@ -2647,6 +2647,27 @@ mod desktop_impl {
         }
     }
 
+    /// Decode an 8-bit RGBA PNG (as written by `WgpuRenderSurface::save_png`).
+    pub fn read_png_rgba(path: &std::path::Path) -> Result<(u32, u32, Vec<u8>), String> {
+        let file = std::fs::File::open(path)
+            .map_err(|e| format!("Cannot open {}: {e}", path.display()))?;
+        let mut reader = png::Decoder::new(std::io::BufReader::new(file))
+            .read_info()
+            .map_err(|e| format!("PNG header: {e}"))?;
+        let size = reader
+            .output_buffer_size()
+            .ok_or_else(|| "PNG is too large".to_string())?;
+        let mut data = vec![0; size];
+        let info = reader
+            .next_frame(&mut data)
+            .map_err(|e| format!("PNG data: {e}"))?;
+        if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+            return Err("Expected an 8-bit RGBA PNG".to_string());
+        }
+        data.truncate(info.buffer_size());
+        Ok((info.width, info.height, data))
+    }
+
     /// Cached desktop [`TextMeasurer`] backed by the shared `cosmic_text::FontSystem` setup.
     pub struct CosmicTextMeasurer {
         state: Mutex<CosmicMeasurerState>,
@@ -2861,7 +2882,8 @@ mod desktop_impl {
 
 #[cfg(feature = "desktop")]
 pub use desktop_impl::{
-    create_configured_font_system, desktop_text_measurer, CosmicTextMeasurer, ShapedGlyphInfo,
+    create_configured_font_system, desktop_text_measurer, read_png_rgba, CosmicTextMeasurer,
+    ShapedGlyphInfo,
     ShapedGlyphRun, TextShaper, WgpuRenderSurface,
 };
 

@@ -350,3 +350,17 @@ jobs:
           name: gui-smoke-${{ matrix.os }}
           path: gui-smoke/
           if-no-files-found: error
+
+      - name: Golden screenshots (record missing, compare existing)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test -j 2 -p rustcode-app --features desktop --test integration golden_
+      - name: Golden screenshots (record missing, compare existing)
+        if: runner.os != 'Linux'
+        run: cargo test -j 2 -p rustcode-app --features desktop --test integration golden_
+      - name: Upload recorded or mismatching goldens
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: goldens-${{ matrix.os }}
+          path: target/golden-actual/
+          if-no-files-found: ignore

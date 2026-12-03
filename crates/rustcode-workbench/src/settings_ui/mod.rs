@@ -245,7 +245,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Color Theme",
             "Specifies the color theme used in the workbench.",
             SettingsValueType::String,
-            Value::from("Default Dark+"),
+            Value::from("Default Dark Modern"),
         ),
         SettingsItem::new(
             "workbench.iconTheme",
@@ -475,7 +475,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Preferred Dark Color Theme",
             "Specifies the color theme used when OS dark appearance is active.",
             SettingsValueType::String,
-            Value::from("Default Dark+"),
+            Value::from("Default Dark Modern"),
         ),
         SettingsItem::new(
             "workbench.preferredLightColorTheme",
@@ -483,7 +483,7 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             "Preferred Light Color Theme",
             "Specifies the color theme used when OS light appearance is active.",
             SettingsValueType::String,
-            Value::from("Default Light+"),
+            Value::from("Default Light Modern"),
         ),
     ]
 }

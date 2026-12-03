@@ -161,6 +161,61 @@ impl WorkbenchThemeStyles {
         }
     }
 
+    /// VS Code light-theme defaults for tokens a light theme leaves unset.
+    pub fn light_default() -> Self {
+        Self {
+            editor_background: Rgba::from_hex("#ffffff").unwrap(),
+            editor_foreground: Rgba::from_hex("#000000").unwrap(),
+            editor_line_number: Rgba::from_hex("#237893").unwrap(),
+            editor_line_number_active: Rgba::from_hex("#0b216f").unwrap(),
+            editor_cursor: Rgba::from_hex("#000000").unwrap(),
+            editor_selection: Rgba::from_hex("#add6ff").unwrap(),
+            editor_current_line: Rgba::from_hex("#f5f5f5").unwrap(),
+            editor_gutter_background: Rgba::from_hex("#ffffff").unwrap(),
+            editor_gutter_border: Rgba::from_hex("#e7e7e7").unwrap(),
+            editor_error_foreground: Rgba::from_hex("#e51400").unwrap(),
+            editor_warning_foreground: Rgba::from_hex("#bf8803").unwrap(),
+            editor_info_foreground: Rgba::from_hex("#1a85ff").unwrap(),
+            editor_hint_foreground: Rgba::from_hex("#6c6c6c").unwrap(),
+            activity_bar_bg: Rgba::from_hex("#f8f8f8").unwrap(),
+            activity_bar_fg: Rgba::from_hex("#1f1f1f").unwrap(),
+            activity_bar_inactive_fg: Rgba::from_hex("#616161").unwrap(),
+            activity_bar_active_border: Rgba::from_hex("#005fb8").unwrap(),
+            activity_bar_badge_bg: Rgba::from_hex("#005fb8").unwrap(),
+            activity_bar_badge_fg: Rgba::from_hex("#ffffff").unwrap(),
+            sidebar_bg: Rgba::from_hex("#f8f8f8").unwrap(),
+            sidebar_fg: Rgba::from_hex("#3b3b3b").unwrap(),
+            sidebar_border: Rgba::from_hex("#e5e5e5").unwrap(),
+            sidebar_header_fg: Rgba::from_hex("#3b3b3b").unwrap(),
+            statusbar_bg: Rgba::from_hex("#f8f8f8").unwrap(),
+            statusbar_fg: Rgba::from_hex("#3b3b3b").unwrap(),
+            statusbar_item_hover_bg: Rgba::from_hex("#1f1f1f11").unwrap(),
+            tab_active_bg: Rgba::from_hex("#ffffff").unwrap(),
+            tab_active_fg: Rgba::from_hex("#3b3b3b").unwrap(),
+            tab_inactive_bg: Rgba::from_hex("#f8f8f8").unwrap(),
+            tab_inactive_fg: Rgba::from_hex("#868686").unwrap(),
+            tab_border: Rgba::from_hex("#e5e5e5").unwrap(),
+            command_palette_bg: Rgba::from_hex("#f8f8f8").unwrap(),
+            command_palette_fg: Rgba::from_hex("#3b3b3b").unwrap(),
+            command_palette_border: Rgba::from_hex("#cecece").unwrap(),
+            command_palette_selected_bg: Rgba::from_hex("#e8e8e8").unwrap(),
+            list_hover_bg: Rgba::from_hex("#f2f2f2").unwrap(),
+            list_active_selection_bg: Rgba::from_hex("#e8e8e8").unwrap(),
+            panel_bg: Rgba::from_hex("#f8f8f8").unwrap(),
+            panel_border: Rgba::from_hex("#e5e5e5").unwrap(),
+            sash_hover: Rgba::from_hex("#005fb8").unwrap(),
+            minimap_background: Rgba::from_hex("#ffffff").unwrap(),
+            minimap_slider_bg: Rgba::from_hex("#64646466").unwrap(),
+            minimap_slider_hover_bg: Rgba::from_hex("#646464b3").unwrap(),
+            breadcrumb_bg: Rgba::from_hex("#ffffff").unwrap(),
+            breadcrumb_fg: Rgba::from_hex("#616161").unwrap(),
+            breadcrumb_focus_fg: Rgba::from_hex("#4e4e4e").unwrap(),
+            activity_bar_border: Rgba::from_hex("#e5e5e5").unwrap(),
+            focus_border: Rgba::from_hex("#005fb8").unwrap(),
+            ..Self::dark_default()
+        }
+    }
+
     /// Resolve color with fallback.
     fn resolve(theme: &ColorTheme, key: &str, fallback: Rgba) -> Rgba {
         Self::resolve_opt(theme, key).unwrap_or(fallback)
@@ -176,7 +231,11 @@ impl WorkbenchThemeStyles {
 
     /// Extract complete workbench style mapping from any VS Code `ColorTheme`.
     pub fn from_theme(theme: &ColorTheme) -> Self {
-        let d = Self::dark_default();
+        let d = if theme.kind.is_light() {
+            Self::light_default()
+        } else {
+            Self::dark_default()
+        };
         let contrast_border = Self::resolve_opt(theme, "contrastBorder");
         let contrast_active_border = Self::resolve_opt(theme, "contrastActiveBorder");
         let focus_border = Self::resolve(

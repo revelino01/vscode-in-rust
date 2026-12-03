@@ -7,6 +7,7 @@ use rustcode_ext_host::provider::{TreeItem, TreeItemCheckbox, TreeItemCollapsibl
 use rustcode_ext_host::TreeViewOptionsMeta;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
+    FileIcons,
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
     GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
@@ -793,6 +794,7 @@ pub struct FileExplorerView {
     pub localizer: Localizer,
     last_bounds: RwLock<Rect>,
     last_font: RwLock<FontMetrics>,
+    pub file_icons: FileIcons,
 }
 
 impl Default for FileExplorerView {
@@ -815,6 +817,7 @@ impl FileExplorerView {
             localizer: Localizer::default(),
             last_bounds: RwLock::new(Rect::zero()),
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            file_icons: FileIcons::default(),
         }
     }
 
@@ -1933,18 +1936,42 @@ impl View for FileExplorerView {
             let max_indent = (row_rect.width() - 48.0).max(0.0);
             let indent_offset = (8.0 + (row.depth as f32 * 14.0)).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
-            let prefix = if row.is_dir {
-                if row.is_expanded { "v " } else { "> " }
+            let name_x = indent_x + 18.0;
+            let icon_advance = if row.is_dir {
+                let chevron = if row.is_expanded {
+                    "$(chevron-down)"
+                } else {
+                    "$(chevron-right)"
+                };
+                let _ = push_label_glyph_runs(
+                    scene,
+                    chevron,
+                    Point::new(indent_x, row_rect.min_y()),
+                    row_rect,
+                    font,
+                    font.font_size,
+                    theme.sidebar_fg,
+                    false,
+                    false,
+                    false,
+                );
+                0.0
             } else {
-                "  "
+                self.file_icons.push(
+                    scene,
+                    &row.name,
+                    Point::new(name_x, row_rect.min_y()),
+                    row_rect.height(),
+                    font.font_size,
+                    theme.sidebar_fg,
+                )
             };
-            let icon = if row.is_dir { "[D] " } else { "[F] " };
-            let full_label = format!("{}{}{}", prefix, icon, row.name);
+            let label_x = name_x + icon_advance;
             let label_w = font
-                .text_width(&full_label)
-                .min((row_rect.max_x() - indent_x).max(0.0));
+                .text_width(&row.name)
+                .min((row_rect.max_x() - label_x).max(0.0));
             let text_rect = Rect::from_xywh(
-                indent_x,
+                label_x,
                 row_rect.min_y(),
                 label_w,
                 font.line_height.min(row_rect.height()),
@@ -1952,8 +1979,8 @@ impl View for FileExplorerView {
             .clamp_to_bounds(row_rect);
             scene.push_finite_text(
                 GlyphRun::new(
-                    full_label,
-                    Point::new(indent_x, row_rect.min_y()),
+                    row.name.clone(),
+                    Point::new(label_x, row_rect.min_y()),
                     text_rect,
                     theme.sidebar_fg,
                     font.font_size,

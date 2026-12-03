@@ -3,6 +3,7 @@
 pub mod codicons;
 pub mod color;
 pub mod event;
+pub mod file_icons;
 pub mod font;
 pub mod geometry;
 pub mod scene;
@@ -29,6 +30,7 @@ pub use font::{
     TextMeasureSpec, TextMeasurer, EDITOR_FONT_SIZE_DEFAULT, TERMINAL_FONT_SIZE_DEFAULT,
     UI_FONT_SIZE_DEFAULT,
 };
+pub use file_icons::{FileIcons, FILE_ICON_ADVANCE};
 pub use geometry::{Corners, Edges, Point, Rect, Size};
 pub use scene::{GlyphRun, Quad, Scene, SceneNode, Shadow};
 pub use surface::{MockRenderSurface, RenderSurface};
@@ -41,6 +43,7 @@ pub use wgpu_surface::{
 };
 #[cfg(feature = "desktop")]
 pub use wgpu_surface::{
-    create_configured_font_system, desktop_text_measurer, CosmicTextMeasurer, ShapedGlyphInfo,
+    create_configured_font_system, desktop_text_measurer, read_png_rgba, CosmicTextMeasurer,
+    ShapedGlyphInfo,
     ShapedGlyphRun, TextShaper, WgpuRenderSurface,
 };

@@ -9,8 +9,9 @@ use rustcode_ext_host::manifest::CustomEditorContribution;
 use rustcode_ext_host::webview::{ExtHostWebviewManager, WebviewOptions};
 use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
+    FileIcons, FILE_ICON_ADVANCE,
     measure_label_width, push_label_glyph_runs, truncate_label_to_width, CursorShape, Edges,
-    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    EventResult, FontMetrics, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
     View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ThemeService;
@@ -698,6 +699,7 @@ pub struct EditorAreaView {
     pub active_tab_drag: Option<TabDragState>,
     known_workspace: Option<Workspace>,
     last_ui_font: RwLock<FontMetrics>,
+    pub file_icons: FileIcons,
 }
 
 impl Default for EditorAreaView {
@@ -742,6 +744,7 @@ impl EditorAreaView {
             active_tab_drag: None,
             known_workspace: None,
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
+            file_icons: FileIcons::default(),
         }
     }
 
@@ -1001,8 +1004,34 @@ impl EditorAreaView {
             .map(|(gid, _)| gid)
     }
 
-    fn compute_tab_width(title: &str, font: &FontMetrics) -> f32 {
-        (measure_label_width(title, font, font.font_size) + 40.0).clamp(80.0, 220.0)
+    fn compute_tab_width(&self, title: &str, font: &FontMetrics) -> f32 {
+        (measure_label_width(title, font, font.font_size) + 40.0 + self.tab_icon_width())
+            .clamp(80.0, 220.0)
+    }
+
+    fn tab_icon_width(&self) -> f32 {
+        if self.file_icons.enabled() {
+            FILE_ICON_ADVANCE
+        } else {
+            0.0
+        }
+    }
+
+    /// Horizontal scroll of a group's tab strip that keeps the active tab fully visible.
+    fn tab_scroll_offset(&self, group_id: usize, group_width: f32, font: &FontMetrics) -> f32 {
+        let Some(group) = self.model.group_by_id(group_id) else {
+            return 0.0;
+        };
+        let Some(active) = group.active_tab_index else {
+            return 0.0;
+        };
+        let active_end: f32 = group
+            .tabs
+            .iter()
+            .take(active + 1)
+            .map(|tab| self.compute_tab_width(&tab.title, font))
+            .sum();
+        (active_end - group_width).max(0.0)
     }
 
     pub fn tab_rects_for_group(
@@ -1015,10 +1044,11 @@ impl EditorAreaView {
         let Some(group) = self.model.group_by_id(group_id) else {
             return Vec::new();
         };
-        let mut cur_x = group_rect.min_x();
+        let mut cur_x = group_rect.min_x()
+            - self.tab_scroll_offset(group_id, group_rect.width(), font);
         let mut list = Vec::with_capacity(group.tabs.len());
         for (idx, tab) in group.tabs.iter().enumerate() {
-            let tab_w = Self::compute_tab_width(&tab.title, font);
+            let tab_w = self.compute_tab_width(&tab.title, font);
             let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, tab_bar_h);
             list.push((idx, tab_rect, cur_x + tab_w - 22.0));
             cur_x += tab_w;
@@ -2579,10 +2609,11 @@ impl EditorAreaView {
                     .with_border_edges(theme.tab_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
             );
 
-            let mut cur_x = group_rect.min_x();
+            let mut cur_x = group_rect.min_x()
+                - self.tab_scroll_offset(group_id, group_rect.width(), font);
             for (idx, tab) in group.tabs.iter().enumerate() {
                 let is_active = group.active_tab_index == Some(idx);
-                let tab_w = Self::compute_tab_width(&tab.title, font);
+                let tab_w = self.compute_tab_width(&tab.title, font);
                 let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, tab_bar_h);
                 if !tab_rect.is_finite() {
                     break;
@@ -2627,8 +2658,17 @@ impl EditorAreaView {
                 };
 
                 let title_y = group_rect.min_y() + (tab_bar_h - font.line_height) / 2.0;
-                let title_x = cur_x + 10.0;
-                let title_max_w = (tab_w - 30.0).max(16.0);
+                let icon_x = cur_x + 10.0;
+                let icon_w = self.file_icons.push(
+                    scene,
+                    &tab.title,
+                    Point::new(icon_x, title_y),
+                    font.line_height,
+                    font.font_size,
+                    fg_color,
+                );
+                let title_x = icon_x + icon_w;
+                let title_max_w = (tab_w - 30.0 - icon_w).max(16.0);
                 let display_title =
                     truncate_label_to_width(&title_text, title_max_w, font, font.font_size);
                 let _ = push_label_glyph_runs(
@@ -2644,16 +2684,18 @@ impl EditorAreaView {
                     false,
                 );
 
-                let close_x = cur_x + tab_w - 18.0;
-                scene.push_text(
-                    GlyphRun::new(
-                        "x".to_string(),
-                        Point::new(close_x, title_y),
-                        Rect::from_xywh(close_x, title_y, 14.0, font.line_height),
-                        fg_color,
-                        font.font_size * 0.85,
-                    )
-                    .with_font_metrics(font),
+                let close_x = cur_x + tab_w - 20.0;
+                let _ = push_label_glyph_runs(
+                    scene,
+                    "$(close)",
+                    Point::new(close_x, title_y),
+                    Rect::from_xywh(close_x, title_y, 16.0, font.line_height),
+                    font,
+                    font.font_size,
+                    fg_color,
+                    false,
+                    false,
+                    false,
                 );
 
                 cur_x += tab_w;

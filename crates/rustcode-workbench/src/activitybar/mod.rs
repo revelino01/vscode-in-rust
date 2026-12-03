@@ -1,8 +1,8 @@
 //! Activity Bar icon strip, view containers, and GPUI ActivityBarView component.
 
 use rustcode_platform::render::{
-    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene,
-    View, WorkbenchThemeStyles,
+    codicon, CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad,
+    Rect, Scene, View, WorkbenchThemeStyles, CODICON_FONT_FAMILY,
 };
 use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
@@ -84,6 +84,34 @@ impl ActivityBar {
 pub enum ActivityBarAction {
     SelectView(String),
     ToggleSidebar,
+    Accounts,
+    Manage,
+}
+
+/// Height of one activity bar entry.
+const SLOT_H: f32 = 48.0;
+/// Codicon size inside an entry.
+const ICON_SIZE: f32 = 24.0;
+/// Entries pinned to the bottom of the bar, listed from the bottom up.
+const GLOBAL_ENTRIES: [(&str, ActivityBarAction); 2] = [
+    ("settings-gear", ActivityBarAction::Manage),
+    ("account", ActivityBarAction::Accounts),
+];
+
+/// Codicon name for a view container.
+fn view_icon(view_container_id: &str, fallback: &str) -> char {
+    let name = match view_container_id {
+        "explorer" => "files",
+        "search" => "search",
+        "scm" => "source-control",
+        "debug" => "debug-alt",
+        "extensions" => "extensions",
+        "testing" => "beaker",
+        _ => fallback,
+    };
+    codicon(name)
+        .or_else(|| codicon("window"))
+        .unwrap_or('?')
 }
 
 pub struct ActivityBarView {
@@ -139,17 +167,53 @@ impl ActivityBarView {
         }
     }
 
+    /// Rects of the bottom entries that fit below the view containers.
+    fn global_entry_rects(&self, bounds: Rect) -> Vec<(Rect, &'static str, ActivityBarAction)> {
+        let views_end = bounds.min_y() + self.model.items.len() as f32 * SLOT_H;
+        GLOBAL_ENTRIES
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (icon, action))| {
+                let y = bounds.max_y() - (i as f32 + 1.0) * SLOT_H;
+                (y >= views_end).then(|| {
+                    let rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), SLOT_H);
+                    (rect, *icon, action.clone())
+                })
+            })
+            .collect()
+    }
+
     pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
         if !bounds.is_finite_positive() || !bounds.contains(pos) {
             return CursorShape::Default;
         }
-        let slot_h = 48.0;
-        let idx = ((pos.y - bounds.min_y()) / slot_h).floor() as isize;
-        if idx >= 0 && (idx as usize) < self.model.items.len() {
+        let idx = ((pos.y - bounds.min_y()) / SLOT_H).floor() as isize;
+        let over_view = idx >= 0 && (idx as usize) < self.model.items.len();
+        if over_view
+            || self
+                .global_entry_rects(bounds)
+                .iter()
+                .any(|(rect, _, _)| rect.contains(pos))
+        {
             CursorShape::Pointer
         } else {
             CursorShape::Default
         }
+    }
+
+    fn push_icon(scene: &mut Scene, glyph: char, slot: Rect, color: rustcode_platform::render::Rgba) {
+        let x = slot.min_x() + (slot.width() - ICON_SIZE) / 2.0;
+        let y = slot.min_y() + (slot.height() - ICON_SIZE) / 2.0;
+        scene.push_finite_text(
+            GlyphRun::new(
+                glyph.to_string(),
+                Point::new(x, y),
+                Rect::from_xywh(x, y, ICON_SIZE, ICON_SIZE),
+                color,
+                ICON_SIZE,
+            )
+            .with_font_family(CODICON_FONT_FAMILY),
+        );
     }
 }
 
@@ -165,10 +229,9 @@ impl View for ActivityBarView {
         scene.push_quad(Quad::new(bounds).with_background(theme.activity_bar_bg));
         theme.push_contrast_edges(scene, bounds, Edges::new(0.0, 1.0, 0.0, 0.0));
 
-        let slot_h = 48.0;
         for (idx, item) in self.model.items.iter().enumerate() {
-            let slot_y = bounds.min_y() + idx as f32 * slot_h;
-            if slot_y + slot_h > bounds.max_y() {
+            let slot_y = bounds.min_y() + idx as f32 * SLOT_H;
+            if slot_y + SLOT_H > bounds.max_y() {
                 break;
             }
 
@@ -176,20 +239,9 @@ impl View for ActivityBarView {
 
             if is_active {
                 // Active indicator on the left
-                let bar_rect = Rect::from_xywh(bounds.min_x(), slot_y, 2.0, slot_h);
+                let bar_rect = Rect::from_xywh(bounds.min_x(), slot_y, 2.0, SLOT_H);
                 scene.push_quad(Quad::new(bar_rect).with_background(theme.activity_bar_active_border));
             }
-
-            // Short abbreviation / icon label
-            let icon_str = match item.view_container_id.as_str() {
-                "explorer" => "EXP",
-                "search" => "SRC",
-                "scm" => "SCM",
-                "debug" => "DBG",
-                "extensions" => "EXT",
-                "testing" => "TST",
-                _ => &item.title[..item.title.len().min(3)],
-            };
 
             let text_color = if is_active {
                 theme.activity_bar_fg
@@ -197,20 +249,8 @@ impl View for ActivityBarView {
                 theme.activity_bar_inactive_fg
             };
 
-            let text_w = font.text_width(icon_str);
-            let text_x = bounds.min_x() + (bounds.width() - text_w) / 2.0;
-            let text_y = slot_y + (slot_h - font.line_height) / 2.0;
-
-            scene.push_text(
-                GlyphRun::new(
-                    icon_str.to_string(),
-                    Point::new(text_x, text_y),
-                    Rect::from_xywh(text_x, text_y, text_w, font.line_height),
-                    text_color,
-                    font.font_size,
-                )
-                .with_font_metrics(font),
-            );
+            let slot = Rect::from_xywh(bounds.min_x(), slot_y, bounds.width(), SLOT_H);
+            Self::push_icon(scene, view_icon(&item.view_container_id, &item.icon), slot, text_color);
 
             // Badge indicator if present
             if let Some(badge) = item.badge {
@@ -219,12 +259,12 @@ impl View for ActivityBarView {
                 let b_w = (font.text_width_sized(&badge_str, badge_size) + 8.0).max(16.0);
                 let b_h = 14.0;
                 let b_x = bounds.max_x() - b_w - 4.0;
-                let b_y = slot_y + 4.0;
+                let b_y = slot_y + SLOT_H - b_h - 6.0;
 
                 scene.push_quad(
                     Quad::new(Rect::from_xywh(b_x, b_y, b_w, b_h))
                         .with_background(theme.activity_bar_badge_bg)
-                        .with_corner_radius(4.0),
+                        .with_corner_radius(b_h / 2.0),
                 );
 
                 scene.push_text(
@@ -239,6 +279,12 @@ impl View for ActivityBarView {
                 );
             }
         }
+
+        for (slot, icon, _) in self.global_entry_rects(bounds) {
+            if let Some(glyph) = codicon(icon) {
+                Self::push_icon(scene, glyph, slot, theme.activity_bar_inactive_fg);
+            }
+        }
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
@@ -246,8 +292,15 @@ impl View for ActivityBarView {
             if !bounds.contains(mouse.position) {
                 return EventResult::Ignored;
             }
-            let slot_h = 48.0;
-            let idx = ((mouse.position.y - bounds.min_y()) / slot_h).floor() as usize;
+            if let Some((_, _, action)) = self
+                .global_entry_rects(bounds)
+                .into_iter()
+                .find(|(rect, _, _)| rect.contains(mouse.position))
+            {
+                self.last_action = Some(action);
+                return EventResult::Consumed;
+            }
+            let idx = ((mouse.position.y - bounds.min_y()) / SLOT_H).floor() as usize;
             if idx < self.model.items.len() {
                 if idx == self.model.active_item_index {
                     self.last_action = Some(ActivityBarAction::ToggleSidebar);
@@ -282,7 +335,8 @@ mod tests {
         view.render(bounds, &theme, &font, &mut scene);
 
         assert!(!scene.quads().is_empty());
-        assert!(scene.contains_text("EXP"));
+        let files = codicon("files").unwrap().to_string();
+        assert!(scene.contains_text(&files));
 
         // Click search icon (slot 1)
         let click_ev = InputEvent::MouseDown(MouseEvent::new(
@@ -304,6 +358,24 @@ mod tests {
     }
 
     #[test]
+    fn test_activity_bar_manage_and_accounts_entries() {
+        let mut view = ActivityBarView::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 48.0, 600.0);
+        for (y, action) in [
+            (600.0 - 24.0, ActivityBarAction::Manage),
+            (600.0 - 72.0, ActivityBarAction::Accounts),
+        ] {
+            let click = InputEvent::MouseDown(MouseEvent::new(
+                Point::new(24.0, y),
+                rustcode_platform::render::MouseButton::Left,
+            ));
+            assert_eq!(view.handle_event(&click, bounds), EventResult::Consumed);
+            assert_eq!(view.last_action, Some(action));
+        }
+        assert_eq!(view.model.active_item_index, 0);
+    }
+
+    #[test]
     fn test_activity_bar_testing_index_5_and_badge() {
         let mut view = ActivityBarView::default();
         assert_eq!(view.model.items.len(), 6);
@@ -319,7 +391,8 @@ mod tests {
         let bounds = Rect::from_xywh(0.0, 0.0, 48.0, 600.0);
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("TST"));
+        let beaker = codicon("beaker").unwrap().to_string();
+        assert!(scene.contains_text(&beaker));
         assert!(scene.contains_text("3"));
 
         let click_testing = InputEvent::MouseDown(MouseEvent::new(

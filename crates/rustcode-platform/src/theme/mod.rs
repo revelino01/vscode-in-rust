@@ -9,6 +9,12 @@ const EMBEDDED_DARK_PLUS_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_plus.json");
 const EMBEDDED_LIGHT_PLUS_JSON: &str =
     include_str!("../../../../resources/default-themes/light_plus.json");
+const EMBEDDED_DARK_MODERN_JSON: &str =
+    include_str!("../../../../resources/default-themes/dark_modern.json");
+const EMBEDDED_LIGHT_MODERN_JSON: &str =
+    include_str!("../../../../resources/default-themes/light_modern.json");
+const EMBEDDED_SETI_ICON_THEME_JSON: &str =
+    include_str!("../../../../resources/icon-themes/vs-seti-icon-theme.json");
 const EMBEDDED_HC_BLACK_JSON: &str =
     include_str!("../../../../resources/themes/hc_black.json");
 const EMBEDDED_HC_LIGHT_JSON: &str =
@@ -92,6 +98,39 @@ pub struct ColorTheme {
     pub token_colors: Vec<TokenColorRule>,
 }
 
+impl ColorTheme {
+    /// Apply `workbench.colorCustomizations`: top-level `"token": "#hex"` entries, then
+    /// `"[Theme Name]"` blocks naming this theme.
+    pub fn with_customizations(&self, customizations: &serde_json::Value) -> ColorTheme {
+        let mut theme = self.clone();
+        let Some(map) = customizations.as_object() else {
+            return theme;
+        };
+        for (key, value) in map {
+            if let Some(color) = value.as_str() {
+                theme.colors.insert(key.clone(), color.to_string());
+            }
+        }
+        let own = normalize_theme_key(&self.name);
+        for (key, value) in map {
+            let Some(name) = key.strip_prefix('[').and_then(|k| k.strip_suffix(']')) else {
+                continue;
+            };
+            if normalize_theme_key(name) != own {
+                continue;
+            }
+            if let Some(block) = value.as_object() {
+                for (token, color) in block {
+                    if let Some(color) = color.as_str() {
+                        theme.colors.insert(token.clone(), color.to_string());
+                    }
+                }
+            }
+        }
+        theme
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct RawThemeJson {
     name: Option<String>,
@@ -134,6 +173,17 @@ pub struct IconDefinition {
     pub font_color: Option<String>,
 }
 
+impl IconDefinition {
+    /// Decode `fontCharacter` (either a literal character or a `\\E023` escape).
+    pub fn glyph(&self) -> Option<char> {
+        let raw = self.font_character.as_deref()?;
+        match raw.strip_prefix('\\') {
+            Some(hex) => u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
+            None => raw.chars().next(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconTheme {
@@ -165,6 +215,62 @@ pub struct IconTheme {
     pub folder_names_expanded: HashMap<String, String>,
     #[serde(default)]
     pub language_ids: HashMap<String, String>,
+}
+
+impl IconTheme {
+    /// The built-in `vs-seti` theme (glyphs from the bundled `seti` font).
+    pub fn builtin_seti() -> IconTheme {
+        ThemeService::parse_icon_theme_json(
+            "vs-seti",
+            "Seti (Visual Studio Code)",
+            None,
+            EMBEDDED_SETI_ICON_THEME_JSON,
+        )
+        .unwrap_or_default()
+    }
+
+    /// Icon id and definition for a file: file name, then longest extension, then language id
+    /// (derived from the extension when not given), then the theme default.
+    pub fn resolve_file(
+        &self,
+        file_name: &str,
+        language_id: Option<&str>,
+    ) -> Option<(String, Option<&IconDefinition>)> {
+        let base_name = Path::new(file_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(file_name);
+        let lower = base_name.to_ascii_lowercase();
+        let derived = lower
+            .rsplit_once('.')
+            .map(|(_, ext)| rustcode_base::map_ext_to_lang_id(ext));
+
+        let icon_id = self
+            .file_names
+            .get(base_name)
+            .or_else(|| self.file_names.get(&lower))
+            .or_else(|| {
+                // Match longest multi-part extension first (e.g. `d.ts` before `ts`).
+                let mut rest = lower.as_str();
+                while let Some((_, tail)) = rest.split_once('.') {
+                    if let Some(id) = self.file_extensions.get(tail) {
+                        return Some(id);
+                    }
+                    rest = tail;
+                }
+                None
+            })
+            .or_else(|| {
+                language_id
+                    .or(derived.as_deref())
+                    .and_then(|lang| self.language_ids.get(lang))
+            })
+            .or(self.file.as_ref())?
+            .clone();
+
+        let def = self.icon_definitions.get(&icon_id);
+        Some((icon_id, def))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -221,41 +327,7 @@ impl ThemeService {
     }
 
     fn register_builtin_icon_themes(&mut self) {
-        let mut seti = IconTheme {
-            id: "vs-seti".to_string(),
-            label: "Seti (Visual Studio Code)".to_string(),
-            file: Some("_default".to_string()),
-            folder: Some("_folder".to_string()),
-            folder_expanded: Some("_folder_open".to_string()),
-            ..Default::default()
-        };
-        for (id, ch) in [
-            ("_default", "\u{E023}"),
-            ("_folder", "\u{E033}"),
-            ("_folder_open", "\u{E034}"),
-            ("_rust", "\u{E07E}"),
-            ("_typescript", "\u{E097}"),
-            ("_javascript", "\u{E051}"),
-            ("_json", "\u{E055}"),
-            ("_python", "\u{E075}"),
-            ("_markdown", "\u{E062}"),
-        ] {
-            seti.icon_definitions.insert(
-                id.to_string(),
-                IconDefinition {
-                    icon_path: None,
-                    font_character: Some(ch.to_string()),
-                    font_color: None,
-                },
-            );
-        }
-        seti.file_extensions.insert("rs".to_string(), "_rust".to_string());
-        seti.file_extensions.insert("ts".to_string(), "_typescript".to_string());
-        seti.file_extensions.insert("js".to_string(), "_javascript".to_string());
-        seti.file_extensions.insert("json".to_string(), "_json".to_string());
-        seti.file_extensions.insert("py".to_string(), "_python".to_string());
-        seti.file_extensions.insert("md".to_string(), "_markdown".to_string());
-        self.register_icon_theme(seti);
+        self.register_icon_theme(IconTheme::builtin_seti());
 
         let mut default_product = ProductIconTheme {
             id: "Default".to_string(),
@@ -444,9 +516,9 @@ impl ThemeService {
                 })
                 .unwrap_or_else(|| {
                     if self.current_theme.kind == ThemeKind::HighContrastLight {
-                        "Default Light+".to_string()
+                        "Default Light Modern".to_string()
                     } else {
-                        "Default Dark+".to_string()
+                        "Default Dark Modern".to_string()
                     }
                 })
         } else {
@@ -535,34 +607,7 @@ impl ThemeService {
         file_name: &str,
         language_id: Option<&str>,
     ) -> Option<(String, Option<&IconDefinition>)> {
-        let theme = self.active_icon_theme()?;
-        let base_name = Path::new(file_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(file_name);
-        let lower = base_name.to_ascii_lowercase();
-
-        let icon_id = theme
-            .file_names
-            .get(base_name)
-            .or_else(|| theme.file_names.get(&lower))
-            .or_else(|| {
-                // Match longest multi-part extension first (e.g. `d.ts` before `ts`).
-                let mut rest = lower.as_str();
-                while let Some((_, tail)) = rest.split_once('.') {
-                    if let Some(id) = theme.file_extensions.get(tail) {
-                        return Some(id);
-                    }
-                    rest = tail;
-                }
-                None
-            })
-            .or_else(|| language_id.and_then(|lang| theme.language_ids.get(lang)))
-            .or(theme.file.as_ref())?
-            .clone();
-
-        let def = theme.icon_definitions.get(&icon_id);
-        Some((icon_id, def))
+        self.active_icon_theme()?.resolve_file(file_name, language_id)
     }
 
     pub fn resolve_folder_icon(
@@ -699,6 +744,17 @@ impl ThemeService {
         for alias in ["Default Light+", "Light+", "light_plus"] {
             self.register_alias(alias, &light_theme.name);
         }
+        let dark_modern =
+            load_or_embed(dir_opt, "dark_modern.json", EMBEDDED_DARK_MODERN_JSON)?;
+        let light_modern =
+            load_or_embed(dir_opt, "light_modern.json", EMBEDDED_LIGHT_MODERN_JSON)?;
+        for alias in ["Default Dark Modern", "Dark Modern", "dark_modern"] {
+            self.register_alias(alias, &dark_modern.name);
+        }
+        for alias in ["Default Light Modern", "Light Modern", "light_modern"] {
+            self.register_alias(alias, &light_modern.name);
+        }
+
         for alias in [
             "Default High Contrast",
             "Default High Contrast Dark",
@@ -725,6 +781,10 @@ impl ThemeService {
             || active_key == normalize_theme_key(&light_theme.name)
         {
             self.current_theme = light_theme;
+        } else if active_key == normalize_theme_key(&dark_modern.name) {
+            self.current_theme = dark_modern;
+        } else if active_key == normalize_theme_key(&light_modern.name) {
+            self.current_theme = light_modern;
         } else if active_key == normalize_theme_key(&hc_black_theme.name) {
             self.current_theme = hc_black_theme;
         } else if active_key == normalize_theme_key(&hc_light_theme.name) {
@@ -1094,11 +1154,11 @@ mod tests {
         let cfg = ConfigurationService::new();
         let mut themes = ThemeService::new();
 
-        // Disabled by default: OS light preference does not override Default Dark+.
+        // Disabled by default: OS light preference does not override the configured theme.
         themes
             .sync_with_configuration_and_os_appearance(&cfg, false, Some(false))
             .unwrap();
-        assert_eq!(themes.current().name, "Default Dark+");
+        assert_eq!(themes.current().name, "Default Dark Modern");
 
         // Enable autoDetectColorScheme: OS light -> preferredLightColorTheme.
         cfg.update(
@@ -1110,14 +1170,37 @@ mod tests {
         themes
             .sync_with_configuration_and_os_appearance(&cfg, false, Some(false))
             .unwrap();
-        assert_eq!(themes.current().name, "Default Light+");
+        assert_eq!(themes.current().name, "Default Light Modern");
         assert_eq!(themes.current().kind, ThemeKind::Light);
 
         // OS dark -> preferredDarkColorTheme.
         themes
             .sync_with_configuration_and_os_appearance(&cfg, false, Some(true))
             .unwrap();
-        assert_eq!(themes.current().name, "Default Dark+");
+        assert_eq!(themes.current().name, "Default Dark Modern");
         assert_eq!(themes.current().kind, ThemeKind::Dark);
+    }
+
+    #[test]
+    fn test_color_customizations_apply_global_then_theme_block() {
+        let themes = ThemeService::new();
+        let theme = themes.get_theme("Default Dark Modern").unwrap();
+        let custom = theme.with_customizations(&json!({
+            "editor.background": "#000001",
+            "statusBar.background": "#000002",
+            "[Default Dark Modern]": { "statusBar.background": "#000003" },
+            "[Other]": { "editor.background": "#000004" }
+        }));
+        assert_eq!(custom.colors["editor.background"], "#000001");
+        assert_eq!(custom.colors["statusBar.background"], "#000003");
+    }
+
+    #[test]
+    fn test_builtin_seti_resolves_languages_and_decodes_glyphs() {
+        let seti = IconTheme::builtin_seti();
+        let (id, def) = seti.resolve_file("main.rs", None).unwrap();
+        assert_eq!(id, "_rust");
+        assert!(def.and_then(IconDefinition::glyph).is_some());
+        assert_eq!(seti.resolve_file("a.unknownext", None).unwrap().0, "_default");
     }
 }

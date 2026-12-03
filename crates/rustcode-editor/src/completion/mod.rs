@@ -5,6 +5,7 @@ use crate::model::piece_table::PieceTable;
 use crate::model::undo_redo::{TextEdit, UndoRedoStack};
 use parking_lot::Mutex;
 use rustcode_platform::render::{
+    codicon, CODICON_FONT_FAMILY,
     Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
 };
 use serde::{Deserialize, Serialize};
@@ -50,6 +51,27 @@ impl CompletionItemKind {
             Self::File => "F",
             Self::Reference => "r",
             Self::Text => "t",
+        }
+    }
+
+    /// Codicon shown for this kind in the suggest widget.
+    pub fn codicon_name(&self) -> &'static str {
+        match self {
+            Self::Method | Self::Function | Self::Constructor => "symbol-method",
+            Self::Field => "symbol-field",
+            Self::Variable => "symbol-variable",
+            Self::Class => "symbol-class",
+            Self::Interface => "symbol-interface",
+            Self::Module => "symbol-namespace",
+            Self::Property => "symbol-property",
+            Self::Keyword => "symbol-keyword",
+            Self::Snippet => "symbol-snippet",
+            Self::Struct => "symbol-structure",
+            Self::Enum => "symbol-enum",
+            Self::Constant => "symbol-constant",
+            Self::File => "symbol-file",
+            Self::Reference => "references",
+            Self::Text => "symbol-text",
         }
     }
 
@@ -511,9 +533,9 @@ impl AutocompleteWidget {
                 );
             }
 
-            // Kind badge icon (e.g. [m], [f], [k], [s])
+            // Kind icon, as in VS Code's suggest widget
             let kind = item.kind.unwrap_or(CompletionItemKind::Text);
-            let badge_sym = kind.badge_symbol();
+            let badge_sym = codicon(kind.codicon_name()).unwrap_or('?');
             let badge_color = kind.badge_color();
             let badge_x = list_x + 8.0;
 
@@ -523,10 +545,9 @@ impl AutocompleteWidget {
                     Point::new(badge_x, badge_y),
                     Rect::from_xywh(badge_x, badge_y, 14.0, font.line_height),
                     badge_color,
-                    font.font_size * 0.9,
+                    font.font_size,
                 )
-                .with_font_metrics(font)
-                .with_style(true, false, false),
+                .with_font_family(CODICON_FONT_FAMILY),
             );
 
             // Item label

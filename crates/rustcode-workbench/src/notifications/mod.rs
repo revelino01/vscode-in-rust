@@ -821,6 +821,19 @@ impl PromptOverlay {
         }
     }
 
+    /// Report arrow-key selection changes of the open quick pick (`SelectQuickPickItem`).
+    pub fn watch_selection(&self) {
+        if let Some(prompt) = self.active.write().as_mut() {
+            if let ActivePromptKind::QuickPick {
+                has_on_did_select_item,
+                ..
+            } = &mut prompt.kind
+            {
+                *has_on_did_select_item = true;
+            }
+        }
+    }
+
     pub fn open_builtin_quick_pick(
         &self,
         id: &str,

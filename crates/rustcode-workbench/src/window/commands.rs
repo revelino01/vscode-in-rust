@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 const RECENT_EDITORS_PICK: &str = "builtin:recentEditors";
 const OPEN_RECENT_PICK: &str = "builtin:openRecent";
-const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
+pub(super) const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
 const ICON_THEME_PICK: &str = "builtin:selectIconTheme";
 const PROFILE_PICK: &str = "builtin:switchProfile";
 const KEYBINDING_PICK: &str = "builtin:keybindings";
@@ -347,6 +347,7 @@ impl WorkbenchWindow {
                     .map(|name| json!({ "label": name }))
                     .collect();
                 self.show_pick(COLOR_THEME_PICK, "Select Color Theme", items);
+                self.view.prompt_overlay.watch_selection();
             }
             "workbench.action.selectIconTheme" => {
                 let items = vec![
@@ -371,17 +372,28 @@ impl WorkbenchWindow {
             "workbench.action.openGlobalKeybindings" => {
                 let mut commands = self.commands.list_commands();
                 commands.sort();
+                let user = self.user_bound_commands();
                 let items: Vec<Value> = commands
                     .iter()
                     .map(|command| {
                         let title = Self::format_command_palette_label(command);
                         let keys = self
                             .keybindings
-                            .lookup_keybinding(command)
+                            .effective_keybinding(command)
                             .unwrap_or_else(|| "unbound".to_string());
+                        let source = if user.contains(command) {
+                            "User"
+                        } else {
+                            "Default"
+                        };
+                        let when = self
+                            .keybindings
+                            .when_clause(command)
+                            .map(|w| format!(" · when: {w}"))
+                            .unwrap_or_default();
                         json!({
                             "label": format!("{title}  [{keys}]"),
-                            "description": command,
+                            "description": format!("{command} · {source}{when}"),
                             "command": command,
                         })
                     })
@@ -433,6 +445,20 @@ impl WorkbenchWindow {
         }
     }
 
+    /// Commands that `keybindings.json` binds.
+    fn user_bound_commands(&self) -> std::collections::HashSet<String> {
+        let text = self
+            .user_keybindings_path
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        serde_json::from_str::<Vec<Value>>(&strip_json_comments(&text))
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|e| e.get("command").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    }
+
     fn notify_keybindings(&mut self, message: String) {
         self.view
             .notifications
@@ -463,6 +489,29 @@ impl WorkbenchWindow {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         std::fs::write(path, output).map_err(|e| format!("Cannot write keybindings.json: {e}"))
+    }
+
+    /// Show a theme while it is highlighted in the picker, without saving it.
+    pub(super) fn preview_color_theme(&mut self, item: &Value) {
+        let Some(name) = item.get("label").and_then(Value::as_str) else {
+            return;
+        };
+        if self.theme.set_theme_by_name(name).is_ok() {
+            self.apply_theme_to_editors();
+        }
+    }
+
+    /// Escape in the theme picker returns to the configured theme.
+    pub(super) fn cancel_color_theme_preview(&mut self) {
+        self.last_synced_theme_key = None;
+        self.sync_configuration();
+    }
+
+    fn apply_theme_to_editors(&mut self) {
+        let theme = self.theme.current().clone();
+        self.view.editor_area.for_each_editor_mut(|_, editor| {
+            editor.set_theme(theme.clone());
+        });
     }
 
     /// Apply the choice made in one of the pickers opened above.
@@ -521,6 +570,17 @@ impl WorkbenchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_theme_preview_is_reverted_on_cancel() {
+        let mut window = WorkbenchWindow::default();
+        window.sync_configuration();
+        let configured = window.theme.current().name.clone();
+        window.preview_color_theme(&json!({ "label": "Default Light Modern" }));
+        assert_eq!(window.theme.current().name, "Default Light Modern");
+        window.cancel_color_theme_preview();
+        assert_eq!(window.theme.current().name, configured);
+    }
 
     #[test]
     fn test_rebinding_a_command_writes_keybindings_json() {

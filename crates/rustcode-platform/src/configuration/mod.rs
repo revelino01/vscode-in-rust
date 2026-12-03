@@ -58,6 +58,7 @@ impl Default for ConfigurationService {
 impl ConfigurationService {
     pub fn new() -> Self {
         let defaults = json!({
+            "explorer": { "compactFolders": true },
             "editor": {
                 "fontFamily": crate::render::default_monospace_font_family(),
                 "fontSize": 14,

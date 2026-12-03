@@ -198,6 +198,26 @@ impl KeybindingService {
         None
     }
 
+    /// The binding that wins for `command` (the one registered last).
+    pub fn effective_keybinding(&self, command: &str) -> Option<String> {
+        self.bindings
+            .read()
+            .iter()
+            .rev()
+            .find(|b| b.command == command)
+            .map(|b| b.chord.to_display_string())
+    }
+
+    /// The `when` clause of the binding registered last for `command`.
+    pub fn when_clause(&self, command: &str) -> Option<String> {
+        self.raw_entries
+            .read()
+            .iter()
+            .rev()
+            .find(|e| e.command == command)
+            .and_then(|e| e.when.clone())
+    }
+
     /// Export currently loaded keybindings as a JSON array matching `keybindings.json`.
     pub fn export_json(&self) -> Value {
         let entries = self.raw_entries.read();

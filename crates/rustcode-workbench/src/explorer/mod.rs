@@ -856,6 +856,8 @@ pub struct FileExplorerView {
     pub file_icons: FileIcons,
     /// Git status of changed files, by absolute path.
     pub git_decorations: HashMap<PathBuf, GitStatusKind>,
+    /// `explorer.compactFolders`: show chains of single child folders as one row.
+    pub compact_folders: bool,
     /// Copied or cut entry; `true` means cut.
     clipboard: Option<(PathBuf, bool)>,
 }
@@ -882,6 +884,7 @@ impl FileExplorerView {
             last_font: RwLock::new(FontMetrics::default_monospace()),
             file_icons: FileIcons::default(),
             git_decorations: HashMap::new(),
+            compact_folders: false,
             clipboard: None,
         }
     }
@@ -908,6 +911,7 @@ impl FileExplorerView {
                 0,
                 &self.model.expanded_paths,
                 &self.model.selected_path,
+                self.compact_folders,
                 &mut rows,
             );
         }
@@ -919,8 +923,21 @@ impl FileExplorerView {
         depth: usize,
         expanded_paths: &HashSet<PathBuf>,
         selected_path: &Option<PathBuf>,
+        compact: bool,
         rows: &mut Vec<ExplorerRow>,
     ) {
+        // Follow single-folder chains (never the workspace root) and act on the deepest one.
+        let mut node = node;
+        let mut name = node.name.clone();
+        if compact && depth > 0 && node.is_dir {
+            while let Some([only]) = node.children.as_deref() {
+                if !only.is_dir {
+                    break;
+                }
+                name = format!("{name}/{}", only.name);
+                node = only;
+            }
+        }
         let is_expanded = expanded_paths.contains(&node.path)
             || expanded_paths
                 .iter()
@@ -931,7 +948,7 @@ impl FileExplorerView {
 
         rows.push(ExplorerRow {
             path: node.path.clone(),
-            name: node.name.clone(),
+            name,
             is_dir: node.is_dir,
             depth,
             is_expanded,
@@ -941,7 +958,14 @@ impl FileExplorerView {
         if node.is_dir && is_expanded {
             if let Some(children) = &node.children {
                 for child in children {
-                    Self::flatten_node(child, depth + 1, expanded_paths, selected_path, rows);
+                    Self::flatten_node(
+                        child,
+                        depth + 1,
+                        expanded_paths,
+                        selected_path,
+                        compact,
+                        rows,
+                    );
                 }
             }
         }
@@ -2716,6 +2740,27 @@ mod tests {
         assert!(!dir.join("a.txt").exists());
         assert!(!view.paste_entry());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_explorer_compact_folders_merge_single_child_chains() {
+        let mut leaf = FileTreeNode::new_dir(PathBuf::from("/ws/a/b"));
+        leaf.children = Some(vec![FileTreeNode::new_file(PathBuf::from("/ws/a/b/x.rs"))]);
+        let mut chain = FileTreeNode::new_dir(PathBuf::from("/ws/a"));
+        chain.children = Some(vec![leaf]);
+        let mut root = FileTreeNode::new_dir(PathBuf::from("/ws"));
+        root.children = Some(vec![chain]);
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![root]);
+        explorer.expanded_paths.insert(PathBuf::from("/ws"));
+        explorer.expanded_paths.insert(PathBuf::from("/ws/a/b"));
+
+        let mut view = FileExplorerView::new(explorer);
+        view.compact_folders = true;
+        let names: Vec<String> = view.flattened_rows().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["ws", "a/b", "x.rs"]);
+        view.compact_folders = false;
+        assert_eq!(view.flattened_rows().len(), 2);
     }
 
     #[test]

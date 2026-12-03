@@ -1553,6 +1553,10 @@ impl WorkbenchWindow {
             }
         }
         self.sync_file_icons();
+        self.view.explorer.compact_folders = self
+            .config
+            .get::<bool>("explorer.compactFolders")
+            .unwrap_or(true);
         if self.manage_title_bar_from_config {
             let style = self.title_bar_style();
             if style != self.last_title_bar_style {
@@ -6259,6 +6263,16 @@ impl WorkbenchWindow {
                         if id.starts_with("builtin:") =>
                     {
                         self.handle_workbench_pick(id, value);
+                        return;
+                    }
+                    PromptUiAction::SelectQuickPickItem { id, item, .. }
+                        if id == commands::COLOR_THEME_PICK =>
+                    {
+                        self.preview_color_theme(item);
+                        return;
+                    }
+                    PromptUiAction::Cancel { id } if id == commands::COLOR_THEME_PICK => {
+                        self.cancel_color_theme_preview();
                         return;
                     }
                     PromptUiAction::Cancel { id } if id.starts_with("builtin:") => {

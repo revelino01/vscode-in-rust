@@ -1,5 +1,6 @@
 //! Presentation layer primitives: geometry, colors, scene graph, theme styles, font metrics, and input events.
 
+pub mod codicons;
 pub mod color;
 pub mod event;
 pub mod font;
@@ -10,6 +11,7 @@ pub mod theme_style;
 pub mod view;
 pub mod wgpu_surface;
 
+pub use codicons::{codicon, parse_label, LabelSegment, CODICON_FONT_BYTES, CODICON_FONT_FAMILY};
 pub use color::{Hsla, Rgba};
 pub use event::{
     ClickTracker, EventResult, ImeComposition, InputEvent, KeyCode, KeyEvent, MouseButton,

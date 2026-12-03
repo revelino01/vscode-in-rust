@@ -79,7 +79,8 @@ debuggers, terminals and the extension host run on the remote side.
 
 The Remote Explorer in the activity bar lists SSH hosts and running containers. To reach a
 service running on the remote, open the **Ports** panel and choose **Forward a Port**; it is then
-available on `localhost`. Dev container `forwardPorts` are forwarded automatically.
+available on `localhost`. Dev container `forwardPorts` are forwarded automatically, and so are
+ports that start listening on a Linux remote (`remote.autoForwardPorts`, on by default).
 
 ## Tasks, debugging, terminal
 
@@ -102,6 +103,7 @@ available on `localhost`. Dev container `forwardPorts` are forwarded automatical
 
 Keyboard Shortcuts opens a table: type to search, Enter rebinds the selected command, Delete
 resets it. In a notebook, click the kernel name to run cells on a kernel from an extension.
+While an extension kernel runs a cell, **Interrupt** stops it.
 `explorer.fileNesting.enabled` groups related files, and `editor.smoothScrolling` animates
 wheel scrolling.
 

@@ -113,6 +113,10 @@ profile pickers, a table-style keyboard shortcuts editor, a Welcome page, file n
 Remote Explorer view, a Ports panel with port forwarding, a notebook kernel picker, a macOS
 application menu, overlay scrollbars, smooth scrolling and widget color tokens.
 
-Still missing: VS Code's full color-token list and keybinding `when` clauses, interrupt for
-extension notebook kernels, automatic port detection, and committed reference screenshots. See
-the Phase 13 section of `rustcode-implementation-plan.md`.
+Also added: VS Code `when` clauses on the default keymaps, interrupt for extension notebook
+kernels, automatic port forwarding and chrome color tokens.
+
+Still missing: committed reference screenshots and a verified CI run. Theme colors without a
+surface here are listed in `tests/phase13-e2e/fixtures/unmapped-colors.json`, keybindings whose
+condition differs in `when-differences.json`. See the Phase 13 section of
+`rustcode-implementation-plan.md`.

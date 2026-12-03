@@ -22,6 +22,8 @@ Phase 13 (native GUI and VS Code parity). Written without local builds; not yet 
 - Remote Explorer view, Ports panel and port forwarding (`rustcode-server` gains `tcp.connect`,
   loopback only; dev container `forwardPorts` are forwarded).
 - macOS application menu, overlay scrollbars, `editor.smoothScrolling`, widget color tokens.
+- VS Code `when` clauses on the default keymaps, interrupt for extension notebook kernels,
+  automatic port forwarding (`remote.autoForwardPorts`), theme tokens for the workbench chrome.
 - `--smoke-screenshot`, `--test-driver`, `tests/phase13-e2e`, golden screenshot tests.
 
 ### Changed

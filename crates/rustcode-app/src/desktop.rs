@@ -1337,7 +1337,8 @@ impl DesktopApp {
 
 impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(initial) = self.initial_window.take() {
+        if let Some(mut initial) = self.initial_window.take() {
+            initial.show_startup_editor();
             if let Err(err) = self.spawn_os_window(event_loop, initial) {
                 eprintln!("{err}");
                 self.perform_global_shutdown();

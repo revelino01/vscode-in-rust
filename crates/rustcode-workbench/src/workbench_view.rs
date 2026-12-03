@@ -72,6 +72,7 @@ pub enum WorkbenchAction {
     },
     TitleBarAction(TitleBarAction),
     OpenFile(PathBuf),
+    OpenRecentFolder(PathBuf),
     OpenDiff {
         path: PathBuf,
         title: String,
@@ -347,6 +348,14 @@ impl WorkbenchView {
     }
 
     pub fn sync_scm_status_bar(&mut self) {
+        let repo = &self.scm_view.repo;
+        self.explorer.git_decorations = repo
+            .staged
+            .iter()
+            .chain(&repo.changes)
+            .chain(&repo.untracked)
+            .map(|entry| (repo.root.join(&entry.path), entry.status))
+            .collect();
         let branch = self.scm_view.branch_name().map(str::to_string);
         let dirty = !self.scm_view.repo.staged.is_empty()
             || !self.scm_view.repo.changes.is_empty()
@@ -830,6 +839,16 @@ impl WorkbenchView {
             }
             Some(EditorAreaAction::Trust(act)) => {
                 self.last_action = Some(WorkbenchAction::TrustAction(act));
+            }
+            Some(EditorAreaAction::Welcome(act)) => {
+                self.last_action = Some(match act {
+                    crate::welcome::WelcomeAction::Command(command) => {
+                        WorkbenchAction::ExecuteCommand(command)
+                    }
+                    crate::welcome::WelcomeAction::OpenRecent(path) => {
+                        WorkbenchAction::OpenRecentFolder(path)
+                    }
+                });
             }
             _ => {}
         }

@@ -37,6 +37,7 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
             "View: Quick Open Previously Used Editor"
         }
         "workbench.action.openRecent" => "File: Open Recent...",
+        "workbench.action.showWelcomePage" => "Help: Welcome",
         "workbench.action.selectTheme" => "Preferences: Color Theme",
         "workbench.action.openGlobalKeybindings" => "Preferences: Open Keyboard Shortcuts",
         "workbench.action.selectIconTheme" => "Preferences: File Icon Theme",
@@ -47,6 +48,20 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
 }
 
 impl WorkbenchWindow {
+    /// Show the Welcome page at startup when nothing was opened and
+    /// `workbench.startupEditor` asks for it.
+    pub fn show_startup_editor(&mut self) {
+        let wanted = self
+            .config
+            .get::<String>("workbench.startupEditor")
+            .is_some_and(|mode| mode.starts_with("welcomePage"));
+        let nothing_open = self.view.workspace.folders().is_empty()
+            && self.view.editor_area.model.groups.iter().all(|g| g.tabs.is_empty());
+        if wanted && nothing_open {
+            self.handle_builtin_command_effects("workbench.action.showWelcomePage");
+        }
+    }
+
     /// Record editor focus for history, reopen and recently-used lists.
     pub(super) fn observe_navigation(&mut self) {
         let model = &self.view.editor_area.model;
@@ -254,6 +269,11 @@ impl WorkbenchWindow {
                 if !items.is_empty() {
                     self.show_pick(RECENT_EDITORS_PICK, "Recently Used Editors", items);
                 }
+            }
+            "workbench.action.showWelcomePage" => {
+                let recent = self.storage_backend.recent_workspaces().unwrap_or_default();
+                self.view.editor_area.open_welcome(recent);
+                self.view.focused_region = FocusedRegion::Editor;
             }
             "workbench.action.openRecent" => {
                 let items: Vec<Value> = self

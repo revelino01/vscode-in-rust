@@ -26,6 +26,7 @@ use crate::notebook::NotebookEditorView;
 use crate::refactor_preview::{FileUndoSnapshot, WorkspaceEditUndoEntry};
 use crate::settings_ui::SettingsUiView;
 use crate::trust_ui::{TrustManagerAction, TrustManagerView};
+use crate::welcome::{WelcomeAction, WelcomeView, WELCOME_URI};
 use crate::webview::WebviewEditorView;
 use crate::workspace::Workspace;
 use rustcode_platform::configuration::ConfigurationService;
@@ -643,6 +644,7 @@ pub enum EditorAreaAction {
     GroupClosed(usize),
     MergeEditor(MergeEditorAction),
     Trust(TrustManagerAction),
+    Welcome(WelcomeAction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -682,6 +684,7 @@ pub struct EditorAreaView {
     pub closed_webview_panels: Vec<String>,
     pub settings_views: HashMap<String, SettingsUiView>,
     pub trust_views: HashMap<String, TrustManagerView>,
+    pub welcome_views: HashMap<String, WelcomeView>,
     pub notebooks: HashMap<String, NotebookEditorView>,
     pub grammar_registry: Arc<GrammarRegistry>,
     pub language_configs: LanguageConfigurationRegistry,
@@ -727,6 +730,7 @@ impl EditorAreaView {
             closed_webview_panels: Vec::new(),
             settings_views: HashMap::new(),
             trust_views: HashMap::new(),
+            welcome_views: HashMap::new(),
             notebooks: HashMap::new(),
             grammar_registry: Arc::new(GrammarRegistry::new()),
             language_configs: LanguageConfigurationRegistry::new(),
@@ -1647,6 +1651,15 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    pub fn open_welcome(&mut self, recent: Vec<std::path::PathBuf>) {
+        let group = self.model.current_group();
+        group.open_tab(WELCOME_URI, "Welcome", false);
+        self.welcome_views
+            .insert(WELCOME_URI.to_string(), WelcomeView::new(recent));
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
     pub fn open_trust_manager(
         &mut self,
         trust_service: WorkspaceTrustService,
@@ -1889,6 +1902,7 @@ impl EditorAreaView {
         self.merge_editors.retain(|u, _| open_uris.contains(u));
         self.settings_views.retain(|u, _| open_uris.contains(u));
         self.trust_views.retain(|u, _| open_uris.contains(u));
+        self.welcome_views.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -2503,6 +2517,12 @@ impl EditorAreaView {
                 self.last_action = Some(EditorAreaAction::Trust(act));
             }
             res
+        } else if let Some(welcome) = self.welcome_views.get_mut(&uri) {
+            let res = welcome.handle_event(event, content_rect);
+            if let Some(act) = welcome.take_last_action() {
+                self.last_action = Some(EditorAreaAction::Welcome(act));
+            }
+            res
         } else if let Some(notebook) = self.notebooks.get_mut(&uri) {
             let res = notebook.handle_event(event, content_rect);
             self.sync_dirty_states();
@@ -2721,6 +2741,8 @@ impl EditorAreaView {
                     settings_view.render(content_rect, theme, font, scene);
                 } else if let Some(trust_view) = self.trust_views.get(&tab.uri) {
                     trust_view.render(content_rect, theme, font, scene);
+                } else if let Some(welcome) = self.welcome_views.get(&tab.uri) {
+                    welcome.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {

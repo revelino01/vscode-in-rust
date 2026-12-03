@@ -98,6 +98,7 @@ impl ConfigurationService {
                 "preferredDarkColorTheme": "Default Dark Modern",
                 "preferredLightColorTheme": "Default Light Modern",
                 "iconTheme": "vs-seti",
+                "startupEditor": "welcomePage",
                 "productIconTheme": "Default",
                 "sideBar": {
                     "location": "left"

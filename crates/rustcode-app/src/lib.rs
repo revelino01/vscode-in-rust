@@ -712,6 +712,7 @@ impl RustCodeContext {
             "workbench.action.openRecent",
             "workbench.action.selectTheme",
             "workbench.action.openGlobalKeybindings",
+            "workbench.action.showWelcomePage",
             "workbench.action.selectIconTheme",
             "workbench.action.debug.start",
             "workbench.action.debug.stop",

@@ -9,10 +9,10 @@ use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
     FileIcons,
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
-    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene, View,
+    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
     WorkbenchThemeStyles,
 };
-use rustcode_protocols::git::{format_relative_time_now, CommitInfo};
+use rustcode_protocols::git::{format_relative_time_now, CommitInfo, GitStatusKind};
 use rustcode_platform::Localizer;
 use rustcode_protocols::lsp::LspCommand;
 use serde_json::Value;
@@ -37,6 +37,65 @@ fn entry_exists(path: &Path) -> bool {
 /// Join a child name onto a directory, using `/` for remote paths.
 fn join_entry(dir: &Path, name: &str) -> PathBuf {
     workspace_fs::join(dir, name)
+}
+
+/// Deepest folder nesting followed when copying.
+const MAX_COPY_DEPTH: usize = 64;
+
+/// `name`, or VS Code's `name copy`, `name copy 2`, ... when it is taken in `dir`.
+fn free_destination(dir: &Path, name: &str) -> PathBuf {
+    let plain = join_entry(dir, name);
+    if !workspace_fs::exists(&plain) {
+        return plain;
+    }
+    let (stem, extension) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    let mut number = 1usize;
+    loop {
+        let suffix = if number == 1 {
+            " copy".to_string()
+        } else {
+            format!(" copy {number}")
+        };
+        let candidate = join_entry(dir, &format!("{stem}{suffix}{extension}"));
+        if !workspace_fs::exists(&candidate) {
+            return candidate;
+        }
+        number += 1;
+    }
+}
+
+/// Copy a file or folder to `destination`, which must not exist. Symbolic links are skipped.
+fn copy_tree(source: &Path, destination: &Path, depth: usize) -> std::io::Result<()> {
+    let is_link = !workspace_fs::is_mounted_path(source)
+        && std::fs::symlink_metadata(source).is_ok_and(|m| m.file_type().is_symlink());
+    if is_link || depth > MAX_COPY_DEPTH {
+        return Ok(());
+    }
+    if workspace_fs::is_dir(source) {
+        workspace_fs::create_dir_all(destination)?;
+        for entry in workspace_fs::read_dir(source)? {
+            let target = join_entry(destination, &entry.name);
+            copy_tree(&entry.path, &target, depth + 1)?;
+        }
+        Ok(())
+    } else {
+        workspace_fs::write(destination, workspace_fs::read(source)?)
+    }
+}
+
+/// Badge colour VS Code uses for a git status.
+fn git_color(status: GitStatusKind, fallback: Rgba) -> Rgba {
+    let hex = match status {
+        GitStatusKind::Modified => "#e2c08d",
+        GitStatusKind::Added => "#81b88b",
+        GitStatusKind::Untracked | GitStatusKind::Renamed => "#73c991",
+        GitStatusKind::Deleted => "#c74e39",
+        GitStatusKind::Conflicted => "#e4676b",
+    };
+    Rgba::from_hex(hex).unwrap_or(fallback)
 }
 
 #[derive(Debug, Clone)]
@@ -795,6 +854,10 @@ pub struct FileExplorerView {
     last_bounds: RwLock<Rect>,
     last_font: RwLock<FontMetrics>,
     pub file_icons: FileIcons,
+    /// Git status of changed files, by absolute path.
+    pub git_decorations: HashMap<PathBuf, GitStatusKind>,
+    /// Copied or cut entry; `true` means cut.
+    clipboard: Option<(PathBuf, bool)>,
 }
 
 impl Default for FileExplorerView {
@@ -818,6 +881,8 @@ impl FileExplorerView {
             last_bounds: RwLock::new(Rect::zero()),
             last_font: RwLock::new(FontMetrics::default_monospace()),
             file_icons: FileIcons::default(),
+            git_decorations: HashMap::new(),
+            clipboard: None,
         }
     }
 
@@ -897,6 +962,67 @@ impl FileExplorerView {
             }
         }
         self.model.roots.first().map(|r| r.path.clone())
+    }
+
+    /// Remember the selected entry for pasting (Ctrl+C, or Ctrl+X with `cut`).
+    pub fn copy_selected(&mut self, cut: bool) -> bool {
+        let Some(selected) = self.model.selected_path.clone() else {
+            return false;
+        };
+        let is_root = self.model.roots.iter().any(|r| r.path == selected);
+        if is_root || !workspace_fs::exists(&selected) {
+            return false;
+        }
+        self.clipboard = Some((selected, cut));
+        true
+    }
+
+    /// Paste into the selected folder (Ctrl+V). Existing entries are never overwritten.
+    pub fn paste_entry(&mut self) -> bool {
+        let Some((source, cut)) = self.clipboard.clone() else {
+            return false;
+        };
+        let Some(target_dir) = self.resolve_target_dir() else {
+            return false;
+        };
+        if cut {
+            if self.move_entry(&source, &target_dir).is_err() {
+                return false;
+            }
+            self.clipboard = None;
+            return true;
+        }
+        if rustcode_platform::path_starts_with(&target_dir, &source) {
+            return false;
+        }
+        let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            return false;
+        };
+        let destination = free_destination(&target_dir, &name);
+        if copy_tree(&source, &destination, 0).is_err() {
+            return false;
+        }
+        self.model.expanded_paths.insert(target_dir);
+        self.model.refresh_from_disk();
+        self.model.selected_path = Some(destination);
+        true
+    }
+
+    /// Status shown on a row: the file's own, or "modified" for a folder with changes inside.
+    fn decoration_for(&self, path: &Path, is_dir: bool) -> Option<GitStatusKind> {
+        if is_dir {
+            return self
+                .git_decorations
+                .keys()
+                .any(|changed| rustcode_platform::path_starts_with(changed, path))
+                .then_some(GitStatusKind::Modified);
+        }
+        self.git_decorations.get(path).copied().or_else(|| {
+            self.git_decorations
+                .iter()
+                .find(|(changed, _)| rustcode_platform::paths_equivalent(changed, path))
+                .map(|(_, status)| *status)
+        })
     }
 
     pub fn start_new_file(&mut self) -> bool {
@@ -1967,6 +2093,24 @@ impl View for FileExplorerView {
                 )
             };
             let label_x = name_x + icon_advance;
+            let decoration = self.decoration_for(&row.path, row.is_dir);
+            let label_color = decoration.map_or(theme.sidebar_fg, |status| {
+                git_color(status, theme.sidebar_fg)
+            });
+            if let Some(status) = decoration {
+                let badge = if row.is_dir { "\u{2022}" } else { status.badge_str() };
+                let badge_x = (row_rect.max_x() - 18.0).max(label_x);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        badge.to_string(),
+                        Point::new(badge_x, row_rect.min_y()),
+                        Rect::from_xywh(badge_x, row_rect.min_y(), 14.0, row_rect.height()),
+                        label_color,
+                        font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
+            }
             let label_w = font
                 .text_width(&row.name)
                 .min((row_rect.max_x() - label_x).max(0.0));
@@ -1982,7 +2126,7 @@ impl View for FileExplorerView {
                     row.name.clone(),
                     Point::new(label_x, row_rect.min_y()),
                     text_rect,
-                    theme.sidebar_fg,
+                    label_color,
                     font.font_size,
                 )
                 .with_font_metrics(font),
@@ -2384,6 +2528,22 @@ impl View for FileExplorerView {
 
                 // Normal mode Explorer keyboard shortcuts & navigation
                 match key.key {
+                    KeyCode::Char(c @ ('c' | 'x' | 'v'))
+                        if (key.modifiers.ctrl || key.modifiers.meta)
+                            && !key.modifiers.alt
+                            && !key.modifiers.shift =>
+                    {
+                        let done = if c == 'v' {
+                            self.paste_entry()
+                        } else {
+                            self.copy_selected(c == 'x')
+                        };
+                        if done {
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
                     KeyCode::F2 => {
                         if self.start_rename() {
                             EventResult::Consumed
@@ -2529,6 +2689,34 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyEvent, MouseButton, MouseEvent};
+
+    #[test]
+    fn test_explorer_copy_cut_paste_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_explorer_paste_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![FileTreeNode::from_path(dir.clone())]);
+        let mut view = FileExplorerView::new(explorer);
+
+        view.model.selected_path = Some(dir.join("a.txt"));
+        assert!(view.copy_selected(false));
+        assert!(view.paste_entry());
+        assert_eq!(std::fs::read_to_string(dir.join("a copy.txt")).unwrap(), "a");
+
+        view.model.selected_path = Some(dir.join("a.txt"));
+        assert!(view.copy_selected(true));
+        view.model.selected_path = Some(dir.join("sub"));
+        assert!(view.paste_entry());
+        assert!(dir.join("sub").join("a.txt").is_file());
+        assert!(!dir.join("a.txt").exists());
+        assert!(!view.paste_entry());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_explorer_view_hierarchy_and_click() {

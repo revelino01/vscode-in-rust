@@ -36,6 +36,7 @@ pub mod testing;
 pub mod titlebar;
 pub mod trust_ui;
 pub mod webview;
+pub mod welcome;
 pub mod window;
 pub mod workbench_view;
 pub mod workspace;

@@ -6077,6 +6077,7 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
             WorkbenchAction::SidebarToggled(_) => {}
+            WorkbenchAction::OpenRecentFolder(path) => self.open_workspace(&path),
             WorkbenchAction::SecondarySidebarToggled(_) => {}
             WorkbenchAction::PanelToggled(_) => {}
             WorkbenchAction::TitleBarAction(act) => match act {

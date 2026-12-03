@@ -494,6 +494,36 @@ impl WorkbenchThemeStyles {
         styles
     }
 
+    /// Overlay scrollbar thumb along the right edge of `viewport` when the content overflows.
+    pub fn push_scrollbar(
+        &self,
+        scene: &mut Scene,
+        viewport: Rect,
+        content_height: f32,
+        scroll_top: f32,
+    ) {
+        if !viewport.is_finite_positive()
+            || !content_height.is_finite()
+            || content_height <= viewport.height()
+        {
+            return;
+        }
+        let max_scroll = content_height - viewport.height();
+        let thumb_h = (viewport.height() * viewport.height() / content_height)
+            .max(20.0)
+            .min(viewport.height());
+        let progress = if scroll_top.is_finite() {
+            (scroll_top / max_scroll).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let y = viewport.min_y() + progress * (viewport.height() - thumb_h);
+        scene.push_finite_quad(
+            Quad::new(Rect::from_xywh(viewport.max_x() - 8.0, y, 8.0, thumb_h))
+                .with_background(self.widgets.scrollbar_slider),
+        );
+    }
+
     /// Whether the active theme defines High Contrast border tokens.
     pub fn has_contrast_border(&self) -> bool {
         self.contrast_border.is_some() || self.contrast_active_border.is_some()

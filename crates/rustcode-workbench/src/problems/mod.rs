@@ -450,6 +450,12 @@ impl View for ProblemsPanel {
             }
         }
 
+        theme.push_scrollbar(
+            scene,
+            Rect::from_xywh(bounds.min_x(), content_top, bounds.width(), visible_h),
+            total_rows as f32 * row_h,
+            clamped_scroll,
+        );
         *self.row_bounds.write() = row_cache;
     }
 

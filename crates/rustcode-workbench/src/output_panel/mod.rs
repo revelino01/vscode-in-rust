@@ -665,6 +665,13 @@ impl View for OutputPanelView {
                 );
             }
         }
+        let log_content_h = lines.len() as f32 * row_h;
+        let log_scroll = if self.auto_scroll {
+            self.compute_max_scroll(row_h, layout.log_rect.height())
+        } else {
+            self.scroll_top
+        };
+        theme.push_scrollbar(scene, layout.log_rect, log_content_h, log_scroll);
         scene.pop_clip();
 
         // Dropdown overlay rendered after log area

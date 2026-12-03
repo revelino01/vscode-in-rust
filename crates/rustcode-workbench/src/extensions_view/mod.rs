@@ -1447,6 +1447,12 @@ impl View for ExtensionsSidebarView {
             }
         }
 
+        theme.push_scrollbar(
+            scene,
+            layout.body_rect,
+            self.compute_total_content_height(),
+            self.scroll_top,
+        );
         scene.pop_clip();
 
         // 6. Optional Status Footer

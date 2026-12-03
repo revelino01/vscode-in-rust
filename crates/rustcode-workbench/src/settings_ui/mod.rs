@@ -1428,6 +1428,7 @@ impl View for SettingsUiView {
             }
         }
 
+        theme.push_scrollbar(scene, list_rect, total_h, clamped_scroll);
         scene.pop_clip();
         *self.hit_targets.write() = targets;
     }

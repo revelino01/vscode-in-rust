@@ -7,7 +7,7 @@ use crate::multi_window::{
 };
 use crate::runtime::{
     apply_open_request, bootstrap_app, finalize_window_hot_exit, save_workbench_state,
-    BootstrappedApp, RuntimeLoop,
+    workspace_storage_key, BootstrappedApp, RuntimeLoop,
 };
 use crate::RustCodeContext;
 use parking_lot::Mutex;
@@ -16,23 +16,32 @@ use rustcode_platform::accessibility::AccessKitBridge;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
-    sanitize_scale_factor, ClickTracker, InputEvent, KeyCode, KeyEvent, MouseButton, MouseEvent,
-    MouseMoveEvent, Point, Rect, RenderSurface, ScrollEvent, WgpuRenderSurface,
+    sanitize_scale_factor, ClickTracker, CursorShape, InputEvent, KeyCode, KeyEvent, MouseButton,
+    MouseEvent, MouseMoveEvent, Point, Rect, RenderSurface, Scene, ScrollEvent, Size,
+    WgpuRenderSurface,
 };
-use rustcode_platform::storage::StorageBackend;
+use rustcode_platform::storage::{
+    load_window_state, sanitize_window_state, save_window_state, PersistedWindowState,
+    StorageBackend, WindowRestoreMode,
+};
+use rustcode_workbench::titlebar::TitleBarStyle;
 use rustcode_workbench::WorkbenchWindow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{
     ElementState, Ime, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent,
 };
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode as WinitPhysicalKeyCode, ModifiersState, NamedKey, PhysicalKey};
-use winit::window::{Window, WindowAttributes, WindowId};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::{WindowAttributesExtMacOS, WindowExtMacOS};
+use winit::window::{
+    CursorIcon, Fullscreen, ResizeDirection, Theme, Window, WindowAttributes, WindowId,
+};
 
 #[derive(Debug)]
 pub enum DesktopWakeEvent {
@@ -54,6 +63,65 @@ pub fn translate_winit_modifiers(state: ModifiersState) -> Modifiers {
         shift: state.shift_key(),
         alt: state.alt_key(),
         meta: state.super_key(),
+    }
+}
+
+/// Logical border hit-test width (px) for frameless (`titleBarStyle = "custom"`) window resizing.
+pub const RESIZE_BORDER_PX: f32 = 6.0;
+const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+
+/// Hit-tests `pos` against the outer resize borders of a frameless window.
+pub fn hit_test_resize_border(
+    pos: Point,
+    bounds: Rect,
+    border_px: f32,
+) -> Option<ResizeDirection> {
+    if !bounds.is_finite_positive()
+        || !pos.x.is_finite()
+        || !pos.y.is_finite()
+        || !bounds.contains(pos)
+    {
+        return None;
+    }
+    let b = border_px
+        .max(1.0)
+        .min(bounds.width() * 0.25)
+        .min(bounds.height() * 0.25);
+    let left = pos.x - bounds.min_x() <= b;
+    let right = bounds.max_x() - pos.x <= b;
+    let top = pos.y - bounds.min_y() <= b;
+    let bottom = bounds.max_y() - pos.y <= b;
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeDirection::NorthWest),
+        (_, true, true, _) => Some(ResizeDirection::NorthEast),
+        (true, _, _, true) => Some(ResizeDirection::SouthWest),
+        (_, true, _, true) => Some(ResizeDirection::SouthEast),
+        (true, _, _, _) => Some(ResizeDirection::West),
+        (_, true, _, _) => Some(ResizeDirection::East),
+        (_, _, true, _) => Some(ResizeDirection::North),
+        (_, _, _, true) => Some(ResizeDirection::South),
+        _ => None,
+    }
+}
+
+/// Maps a platform-independent `CursorShape` to `winit::window::CursorIcon`.
+pub fn cursor_shape_to_winit(shape: CursorShape) -> CursorIcon {
+    match shape {
+        CursorShape::Default => CursorIcon::Default,
+        CursorShape::Text => CursorIcon::Text,
+        CursorShape::Pointer => CursorIcon::Pointer,
+        CursorShape::ColResize => CursorIcon::ColResize,
+        CursorShape::RowResize => CursorIcon::RowResize,
+        CursorShape::Grab => CursorIcon::Grab,
+        CursorShape::Grabbing => CursorIcon::Grabbing,
+        CursorShape::NwResize => CursorIcon::NwResize,
+        CursorShape::NeResize => CursorIcon::NeResize,
+        CursorShape::SwResize => CursorIcon::SwResize,
+        CursorShape::SeResize => CursorIcon::SeResize,
+        CursorShape::NResize => CursorIcon::NResize,
+        CursorShape::SResize => CursorIcon::SResize,
+        CursorShape::WResize => CursorIcon::WResize,
+        CursorShape::EResize => CursorIcon::EResize,
     }
 }
 
@@ -313,6 +381,16 @@ fn attach_webviews_to_window<W>(
             attached.insert(key);
         }
     }
+    for (id, wv) in &mut window.view.sidebar_webview_editors {
+        let key = format!("sidebar:{id}");
+        live_ids.insert(key.clone());
+        if !attached.contains(&key) {
+            if let Err(err) = wv.upgrade_to_wry(Some(os_window)) {
+                eprintln!("Warning: failed to attach sidebar WryWebviewBackend '{id}': {err}");
+            }
+            attached.insert(key);
+        }
+    }
     attached.retain(|k| live_ids.contains(k));
 }
 
@@ -334,6 +412,18 @@ struct ManagedDesktopWindow {
     bounds: Rect,
     attached_webviews: HashSet<String>,
     shutdown_done: bool,
+    occluded: bool,
+    minimized: bool,
+    last_cursor: CursorIcon,
+    applied_title_bar_style: TitleBarStyle,
+    last_os_title: String,
+    last_dirty: bool,
+    last_normal_bounds: Option<(Option<(i32, i32)>, u32, u32)>,
+    hovered_drop_files: Vec<PathBuf>,
+    caret_blink_on: bool,
+    last_caret_blink: Instant,
+    last_presented_scene: Option<Scene>,
+    pending_scene: Option<Scene>,
 }
 
 fn sync_ime_state(win: &mut ManagedDesktopWindow) {
@@ -360,6 +450,200 @@ fn sync_ime_state(win: &mut ManagedDesktopWindow) {
             win.last_ime_cursor_area = area;
         }
     }
+}
+
+fn can_present_window(win: &ManagedDesktopWindow) -> bool {
+    !win.occluded
+        && !win.minimized
+        && !win.os_window.is_minimized().unwrap_or(false)
+        && win.bounds.is_finite_positive()
+}
+
+fn reset_caret_blink(win: &mut ManagedDesktopWindow) {
+    win.caret_blink_on = true;
+    win.last_caret_blink = Instant::now();
+    win.window.view.set_caret_blink_visible(true);
+}
+
+fn schedule_redraw_if_damaged(win: &mut ManagedDesktopWindow) {
+    if !can_present_window(win) {
+        return;
+    }
+    let size = Size::new(win.bounds.width(), win.bounds.height());
+    let scene = win.window.build_scene(size);
+    if win.last_presented_scene.as_ref() != Some(&scene) {
+        win.pending_scene = Some(scene);
+        win.request_redraw();
+    }
+}
+
+fn update_normal_window_bounds(win: &mut ManagedDesktopWindow) {
+    if win.os_window.is_maximized() || win.os_window.fullscreen().is_some() {
+        return;
+    }
+    let phys = win.os_window.inner_size();
+    if phys.width > 0 && phys.height > 0 {
+        let pos = win.os_window.outer_position().ok().map(|p| (p.x, p.y));
+        win.last_normal_bounds = Some((pos, phys.width, phys.height));
+    }
+}
+
+fn capture_persisted_window_state(win: &ManagedDesktopWindow) -> PersistedWindowState {
+    let maximized = win.os_window.is_maximized();
+    let fullscreen = win.os_window.fullscreen().is_some();
+    let (pos, width, height) = if let Some((norm_pos, nw, nh)) = win.last_normal_bounds {
+        (norm_pos, nw, nh)
+    } else {
+        let phys = win.os_window.inner_size();
+        let pos = win.os_window.outer_position().ok().map(|p| (p.x, p.y));
+        (
+            pos,
+            if phys.width > 0 { phys.width } else { 1280 },
+            if phys.height > 0 { phys.height } else { 800 },
+        )
+    };
+    PersistedWindowState {
+        x: pos.map(|(x, _)| x),
+        y: pos.map(|(_, y)| y),
+        width,
+        height,
+        maximized,
+        fullscreen,
+    }
+}
+
+fn save_native_window_state(win: &ManagedDesktopWindow) {
+    let ws_root = win
+        .window
+        .view
+        .workspace
+        .folders()
+        .first()
+        .map(|f| f.path.as_path());
+    let key = workspace_storage_key(ws_root);
+    let state = capture_persisted_window_state(win);
+    let _ = save_window_state(&*win.window.storage_backend, Some(&key), &state);
+}
+
+fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
+    if win.window.pending_window_drag_request {
+        win.window.pending_window_drag_request = false;
+        if win.os_window.fullscreen().is_none() {
+            let _ = win.os_window.drag_window();
+        }
+    }
+    if win.window.pending_window_minimize_request {
+        win.window.pending_window_minimize_request = false;
+        win.os_window.set_minimized(true);
+        win.minimized = true;
+    }
+    if win.window.pending_window_maximize_toggle_request {
+        win.window.pending_window_maximize_toggle_request = false;
+        if win.os_window.fullscreen().is_some() {
+            win.os_window.set_fullscreen(None);
+        } else {
+            let next = !win.os_window.is_maximized();
+            win.os_window.set_maximized(next);
+        }
+    }
+    if win.window.pending_window_fullscreen_toggle_request {
+        win.window.pending_window_fullscreen_toggle_request = false;
+        let next_fs = if win.os_window.fullscreen().is_some() {
+            None
+        } else {
+            Some(Fullscreen::Borderless(None))
+        };
+        win.os_window.set_fullscreen(next_fs);
+    }
+
+    win.window.is_fullscreen = win.os_window.fullscreen().is_some();
+    win.window.view.title_bar.is_maximized = win.os_window.is_maximized();
+
+    let style = win.window.title_bar_style();
+    if style != win.applied_title_bar_style {
+        win.applied_title_bar_style = style;
+        #[cfg(not(target_os = "macos"))]
+        win.os_window.set_decorations(style == TitleBarStyle::Native);
+        #[cfg(target_os = "macos")]
+        win.os_window.set_decorations(true);
+    }
+
+    let desired_title = win.window.formatted_window_title();
+    if desired_title != win.last_os_title {
+        win.os_window.set_title(&desired_title);
+        win.last_os_title = desired_title;
+    }
+    let desired_dirty = win.window.is_active_editor_dirty();
+    if desired_dirty != win.last_dirty {
+        win.last_dirty = desired_dirty;
+        #[cfg(target_os = "macos")]
+        win.os_window.set_document_edited(desired_dirty);
+    }
+}
+
+fn update_window_cursor(win: &mut ManagedDesktopWindow) {
+    if win.occluded || win.minimized || !win.bounds.is_finite_positive() {
+        return;
+    }
+    let icon = if !win.os_window.is_decorated()
+        && !win.os_window.is_maximized()
+        && win.os_window.fullscreen().is_none()
+        && win.window.view.active_sash.is_none()
+        && !win
+            .window
+            .view
+            .editor_area
+            .active_tab_drag
+            .as_ref()
+            .is_some_and(|d| d.active)
+        && win.window.view.editor_area.active_sash_drag.is_none()
+        && !win.window.view.has_modal_overlay()
+    {
+        if let Some(dir) = hit_test_resize_border(win.cursor_pos, win.bounds, RESIZE_BORDER_PX) {
+            CursorIcon::from(dir)
+        } else {
+            cursor_shape_to_winit(win.window.view.cursor_shape_at(win.cursor_pos, win.bounds))
+        }
+    } else {
+        cursor_shape_to_winit(win.window.view.cursor_shape_at(win.cursor_pos, win.bounds))
+    };
+
+    if icon != win.last_cursor {
+        win.last_cursor = icon;
+        win.os_window.set_cursor(icon);
+    }
+}
+
+fn recreate_window_surface(win: &mut ManagedDesktopWindow) {
+    let phys = win.os_window.inner_size();
+    if phys.width == 0 || phys.height == 0 {
+        return;
+    }
+    win.surface = None;
+    win.surface = match WgpuRenderSurface::new_for_window(
+        Arc::clone(&win.os_window),
+        phys.width,
+        phys.height,
+        win.scale_factor,
+    ) {
+        Ok(s) => Some(s),
+        Err(hw_err) => {
+            eprintln!("Warning: GPU surface recreation failed ({hw_err}), trying software fallback");
+            match WgpuRenderSurface::new_for_window_software(
+                Arc::clone(&win.os_window),
+                phys.width,
+                phys.height,
+                win.scale_factor,
+            ) {
+                Ok(s) => Some(s),
+                Err(sw_err) => {
+                    eprintln!("Error: software GPU fallback surface recreation failed: {sw_err}");
+                    None
+                }
+            }
+        }
+    };
+    win.last_presented_scene = None;
 }
 
 impl ManagedDesktopWindow {
@@ -449,10 +733,77 @@ impl DesktopApp {
         mut wb_window: WorkbenchWindow,
     ) -> Result<WindowId, String> {
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
-        let attrs = WindowAttributes::default()
-            .with_title("RustCode")
-            .with_inner_size(LogicalSize::new(1280.0, 800.0))
-            .with_visible(false);
+        wb_window.enable_desktop_title_bar_management();
+
+        let title_bar_style = wb_window.title_bar_style();
+        let initial_title = wb_window.formatted_window_title();
+        let restore_mode = wb_window
+            .config
+            .get::<String>("window.restoreWindows")
+            .map(|s| WindowRestoreMode::from_config_str(&s))
+            .unwrap_or_default();
+
+        let restored_state = if self.smoke.is_none()
+            && restore_mode.should_restore_window_geometry()
+        {
+            let ws_root = wb_window
+                .view
+                .workspace
+                .folders()
+                .first()
+                .map(|f| f.path.as_path());
+            let ws_key = workspace_storage_key(ws_root);
+            load_window_state(&*self.storage_backend, Some(&ws_key))
+                .ok()
+                .flatten()
+                .map(|raw| {
+                    let monitors: Vec<(i32, i32, u32, u32)> = event_loop
+                        .available_monitors()
+                        .map(|m| {
+                            let p = m.position();
+                            let s = m.size();
+                            (p.x, p.y, s.width, s.height)
+                        })
+                        .collect();
+                    sanitize_window_state(raw, &monitors)
+                })
+        } else {
+            None
+        };
+
+        let mut attrs = WindowAttributes::default()
+            .with_title(initial_title.clone())
+            .with_visible(false)
+            .with_theme(None);
+
+        if let Some(ref state) = restored_state {
+            attrs = attrs.with_inner_size(PhysicalSize::new(state.width, state.height));
+            if let (Some(x), Some(y)) = (state.x, state.y) {
+                attrs = attrs.with_position(PhysicalPosition::new(x, y));
+            }
+            if state.fullscreen {
+                attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+            } else if state.maximized {
+                attrs = attrs.with_maximized(true);
+            }
+        } else {
+            attrs = attrs.with_inner_size(LogicalSize::new(1280.0, 800.0));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            attrs = attrs.with_decorations(true);
+            if title_bar_style == TitleBarStyle::Custom {
+                attrs = attrs
+                    .with_titlebar_transparent(true)
+                    .with_fullsize_content_view(true)
+                    .with_title_hidden(true);
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            attrs = attrs.with_decorations(title_bar_style == TitleBarStyle::Native);
+        }
 
         let created = Arc::new(
             event_loop
@@ -466,6 +817,17 @@ impl DesktopApp {
             self.proxy.clone(),
         );
         created.set_visible(true);
+
+        if let Some(os_theme) = created.theme() {
+            wb_window.apply_os_theme_changed(matches!(os_theme, Theme::Dark));
+        }
+        let synced_title = wb_window.formatted_window_title();
+        created.set_title(&synced_title);
+        let initial_dirty = wb_window.is_active_editor_dirty();
+        #[cfg(target_os = "macos")]
+        created.set_document_edited(initial_dirty);
+        wb_window.is_fullscreen = created.fullscreen().is_some();
+        wb_window.view.title_bar.is_maximized = created.is_maximized();
 
         let ime_allowed = wb_window.is_editable_focused();
         created.set_ime_allowed(ime_allowed);
@@ -488,6 +850,7 @@ impl DesktopApp {
 
         let mut attached_webviews = HashSet::new();
         attach_webviews_to_window(&mut wb_window, &created, &mut attached_webviews);
+        wb_window.sync_webview_presentation(bounds, true, true);
         created.request_redraw();
 
         let roots = wb_window
@@ -500,6 +863,21 @@ impl DesktopApp {
         let logical_id = self.window_manager.register_window(roots);
         let winit_id = created.id();
         self.logical_to_winit.insert(logical_id, winit_id);
+        let initial_normal_bounds = restored_state
+            .as_ref()
+            .map(|s| (s.x.zip(s.y), s.width, s.height))
+            .or_else(|| {
+                if !created.is_maximized()
+                    && created.fullscreen().is_none()
+                    && phys.width > 0
+                    && phys.height > 0
+                {
+                    let pos = created.outer_position().ok().map(|p| (p.x, p.y));
+                    Some((pos, phys.width, phys.height))
+                } else {
+                    None
+                }
+            });
         let mut managed = ManagedDesktopWindow {
             logical_id,
             window: wb_window,
@@ -518,6 +896,18 @@ impl DesktopApp {
             bounds,
             attached_webviews,
             shutdown_done: false,
+            occluded: false,
+            minimized: phys.width == 0 || phys.height == 0,
+            last_cursor: CursorIcon::Default,
+            applied_title_bar_style: title_bar_style,
+            last_os_title: synced_title,
+            last_dirty: initial_dirty,
+            last_normal_bounds: initial_normal_bounds,
+            hovered_drop_files: Vec::new(),
+            caret_blink_on: true,
+            last_caret_blink: Instant::now(),
+            last_presented_scene: None,
+            pending_scene: None,
         };
         sync_ime_state(&mut managed);
         self.windows.insert(winit_id, managed);
@@ -549,6 +939,7 @@ impl DesktopApp {
         if let Some(mut win) = self.windows.remove(&window_id) {
             if !win.shutdown_done {
                 win.shutdown_done = true;
+                save_native_window_state(&win);
                 finalize_window_hot_exit(&mut win.window, will_exit);
                 let _ = save_workbench_state(&win.window);
             }
@@ -570,6 +961,7 @@ impl DesktopApp {
             for w in self.windows.values_mut() {
                 if !w.shutdown_done {
                     w.shutdown_done = true;
+                    save_native_window_state(w);
                     finalize_window_hot_exit(&mut w.window, true);
                     let _ = save_workbench_state(&w.window);
                 }
@@ -609,7 +1001,8 @@ impl DesktopApp {
                             self.window_manager.update_workspace_roots(window_id, roots);
                             self.window_manager.set_focused(window_id);
                             win.os_window.focus_window();
-                            win.request_redraw();
+                            sync_native_window_state(win);
+                            schedule_redraw_if_damaged(win);
                             continue;
                         }
                     }
@@ -680,7 +1073,38 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         &win.os_window,
                         &mut win.attached_webviews,
                     );
-                    win.request_redraw();
+                    win.minimized = win.os_window.is_minimized().unwrap_or(false)
+                        || !win.bounds.is_finite_positive();
+                    win.window.sync_webview_presentation(
+                        win.bounds,
+                        can_present_window(win),
+                        false,
+                    );
+                    sync_native_window_state(win);
+                    sync_ime_state(win);
+
+                    let solid_cursor = win
+                        .window
+                        .config
+                        .get::<String>("editor.cursorBlinking")
+                        .is_some_and(|s| s.eq_ignore_ascii_case("solid"));
+                    if solid_cursor {
+                        if !win.caret_blink_on {
+                            win.caret_blink_on = true;
+                            win.window.view.set_caret_blink_visible(true);
+                        }
+                    } else if can_present_window(win) && win.window.view.has_blinking_caret() {
+                        if win.last_caret_blink.elapsed() >= CARET_BLINK_INTERVAL {
+                            win.last_caret_blink = Instant::now();
+                            win.caret_blink_on = !win.caret_blink_on;
+                            win.window.view.set_caret_blink_visible(win.caret_blink_on);
+                        }
+                    } else if !win.caret_blink_on {
+                        win.caret_blink_on = true;
+                        win.window.view.set_caret_blink_visible(true);
+                    }
+
+                    schedule_redraw_if_damaged(win);
                 }
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
@@ -707,7 +1131,8 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                             if let Some(action) = win.accesskit_bridge.map_action_request(&req) {
                                 if win.window.dispatch_accessibility_action(action) {
                                     sync_ime_state(win);
-                                    win.request_redraw();
+                                    sync_native_window_state(win);
+                                    schedule_redraw_if_damaged(win);
                                 }
                             }
                         }
@@ -738,24 +1163,102 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         let logical_id = win.logical_id;
         let mut focus_gained = false;
         let mut smoke_finished = false;
+        let mut workspace_roots_changed = false;
 
         match event {
             WindowEvent::Resized(new_size) => {
+                win.minimized = new_size.width == 0 || new_size.height == 0;
                 if let Some(surface) = &mut win.surface {
                     surface.resize(new_size.width, new_size.height, win.scale_factor);
                 }
                 win.bounds =
                     safe_logical_bounds(new_size.width, new_size.height, win.scale_factor);
-                win.request_redraw();
+                win.window
+                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
+                sync_native_window_state(win);
+                update_normal_window_bounds(win);
+                win.pending_scene = None;
+                if can_present_window(win) {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::Moved(_) => {
+                update_normal_window_bounds(win);
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 win.scale_factor = sanitize_scale_factor(scale_factor as f32);
                 let phys = win.os_window.inner_size();
+                win.minimized = phys.width == 0 || phys.height == 0;
                 if let Some(surface) = &mut win.surface {
                     surface.resize(phys.width, phys.height, win.scale_factor);
                 }
                 win.bounds = safe_logical_bounds(phys.width, phys.height, win.scale_factor);
-                win.request_redraw();
+                win.window
+                    .sync_webview_presentation(win.bounds, can_present_window(win), true);
+                sync_native_window_state(win);
+                update_normal_window_bounds(win);
+                win.pending_scene = None;
+                if can_present_window(win) {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                win.occluded = occluded;
+                win.window
+                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
+                if can_present_window(win) {
+                    win.request_redraw();
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                let is_dark = matches!(theme, Theme::Dark);
+                if win.window.apply_os_theme_changed(is_dark) {
+                    schedule_redraw_if_damaged(win);
+                }
+            }
+            WindowEvent::HoveredFile(path) => {
+                if !win.hovered_drop_files.contains(&path) {
+                    win.hovered_drop_files.push(path);
+                }
+                win.window.view.os_drop_overlay = Some(win.hovered_drop_files.len());
+                schedule_redraw_if_damaged(win);
+            }
+            WindowEvent::HoveredFileCancelled => {
+                win.hovered_drop_files.clear();
+                win.window.view.os_drop_overlay = None;
+                schedule_redraw_if_damaged(win);
+            }
+            WindowEvent::DroppedFile(path) => {
+                win.hovered_drop_files.clear();
+                win.window.view.os_drop_overlay = None;
+                if path.is_dir() {
+                    if win.window.view.workspace.folders().is_empty() {
+                        win.window.open_workspace(&path);
+                    } else {
+                        let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.clone());
+                        win.window.view.workspace.add_folder(cleaned, None);
+                        win.window
+                            .view
+                            .explorer
+                            .model
+                            .sync_from_workspace(&win.window.view.workspace);
+                    }
+                    let _ = win.window.storage_backend.add_recent_workspace(&path);
+                    workspace_roots_changed = true;
+                } else {
+                    win.window.open_path(&path, false);
+                }
+                win.window.sync_all();
+                attach_webviews_to_window(
+                    &mut win.window,
+                    &win.os_window,
+                    &mut win.attached_webviews,
+                );
+                win.window
+                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
+                sync_native_window_state(win);
+                sync_ime_state(win);
+                schedule_redraw_if_damaged(win);
             }
             WindowEvent::ModifiersChanged(mods) => {
                 win.modifiers = translate_winit_modifiers(mods.state());
@@ -768,14 +1271,27 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     event.state,
                     win.modifiers,
                 ) {
+                    reset_caret_blink(win);
                     win.window.dispatch_event(&input_ev, win.bounds);
-                    win.request_redraw();
+                    attach_webviews_to_window(
+                        &mut win.window,
+                        &win.os_window,
+                        &mut win.attached_webviews,
+                    );
+                    win.window
+                        .sync_webview_presentation(win.bounds, can_present_window(win), false);
+                    sync_native_window_state(win);
+                    sync_ime_state(win);
+                    schedule_redraw_if_damaged(win);
                 }
             }
             WindowEvent::Ime(ime) => {
                 if let Some(input_ev) = translate_winit_ime(&ime) {
+                    reset_caret_blink(win);
                     win.window.dispatch_event(&input_ev, win.bounds);
-                    win.request_redraw();
+                    sync_native_window_state(win);
+                    sync_ime_state(win);
+                    schedule_redraw_if_damaged(win);
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
@@ -788,28 +1304,63 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     position: win.cursor_pos,
                 });
                 win.window.dispatch_event(&move_ev, win.bounds);
-                win.request_redraw();
+                update_window_cursor(win);
+                schedule_redraw_if_damaged(win);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if win.last_cursor != CursorIcon::Default {
+                    win.last_cursor = CursorIcon::Default;
+                    win.os_window.set_cursor(CursorIcon::Default);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(btn) = translate_winit_mouse_button(button) {
-                    let input_ev = match state {
-                        ElementState::Pressed => {
-                            let ts_ms = win.start_instant.elapsed().as_millis() as u64;
-                            let count =
-                                win.click_tracker
-                                    .register_click(btn, win.cursor_pos, ts_ms);
-                            InputEvent::MouseDown(
-                                MouseEvent::new(win.cursor_pos, btn)
-                                    .with_click_count(count)
-                                    .with_modifiers(win.modifiers),
-                            )
-                        }
-                        ElementState::Released => InputEvent::MouseUp(
-                            MouseEvent::new(win.cursor_pos, btn).with_modifiers(win.modifiers),
-                        ),
-                    };
-                    win.window.dispatch_event(&input_ev, win.bounds);
-                    win.request_redraw();
+                    let started_border_resize = state == ElementState::Pressed
+                        && btn == MouseButton::Left
+                        && !win.os_window.is_decorated()
+                        && !win.os_window.is_maximized()
+                        && win.os_window.fullscreen().is_none()
+                        && !win.window.view.has_modal_overlay()
+                        && if let Some(dir) =
+                            hit_test_resize_border(win.cursor_pos, win.bounds, RESIZE_BORDER_PX)
+                        {
+                            let _ = win.os_window.drag_resize_window(dir);
+                            true
+                        } else {
+                            false
+                        };
+
+                    if !started_border_resize {
+                        reset_caret_blink(win);
+                        let input_ev = match state {
+                            ElementState::Pressed => {
+                                let ts_ms = win.start_instant.elapsed().as_millis() as u64;
+                                let count =
+                                    win.click_tracker
+                                        .register_click(btn, win.cursor_pos, ts_ms);
+                                InputEvent::MouseDown(
+                                    MouseEvent::new(win.cursor_pos, btn)
+                                        .with_click_count(count)
+                                        .with_modifiers(win.modifiers),
+                                )
+                            }
+                            ElementState::Released => InputEvent::MouseUp(
+                                MouseEvent::new(win.cursor_pos, btn).with_modifiers(win.modifiers),
+                            ),
+                        };
+                        win.window.dispatch_event(&input_ev, win.bounds);
+                        attach_webviews_to_window(
+                            &mut win.window,
+                            &win.os_window,
+                            &mut win.attached_webviews,
+                        );
+                        win.window
+                            .sync_webview_presentation(win.bounds, can_present_window(win), false);
+                        sync_native_window_state(win);
+                        sync_ime_state(win);
+                        update_window_cursor(win);
+                        schedule_redraw_if_damaged(win);
+                    }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -822,26 +1373,61 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.scale_factor,
                 );
                 win.window.dispatch_event(&scroll_ev, win.bounds);
-                win.request_redraw();
+                update_window_cursor(win);
+                schedule_redraw_if_damaged(win);
             }
             WindowEvent::Focused(true) => {
                 focus_gained = true;
+                reset_caret_blink(win);
+                win.window
+                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
+                sync_ime_state(win);
+                schedule_redraw_if_damaged(win);
             }
             WindowEvent::Focused(false) => {
                 self.runtime_loop.on_window_blur(&mut win.window);
-                win.request_redraw();
+                schedule_redraw_if_damaged(win);
             }
             WindowEvent::RedrawRequested => {
-                self.runtime_loop.tick(&mut win.window);
                 attach_webviews_to_window(
                     &mut win.window,
                     &win.os_window,
                     &mut win.attached_webviews,
                 );
-                if let Some(surface) = &mut win.surface {
-                    let sz = surface.size();
-                    if sz.width > 0.0 && sz.height > 0.0 {
-                        let _ = win.window.render(surface);
+                win.window
+                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
+
+                if can_present_window(win) {
+                    if win.surface.is_none()
+                        || win
+                            .surface
+                            .as_mut()
+                            .is_some_and(WgpuRenderSurface::take_needs_recreate)
+                    {
+                        recreate_window_surface(win);
+                    }
+                    if let Some(surface) = &mut win.surface {
+                        let sz = surface.size();
+                        if sz.width > 0.0 && sz.height > 0.0 {
+                            let scene = win
+                                .pending_scene
+                                .take()
+                                .unwrap_or_else(|| win.window.build_scene(sz));
+                            surface.render_scene(&scene);
+                            if surface.take_needs_recreate() {
+                                recreate_window_surface(win);
+                                if let Some(recovered) = &mut win.surface {
+                                    let r_sz = recovered.size();
+                                    if r_sz.width > 0.0 && r_sz.height > 0.0 {
+                                        let retry_scene = win.window.build_scene(r_sz);
+                                        recovered.render_scene(&retry_scene);
+                                        win.last_presented_scene = Some(retry_scene);
+                                    }
+                                }
+                            } else {
+                                win.last_presented_scene = Some(scene);
+                            }
+                        }
                     }
                 }
                 if let Some(smoke) = &mut self.smoke {
@@ -849,10 +1435,26 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     if smoke.frames_remaining == 0 {
                         self.smoke_result = Some(capture_smoke_screenshot(win, &smoke.path));
                         smoke_finished = true;
+                    } else {
+                        win.request_redraw();
                     }
                 }
             }
             _ => {}
+        }
+
+        if workspace_roots_changed {
+            if let Some(w) = self.windows.get(&window_id) {
+                let roots = w
+                    .window
+                    .view
+                    .workspace
+                    .folders()
+                    .iter()
+                    .map(|f| f.path.clone())
+                    .collect();
+                self.window_manager.update_workspace_roots(logical_id, roots);
+            }
         }
 
         if smoke_finished {
@@ -944,7 +1546,6 @@ pub fn run_desktop_event_loop(bootstrapped: BootstrappedApp) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use winit::dpi::PhysicalPosition;
 
     #[test]
     fn test_winit_key_and_modifiers_translation() {
@@ -1101,5 +1702,57 @@ mod tests {
         let hidpi_bounds = safe_logical_bounds(2560, 1600, 2.0);
         assert!((hidpi_bounds.width() - 1280.0).abs() < 1e-4);
         assert!((hidpi_bounds.height() - 800.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_frameless_resize_border_hit_testing_and_cursor_mapping() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        // Corners take precedence over edges
+        assert_eq!(
+            hit_test_resize_border(Point::new(2.0, 3.0), bounds, 6.0),
+            Some(ResizeDirection::NorthWest)
+        );
+        assert_eq!(
+            hit_test_resize_border(Point::new(1277.0, 2.0), bounds, 6.0),
+            Some(ResizeDirection::NorthEast)
+        );
+        assert_eq!(
+            hit_test_resize_border(Point::new(3.0, 798.0), bounds, 6.0),
+            Some(ResizeDirection::SouthWest)
+        );
+        assert_eq!(
+            hit_test_resize_border(Point::new(1278.0, 798.0), bounds, 6.0),
+            Some(ResizeDirection::SouthEast)
+        );
+
+        // Edges
+        assert_eq!(
+            hit_test_resize_border(Point::new(2.0, 400.0), bounds, 6.0),
+            Some(ResizeDirection::West)
+        );
+        assert_eq!(
+            hit_test_resize_border(Point::new(1277.0, 400.0), bounds, 6.0),
+            Some(ResizeDirection::East)
+        );
+        assert_eq!(
+            hit_test_resize_border(Point::new(640.0, 2.0), bounds, 6.0),
+            Some(ResizeDirection::North)
+        );
+        assert_eq!(
+            hit_test_resize_border(Point::new(640.0, 797.0), bounds, 6.0),
+            Some(ResizeDirection::South)
+        );
+
+        // Interior & outside
+        assert_eq!(hit_test_resize_border(Point::new(640.0, 400.0), bounds, 6.0), None);
+        assert_eq!(hit_test_resize_border(Point::new(-2.0, 400.0), bounds, 6.0), None);
+
+        // CursorShape mapping
+        assert_eq!(cursor_shape_to_winit(CursorShape::Text), CursorIcon::Text);
+        assert_eq!(cursor_shape_to_winit(CursorShape::Pointer), CursorIcon::Pointer);
+        assert_eq!(cursor_shape_to_winit(CursorShape::ColResize), CursorIcon::ColResize);
+        assert_eq!(cursor_shape_to_winit(CursorShape::RowResize), CursorIcon::RowResize);
+        assert_eq!(cursor_shape_to_winit(CursorShape::Grab), CursorIcon::Grab);
     }
 }

@@ -315,6 +315,27 @@ impl EventResult {
     }
 }
 
+/// Platform-independent mouse cursor shape requested by UI hit-testing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CursorShape {
+    #[default]
+    Default,
+    Text,
+    Pointer,
+    ColResize,
+    RowResize,
+    Grab,
+    Grabbing,
+    NwResize,
+    NeResize,
+    SwResize,
+    SeResize,
+    NResize,
+    SResize,
+    WResize,
+    EResize,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

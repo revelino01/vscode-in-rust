@@ -18,8 +18,8 @@ pub use codicons::{
 };
 pub use color::{Hsla, Rgba};
 pub use event::{
-    ClickTracker, EventResult, ImeComposition, InputEvent, KeyCode, KeyEvent, MouseButton,
-    MouseEvent, MouseMoveEvent, ScrollEvent,
+    ClickTracker, CursorShape, EventResult, ImeComposition, InputEvent, KeyCode, KeyEvent,
+    MouseButton, MouseEvent, MouseMoveEvent, ScrollEvent,
 };
 pub use font::{
     compute_line_height, compute_line_height_for_platform, default_monospace_font_family,

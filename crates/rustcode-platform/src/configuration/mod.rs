@@ -77,6 +77,7 @@ impl ConfigurationService {
                 "formatOnPaste": false,
                 "autoSave": "off",
                 "cursorStyle": "line",
+                "cursorBlinking": "blink",
                 "renderWhitespace": "selection",
                 "stickyScroll": {
                     "enabled": true,
@@ -94,6 +95,8 @@ impl ConfigurationService {
                 "colorTheme": "Default Dark+",
                 "preferredHighContrastColorTheme": "Default High Contrast",
                 "preferredHighContrastLightColorTheme": "Default High Contrast Light",
+                "preferredDarkColorTheme": "Default Dark+",
+                "preferredLightColorTheme": "Default Light+",
                 "iconTheme": "vs-seti",
                 "productIconTheme": "Default",
                 "sideBar": {
@@ -155,8 +158,13 @@ impl ConfigurationService {
                 "autoCheckUpdates": true
             },
             "window": {
+                "titleBarStyle": "custom",
+                "title": "${activeEditorShort}${separator}${rootName}",
+                "titleSeparator": " - ",
+                "restoreWindows": "all",
                 "zoomLevel": 0,
-                "autoDetectHighContrast": true
+                "autoDetectHighContrast": true,
+                "autoDetectColorScheme": false
             },
             "breadcrumbs": {
                 "enabled": true

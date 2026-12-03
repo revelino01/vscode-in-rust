@@ -46,8 +46,8 @@ use rustcode_platform::accessibility::{
 use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
     measure_label_width, measure_label_width_styled, push_label_glyph_runs, render_ime_preedit,
-    Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode, MouseButton,
-    Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode,
+    MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
 use std::collections::{BTreeSet, HashMap};
@@ -445,6 +445,7 @@ pub struct EditorView {
     pub scroll_top: f32,
     pub scroll_left: f32,
     pub is_focused: bool,
+    pub cursor_blink_visible: bool,
     pub syntax_highlighter: Mutex<Option<SyntaxHighlighter>>,
     pub document: Option<Arc<RwLock<TextDocument>>>,
     pub autocomplete: AutocompleteWidget,
@@ -521,6 +522,7 @@ impl EditorView {
             scroll_top: 0.0,
             scroll_left: 0.0,
             is_focused: true,
+            cursor_blink_visible: true,
             syntax_highlighter: Mutex::new(None),
             document: None,
             autocomplete: AutocompleteWidget::new(),
@@ -877,6 +879,81 @@ impl EditorView {
 
     pub fn minimap_rect(&self, bounds: Rect) -> Option<Rect> {
         self.minimap_rect_with_gutter(bounds, self.gutter_width(&FontMetrics::default_monospace()))
+    }
+
+    /// Returns the appropriate mouse cursor shape for `pos` within `bounds`.
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect, font: &FontMetrics) -> CursorShape {
+        if !bounds.is_finite_positive()
+            || !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || !bounds.contains(pos)
+        {
+            return CursorShape::Default;
+        }
+        if self.minimap_dragging || self.scrollbar_dragging.is_some() {
+            return CursorShape::Default;
+        }
+        if self.context_menu.is_visible
+            && (self.context_menu.hit_test_item(pos, bounds).is_some()
+                || (*self.context_menu.last_bounds.lock()).is_some_and(|r| r.contains(pos)))
+        {
+            return CursorShape::Pointer;
+        }
+        if self.find_replace.is_visible {
+            if let Some(target) = self.find_replace.hit_test(pos, bounds, font) {
+                return match target {
+                    FindReplaceClickTarget::FindInput | FindReplaceClickTarget::ReplaceInput => {
+                        CursorShape::Text
+                    }
+                    FindReplaceClickTarget::Widget => CursorShape::Default,
+                    _ => CursorShape::Pointer,
+                };
+            }
+        }
+        if self.rename_input.is_visible
+            && (*self.rename_input.last_bounds.lock()).is_some_and(|r| r.contains(pos))
+        {
+            return CursorShape::Text;
+        }
+        if self.autocomplete.is_visible
+            && (*self.autocomplete.last_bounds.lock()).is_some_and(|r| r.contains(pos))
+        {
+            return CursorShape::Pointer;
+        }
+        if self.peek_view.is_visible
+            && (*self.peek_view.last_bounds.lock()).is_some_and(|r| r.contains(pos))
+        {
+            return CursorShape::Default;
+        }
+
+        let gutter_w = self.gutter_width(font);
+        if self
+            .vertical_scrollbar_rect(bounds, gutter_w)
+            .is_some_and(|r| r.contains(pos))
+            || self
+                .horizontal_scrollbar_rect(bounds, gutter_w, font)
+                .is_some_and(|r| r.contains(pos))
+            || self
+                .minimap_rect_with_gutter(bounds, gutter_w)
+                .is_some_and(|r| r.contains(pos))
+        {
+            return CursorShape::Default;
+        }
+        if pos.x < bounds.min_x() + gutter_w {
+            return CursorShape::Default;
+        }
+        CursorShape::Text
+    }
+
+    /// Convenience wrapper for [`Self::cursor_shape_at`] using the last rendered font metrics.
+    pub fn cursor_shape_at_point(&self, pos: Point, bounds: Rect) -> CursorShape {
+        let font = self
+            .last_render_bounds
+            .lock()
+            .as_ref()
+            .map(|(_, f)| f.clone())
+            .unwrap_or_else(FontMetrics::default_monospace);
+        self.cursor_shape_at(pos, bounds, &font)
     }
 
     pub fn accessibility_help_text(&self) -> String {
@@ -4886,7 +4963,7 @@ impl View for EditorView {
             }
 
             // 5e. Cursors on this visual segment
-            if self.is_focused {
+            if self.is_focused && self.cursor_blink_visible {
                 for sel in &self.cursor_state.selections {
                     if sel.active.line == line_idx {
                         let on_seg = if seg.is_last_segment {
@@ -5231,6 +5308,7 @@ impl View for EditorView {
                     return EventResult::Ignored;
                 }
                 self.is_focused = true;
+                self.cursor_blink_visible = true;
 
                 // Context menu overlay hit-testing / dismissal
                 if self.context_menu.is_visible {
@@ -5733,6 +5811,7 @@ impl View for EditorView {
                 if !self.is_focused {
                     return EventResult::Ignored;
                 }
+                self.cursor_blink_visible = true;
 
                 // Route keys to context menu overlay when open
                 if self.context_menu.is_visible {
@@ -6540,6 +6619,7 @@ impl View for EditorView {
                 if !self.is_focused {
                     return EventResult::Ignored;
                 }
+                self.cursor_blink_visible = true;
                 if self.find_replace.is_visible {
                     self.find_replace.set_ime_preedit(text.clone(), *cursor);
                 } else if text.is_empty() {
@@ -6553,6 +6633,7 @@ impl View for EditorView {
                 if !self.is_focused {
                     return EventResult::Ignored;
                 }
+                self.cursor_blink_visible = true;
                 if self.find_replace.is_visible {
                     if self.find_replace.commit_ime(text) {
                         self.recompute_find_matches(true);
@@ -6604,7 +6685,6 @@ fn clamp_selection_to_buffer(buf: &PieceTable, sel: &Selection) -> Selection {
 }
 
 
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 fn push_clipped_code_glyph_run(
     scene: &mut Scene,
@@ -10915,6 +10995,70 @@ mod tests {
         assert!(node_off.value.is_none());
         assert!(node_off.text_selection.is_none());
         assert!(node_off.find_by_id("editor-1-live-line").is_none());
+    }
+
+    #[test]
+    fn test_editor_cursor_shape_and_blink_visibility() {
+        let mut view = EditorView::from_str("fn main() {}\n");
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let gutter_w = view.gutter_width(&font);
+
+        // Gutter -> Default, code content -> Text (I-beam), minimap -> Default
+        assert_eq!(
+            view.cursor_shape_at(Point::new(10.0, 40.0), bounds, &font),
+            CursorShape::Default
+        );
+        assert_eq!(
+            view.cursor_shape_at(Point::new(gutter_w + 40.0, 40.0), bounds, &font),
+            CursorShape::Text
+        );
+        if let Some(mm) = view.minimap_rect_with_gutter(bounds, gutter_w) {
+            assert_eq!(
+                view.cursor_shape_at(
+                    Point::new(mm.min_x() + mm.width() * 0.5, mm.min_y() + mm.height() * 0.5),
+                    bounds,
+                    &font
+                ),
+                CursorShape::Default
+            );
+        }
+
+        // Find widget input -> Text, button -> Pointer
+        view.open_find();
+        let fr = view.find_replace.compute_layout(bounds, &font);
+        assert_eq!(
+            view.cursor_shape_at(
+                Point::new(
+                    fr.find_input_rect.min_x() + fr.find_input_rect.width() * 0.5,
+                    fr.find_input_rect.min_y() + fr.find_input_rect.height() * 0.5,
+                ),
+                bounds,
+                &font,
+            ),
+            CursorShape::Text
+        );
+        assert_eq!(
+            view.cursor_shape_at(
+                Point::new(
+                    fr.close_rect.min_x() + fr.close_rect.width() * 0.5,
+                    fr.close_rect.min_y() + fr.close_rect.height() * 0.5,
+                ),
+                bounds,
+                &font,
+            ),
+            CursorShape::Pointer
+        );
+
+        // Toggle caret blink off hides cursor quad in scene, typing turns blink back on
+        let theme = WorkbenchThemeStyles::dark_default();
+        view.cursor_blink_visible = false;
+        let mut scene_off = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_off);
+        view.cursor_blink_visible = true;
+        let mut scene_on = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_on);
+        assert!(scene_on.nodes().len() > scene_off.nodes().len());
     }
 }
 

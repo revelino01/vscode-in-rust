@@ -102,6 +102,185 @@ pub struct PersistedWorkspaceState {
     pub zen_mode: bool,
 }
 
+pub const WINDOW_STATE_MEMENTO_EXT: &str = "rustcode.window";
+pub const WINDOW_STATE_MEMENTO_KEY: &str = "windowState";
+pub const MIN_RESTORED_WINDOW_WIDTH: u32 = 320;
+pub const MIN_RESTORED_WINDOW_HEIGHT: u32 = 240;
+
+fn default_window_width() -> u32 {
+    1280
+}
+
+fn default_window_height() -> u32 {
+    800
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedWindowState {
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default = "default_window_width")]
+    pub width: u32,
+    #[serde(default = "default_window_height")]
+    pub height: u32,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+}
+
+impl Default for PersistedWindowState {
+    fn default() -> Self {
+        Self {
+            x: None,
+            y: None,
+            width: default_window_width(),
+            height: default_window_height(),
+            maximized: false,
+            fullscreen: false,
+        }
+    }
+}
+
+/// Parsed value of the `window.restoreWindows` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum WindowRestoreMode {
+    #[default]
+    All,
+    Preserve,
+    Folders,
+    One,
+    None,
+}
+
+impl WindowRestoreMode {
+    /// Parses `window.restoreWindows` from configuration, defaulting to `All`.
+    pub fn from_config_str(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "preserve" => Self::Preserve,
+            "folders" => Self::Folders,
+            "one" => Self::One,
+            "none" => Self::None,
+            _ => Self::All,
+        }
+    }
+
+    /// Whether saved window size/position/maximized/fullscreen state should be restored.
+    pub fn should_restore_window_geometry(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Whether persisted tabs/layout should be restored for this session.
+    pub fn should_restore_workbench_session(self, has_workspace_root: bool) -> bool {
+        match self {
+            Self::None => false,
+            Self::Folders => has_workspace_root,
+            Self::All | Self::Preserve | Self::One => true,
+        }
+    }
+}
+
+/// Returns `true` if `(x, y, width, height)` overlaps at least one monitor rect `(mx, my, mw, mh)`
+/// by at least 64x48 pixels (or when `monitors` is empty).
+pub fn is_rect_on_any_monitor(
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    monitors: &[(i32, i32, u32, u32)],
+) -> bool {
+    if width == 0 || height == 0 {
+        return false;
+    }
+    if monitors.is_empty() {
+        return true;
+    }
+    let right = i64::from(x) + i64::from(width);
+    let bottom = i64::from(y) + i64::from(height);
+    monitors.iter().any(|&(mx, my, mw, mh)| {
+        if mw == 0 || mh == 0 {
+            return false;
+        }
+        let m_right = i64::from(mx) + i64::from(mw);
+        let m_bottom = i64::from(my) + i64::from(mh);
+        let overlap_w = right.min(m_right) - i64::from(x).max(i64::from(mx));
+        let overlap_h = bottom.min(m_bottom) - i64::from(y).max(i64::from(my));
+        overlap_w >= 64 && overlap_h >= 48
+    })
+}
+
+/// Enforces minimum window dimensions and clears off-screen positions against `monitors`.
+pub fn sanitize_window_state(
+    mut state: PersistedWindowState,
+    monitors: &[(i32, i32, u32, u32)],
+) -> PersistedWindowState {
+    state.width = state.width.max(MIN_RESTORED_WINDOW_WIDTH);
+    state.height = state.height.max(MIN_RESTORED_WINDOW_HEIGHT);
+    if let (Some(x), Some(y)) = (state.x, state.y) {
+        if !is_rect_on_any_monitor(x, y, state.width, state.height, monitors) {
+            state.x = None;
+            state.y = None;
+        }
+    } else {
+        state.x = None;
+        state.y = None;
+    }
+    state
+}
+
+/// Persists window geometry/mode into `StorageBackend` memento storage (global + optional workspace).
+pub fn save_window_state(
+    storage: &dyn StorageBackend,
+    workspace_key: Option<&str>,
+    state: &PersistedWindowState,
+) -> Result<(), StorageError> {
+    let val = serde_json::to_value(state)?;
+    storage.memento_update(
+        MementoScope::Global,
+        WINDOW_STATE_MEMENTO_EXT,
+        WINDOW_STATE_MEMENTO_KEY,
+        Some(val.clone()),
+    )?;
+    if let Some(key) = workspace_key.filter(|k| !k.trim().is_empty()) {
+        storage.memento_update(
+            MementoScope::Workspace(key.to_string()),
+            WINDOW_STATE_MEMENTO_EXT,
+            WINDOW_STATE_MEMENTO_KEY,
+            Some(val),
+        )?;
+    }
+    Ok(())
+}
+
+/// Loads persisted window geometry/mode, preferring the workspace scope when available.
+pub fn load_window_state(
+    storage: &dyn StorageBackend,
+    workspace_key: Option<&str>,
+) -> Result<Option<PersistedWindowState>, StorageError> {
+    if let Some(key) = workspace_key.filter(|k| !k.trim().is_empty()) {
+        if let Some(val) = storage.memento_get(
+            MementoScope::Workspace(key.to_string()),
+            WINDOW_STATE_MEMENTO_EXT,
+            WINDOW_STATE_MEMENTO_KEY,
+        )? {
+            let parsed: PersistedWindowState = serde_json::from_value(val)?;
+            return Ok(Some(parsed));
+        }
+    }
+    if let Some(val) = storage.memento_get(
+        MementoScope::Global,
+        WINDOW_STATE_MEMENTO_EXT,
+        WINDOW_STATE_MEMENTO_KEY,
+    )? {
+        let parsed: PersistedWindowState = serde_json::from_value(val)?;
+        return Ok(Some(parsed));
+    }
+    Ok(None)
+}
+
 pub trait StorageBackend: Send + Sync {
     fn recent_workspaces(&self) -> Result<Vec<PathBuf>, StorageError>;
     fn add_recent_workspace(&self, path: &Path) -> Result<(), StorageError>;
@@ -859,5 +1038,71 @@ mod tests {
         // Empty path returns structured error
         let empty_err = SqliteStorageService::open(Path::new("")).unwrap_err();
         assert!(matches!(empty_err, StorageError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn test_window_state_serialization_and_sanitization() {
+        let storage = InMemoryStorageBackend::new();
+        let state = PersistedWindowState {
+            x: Some(120),
+            y: Some(80),
+            width: 1440,
+            height: 900,
+            maximized: true,
+            fullscreen: false,
+        };
+        save_window_state(&storage, Some("ws-alpha"), &state).unwrap();
+        assert_eq!(load_window_state(&storage, Some("ws-alpha")).unwrap(), Some(state.clone()));
+        assert_eq!(load_window_state(&storage, None).unwrap(), Some(state.clone()));
+
+        // Partial JSON deserializes missing fields from defaults.
+        let partial: PersistedWindowState = serde_json::from_str(r#"{"maximized":true}"#).unwrap();
+        assert_eq!(partial.width, 1280);
+        assert_eq!(partial.height, 800);
+        assert!(partial.maximized);
+        assert!(!partial.fullscreen);
+        assert_eq!(partial.x, None);
+
+        // Monitor bounds check clears off-screen positions and enforces minimum dimensions.
+        let monitors = vec![(0, 0, 1920, 1080)];
+        let offscreen = PersistedWindowState {
+            x: Some(4000),
+            y: Some(200),
+            width: 100,
+            height: 50,
+            maximized: false,
+            fullscreen: true,
+        };
+        let sanitized = sanitize_window_state(offscreen, &monitors);
+        assert_eq!(sanitized.width, MIN_RESTORED_WINDOW_WIDTH);
+        assert_eq!(sanitized.height, MIN_RESTORED_WINDOW_HEIGHT);
+        assert_eq!(sanitized.x, None);
+        assert_eq!(sanitized.y, None);
+        assert!(sanitized.fullscreen);
+
+        let onscreen = sanitize_window_state(state.clone(), &monitors);
+        assert_eq!(onscreen.x, Some(120));
+        assert_eq!(onscreen.y, Some(80));
+    }
+
+    #[test]
+    fn test_window_restore_mode_rules() {
+        assert_eq!(WindowRestoreMode::from_config_str("all"), WindowRestoreMode::All);
+        assert_eq!(
+            WindowRestoreMode::from_config_str("preserve"),
+            WindowRestoreMode::Preserve
+        );
+        assert_eq!(
+            WindowRestoreMode::from_config_str("folders"),
+            WindowRestoreMode::Folders
+        );
+        assert_eq!(WindowRestoreMode::from_config_str("one"), WindowRestoreMode::One);
+        assert_eq!(WindowRestoreMode::from_config_str("none"), WindowRestoreMode::None);
+
+        assert!(WindowRestoreMode::All.should_restore_window_geometry());
+        assert!(!WindowRestoreMode::None.should_restore_window_geometry());
+        assert!(!WindowRestoreMode::Folders.should_restore_workbench_session(false));
+        assert!(WindowRestoreMode::Folders.should_restore_workbench_session(true));
+        assert!(!WindowRestoreMode::None.should_restore_workbench_session(true));
     }
 }

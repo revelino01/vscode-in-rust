@@ -1,8 +1,8 @@
 //! Activity Bar icon strip, view containers, and GPUI ActivityBarView component.
 
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
-    WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene,
+    View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
@@ -136,6 +136,19 @@ impl ActivityBarView {
     pub fn set_badge(&mut self, item_id: &str, badge: Option<u32>) {
         if let Some(item) = self.model.items.iter_mut().find(|i| i.id == item_id) {
             item.badge = badge;
+        }
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let slot_h = 48.0;
+        let idx = ((pos.y - bounds.min_y()) / slot_h).floor() as isize;
+        if idx >= 0 && (idx as usize) < self.model.items.len() {
+            CursorShape::Pointer
+        } else {
+            CursorShape::Default
         }
     }
 }

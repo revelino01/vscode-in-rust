@@ -38,7 +38,7 @@ use rustcode_platform::accessibility::{
 };
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics,
+    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
     GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
     WorkbenchThemeStyles,
 };
@@ -145,6 +145,8 @@ pub struct WorkbenchView {
     pub trust_banner_rects: RwLock<Option<(Rect, Rect)>>,
     pub ui_font_metrics: Option<FontMetrics>,
     pub terminal_font_metrics: Option<FontMetrics>,
+    /// Number of OS files currently hovered over the window (for drag-and-drop highlight).
+    pub os_drop_overlay: Option<usize>,
 }
 
 impl Default for WorkbenchView {
@@ -208,6 +210,7 @@ impl WorkbenchView {
             trust_banner_rects: RwLock::new(None),
             ui_font_metrics: None,
             terminal_font_metrics: None,
+            os_drop_overlay: None,
         }
     }
 
@@ -418,6 +421,237 @@ impl WorkbenchView {
         self.focused_region = FocusedRegion::Editor;
     }
 
+    /// Returns `true` when any modal popup, overlay dialog, context menu, or titlebar dropdown is open.
+    pub fn has_modal_overlay(&self) -> bool {
+        self.is_command_palette_open
+            || self.prompt_overlay.is_open()
+            || self.refactor_preview.is_visible
+            || self.notifications.has_modal()
+            || self.context_menu.is_open
+            || (self.layout.title_bar_visible && self.title_bar.is_dropdown_open())
+    }
+
+    /// Returns `true` when the currently focused view renders a blinking text caret.
+    pub fn has_blinking_caret(&self) -> bool {
+        if self.has_modal_overlay() {
+            return false;
+        }
+        match self.focused_region {
+            FocusedRegion::Editor => {
+                let active_gid = self.editor_area.model.active_group_id();
+                self.editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .and_then(|tab| self.editor_area.editor_for_group(active_gid, &tab.uri))
+                    .is_some_and(|ed| ed.is_focused)
+            }
+            FocusedRegion::Panel
+                if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
+            {
+                self.terminal_panel.is_focused
+                    && self
+                        .terminal_panel
+                        .manager
+                        .active_terminal()
+                        .is_some_and(|t| !t.exited)
+            }
+            _ => false,
+        }
+    }
+
+    /// Updates caret visibility across all open text editors and the active terminal panel.
+    pub fn set_caret_blink_visible(&mut self, visible: bool) {
+        self.editor_area.for_each_editor_mut(|_, ed| {
+            ed.cursor_blink_visible = visible;
+        });
+        self.terminal_panel.cursor_blink_visible = visible;
+    }
+
+    /// Determines the desired mouse cursor shape for `pos` within `bounds`.
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive()
+            || !pos.x.is_finite()
+            || !pos.y.is_finite()
+            || !bounds.contains(pos)
+        {
+            return CursorShape::Default;
+        }
+
+        let regions = self.compute_regions(bounds);
+        let base_font = FontMetrics::default_monospace();
+        let eff_ui = self.effective_ui_font_metrics(&base_font);
+
+        // Active drags take highest priority so cursor remains consistent while pointer moves rapidly.
+        if let Some(sash) = self.active_sash {
+            return match sash {
+                WorkbenchSash::Sidebar | WorkbenchSash::SecondarySidebar => CursorShape::ColResize,
+                WorkbenchSash::Panel => match self.layout.panel_position {
+                    PanelPosition::Bottom => CursorShape::RowResize,
+                    PanelPosition::Left | PanelPosition::Right => CursorShape::ColResize,
+                },
+            };
+        }
+        if self.editor_area.active_tab_drag.as_ref().is_some_and(|d| d.active) {
+            return CursorShape::Grab;
+        }
+        if self.editor_area.active_sash_drag.is_some() {
+            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+            return self.editor_area.cursor_shape_at(pos, eff_editor_rect);
+        }
+
+        // Topmost overlays
+        if self.layout.title_bar_visible && self.title_bar.is_dropdown_open() {
+            if let Some(menu_idx) = self.title_bar.open_menu_index {
+                if let Some(dd_rect) =
+                    self.title_bar
+                        .dropdown_rect(regions.title_bar, bounds, menu_idx, &eff_ui)
+                {
+                    if dd_rect.contains(pos) {
+                        return CursorShape::Pointer;
+                    }
+                }
+            }
+        }
+        if self.context_menu.is_open {
+            if self.context_menu.compute_rect(bounds, &eff_ui).contains(pos) {
+                return CursorShape::Pointer;
+            }
+            return CursorShape::Default;
+        }
+        if self.prompt_overlay.is_open() {
+            let dialog = PromptOverlay::compute_dialog_bounds(bounds);
+            if dialog.contains(pos) {
+                if let Some(ime_rect) = self.prompt_overlay.ime_cursor_area(bounds, &eff_ui) {
+                    let input_band = Rect::from_xywh(
+                        dialog.min_x(),
+                        ime_rect.min_y() - 4.0,
+                        dialog.width(),
+                        ime_rect.height() + 8.0,
+                    );
+                    if input_band.contains(pos) {
+                        return CursorShape::Text;
+                    }
+                }
+                return CursorShape::Pointer;
+            }
+            return CursorShape::Default;
+        }
+        if self.refactor_preview.is_visible {
+            if (*self.refactor_preview.last_bounds.lock()).is_some_and(|r| r.contains(pos)) {
+                return CursorShape::Pointer;
+            }
+            return CursorShape::Default;
+        }
+        if self.notifications.has_modal() {
+            return CursorShape::Pointer;
+        }
+        if self.is_command_palette_open {
+            if regions.command_palette.contains(pos) {
+                let input_h = 36.0f32.min(regions.command_palette.height());
+                if pos.y < regions.command_palette.min_y() + input_h {
+                    return CursorShape::Text;
+                }
+                return CursorShape::Pointer;
+            }
+            return CursorShape::Default;
+        }
+
+        // Hovered workbench sashes
+        for (sash_kind, sash_rect) in self.compute_sashes(&regions) {
+            if sash_rect.contains(pos) {
+                return match sash_kind {
+                    WorkbenchSash::Sidebar | WorkbenchSash::SecondarySidebar => CursorShape::ColResize,
+                    WorkbenchSash::Panel => match self.layout.panel_position {
+                        PanelPosition::Bottom => CursorShape::RowResize,
+                        PanelPosition::Left | PanelPosition::Right => CursorShape::ColResize,
+                    },
+                };
+            }
+        }
+
+        if self.layout.title_bar_visible && regions.title_bar.contains(pos) {
+            return self.title_bar.cursor_shape_at(pos, regions.title_bar, bounds);
+        }
+        if self.layout.activity_bar_visible && regions.activity_bar.contains(pos) {
+            return self.activity_bar.cursor_shape_at(pos, regions.activity_bar);
+        }
+        if self.layout.status_bar_visible && regions.status_bar.contains(pos) {
+            return self.status_bar.cursor_shape_at(pos, regions.status_bar);
+        }
+        if self.layout.sidebar_visible && regions.sidebar.contains(pos) {
+            let view_id = self.layout.active_sidebar_view.as_str();
+            return if view_id == "scm" || view_id == "workbench.view.scm" {
+                self.scm_view.cursor_shape_at(pos, regions.sidebar)
+            } else if view_id == "search" || view_id == "workbench.view.search" {
+                self.search_view.cursor_shape_at(pos, regions.sidebar)
+            } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
+                self.extensions_view.cursor_shape_at(pos, regions.sidebar)
+            } else if view_id == "debug"
+                || view_id == "workbench.view.debug"
+                || view_id == "testing"
+                || view_id == "workbench.view.testing"
+                || view_id == "hierarchy"
+                || view_id == "workbench.view.hierarchy"
+            {
+                CursorShape::Pointer
+            } else if self.sidebar_webview_editors.contains_key(view_id) {
+                CursorShape::Default
+            } else {
+                self.explorer.cursor_shape_at(pos, regions.sidebar)
+            };
+        }
+        if self.layout.secondary_sidebar_visible && regions.secondary_sidebar.contains(pos) {
+            let (tab_outline, tab_hierarchy, close_rect, content_rect) =
+                Self::secondary_sidebar_rects(regions.secondary_sidebar);
+            if tab_outline.contains(pos)
+                || tab_hierarchy.contains(pos)
+                || close_rect.contains(pos)
+                || content_rect.contains(pos)
+            {
+                return CursorShape::Pointer;
+            }
+            return CursorShape::Default;
+        }
+        if self.layout.panel_visible && regions.panel.contains(pos) {
+            if self
+                .panel_tab_bounds
+                .read()
+                .iter()
+                .any(|(_, r)| r.contains(pos))
+            {
+                return CursorShape::Pointer;
+            }
+            let content_rect = Self::panel_content_rect(regions.panel);
+            if content_rect.contains(pos) {
+                return match self.layout.active_panel_tab.as_str() {
+                    "terminal" => self.terminal_panel.cursor_shape_at(pos, content_rect),
+                    "debug_console" => {
+                        if pos.y >= (content_rect.max_y() - 28.0).max(content_rect.min_y()) {
+                            CursorShape::Text
+                        } else {
+                            CursorShape::Default
+                        }
+                    }
+                    "problems" => CursorShape::Pointer,
+                    _ => CursorShape::Default,
+                };
+            }
+            return CursorShape::Default;
+        }
+        if let Some((trust_rect, manage_rect)) = *self.trust_banner_rects.read() {
+            if trust_rect.contains(pos) || manage_rect.contains(pos) {
+                return CursorShape::Pointer;
+            }
+        }
+        let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+        if eff_editor_rect.contains(pos) {
+            return self.editor_area.cursor_shape_at(pos, eff_editor_rect);
+        }
+
+        CursorShape::Default
+    }
+
     pub fn toggle_sidebar(&mut self) {
         self.layout.toggle_sidebar();
         self.last_action = Some(WorkbenchAction::SidebarToggled(self.layout.sidebar_visible));
@@ -515,13 +749,6 @@ impl WorkbenchView {
 
     pub fn is_explorer_input_active(&self) -> bool {
         self.focused_region == FocusedRegion::Sidebar && self.explorer.is_input_active()
-    }
-
-    pub fn has_modal_overlay(&self) -> bool {
-        self.is_command_palette_open
-            || self.prompt_overlay.is_open()
-            || self.notifications.has_modal()
-            || self.refactor_preview.is_visible
     }
 
     fn process_explorer_action(&mut self) {
@@ -2278,6 +2505,47 @@ impl View for WorkbenchView {
         if self.refactor_preview.is_visible {
             scene.push_quad(Quad::new(bounds).with_background(Rgba::new(0.0, 0.0, 0.0, 0.35)));
             self.refactor_preview.render(bounds, theme, ui_font, scene);
+        }
+
+        // 10b. OS file/folder drag-over highlight
+        if let Some(count) = self.os_drop_overlay.filter(|&c| c > 0) {
+            scene.push_finite_quad(
+                Quad::new(bounds)
+                    .with_background(Rgba::new(0.0, 0.48, 0.8, 0.10))
+                    .with_border_edges(theme.activity_bar_active_border, Edges::all(2.0)),
+            );
+            let label = if count == 1 {
+                "Drop file or folder to open".to_string()
+            } else {
+                format!("Drop {} items to open", count)
+            };
+            let pill_w = (ui_font.text_width(&label) + 32.0).min(bounds.width().max(80.0));
+            let pill_h = 34.0f32.min(bounds.height());
+            let pill_rect = Rect::from_xywh(
+                bounds.min_x() + (bounds.width() - pill_w) * 0.5,
+                bounds.min_y() + (bounds.height() - pill_h) * 0.5,
+                pill_w,
+                pill_h,
+            );
+            scene.push_finite_quad(
+                Quad::new(pill_rect)
+                    .with_background(theme.command_palette_bg)
+                    .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0))
+                    .with_corner_radius(4.0),
+            );
+            scene.push_finite_text(
+                GlyphRun::new(
+                    label,
+                    Point::new(
+                        pill_rect.min_x() + 16.0,
+                        pill_rect.min_y() + ((pill_rect.height() - ui_font.line_height) * 0.5).max(0.0),
+                    ),
+                    pill_rect,
+                    theme.command_palette_fg,
+                    ui_font.font_size,
+                )
+                .with_font_metrics(ui_font),
+            );
         }
 
         // 11. Custom TitleBar dropdown menu & Workbench Context Menu overlays (top z-order)
@@ -4432,5 +4700,70 @@ mod tests {
         assert!(wb.editor_area.find_open_tab_uri_for_path(&drag_file).is_some());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_workbench_cursor_shape_selection() {
+        let mut wb = WorkbenchView::new();
+        wb.layout.mutate(|l| {
+            l.sidebar_visible = true;
+            l.panel_visible = true;
+            l.panel_position = PanelPosition::Bottom;
+        });
+        wb.editor_area
+            .open_file("file:///demo/main.rs", "main.rs", "fn main() {}\n", false);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 800.0);
+        let reg = wb.compute_regions(bounds);
+
+        // Activity bar icon -> Pointer
+        assert_eq!(
+            wb.cursor_shape_at(
+                Point::new(reg.activity_bar.min_x() + 10.0, reg.activity_bar.min_y() + 16.0),
+                bounds
+            ),
+            CursorShape::Pointer
+        );
+
+        // Sidebar sash -> ColResize
+        assert_eq!(
+            wb.cursor_shape_at(
+                Point::new(reg.sidebar.max_x(), reg.sidebar.min_y() + 100.0),
+                bounds
+            ),
+            CursorShape::ColResize
+        );
+
+        // Bottom panel sash -> RowResize
+        assert_eq!(
+            wb.cursor_shape_at(
+                Point::new(reg.panel.min_x() + 100.0, reg.panel.min_y()),
+                bounds
+            ),
+            CursorShape::RowResize
+        );
+
+        // Editor code content -> Text (I-beam)
+        let content_rect = wb.editor_area.content_rect(reg.editor_area);
+        assert_eq!(
+            wb.cursor_shape_at(
+                Point::new(content_rect.min_x() + 120.0, content_rect.min_y() + 40.0),
+                bounds
+            ),
+            CursorShape::Text
+        );
+
+        // Active tab drag -> Grab
+        wb.editor_area.active_tab_drag = Some(crate::editor_area::TabDragState {
+            source_group_id: 0,
+            source_tab_index: 0,
+            uri: "file:///demo/main.rs".to_string(),
+            start_pos: Point::zero(),
+            current_pos: Point::new(400.0, 20.0),
+            active: true,
+        });
+        assert_eq!(
+            wb.cursor_shape_at(Point::new(400.0, 20.0), bounds),
+            CursorShape::Grab
+        );
     }
 }

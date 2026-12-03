@@ -26,7 +26,7 @@ use crate::tasks::{
 };
 use crate::terminal_panel::TerminalAction;
 use crate::testing::TestingAction;
-use crate::titlebar::TitleBarAction;
+use crate::titlebar::{TitleBarAction, TitleBarStyle};
 use crate::trust_ui::TrustManagerAction;
 use crate::workbench_view::{FocusedRegion, WorkbenchAction, WorkbenchView};
 use parking_lot::Mutex;
@@ -66,7 +66,7 @@ use rustcode_platform::profiles::ProfileManager;
 use rustcode_platform::render::{
     default_monospace_font_family, default_ui_font_family, headless_text_measurer,
     parse_font_ligatures_value, parse_font_weight_value, EventResult, FontLigatures, FontMetrics,
-    InputEvent, Rect, RenderSurface, Scene, SharedTextMeasurer, View, WorkbenchThemeStyles,
+    InputEvent, Rect, RenderSurface, Scene, SharedTextMeasurer, Size, View, WorkbenchThemeStyles,
     EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT,
 };
 use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
@@ -257,6 +257,14 @@ pub struct WorkbenchWindow {
     pub blame_statusbar_enabled: bool,
     pub pending_new_window_request: bool,
     pub pending_window_close_request: bool,
+    pub pending_window_minimize_request: bool,
+    pub pending_window_maximize_toggle_request: bool,
+    pub pending_window_fullscreen_toggle_request: bool,
+    pub pending_window_drag_request: bool,
+    pub is_fullscreen: bool,
+    pub manage_title_bar_from_config: bool,
+    last_title_bar_style: TitleBarStyle,
+    pub os_is_dark: Option<bool>,
     pub pending_ext_host_restart_request: bool,
     /// `update.*` commands for the app-level updater (drained by `RuntimeLoop`).
     pub pending_update_requests: Vec<String>,
@@ -280,8 +288,86 @@ enum PendingTrustAction {
 }
 
 /// `(workbench.colorTheme, window.autoDetectHighContrast, preferred HC theme,
-/// preferred HC light theme)` — re-sync the theme when any of these change.
-type ThemeSyncKey = (Option<String>, Option<bool>, Option<String>, Option<String>);
+/// preferred HC light theme, window.autoDetectColorScheme, preferred dark, preferred light)`
+type ThemeSyncKey = (
+    Option<String>,
+    Option<bool>,
+    Option<String>,
+    Option<String>,
+    Option<bool>,
+    Option<String>,
+    Option<String>,
+);
+
+/// Context values substituted into VS Code `window.title` templates.
+#[derive(Debug, Clone, Default)]
+pub struct WindowTitleContext<'a> {
+    pub active_editor_short: &'a str,
+    pub active_editor_medium: &'a str,
+    pub active_editor_long: &'a str,
+    pub active_folder_short: &'a str,
+    pub root_name: &'a str,
+    pub root_path: &'a str,
+    pub app_name: &'a str,
+    pub remote_name: &'a str,
+    pub dirty: bool,
+}
+
+/// Formats a VS Code `window.title` template with `window.titleSeparator` collapsing around empty variables.
+pub fn format_window_title(template: &str, separator: &str, ctx: &WindowTitleContext<'_>) -> String {
+    let tpl = if template.trim().is_empty() {
+        "${activeEditorShort}${separator}${rootName}"
+    } else {
+        template
+    };
+    let has_dirty_var = tpl.contains("${dirty}");
+    let dirty_marker = if ctx.dirty { "\u{25CF} " } else { "" };
+
+    let substitute = |segment: &str| -> String {
+        let mut s = segment
+            .replace("${dirty}", dirty_marker)
+            .replace("${activeEditorShort}", ctx.active_editor_short)
+            .replace("${activeEditorMedium}", ctx.active_editor_medium)
+            .replace("${activeEditorLong}", ctx.active_editor_long)
+            .replace("${activeFolderShort}", ctx.active_folder_short)
+            .replace("${activeFolderMedium}", ctx.root_path)
+            .replace("${activeFolderLong}", ctx.root_path)
+            .replace("${folderName}", ctx.active_folder_short)
+            .replace("${folderPath}", ctx.root_path)
+            .replace("${rootName}", ctx.root_name)
+            .replace("${rootPath}", ctx.root_path)
+            .replace("${appName}", ctx.app_name)
+            .replace("${remoteName}", ctx.remote_name);
+        while s.contains("  ") {
+            s = s.replace("  ", " ");
+        }
+        s.trim().to_string()
+    };
+
+    let parts: Vec<String> = tpl
+        .split("${separator}")
+        .map(substitute)
+        .filter(|part| !part.is_empty())
+        .collect();
+
+    let mut joined = parts.join(separator);
+    if joined.is_empty() {
+        joined = if ctx.app_name.trim().is_empty() {
+            "RustCode".to_string()
+        } else {
+            ctx.app_name.to_string()
+        };
+        if ctx.dirty && !has_dirty_var {
+            return format!("\u{25CF} {}", joined);
+        }
+        return joined;
+    }
+    if ctx.dirty && !has_dirty_var {
+        format!("\u{25CF} {}", joined)
+    } else {
+        joined
+    }
+}
 
 #[derive(Debug, Clone)]
 enum PendingLocalPrompt {
@@ -421,6 +507,14 @@ impl WorkbenchWindow {
             blame_statusbar_enabled: true,
             pending_new_window_request: false,
             pending_window_close_request: false,
+            pending_window_minimize_request: false,
+            pending_window_maximize_toggle_request: false,
+            pending_window_fullscreen_toggle_request: false,
+            pending_window_drag_request: false,
+            is_fullscreen: false,
+            manage_title_bar_from_config: false,
+            last_title_bar_style: TitleBarStyle::Custom,
+            os_is_dark: None,
             pending_ext_host_restart_request: false,
             pending_update_requests: Vec::new(),
             pending_migration_requests: Vec::new(),
@@ -1233,7 +1327,157 @@ impl WorkbenchWindow {
                 .get::<String>("workbench.preferredHighContrastColorTheme"),
             self.config
                 .get::<String>("workbench.preferredHighContrastLightColorTheme"),
+            self.config.get::<bool>("window.autoDetectColorScheme"),
+            self.config
+                .get::<String>("workbench.preferredDarkColorTheme"),
+            self.config
+                .get::<String>("workbench.preferredLightColorTheme"),
         )
+    }
+
+    /// Configured `window.titleBarStyle` (`Custom` or `Native`).
+    pub fn title_bar_style(&self) -> TitleBarStyle {
+        self.config
+            .get::<String>("window.titleBarStyle")
+            .map(|s| TitleBarStyle::from_config_str(&s))
+            .unwrap_or(TitleBarStyle::Custom)
+    }
+
+    /// Enables config-driven `window.titleBarStyle` visibility and macOS traffic-light insets for desktop windows.
+    pub fn enable_desktop_title_bar_management(&mut self) {
+        self.manage_title_bar_from_config = true;
+        let style = self.title_bar_style();
+        self.last_title_bar_style = style;
+        self.apply_title_bar_style(style);
+        self.sync_window_title();
+    }
+
+    fn apply_title_bar_style(&mut self, style: TitleBarStyle) {
+        match style {
+            TitleBarStyle::Native => {
+                self.view.layout.mutate(|l| l.title_bar_visible = false);
+            }
+            TitleBarStyle::Custom => {
+                if !self.view.layout.zen_mode {
+                    self.view.layout.mutate(|l| l.title_bar_visible = true);
+                }
+                if cfg!(target_os = "macos") {
+                    self.view.title_bar.configure_for_macos_custom();
+                } else {
+                    self.view.title_bar.configure_for_standard_custom();
+                }
+            }
+        }
+    }
+
+    /// Updates the OS dark/light appearance hint and re-applies `window.autoDetectColorScheme`.
+    pub fn apply_os_theme_changed(&mut self, is_dark: bool) -> bool {
+        if self.os_is_dark == Some(is_dark) {
+            return false;
+        }
+        self.os_is_dark = Some(is_dark);
+        self.last_synced_theme_key = None;
+        self.sync_configuration();
+        true
+    }
+
+    /// Returns `true` if the currently active editor tab has unsaved modifications.
+    pub fn is_active_editor_dirty(&self) -> bool {
+        let active_gid = self.view.editor_area.model.active_group_id();
+        let Some(tab) = self.view.editor_area.model.current_group_ref().active_tab() else {
+            return false;
+        };
+        if tab.is_dirty {
+            return true;
+        }
+        self.view
+            .editor_area
+            .editor_for_group(active_gid, &tab.uri)
+            .is_some_and(|ed| ed.is_dirty())
+    }
+
+    /// Computes the formatted window title using `window.title` and `window.titleSeparator`.
+    pub fn formatted_window_title(&self) -> String {
+        let template = self
+            .config
+            .get::<String>("window.title")
+            .unwrap_or_else(|| "${activeEditorShort}${separator}${rootName}".to_string());
+        let separator = self
+            .config
+            .get::<String>("window.titleSeparator")
+            .unwrap_or_else(|| " - ".to_string());
+
+        let active_tab = self.view.editor_area.model.current_group_ref().active_tab();
+        let dirty = self.is_active_editor_dirty();
+
+        let active_editor_short = active_tab
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        let active_path = active_tab.and_then(|t| {
+            if rustcode_platform::is_file_uri(&t.uri) || !t.uri.contains("://") {
+                Some(rustcode_platform::file_uri_to_path(&t.uri))
+            } else {
+                None
+            }
+        });
+        let active_editor_long = active_path
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| active_editor_short.clone());
+        let active_editor_medium = active_path
+            .as_ref()
+            .and_then(|p| {
+                self.view
+                    .workspace
+                    .folders
+                    .iter()
+                    .find_map(|f| f.relative_path(p).map(|rel| rel.display().to_string()))
+            })
+            .unwrap_or_else(|| active_editor_long.clone());
+        let active_folder_short = active_path
+            .as_ref()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let root_name = if !self.view.workspace.folders.is_empty()
+            || !self.view.workspace.name.trim().is_empty()
+        {
+            self.view.workspace.name.clone()
+        } else {
+            String::new()
+        };
+        let root_path = self
+            .view
+            .workspace
+            .folders
+            .first()
+            .map(|f| f.path.display().to_string())
+            .unwrap_or_default();
+        let remote_name = self.remote_label.clone().unwrap_or_default();
+
+        format_window_title(
+            &template,
+            &separator,
+            &WindowTitleContext {
+                active_editor_short: &active_editor_short,
+                active_editor_medium: &active_editor_medium,
+                active_editor_long: &active_editor_long,
+                active_folder_short: &active_folder_short,
+                root_name: &root_name,
+                root_path: &root_path,
+                app_name: "RustCode",
+                remote_name: &remote_name,
+                dirty,
+            },
+        )
+    }
+
+    /// Synchronizes `self.view.title_bar.title` with the current `window.title` result.
+    pub fn sync_window_title(&mut self) {
+        self.view.title_bar.title = self.formatted_window_title();
     }
 
     pub fn sync_configuration(&mut self) {
@@ -1242,11 +1486,25 @@ impl WorkbenchWindow {
         let theme_key = Some(self.current_theme_sync_key());
         if theme_key != self.last_synced_theme_key {
             self.last_synced_theme_key = theme_key;
-            if matches!(self.theme.sync_with_configuration(&self.config), Ok(true)) {
+            if matches!(
+                self.theme.sync_with_configuration_and_os_appearance(
+                    &self.config,
+                    rustcode_platform::detect_os_high_contrast(),
+                    self.os_is_dark,
+                ),
+                Ok(true)
+            ) {
                 let active_theme = self.theme.current().clone();
                 self.view.editor_area.for_each_editor_mut(|_, editor| {
                     editor.set_theme(active_theme.clone());
                 });
+            }
+        }
+        if self.manage_title_bar_from_config {
+            let style = self.title_bar_style();
+            if style != self.last_title_bar_style {
+                self.last_title_bar_style = style;
+                self.apply_title_bar_style(style);
             }
         }
         let default_a11y = self
@@ -1401,6 +1659,7 @@ impl WorkbenchWindow {
             ed.set_inline_blame_enabled(inline_enabled);
         });
         self.sync_font_and_zoom_config();
+        self.sync_window_title();
         self.synced_config_revision = self.config.revision();
     }
 
@@ -2914,6 +3173,7 @@ impl WorkbenchWindow {
         self.sync_configuration();
         self.wire_clipboard_on_open_editors();
         self.sync_git_blame_and_timeline();
+        self.sync_window_title();
     }
 
     pub fn poll_runtime_events(&mut self) {
@@ -5326,16 +5586,95 @@ impl WorkbenchWindow {
         cmds
     }
 
-    /// Renders the workbench window into the given render surface and returns the display list.
-    pub fn render(&self, surface: &mut dyn RenderSurface) -> Scene {
+    /// Builds a `Scene` for the given logical window size without submitting to a surface.
+    pub fn build_scene(&self, size: Size) -> Scene {
         self.sync_for_render();
-        let size = surface.size();
         let bounds = Rect::from_xywh(0.0, 0.0, size.width, size.height);
         let theme_styles = WorkbenchThemeStyles::from_theme(self.theme.current());
         let mut scene = Scene::new();
 
         self.view
             .render(bounds, &theme_styles, &self.font_metrics, &mut scene);
+        scene
+    }
+
+    /// Synchronizes bounds, z-order visibility, and OS focus for all editor and sidebar webviews.
+    pub fn sync_webview_presentation(
+        &mut self,
+        bounds: Rect,
+        window_visible: bool,
+        force_bounds: bool,
+    ) {
+        if self.view.editor_area.webviews.is_empty()
+            && self.view.editor_area.split_webviews.is_empty()
+            && self.view.sidebar_webview_editors.is_empty()
+        {
+            return;
+        }
+        if !bounds.is_finite_positive() {
+            self.view
+                .editor_area
+                .sync_webview_presentation(Rect::zero(), false, false, false);
+            for wv in self.view.sidebar_webview_editors.values_mut() {
+                wv.set_focused(false);
+                wv.set_visible(false);
+            }
+            return;
+        }
+        let regions = self.view.compute_regions(bounds);
+        let (_, eff_editor_rect) = self.view.split_trust_banner_rect(regions.editor_area);
+        let modal_overlay = self.view.has_modal_overlay();
+        let allow_visible = window_visible && !modal_overlay;
+        let allow_editor_focus =
+            allow_visible && self.view.focused_region == FocusedRegion::Editor;
+
+        self.view.editor_area.sync_webview_presentation(
+            eff_editor_rect,
+            allow_visible,
+            allow_editor_focus,
+            force_bounds,
+        );
+
+        let active_sidebar = self.view.layout.active_sidebar_view.clone();
+        let sidebar_allows = allow_visible
+            && self.view.layout.sidebar_visible
+            && regions.sidebar.is_finite_positive()
+            && !matches!(
+                active_sidebar.as_str(),
+                "explorer"
+                    | "workbench.view.explorer"
+                    | "scm"
+                    | "workbench.view.scm"
+                    | "debug"
+                    | "workbench.view.debug"
+                    | "search"
+                    | "workbench.view.search"
+                    | "extensions"
+                    | "workbench.view.extensions"
+                    | "testing"
+                    | "workbench.view.testing"
+                    | "hierarchy"
+                    | "workbench.view.hierarchy"
+            );
+        for (id, wv) in &mut self.view.sidebar_webview_editors {
+            if sidebar_allows && id == &active_sidebar {
+                if force_bounds {
+                    wv.force_sync_backend_bounds(regions.sidebar);
+                } else {
+                    wv.sync_backend_bounds(regions.sidebar);
+                }
+                wv.set_visible(true);
+                wv.set_focused(self.view.focused_region == FocusedRegion::Sidebar);
+            } else {
+                wv.set_focused(false);
+                wv.set_visible(false);
+            }
+        }
+    }
+
+    /// Renders the workbench window into the given render surface and returns the display list.
+    pub fn render(&self, surface: &mut dyn RenderSurface) -> Scene {
+        let scene = self.build_scene(surface.size());
         surface.render_scene(&scene);
         scene
     }
@@ -5587,39 +5926,14 @@ impl WorkbenchWindow {
                     let panel_content = WorkbenchView::panel_content_rect(regions.panel);
                     self.view.terminal_panel.resize_to_bounds(panel_content);
                 }
-                if !self.view.editor_area.webviews.is_empty()
-                    || !self.view.editor_area.split_webviews.is_empty()
-                {
-                    let group_rects = self
-                        .view
-                        .editor_area
-                        .model
-                        .compute_group_rects(regions.editor_area);
-                    for (gid, grect) in group_rects {
-                        if let Some(uri) = self
-                            .view
-                            .editor_area
-                            .model
-                            .group_by_id(gid)
-                            .and_then(|g| g.active_tab())
-                            .map(|t| t.uri.clone())
-                        {
-                            let content_rect =
-                                self.view.editor_area.content_rect_for_group(gid, grect);
-                            if let Some(wv) =
-                                self.view.editor_area.webview_for_group_mut(gid, &uri)
-                            {
-                                wv.sync_backend_bounds(content_rect);
-                            }
-                        }
-                    }
-                }
+                self.sync_webview_presentation(bounds, true, false);
             }
             self.poll_runtime_events();
         }
         if self.config.revision() != self.synced_config_revision {
             self.sync_configuration();
         }
+        self.sync_window_title();
 
         res
     }
@@ -5708,6 +6022,15 @@ impl WorkbenchWindow {
                 TitleBarAction::CloseWindow => {
                     self.pending_window_close_request = true;
                 }
+                TitleBarAction::MinimizeWindow => {
+                    self.pending_window_minimize_request = true;
+                }
+                TitleBarAction::MaximizeOrRestoreWindow => {
+                    self.pending_window_maximize_toggle_request = true;
+                }
+                TitleBarAction::DragWindow => {
+                    self.pending_window_drag_request = true;
+                }
                 TitleBarAction::ExecuteCommand(cmd) => {
                     self.execute_command_from_dispatch(&cmd);
                     self.handle_builtin_command_effects(&cmd);
@@ -5715,9 +6038,7 @@ impl WorkbenchWindow {
                 }
                 TitleBarAction::TogglePrimarySidebar
                 | TitleBarAction::ToggleSecondarySidebar
-                | TitleBarAction::TogglePanel
-                | TitleBarAction::MinimizeWindow
-                | TitleBarAction::MaximizeOrRestoreWindow => {}
+                | TitleBarAction::TogglePanel => {}
             },
             WorkbenchAction::ContextMenuCommand {
                 command,
@@ -6851,6 +7172,10 @@ impl WorkbenchWindow {
             "workbench.action.toggleMenuBar" => {
                 self.view.layout.toggle_title_bar();
             }
+            "workbench.action.toggleFullScreen" => {
+                self.pending_window_fullscreen_toggle_request = true;
+                self.is_fullscreen = !self.is_fullscreen;
+            }
             "workbench.action.newWindow" => {
                 self.pending_new_window_request = true;
             }
@@ -7426,6 +7751,7 @@ impl WorkbenchWindow {
             self.ensure_lsp_for_language_and_open(&opened_uri, &opened_lang);
         }
         self.sync_diagnostics();
+        self.sync_window_title();
     }
 
     pub fn save_active_file(&mut self) -> bool {
@@ -12526,5 +12852,135 @@ mod tests {
         });
         win.dispatch_event(&mv, Rect::from_xywh(0.0, 0.0, 1024.0, 768.0));
         assert_eq!(win.font_metrics.font_size, 18.0);
+    }
+
+    #[test]
+    fn test_window_title_template_dirty_indicator_and_actions() {
+        let ctx_empty = WindowTitleContext {
+            active_editor_short: "",
+            root_name: "",
+            app_name: "RustCode",
+            dirty: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_window_title("${activeEditorShort}${separator}${rootName}", " - ", &ctx_empty),
+            "RustCode"
+        );
+
+        let ctx_clean = WindowTitleContext {
+            active_editor_short: "main.rs",
+            root_name: "myproj",
+            app_name: "RustCode",
+            dirty: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_window_title("${activeEditorShort}${separator}${rootName}", " - ", &ctx_clean),
+            "main.rs - myproj"
+        );
+
+        let ctx_dirty = WindowTitleContext {
+            dirty: true,
+            ..ctx_clean.clone()
+        };
+        assert_eq!(
+            format_window_title("${activeEditorShort}${separator}${rootName}", " - ", &ctx_dirty),
+            "\u{25CF} main.rs - myproj"
+        );
+        assert_eq!(
+            format_window_title("${dirty}${activeEditorShort}${separator}${appName}", " :: ", &ctx_dirty),
+            "\u{25CF} main.rs :: RustCode"
+        );
+
+        let mut win = WorkbenchWindow::default();
+        win.open_file("file:///ws/app.rs", "app.rs", "fn main() {}\n", false);
+        assert_eq!(win.view.title_bar.title, "app.rs");
+
+        // Dirty buffer adds dirty indicator
+        let gid = win.view.editor_area.model.active_group_id();
+        win.view
+            .editor_area
+            .editor_for_group_mut(gid, "file:///ws/app.rs")
+            .unwrap()
+            .insert_text("// edit\n");
+        win.sync_window_title();
+        assert!(win.is_active_editor_dirty());
+        assert_eq!(win.view.title_bar.title, "\u{25CF} app.rs");
+
+        // Titlebar actions set pending native window flags
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        win.handle_builtin_command_effects("workbench.action.toggleFullScreen");
+        assert!(win.pending_window_fullscreen_toggle_request);
+        assert!(win.is_fullscreen);
+
+        let dummy_ev = InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+            position: rustcode_platform::render::Point::zero(),
+        });
+        win.handle_workbench_action(
+            WorkbenchAction::TitleBarAction(TitleBarAction::MinimizeWindow),
+            &dummy_ev,
+            bounds,
+        );
+        assert!(win.pending_window_minimize_request);
+        win.handle_workbench_action(
+            WorkbenchAction::TitleBarAction(TitleBarAction::MaximizeOrRestoreWindow),
+            &dummy_ev,
+            bounds,
+        );
+        assert!(win.pending_window_maximize_toggle_request);
+        win.handle_workbench_action(
+            WorkbenchAction::TitleBarAction(TitleBarAction::DragWindow),
+            &dummy_ev,
+            bounds,
+        );
+        assert!(win.pending_window_drag_request);
+
+        // autoDetectColorScheme reacts to OS ThemeChanged
+        win.config
+            .update(
+                "window.autoDetectColorScheme",
+                serde_json::json!(true),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        assert!(win.apply_os_theme_changed(false));
+        assert_eq!(win.theme.current().name, "Default Light+");
+        assert!(win.apply_os_theme_changed(true));
+        assert_eq!(win.theme.current().name, "Default Dark+");
+    }
+
+    #[test]
+    fn test_window_webview_presentation_hides_inactive_and_modals() {
+        let mut win = WorkbenchWindow::default();
+        win.view.editor_area.open_custom_editor(
+            "wv://panel1",
+            "Panel 1",
+            "ext.view",
+            "p1",
+            "<h1>One</h1>",
+            WebviewOptions::default(),
+            None,
+            false,
+        );
+        win.open_file("file:///a.rs", "a.rs", "fn a() {}", false);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        // Active tab is a.rs -> webview panel1 must be hidden
+        win.sync_webview_presentation(bounds, true, false);
+        assert!(!win.view.editor_area.webviews.get("wv://panel1").unwrap().is_visible());
+
+        // Activate panel1 tab -> webview visible and bounded
+        win.view.editor_area.model.current_group().active_tab_index = Some(0);
+        win.sync_webview_presentation(bounds, true, false);
+        let wv = win.view.editor_area.webviews.get("wv://panel1").unwrap();
+        assert!(wv.is_visible());
+        assert!(wv.last_bounds.read().is_some_and(|r| r.is_finite_positive()));
+
+        // Opening Command Palette hides webview so GPU modal stays on top
+        win.view
+            .open_command_palette(CommandPaletteView::new(CommandPalette::new()));
+        win.sync_webview_presentation(bounds, true, false);
+        assert!(!win.view.editor_area.webviews.get("wv://panel1").unwrap().is_visible());
     }
 }

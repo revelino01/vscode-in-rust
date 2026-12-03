@@ -18,8 +18,8 @@ use rustcode_ext_host::marketplace::{
     ExtensionUpdateAvailable, MarketplaceClient, MarketplaceError, SearchResponse,
 };
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent, MouseButton, Point,
-    Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent,
+    MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use std::collections::{HashMap, HashSet};
@@ -849,6 +849,26 @@ impl ExtensionsSidebarView {
             marketplace_list_rect,
             marketplace_rows,
         }
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let layout = self.compute_layout(bounds);
+        if layout.search_rect.contains(pos) {
+            return CursorShape::Text;
+        }
+        if layout.installed_header_rect.contains(pos)
+            || layout.marketplace_header_rect.contains(pos)
+            || (layout.installed_list_rect.contains(pos)
+                && layout.installed_rows.iter().any(|(_, r)| r.contains(pos)))
+            || (layout.marketplace_list_rect.contains(pos)
+                && layout.marketplace_rows.iter().any(|(_, r)| r.contains(pos)))
+        {
+            return CursorShape::Pointer;
+        }
+        CursorShape::Default
     }
 }
 

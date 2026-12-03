@@ -26,6 +26,18 @@ pub trait WebviewBackend: Send + Sync {
     fn set_bounds(&mut self, bounds: Rect);
     fn set_visible(&mut self, visible: bool);
     fn current_html(&self) -> &str;
+    fn is_visible(&self) -> bool {
+        true
+    }
+    fn force_sync_bounds(&mut self, bounds: Rect) {
+        self.set_bounds(bounds);
+    }
+    fn focus(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn focus_parent(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Deterministic in-memory WebView backend for headless CI and unit tests.
@@ -36,6 +48,7 @@ pub struct HeadlessWebviewBackend {
     outbound_queue: Vec<Value>,
     bounds: Rect,
     visible: bool,
+    focused: bool,
 }
 
 impl Default for HeadlessWebviewBackend {
@@ -52,6 +65,7 @@ impl HeadlessWebviewBackend {
             outbound_queue: Vec::new(),
             bounds: Rect::from_xywh(0.0, 0.0, 200.0, 200.0),
             visible: true,
+            focused: false,
         }
     }
 
@@ -75,6 +89,10 @@ impl HeadlessWebviewBackend {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
     }
 }
 
@@ -100,10 +118,29 @@ impl WebviewBackend for HeadlessWebviewBackend {
 
     fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
+        if !visible {
+            self.focused = false;
+        }
     }
 
     fn current_html(&self) -> &str {
         &self.html
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn focus(&mut self) -> Result<(), String> {
+        if self.visible {
+            self.focused = true;
+        }
+        Ok(())
+    }
+
+    fn focus_parent(&mut self) -> Result<(), String> {
+        self.focused = false;
+        Ok(())
     }
 }
 
@@ -188,6 +225,7 @@ pub struct WryWebviewBackend {
     local_resource_roots: Vec<PathBuf>,
     bounds: Rect,
     visible: bool,
+    focused: bool,
     pending_inbound: Vec<Value>,
     outbound_queue: Arc<Mutex<Vec<Value>>>,
     webview: Mutex<Option<SendSyncWryWebView>>,
@@ -213,6 +251,7 @@ impl WryWebviewBackend {
             local_resource_roots: Vec::new(),
             bounds: Rect::from_xywh(0.0, 0.0, 200.0, 200.0),
             visible: true,
+            focused: false,
             pending_inbound: Vec::new(),
             outbound_queue: Arc::new(Mutex::new(Vec::new())),
             webview: Mutex::new(None),
@@ -234,6 +273,22 @@ impl WryWebviewBackend {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    pub fn is_focused(&self) -> bool {
+        self.focused
+    }
+
+    fn apply_bounds(&mut self, bounds: Rect, force: bool) {
+        if bounds.is_finite() && (force || self.bounds != bounds) {
+            self.bounds = bounds;
+            let guard = self.webview.lock();
+            if let Some(wv) = guard.as_ref() {
+                if wv.owner_thread == std::thread::current().id() {
+                    let _ = wv.inner.set_bounds(to_wry_rect(bounds));
+                }
+            }
+        }
     }
 
     pub fn pending_inbound_messages(&self) -> &[Value] {
@@ -353,29 +408,69 @@ impl WebviewBackend for WryWebviewBackend {
     }
 
     fn set_bounds(&mut self, bounds: Rect) {
-        if bounds.is_finite() {
-            self.bounds = bounds;
-            let guard = self.webview.lock();
-            if let Some(wv) = guard.as_ref() {
-                if wv.owner_thread == std::thread::current().id() {
-                    let _ = wv.inner.set_bounds(to_wry_rect(bounds));
-                }
-            }
-        }
+        self.apply_bounds(bounds, false);
+    }
+
+    fn force_sync_bounds(&mut self, bounds: Rect) {
+        self.apply_bounds(bounds, true);
     }
 
     fn set_visible(&mut self, visible: bool) {
-        self.visible = visible;
-        let guard = self.webview.lock();
-        if let Some(wv) = guard.as_ref() {
-            if wv.owner_thread == std::thread::current().id() {
-                let _ = wv.inner.set_visible(visible);
+        if self.visible != visible {
+            self.visible = visible;
+            if !visible {
+                self.focused = false;
+            }
+            let guard = self.webview.lock();
+            if let Some(wv) = guard.as_ref() {
+                if wv.owner_thread == std::thread::current().id() {
+                    let _ = wv.inner.set_visible(visible);
+                    if !visible {
+                        let _ = wv.inner.focus_parent();
+                    }
+                }
             }
         }
     }
 
     fn current_html(&self) -> &str {
         &self.html
+    }
+
+    fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    fn focus(&mut self) -> Result<(), String> {
+        if !self.visible || self.focused {
+            return Ok(());
+        }
+        self.focused = true;
+        let guard = self.webview.lock();
+        if let Some(wv) = guard.as_ref() {
+            if wv.owner_thread == std::thread::current().id() {
+                wv.inner
+                    .focus()
+                    .map_err(|e| format!("Failed to focus wry WebView: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn focus_parent(&mut self) -> Result<(), String> {
+        if !self.focused {
+            return Ok(());
+        }
+        self.focused = false;
+        let guard = self.webview.lock();
+        if let Some(wv) = guard.as_ref() {
+            if wv.owner_thread == std::thread::current().id() {
+                wv.inner
+                    .focus_parent()
+                    .map_err(|e| format!("Failed to focus wry WebView parent: {e}"))?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -475,10 +570,12 @@ impl WebviewEditorView {
     where
         W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle,
     {
+        let was_visible = self.backend.is_visible();
         let mut wry_backend = WryWebviewBackend::with_options(self.options.enable_scripts)
             .with_local_resource_roots(self.options.local_resource_roots.clone());
         let prepared = Self::sanitize_html(&self.html, self.options.enable_scripts);
         wry_backend.load_html(&prepared);
+        wry_backend.set_visible(was_visible);
         if let Some(bounds) = *self.last_bounds.read() {
             wry_backend.set_bounds(bounds);
         }
@@ -546,8 +643,30 @@ impl WebviewEditorView {
         }
     }
 
+    pub fn force_sync_backend_bounds(&mut self, bounds: Rect) {
+        if bounds.is_finite() {
+            *self.last_bounds.write() = Some(bounds);
+            self.backend.force_sync_bounds(bounds);
+        }
+    }
+
     pub fn set_visible(&mut self, visible: bool) {
         self.backend.set_visible(visible);
+        if !visible {
+            let _ = self.backend.focus_parent();
+        }
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.backend.is_visible()
+    }
+
+    pub fn set_focused(&mut self, focused: bool) {
+        if focused {
+            let _ = self.backend.focus();
+        } else {
+            let _ = self.backend.focus_parent();
+        }
     }
 
     /// Robust pure-Rust HTML tag scanner converting tags into renderable nodes.

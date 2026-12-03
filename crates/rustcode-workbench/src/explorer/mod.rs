@@ -7,8 +7,9 @@ use rustcode_ext_host::provider::{TreeItem, TreeItemCheckbox, TreeItemCollapsibl
 use rustcode_ext_host::TreeViewOptionsMeta;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
-    InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
+    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene, View,
+    WorkbenchThemeStyles,
 };
 use rustcode_protocols::git::{format_relative_time_now, CommitInfo};
 use rustcode_platform::Localizer;
@@ -1185,6 +1186,26 @@ impl FileExplorerView {
             return self.model.roots.first().map(|r| r.path.clone());
         }
         None
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let font = self.last_font.read().clone();
+        let layout = self.compute_layout(bounds, &font);
+        if layout.inline_input_rect.is_some_and(|r| r.contains(pos)) {
+            return CursorShape::Text;
+        }
+        if layout.new_file_rect.contains(pos)
+            || layout.new_folder_rect.contains(pos)
+            || layout.confirm_delete_btn_rect.is_some_and(|r| r.contains(pos))
+            || layout.confirm_cancel_btn_rect.is_some_and(|r| r.contains(pos))
+            || layout.file_rows.iter().any(|(_, r)| r.contains(pos))
+        {
+            return CursorShape::Pointer;
+        }
+        CursorShape::Default
     }
 
     fn compute_layout(&self, bounds: Rect, font: &FontMetrics) -> ExplorerLayout {

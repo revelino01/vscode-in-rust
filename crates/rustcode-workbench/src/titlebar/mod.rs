@@ -5,8 +5,8 @@
 //! active title readout, and window controls (`Minimize`, `Maximize`, `Close`).
 
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton,
+    Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 
@@ -24,6 +24,24 @@ pub struct TopLevelMenu {
     pub items: Vec<MenuBarEntry>,
 }
 
+/// Parsed value of the `window.titleBarStyle` setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TitleBarStyle {
+    #[default]
+    Custom,
+    Native,
+}
+
+impl TitleBarStyle {
+    pub fn from_config_str(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("native") {
+            Self::Native
+        } else {
+            Self::Custom
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TitleBarAction {
     ExecuteCommand(String),
@@ -33,6 +51,7 @@ pub enum TitleBarAction {
     MinimizeWindow,
     MaximizeOrRestoreWindow,
     CloseWindow,
+    DragWindow,
 }
 
 #[derive(Debug, Clone)]
@@ -55,6 +74,12 @@ pub struct TitleBarView {
     pub hovered_dropdown_index: Option<usize>,
     pub last_action: Option<TitleBarAction>,
     pub localizer: Localizer,
+    /// Left horizontal inset reserved for macOS traffic lights under transparent full-size-content titlebars.
+    pub traffic_light_inset: f32,
+    /// Whether to render and hit-test custom right-hand Min/Max/Close window buttons.
+    pub show_window_controls: bool,
+    /// Tracks window maximized state for title bar icon display.
+    pub is_maximized: bool,
     last_font: FontMetrics,
 }
 
@@ -66,6 +91,7 @@ impl Default for TitleBarView {
 
 impl TitleBarView {
     pub const HEIGHT: f32 = 32.0;
+    pub const MACOS_TRAFFIC_LIGHT_INSET: f32 = 76.0;
     const DROPDOWN_ROW_H: f32 = 24.0;
     const DROPDOWN_W: f32 = 280.0;
 
@@ -78,8 +104,24 @@ impl TitleBarView {
             hovered_dropdown_index: None,
             last_action: None,
             localizer: Localizer::default(),
+            traffic_light_inset: 0.0,
+            show_window_controls: true,
+            is_maximized: false,
             last_font: FontMetrics::default_monospace(),
         }
+    }
+
+    /// Configures the title bar for macOS `window.titleBarStyle = "custom"` (native traffic lights
+    /// inset on the left, custom Min/Max/Close buttons hidden).
+    pub fn configure_for_macos_custom(&mut self) {
+        self.traffic_light_inset = Self::MACOS_TRAFFIC_LIGHT_INSET;
+        self.show_window_controls = false;
+    }
+
+    /// Restores standard Windows/Linux custom chrome layout (no traffic light inset, custom Min/Max/Close visible).
+    pub fn configure_for_standard_custom(&mut self) {
+        self.traffic_light_inset = 0.0;
+        self.show_window_controls = true;
     }
 
     pub fn localized_menu_label(&self, menu: &TopLevelMenu) -> String {
@@ -153,6 +195,15 @@ impl TitleBarView {
                     entry("Zoom Out", "workbench.action.zoomOut", "Ctrl+-"),
                     entry("Reset Zoom", "workbench.action.zoomReset", "Ctrl+0"),
                     entry("Toggle Menu Bar", "workbench.action.toggleMenuBar", ""),
+                    entry(
+                        "Full Screen",
+                        "workbench.action.toggleFullScreen",
+                        if cfg!(target_os = "macos") {
+                            "Ctrl+Cmd+F"
+                        } else {
+                            "F11"
+                        },
+                    ),
                 ],
             },
             TopLevelMenu {
@@ -221,10 +272,12 @@ impl TitleBarView {
         };
 
         let mut menu_rects = Vec::with_capacity(self.menus.len());
-        let mut x = bar_rect.min_x() + 10.0;
+        let left_inset = self.traffic_light_inset.max(0.0);
+        let mut x = bar_rect.min_x() + 10.0 + left_inset;
         let btn_w = 28.0;
-        let right_controls_w = btn_w * 6.0 + 14.0;
-        let menu_limit_x = (bar_rect.max_x() - right_controls_w).max(bar_rect.min_x());
+        let control_count = if self.show_window_controls { 6.0 } else { 3.0 };
+        let right_controls_w = btn_w * control_count + 14.0;
+        let menu_limit_x = (bar_rect.max_x() - right_controls_w).max(bar_rect.min_x() + left_inset);
 
         for menu in &self.menus {
             let label = self.localized_menu_label(menu);
@@ -247,10 +300,15 @@ impl TitleBarView {
                 bar_rect.height(),
             )
         };
-        let close_rect = make_right_btn(&mut rx);
-        let maximize_rect = make_right_btn(&mut rx);
-        let minimize_rect = make_right_btn(&mut rx);
-        rx -= 8.0;
+        let (close_rect, maximize_rect, minimize_rect) = if self.show_window_controls {
+            let c = make_right_btn(&mut rx);
+            let m = make_right_btn(&mut rx);
+            let n = make_right_btn(&mut rx);
+            rx -= 8.0;
+            (c, m, n)
+        } else {
+            (Rect::zero(), Rect::zero(), Rect::zero())
+        };
         let toggle_secondary_rect = make_right_btn(&mut rx);
         let toggle_panel_rect = make_right_btn(&mut rx);
         let toggle_primary_rect = make_right_btn(&mut rx);
@@ -312,7 +370,7 @@ impl TitleBarView {
         );
 
         let text_y = layout.bar_rect.min_y() + ((layout.bar_rect.height() - font.line_height) * 0.5).max(0.0);
-        let mut menus_end_x = layout.bar_rect.min_x() + 10.0;
+        let mut menus_end_x = layout.bar_rect.min_x() + 10.0 + self.traffic_light_inset.max(0.0);
 
         for (idx, (menu, rect)) in self.menus.iter().zip(layout.menu_rects.iter()).enumerate() {
             if !rect.is_finite_positive() {
@@ -354,12 +412,13 @@ impl TitleBarView {
             );
         }
 
+        let maximize_label = if self.is_maximized { "[=]" } else { "[]" };
         for (btn_rect, label, fg) in [
             (layout.toggle_primary_rect, "[L]", theme.sidebar_fg),
             (layout.toggle_panel_rect, "[P]", theme.sidebar_fg),
             (layout.toggle_secondary_rect, "[R]", theme.sidebar_fg),
             (layout.minimize_rect, "_", theme.sidebar_fg),
-            (layout.maximize_rect, "[]", theme.sidebar_fg),
+            (layout.maximize_rect, maximize_label, theme.sidebar_fg),
             (layout.close_rect, "X", theme.sidebar_fg),
         ] {
             if !btn_rect.is_finite_positive() {
@@ -589,7 +648,7 @@ impl TitleBarView {
                 self.hovered_menu_index = layout
                     .menu_rects
                     .iter()
-                    .position(|r| r.contains(mm.position));
+                    .position(|r| r.is_finite_positive() && r.contains(mm.position));
                 EventResult::Consumed
             }
             InputEvent::MouseDown(mouse) if mouse.button == MouseButton::Left => {
@@ -597,7 +656,7 @@ impl TitleBarView {
                     return EventResult::Ignored;
                 }
                 for (idx, r) in layout.menu_rects.iter().enumerate() {
-                    if r.contains(mouse.position) {
+                    if r.is_finite_positive() && r.contains(mouse.position) {
                         if self.open_menu_index == Some(idx) {
                             self.close_dropdown();
                         } else {
@@ -607,34 +666,94 @@ impl TitleBarView {
                         return EventResult::Consumed;
                     }
                 }
-                if layout.toggle_primary_rect.contains(mouse.position) {
+                if layout.toggle_primary_rect.is_finite_positive()
+                    && layout.toggle_primary_rect.contains(mouse.position)
+                {
                     self.last_action = Some(TitleBarAction::TogglePrimarySidebar);
                     return EventResult::Consumed;
                 }
-                if layout.toggle_panel_rect.contains(mouse.position) {
+                if layout.toggle_panel_rect.is_finite_positive()
+                    && layout.toggle_panel_rect.contains(mouse.position)
+                {
                     self.last_action = Some(TitleBarAction::TogglePanel);
                     return EventResult::Consumed;
                 }
-                if layout.toggle_secondary_rect.contains(mouse.position) {
+                if layout.toggle_secondary_rect.is_finite_positive()
+                    && layout.toggle_secondary_rect.contains(mouse.position)
+                {
                     self.last_action = Some(TitleBarAction::ToggleSecondarySidebar);
                     return EventResult::Consumed;
                 }
-                if layout.minimize_rect.contains(mouse.position) {
+                if layout.minimize_rect.is_finite_positive()
+                    && layout.minimize_rect.contains(mouse.position)
+                {
                     self.last_action = Some(TitleBarAction::MinimizeWindow);
                     return EventResult::Consumed;
                 }
-                if layout.maximize_rect.contains(mouse.position) {
+                if layout.maximize_rect.is_finite_positive()
+                    && layout.maximize_rect.contains(mouse.position)
+                {
                     self.last_action = Some(TitleBarAction::MaximizeOrRestoreWindow);
                     return EventResult::Consumed;
                 }
-                if layout.close_rect.contains(mouse.position) {
+                if layout.close_rect.is_finite_positive()
+                    && layout.close_rect.contains(mouse.position)
+                {
                     self.last_action = Some(TitleBarAction::CloseWindow);
                     return EventResult::Consumed;
+                }
+                if mouse.is_double_click() {
+                    self.last_action = Some(TitleBarAction::MaximizeOrRestoreWindow);
+                } else {
+                    self.last_action = Some(TitleBarAction::DragWindow);
                 }
                 EventResult::Consumed
             }
             _ => EventResult::Ignored,
         }
+    }
+
+    /// Returns the appropriate mouse cursor shape for `pos` over the title bar or its open dropdown.
+    pub fn cursor_shape_at(
+        &self,
+        pos: Point,
+        bar_bounds: Rect,
+        window_bounds: Rect,
+    ) -> CursorShape {
+        if !pos.x.is_finite() || !pos.y.is_finite() {
+            return CursorShape::Default;
+        }
+        if let Some(menu_idx) = self.open_menu_index {
+            if let Some(dd_rect) = self.dropdown_rect(bar_bounds, window_bounds, menu_idx, &self.last_font) {
+                if dd_rect.contains(pos) {
+                    return CursorShape::Pointer;
+                }
+            }
+        }
+        if !bar_bounds.is_finite_positive() || !bar_bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let layout = self.compute_layout(bar_bounds, &self.last_font);
+        if layout
+            .menu_rects
+            .iter()
+            .any(|r| r.is_finite_positive() && r.contains(pos))
+        {
+            return CursorShape::Pointer;
+        }
+        for rect in [
+            layout.toggle_primary_rect,
+            layout.toggle_panel_rect,
+            layout.toggle_secondary_rect,
+            layout.minimize_rect,
+            layout.maximize_rect,
+            layout.close_rect,
+        ] {
+            if rect.is_finite_positive() && rect.contains(pos) {
+                return CursorShape::Pointer;
+            }
+        }
+        CursorShape::Default
     }
 }
 
@@ -744,5 +863,33 @@ mod tests {
             win_bounds,
         );
         assert_eq!(tb.take_action(), Some(TitleBarAction::CloseWindow));
+
+        // Empty bar drag & double-click maximize
+        let drag_pt = Point::new(700.0, 16.0);
+        assert_eq!(tb.cursor_shape_at(drag_pt, bar_bounds, win_bounds), CursorShape::Default);
+        assert_eq!(
+            tb.cursor_shape_at(close_center, bar_bounds, win_bounds),
+            CursorShape::Pointer
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(drag_pt, MouseButton::Left)),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.take_action(), Some(TitleBarAction::DragWindow));
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(drag_pt, MouseButton::Left).with_click_count(2)),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.take_action(), Some(TitleBarAction::MaximizeOrRestoreWindow));
+
+        // macOS custom configuration insets menus for traffic lights and hides right min/max/close buttons
+        tb.configure_for_macos_custom();
+        let mac_layout = tb.compute_layout(bar_bounds, &font);
+        assert!(mac_layout.menu_rects[0].min_x() >= TitleBarView::MACOS_TRAFFIC_LIGHT_INSET);
+        assert!(!mac_layout.close_rect.is_finite_positive());
+        assert!(!mac_layout.maximize_rect.is_finite_positive());
+        assert!(!mac_layout.minimize_rect.is_finite_positive());
     }
 }

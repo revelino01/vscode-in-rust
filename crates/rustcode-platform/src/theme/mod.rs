@@ -342,22 +342,54 @@ impl ThemeService {
         config: &ConfigurationService,
         os_high_contrast: bool,
     ) -> Result<bool, String> {
-        let Some(theme_name) = config.get::<String>("workbench.colorTheme") else {
+        self.sync_with_configuration_and_os_appearance(config, os_high_contrast, None)
+    }
+
+    /// Synchronize active themes with `ConfigurationService`, honoring both
+    /// `window.autoDetectHighContrast` and `window.autoDetectColorScheme`
+    /// (`workbench.preferredDarkColorTheme` / `workbench.preferredLightColorTheme`).
+    pub fn sync_with_configuration_and_os_appearance(
+        &mut self,
+        config: &ConfigurationService,
+        os_high_contrast: bool,
+        os_is_dark: Option<bool>,
+    ) -> Result<bool, String> {
+        let Some(configured_theme) = config.get::<String>("workbench.colorTheme") else {
             return Ok(false);
         };
+        let auto_color_scheme = config
+            .get::<bool>("window.autoDetectColorScheme")
+            .unwrap_or(false);
         let auto_hc = config
             .get::<bool>("window.autoDetectHighContrast")
             .unwrap_or(true);
+
+        let base_theme_name = if auto_color_scheme {
+            match os_is_dark {
+                Some(true) => config
+                    .get::<String>("workbench.preferredDarkColorTheme")
+                    .filter(|name| self.get_theme(name).is_some())
+                    .unwrap_or_else(|| configured_theme.clone()),
+                Some(false) => config
+                    .get::<String>("workbench.preferredLightColorTheme")
+                    .filter(|name| self.get_theme(name).is_some())
+                    .unwrap_or_else(|| configured_theme.clone()),
+                None => configured_theme.clone(),
+            }
+        } else {
+            configured_theme.clone()
+        };
+
         if auto_hc && os_high_contrast {
             let base_kind = self
-                .get_theme(&theme_name)
+                .get_theme(&base_theme_name)
                 .map(|t| t.kind)
                 .unwrap_or(self.current_theme.kind);
             if !base_kind.is_high_contrast() {
                 self.previous_non_hc_theme = Some(
-                    self.get_theme(&theme_name)
+                    self.get_theme(&base_theme_name)
                         .map(|t| t.name.clone())
-                        .unwrap_or_else(|| theme_name.clone()),
+                        .unwrap_or_else(|| base_theme_name.clone()),
                 );
                 let preferred = if base_kind.is_light() {
                     config
@@ -369,18 +401,18 @@ impl ThemeService {
                         .unwrap_or_else(|| "Default High Contrast".to_string())
                 };
                 if self.set_theme_by_name(&preferred).is_err() {
-                    self.set_theme_by_name(&theme_name)?;
+                    self.set_theme_by_name(&base_theme_name)?;
                 }
             } else {
-                self.set_theme_by_name(&theme_name)?;
+                self.set_theme_by_name(&base_theme_name)?;
             }
         } else {
-            if let Some(t) = self.get_theme(&theme_name) {
+            if let Some(t) = self.get_theme(&base_theme_name) {
                 if !t.kind.is_high_contrast() {
                     self.previous_non_hc_theme = Some(t.name.clone());
                 }
             }
-            self.set_theme_by_name(&theme_name)?;
+            self.set_theme_by_name(&base_theme_name)?;
         }
         if let Some(icon_theme) = config.get::<String>("workbench.iconTheme") {
             let norm = normalize_theme_key(&icon_theme);
@@ -1055,5 +1087,37 @@ mod tests {
         let back = themes.toggle_high_contrast(&cfg).unwrap();
         assert_eq!(themes.current().kind, ThemeKind::Light);
         assert!(back.contains("Light"));
+    }
+
+    #[test]
+    fn test_auto_detect_color_scheme_switches_dark_and_light() {
+        let cfg = ConfigurationService::new();
+        let mut themes = ThemeService::new();
+
+        // Disabled by default: OS light preference does not override Default Dark+.
+        themes
+            .sync_with_configuration_and_os_appearance(&cfg, false, Some(false))
+            .unwrap();
+        assert_eq!(themes.current().name, "Default Dark+");
+
+        // Enable autoDetectColorScheme: OS light -> preferredLightColorTheme.
+        cfg.update(
+            "window.autoDetectColorScheme",
+            json!(true),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+        themes
+            .sync_with_configuration_and_os_appearance(&cfg, false, Some(false))
+            .unwrap();
+        assert_eq!(themes.current().name, "Default Light+");
+        assert_eq!(themes.current().kind, ThemeKind::Light);
+
+        // OS dark -> preferredDarkColorTheme.
+        themes
+            .sync_with_configuration_and_os_appearance(&cfg, false, Some(true))
+            .unwrap();
+        assert_eq!(themes.current().name, "Default Dark+");
+        assert_eq!(themes.current().kind, ThemeKind::Dark);
     }
 }

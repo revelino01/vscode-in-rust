@@ -9,9 +9,9 @@ use rustcode_ext_host::manifest::CustomEditorContribution;
 use rustcode_ext_host::webview::{ExtHostWebviewManager, WebviewOptions};
 use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, truncate_label_to_width, Edges, EventResult,
-    FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
-    WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, truncate_label_to_width, CursorShape, Edges,
+    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ThemeService;
 use rustcode_protocols::lsp::{DocumentChange, WorkspaceEdit};
@@ -1033,6 +1033,76 @@ impl EditorAreaView {
             .any(|(_, rect)| rect.contains(pos) && pos.y < rect.min_y() + 35.0)
     }
 
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() {
+            return CursorShape::Default;
+        }
+        if self.active_tab_drag.as_ref().is_some_and(|d| d.active) {
+            return CursorShape::Grab;
+        }
+        let sashes = self.model.compute_sashes(bounds);
+        if let Some((path, _)) = &self.active_sash_drag {
+            if let Some(sash) = sashes.iter().find(|s| &s.split_path == path) {
+                return match sash.direction {
+                    SplitDirection::Horizontal => CursorShape::ColResize,
+                    SplitDirection::Vertical => CursorShape::RowResize,
+                };
+            }
+        }
+        for sash in &sashes {
+            if sash.rect.contains(pos) {
+                return match sash.direction {
+                    SplitDirection::Horizontal => CursorShape::ColResize,
+                    SplitDirection::Vertical => CursorShape::RowResize,
+                };
+            }
+        }
+        if !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let font = self.last_ui_font.read().clone();
+        for (group_id, group_rect) in self.model.compute_group_rects(bounds) {
+            if !group_rect.contains(pos) {
+                continue;
+            }
+            if pos.y < group_rect.min_y() + 35.0 {
+                let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
+                if tab_rects.iter().any(|(_, r, _)| r.contains(pos)) {
+                    return CursorShape::Pointer;
+                }
+                return CursorShape::Default;
+            }
+            if self
+                .breadcrumbs_rect_for_group(group_id, group_rect)
+                .is_some_and(|r| r.contains(pos))
+            {
+                return CursorShape::Pointer;
+            }
+            let content_rect = self.content_rect_for_group(group_id, group_rect);
+            if content_rect.contains(pos) {
+                if let Some(tab) = self
+                    .model
+                    .group_by_id(group_id)
+                    .and_then(|g| g.active_tab())
+                {
+                    if self.diff_editors.contains_key(&tab.uri)
+                        || self.merge_editors.contains_key(&tab.uri)
+                    {
+                        return CursorShape::Text;
+                    }
+                    if let Some(sv) = self.settings_views.get(&tab.uri) {
+                        return sv.cursor_shape_at(pos, content_rect);
+                    }
+                    if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
+                        return editor.cursor_shape_at_point(pos, content_rect);
+                    }
+                }
+            }
+            return CursorShape::Default;
+        }
+        CursorShape::Default
+    }
+
     pub fn move_tab_to_group(
         &mut self,
         from_group: usize,
@@ -1309,6 +1379,92 @@ impl EditorAreaView {
 
     pub fn content_rect(&self, bounds: Rect) -> Rect {
         self.content_rect_for_group(self.model.active_group_id(), bounds)
+    }
+
+    /// Synchronizes visibility, bounds, and OS focus of all editor-area WebViews against
+    /// active group tabs, drag state, and modal overlays. Returns `true` if any webview took focus.
+    pub fn sync_webview_presentation(
+        &mut self,
+        editor_bounds: Rect,
+        allow_visible: bool,
+        allow_focus: bool,
+        force_bounds: bool,
+    ) -> bool {
+        let group_rects = if editor_bounds.is_finite_positive() {
+            self.model.compute_group_rects(editor_bounds)
+        } else {
+            Vec::new()
+        };
+        let active_gid = self.model.active_group_id();
+        let mut visible_primary: HashMap<String, (Rect, bool)> = HashMap::new();
+        let mut visible_split: HashMap<(usize, String), (Rect, bool)> = HashMap::new();
+
+        if allow_visible && !self.active_tab_drag.as_ref().is_some_and(|d| d.active) {
+            for (gid, grect) in group_rects {
+                let Some(uri) = self
+                    .model
+                    .group_by_id(gid)
+                    .and_then(|g| g.active_tab())
+                    .map(|t| t.uri.clone())
+                else {
+                    continue;
+                };
+                if self.webview_for_group(gid, &uri).is_none() {
+                    continue;
+                }
+                let content_rect = self.content_rect_for_group(gid, grect);
+                if !content_rect.is_finite_positive() {
+                    continue;
+                }
+                let should_focus = allow_focus && gid == active_gid;
+                let is_primary = self.primary_webview_group.get(&uri).map_or(
+                    !self.split_webviews.contains_key(&(gid, uri.clone())),
+                    |&pg| pg == gid,
+                );
+                if is_primary {
+                    visible_primary.insert(uri, (content_rect, should_focus));
+                } else {
+                    visible_split.insert((gid, uri), (content_rect, should_focus));
+                }
+            }
+        }
+
+        let mut any_focused_webview = false;
+        for (uri, wv) in &mut self.webviews {
+            if let Some(&(rect, should_focus)) = visible_primary.get(uri) {
+                if force_bounds {
+                    wv.force_sync_backend_bounds(rect);
+                } else {
+                    wv.sync_backend_bounds(rect);
+                }
+                wv.set_visible(true);
+                wv.set_focused(should_focus);
+                if should_focus {
+                    any_focused_webview = true;
+                }
+            } else {
+                wv.set_focused(false);
+                wv.set_visible(false);
+            }
+        }
+        for (key, wv) in &mut self.split_webviews {
+            if let Some(&(rect, should_focus)) = visible_split.get(key) {
+                if force_bounds {
+                    wv.force_sync_backend_bounds(rect);
+                } else {
+                    wv.sync_backend_bounds(rect);
+                }
+                wv.set_visible(true);
+                wv.set_focused(should_focus);
+                if should_focus {
+                    any_focused_webview = true;
+                }
+            } else {
+                wv.set_focused(false);
+                wv.set_visible(false);
+            }
+        }
+        any_focused_webview
     }
 
     pub fn set_minimap_enabled(&mut self, enabled: bool) {

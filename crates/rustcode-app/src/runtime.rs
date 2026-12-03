@@ -763,6 +763,12 @@ fn apply_paths_and_goto(
         }
     }
 
+    let restore_mode = window
+        .config
+        .get::<String>("window.restoreWindows")
+        .map(|s| rustcode_platform::WindowRestoreMode::from_config_str(&s))
+        .unwrap_or_default();
+
     if let Some(first_dir) = workspace_dirs.first() {
         if window.view.workspace.folders().is_empty() {
             window.open_workspace(first_dir);
@@ -783,10 +789,19 @@ fn apply_paths_and_goto(
                 .model
                 .sync_from_workspace(&window.view.workspace);
         }
-        if restore_saved && file_paths.is_empty() && goto.is_empty() {
+        if restore_saved
+            && restore_mode.should_restore_workbench_session(true)
+            && file_paths.is_empty()
+            && goto.is_empty()
+        {
             let _ = restore_workbench_state(window, Some(first_dir));
         }
-    } else if restore_saved && file_paths.is_empty() && goto.is_empty() && allow_empty_restore {
+    } else if restore_saved
+        && restore_mode.should_restore_workbench_session(false)
+        && file_paths.is_empty()
+        && goto.is_empty()
+        && allow_empty_restore
+    {
         let _ = restore_workbench_state(window, None);
     }
 

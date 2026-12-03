@@ -5,8 +5,8 @@
 
 use parking_lot::RwLock;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect,
-    Scene, View, WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad,
+    Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use rustcode_protocols::git::{
@@ -108,6 +108,21 @@ impl ScmView {
         self.git_backend = None;
         self.repo = ScmRepository::empty(PathBuf::from("."));
         self.status_message = None;
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        for (rect, target) in self.click_targets.read().iter().rev() {
+            if rect.contains(pos) {
+                return match target {
+                    ScmClickTarget::CommitInput => CursorShape::Text,
+                    _ => CursorShape::Pointer,
+                };
+            }
+        }
+        CursorShape::Default
     }
 
     pub fn open_workspace_git(&mut self, workspace_root: &Path) -> Result<bool, GitError> {

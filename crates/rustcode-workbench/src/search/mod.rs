@@ -12,8 +12,8 @@ pub use symbols::{search_document_symbols, search_workspace_symbols};
 
 use crate::workspace::WorkspaceFolder;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Scene, View,
-    WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad,
+    Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use std::collections::HashSet;
@@ -158,6 +158,39 @@ impl SearchView {
         }
 
         rows
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let cur_y = bounds.min_y() + 28.0;
+        let input_h = 26.0;
+        let pad_x = 8.0;
+        let input_w = (bounds.width() - pad_x * 2.0).max(0.0);
+        let input_rect = Rect::from_xywh(bounds.min_x() + pad_x, cur_y, input_w, input_h);
+        let chip_w = 16.0;
+        let chip_h = 16.0;
+        let chip_y = cur_y + (input_h - chip_h) / 2.0;
+        let regex_rect = Rect::from_xywh(input_rect.max_x() - 4.0 - chip_w, chip_y, chip_w, chip_h);
+        let word_rect = Rect::from_xywh(regex_rect.min_x() - 2.0 - chip_w, chip_y, chip_w, chip_h);
+        let case_rect = Rect::from_xywh(word_rect.min_x() - 2.0 - chip_w, chip_y, chip_w, chip_h);
+
+        if case_rect.contains(pos) || word_rect.contains(pos) || regex_rect.contains(pos) {
+            return CursorShape::Pointer;
+        }
+        if input_rect.contains(pos) {
+            return CursorShape::Text;
+        }
+        let results_start_y = cur_y + input_h + 6.0 + 20.0;
+        if pos.y >= results_start_y {
+            let row_h = 20.0;
+            let row_idx = ((pos.y - results_start_y) / row_h).floor() as usize;
+            if row_idx < self.visible_rows().len() {
+                return CursorShape::Pointer;
+            }
+        }
+        CursorShape::Default
     }
 }
 

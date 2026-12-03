@@ -646,6 +646,11 @@ impl RustCodeContext {
         );
         self.register_queue_command(
             &mut store,
+            "workbench.action.toggleFullScreen",
+            json!({ "toggleFullScreen": true }),
+        );
+        self.register_queue_command(
+            &mut store,
             "workbench.action.closeOtherEditors",
             json!({ "closeOtherEditors": true }),
         );

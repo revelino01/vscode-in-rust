@@ -6,8 +6,8 @@
 use parking_lot::RwLock;
 use rustcode_platform::configuration::{ConfigurationService, ConfigurationTarget};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent, MouseButton, Point,
-    Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent,
+    MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -423,6 +423,68 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             SettingsValueType::String,
             Value::from("Default High Contrast Light"),
         ),
+        SettingsItem::new(
+            "window.titleBarStyle",
+            "Window",
+            "Title Bar Style",
+            "Adjust the appearance of window title bars.",
+            SettingsValueType::Enum(vec!["native".into(), "custom".into()]),
+            Value::from("custom"),
+        ),
+        SettingsItem::new(
+            "window.title",
+            "Window",
+            "Title",
+            "Controls the window title based on the current active editor.",
+            SettingsValueType::String,
+            Value::from("${activeEditorShort}${separator}${rootName}"),
+        ),
+        SettingsItem::new(
+            "window.titleSeparator",
+            "Window",
+            "Title Separator",
+            "Separator used by window.title.",
+            SettingsValueType::String,
+            Value::from(" - "),
+        ),
+        SettingsItem::new(
+            "window.restoreWindows",
+            "Window",
+            "Restore Windows",
+            "Controls how windows are being reopened after starting up.",
+            SettingsValueType::Enum(vec![
+                "preserve".into(),
+                "all".into(),
+                "folders".into(),
+                "one".into(),
+                "none".into(),
+            ]),
+            Value::from("all"),
+        ),
+        SettingsItem::new(
+            "window.autoDetectColorScheme",
+            "Window",
+            "Auto Detect Color Scheme",
+            "If enabled, automatically switches between preferred light and dark color themes based on the OS.",
+            SettingsValueType::Bool,
+            Value::from(false),
+        ),
+        SettingsItem::new(
+            "workbench.preferredDarkColorTheme",
+            "Workbench",
+            "Preferred Dark Color Theme",
+            "Specifies the color theme used when OS dark appearance is active.",
+            SettingsValueType::String,
+            Value::from("Default Dark+"),
+        ),
+        SettingsItem::new(
+            "workbench.preferredLightColorTheme",
+            "Workbench",
+            "Preferred Light Color Theme",
+            "Specifies the color theme used when OS light appearance is active.",
+            SettingsValueType::String,
+            Value::from("Default Light+"),
+        ),
     ]
 }
 
@@ -787,6 +849,30 @@ impl SettingsUiView {
                 }
             }
         }
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !self.state.is_open || !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        for target in self.hit_targets.read().iter() {
+            match target {
+                SettingsHitTarget::SearchBar(r) | SettingsHitTarget::TextInput { rect: r, .. } => {
+                    if r.contains(pos) {
+                        return CursorShape::Text;
+                    }
+                }
+                SettingsHitTarget::Category { rect: r, .. }
+                | SettingsHitTarget::ToggleBool { rect: r, .. }
+                | SettingsHitTarget::EnumOption { rect: r, .. }
+                | SettingsHitTarget::ResetButton { rect: r, .. } => {
+                    if r.contains(pos) {
+                        return CursorShape::Pointer;
+                    }
+                }
+            }
+        }
+        CursorShape::Default
     }
 
     /// Produce a flat list of display lines suitable for diagnostics/text inspection.

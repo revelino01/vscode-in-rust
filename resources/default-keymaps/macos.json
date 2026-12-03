@@ -227,5 +227,9 @@
   {
     "key": "cmd+k cmd+w",
     "command": "workbench.action.closeAllEditors"
+  },
+  {
+    "key": "ctrl+cmd+f",
+    "command": "workbench.action.toggleFullScreen"
   }
 ]

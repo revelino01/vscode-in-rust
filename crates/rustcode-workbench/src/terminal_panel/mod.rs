@@ -3,8 +3,8 @@
 use parking_lot::RwLock;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
-    ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, View,
+    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
+    GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, View,
     WorkbenchThemeStyles,
 };
 use rustcode_terminal::{TerminalGridSnapshot, TerminalManager};
@@ -66,6 +66,7 @@ pub struct TerminalPanelView {
     pub scroll_offsets: HashMap<String, f32>,
     pub auto_scroll: HashMap<String, bool>,
     pub is_focused: bool,
+    pub cursor_blink_visible: bool,
     pub default_cwd: Option<PathBuf>,
     pub default_shell: Option<String>,
     pub last_action: Option<TerminalAction>,
@@ -97,6 +98,7 @@ impl TerminalPanelView {
             scroll_offsets: HashMap::new(),
             auto_scroll: HashMap::new(),
             is_focused: true,
+            cursor_blink_visible: true,
             default_cwd: None,
             default_shell: None,
             last_action: None,
@@ -107,6 +109,25 @@ impl TerminalPanelView {
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
             last_layout_bounds: RwLock::new(None),
+        }
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        for (rect, target) in self.click_targets.read().iter().rev() {
+            if rect.contains(pos) {
+                return match target {
+                    TerminalClickTarget::FocusPane(_) => CursorShape::Text,
+                    _ => CursorShape::Pointer,
+                };
+            }
+        }
+        if pos.y >= bounds.min_y() + 28.0 {
+            CursorShape::Text
+        } else {
+            CursorShape::Default
         }
     }
 
@@ -993,7 +1014,7 @@ impl TerminalPanelView {
                     render_grid_snapshot(
                         &snapshot,
                         *pane_rect,
-                        is_active_pane && self.is_focused && !term.exited,
+                        is_active_pane && self.is_focused && self.cursor_blink_visible && !term.exited,
                         theme,
                         font,
                         scene,
@@ -1081,7 +1102,7 @@ impl TerminalPanelView {
                                     .with_font_metrics(font),
                                 );
                             }
-                            if is_active_pane && self.is_focused {
+                            if is_active_pane && self.is_focused && self.cursor_blink_visible {
                                 let cursor_x = pane_rect.min_x()
                                     + pad_x
                                     + prompt_w
@@ -1134,6 +1155,7 @@ impl View for TerminalPanelView {
                 let targets = self.build_click_targets(&layout);
                 *self.click_targets.write() = targets.clone();
                 *self.last_layout_bounds.write() = Some(bounds);
+                self.cursor_blink_visible = true;
 
                 for (rect, target) in targets.into_iter().rev() {
                     if rect.contains(mouse.position) {
@@ -1271,6 +1293,7 @@ impl View for TerminalPanelView {
                 if !self.is_focused {
                     return EventResult::Ignored;
                 }
+                self.cursor_blink_visible = true;
                 let Some(term) = self.manager.active_terminal_mut() else {
                     return EventResult::Ignored;
                 };

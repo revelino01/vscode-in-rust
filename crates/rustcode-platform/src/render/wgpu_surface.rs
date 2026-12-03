@@ -11,7 +11,10 @@ use crate::render::geometry::Size;
 #[cfg(feature = "desktop")]
 use crate::render::surface::RenderSurface;
 #[cfg(feature = "desktop")]
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 
 /// Default glyph atlas texture dimension (width & height in texels).
 pub const DEFAULT_ATLAS_SIZE: u32 = 1024;
@@ -1130,16 +1133,28 @@ mod desktop_impl {
         power_preference: wgpu::PowerPreference,
         compatible_surface: Option<&wgpu::Surface<'_>>,
     ) -> Result<wgpu::Adapter, String> {
+        request_adapter_with_options(instance, power_preference, compatible_surface, false)
+    }
+
+    fn request_adapter_with_options(
+        instance: &wgpu::Instance,
+        power_preference: wgpu::PowerPreference,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+        force_software: bool,
+    ) -> Result<wgpu::Adapter, String> {
         let mut options = wgpu::RequestAdapterOptions {
             power_preference,
             compatible_surface,
-            force_fallback_adapter: false,
+            force_fallback_adapter: force_software,
         };
         if let Ok(adapter) = block_on(instance.request_adapter(&options)) {
             return Ok(adapter);
         }
-        options.force_fallback_adapter = true;
-        block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())
+        if !force_software {
+            options.force_fallback_adapter = true;
+            return block_on(instance.request_adapter(&options)).map_err(|e| e.to_string());
+        }
+        Err("Failed to request fallback software wgpu adapter".to_string())
     }
 
     /// Inspectable shaped glyph metadata produced by `TextShaper`.
@@ -1386,6 +1401,9 @@ mod desktop_impl {
         atlas_allocator: GlyphAtlasAllocator,
         shaper: TextShaper,
         last_stats: RenderFrameStats,
+        device_lost: Arc<AtomicBool>,
+        needs_recreate: bool,
+        consecutive_surface_errors: u32,
     }
 
     impl WgpuRenderSurface {
@@ -1404,6 +1422,23 @@ mod desktop_impl {
                 .create_surface(window)
                 .map_err(|e| format!("Failed to create wgpu surface: {e}"))?;
             Self::init_with_surface(instance, surface, width, height, scale_factor)
+        }
+
+        /// Create a `WgpuRenderSurface` using a forced software fallback adapter (WARP / llvmpipe).
+        pub fn new_for_window_software<W>(
+            window: Arc<W>,
+            width: u32,
+            height: u32,
+            scale_factor: f32,
+        ) -> Result<Self, String>
+        where
+            W: HasWindowHandle + HasDisplayHandle + Send + Sync + 'static,
+        {
+            let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+            let surface = instance
+                .create_surface(window)
+                .map_err(|e| format!("Failed to create wgpu surface: {e}"))?;
+            Self::init_with_surface_options(instance, surface, width, height, scale_factor, true)
         }
 
         /// Create a `WgpuRenderSurface` from a borrowed window reference.
@@ -1474,10 +1509,22 @@ mod desktop_impl {
             height: u32,
             scale_factor: f32,
         ) -> Result<Self, String> {
-            let adapter = request_adapter_with_fallback(
+            Self::init_with_surface_options(instance, surface, width, height, scale_factor, false)
+        }
+
+        fn init_with_surface_options(
+            instance: wgpu::Instance,
+            surface: wgpu::Surface<'static>,
+            width: u32,
+            height: u32,
+            scale_factor: f32,
+            force_software: bool,
+        ) -> Result<Self, String> {
+            let adapter = request_adapter_with_options(
                 &instance,
                 wgpu::PowerPreference::HighPerformance,
                 Some(&surface),
+                force_software,
             )
             .map_err(|e| format!("No compatible GPU adapter found for window surface: {e}"))?;
 
@@ -1641,6 +1688,14 @@ mod desktop_impl {
             let glyph_pipeline =
                 Self::create_glyph_pipeline(&device, format, &globals_bgl, &atlas_bgl);
 
+            let device_lost = Arc::new(AtomicBool::new(false));
+            {
+                let lost_flag = Arc::clone(&device_lost);
+                device.set_device_lost_callback(move |_reason, _message| {
+                    lost_flag.store(true, Ordering::SeqCst);
+                });
+            }
+
             Ok(Self {
                 _instance: instance,
                 device,
@@ -1660,6 +1715,9 @@ mod desktop_impl {
                 atlas_allocator: GlyphAtlasAllocator::new(atlas_size, atlas_size),
                 shaper: TextShaper::new(),
                 last_stats: RenderFrameStats::default(),
+                device_lost,
+                needs_recreate: false,
+                consecutive_surface_errors: 0,
             })
         }
 
@@ -1932,6 +1990,18 @@ mod desktop_impl {
                 self.atlas_allocator.miss_count(),
                 self.atlas_allocator.reset_count(),
             )
+        }
+
+        /// Returns `true` when the underlying GPU device and swapchain surface are healthy.
+        pub fn is_healthy(&self) -> bool {
+            !self.needs_recreate && !self.device_lost.load(Ordering::Acquire)
+        }
+
+        /// Returns whether the surface/device has been lost and clears the latched flag.
+        pub fn take_needs_recreate(&mut self) -> bool {
+            let lost = self.needs_recreate || self.device_lost.load(Ordering::Acquire);
+            self.needs_recreate = false;
+            lost
         }
 
         /// Resize the surface safely, guarding `0x0` minimized dimensions so `wgpu::SurfaceConfiguration` never panics.
@@ -2207,6 +2277,10 @@ mod desktop_impl {
             if self.is_minimized || self.physical_width == 0 || self.physical_height == 0 {
                 return;
             }
+            if self.device_lost.load(Ordering::Acquire) {
+                self.needs_recreate = true;
+                return;
+            }
 
             let globals = GlobalsUniform {
                 viewport: [
@@ -2286,12 +2360,50 @@ mod desktop_impl {
             let surface_frame = match &self.target {
                 RenderTarget::WindowSurface { surface, config } => {
                     match surface.get_current_texture() {
-                        Ok(frame) => Some(frame),
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                        Ok(frame) => {
+                            self.consecutive_surface_errors = 0;
+                            Some(frame)
+                        }
+                        Err(wgpu::SurfaceError::Outdated) => {
                             surface.configure(&self.device, config);
+                            match surface.get_current_texture() {
+                                Ok(frame) => {
+                                    self.consecutive_surface_errors = 0;
+                                    Some(frame)
+                                }
+                                Err(_) => {
+                                    self.consecutive_surface_errors += 1;
+                                    if self.consecutive_surface_errors >= 2 {
+                                        self.needs_recreate = true;
+                                    }
+                                    return;
+                                }
+                            }
+                        }
+                        Err(wgpu::SurfaceError::Lost) => {
+                            surface.configure(&self.device, config);
+                            match surface.get_current_texture() {
+                                Ok(frame) => {
+                                    self.consecutive_surface_errors = 0;
+                                    Some(frame)
+                                }
+                                Err(_) => {
+                                    self.needs_recreate = true;
+                                    return;
+                                }
+                            }
+                        }
+                        Err(wgpu::SurfaceError::Timeout) => {
+                            self.consecutive_surface_errors += 1;
+                            if self.consecutive_surface_errors >= 3 {
+                                self.needs_recreate = true;
+                            }
                             return;
                         }
-                        Err(_) => return,
+                        Err(wgpu::SurfaceError::OutOfMemory | wgpu::SurfaceError::Other) => {
+                            self.needs_recreate = true;
+                            return;
+                        }
                     }
                 }
                 RenderTarget::Offscreen { .. } => None,
@@ -2368,8 +2480,15 @@ mod desktop_impl {
             }
 
             self.queue.submit(std::iter::once(encoder.finish()));
+            let mut reconfigure_suboptimal = false;
             if let Some(frame) = surface_frame {
+                reconfigure_suboptimal = frame.suboptimal;
                 frame.present();
+            }
+            if reconfigure_suboptimal {
+                if let RenderTarget::WindowSurface { surface, config } = &self.target {
+                    surface.configure(&self.device, config);
+                }
             }
             self.last_stats = batches.stats;
         }

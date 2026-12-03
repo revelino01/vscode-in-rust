@@ -57,8 +57,8 @@ pub use profiles::{
 pub use render::geometry::MAX_RECT_COORD;
 pub use render::{
     ime_text_display_width, measure_label_width, push_label_glyph_runs, render_ime_preedit,
-    truncate_label_to_width, Corners, Edges, EventResult, FontLigatures, FontMetrics, GlyphRun,
-    GpuiElement, Hsla, ImeComposition, InputEvent, KeyCode, KeyEvent, MockRenderSurface,
+    truncate_label_to_width, Corners, CursorShape, Edges, EventResult, FontLigatures, FontMetrics,
+    GlyphRun, GpuiElement, Hsla, ImeComposition, InputEvent, KeyCode, KeyEvent, MockRenderSurface,
     MouseButton, MouseEvent, MouseMoveEvent, Point, Quad, Rect, RenderSurface, Rgba, Scene,
     SceneNode, ScrollEvent, Shadow, SharedTextMeasurer, Size, TextMeasureSpec, TextMeasurer, View,
     ViewContext, WorkbenchThemeStyles, CODICON_FONT_BYTES, CODICON_FONT_FAMILY, SETI_FONT_BYTES,
@@ -69,8 +69,10 @@ pub use render::{desktop_text_measurer, CosmicTextMeasurer};
 #[cfg(feature = "desktop")]
 pub use storage::SqliteStorageService;
 pub use storage::{
-    InMemoryStorageBackend, MementoScope, PersistedTabState, PersistedWorkspaceState,
-    StorageBackend, StorageError, DEFAULT_MAX_RECENT_WORKSPACES,
+    is_rect_on_any_monitor, load_window_state, sanitize_window_state, save_window_state,
+    InMemoryStorageBackend, MementoScope, PersistedTabState, PersistedWindowState,
+    PersistedWorkspaceState, StorageBackend, StorageError, WindowRestoreMode,
+    DEFAULT_MAX_RECENT_WORKSPACES, MIN_RESTORED_WINDOW_HEIGHT, MIN_RESTORED_WINDOW_WIDTH,
 };
 pub use theme::{
     detect_os_high_contrast, ColorTheme, IconDefinition, IconTheme, ProductIconDefinition,

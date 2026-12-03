@@ -2,8 +2,8 @@
 
 use parking_lot::RwLock;
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, InputEvent,
-    Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
+    InputEvent, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
@@ -210,6 +210,19 @@ impl StatusBarView {
         }
 
         result
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        let font = self.last_font.read().clone();
+        for (item, rect) in self.item_rects(bounds, &font) {
+            if item.command.is_some() && rect.contains(pos) {
+                return CursorShape::Pointer;
+            }
+        }
+        CursorShape::Default
     }
 }
 

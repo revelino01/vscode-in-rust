@@ -482,11 +482,21 @@ impl View for NotificationsOverlay {
                 color: Rgba::new(0.0, 0.0, 0.0, 0.35),
             });
 
+            // Dialogs use the editor widget colours, toasts the notification colours.
+            let (card_bg, card_border, card_radius) = if card.modal {
+                (theme.widgets.widget_bg, theme.widgets.widget_border, 8.0)
+            } else {
+                (
+                    theme.widgets.notification_bg,
+                    theme.widgets.notification_border,
+                    4.0,
+                )
+            };
             scene.push_finite_quad(
                 Quad::new(card.card_rect)
-                    .with_background(theme.widgets.notification_bg)
-                    .with_border(theme.widgets.notification_border, 1.0)
-                    .with_corner_radius(4.0),
+                    .with_background(card_bg)
+                    .with_border(card_border, 1.0)
+                    .with_corner_radius(card_radius),
             );
 
             // Severity left accent stripe
@@ -1322,8 +1332,8 @@ impl View for PromptOverlay {
                 .clamp_to_bounds(dialog_rect);
                 scene.push_finite_quad(
                     Quad::new(input_rect)
-                        .with_background(theme.editor_background)
-                        .with_border(theme.activity_bar_active_border, 1.0)
+                        .with_background(theme.widgets.input_bg)
+                        .with_border(theme.focus_border, 1.0)
                         .with_corner_radius(3.0),
                 );
 
@@ -1484,11 +1494,11 @@ impl View for PromptOverlay {
                 let border_color = if validation_message.is_some() {
                     theme.editor_error_foreground
                 } else {
-                    theme.activity_bar_active_border
+                    theme.focus_border
                 };
                 scene.push_finite_quad(
                     Quad::new(input_rect)
-                        .with_background(theme.editor_background)
+                        .with_background(theme.widgets.input_bg)
                         .with_border(border_color, 1.0)
                         .with_corner_radius(3.0),
                 );

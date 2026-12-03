@@ -713,6 +713,7 @@ impl RustCodeContext {
             "workbench.action.selectTheme",
             "workbench.action.openGlobalKeybindings",
             "workbench.action.showWelcomePage",
+            "search.action.openInEditor",
             "workbench.action.selectIconTheme",
             "workbench.action.debug.start",
             "workbench.action.debug.stop",

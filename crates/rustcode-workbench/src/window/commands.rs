@@ -38,6 +38,7 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         }
         "workbench.action.openRecent" => "File: Open Recent...",
         "workbench.action.showWelcomePage" => "Help: Welcome",
+        "search.action.openInEditor" => "Search Editor: Open Results in Editor",
         "workbench.action.selectTheme" => "Preferences: Color Theme",
         "workbench.action.openGlobalKeybindings" => "Preferences: Open Keyboard Shortcuts",
         "workbench.action.selectIconTheme" => "Preferences: File Icon Theme",
@@ -48,6 +49,40 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
 }
 
 impl WorkbenchWindow {
+    /// Put the current search results into a new editor, laid out like a search editor.
+    fn open_search_results_editor(&mut self) {
+        let search = &self.view.search_view;
+        let results = &search.results;
+        let mut text = format!(
+            "# Query: {}
+# {} results - {} files
+",
+            search.query.query,
+            results.total_matches,
+            results.file_results.len()
+        );
+        for file in &results.file_results {
+            text.push_str(&format!("
+{}:
+", file.relative_path.display()));
+            for found in &file.matches {
+                text.push_str(&format!(
+                    "  {}: {}
+",
+                    found.line_number,
+                    found.line_content.trim_end()
+                ));
+            }
+        }
+        self.new_untitled_file();
+        if let Some(editor) = self.view.editor_area.active_editor_mut() {
+            editor.insert_text(&text);
+            editor.set_primary_position(Position::new(0, 0));
+        }
+        self.view.editor_area.sync_dirty_states();
+        self.sync_document_lifecycle();
+    }
+
     /// Show the Welcome page at startup when nothing was opened and
     /// `workbench.startupEditor` asks for it.
     pub fn show_startup_editor(&mut self) {
@@ -270,6 +305,7 @@ impl WorkbenchWindow {
                     self.show_pick(RECENT_EDITORS_PICK, "Recently Used Editors", items);
                 }
             }
+            "search.action.openInEditor" => self.open_search_results_editor(),
             "workbench.action.showWelcomePage" => {
                 let recent = self.storage_backend.recent_workspaces().unwrap_or_default();
                 self.view.editor_area.open_welcome(recent);

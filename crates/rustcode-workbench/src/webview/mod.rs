@@ -1047,7 +1047,7 @@ impl View for WebviewEditorView {
                             Rect::from_xywh(left_x, cur_y, content_w, line_h),
                             theme.editor_foreground,
                             h1_size,
-                        ),
+                        ).with_font_metrics(font),
                     );
                     cur_y += line_h + 12.0;
                 }
@@ -1061,7 +1061,7 @@ impl View for WebviewEditorView {
                             Rect::from_xywh(left_x, cur_y, content_w, line_h),
                             theme.editor_foreground,
                             h2_size,
-                        ),
+                        ).with_font_metrics(font),
                     );
                     cur_y += line_h + 10.0;
                 }
@@ -1074,7 +1074,7 @@ impl View for WebviewEditorView {
                             Rect::from_xywh(left_x, cur_y, content_w, font.line_height),
                             theme.editor_foreground,
                             h3_size,
-                        ),
+                        ).with_font_metrics(font),
                     );
                     cur_y += font.line_height + 8.0;
                 }
@@ -1086,7 +1086,7 @@ impl View for WebviewEditorView {
                             Rect::from_xywh(left_x, cur_y, content_w, font.line_height),
                             theme.editor_foreground,
                             font.font_size,
-                        ),
+                        ).with_font_metrics(font),
                     );
                     cur_y += font.line_height + 8.0;
                 }
@@ -1099,7 +1099,7 @@ impl View for WebviewEditorView {
                             Rect::from_xywh(left_x + 8.0, cur_y, content_w - 8.0, font.line_height),
                             theme.editor_foreground,
                             font.font_size,
-                        ),
+                        ).with_font_metrics(font),
                     );
                     cur_y += font.line_height + 4.0;
                 }
@@ -1132,7 +1132,7 @@ impl View for WebviewEditorView {
                                 ),
                                 theme.editor_foreground,
                                 font.font_size * 0.9,
-                            ),
+                            ).with_font_metrics(font),
                         );
                     }
 
@@ -1164,7 +1164,7 @@ impl View for WebviewEditorView {
                                 ),
                                 theme.editor_foreground,
                                 font.font_size * 0.9,
-                            ),
+                            ).with_font_metrics(font),
                         );
                     }
 

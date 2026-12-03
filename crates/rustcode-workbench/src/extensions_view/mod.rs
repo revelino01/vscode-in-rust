@@ -980,7 +980,7 @@ impl View for ExtensionsSidebarView {
             ),
             theme.sidebar_header_fg,
             font.font_size * 0.85,
-        ));
+        ).with_font_metrics(font));
         cur_y += header_h;
 
         // 3. Search input box (26.0 px + 6.0 bottom padding)
@@ -1022,7 +1022,7 @@ impl View for ExtensionsSidebarView {
                 Rect::from_xywh(text_x, text_y, text_max_w, font.line_height),
                 theme.tab_inactive_fg,
                 font.font_size * 0.88,
-            ));
+            ).with_font_metrics(font));
         } else {
             let display_q = truncate_text_to_width(&self.search_query, text_max_w, font, 0.9);
             scene.push_text(GlyphRun::new(
@@ -1031,7 +1031,7 @@ impl View for ExtensionsSidebarView {
                 Rect::from_xywh(text_x, text_y, text_max_w, font.line_height),
                 theme.sidebar_fg,
                 font.font_size * 0.9,
-            ));
+            ).with_font_metrics(font));
         }
 
         if self.search_focused {
@@ -1066,7 +1066,7 @@ impl View for ExtensionsSidebarView {
                 clear_rect,
                 theme.tab_inactive_fg,
                 font.font_size * 0.85,
-            ));
+            ).with_font_metrics(font));
         }
 
         let _ = cur_y + input_h + 6.0;
@@ -1101,7 +1101,7 @@ impl View for ExtensionsSidebarView {
                     inst_header_rect,
                     theme.sidebar_header_fg,
                     font.font_size * 0.82,
-                )
+                ).with_font_metrics(font)
                 .with_style(true, false, false),
             );
             Self::push_clipped_target(
@@ -1125,7 +1125,7 @@ impl View for ExtensionsSidebarView {
                         empty_rect,
                         theme.tab_inactive_fg,
                         font.font_size * 0.85,
-                    ));
+                    ).with_font_metrics(font));
                 }
             } else {
                 for (item, (_, row_rect_ref)) in
@@ -1171,7 +1171,7 @@ impl View for ExtensionsSidebarView {
                                     theme.tab_inactive_fg
                                 },
                                 font.font_size * 0.9,
-                            )
+                            ).with_font_metrics(font)
                             .with_style(true, false, false),
                         );
 
@@ -1221,7 +1221,7 @@ impl View for ExtensionsSidebarView {
                             row_rect,
                             theme.tab_inactive_fg,
                             font.font_size * 0.8,
-                        ));
+                        ).with_font_metrics(font));
 
                         // Line 3: [Disable]/[Enable] and [Uninstall] buttons
                         let btn_y = y + 34.0;
@@ -1274,7 +1274,7 @@ impl View for ExtensionsSidebarView {
                             uninst_rect,
                             theme.editor_error_foreground,
                             font.font_size * 0.78,
-                        ));
+                        ).with_font_metrics(font));
                         Self::push_clipped_target(
                             &mut targets,
                             uninst_rect,
@@ -1306,7 +1306,7 @@ impl View for ExtensionsSidebarView {
                     mkt_header_rect,
                     theme.sidebar_header_fg,
                     font.font_size * 0.82,
-                )
+                ).with_font_metrics(font)
                 .with_style(true, false, false),
             );
             Self::push_clipped_target(
@@ -1330,7 +1330,7 @@ impl View for ExtensionsSidebarView {
                         empty_rect,
                         theme.tab_inactive_fg,
                         font.font_size * 0.85,
-                    ));
+                    ).with_font_metrics(font));
                 }
             } else {
                 for (item, (_, row_rect_ref)) in
@@ -1369,7 +1369,7 @@ impl View for ExtensionsSidebarView {
                                 Rect::from_xywh(bounds.min_x() + 10.0, y + 4.0, title_avail, font.line_height),
                                 theme.sidebar_fg,
                                 font.font_size * 0.9,
-                            )
+                            ).with_font_metrics(font)
                             .with_style(true, false, false),
                         );
 
@@ -1381,7 +1381,7 @@ impl View for ExtensionsSidebarView {
                             row_rect,
                             theme.tab_inactive_fg,
                             font.font_size * 0.78,
-                        ));
+                        ).with_font_metrics(font));
 
                         // Line 2: namespace - description
                         let sub_raw = if item.description.is_empty() {
@@ -1401,7 +1401,7 @@ impl View for ExtensionsSidebarView {
                             row_rect,
                             theme.tab_inactive_fg,
                             font.font_size * 0.8,
-                        ));
+                        ).with_font_metrics(font));
 
                         // Line 3: "Installed" badge or [Install] button
                         let btn_y = y + 34.0;
@@ -1413,7 +1413,7 @@ impl View for ExtensionsSidebarView {
                                 Rect::from_xywh(bounds.min_x() + 10.0, btn_y, 80.0, btn_h),
                                 theme.editor_info_foreground,
                                 font.font_size * 0.78,
-                            ));
+                            ).with_font_metrics(font));
                         } else {
                             let inst_label = "Install";
                             let inst_w = (font.text_width(inst_label) + 14.0).max(52.0);
@@ -1430,7 +1430,7 @@ impl View for ExtensionsSidebarView {
                                 inst_rect,
                                 theme.activity_bar_badge_fg,
                                 font.font_size * 0.78,
-                            ));
+                            ).with_font_metrics(font));
                             Self::push_clipped_target(
                                 &mut targets,
                                 inst_rect,
@@ -1470,7 +1470,7 @@ impl View for ExtensionsSidebarView {
                 footer_rect,
                 theme.tab_inactive_fg,
                 font.font_size * 0.78,
-            ));
+            ).with_font_metrics(font));
         }
 
         *self.click_targets.write() = targets;

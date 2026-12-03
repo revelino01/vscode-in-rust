@@ -275,7 +275,7 @@ impl View for RefactorPreviewOverlay {
             header,
             theme.editor_foreground,
             font.font_size,
-        ));
+        ).with_font_metrics(font));
 
         let rows_top = rect.min_y() + Self::HEADER_HEIGHT + 4.0;
         let rows_bottom = rect.max_y() - Self::FOOTER_HEIGHT;
@@ -297,7 +297,7 @@ impl View for RefactorPreviewOverlay {
                 row_rect,
                 theme.editor_foreground,
                 font.font_size * 0.92,
-            ));
+            ).with_font_metrics(font));
         }
 
         // Footer buttons: Apply & Cancel
@@ -315,7 +315,7 @@ impl View for RefactorPreviewOverlay {
             apply_rect,
             theme.editor_foreground,
             font.font_size * 0.92,
-        ));
+        ).with_font_metrics(font));
         scene.push_finite_quad(
             Quad::new(cancel_rect)
                 .with_background(theme.panel_bg)
@@ -328,7 +328,7 @@ impl View for RefactorPreviewOverlay {
             cancel_rect,
             theme.editor_foreground,
             font.font_size * 0.92,
-        ));
+        ).with_font_metrics(font));
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {

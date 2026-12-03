@@ -1068,7 +1068,7 @@ impl View for SettingsUiView {
                 search_rect,
                 theme.tab_inactive_fg,
                 font.font_size * 0.9,
-            ));
+            ).with_font_metrics(font));
         } else {
             scene.push_text(GlyphRun::new(
                 self.state.search_query.clone(),
@@ -1076,7 +1076,7 @@ impl View for SettingsUiView {
                 search_rect,
                 theme.command_palette_fg,
                 font.font_size * 0.9,
-            ));
+            ).with_font_metrics(font));
         }
 
         if search_focused {
@@ -1139,7 +1139,7 @@ impl View for SettingsUiView {
                     row_rect,
                     text_color,
                     font.font_size * 0.9,
-                ));
+                ).with_font_metrics(font));
                 if let Some(clipped_cat) = row_rect.intersect(&sidebar_rect) {
                     targets.push(SettingsHitTarget::Category {
                         id,
@@ -1179,7 +1179,7 @@ impl View for SettingsUiView {
                 list_rect,
                 theme.editor_line_number,
                 font.font_size * 0.95,
-            ));
+            ).with_font_metrics(font));
         } else {
             for (item, item_h) in filtered.into_iter().zip(item_heights) {
                 let row_rect = Rect::from_xywh(list_rect.min_x(), cur_y, list_rect.width(), item_h);
@@ -1215,7 +1215,7 @@ impl View for SettingsUiView {
                             reset_rect,
                             theme.editor_foreground,
                             font.font_size * 0.85,
-                        ));
+                        ).with_font_metrics(font));
                         if let Some(clipped_reset) = reset_rect.intersect(&list_rect) {
                             targets.push(SettingsHitTarget::ResetButton {
                                 key: item.key.clone(),
@@ -1233,7 +1233,7 @@ impl View for SettingsUiView {
                             Rect::from_xywh(content_x, cur_y + 6.0, title_w + 4.0, font.line_height),
                             theme.editor_foreground,
                             font.font_size * 0.95,
-                        )
+                        ).with_font_metrics(font)
                         .with_style(true, false, false),
                     );
 
@@ -1244,7 +1244,7 @@ impl View for SettingsUiView {
                         row_rect,
                         theme.editor_line_number,
                         font.font_size * 0.85,
-                    ));
+                    ).with_font_metrics(font));
 
                     scene.push_text(GlyphRun::new(
                         item.description.clone(),
@@ -1252,7 +1252,7 @@ impl View for SettingsUiView {
                         row_rect,
                         theme.sidebar_fg,
                         font.font_size * 0.85,
-                    ));
+                    ).with_font_metrics(font));
 
                     let ctrl_y = cur_y + 46.0;
                     let ctrl_h = 24.0f32;
@@ -1287,7 +1287,7 @@ impl View for SettingsUiView {
                                     theme.editor_foreground
                                 },
                                 font.font_size * 0.85,
-                            ));
+                            ).with_font_metrics(font));
                             if let Some(clipped_pill) = pill_rect.intersect(&list_rect) {
                                 targets.push(SettingsHitTarget::ToggleBool {
                                     key: item.key.clone(),
@@ -1324,7 +1324,7 @@ impl View for SettingsUiView {
                                         theme.editor_foreground
                                     },
                                     font.font_size * 0.85,
-                                ));
+                                ).with_font_metrics(font));
                                 if let Some(clipped_opt) = opt_rect.intersect(&list_rect) {
                                     targets.push(SettingsHitTarget::EnumOption {
                                         key: item.key.clone(),
@@ -1365,7 +1365,7 @@ impl View for SettingsUiView {
                                 input_rect,
                                 theme.command_palette_fg,
                                 font.font_size * 0.9,
-                            ));
+                            ).with_font_metrics(font));
                             if is_focused {
                                 let cursor_x =
                                     input_rect.min_x() + 6.0 + font.text_width(&display_val);

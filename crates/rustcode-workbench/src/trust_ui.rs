@@ -139,7 +139,7 @@ impl View for TrustManagerView {
                 Rect::from_xywh(x, y, max_w, font.line_height * 1.4),
                 theme.editor_foreground,
                 font.font_size * 1.35,
-            )
+            ).with_font_metrics(font)
             .with_style(true, false, false),
         );
         y += font.line_height * 1.7;
@@ -161,7 +161,7 @@ impl View for TrustManagerView {
             Rect::from_xywh(x, y, max_w, font.line_height),
             status_color,
             font.font_size,
-        ));
+        ).with_font_metrics(font));
         y += font.line_height + 6.0;
 
         let ws_summary = if self.workspace_folders.is_empty() {
@@ -175,7 +175,7 @@ impl View for TrustManagerView {
             Rect::from_xywh(x, y, max_w, font.line_height),
             theme.tab_inactive_fg,
             font.font_size * 0.9,
-        ));
+        ).with_font_metrics(font));
         y += font.line_height + 12.0;
 
         // Primary Trust / Don't Trust buttons
@@ -193,7 +193,7 @@ impl View for TrustManagerView {
             trust_rect,
             theme.activity_bar_fg,
             font.font_size * 0.9,
-        ));
+        ).with_font_metrics(font));
         targets.push((trust_rect, TrustHitTarget::GrantWorkspace));
 
         let revoke_w = (font.text_width("Don't Trust") + 24.0).max(110.0);
@@ -210,7 +210,7 @@ impl View for TrustManagerView {
             revoke_rect,
             theme.editor_foreground,
             font.font_size * 0.9,
-        ));
+        ).with_font_metrics(font));
         targets.push((revoke_rect, TrustHitTarget::RevokeWorkspace));
         y += btn_h + 18.0;
 
@@ -227,7 +227,7 @@ impl View for TrustManagerView {
                 Rect::from_xywh(x, y, max_w, font.line_height),
                 theme.tab_inactive_fg,
                 font.font_size * 0.88,
-            ));
+            ).with_font_metrics(font));
             y += font.line_height + 3.0;
         }
         y += 14.0;
@@ -240,7 +240,7 @@ impl View for TrustManagerView {
                 Rect::from_xywh(x, y, max_w, font.line_height),
                 theme.editor_foreground,
                 font.font_size * 1.05,
-            )
+            ).with_font_metrics(font)
             .with_style(true, false, false),
         );
         y += font.line_height + 8.0;
@@ -278,7 +278,7 @@ impl View for TrustManagerView {
                 theme.editor_foreground
             },
             font.font_size * 0.88,
-        ));
+        ).with_font_metrics(font));
         targets.push((input_rect, TrustHitTarget::FolderInput));
 
         scene.push_finite_quad(
@@ -293,7 +293,7 @@ impl View for TrustManagerView {
             add_rect,
             theme.editor_foreground,
             font.font_size * 0.88,
-        ));
+        ).with_font_metrics(font));
         targets.push((add_rect, TrustHitTarget::AddFolder));
         y += 34.0;
 
@@ -306,7 +306,7 @@ impl View for TrustManagerView {
                 Rect::from_xywh(x, y, max_w, font.line_height),
                 theme.tab_inactive_fg,
                 font.font_size * 0.88,
-            ));
+            ).with_font_metrics(font));
         } else {
             let row_h = 26.0;
             let rem_w = (font.text_width("Remove") + 16.0).max(70.0);
@@ -327,7 +327,7 @@ impl View for TrustManagerView {
                     label_rect,
                     theme.editor_foreground,
                     font.font_size * 0.88,
-                ));
+                ).with_font_metrics(font));
                 let rem_rect = Rect::from_xywh(row_rect.max_x() - rem_w - 4.0, y + 3.0, rem_w, 20.0);
                 scene.push_finite_quad(
                     Quad::new(rem_rect)
@@ -341,7 +341,7 @@ impl View for TrustManagerView {
                     rem_rect,
                     theme.editor_foreground,
                     font.font_size * 0.82,
-                ));
+                ).with_font_metrics(font));
                 targets.push((rem_rect, TrustHitTarget::RemoveFolder(entry.uri)));
                 y += row_h + 2.0;
             }

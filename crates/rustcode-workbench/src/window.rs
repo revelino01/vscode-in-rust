@@ -5745,7 +5745,26 @@ impl WorkbenchWindow {
         result
     }
 
+    /// Step running animations (smooth scrolling). Returns `true` while another frame is
+    /// needed.
+    pub fn advance_animations(&mut self) -> bool {
+        let mut moving = false;
+        self.view.editor_area.for_each_editor_mut(|_, editor| {
+            moving |= editor.advance_smooth_scroll();
+        });
+        moving
+    }
+
     fn route_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        if matches!(event, InputEvent::ScrollWheel(_)) {
+            let smooth = self
+                .config
+                .get::<bool>("editor.smoothScrolling")
+                .unwrap_or(false);
+            self.view.editor_area.for_each_editor_mut(|_, editor| {
+                editor.smooth_scrolling = smooth;
+            });
+        }
         let drained_cmds = self.drain_pending_command_effects_returning();
         let just_activated_sidebar_cmd = drained_cmds
             .iter()

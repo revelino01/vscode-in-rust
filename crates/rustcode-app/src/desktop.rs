@@ -1707,6 +1707,11 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         }
                     }
                 }
+                // Smooth scrolling: keep drawing until the view settles.
+                if can_present_window(win) && win.window.advance_animations() {
+                    win.pending_scene = None;
+                    win.request_redraw();
+                }
                 if let Some(driver) = &mut self.driver {
                     driver.report.redraws += 1;
                     driver.max_frame = driver.max_frame.max(frame_start.elapsed());

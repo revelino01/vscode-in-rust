@@ -447,6 +447,9 @@ pub struct EditorView {
     pub undo_stack: UndoRedoStack,
     pub scroll_top: f32,
     pub scroll_left: f32,
+    /// `editor.smoothScrolling`: wheel input sets a target the view eases towards.
+    pub smooth_scrolling: bool,
+    scroll_target: Option<f32>,
     pub is_focused: bool,
     pub cursor_blink_visible: bool,
     pub syntax_highlighter: Mutex<Option<SyntaxHighlighter>>,
@@ -585,6 +588,8 @@ impl EditorView {
             last_click_time: None,
             last_click_pos: None,
             consecutive_clicks: 0,
+            smooth_scrolling: false,
+            scroll_target: None,
             preferred_visual_col: None,
             auto_closed_offsets: BTreeSet::new(),
             selection_history: Vec::new(),
@@ -2766,7 +2771,23 @@ impl EditorView {
         true
     }
 
+    /// Move one frame towards the smooth-scroll target. Returns `true` while still moving.
+    pub fn advance_smooth_scroll(&mut self) -> bool {
+        let Some(target) = self.scroll_target else {
+            return false;
+        };
+        let remaining = target - self.scroll_top;
+        if !remaining.is_finite() || remaining.abs() < 0.05 {
+            self.scroll_top = target;
+            self.scroll_target = None;
+            return false;
+        }
+        self.scroll_top += remaining * 0.35;
+        true
+    }
+
     pub fn ensure_line_visible(&mut self, line: usize) {
+        self.scroll_target = None;
         let cached = self.last_render_bounds.lock().clone();
         let Some((bounds, font)) = cached else {
             return;
@@ -5827,12 +5848,22 @@ impl EditorView {
                 } else {
                     0.0
                 };
-                let raw = safe_scroll_top - delta / font.line_height;
-                self.scroll_top = if raw.is_nan() {
+                let base = match self.scroll_target {
+                    Some(target) if self.smooth_scrolling => target,
+                    _ => safe_scroll_top,
+                };
+                let raw = base - delta / font.line_height;
+                let next = if raw.is_nan() {
                     0.0
                 } else {
                     raw.clamp(0.0, max_st)
                 };
+                if self.smooth_scrolling {
+                    self.scroll_target = Some(next);
+                } else {
+                    self.scroll_target = None;
+                    self.scroll_top = next;
+                }
                 EventResult::Consumed
             }
             InputEvent::KeyDown(key) => {

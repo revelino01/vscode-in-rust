@@ -61,6 +61,7 @@ impl ConfigurationService {
             "explorer": { "compactFolders": true },
             "editor": {
                 "fontFamily": crate::render::default_monospace_font_family(),
+                "smoothScrolling": false,
                 "fontSize": 14,
                 "lineHeight": 0,
                 "fontWeight": "normal",

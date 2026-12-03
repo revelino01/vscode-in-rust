@@ -376,6 +376,20 @@ mod tests {
     }
 
     #[test]
+    fn test_smooth_scroll_eases_to_its_target() {
+        let mut view = editor("a");
+        view.scroll_target = Some(10.0);
+        assert!(view.advance_smooth_scroll());
+        assert!(view.scroll_top > 0.0 && view.scroll_top < 10.0);
+        let mut frames = 0;
+        while view.advance_smooth_scroll() {
+            frames += 1;
+            assert!(frames < 100);
+        }
+        assert_eq!(view.scroll_top, 10.0);
+    }
+
+    #[test]
     fn test_delete_lines_middle_and_last_line() {
         let mut view = editor("one\ntwo\nthree");
         view.set_primary_position(Position::new(1, 2));

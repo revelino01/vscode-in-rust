@@ -1313,6 +1313,20 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.os_window.set_cursor(CursorIcon::Default);
                 }
             }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: button @ (WinitMouseButton::Back | WinitMouseButton::Forward),
+                ..
+            } => {
+                let command = if button == WinitMouseButton::Back {
+                    "workbench.action.navigateBack"
+                } else {
+                    "workbench.action.navigateForward"
+                };
+                win.window.handle_builtin_command_effects(command);
+                sync_native_window_state(win);
+                schedule_redraw_if_damaged(win);
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 if let Some(btn) = translate_winit_mouse_button(button) {
                     let started_border_resize = state == ElementState::Pressed

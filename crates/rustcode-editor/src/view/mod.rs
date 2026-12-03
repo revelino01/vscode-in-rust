@@ -1,6 +1,7 @@
 //! GPUI EditorView component rendering text lines, line numbers, cursor, selections, and routing input.
 
 pub mod brackets;
+mod commands;
 pub mod comments;
 pub mod context_menu;
 pub mod lsp_widgets;
@@ -118,6 +119,8 @@ enum DragSelectionMode {
     Char,
     Word(Position, Position),
     Line(usize),
+    /// Shift+Alt+drag rectangular selection from this corner.
+    Column(Position),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -505,6 +508,10 @@ pub struct EditorView {
     auto_closed_offsets: BTreeSet<usize>,
     cursor_undo_snapshots: Vec<Option<CursorUndoSnapshot>>,
     cursor_redo_snapshots: Vec<Option<CursorUndoSnapshot>>,
+    /// Earlier selections for `cursorUndo`.
+    selection_history: Vec<Vec<Selection>>,
+    /// `(before, after)` of each smart-select expansion, for shrinking.
+    expand_history: Vec<(Vec<Selection>, Vec<Selection>)>,
     last_render_bounds: Mutex<Option<(Rect, FontMetrics)>>,
 }
 
@@ -580,6 +587,8 @@ impl EditorView {
             consecutive_clicks: 0,
             preferred_visual_col: None,
             auto_closed_offsets: BTreeSet::new(),
+            selection_history: Vec::new(),
+            expand_history: Vec::new(),
             cursor_undo_snapshots: Vec::new(),
             cursor_redo_snapshots: Vec::new(),
             last_render_bounds: Mutex::new(None),
@@ -5272,6 +5281,22 @@ impl View for EditorView {
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        // Selection changes that do not edit text feed `cursorUndo`.
+        let selections_before = self.cursor_state.selections.clone();
+        let edits_before = self.undo_stack.past_len();
+        let result = self.handle_editor_event(event, bounds);
+        if self.undo_stack.past_len() == edits_before
+            && self.cursor_state.selections != selections_before
+            && !matches!(event, InputEvent::MouseMove(_))
+        {
+            self.push_selection_history(selections_before);
+        }
+        result
+    }
+}
+
+impl EditorView {
+    fn handle_editor_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
         let font = {
             let mut guard = self.last_render_bounds.lock();
             if let Some((_, f)) = guard.as_ref() {
@@ -5706,6 +5731,11 @@ impl View for EditorView {
                         *self.cursor_state.primary_mut() = Selection::new(ws, we);
                         self.is_selecting = true;
                         self.drag_mode = DragSelectionMode::Word(ws, we);
+                    } else if mouse.modifiers.shift && mouse.modifiers.alt {
+                        self.cursor_state.clear_secondary_cursors();
+                        self.cursor_state.set_primary(target);
+                        self.is_selecting = true;
+                        self.drag_mode = DragSelectionMode::Column(target);
                     } else {
                         if mouse.modifiers.shift {
                             self.cursor_state.primary_mut().active = target;
@@ -6501,6 +6531,9 @@ impl View for EditorView {
                     let target =
                         self.point_to_buffer_pos(clamped_pt, bounds, gutter_w, &font, true);
                     match self.drag_mode.clone() {
+                        DragSelectionMode::Column(anchor) => {
+                            self.select_column(anchor, target);
+                        }
                         DragSelectionMode::Char | DragSelectionMode::None => {
                             self.cursor_state.primary_mut().active = target;
                         }

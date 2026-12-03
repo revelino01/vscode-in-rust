@@ -924,6 +924,7 @@ pub fn bootstrap_app(
     let mut window = context
         .create_window()
         .with_argv_path(app_paths.argv_file())
+        .with_user_settings_path(app_paths.settings_file.clone())
         .with_trust_service(trust_service)
         .with_backup_service(backup_service)
         .with_storage_backend(storage_backend)
@@ -1563,6 +1564,21 @@ impl RuntimeLoop {
 
         // 8. VS Code import requests and background extension installs
         self.process_migration(window);
+
+        // F5: start the debug session outside any async context.
+        if window.pending_debug_start && tokio::runtime::Handle::try_current().is_err() {
+            window.pending_debug_start = false;
+            if let Err(err) = self
+                .runtime
+                .handle()
+                .block_on(window.start_debug_session(None))
+            {
+                window
+                    .view
+                    .notifications
+                    .push_builtin_info("builtin:debugStart", &err, &[]);
+            }
+        }
     }
 
     /// Handle `workbench.action.importVSCodeSettings` and the steps chosen in its prompt.

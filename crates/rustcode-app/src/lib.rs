@@ -689,6 +689,30 @@ impl RustCodeContext {
             "workbench.action.importVSCodeSettings",
             json!({ "importVSCode": true }),
         );
+        for cmd_id in [
+            "editor.action.deleteLines",
+            "editor.action.selectHighlights",
+            "editor.action.smartSelect.expand",
+            "editor.action.smartSelect.shrink",
+            "cursorUndo",
+            "editor.action.indentLines",
+            "editor.action.outdentLines",
+            "editor.action.marker.next",
+            "editor.action.marker.prev",
+            "workbench.action.navigateBack",
+            "workbench.action.navigateForward",
+            "workbench.action.reopenClosedEditor",
+            "workbench.action.nextEditor",
+            "workbench.action.previousEditor",
+            "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
+            "workbench.action.openRecent",
+            "workbench.action.selectTheme",
+            "workbench.action.selectIconTheme",
+            "workbench.action.debug.start",
+            "workbench.action.debug.stop",
+        ] {
+            self.register_queue_command(&mut store, cmd_id, json!({ "command": cmd_id }));
+        }
         for (cmd_id, payload) in [
             ("editor.action.toggleWordWrap", json!({ "toggleWordWrap": true })),
             ("editor.action.toggleMinimap", json!({ "toggleMinimap": true })),

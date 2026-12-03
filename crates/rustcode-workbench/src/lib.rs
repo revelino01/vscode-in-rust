@@ -27,6 +27,7 @@ pub mod refactor_preview;
 pub mod remote;
 pub mod scm;
 pub mod search;
+pub mod navigation;
 pub mod settings_ui;
 pub mod statusbar;
 pub mod terminal_panel;

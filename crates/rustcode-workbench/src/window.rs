@@ -187,6 +187,8 @@ struct PendingDapSnapshot {
     stopped_thread_id: Option<i64>,
 }
 
+mod commands;
+
 pub struct WorkbenchWindow {
     pub view: WorkbenchView,
     pub config: ConfigurationService,
@@ -213,6 +215,11 @@ pub struct WorkbenchWindow {
     pub registered_view_contributions: HashMap<String, Vec<ViewContribution>>,
     pub registered_view_welcome: Vec<ViewWelcomeContribution>,
     pub profile_manager: ProfileManager,
+    navigation: crate::navigation::NavigationHistory,
+    /// `settings.json` written by theme pickers; `None` keeps changes in memory.
+    user_settings_path: Option<PathBuf>,
+    /// Set by F5; the runtime loop starts the debug session (it is async).
+    pub pending_debug_start: bool,
     pub json_validation: JsonValidationRegistry,
     pub problem_matchers: ProblemMatcherRegistry,
     pub workspace_edit_undo: WorkspaceEditUndoStack,
@@ -465,6 +472,9 @@ impl WorkbenchWindow {
             registered_view_contributions: HashMap::new(),
             registered_view_welcome: Vec::new(),
             profile_manager: ProfileManager::new(AppPaths::default().profiles_dir()),
+            navigation: Default::default(),
+            user_settings_path: None,
+            pending_debug_start: false,
             json_validation: JsonValidationRegistry::new(),
             problem_matchers: ProblemMatcherRegistry::new(),
             workspace_edit_undo: WorkspaceEditUndoStack::new(),
@@ -1169,6 +1179,11 @@ impl WorkbenchWindow {
 
     pub fn with_localizer(mut self, localizer: Localizer) -> Self {
         self.set_localizer(localizer);
+        self
+    }
+
+    pub fn with_user_settings_path(mut self, path: PathBuf) -> Self {
+        self.user_settings_path = Some(path);
         self
     }
 
@@ -5709,6 +5724,14 @@ impl WorkbenchWindow {
 
     /// Primary event router mapping keyboard chords and mouse events to editor edits or commands.
     pub fn dispatch_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        let result = self.route_event(event, bounds);
+        if !matches!(event, InputEvent::MouseMove(_)) {
+            self.observe_navigation();
+        }
+        result
+    }
+
+    fn route_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
         let drained_cmds = self.drain_pending_command_effects_returning();
         let just_activated_sidebar_cmd = drained_cmds
             .iter()
@@ -6213,6 +6236,12 @@ impl WorkbenchWindow {
                                 }
                             }
                         }
+                        return;
+                    }
+                    PromptUiAction::SubmitQuickPick { id, value }
+                        if id.starts_with("builtin:") =>
+                    {
+                        self.handle_workbench_pick(id, value);
                         return;
                     }
                     PromptUiAction::Cancel { id } if id.starts_with("builtin:") => {
@@ -7348,29 +7377,6 @@ impl WorkbenchWindow {
                     );
                 }
             }
-            "workbench.profiles.actions.switchProfile" => {
-                let ids: Vec<String> = self
-                    .profile_manager
-                    .list_profiles()
-                    .iter()
-                    .map(|p| p.id.clone())
-                    .collect();
-                if ids.len() > 1 {
-                    let cur = self.profile_manager.active_profile_id().to_string();
-                    let next_idx = ids
-                        .iter()
-                        .position(|id| id == &cur)
-                        .map(|i| (i + 1) % ids.len())
-                        .unwrap_or(0);
-                    let next_id = ids[next_idx].clone();
-                    let _ = self.profile_manager.switch_profile(
-                        &next_id,
-                        &self.config,
-                        Some(&self.keybindings),
-                    );
-                    self.sync_configuration();
-                }
-            }
             "workbench.action.remote.showMenu"
             | "remote-ssh.connectToHost"
             | "remote-containers.reopenInContainer"
@@ -7473,11 +7479,16 @@ impl WorkbenchWindow {
                 );
                 self.sync_focus_context_keys();
             }
-            _ => {}
+            _ => {
+                self.handle_workbench_command(command_id);
+            }
         }
     }
 
     fn format_command_palette_label(cmd_id: &str) -> String {
+        if let Some(title) = commands::command_title(cmd_id) {
+            return title.to_string();
+        }
         match cmd_id {
             "workbench.action.tasks.runTask" => "Tasks: Run Task".to_string(),
             "workbench.action.tasks.build" => "Tasks: Run Build Task".to_string(),

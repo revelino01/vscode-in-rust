@@ -21,7 +21,7 @@ path = "src/bin/rustcode-update-tool.rs"
 
 [features]
 default = []
-desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle"]
+desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle", "dep:muda"]
 
 [dependencies]
 rustcode-base = { path = "../rustcode-base" }
@@ -45,6 +45,9 @@ sha2 = "0.10"
 winit = { version = "0.30", optional = true }
 accesskit_winit = { version = "0.34.2", optional = true }
 raw-window-handle = { version = "0.6", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+muda = { version = "0.21", default-features = false, optional = true }
 
 [dev-dependencies]
 rustcode-terminal = { path = "../rustcode-terminal" }

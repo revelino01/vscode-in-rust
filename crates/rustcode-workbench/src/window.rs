@@ -5667,6 +5667,13 @@ impl WorkbenchWindow {
         let _ = self.commands.execute(cmd_id, None);
     }
 
+    /// Run a command chosen in a native menu, as a title bar menu entry would.
+    pub fn run_menu_command(&mut self, command_id: &str) {
+        self.execute_command_from_dispatch(command_id);
+        self.handle_builtin_command_effects(command_id);
+        self.sync_focus_context_keys();
+    }
+
     pub fn drain_pending_command_effects(&mut self) {
         let _ = self.drain_pending_command_effects_returning();
     }

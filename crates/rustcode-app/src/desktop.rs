@@ -52,6 +52,8 @@ pub enum DesktopWakeEvent {
     RuntimeTick,
     IpcOpenRequest,
     AccessKit(accesskit_winit::Event),
+    /// A command chosen in the native application menu.
+    MenuCommand(String),
 }
 
 impl From<accesskit_winit::Event> for DesktopWakeEvent {
@@ -940,6 +942,9 @@ struct DesktopApp {
     smoke_result: Option<Result<(), String>>,
     driver: Option<DriverState>,
     driver_result: Option<Result<(), String>>,
+    /// The application menu; it must outlive the event loop.
+    #[cfg(target_os = "macos")]
+    native_menu: Option<muda::Menu>,
 }
 
 impl DesktopApp {
@@ -969,6 +974,29 @@ impl DesktopApp {
             smoke_result: None,
             driver: None,
             driver_result: None,
+            #[cfg(target_os = "macos")]
+            native_menu: None,
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn install_native_menu(&mut self) {
+        if self.native_menu.is_some() {
+            return;
+        }
+        let Some(win) = self.windows.values().next() else {
+            return;
+        };
+        let model = crate::native_menu::menu_model(
+            &rustcode_workbench::titlebar::TitleBarView::default_menus(),
+            &win.window.keybindings,
+        );
+        let proxy = self.proxy.clone();
+        match crate::native_menu::install(&model, move |command| {
+            let _ = proxy.send_event(DesktopWakeEvent::MenuCommand(command));
+        }) {
+            Ok(menu) => self.native_menu = Some(menu),
+            Err(err) => eprintln!("Warning: could not create the application menu: {err}"),
         }
     }
 
@@ -979,6 +1007,9 @@ impl DesktopApp {
     ) -> Result<WindowId, String> {
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
+        // The menus live in the application menu bar on macOS.
+        #[cfg(target_os = "macos")]
+        wb_window.view.title_bar.menus.clear();
 
         let title_bar_style = wb_window.title_bar_style();
         let initial_title = wb_window.formatted_window_title();
@@ -1347,6 +1378,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
         }
 
+        #[cfg(target_os = "macos")]
+        self.install_native_menu();
+
         if !self.ticker_started {
             self.ticker_started = true;
             let proxy = self.proxy.clone();
@@ -1408,6 +1442,23 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
                 self.drive_test(event_loop);
+            }
+            DesktopWakeEvent::MenuCommand(command) => {
+                if command == crate::native_menu::QUIT_COMMAND {
+                    self.perform_global_shutdown();
+                    event_loop.exit();
+                    return;
+                }
+                let target = self
+                    .windows
+                    .iter()
+                    .find(|(_, win)| win.os_window.has_focus())
+                    .or_else(|| self.windows.iter().next())
+                    .map(|(id, _)| *id);
+                if let Some(win) = target.and_then(|id| self.windows.get_mut(&id)) {
+                    win.window.run_menu_command(&command);
+                    after_user_action(win);
+                }
             }
             DesktopWakeEvent::IpcOpenRequest => {
                 self.process_ipc_requests(event_loop);
@@ -1810,9 +1861,7 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     };
 
     let bootstrapped = bootstrap_app(&opts, true)?;
-    let event_loop = EventLoop::<DesktopWakeEvent>::with_user_event()
-        .build()
-        .map_err(|e| format!("Failed to create winit event loop: {e}"))?;
+    let event_loop = build_event_loop()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     *wake_slot.lock() = Some(proxy.clone());
@@ -1840,11 +1889,23 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     Ok(())
 }
 
+fn build_event_loop() -> Result<EventLoop<DesktopWakeEvent>, String> {
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut builder = EventLoop::<DesktopWakeEvent>::with_user_event();
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        // `native_menu` replaces winit's default menu.
+        builder.with_default_menu(false);
+    }
+    builder
+        .build()
+        .map_err(|e| format!("Failed to create winit event loop: {e}"))
+}
+
 /// Run the native `winit` + `WgpuRenderSurface` desktop event loop from an already-bootstrapped app.
 pub fn run_desktop_event_loop(bootstrapped: BootstrappedApp) -> Result<(), String> {
-    let event_loop = EventLoop::<DesktopWakeEvent>::with_user_event()
-        .build()
-        .map_err(|e| format!("Failed to create winit event loop: {e}"))?;
+    let event_loop = build_event_loop()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let mut app = DesktopApp::new(bootstrapped, proxy, None);

@@ -6,6 +6,7 @@ pub mod migration;
 #[cfg(feature = "desktop")]
 pub mod desktop;
 pub mod multi_window;
+pub mod native_menu;
 pub mod remote;
 pub mod runtime;
 pub mod test_driver;

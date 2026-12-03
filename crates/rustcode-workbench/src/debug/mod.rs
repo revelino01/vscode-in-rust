@@ -253,7 +253,7 @@ impl View for DebugToolbarView {
         // Background pill
         scene.push_quad(
             Quad::new(bounds)
-                .with_background(theme.command_palette_bg)
+                .with_background(theme.chrome.debug_toolbar_bg)
                 .with_border_edges(theme.panel_border, Edges::all(1.0))
                 .with_corner_radius(4.0),
         );
@@ -734,7 +734,11 @@ impl View for DebugSidebarView {
         // 3. Section: VARIABLES
         let var_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         targets.push((var_hdr_rect, DebugViewAction::ToggleVariables));
-        scene.push_quad(Quad::new(var_hdr_rect).with_background(theme.panel_bg));
+        scene.push_quad(
+            Quad::new(var_hdr_rect)
+                .with_background(theme.chrome.side_section_bg)
+                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+        );
         let arrow = if self.variables_collapsed { "▶" } else { "▼" };
         scene.push_text(GlyphRun::new(
             format!("{} VARIABLES", arrow),
@@ -781,7 +785,11 @@ impl View for DebugSidebarView {
         // 4. Section: CALL STACK
         let cs_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         targets.push((cs_hdr_rect, DebugViewAction::ToggleCallStack));
-        scene.push_quad(Quad::new(cs_hdr_rect).with_background(theme.panel_bg));
+        scene.push_quad(
+            Quad::new(cs_hdr_rect)
+                .with_background(theme.chrome.side_section_bg)
+                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+        );
         let arrow = if self.callstack_collapsed { "▶" } else { "▼" };
         scene.push_text(GlyphRun::new(
             format!("{} CALL STACK", arrow),

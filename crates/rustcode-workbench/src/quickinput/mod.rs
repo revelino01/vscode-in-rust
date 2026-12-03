@@ -762,7 +762,11 @@ impl View for CommandPaletteView {
                     Rect::from_xywh(label_x, item_y, label_w, item_h),
                     font,
                     font.font_size,
-                    theme.command_palette_fg,
+                    if is_selected {
+                        theme.chrome.quick_selection_fg
+                    } else {
+                        theme.command_palette_fg
+                    },
                     false,
                     false,
                     false,
@@ -781,7 +785,7 @@ impl View for CommandPaletteView {
                             kb.clone(),
                             Point::new(kb_x, item_y),
                             Rect::from_xywh(kb_x, item_y, kb_w, item_h),
-                            theme.tab_inactive_fg,
+                            theme.chrome.keybinding_label_fg,
                             kb_size,
                         )
                         .with_font_metrics(font),

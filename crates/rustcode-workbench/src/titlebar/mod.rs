@@ -80,6 +80,8 @@ pub struct TitleBarView {
     pub show_window_controls: bool,
     /// Tracks window maximized state for title bar icon display.
     pub is_maximized: bool,
+    /// The window does not have keyboard focus.
+    pub inactive: bool,
     last_font: FontMetrics,
 }
 
@@ -107,6 +109,7 @@ impl TitleBarView {
             traffic_light_inset: 0.0,
             show_window_controls: true,
             is_maximized: false,
+            inactive: false,
             last_font: FontMetrics::default_monospace(),
         }
     }
@@ -360,9 +363,17 @@ impl TitleBarView {
             return;
         }
         let layout = self.compute_layout(bounds, font);
+        let (bar_bg, bar_fg) = if self.inactive {
+            (
+                theme.chrome.title_bar_inactive_bg,
+                theme.chrome.title_bar_inactive_fg,
+            )
+        } else {
+            (theme.chrome.title_bar_bg, theme.chrome.title_bar_fg)
+        };
         scene.push_finite_quad(
             Quad::new(layout.bar_rect)
-                .with_background(theme.activity_bar_bg)
+                .with_background(bar_bg)
                 .with_border_edges(
                     theme.titlebar_border.unwrap_or(theme.panel_border),
                     Edges::new(0.0, 0.0, 1.0, 0.0),
@@ -386,7 +397,7 @@ impl TitleBarView {
                     self.localized_menu_label(menu),
                     Point::new(rect.min_x() + 7.0, text_y),
                     *rect,
-                    theme.sidebar_fg,
+                    bar_fg,
                     font.font_size,
                 )
                 .with_font_metrics(font),
@@ -405,7 +416,7 @@ impl TitleBarView {
                     self.title.clone(),
                     Point::new(title_x, text_y),
                     title_rect,
-                    theme.breadcrumb_fg,
+                    bar_fg,
                     font.font_size,
                 )
                 .with_font_metrics(font),
@@ -414,12 +425,12 @@ impl TitleBarView {
 
         let maximize_label = if self.is_maximized { "[=]" } else { "[]" };
         for (btn_rect, label, fg) in [
-            (layout.toggle_primary_rect, "[L]", theme.sidebar_fg),
-            (layout.toggle_panel_rect, "[P]", theme.sidebar_fg),
-            (layout.toggle_secondary_rect, "[R]", theme.sidebar_fg),
-            (layout.minimize_rect, "_", theme.sidebar_fg),
-            (layout.maximize_rect, maximize_label, theme.sidebar_fg),
-            (layout.close_rect, "X", theme.sidebar_fg),
+            (layout.toggle_primary_rect, "[L]", bar_fg),
+            (layout.toggle_panel_rect, "[P]", bar_fg),
+            (layout.toggle_secondary_rect, "[R]", bar_fg),
+            (layout.minimize_rect, "_", bar_fg),
+            (layout.maximize_rect, maximize_label, bar_fg),
+            (layout.close_rect, "X", bar_fg),
         ] {
             if !btn_rect.is_finite_positive() {
                 continue;

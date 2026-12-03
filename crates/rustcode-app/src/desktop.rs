@@ -1736,6 +1736,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
             WindowEvent::Focused(true) => {
                 focus_gained = true;
+                win.window.view.title_bar.inactive = false;
                 reset_caret_blink(win);
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
@@ -1743,6 +1744,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 schedule_redraw_if_damaged(win);
             }
             WindowEvent::Focused(false) => {
+                win.window.view.title_bar.inactive = true;
                 self.runtime_loop.on_window_blur(&mut win.window);
                 schedule_redraw_if_damaged(win);
             }

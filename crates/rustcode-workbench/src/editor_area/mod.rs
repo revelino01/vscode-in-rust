@@ -2649,8 +2649,11 @@ impl EditorAreaView {
                 Rect::from_xywh(group_rect.min_x(), group_rect.min_y(), group_rect.width(), tab_bar_h);
             scene.push_finite_quad(
                 Quad::new(tab_bar_rect)
-                    .with_background(theme.tab_inactive_bg)
-                    .with_border_edges(theme.tab_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+                    .with_background(theme.chrome.tabs_header_bg)
+                    .with_border_edges(
+                        theme.chrome.tabs_header_border,
+                        Edges::new(0.0, 0.0, 1.0, 0.0),
+                    ),
             );
 
             let mut cur_x = group_rect.min_x()
@@ -2670,11 +2673,13 @@ impl EditorAreaView {
                 };
 
                 let mut tab_quad = Quad::new(tab_rect).with_background(bg_color);
-                if is_active && (!multi_group || is_active_group) {
-                    tab_quad = tab_quad.with_border_edges(
-                        theme.activity_bar_active_border,
-                        Edges::new(2.0, 0.0, 0.0, 0.0),
-                    );
+                if is_active {
+                    let top = if !multi_group || is_active_group {
+                        theme.chrome.tab_active_border_top
+                    } else {
+                        theme.chrome.tab_unfocused_border_top
+                    };
+                    tab_quad = tab_quad.with_border_edges(top, Edges::new(2.0, 0.0, 0.0, 0.0));
                 } else {
                     tab_quad = tab_quad.with_border_edges(
                         theme.tab_border,

@@ -332,12 +332,22 @@ impl View for ProblemsPanel {
                         .with_font_metrics(font),
                     );
 
+                    scene.push_finite_quad(
+                        Quad::new(Rect::from_xywh(
+                            bounds.min_x() + 8.0 + file_w,
+                            cur_y + 3.0,
+                            badge_w,
+                            font.line_height,
+                        ))
+                        .with_background(theme.chrome.badge_bg)
+                        .with_corner_radius(font.line_height / 2.0),
+                    );
                     scene.push_finite_text(
                         GlyphRun::new(
                             badge,
                             Point::new(bounds.min_x() + 8.0 + file_w, cur_y + 3.0),
                             Rect::from_xywh(bounds.min_x() + 8.0 + file_w, cur_y + 3.0, badge_w, font.line_height),
-                            theme.editor_line_number,
+                            theme.chrome.badge_fg,
                             font.font_size * 0.85,
                         )
                         .with_font_metrics(font),

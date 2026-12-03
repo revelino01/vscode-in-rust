@@ -2093,13 +2093,18 @@ impl View for NotebookEditorView {
                 let border_color = if is_active {
                     theme.activity_bar_active_border
                 } else {
-                    theme.panel_border
+                    theme.chrome.notebook_cell_border
+                };
+                let card_bg = if is_active {
+                    theme.chrome.notebook_selected_cell_bg
+                } else {
+                    theme.tab_inactive_bg
                 };
 
                 // Card background + border
                 scene.push_quad(
                     Quad::new(card_rect)
-                        .with_background(theme.tab_inactive_bg)
+                        .with_background(card_bg)
                         .with_border(border_color, if is_active { 1.5 } else { 1.0 })
                         .with_corner_radius(4.0),
                 );

@@ -807,7 +807,7 @@ fn render_grid_snapshot(
         if cy < pane_rect.max_y() {
             scene.push_finite_quad(
                 Quad::new(Rect::from_xywh(cx, cy, char_w.max(2.0), line_h))
-                    .with_background(theme.editor_cursor),
+                    .with_background(theme.chrome.terminal_cursor),
             );
         }
     }
@@ -874,7 +874,7 @@ impl TerminalPanelView {
                     Quad::new(*tab_rect)
                         .with_background(theme.tab_active_bg)
                         .with_border_edges(
-                            theme.activity_bar_active_border,
+                            theme.chrome.terminal_tab_active_border,
                             Edges::new(0.0, 0.0, 2.0, 0.0),
                         ),
                 );
@@ -1049,7 +1049,7 @@ impl TerminalPanelView {
                             let color = if line_text.contains("timed out") || line_text.starts_with("cd: ") {
                                 theme.editor_error_foreground
                             } else {
-                                theme.editor_foreground
+                                theme.chrome.terminal_fg
                             };
                             scene.push_finite_text(
                                 GlyphRun::new(
@@ -1096,7 +1096,7 @@ impl TerminalPanelView {
                                             input_w,
                                             line_h,
                                         ),
-                                        theme.editor_foreground,
+                                        theme.chrome.terminal_fg,
                                         font.font_size,
                                     )
                                     .with_font_metrics(font),
@@ -1109,7 +1109,7 @@ impl TerminalPanelView {
                                     + font.line_full_width(term.input_before_cursor(), 4);
                                 scene.push_finite_quad(
                                     Quad::new(Rect::from_xywh(cursor_x, y, 2.0, line_h))
-                                        .with_background(theme.editor_cursor),
+                                        .with_background(theme.chrome.terminal_cursor),
                                 );
                             }
                         }

@@ -110,6 +110,262 @@ impl WidgetColors {
     }
 }
 
+/// Colours of workbench chrome and editor decorations. Themes that leave a token unset
+/// keep the colour the surface used before.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct ChromeColors {
+    pub title_bar_bg: Rgba,
+    pub title_bar_fg: Rgba,
+    pub title_bar_inactive_bg: Rgba,
+    pub title_bar_inactive_fg: Rgba,
+    pub status_debug_bg: Rgba,
+    pub status_debug_fg: Rgba,
+    pub status_no_folder_bg: Rgba,
+    pub status_remote_bg: Rgba,
+    pub status_remote_fg: Rgba,
+    pub tabs_header_bg: Rgba,
+    pub tabs_header_border: Rgba,
+    pub tab_active_border_top: Rgba,
+    pub tab_unfocused_border_top: Rgba,
+    pub side_section_bg: Rgba,
+    pub side_section_border: Rgba,
+    pub panel_title_active_fg: Rgba,
+    pub panel_title_inactive_fg: Rgba,
+    pub panel_title_active_border: Rgba,
+    pub link_fg: Rgba,
+    pub description_fg: Rgba,
+    pub placeholder_fg: Rgba,
+    pub keybinding_label_fg: Rgba,
+    pub button_fg: Rgba,
+    pub button_secondary_fg: Rgba,
+    pub button_border: Rgba,
+    pub list_selection_fg: Rgba,
+    pub quick_selection_fg: Rgba,
+    pub menu_selection_fg: Rgba,
+    pub menu_separator: Rgba,
+    pub terminal_fg: Rgba,
+    pub terminal_cursor: Rgba,
+    pub terminal_tab_active_border: Rgba,
+    pub find_match_bg: Rgba,
+    pub find_match_highlight_bg: Rgba,
+    pub inactive_selection_bg: Rgba,
+    pub stack_frame_bg: Rgba,
+    pub debug_toolbar_bg: Rgba,
+    pub notebook_cell_border: Rgba,
+    pub notebook_selected_cell_bg: Rgba,
+    pub option_active_bg: Rgba,
+    pub option_active_border: Rgba,
+    pub option_active_fg: Rgba,
+    pub settings_header_fg: Rgba,
+    pub settings_modified: Rgba,
+    pub dropdown_bg: Rgba,
+    pub dropdown_border: Rgba,
+    pub dropdown_fg: Rgba,
+    pub checkbox_bg: Rgba,
+    pub checkbox_border: Rgba,
+    pub settings_input_border: Rgba,
+    pub badge_bg: Rgba,
+    pub badge_fg: Rgba,
+}
+
+impl ChromeColors {
+    fn derived(base: &WorkbenchThemeStyles) -> Self {
+        Self {
+            title_bar_bg: base.activity_bar_bg,
+            title_bar_fg: base.sidebar_fg,
+            title_bar_inactive_bg: base.activity_bar_bg,
+            title_bar_inactive_fg: base.tab_inactive_fg,
+            status_debug_bg: base.statusbar_bg,
+            status_debug_fg: base.statusbar_fg,
+            status_no_folder_bg: base.statusbar_bg,
+            status_remote_bg: base.statusbar_bg,
+            status_remote_fg: base.statusbar_fg,
+            tabs_header_bg: base.tab_inactive_bg,
+            tabs_header_border: base.tab_border,
+            tab_active_border_top: base.activity_bar_active_border,
+            tab_unfocused_border_top: base.tab_border,
+            side_section_bg: base.panel_bg,
+            side_section_border: base.panel_border,
+            panel_title_active_fg: base.tab_active_fg,
+            panel_title_inactive_fg: base.tab_inactive_fg,
+            panel_title_active_border: base.activity_bar_active_border,
+            link_fg: base.focus_border,
+            description_fg: base.tab_inactive_fg,
+            placeholder_fg: base.tab_inactive_fg,
+            keybinding_label_fg: base.tab_inactive_fg,
+            button_fg: base.activity_bar_fg,
+            button_secondary_fg: base.activity_bar_fg,
+            button_border: base.command_palette_border,
+            list_selection_fg: base.editor_foreground,
+            quick_selection_fg: base.command_palette_fg,
+            menu_selection_fg: base.command_palette_fg,
+            menu_separator: base.panel_border,
+            terminal_fg: base.editor_foreground,
+            terminal_cursor: base.editor_cursor,
+            terminal_tab_active_border: base.activity_bar_active_border,
+            find_match_bg: Rgba::new(0.92, 0.55, 0.12, 0.45),
+            find_match_highlight_bg: Rgba::new(0.80, 0.45, 0.10, 0.22),
+            inactive_selection_bg: base.editor_selection,
+            stack_frame_bg: Rgba::new(0.4, 0.4, 0.1, 0.3),
+            debug_toolbar_bg: base.command_palette_bg,
+            notebook_cell_border: base.panel_border,
+            notebook_selected_cell_bg: base.editor_current_line,
+            option_active_bg: base.command_palette_selected_bg,
+            option_active_border: base.command_palette_border,
+            option_active_fg: base.command_palette_fg,
+            settings_header_fg: base.editor_foreground,
+            settings_modified: base.activity_bar_active_border,
+            dropdown_bg: base.command_palette_bg,
+            dropdown_border: base.command_palette_border,
+            dropdown_fg: base.editor_foreground,
+            checkbox_bg: base.command_palette_bg,
+            checkbox_border: base.command_palette_border,
+            settings_input_border: base.command_palette_border,
+            badge_bg: base.panel_bg,
+            badge_fg: base.editor_line_number,
+        }
+    }
+
+    fn from_theme(theme: &ColorTheme, base: &WorkbenchThemeStyles) -> Self {
+        let fallback = Self::derived(base);
+        let pick = |tokens: &[&str], otherwise: Rgba| {
+            tokens
+                .iter()
+                .find_map(|token| WorkbenchThemeStyles::resolve_opt(theme, token))
+                .unwrap_or(otherwise)
+        };
+        Self {
+            title_bar_bg: pick(&["titleBar.activeBackground"], fallback.title_bar_bg),
+            title_bar_fg: pick(&["titleBar.activeForeground"], fallback.title_bar_fg),
+            title_bar_inactive_bg: pick(
+                &["titleBar.inactiveBackground"],
+                fallback.title_bar_inactive_bg,
+            ),
+            title_bar_inactive_fg: pick(
+                &["titleBar.inactiveForeground"],
+                fallback.title_bar_inactive_fg,
+            ),
+            status_debug_bg: pick(&["statusBar.debuggingBackground"], fallback.status_debug_bg),
+            status_debug_fg: pick(&["statusBar.debuggingForeground"], fallback.status_debug_fg),
+            status_no_folder_bg: pick(
+                &["statusBar.noFolderBackground"],
+                fallback.status_no_folder_bg,
+            ),
+            status_remote_bg: pick(&["statusBarItem.remoteBackground"], fallback.status_remote_bg),
+            status_remote_fg: pick(&["statusBarItem.remoteForeground"], fallback.status_remote_fg),
+            tabs_header_bg: pick(&["editorGroupHeader.tabsBackground"], fallback.tabs_header_bg),
+            tabs_header_border: pick(
+                &["editorGroupHeader.tabsBorder"],
+                fallback.tabs_header_border,
+            ),
+            tab_active_border_top: pick(&["tab.activeBorderTop"], fallback.tab_active_border_top),
+            tab_unfocused_border_top: pick(
+                &["tab.unfocusedActiveBorderTop"],
+                fallback.tab_unfocused_border_top,
+            ),
+            side_section_bg: pick(&["sideBarSectionHeader.background"], fallback.side_section_bg),
+            side_section_border: pick(
+                &["sideBarSectionHeader.border"],
+                fallback.side_section_border,
+            ),
+            panel_title_active_fg: pick(
+                &["panelTitle.activeForeground"],
+                fallback.panel_title_active_fg,
+            ),
+            panel_title_inactive_fg: pick(
+                &["panelTitle.inactiveForeground"],
+                fallback.panel_title_inactive_fg,
+            ),
+            panel_title_active_border: pick(
+                &["panelTitle.activeBorder"],
+                fallback.panel_title_active_border,
+            ),
+            link_fg: pick(&["textLink.foreground"], fallback.link_fg),
+            description_fg: pick(&["descriptionForeground"], fallback.description_fg),
+            placeholder_fg: pick(&["input.placeholderForeground"], fallback.placeholder_fg),
+            keybinding_label_fg: pick(
+                &["keybindingLabel.foreground"],
+                fallback.keybinding_label_fg,
+            ),
+            button_fg: pick(&["button.foreground"], fallback.button_fg),
+            button_secondary_fg: pick(
+                &["button.secondaryForeground"],
+                fallback.button_secondary_fg,
+            ),
+            button_border: pick(&["button.border"], fallback.button_border),
+            list_selection_fg: pick(
+                &["list.activeSelectionForeground"],
+                fallback.list_selection_fg,
+            ),
+            quick_selection_fg: pick(
+                &["quickInputList.focusForeground", "list.activeSelectionForeground"],
+                fallback.quick_selection_fg,
+            ),
+            menu_selection_fg: pick(
+                &["menu.selectionForeground", "list.activeSelectionForeground"],
+                fallback.menu_selection_fg,
+            ),
+            menu_separator: pick(&["menu.separatorBackground"], fallback.menu_separator),
+            terminal_fg: pick(&["terminal.foreground"], fallback.terminal_fg),
+            terminal_cursor: pick(&["terminalCursor.foreground"], fallback.terminal_cursor),
+            terminal_tab_active_border: pick(
+                &["terminal.tab.activeBorder"],
+                fallback.terminal_tab_active_border,
+            ),
+            find_match_bg: pick(&["editor.findMatchBackground"], fallback.find_match_bg),
+            find_match_highlight_bg: pick(
+                &["editor.findMatchHighlightBackground"],
+                fallback.find_match_highlight_bg,
+            ),
+            inactive_selection_bg: pick(
+                &["editor.inactiveSelectionBackground"],
+                fallback.inactive_selection_bg,
+            ),
+            stack_frame_bg: pick(
+                &["editor.stackFrameHighlightBackground"],
+                fallback.stack_frame_bg,
+            ),
+            debug_toolbar_bg: pick(&["debugToolBar.background"], fallback.debug_toolbar_bg),
+            notebook_cell_border: pick(
+                &["notebook.cellBorderColor"],
+                fallback.notebook_cell_border,
+            ),
+            notebook_selected_cell_bg: pick(
+                &["notebook.selectedCellBackground"],
+                fallback.notebook_selected_cell_bg,
+            ),
+            option_active_bg: pick(&["inputOption.activeBackground"], fallback.option_active_bg),
+            option_active_border: pick(
+                &["inputOption.activeBorder"],
+                fallback.option_active_border,
+            ),
+            option_active_fg: pick(&["inputOption.activeForeground"], fallback.option_active_fg),
+            settings_header_fg: pick(&["settings.headerForeground"], fallback.settings_header_fg),
+            settings_modified: pick(
+                &["settings.modifiedItemIndicator"],
+                fallback.settings_modified,
+            ),
+            dropdown_bg: pick(
+                &["settings.dropdownBackground", "dropdown.background"],
+                fallback.dropdown_bg,
+            ),
+            dropdown_border: pick(
+                &["settings.dropdownBorder", "dropdown.border"],
+                fallback.dropdown_border,
+            ),
+            dropdown_fg: pick(&["dropdown.foreground"], fallback.dropdown_fg),
+            checkbox_bg: pick(&["checkbox.background"], fallback.checkbox_bg),
+            checkbox_border: pick(&["checkbox.border"], fallback.checkbox_border),
+            badge_bg: pick(&["badge.background"], fallback.badge_bg),
+            badge_fg: pick(&["badge.foreground"], fallback.badge_fg),
+            settings_input_border: pick(
+                &["settings.textInputBorder", "settings.numberInputBorder", "input.border"],
+                fallback.settings_input_border,
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkbenchThemeStyles {
     // Editor styles
@@ -189,6 +445,8 @@ pub struct WorkbenchThemeStyles {
     pub contrast_active_border: Option<Rgba>,
     #[serde(default)]
     pub widgets: WidgetColors,
+    #[serde(default)]
+    pub chrome: ChromeColors,
 }
 
 impl Default for WorkbenchThemeStyles {
@@ -261,8 +519,10 @@ impl WorkbenchThemeStyles {
             contrast_border: None,
             contrast_active_border: None,
             widgets: WidgetColors::default(),
+            chrome: ChromeColors::default(),
         };
         styles.widgets = WidgetColors::derived(&styles);
+        styles.chrome = ChromeColors::derived(&styles);
         styles
     }
 
@@ -320,6 +580,7 @@ impl WorkbenchThemeStyles {
             ..Self::dark_default()
         };
         styles.widgets = WidgetColors::derived(&styles);
+        styles.chrome = ChromeColors::derived(&styles);
         styles
     }
 
@@ -373,7 +634,9 @@ impl WorkbenchThemeStyles {
                 "editorGroup.border",
                 contrast_border.unwrap_or(d.editor_gutter_border),
             ),
-            editor_error_foreground: Self::resolve(theme, "editorError.foreground", d.editor_error_foreground),
+            editor_error_foreground: Self::resolve_opt(theme, "editorError.foreground").unwrap_or_else(
+                || Self::resolve(theme, "errorForeground", d.editor_error_foreground),
+            ),
             editor_warning_foreground: Self::resolve(theme, "editorWarning.foreground", d.editor_warning_foreground),
             editor_info_foreground: Self::resolve(theme, "editorInfo.foreground", d.editor_info_foreground),
             editor_hint_foreground: Self::resolve(theme, "editorHint.foreground", d.editor_hint_foreground),
@@ -394,13 +657,16 @@ impl WorkbenchThemeStyles {
             activity_bar_badge_fg: Self::resolve(theme, "activityBarBadge.foreground", d.activity_bar_badge_fg),
 
             sidebar_bg: Self::resolve(theme, "sideBar.background", d.sidebar_bg),
-            sidebar_fg: Self::resolve(theme, "sideBar.foreground", d.sidebar_fg),
+            sidebar_fg: Self::resolve_opt(theme, "sideBar.foreground")
+                .unwrap_or_else(|| Self::resolve(theme, "foreground", d.sidebar_fg)),
             sidebar_border: Self::resolve(
                 theme,
                 "sideBar.border",
                 contrast_border.unwrap_or(d.sidebar_border),
             ),
-            sidebar_header_fg: Self::resolve(theme, "sideBarSectionHeader.foreground", d.sidebar_header_fg),
+            sidebar_header_fg: Self::resolve_opt(theme, "sideBarTitle.foreground").unwrap_or_else(|| {
+                Self::resolve(theme, "sideBarSectionHeader.foreground", d.sidebar_header_fg)
+            }),
 
             statusbar_bg: Self::resolve(theme, "statusBar.background", d.statusbar_bg),
             statusbar_fg: Self::resolve(theme, "statusBar.foreground", d.statusbar_fg),
@@ -489,8 +755,10 @@ impl WorkbenchThemeStyles {
             contrast_border,
             contrast_active_border,
             widgets: WidgetColors::default(),
+            chrome: ChromeColors::default(),
         };
         styles.widgets = WidgetColors::from_theme(theme, &styles);
+        styles.chrome = ChromeColors::from_theme(theme, &styles);
         styles
     }
 

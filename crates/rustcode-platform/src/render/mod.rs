@@ -34,7 +34,9 @@ pub use file_icons::{FileIcons, FILE_ICON_ADVANCE};
 pub use geometry::{Corners, Edges, Point, Rect, Size};
 pub use scene::{GlyphRun, Quad, Scene, SceneNode, Shadow};
 pub use surface::{MockRenderSurface, RenderSurface};
-pub use theme_style::{ime_text_display_width, render_ime_preedit, WidgetColors, WorkbenchThemeStyles};
+pub use theme_style::{
+    ime_text_display_width, render_ime_preedit, ChromeColors, WidgetColors, WorkbenchThemeStyles,
+};
 pub use view::{GpuiElement, View, ViewContext};
 pub use wgpu_surface::{
     clamp_corner_radii, sanitize_scale_factor, AtlasInsertResult, ClipStack, DrawCommand,

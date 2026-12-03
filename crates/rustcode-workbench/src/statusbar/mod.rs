@@ -247,6 +247,13 @@ impl View for StatusBarView {
         let rects = self.item_rects(bounds, font);
         for (item, rect) in rects {
             let text_y = rect.min_y() + (bounds.height() - font.line_height) / 2.0;
+            let mut color = theme.statusbar_fg;
+            if item.id == "workbench.status.remoteIndicator" {
+                scene.push_finite_quad(
+                    Quad::new(rect).with_background(theme.chrome.status_remote_bg),
+                );
+                color = theme.chrome.status_remote_fg;
+            }
             let _ = push_label_glyph_runs(
                 scene,
                 &item.text,
@@ -254,7 +261,7 @@ impl View for StatusBarView {
                 rect,
                 font,
                 item_font_size,
-                theme.statusbar_fg,
+                color,
                 false,
                 false,
                 false,

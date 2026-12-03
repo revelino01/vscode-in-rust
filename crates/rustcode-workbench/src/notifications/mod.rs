@@ -479,7 +479,7 @@ impl View for NotificationsOverlay {
                 offset: Point::new(0.0, 4.0),
                 blur: 12.0,
                 spread: 0.0,
-                color: Rgba::new(0.0, 0.0, 0.0, 0.35),
+                color: theme.widgets.widget_shadow,
             });
 
             // Dialogs use the editor widget colours, toasts the notification colours.
@@ -567,6 +567,7 @@ impl View for NotificationsOverlay {
                 scene.push_finite_quad(
                     Quad::new(*btn_rect)
                         .with_background(theme.widgets.button_bg)
+                        .with_border(theme.chrome.button_border, 1.0)
                         .with_corner_radius(3.0),
                 );
                 let tx = (btn_rect.min_x() + 7.0).min(btn_rect.max_x());
@@ -585,7 +586,7 @@ impl View for NotificationsOverlay {
                     text_rect,
                     font,
                     font.font_size * 0.9,
-                    theme.activity_bar_fg,
+                    theme.chrome.button_fg,
                     false,
                     false,
                     false,

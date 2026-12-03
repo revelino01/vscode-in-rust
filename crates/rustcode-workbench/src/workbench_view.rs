@@ -2342,14 +2342,17 @@ impl View for WorkbenchView {
                     scene.push_quad(
                         Quad::new(tab_rect)
                             .with_background(theme.tab_active_bg)
-                            .with_border_edges(theme.activity_bar_active_border, Edges::new(0.0, 0.0, 2.0, 0.0)),
+                            .with_border_edges(
+                                theme.chrome.panel_title_active_border,
+                                Edges::new(0.0, 0.0, 2.0, 0.0),
+                            ),
                     );
                 }
 
                 let text_color = if is_active {
-                    theme.tab_active_fg
+                    theme.chrome.panel_title_active_fg
                 } else {
-                    theme.tab_inactive_fg
+                    theme.chrome.panel_title_inactive_fg
                 };
 
                 push_label_glyph_runs(
@@ -2409,10 +2412,18 @@ impl View for WorkbenchView {
 
         // 6. Status bar
         if self.layout.status_bar_visible {
+            let mut status_theme = theme.clone();
+            if self.debug_sidebar.session.is_active {
+                status_theme.statusbar_bg = theme.chrome.status_debug_bg;
+                status_theme.statusbar_fg = theme.chrome.status_debug_fg;
+            } else if self.workspace.folders().is_empty() {
+                status_theme.statusbar_bg = theme.chrome.status_no_folder_bg;
+            }
             if let Some(merged) = self.merged_status_bar() {
-                StatusBarView::new(merged).render(regions.status_bar, theme, ui_font, scene);
+                StatusBarView::new(merged).render(regions.status_bar, &status_theme, ui_font, scene);
             } else {
-                self.status_bar.render(regions.status_bar, theme, ui_font, scene);
+                self.status_bar
+                    .render(regions.status_bar, &status_theme, ui_font, scene);
             }
         }
 

@@ -169,17 +169,17 @@ impl View for KeybindingsView {
                 .with_background(theme.widgets.input_bg)
                 .with_border(theme.widgets.input_border, 1.0),
         );
-        let search_text = if self.query.is_empty() {
-            "Search keybindings"
+        let (search_text, search_color) = if self.query.is_empty() {
+            ("Search keybindings", theme.chrome.placeholder_fg)
         } else {
-            self.query.as_str()
+            (self.query.as_str(), theme.widgets.input_fg)
         };
         cell(
             scene,
             search_text,
             Rect::from_xywh(x + 6.0, search.min_y() + 2.0, width - 12.0, 20.0),
             font,
-            theme.widgets.input_fg,
+            search_color,
         );
 
         let heading_y = bounds.min_y() + HEADER_H - ROW_H;
@@ -189,7 +189,13 @@ impl View for KeybindingsView {
             Rect::from_xywh(start, y, (end - start - 8.0).max(0.0), ROW_H)
         };
         for (index, (heading, _)) in COLUMNS.iter().enumerate() {
-            cell(scene, heading, column(index, heading_y), font, theme.tab_inactive_fg);
+            cell(
+                scene,
+                heading,
+                column(index, heading_y),
+                font,
+                theme.chrome.description_fg,
+            );
         }
 
         let filtered = self.filtered();
@@ -220,7 +226,11 @@ impl View for KeybindingsView {
                     value,
                     column(column_index, y),
                     font,
-                    theme.editor_foreground,
+                    if index == self.selected {
+                        theme.chrome.list_selection_fg
+                    } else {
+                        theme.editor_foreground
+                    },
                 );
             }
             hits.push((row_rect, index));

@@ -121,8 +121,8 @@ impl View for PortsView {
         scene.push_clip(bounds);
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.panel_bg));
         let fg = theme.editor_foreground;
-        let muted = theme.tab_inactive_fg;
-        let link = theme.focus_border;
+        let muted = theme.chrome.description_fg;
+        let link = theme.chrome.link_fg;
         let mut rows = Rows {
             scene: &mut *scene,
             font,
@@ -218,8 +218,8 @@ impl View for RemoteExplorerView {
         scene.push_clip(bounds);
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.sidebar_bg));
         let fg = theme.editor_foreground;
-        let muted = theme.tab_inactive_fg;
-        let link = theme.focus_border;
+        let muted = theme.chrome.description_fg;
+        let link = theme.chrome.link_fg;
         let width = (bounds.width() - 20.0).max(0.0);
         let mut rows = Rows {
             scene: &mut *scene,

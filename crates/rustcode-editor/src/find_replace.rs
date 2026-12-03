@@ -582,15 +582,18 @@ impl FindReplaceWidget {
             if !rect.is_finite_positive() {
                 return;
             }
-            let bg = if active {
-                theme.widgets.button_bg
+            let (bg, border) = if active {
+                (
+                    theme.chrome.option_active_bg,
+                    theme.chrome.option_active_border,
+                )
             } else {
-                theme.widgets.button_secondary_bg
+                (theme.widgets.button_secondary_bg, theme.widgets.widget_border)
             };
             scene.push_quad(
                 Quad::new(rect)
                     .with_background(bg)
-                    .with_border(theme.widgets.widget_border, 1.0)
+                    .with_border(border, 1.0)
                     .with_corner_radius(2.0),
             );
             if rect.width() > 4.0 && rect.height() > 4.0 {
@@ -607,7 +610,11 @@ impl FindReplaceWidget {
                             label.to_string(),
                             Point::new(lx, ly),
                             Rect::from_xywh(lx, ly, label_w, lh),
-                            theme.command_palette_fg,
+                            if active {
+                                theme.chrome.option_active_fg
+                            } else {
+                                theme.widgets.widget_fg
+                            },
                             btn_font_size,
                         )
                         .with_font_metrics(font),

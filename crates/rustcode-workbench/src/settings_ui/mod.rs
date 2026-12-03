@@ -1229,7 +1229,7 @@ impl View for SettingsUiView {
                                 2.0,
                                 item_h - 12.0,
                             ))
-                            .with_background(theme.activity_bar_active_border),
+                            .with_background(theme.chrome.settings_modified),
                         );
 
                         let reset_w = (font.text_width("Reset") + 14.0).max(48.0);
@@ -1241,7 +1241,7 @@ impl View for SettingsUiView {
                         );
                         scene.push_quad(
                             Quad::new(reset_rect)
-                                .with_background(theme.tab_inactive_bg)
+                                .with_background(theme.widgets.button_secondary_bg)
                                 .with_border(theme.panel_border, 1.0)
                                 .with_corner_radius(3.0),
                         );
@@ -1249,7 +1249,7 @@ impl View for SettingsUiView {
                             "Reset".to_string(),
                             Point::new(reset_rect.min_x() + 7.0, reset_rect.min_y() + 2.0),
                             reset_rect,
-                            theme.editor_foreground,
+                            theme.chrome.button_secondary_fg,
                             font.font_size * 0.85,
                         ).with_font_metrics(font));
                         if let Some(clipped_reset) = reset_rect.intersect(&list_rect) {
@@ -1267,7 +1267,7 @@ impl View for SettingsUiView {
                             item.title.clone(),
                             Point::new(content_x, cur_y + 6.0),
                             Rect::from_xywh(content_x, cur_y + 6.0, title_w + 4.0, font.line_height),
-                            theme.editor_foreground,
+                            theme.chrome.settings_header_fg,
                             font.font_size * 0.95,
                         ).with_font_metrics(font)
                         .with_style(true, false, false),
@@ -1305,12 +1305,12 @@ impl View for SettingsUiView {
                             let bg = if checked {
                                 theme.list_active_selection_bg
                             } else {
-                                theme.command_palette_bg
+                                theme.chrome.checkbox_bg
                             };
                             scene.push_quad(
                                 Quad::new(pill_rect)
                                     .with_background(bg)
-                                    .with_border(theme.command_palette_border, 1.0)
+                                    .with_border(theme.chrome.checkbox_border, 1.0)
                                     .with_corner_radius(3.0),
                             );
                             scene.push_text(GlyphRun::new(
@@ -1342,12 +1342,12 @@ impl View for SettingsUiView {
                                 let bg = if is_sel {
                                     theme.list_active_selection_bg
                                 } else {
-                                    theme.command_palette_bg
+                                    theme.chrome.dropdown_bg
                                 };
                                 scene.push_quad(
                                     Quad::new(opt_rect)
                                         .with_background(bg)
-                                        .with_border(theme.command_palette_border, 1.0)
+                                        .with_border(theme.chrome.dropdown_border, 1.0)
                                         .with_corner_radius(3.0),
                                 );
                                 scene.push_text(GlyphRun::new(
@@ -1357,7 +1357,7 @@ impl View for SettingsUiView {
                                     if is_sel {
                                         theme.tab_active_fg
                                     } else {
-                                        theme.editor_foreground
+                                        theme.chrome.dropdown_fg
                                     },
                                     font.font_size * 0.85,
                                 ).with_font_metrics(font));
@@ -1391,8 +1391,15 @@ impl View for SettingsUiView {
                             };
                             scene.push_quad(
                                 Quad::new(input_rect)
-                                    .with_background(theme.command_palette_bg)
-                                    .with_border(border, 1.0)
+                                    .with_background(theme.widgets.input_bg)
+                                    .with_border(
+                                        if border == theme.command_palette_border {
+                                            theme.chrome.settings_input_border
+                                        } else {
+                                            border
+                                        },
+                                        1.0,
+                                    )
                                     .with_corner_radius(3.0),
                             );
                             scene.push_text(GlyphRun::new(

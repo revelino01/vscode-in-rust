@@ -93,7 +93,7 @@ impl View for WelcomeView {
         let mut y = bounds.min_y() + 32.0;
         let title_size = font.font_size * 2.2;
         let heading_size = font.font_size * 1.4;
-        let link = theme.focus_border;
+        let link = theme.chrome.link_fg;
 
         let title = line(
             scene,
@@ -151,7 +151,7 @@ impl View for WelcomeView {
                 width,
                 font,
                 font.font_size,
-                theme.tab_inactive_fg,
+                theme.chrome.description_fg,
             );
         }
         for path in &self.recent {

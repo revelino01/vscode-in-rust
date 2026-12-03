@@ -4471,7 +4471,7 @@ impl View for EditorView {
                     font.line_height,
                 );
                 scene.push_finite_quad(
-                    Quad::new(hl_rect).with_background(Rgba::new(0.4, 0.4, 0.1, 0.3)),
+                    Quad::new(hl_rect).with_background(theme.chrome.stack_frame_bg),
                 );
             }
 
@@ -4540,9 +4540,12 @@ impl View for EditorView {
                             let sel_x = seg_origin_x + start_x;
                             let sel_w = (end_x - start_x).max(4.0);
                             let sel_rect = Rect::from_xywh(sel_x, line_y, sel_w, font.line_height);
-                            scene.push_finite_quad(
-                                Quad::new(sel_rect).with_background(theme.editor_selection),
-                            );
+                            let selection = if self.is_focused {
+                                theme.editor_selection
+                            } else {
+                                theme.chrome.inactive_selection_bg
+                            };
+                            scene.push_finite_quad(Quad::new(sel_rect).with_background(selection));
                         }
                     }
                 }
@@ -4620,9 +4623,9 @@ impl View for EditorView {
                             let hl_rect = Rect::from_xywh(hl_x, line_y, hl_w, font.line_height);
                             let is_current = self.find_replace.current_match == Some(m_idx);
                             let color = if is_current {
-                                Rgba::new(0.92, 0.55, 0.12, 0.45)
+                                theme.chrome.find_match_bg
                             } else {
-                                Rgba::new(0.80, 0.45, 0.10, 0.22)
+                                theme.chrome.find_match_highlight_bg
                             };
                             scene.push_finite_quad(Quad::new(hl_rect).with_background(color));
                         }

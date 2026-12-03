@@ -568,7 +568,9 @@ impl View for WorkbenchContextMenu {
                         (rect.width() - 16.0).max(0.0),
                         1.0,
                     );
-                    scene.push_finite_quad(Quad::new(line_rect).with_background(theme.panel_border));
+                    scene.push_finite_quad(
+                        Quad::new(line_rect).with_background(theme.chrome.menu_separator),
+                    );
                     cur_y += Self::SEPARATOR_HEIGHT;
                 }
                 MenuDisplayEntry::Item {
@@ -594,7 +596,11 @@ impl View for WorkbenchContextMenu {
                             label.clone(),
                             Point::new(row_rect.min_x() + 10.0, text_y),
                             row_rect,
-                            theme.command_palette_fg,
+                            if self.selected_item == Some(idx) {
+                                theme.chrome.menu_selection_fg
+                            } else {
+                                theme.widgets.menu_fg
+                            },
                             font.font_size,
                         )
                         .with_font_metrics(font),

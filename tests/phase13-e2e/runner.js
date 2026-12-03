@@ -2,15 +2,18 @@
 'use strict';
 // Phase 13 GUI verification.
 //   tier 1  keymap parity with VS Code (Node only)
-//   tier 2  window integration: title, decorations, drag and drop
+//   tier 2  window integration: title, decorations, drag and drop, state restore
 //   tier 3  text measurement accuracy and screenshots
 //   tier 4  frame pacing: idle redraws and scroll frame time
 // Tiers 2-4 build the desktop binary and drive it with `--test-driver` (use xvfb-run on a
 // headless Linux machine). `--syntax-check` only parses; it never builds.
+// Screenshots are compared with goldens/<platform>/ when a golden exists; none are committed
+// yet, so new ones are only recorded in output/.
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
+const { difference, readPng } = require('./golden');
 
 const here = __dirname;
 const root = path.resolve(here, '..', '..');
@@ -34,7 +37,12 @@ if (!['1', '2', '3', '4', 'all'].includes(opts.tier)) {
 }
 
 const jsTests = path.join(here, 'js');
-const driverScripts = { 2: 'tier2_window.json', 3: 'tier3_text.json', 4: 'tier4_frames.json' };
+// Scripts of one tier run in order against the same workspace and user data.
+const driverScripts = {
+  2: ['tier2_window.json', 'tier2_restore.json'],
+  3: ['tier3_text.json'],
+  4: ['tier4_frames.json'],
+};
 
 function run(label, command, args, cwd) {
   const result = spawnSync(command, args, {
@@ -48,7 +56,8 @@ function run(label, command, args, cwd) {
 
 function syntaxCheck() {
   const results = [];
-  const js = [__filename, ...fs.readdirSync(jsTests).map((f) => path.join(jsTests, f))];
+  const js = [__filename, path.join(here, 'golden.js'),
+    ...fs.readdirSync(jsTests).map((f) => path.join(jsTests, f))];
   for (const file of js) {
     results.push(run(`node --check ${path.basename(file)}`, process.execPath, ['--check', file], root));
   }
@@ -82,33 +91,49 @@ function binary() {
   return path.join(target, 'debug', process.platform === 'win32' ? 'rustcode.exe' : 'rustcode');
 }
 
+function compareScreenshots(dir) {
+  return fs.readdirSync(dir).filter((f) => f.endsWith('.png')).map((name) => {
+    const golden = path.join(here, 'goldens', process.platform, name);
+    if (!fs.existsSync(golden)) {
+      return { label: `screenshot ${name} recorded (no golden)`, ok: true };
+    }
+    const fraction = difference(readPng(path.join(dir, name)), readPng(golden));
+    return {
+      label: `screenshot ${name} differs in ${(fraction * 100).toFixed(2)}% of pixels`,
+      ok: fraction <= 0.01,
+    };
+  });
+}
+
 function driverTier(tier) {
-  const name = driverScripts[tier];
   const dir = path.join(output, `tier${tier}`);
   fs.rmSync(dir, { recursive: true, force: true });
   const workspace = path.join(dir, 'workspace');
   createWorkspace(workspace);
-  const script = path.join(dir, name);
-  // The custom title bar replaces OS decorations except on macOS.
-  const decorated = process.platform === 'darwin';
-  fs.writeFileSync(script, fs.readFileSync(path.join(here, 'scripts', name), 'utf8')
-    .replace('"__DECORATED__"', String(decorated)));
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'rustcode-phase13-'));
-  const result = run(`tier ${tier}: ${name}`, binary(), [
-    '--gui', '--disable-extensions',
-    '--user-data-dir', path.join(temp, 'data'),
-    '--extensions-dir', path.join(temp, 'extensions'),
-    '--test-driver', script,
-    workspace,
-  ], workspace);
-  const report = script.replace(/\.json$/, '.report.json');
-  if (fs.existsSync(report)) {
-    for (const step of JSON.parse(fs.readFileSync(report, 'utf8')).steps.filter((s) => !s.ok)) {
-      console.error(`step ${step.index} ${JSON.stringify(step.step)}: ${step.message}`);
+  const results = [];
+  for (const name of driverScripts[tier]) {
+    const script = path.join(dir, name);
+    // The custom title bar replaces OS decorations except on macOS.
+    const decorated = process.platform === 'darwin';
+    fs.writeFileSync(script, fs.readFileSync(path.join(here, 'scripts', name), 'utf8')
+      .replace('"__DECORATED__"', String(decorated)));
+    results.push(run(`tier ${tier}: ${name}`, binary(), [
+      '--gui', '--disable-extensions',
+      '--user-data-dir', path.join(temp, 'data'),
+      '--extensions-dir', path.join(temp, 'extensions'),
+      '--test-driver', script,
+      workspace,
+    ], workspace));
+    const report = script.replace(/\.json$/, '.report.json');
+    if (fs.existsSync(report)) {
+      for (const step of JSON.parse(fs.readFileSync(report, 'utf8')).steps.filter((s) => !s.ok)) {
+        console.error(`step ${step.index} ${JSON.stringify(step.step)}: ${step.message}`);
+      }
     }
   }
   fs.rmSync(temp, { recursive: true, force: true });
-  return result;
+  return [...results, ...compareScreenshots(dir)];
 }
 
 let results = [];
@@ -117,7 +142,7 @@ if (opts.syntaxCheck) {
 } else {
   const tiers = opts.tier === 'all' ? [1, 2, 3, 4] : [Number(opts.tier)];
   const wanted = tiers.filter((t) => !opts.filter || `tier${t}`.includes(opts.filter)
-    || (driverScripts[t] || 'keymap').includes(opts.filter));
+    || (driverScripts[t] || ['keymap']).some((name) => name.includes(opts.filter)));
   if (wanted.includes(1)) {
     for (const file of fs.readdirSync(jsTests).filter((f) => f.endsWith('.test.js'))) {
       results.push(run(`tier 1: ${file}`, process.execPath, [path.join(jsTests, file)], root));
@@ -128,7 +153,7 @@ if (opts.syntaxCheck) {
     const build = run('build desktop binary', 'cargo',
       ['build', '-j', '2', '-p', 'rustcode-app', '--features', 'desktop', '--bin', 'rustcode'], root);
     results.push(build);
-    if (build.ok) results.push(...gui.map(driverTier));
+    if (build.ok) results.push(...gui.flatMap(driverTier));
   }
 }
 

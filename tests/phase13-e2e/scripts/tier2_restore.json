@@ -1,0 +1,5 @@
+[
+  { "assert_active_editor": "main.rs" },
+  { "assert_title_contains": "main.rs" },
+  { "screenshot": "restored.png" }
+]

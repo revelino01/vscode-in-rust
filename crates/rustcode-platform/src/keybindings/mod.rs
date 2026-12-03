@@ -292,7 +292,12 @@ impl KeybindingService {
 
         // Check if this key could be the first part of a two-key chord
         let bindings = self.bindings.read();
-        let is_chord_prefix = bindings.iter().any(|b| b.chord.second.is_some() && b.chord.first == *key);
+        // Only chords that apply in this context may swallow their first key.
+        let is_chord_prefix = bindings.iter().any(|b| {
+            b.chord.second.is_some()
+                && b.chord.first == *key
+                && b.when.as_ref().is_none_or(|when| when.evaluate(context))
+        });
         if is_chord_prefix {
             *pending = Some(key.clone());
             return None;
@@ -322,6 +327,24 @@ impl KeybindingService {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_default_keymaps_have_no_conflicting_bindings() {
+        for keymap in [
+            include_str!("../../../../resources/default-keymaps/linux.json"),
+            include_str!("../../../../resources/default-keymaps/macos.json"),
+            include_str!("../../../../resources/default-keymaps/windows.json"),
+        ] {
+            let (_, entries) = KeybindingService::parse_entries(keymap).unwrap();
+            let mut seen = std::collections::HashMap::new();
+            for entry in &entries {
+                let key = (entry.key.to_ascii_lowercase(), entry.when.clone());
+                if let Some(previous) = seen.insert(key, entry.command.clone()) {
+                    assert_eq!(previous, entry.command, "conflicting binding {}", entry.key);
+                }
+            }
+        }
+    }
 
     #[test]
     fn test_keybinding_parsing_and_resolution() {

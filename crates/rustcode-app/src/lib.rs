@@ -85,9 +85,12 @@ impl RustCodeContext {
         let config = ConfigurationService::new();
         let commands = CommandRegistry::new();
         let keybindings = KeybindingService::new();
-        let _ = keybindings.load_keybindings_json(include_str!(
-            "../../../resources/default-keymaps/linux.json"
-        ));
+        // VS Code's Windows and Linux defaults differ (e.g. Go Back, Format Document).
+        #[cfg(windows)]
+        let base_keymap = include_str!("../../../resources/default-keymaps/windows.json");
+        #[cfg(not(windows))]
+        let base_keymap = include_str!("../../../resources/default-keymaps/linux.json");
+        let _ = keybindings.load_keybindings_json(base_keymap);
         // macOS adds VS Code's Cmd-based defaults on top of the Ctrl chords, so both work.
         #[cfg(target_os = "macos")]
         let _ = keybindings.load_keybindings_json(include_str!(

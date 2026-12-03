@@ -526,7 +526,7 @@ fn save_native_window_state(win: &ManagedDesktopWindow) {
         .map(|f| f.path.as_path());
     let key = workspace_storage_key(ws_root);
     let state = capture_persisted_window_state(win);
-    let _ = save_window_state(&*win.window.storage_backend, Some(&key), &state);
+    let _ = save_window_state(win.window.storage_backend.as_ref(), Some(&key), &state);
 }
 
 fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
@@ -998,7 +998,7 @@ impl DesktopApp {
                 .first()
                 .map(|f| f.path.as_path());
             let ws_key = workspace_storage_key(ws_root);
-            load_window_state(&*self.storage_backend, Some(&ws_key))
+            load_window_state(self.storage_backend.as_ref(), Some(&ws_key))
                 .ok()
                 .flatten()
                 .map(|raw| {

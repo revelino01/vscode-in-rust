@@ -6,6 +6,30 @@ All notable changes to RustCode are documented here. The format follows
 
 ## [Unreleased]
 
+Phase 13 (native GUI and VS Code parity). Written without local builds; not yet verified by CI.
+
+### Added
+
+- Real text measurement, proportional UI font, editor/terminal font settings, Codicons.
+- Custom/native title bar, window title, cursor shapes, file drop, window state, full screen,
+  OS theme following, redraw on change.
+- Default Dark Modern / Light Modern, `workbench.colorCustomizations`, Codicon activity bar,
+  Seti file icons.
+- Line and selection commands, Go Back/Forward, reopen closed editor, recent pickers, theme and
+  profile pickers, keyboard shortcuts list, Welcome page, explorer git badges and file
+  copy/paste, search results editor.
+- `--smoke-screenshot`, `--test-driver`, `tests/phase13-e2e`, golden screenshot tests.
+
+### Changed
+
+- The default color theme is now Default Dark Modern.
+- Default keymaps gained VS Code's keys for the new commands; Windows has its own keymap.
+- F5 starts debugging from `launch.json`.
+
+### Fixed
+
+- Compile failures reported by the first Phase 12 CI run.
+
 ## [1.0.0] - 2026-12-02
 
 First general-availability release. It summarises Phases 0–12 of

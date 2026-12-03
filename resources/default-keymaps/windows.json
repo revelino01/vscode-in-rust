@@ -80,5 +80,7 @@
   {"key":"ctrl+shift+d","command":"workbench.view.debug"},
   {"key":"ctrl+shift+e","command":"workbench.view.explorer"},
   {"key":"ctrl+shift+g","command":"workbench.view.scm"},
-  {"key":"ctrl+k ctrl+s","command":"workbench.action.openGlobalKeybindings"}
+  {"key":"ctrl+k ctrl+s","command":"workbench.action.openGlobalKeybindings"},
+  {"key":"f8","command":"editor.action.marker.next","when":"editorTextFocus"},
+  {"key":"shift+f8","command":"editor.action.marker.prev","when":"editorTextFocus"}
 ]

@@ -84,6 +84,21 @@ debuggers, terminals and the extension host run on the remote side.
 - Debugging uses `.vscode/launch.json` and debug adapters contributed by extensions.
 - The integrated terminal (Ctrl+`) is a real PTY with splits and shell integration.
 
+## Keys and pickers added after 1.0
+
+| Action | Windows / Linux | macOS |
+|---|---|---|
+| Delete line | Ctrl+Shift+K | Cmd+Shift+K |
+| Select all occurrences | Ctrl+Shift+L | Cmd+Shift+L |
+| Reopen closed editor | Ctrl+Shift+T | Cmd+Shift+T |
+| Go back | Alt+Left (Linux: Ctrl+Alt+-) | Ctrl+- |
+| Open recent folder | Ctrl+R | Ctrl+R |
+| Color theme | Ctrl+K Ctrl+T | Cmd+K Cmd+T |
+| Keyboard shortcuts | Ctrl+K Ctrl+S | Cmd+K Cmd+S |
+
+Theme picks and rebinding write `settings.json` / `keybindings.json`; a file that contains
+comments is left untouched and you are asked to edit it by hand.
+
 ## Editing and files
 
 - Unsaved changes survive restarts (`files.hotExit`, default `onExit`). If RustCode crashes, the

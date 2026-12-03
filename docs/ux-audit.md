@@ -105,11 +105,13 @@ Status: **parity** = behaves like VS Code for everyday use; **partial** = presen
 - `editor.action.toggleWordWrap` (Alt+Z), `editor.action.toggleMinimap`, and
   `workbench.action.closeAllEditors` (Ctrl+K Ctrl+W; Cmd on macOS) were added with tests.
 
-## Post-1.0 follow-ups
+## Phase 13 status
 
-These, plus the native-window, font and visual-parity work found while preparing the GUI build, are scheduled as **Phase 13** in `rustcode-implementation-plan.md`.
+The tables above describe 1.0. Phase 13 added (not yet verified by CI): full screen, line and
+selection commands, marker navigation, Go Back/Forward, editor history, Open Recent, theme and
+profile pickers, a keyboard shortcuts list, and a Welcome page.
 
-1. Keybindings editor (`workbench.action.openGlobalKeybindings`) and theme picker (`selectTheme`).
-2. Editor history: navigate back/forward, reopen closed editor, next/previous editor, open recent.
-3. Line commands: delete lines, select all highlights, indent/outdent commands, marker navigation (F8).
-4. Full screen toggle, remote explorer view, profile switcher, notebook kernel picker.
+Still missing: remote explorer and ports views, notebook kernel picker, compact folders, file
+nesting, theme preview while picking, a table-style keybindings editor, a native macOS menu, and
+VS Code styling for hover, peek, find, quick input, notifications, dialogs and scrollbars. See
+the Phase 13 section of `rustcode-implementation-plan.md`.

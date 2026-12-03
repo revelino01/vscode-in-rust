@@ -79,5 +79,6 @@
   {"key":"ctrl+t","command":"workbench.action.showAllSymbols","when":"!terminalFocus"},
   {"key":"ctrl+shift+d","command":"workbench.view.debug"},
   {"key":"ctrl+shift+e","command":"workbench.view.explorer"},
-  {"key":"ctrl+shift+g","command":"workbench.view.scm"}
+  {"key":"ctrl+shift+g","command":"workbench.view.scm"},
+  {"key":"ctrl+k ctrl+s","command":"workbench.action.openGlobalKeybindings"}
 ]

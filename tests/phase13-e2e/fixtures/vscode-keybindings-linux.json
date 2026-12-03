@@ -48,6 +48,7 @@
   {"key":"ctrl+shift+-","command":"workbench.action.navigateForward"},
   {"key":"ctrl+shift+n","command":"workbench.action.newWindow"},
   {"key":"ctrl+pagedown","command":"workbench.action.nextEditor"},
+  {"key":"ctrl+k ctrl+s","command":"workbench.action.openGlobalKeybindings"},
   {"key":"ctrl+r","command":"workbench.action.openRecent"},
   {"key":"ctrl+,","command":"workbench.action.openSettings"},
   {"key":"ctrl+k ctrl+h","command":"workbench.action.output.toggleOutput"},

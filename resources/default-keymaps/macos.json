@@ -85,5 +85,6 @@
   {"key":"shift+cmd+d","command":"workbench.view.debug"},
   {"key":"shift+cmd+e","command":"workbench.view.explorer"},
   {"key":"ctrl+shift+g","command":"workbench.view.scm"},
-  {"key":"shift+cmd+f","command":"workbench.view.search"}
+  {"key":"shift+cmd+f","command":"workbench.view.search"},
+  {"key":"cmd+k cmd+s","command":"workbench.action.openGlobalKeybindings"}
 ]

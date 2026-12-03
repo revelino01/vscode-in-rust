@@ -4,6 +4,7 @@ use super::*;
 use crate::navigation::NavLocation;
 use rustcode_editor::{EditorView, Position};
 use rustcode_platform::configuration::{strip_json_comments, ConfigurationTarget};
+use rustcode_platform::keybindings::{KeyChord, ResolvedKeybinding};
 use serde_json::{json, Value};
 
 const RECENT_EDITORS_PICK: &str = "builtin:recentEditors";
@@ -11,6 +12,9 @@ const OPEN_RECENT_PICK: &str = "builtin:openRecent";
 const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
 const ICON_THEME_PICK: &str = "builtin:selectIconTheme";
 const PROFILE_PICK: &str = "builtin:switchProfile";
+const KEYBINDING_PICK: &str = "builtin:keybindings";
+/// Input box that receives the new chord for the command in `pending_keybinding_command`.
+pub(super) const KEYBINDING_INPUT: &str = "local:keybindingChord";
 
 /// Palette titles of the commands handled here.
 pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
@@ -34,6 +38,7 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         }
         "workbench.action.openRecent" => "File: Open Recent...",
         "workbench.action.selectTheme" => "Preferences: Color Theme",
+        "workbench.action.openGlobalKeybindings" => "Preferences: Open Keyboard Shortcuts",
         "workbench.action.selectIconTheme" => "Preferences: File Icon Theme",
         "workbench.action.debug.start" => "Debug: Start Debugging",
         "workbench.action.debug.stop" => "Debug: Stop",
@@ -307,6 +312,26 @@ impl WorkbenchWindow {
                     .collect();
                 self.show_pick(PROFILE_PICK, "Switch Profile", items);
             }
+            "workbench.action.openGlobalKeybindings" => {
+                let mut commands = self.commands.list_commands();
+                commands.sort();
+                let items: Vec<Value> = commands
+                    .iter()
+                    .map(|command| {
+                        let title = Self::format_command_palette_label(command);
+                        let keys = self
+                            .keybindings
+                            .lookup_keybinding(command)
+                            .unwrap_or_else(|| "unbound".to_string());
+                        json!({
+                            "label": format!("{title}  [{keys}]"),
+                            "description": command,
+                            "command": command,
+                        })
+                    })
+                    .collect();
+                self.show_pick(KEYBINDING_PICK, "Keyboard Shortcuts", items);
+            }
             "workbench.action.debug.start" => {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
@@ -321,6 +346,67 @@ impl WorkbenchWindow {
             _ => return false,
         }
         true
+    }
+
+    /// Bind `chord` to the command chosen in the shortcuts list, or drop the user's bindings
+    /// for it when `chord` is empty, and write `keybindings.json`.
+    pub(super) fn apply_keybinding(&mut self, chord: &str) {
+        let Some(command) = self.pending_keybinding_command.take() else {
+            return;
+        };
+        let chord = chord.trim();
+        let parsed = KeyChord::parse(chord);
+        if !chord.is_empty() && parsed.is_none() {
+            self.notify_keybindings(format!("'{chord}' is not a key chord."));
+            return;
+        }
+        if let Err(message) = self.write_user_keybinding(&command, chord) {
+            self.notify_keybindings(message);
+            return;
+        }
+        match parsed {
+            Some(parsed) => self.keybindings.register(ResolvedKeybinding {
+                chord: parsed,
+                command,
+                args: None,
+                when: None,
+            }),
+            None => self.notify_keybindings(format!(
+                "Removed your shortcuts for {command}; restart to restore the default."
+            )),
+        }
+    }
+
+    fn notify_keybindings(&mut self, message: String) {
+        self.view
+            .notifications
+            .push_builtin_info("builtin:keybindingsWrite", &message, &[]);
+    }
+
+    fn write_user_keybinding(&self, command: &str, chord: &str) -> Result<(), String> {
+        let Some(path) = self.user_keybindings_path.as_ref() else {
+            return Ok(());
+        };
+        let text = std::fs::read_to_string(path).unwrap_or_default();
+        let stripped = strip_json_comments(&text);
+        if stripped.trim() != text.trim() {
+            return Err("keybindings.json has comments; edit it by hand.".to_string());
+        }
+        let mut entries: Vec<Value> = if stripped.trim().is_empty() {
+            Vec::new()
+        } else {
+            serde_json::from_str(&stripped).map_err(|e| format!("keybindings.json: {e}"))?
+        };
+        entries.retain(|e| e.get("command").and_then(Value::as_str) != Some(command));
+        if !chord.is_empty() {
+            entries.push(json!({ "key": chord, "command": command }));
+        }
+        let mut output = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
+        output.push('\n');
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        std::fs::write(path, output).map_err(|e| format!("Cannot write keybindings.json: {e}"))
     }
 
     /// Apply the choice made in one of the pickers opened above.
@@ -346,6 +432,19 @@ impl WorkbenchWindow {
                 let theme = value.get("theme").cloned().unwrap_or(Value::Null);
                 self.persist_user_setting("workbench.iconTheme", theme);
             }
+            KEYBINDING_PICK => {
+                if let Some(command) = text("command") {
+                    self.view.prompt_overlay.open_local_input_box(
+                        KEYBINDING_INPUT,
+                        Some(format!("Keyboard shortcut for {command}")),
+                        Some("Type a chord such as ctrl+k ctrl+x; leave empty to reset".to_string()),
+                        None,
+                        None,
+                    );
+                    self.pending_keybinding_command = Some(command);
+                    self.sync_focus_context_keys();
+                }
+            }
             PROFILE_PICK => {
                 if let Some(profile) = text("label") {
                     let result = self.profile_manager.switch_profile(
@@ -366,6 +465,32 @@ impl WorkbenchWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_rebinding_a_command_writes_keybindings_json() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_keys_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = dir.join("keybindings.json");
+        let mut window = WorkbenchWindow::default().with_user_keybindings_path(path.clone());
+        window.pending_keybinding_command = Some("editor.action.deleteLines".to_string());
+        window.apply_keybinding("ctrl+k ctrl+x");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(written.contains("ctrl+k ctrl+x"));
+        assert_eq!(
+            window
+                .keybindings
+                .lookup_keybinding("editor.action.deleteLines")
+                .as_deref(),
+            Some("Ctrl+K Ctrl+X")
+        );
+
+        window.pending_keybinding_command = Some("editor.action.deleteLines".to_string());
+        window.apply_keybinding("");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("ctrl+k"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn test_reopen_closed_editor_cycle_and_delete_line_commands() {

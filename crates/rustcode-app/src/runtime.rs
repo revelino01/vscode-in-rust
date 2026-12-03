@@ -925,6 +925,7 @@ pub fn bootstrap_app(
         .create_window()
         .with_argv_path(app_paths.argv_file())
         .with_user_settings_path(app_paths.settings_file.clone())
+        .with_user_keybindings_path(app_paths.keybindings_file.clone())
         .with_trust_service(trust_service)
         .with_backup_service(backup_service)
         .with_storage_backend(storage_backend)

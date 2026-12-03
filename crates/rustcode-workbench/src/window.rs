@@ -218,6 +218,9 @@ pub struct WorkbenchWindow {
     navigation: crate::navigation::NavigationHistory,
     /// `settings.json` written by theme pickers; `None` keeps changes in memory.
     user_settings_path: Option<PathBuf>,
+    /// `keybindings.json` written by the keyboard shortcuts list.
+    user_keybindings_path: Option<PathBuf>,
+    pending_keybinding_command: Option<String>,
     /// Set by F5; the runtime loop starts the debug session (it is async).
     pub pending_debug_start: bool,
     pub json_validation: JsonValidationRegistry,
@@ -474,6 +477,8 @@ impl WorkbenchWindow {
             profile_manager: ProfileManager::new(AppPaths::default().profiles_dir()),
             navigation: Default::default(),
             user_settings_path: None,
+            user_keybindings_path: None,
+            pending_keybinding_command: None,
             pending_debug_start: false,
             json_validation: JsonValidationRegistry::new(),
             problem_matchers: ProblemMatcherRegistry::new(),
@@ -1184,6 +1189,11 @@ impl WorkbenchWindow {
 
     pub fn with_user_settings_path(mut self, path: PathBuf) -> Self {
         self.user_settings_path = Some(path);
+        self
+    }
+
+    pub fn with_user_keybindings_path(mut self, path: PathBuf) -> Self {
+        self.user_keybindings_path = Some(path);
         self
     }
 
@@ -6236,6 +6246,12 @@ impl WorkbenchWindow {
                                 }
                             }
                         }
+                        return;
+                    }
+                    PromptUiAction::SubmitInputBox { id, value }
+                        if id == commands::KEYBINDING_INPUT =>
+                    {
+                        self.apply_keybinding(value);
                         return;
                     }
                     PromptUiAction::SubmitQuickPick { id, value }

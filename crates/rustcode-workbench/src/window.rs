@@ -189,6 +189,7 @@ struct PendingDapSnapshot {
 
 mod commands;
 mod notebooks;
+mod remote_views;
 pub use notebooks::NotebookRun;
 
 pub struct WorkbenchWindow {
@@ -226,6 +227,7 @@ pub struct WorkbenchWindow {
     /// Set by F5; the runtime loop starts the debug session (it is async).
     pub pending_debug_start: bool,
     notebook_runs: notebooks::NotebookRunState,
+    remote_views: remote_views::RemoteViewState,
     pub json_validation: JsonValidationRegistry,
     pub problem_matchers: ProblemMatcherRegistry,
     pub workspace_edit_undo: WorkspaceEditUndoStack,
@@ -404,6 +406,7 @@ enum PendingLocalPrompt {
     RemoteSshHostInput,
     RemoteContainerPick,
     RemoteTunnelInput,
+    ForwardPortInput,
 }
 
 #[derive(Debug, Clone)]
@@ -484,6 +487,7 @@ impl WorkbenchWindow {
             pending_keybinding_command: None,
             pending_debug_start: false,
             notebook_runs: Default::default(),
+            remote_views: Default::default(),
             json_validation: JsonValidationRegistry::new(),
             problem_matchers: ProblemMatcherRegistry::new(),
             workspace_edit_undo: WorkspaceEditUndoStack::new(),
@@ -3269,6 +3273,7 @@ impl WorkbenchWindow {
     pub fn poll_runtime_events(&mut self) {
         self.poll_terminal_ptys();
         self.poll_notebooks();
+        self.poll_remote_views();
         self.sync_webview_outbound_messages();
         self.sync_all();
     }
@@ -6136,6 +6141,7 @@ impl WorkbenchWindow {
             WorkbenchAction::SidebarToggled(_) => {}
             WorkbenchAction::OpenRecentFolder(path) => self.open_workspace(&path),
             WorkbenchAction::KeybindingsAction(act) => self.handle_keybindings_action(act),
+            WorkbenchAction::RemoteViewAction(act) => self.handle_remote_view_action(act),
             WorkbenchAction::SecondarySidebarToggled(_) => {}
             WorkbenchAction::PanelToggled(_) => {}
             WorkbenchAction::TitleBarAction(act) => match act {
@@ -7467,7 +7473,9 @@ impl WorkbenchWindow {
             | "remote-containers.reopenInContainer"
             | "remote-containers.attachToRunningContainer"
             | "workbench.action.remote.connectToTunnel"
-            | "workbench.action.remote.close" => {
+            | "workbench.action.remote.close"
+            | "remote.tunnel.forwardCommandPalette"
+            | "~remote.forwardedPorts.focus" => {
                 self.handle_remote_command(command_id);
             }
             "workbench.action.tasks.runTask"
@@ -8375,6 +8383,8 @@ impl WorkbenchWindow {
             "workbench.action.remote.close" if self.remote_label.is_some() => {
                 self.request_remote(crate::remote::RemoteRequest::Close);
             }
+            "remote.tunnel.forwardCommandPalette" => self.prompt_forward_port(),
+            "~remote.forwardedPorts.focus" => self.focus_ports_view(),
             _ => {}
         }
         self.sync_focus_context_keys();
@@ -9133,6 +9143,19 @@ impl WorkbenchWindow {
                             None => {}
                         }
                     }
+                    Some(PendingLocalPrompt::ForwardPortInput) => match trimmed.parse::<u16>() {
+                        Ok(port) if port != 0 => {
+                            self.request_remote(crate::remote::RemoteRequest::ForwardPort { port })
+                        }
+                        _ if !trimmed.is_empty() => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:forwardPortInvalid",
+                                &format!("'{trimmed}' is not a port number (1-65535)."),
+                                &[],
+                            );
+                        }
+                        _ => {}
+                    },
                     Some(PendingLocalPrompt::RemoteTunnelInput) => {
                         match crate::remote::parse_tunnel_target(trimmed) {
                             Some((host, port)) => self.request_remote(

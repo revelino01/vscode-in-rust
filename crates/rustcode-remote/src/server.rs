@@ -685,6 +685,22 @@ impl ServerHandler {
                 Ok(Reply::value(json!({})))
             }
             "pty.spawn" => self.spawn_pty(mux, params).await,
+            // Port forwarding reaches services on the remote host's loopback only.
+            "tcp.connect" => {
+                let channel = param_u32(&params, "channel")?;
+                let port = params
+                    .get("port")
+                    .and_then(Value::as_u64)
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port != 0)
+                    .ok_or_else(|| RemoteError::invalid_params("missing port"))?;
+                let stream = tokio::net::TcpStream::connect(("localhost", port))
+                    .await
+                    .map_err(|e| RemoteError::from_io(&e, &format!("connect to port {port}")))?;
+                let inbound = mux.register_channel(channel);
+                tokio::spawn(crate::forward::pipe_tcp(mux, channel, inbound, stream));
+                Ok(Reply::value(json!({})))
+            }
             "pty.resize" | "pty.signal" | "pty.kill" => {
                 self.pty_control(&request.method, &params)?;
                 Ok(Reply::value(json!({})))

@@ -1044,6 +1044,8 @@ pub struct RuntimeLoop {
     remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
     remote_was_connected: bool,
     pending_remote_connect: Option<PendingRemoteConnect>,
+    /// Local listeners of the ports forwarded from the connected remote.
+    port_forwards: Vec<rustcode_remote::PortForward>,
     deferred_trust_events: Vec<String>,
     last_known_trusted: Option<bool>,
     /// Signed delta auto-updater (`update.*` commands and timed checks).
@@ -1117,6 +1119,7 @@ impl RuntimeLoop {
             remote_ext_host_child: None,
             remote_was_connected: false,
             pending_remote_connect: None,
+            port_forwards: Vec::new(),
             deferred_trust_events: Vec::new(),
             last_known_trusted: None,
             updater: crate::updater::UpdateController::new(),
@@ -1197,6 +1200,17 @@ impl RuntimeLoop {
         window.set_remote_trust_uris(remote_uris);
         self.remote_was_connected = true;
         self.remote_session = Some(session);
+        // `forwardPorts` of the dev container.
+        self.port_forwards.clear();
+        let configured = self
+            .remote_session
+            .as_ref()
+            .and_then(|s| s.connection.dev_container.as_ref())
+            .map(|c| c.plan.forward_ports.clone())
+            .unwrap_or_default();
+        for port in configured {
+            self.forward_port(window, port);
+        }
         // Restart the extension host so it follows `remote.extensionHostLocation`.
         if !self.config.disable_extensions && self.ext_host_process.is_some() {
             let _ = self.restart_ext_host(window);
@@ -1214,6 +1228,44 @@ impl RuntimeLoop {
         window.remote_label = None;
         window.set_remote_trust_uris(Vec::new());
         self.remote_was_connected = false;
+        self.port_forwards.clear();
+        self.publish_ports(window);
+    }
+
+    fn forward_port(&mut self, window: &mut WorkbenchWindow, port: u16) {
+        if self.port_forwards.iter().any(|f| f.remote_port == port) {
+            return;
+        }
+        let Some(session) = &self.remote_session else {
+            return;
+        };
+        let mux = session.connection.client.mux().clone();
+        let result = rustcode_remote::workspace::block_on_handle(
+            self.runtime.handle(),
+            Duration::from_secs(5),
+            rustcode_remote::forward_port(mux, port),
+        );
+        match result {
+            Ok(forward) => {
+                self.port_forwards.push(forward);
+                self.publish_ports(window);
+            }
+            Err(err) => {
+                push_warning_notification(window, format!("Could not forward port {port}: {err}"));
+            }
+        }
+    }
+
+    /// Show the forwarded ports in the Ports panel.
+    fn publish_ports(&self, window: &mut WorkbenchWindow) {
+        window.view.ports_view.ports = self
+            .port_forwards
+            .iter()
+            .map(|f| rustcode_workbench::remote::ForwardedPort {
+                remote_port: f.remote_port,
+                local_port: f.local_port,
+            })
+            .collect();
     }
 
     /// Start connecting to `authority` in the background; the window is attached on a
@@ -1258,6 +1310,11 @@ impl RuntimeLoop {
                 RemoteRequest::Close => {
                     self.pending_remote_connect = None;
                     self.close_remote(window);
+                }
+                RemoteRequest::ForwardPort { port } => self.forward_port(window, port),
+                RemoteRequest::StopForwarding { port } => {
+                    self.port_forwards.retain(|f| f.remote_port != port);
+                    self.publish_ports(window);
                 }
                 RemoteRequest::ReopenInContainer { folder } => self.begin_remote_connect(
                     window,

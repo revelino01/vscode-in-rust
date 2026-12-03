@@ -73,6 +73,7 @@ pub enum WorkbenchAction {
     TitleBarAction(TitleBarAction),
     OpenFile(PathBuf),
     OpenRecentFolder(PathBuf),
+    RemoteViewAction(crate::remote::RemoteViewAction),
     KeybindingsAction(crate::keybindings_ui::KeybindingsUiAction),
     OpenDiff {
         path: PathBuf,
@@ -123,6 +124,8 @@ pub struct WorkbenchView {
     pub problems_panel: ProblemsPanel,
     pub terminal_panel: TerminalPanelView,
     pub output_panel: OutputPanelView,
+    pub ports_view: crate::remote::PortsView,
+    pub remote_explorer: crate::remote::RemoteExplorerView,
     pub panel_tab_bounds: RwLock<Vec<(String, Rect)>>,
     pub command_palette: Option<CommandPaletteView>,
     pub is_command_palette_open: bool,
@@ -188,6 +191,8 @@ impl WorkbenchView {
             problems_panel: ProblemsPanel::new(),
             terminal_panel: TerminalPanelView::new(),
             output_panel: OutputPanelView::new(),
+            ports_view: Default::default(),
+            remote_explorer: Default::default(),
             panel_tab_bounds: RwLock::new(Vec::new()),
             command_palette: None,
             is_command_palette_open: false,
@@ -604,6 +609,7 @@ impl WorkbenchView {
                 || view_id == "workbench.view.testing"
                 || view_id == "hierarchy"
                 || view_id == "workbench.view.hierarchy"
+                || view_id == "workbench.view.remote"
             {
                 CursorShape::Pointer
             } else if self.sidebar_webview_editors.contains_key(view_id) {
@@ -2167,6 +2173,9 @@ impl View for WorkbenchView {
             } else if view_id == "hierarchy" || view_id == "workbench.view.hierarchy" {
                 self.hierarchy_view
                     .render(regions.sidebar, theme, ui_font, scene);
+            } else if view_id == "workbench.view.remote" {
+                self.remote_explorer
+                    .render(regions.sidebar, theme, ui_font, scene);
             } else if let Some(wv_ed) = self.sidebar_webview_editors.get(view_id) {
                 wv_ed.render(regions.sidebar, theme, ui_font, scene);
             } else {
@@ -2317,6 +2326,7 @@ impl View for WorkbenchView {
                 ("output", "OUTPUT".to_string()),
                 ("debug_console", "DEBUG CONSOLE".to_string()),
                 ("terminal", "TERMINAL".to_string()),
+                ("ports", "PORTS".to_string()),
             ];
 
             let tab_font_size = ui_font.font_size * 0.85;
@@ -2387,6 +2397,7 @@ impl View for WorkbenchView {
                     scene,
                 ),
                 "output" => self.output_panel.render(content_rect, theme, ui_font, scene),
+                "ports" => self.ports_view.render(content_rect, theme, ui_font, scene),
                 _ => {
                     scene.push_finite_quad(
                         Quad::new(content_rect).with_background(theme.panel_bg),
@@ -2951,6 +2962,12 @@ impl View for WorkbenchView {
                             self.last_action = Some(WorkbenchAction::HierarchyAction(act));
                         }
                         res
+                    } else if view_id == "workbench.view.remote" {
+                        let res = self.remote_explorer.handle_event(event, regions.sidebar);
+                        if let Some(act) = self.remote_explorer.take_last_action() {
+                            self.last_action = Some(WorkbenchAction::RemoteViewAction(act));
+                        }
+                        res
                     } else {
                         let res = self.explorer.handle_event(event, regions.sidebar);
                         self.process_explorer_action();
@@ -3074,6 +3091,13 @@ impl View for WorkbenchView {
                                 let res = self.output_panel.handle_event(event, content_rect);
                                 if let Some(act) = self.output_panel.last_action.take() {
                                     self.last_action = Some(WorkbenchAction::OutputAction(act));
+                                }
+                                res
+                            }
+                            "ports" => {
+                                let res = self.ports_view.handle_event(event, content_rect);
+                                if let Some(act) = self.ports_view.take_last_action() {
+                                    self.last_action = Some(WorkbenchAction::RemoteViewAction(act));
                                 }
                                 res
                             }

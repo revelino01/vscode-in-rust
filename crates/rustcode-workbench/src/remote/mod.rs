@@ -4,6 +4,9 @@
 //! (`rustcode-app::remote`) and drains [`RemoteRequest`]s from the window each tick so
 //! long-running connects (SSH handshakes, dev container builds) never block the UI.
 
+pub mod views;
+pub use views::{ForwardedPort, PortsView, RemoteExplorerView, RemoteViewAction};
+
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -20,6 +23,9 @@ pub enum RemoteRequest {
     ConnectTunnel { host: String, port: u16 },
     /// Close the remote connection and return to a local window.
     Close,
+    /// Make a port of the connected remote reachable on this machine.
+    ForwardPort { port: u16 },
+    StopForwarding { port: u16 },
 }
 
 impl RemoteRequest {
@@ -33,7 +39,7 @@ impl RemoteRequest {
                 hex(json!({ "containerName": format!("/{container}") }).to_string().as_bytes())
             )),
             Self::ConnectTunnel { host, port } => Some(format!("tcp+{host}:{port}")),
-            Self::Close => None,
+            Self::Close | Self::ForwardPort { .. } | Self::StopForwarding { .. } => None,
         }
     }
 }
@@ -53,6 +59,8 @@ pub const REMOTE_COMMANDS: &[(&str, &str)] = &[
     ),
     ("workbench.action.remote.connectToTunnel", "Remote: Connect to Tunnel..."),
     ("workbench.action.remote.close", "Remote: Close Remote Connection"),
+    ("remote.tunnel.forwardCommandPalette", "Ports: Forward a Port"),
+    ("~remote.forwardedPorts.focus", "Ports: Focus on Ports View"),
 ];
 
 /// Palette title for a remote command id.

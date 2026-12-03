@@ -74,6 +74,13 @@ impl ActivityBar {
                     view_container_id: "testing".to_string(),
                     badge: None,
                 },
+                ActivityBarItem {
+                    id: "workbench.view.remote".to_string(),
+                    title: "Remote Explorer".to_string(),
+                    icon: "remote-explorer".to_string(),
+                    view_container_id: "remote".to_string(),
+                    badge: None,
+                },
             ],
             active_item_index: 0,
         }
@@ -107,6 +114,7 @@ fn view_icon(view_container_id: &str, fallback: &str) -> char {
         "debug" => "debug-alt",
         "extensions" => "extensions",
         "testing" => "beaker",
+        "remote" => "remote-explorer",
         _ => fallback,
     };
     codicon(name)
@@ -378,7 +386,7 @@ mod tests {
     #[test]
     fn test_activity_bar_testing_index_5_and_badge() {
         let mut view = ActivityBarView::default();
-        assert_eq!(view.model.items.len(), 6);
+        assert_eq!(view.model.items.len(), 7);
         assert_eq!(view.model.items[4].id, "workbench.view.extensions");
         assert_eq!(view.model.items[5].id, "workbench.view.testing");
         assert_eq!(view.model.items[5].title, "Testing");

@@ -59,6 +59,40 @@ fn node_available() -> bool {
 }
 
 #[tokio::test]
+async fn forwarded_port_reaches_a_service_on_the_remote_host() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // An echo service standing in for one running on the remote host.
+    let service = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let remote_port = service.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = service.accept().await {
+            tokio::spawn(async move {
+                let (mut read, mut write) = socket.split();
+                let _ = tokio::io::copy(&mut read, &mut write).await;
+            });
+        }
+    });
+
+    let client = in_process_client(ServerConfig::default(), None).await.unwrap();
+    let forward = rustcode_remote::forward_port(client.mux().clone(), remote_port)
+        .await
+        .unwrap();
+    // The service already holds `remote_port`, so another local port is used.
+    assert_eq!(forward.remote_port, remote_port);
+    let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", forward.local_port))
+        .await
+        .unwrap();
+    socket.write_all(b"ping").await.unwrap();
+    let mut reply = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(5), socket.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"ping");
+}
+
+#[tokio::test]
 async fn handshake_reports_server_info_and_enforces_token() {
     let client = in_process_client(ServerConfig::default(), None).await.unwrap();
     let info = client.info();

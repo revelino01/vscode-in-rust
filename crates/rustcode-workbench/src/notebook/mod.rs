@@ -2835,7 +2835,8 @@ mod tests {
         // Every cell hit target must be inside body_rect (y >= 36.0 and y <= 220.0)
         for (rect, target) in view.hit_targets.read().iter() {
             match target {
-                NotebookClickTarget::RunAll
+                NotebookClickTarget::SelectKernel
+                | NotebookClickTarget::RunAll
                 | NotebookClickTarget::AddCode
                 | NotebookClickTarget::AddMarkdown
                 | NotebookClickTarget::ClearOutputs

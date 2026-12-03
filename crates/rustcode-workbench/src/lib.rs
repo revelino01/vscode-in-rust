@@ -66,8 +66,8 @@ pub use merge_editor::{
     ConflictResolution, MergeEditorAction, MergeEditorModel, MergeEditorView, MergeError,
 };
 pub use notebook::{
-    CellKind, CellOutput, KernelValue, NotebookAction, NotebookCell, NotebookClickTarget,
-    NotebookDocument, NotebookEditorView, NotebookKernel,
+    CellKind, CellOutput, ExternalKernel, KernelValue, NotebookAction, NotebookCell,
+    NotebookClickTarget, NotebookDocument, NotebookEditorView, NotebookKernel, NotebookRequest,
 };
 pub use refactor_preview::{
     FileEditPreview, FileUndoSnapshot, RefactorPreviewAction, RefactorPreviewOverlay,

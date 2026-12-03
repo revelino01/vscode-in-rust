@@ -317,12 +317,14 @@ mod tests {
 
     #[test]
     fn test_ports_view_stops_a_forwarded_port_on_click() {
-        let mut view = PortsView::default();
-        view.connected = true;
-        view.ports = vec![ForwardedPort {
-            remote_port: 3000,
-            local_port: 3001,
-        }];
+        let mut view = PortsView {
+            connected: true,
+            ports: vec![ForwardedPort {
+                remote_port: 3000,
+                local_port: 3001,
+            }],
+            ..Default::default()
+        };
         let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 200.0);
         let mut scene = Scene::new();
         view.render(
@@ -344,9 +346,11 @@ mod tests {
 
     #[test]
     fn test_remote_explorer_lists_hosts_and_containers() {
-        let mut view = RemoteExplorerView::default();
-        view.ssh_hosts = vec!["build-box".to_string()];
-        view.containers = vec!["web".to_string()];
+        let view = RemoteExplorerView {
+            ssh_hosts: vec!["build-box".to_string()],
+            containers: vec!["web".to_string()],
+            ..Default::default()
+        };
         let mut scene = Scene::new();
         view.render(
             Rect::from_xywh(0.0, 0.0, 280.0, 600.0),

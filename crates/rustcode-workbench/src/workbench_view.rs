@@ -1879,6 +1879,7 @@ impl WorkbenchView {
                 ("output", "OUTPUT"),
                 ("debug_console", "DEBUG CONSOLE"),
                 ("terminal", "TERMINAL"),
+                ("ports", "PORTS"),
             ]
             .iter()
             .enumerate()

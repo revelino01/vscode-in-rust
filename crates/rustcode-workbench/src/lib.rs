@@ -16,6 +16,7 @@ pub mod editor_area;
 pub mod explorer;
 pub mod extensions_view;
 pub mod hierarchy;
+pub mod keybindings_ui;
 pub mod layout;
 pub mod merge_editor;
 pub mod notebook;

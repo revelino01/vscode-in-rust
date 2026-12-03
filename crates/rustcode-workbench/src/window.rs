@@ -6130,6 +6130,7 @@ impl WorkbenchWindow {
             }
             WorkbenchAction::SidebarToggled(_) => {}
             WorkbenchAction::OpenRecentFolder(path) => self.open_workspace(&path),
+            WorkbenchAction::KeybindingsAction(act) => self.handle_keybindings_action(act),
             WorkbenchAction::SecondarySidebarToggled(_) => {}
             WorkbenchAction::PanelToggled(_) => {}
             WorkbenchAction::TitleBarAction(act) => match act {

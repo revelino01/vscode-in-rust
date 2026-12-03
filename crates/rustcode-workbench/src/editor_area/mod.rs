@@ -26,6 +26,9 @@ use crate::notebook::NotebookEditorView;
 use crate::refactor_preview::{FileUndoSnapshot, WorkspaceEditUndoEntry};
 use crate::settings_ui::SettingsUiView;
 use crate::trust_ui::{TrustManagerAction, TrustManagerView};
+use crate::keybindings_ui::{
+    KeybindingRow, KeybindingsUiAction, KeybindingsView, KEYBINDINGS_URI,
+};
 use crate::welcome::{WelcomeAction, WelcomeView, WELCOME_URI};
 use crate::webview::WebviewEditorView;
 use crate::workspace::Workspace;
@@ -645,6 +648,7 @@ pub enum EditorAreaAction {
     MergeEditor(MergeEditorAction),
     Trust(TrustManagerAction),
     Welcome(WelcomeAction),
+    Keybindings(KeybindingsUiAction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -685,6 +689,7 @@ pub struct EditorAreaView {
     pub settings_views: HashMap<String, SettingsUiView>,
     pub trust_views: HashMap<String, TrustManagerView>,
     pub welcome_views: HashMap<String, WelcomeView>,
+    pub keybindings_views: HashMap<String, KeybindingsView>,
     pub notebooks: HashMap<String, NotebookEditorView>,
     pub grammar_registry: Arc<GrammarRegistry>,
     pub language_configs: LanguageConfigurationRegistry,
@@ -731,6 +736,7 @@ impl EditorAreaView {
             settings_views: HashMap::new(),
             trust_views: HashMap::new(),
             welcome_views: HashMap::new(),
+            keybindings_views: HashMap::new(),
             notebooks: HashMap::new(),
             grammar_registry: Arc::new(GrammarRegistry::new()),
             language_configs: LanguageConfigurationRegistry::new(),
@@ -1651,6 +1657,17 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    pub fn open_keybindings(&mut self, rows: Vec<KeybindingRow>) {
+        let group = self.model.current_group();
+        group.open_tab(KEYBINDINGS_URI, "Keyboard Shortcuts", false);
+        self.keybindings_views
+            .entry(KEYBINDINGS_URI.to_string())
+            .or_default()
+            .set_rows(rows);
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
     pub fn open_welcome(&mut self, recent: Vec<std::path::PathBuf>) {
         let group = self.model.current_group();
         group.open_tab(WELCOME_URI, "Welcome", false);
@@ -1903,6 +1920,7 @@ impl EditorAreaView {
         self.settings_views.retain(|u, _| open_uris.contains(u));
         self.trust_views.retain(|u, _| open_uris.contains(u));
         self.welcome_views.retain(|u, _| open_uris.contains(u));
+        self.keybindings_views.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -2517,6 +2535,12 @@ impl EditorAreaView {
                 self.last_action = Some(EditorAreaAction::Trust(act));
             }
             res
+        } else if let Some(table) = self.keybindings_views.get_mut(&uri) {
+            let res = table.handle_event(event, content_rect);
+            if let Some(act) = table.take_last_action() {
+                self.last_action = Some(EditorAreaAction::Keybindings(act));
+            }
+            res
         } else if let Some(welcome) = self.welcome_views.get_mut(&uri) {
             let res = welcome.handle_event(event, content_rect);
             if let Some(act) = welcome.take_last_action() {
@@ -2741,6 +2765,8 @@ impl EditorAreaView {
                     settings_view.render(content_rect, theme, font, scene);
                 } else if let Some(trust_view) = self.trust_views.get(&tab.uri) {
                     trust_view.render(content_rect, theme, font, scene);
+                } else if let Some(table) = self.keybindings_views.get(&tab.uri) {
+                    table.render(content_rect, theme, font, scene);
                 } else if let Some(welcome) = self.welcome_views.get(&tab.uri) {
                     welcome.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {

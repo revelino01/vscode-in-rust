@@ -1,6 +1,7 @@
 //! Editing, navigation and picker commands (Phase 13 M4).
 
 use super::*;
+use crate::keybindings_ui::{KeybindingRow, KeybindingsUiAction, KEYBINDINGS_URI};
 use crate::navigation::NavLocation;
 use rustcode_editor::{EditorView, Position};
 use rustcode_platform::configuration::{strip_json_comments, ConfigurationTarget};
@@ -12,7 +13,6 @@ const OPEN_RECENT_PICK: &str = "builtin:openRecent";
 pub(super) const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
 const ICON_THEME_PICK: &str = "builtin:selectIconTheme";
 const PROFILE_PICK: &str = "builtin:switchProfile";
-const KEYBINDING_PICK: &str = "builtin:keybindings";
 /// Input box that receives the new chord for the command in `pending_keybinding_command`.
 pub(super) const KEYBINDING_INPUT: &str = "local:keybindingChord";
 
@@ -370,35 +370,10 @@ impl WorkbenchWindow {
                 self.show_pick(PROFILE_PICK, "Switch Profile", items);
             }
             "workbench.action.openGlobalKeybindings" => {
-                let mut commands = self.commands.list_commands();
-                commands.sort();
-                let user = self.user_bound_commands();
-                let items: Vec<Value> = commands
-                    .iter()
-                    .map(|command| {
-                        let title = Self::format_command_palette_label(command);
-                        let keys = self
-                            .keybindings
-                            .effective_keybinding(command)
-                            .unwrap_or_else(|| "unbound".to_string());
-                        let source = if user.contains(command) {
-                            "User"
-                        } else {
-                            "Default"
-                        };
-                        let when = self
-                            .keybindings
-                            .when_clause(command)
-                            .map(|w| format!(" · when: {w}"))
-                            .unwrap_or_default();
-                        json!({
-                            "label": format!("{title}  [{keys}]"),
-                            "description": format!("{command} · {source}{when}"),
-                            "command": command,
-                        })
-                    })
-                    .collect();
-                self.show_pick(KEYBINDING_PICK, "Keyboard Shortcuts", items);
+                let rows = self.keybinding_rows();
+                self.view.editor_area.open_keybindings(rows);
+                self.view.focused_region = FocusedRegion::Editor;
+                self.sync_focus_context_keys();
             }
             "workbench.action.debug.start" => {
                 if self.view.debug_sidebar.session.is_active {
@@ -432,6 +407,11 @@ impl WorkbenchWindow {
             self.notify_keybindings(message);
             return;
         }
+        let table_open = self
+            .view
+            .editor_area
+            .keybindings_views
+            .contains_key(KEYBINDINGS_URI);
         match parsed {
             Some(parsed) => self.keybindings.register(ResolvedKeybinding {
                 chord: parsed,
@@ -442,6 +422,64 @@ impl WorkbenchWindow {
             None => self.notify_keybindings(format!(
                 "Removed your shortcuts for {command}; restart to restore the default."
             )),
+        }
+        if table_open {
+            let rows = self.keybinding_rows();
+            if let Some(view) = self
+                .view
+                .editor_area
+                .keybindings_views
+                .get_mut(KEYBINDINGS_URI)
+            {
+                view.set_rows(rows);
+            }
+        }
+    }
+
+    fn keybinding_rows(&self) -> Vec<KeybindingRow> {
+        let mut commands = self.commands.list_commands();
+        commands.sort();
+        let user = self.user_bound_commands();
+        commands
+            .into_iter()
+            .map(|command| KeybindingRow {
+                title: Self::format_command_palette_label(&command),
+                keys: self
+                    .keybindings
+                    .effective_keybinding(&command)
+                    .unwrap_or_default(),
+                when: self
+                    .keybindings
+                    .when_clause(&command)
+                    .unwrap_or_default(),
+                source: if user.contains(&command) {
+                    "User"
+                } else {
+                    "Default"
+                },
+                command,
+            })
+            .collect()
+    }
+
+    /// Rebind or reset the command chosen in the Keyboard Shortcuts table.
+    pub(super) fn handle_keybindings_action(&mut self, action: KeybindingsUiAction) {
+        match action {
+            KeybindingsUiAction::Rebind(command) => {
+                self.view.prompt_overlay.open_local_input_box(
+                    KEYBINDING_INPUT,
+                    Some(format!("Keyboard shortcut for {command}")),
+                    Some("Type a chord such as ctrl+k ctrl+x; leave empty to reset".to_string()),
+                    None,
+                    None,
+                );
+                self.pending_keybinding_command = Some(command);
+                self.sync_focus_context_keys();
+            }
+            KeybindingsUiAction::Reset(command) => {
+                self.pending_keybinding_command = Some(command);
+                self.apply_keybinding("");
+            }
         }
     }
 
@@ -536,19 +574,6 @@ impl WorkbenchWindow {
             ICON_THEME_PICK => {
                 let theme = value.get("theme").cloned().unwrap_or(Value::Null);
                 self.persist_user_setting("workbench.iconTheme", theme);
-            }
-            KEYBINDING_PICK => {
-                if let Some(command) = text("command") {
-                    self.view.prompt_overlay.open_local_input_box(
-                        KEYBINDING_INPUT,
-                        Some(format!("Keyboard shortcut for {command}")),
-                        Some("Type a chord such as ctrl+k ctrl+x; leave empty to reset".to_string()),
-                        None,
-                        None,
-                    );
-                    self.pending_keybinding_command = Some(command);
-                    self.sync_focus_context_keys();
-                }
             }
             PROFILE_PICK => {
                 if let Some(profile) = text("label") {

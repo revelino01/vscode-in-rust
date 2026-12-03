@@ -73,6 +73,7 @@ pub enum WorkbenchAction {
     TitleBarAction(TitleBarAction),
     OpenFile(PathBuf),
     OpenRecentFolder(PathBuf),
+    KeybindingsAction(crate::keybindings_ui::KeybindingsUiAction),
     OpenDiff {
         path: PathBuf,
         title: String,
@@ -839,6 +840,9 @@ impl WorkbenchView {
             }
             Some(EditorAreaAction::Trust(act)) => {
                 self.last_action = Some(WorkbenchAction::TrustAction(act));
+            }
+            Some(EditorAreaAction::Keybindings(act)) => {
+                self.last_action = Some(WorkbenchAction::KeybindingsAction(act));
             }
             Some(EditorAreaAction::Welcome(act)) => {
                 self.last_action = Some(match act {

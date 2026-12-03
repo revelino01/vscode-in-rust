@@ -2157,6 +2157,22 @@ impl View for FileExplorerView {
             );
         }
 
+        // Overlay scrollbar thumb when the file tree overflows
+        let tree = layout.file_tree_rect;
+        let total_h = self.flattened_rows().len() as f32 * 22.0;
+        if tree.is_finite_positive() && total_h > tree.height() {
+            let max_scroll = total_h - tree.height();
+            let thumb_h = (tree.height() * tree.height() / total_h)
+                .max(20.0)
+                .min(tree.height());
+            let progress = (self.scroll_top / max_scroll).clamp(0.0, 1.0);
+            let thumb_y = tree.min_y() + progress * (tree.height() - thumb_h);
+            scene.push_finite_quad(
+                Quad::new(Rect::from_xywh(tree.max_x() - 8.0, thumb_y, 8.0, thumb_h))
+                    .with_background(theme.minimap_slider_bg),
+            );
+        }
+
         // Contributed TreeView sections
         for sec in layout.contrib_sections {
             if sec.section_rect.width() <= 0.0 || sec.section_rect.height() <= 0.0 {

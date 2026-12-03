@@ -1,0 +1,15 @@
+{
+  "windows": {
+    "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active"
+  },
+  "linux": {
+    "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active"
+  },
+  "macos": {
+    "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active",
+    "cmd+\\ workbench.action.terminal.split": "key shared with another RustCode binding",
+    "cmd+shift+f workbench.action.findInFiles": "key shared with another RustCode binding",
+    "ctrl+- workbench.action.navigateBack": "key shared with another RustCode binding",
+    "shift+cmd+f workbench.view.search": "RustCode does not publish neverMatch, doesNotMatch"
+  }
+}

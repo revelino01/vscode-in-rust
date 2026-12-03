@@ -1929,6 +1929,69 @@ impl WorkbenchWindow {
         self.view.cached_context_keys = Some(self.context_keys.clone());
     }
 
+    /// Context keys that VS Code's default `when` clauses read, refreshed before a key is
+    /// looked up. `scripts/generate-keymaps.js` lists the same keys.
+    fn sync_when_context_keys(&mut self) {
+        let keys = &self.context_keys;
+        let editor = self.view.editor_area.active_editor();
+        let editor_open = editor.is_some();
+        keys.set_bool(
+            "suggestWidgetVisible",
+            editor.is_some_and(|e| e.autocomplete.is_visible),
+        );
+        let editor_focus = keys.get("editorTextFocus") == Some(serde_json::Value::Bool(true));
+        keys.set_bool("editorFocus", editor_focus);
+        keys.set_bool("textInputFocus", editor_focus);
+        // Providers answer per request, so an open editor may use these commands.
+        for key in [
+            "editorIsOpen",
+            "editorHasCompletionItemProvider",
+            "editorHasDefinitionProvider",
+            "editorHasImplementationProvider",
+            "editorHasRenameProvider",
+            "editorHasDocumentFormattingProvider",
+            "editorHasCodeActionsProvider",
+            "editorHasSignatureHelpProvider",
+        ] {
+            keys.set_bool(key, editor_open);
+        }
+        for key in [
+            "foldingEnabled",
+            "debuggersAvailable",
+            "taskCommandsRegistered",
+            "terminalProcessSupported",
+            "workbench.scm.active",
+            "viewContainer.workbench.view.explorer.enabled",
+            "viewContainer.workbench.view.extensions.enabled",
+            "viewContainer.workbench.view.debug.enabled",
+        ] {
+            keys.set_bool(key, true);
+        }
+        keys.set_bool("canNavigateBack", self.navigation.can_go_back());
+        keys.set_bool("canNavigateForward", self.navigation.can_go_forward());
+        keys.set_bool(
+            "activeEditorGroupEmpty",
+            self.view.editor_area.model.current_group_ref().tabs.is_empty(),
+        );
+        let session = &self.view.debug_sidebar.session;
+        keys.set_bool("inDebugMode", session.is_active);
+        let debug_state = match (session.is_active, session.is_paused) {
+            (false, _) => "inactive",
+            (true, true) => "stopped",
+            (true, false) => "running",
+        };
+        keys.set("debugState", serde_json::json!(debug_state));
+        keys.set_bool(
+            "workbench.panel.output.active",
+            self.view.layout.panel_visible && self.view.layout.active_panel_tab == "output",
+        );
+        keys.set_bool(
+            "workbench.view.search.active",
+            self.view.layout.sidebar_visible
+                && self.view.layout.active_sidebar_view.ends_with("search"),
+        );
+    }
+
     pub fn sync_output_channels(&mut self) {
         let Some(bridge) = self.language_bridge.clone() else {
             return;
@@ -5832,6 +5895,7 @@ impl WorkbenchWindow {
         {
             if let InputEvent::KeyDown(key_ev) = event {
                 let combo = key_ev.to_key_combo();
+                self.sync_when_context_keys();
                 if let Some(cmd_id) = self.keybindings.handle_key(&combo, &self.context_keys) {
                     self.execute_command_from_dispatch(&cmd_id);
                     self.handle_builtin_command_effects(&cmd_id);

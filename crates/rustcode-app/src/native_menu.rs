@@ -20,11 +20,25 @@ pub struct NativeMenu {
     pub items: Vec<NativeMenuItem>,
 }
 
+/// Clauses that are always true in RustCode.
+const ALWAYS_TRUE: [&str; 5] = [
+    "!isIOS",
+    "!isAuxiliaryWindowFocusedContext",
+    "!isSessionsWindow",
+    "!accessibilityHelpIsShown",
+    "!accessibleViewIsShown",
+];
+
 /// A menu accelerator takes the key before the window sees it, so only bindings that
-/// apply everywhere (single chord, no `when` clause) get one.
+/// apply everywhere (single chord, no condition) get one.
 fn accelerator(command_id: &str, keybindings: &KeybindingService) -> Option<String> {
-    if keybindings.when_clause(command_id).is_some() {
-        return None;
+    if let Some(when) = keybindings.when_clause(command_id) {
+        if !when
+            .split("&&")
+            .all(|part| ALWAYS_TRUE.contains(&part.trim()))
+        {
+            return None;
+        }
     }
     keybindings
         .effective_keybinding(command_id)
@@ -114,7 +128,7 @@ mod tests {
         keybindings
             .replace_from_json(
                 r#"[
-                    {"key": "cmd+n", "command": "workbench.action.files.newUntitledFile"},
+                    {"key": "cmd+n", "command": "workbench.action.files.newUntitledFile", "when": "!isIOS"},
                     {"key": "cmd+s", "command": "workbench.action.files.save", "when": "editorTextFocus"},
                     {"key": "cmd+k z", "command": "workbench.action.toggleZenMode"}
                 ]"#,

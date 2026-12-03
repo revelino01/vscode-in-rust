@@ -86,6 +86,14 @@ impl NavigationHistory {
         self.closed.pop()
     }
 
+    pub fn can_go_back(&self) -> bool {
+        !self.back.is_empty()
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        !self.forward.is_empty()
+    }
+
     /// Open editors, most recently used first.
     pub fn recently_used(&self) -> &[String] {
         &self.recent

@@ -2,6 +2,7 @@
   "windows": [
     "mergeEditor.acceptMerge",
     "notebook.cell.execute",
+    "search.action.openInEditor",
     "workbench.action.terminal.focus",
     "workbench.view.search"
   ],
@@ -10,6 +11,7 @@
     "editor.action.insertCursorBelow",
     "mergeEditor.acceptMerge",
     "notebook.cell.execute",
+    "search.action.openInEditor",
     "workbench.action.output.toggleOutput",
     "workbench.action.terminal.focus",
     "workbench.view.search"
@@ -20,6 +22,7 @@
     "editor.unfold",
     "mergeEditor.acceptMerge",
     "notebook.cell.execute",
+    "search.action.openInEditor",
     "workbench.action.terminal.focus"
   ]
 }

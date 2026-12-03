@@ -1,0 +1,25 @@
+{
+  "windows": [
+    "mergeEditor.acceptMerge",
+    "notebook.cell.execute",
+    "workbench.action.terminal.focus",
+    "workbench.view.search"
+  ],
+  "linux": [
+    "editor.action.insertCursorAbove",
+    "editor.action.insertCursorBelow",
+    "mergeEditor.acceptMerge",
+    "notebook.cell.execute",
+    "workbench.action.output.toggleOutput",
+    "workbench.action.terminal.focus",
+    "workbench.view.search"
+  ],
+  "macos": [
+    "editor.action.triggerParameterHints",
+    "editor.fold",
+    "editor.unfold",
+    "mergeEditor.acceptMerge",
+    "notebook.cell.execute",
+    "workbench.action.terminal.focus"
+  ]
+}

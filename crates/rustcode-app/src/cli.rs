@@ -60,6 +60,9 @@ pub struct CliOptions {
     pub smoke_screenshot: Option<PathBuf>,
     /// `--smoke-frames <N>`: window frames to present before the smoke screenshot.
     pub smoke_frames: Option<u32>,
+    /// `--test-driver <SCRIPT.json>`: drive the GUI through a scripted session, write
+    /// `<SCRIPT>.report.json` and exit (see [`crate::test_driver`]).
+    pub test_driver: Option<PathBuf>,
 }
 
 impl CliOptions {
@@ -74,6 +77,7 @@ impl CliOptions {
             StartupMode::Headless
         } else if desktop_compiled
             && (self.gui
+                || self.test_driver.is_some()
                 || !self.paths.is_empty()
                 || !self.goto.is_empty()
                 || self.remote.is_some()
@@ -149,7 +153,8 @@ Options:
       --dry-run               With --import-vscode: show what would be imported
       --smoke-screenshot <PNG>
                               GUI smoke test: render, save a screenshot and exit
-      --smoke-frames <N>      Frames to present before the smoke screenshot (default 10)"
+      --smoke-frames <N>      Frames to present before the smoke screenshot (default 10)
+      --test-driver <SCRIPT>  GUI test: run a JSON script, write a report and exit"
 }
 
 /// Parse arguments from `std::env::args_os()` (skipping argv[0]).
@@ -202,6 +207,15 @@ where
                     return Err(CliError::EmptyValue(s.to_string()));
                 }
                 opts.smoke_screenshot = Some(PathBuf::from(val));
+            }
+            "--test-driver" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue(s.to_string()))?;
+                if val.is_empty() {
+                    return Err(CliError::EmptyValue(s.to_string()));
+                }
+                opts.test_driver = Some(PathBuf::from(val));
             }
             "--smoke-frames" => {
                 let val = iter

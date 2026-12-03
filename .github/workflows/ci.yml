@@ -364,3 +364,54 @@ jobs:
           name: goldens-${{ matrix.os }}
           path: target/golden-actual/
           if-no-files-found: ignore
+
+  gui:
+    name: GUI verification (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux desktop system dependencies and software GPU drivers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends             pkg-config             libwebkit2gtk-4.1-dev             libgtk-3-dev             libayatana-appindicator3-dev             librsvg2-dev             libxdo-dev             libasound2-dev             libxkbcommon-dev             libxkbcommon-x11-dev             libssl-dev             xvfb             mesa-vulkan-drivers             libgl1-mesa-dri             fonts-dejavu-core             fonts-noto-cjk
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Phase 13 syntax check
+        run: node tests/phase13-e2e/runner.js --syntax-check
+
+      - name: Phase 13 GUI suite (Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" node tests/phase13-e2e/runner.js --tier all
+
+      - name: Phase 13 GUI suite (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: node tests/phase13-e2e/runner.js --tier all
+
+      - name: Upload GUI reports and screenshots
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gui-${{ matrix.os }}
+          path: |
+            tests/phase13-e2e/output/**/*.png
+            tests/phase13-e2e/output/**/*.report.json
+          if-no-files-found: ignore

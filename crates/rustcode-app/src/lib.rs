@@ -8,6 +8,7 @@ pub mod desktop;
 pub mod multi_window;
 pub mod remote;
 pub mod runtime;
+pub mod test_driver;
 pub mod updater;
 
 use parking_lot::Mutex;

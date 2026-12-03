@@ -17,3 +17,4 @@ Thumbs.db
 # Extensions cache
 extensions/node_modules/
 node_modules/
+tests/phase13-e2e/output/

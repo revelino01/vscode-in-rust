@@ -1,0 +1,15 @@
+[
+  { "assert_decorated": "__DECORATED__" },
+  { "open": "main.rs" },
+  { "assert_active_editor": "main.rs" },
+  { "assert_title_contains": "main.rs" },
+  { "drop": "notes.md" },
+  { "assert_active_editor": "notes.md" },
+  { "key": "ctrl+shift+p" },
+  { "screenshot": "command-palette.png" },
+  { "key": "escape" },
+  { "command": "workbench.action.previousEditor" },
+  { "assert_active_editor": "main.rs" },
+  { "command": "workbench.action.toggleSidebar" },
+  { "screenshot": "no-sidebar.png" }
+]

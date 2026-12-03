@@ -1,6 +1,9 @@
 //! Native desktop window & `winit` OS event loop (`#[cfg(feature = "desktop")]`).
 
 use crate::cli::CliOptions;
+use crate::test_driver::{
+    key_event, parse_script, report_path, DriverReport, DriverStep, StepResult,
+};
 use crate::multi_window::{
     OpenRequest, SingleInstanceBind, SingleInstanceIpc, SingleInstanceIpcServer, WindowManager,
     WindowRouteDecision,
@@ -16,7 +19,8 @@ use rustcode_platform::accessibility::AccessKitBridge;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
-    sanitize_scale_factor, ClickTracker, CursorShape, InputEvent, KeyCode, KeyEvent, MouseButton,
+    sanitize_scale_factor, ClickTracker, CursorShape, GlyphRun, InputEvent, KeyCode, KeyEvent,
+    MouseButton, Rgba,
     MouseEvent, MouseMoveEvent, Point, Rect, RenderSurface, Scene, ScrollEvent, Size,
     WgpuRenderSurface,
 };
@@ -681,6 +685,243 @@ fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Resu
     headless.save_png(path)
 }
 
+/// Progress through a `--test-driver` script; one step runs per runtime tick.
+struct DriverState {
+    steps: Vec<DriverStep>,
+    next: usize,
+    wait_ticks: u32,
+    /// Deadline, redraw count at the start and allowed redraws of an idle check.
+    idle: Option<(Instant, u64, u32)>,
+    max_frame: Duration,
+    report: DriverReport,
+    report_path: PathBuf,
+}
+
+impl DriverState {
+    fn record(&mut self, outcome: Result<String, String>) {
+        let Some(step) = self.steps.get(self.next).cloned() else {
+            return;
+        };
+        let (ok, message) = match outcome {
+            Ok(message) => (true, message),
+            Err(message) => (false, message),
+        };
+        self.report.steps.push(StepResult {
+            index: self.next,
+            step,
+            ok,
+            message,
+        });
+        self.next += 1;
+    }
+}
+
+/// Everything the window does for one input event, whether it came from the OS or a script.
+fn deliver_input(win: &mut ManagedDesktopWindow, event: &InputEvent) {
+    reset_caret_blink(win);
+    win.window.dispatch_event(event, win.bounds);
+    after_user_action(win);
+}
+
+fn after_user_action(win: &mut ManagedDesktopWindow) {
+    attach_webviews_to_window(&mut win.window, &win.os_window, &mut win.attached_webviews);
+    win.window
+        .sync_webview_presentation(win.bounds, can_present_window(win), false);
+    sync_native_window_state(win);
+    sync_ime_state(win);
+    schedule_redraw_if_damaged(win);
+}
+
+/// Open a dropped file or add a dropped folder. Returns `true` when workspace roots changed.
+fn apply_dropped_path(win: &mut ManagedDesktopWindow, path: &Path) -> bool {
+    let mut roots_changed = false;
+    if path.is_dir() {
+        if win.window.view.workspace.folders().is_empty() {
+            win.window.open_workspace(path);
+        } else {
+            let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
+            win.window.view.workspace.add_folder(cleaned, None);
+            win.window
+                .view
+                .explorer
+                .model
+                .sync_from_workspace(&win.window.view.workspace);
+        }
+        let _ = win.window.storage_backend.add_recent_workspace(path);
+        roots_changed = true;
+    } else {
+        win.window.open_path(path, false);
+    }
+    win.window.sync_all();
+    after_user_action(win);
+    roots_changed
+}
+
+/// Compare the layout width of the cursor line with what the renderer actually shapes.
+fn caret_glyph_difference(win: &mut ManagedDesktopWindow) -> Result<f32, String> {
+    let metrics = win.window.font_metrics.clone();
+    let (line, tab_size) = {
+        let editor = win
+            .window
+            .view
+            .editor_area
+            .active_editor()
+            .ok_or_else(|| "No active editor".to_string())?;
+        let position = editor.primary_position();
+        let line = editor
+            .buffer
+            .read()
+            .get_line_content(position.line)
+            .unwrap_or_default();
+        (line, editor.tab_size)
+    };
+    let layout_width = metrics.line_full_width(&line, tab_size);
+    let surface = win
+        .surface
+        .as_mut()
+        .ok_or_else(|| "No GPU surface".to_string())?;
+    let run = GlyphRun::new(
+        line,
+        Point::zero(),
+        win.bounds,
+        Rgba::new(1.0, 1.0, 1.0, 1.0),
+        metrics.font_size,
+    )
+    .with_font_metrics(&metrics);
+    let shaped = surface.shape_glyph_run(&run).total_advance_width;
+    Ok((layout_width - shaped).abs())
+}
+
+fn check(condition: bool, message: String) -> Result<String, String> {
+    if condition {
+        Ok(message)
+    } else {
+        Err(message)
+    }
+}
+
+/// Run an immediate step. `AssertIdleRedraws` is handled by the caller.
+fn run_driver_step(
+    win: &mut ManagedDesktopWindow,
+    driver: &mut DriverState,
+    step: &DriverStep,
+) -> Result<String, String> {
+    let done = Ok(String::new());
+    match step {
+        DriverStep::Key(chord) => {
+            let event = key_event(chord)?;
+            deliver_input(win, &event);
+            done
+        }
+        DriverStep::Text(text) => {
+            for c in text.chars() {
+                let key = match c {
+                    ' ' => KeyCode::Space,
+                    '\n' => KeyCode::Enter,
+                    other => KeyCode::Char(other.to_ascii_lowercase()),
+                };
+                let mut event = KeyEvent::new(key, Modifiers::none());
+                event.text = (c != '\n').then(|| c.to_string());
+                deliver_input(win, &InputEvent::KeyDown(event));
+            }
+            done
+        }
+        DriverStep::Click { x, y } => {
+            let at = Point::new(*x, *y);
+            win.cursor_pos = at;
+            let down = MouseEvent::new(at, MouseButton::Left).with_click_count(1);
+            deliver_input(win, &InputEvent::MouseDown(down));
+            deliver_input(win, &InputEvent::MouseUp(MouseEvent::new(at, MouseButton::Left)));
+            done
+        }
+        DriverStep::Move { x, y } => {
+            win.cursor_pos = Point::new(*x, *y);
+            let event = InputEvent::MouseMove(MouseMoveEvent {
+                position: win.cursor_pos,
+            });
+            win.window.dispatch_event(&event, win.bounds);
+            update_window_cursor(win);
+            schedule_redraw_if_damaged(win);
+            done
+        }
+        DriverStep::Scroll { x, y, dy } => {
+            let event = InputEvent::ScrollWheel(ScrollEvent {
+                position: Point::new(*x, *y),
+                delta_x: 0.0,
+                delta_y: *dy,
+                modifiers: Modifiers::none(),
+            });
+            win.window.dispatch_event(&event, win.bounds);
+            schedule_redraw_if_damaged(win);
+            done
+        }
+        DriverStep::Command(command) => {
+            win.window.handle_builtin_command_effects(command);
+            after_user_action(win);
+            done
+        }
+        DriverStep::Open(path) => {
+            let absolute = std::path::absolute(path).map_err(|e| e.to_string())?;
+            let opened = win.window.open_path(&absolute, false);
+            after_user_action(win);
+            check(opened, format!("open {path}"))
+        }
+        DriverStep::Drop(path) => {
+            let path = std::path::absolute(path).map_err(|e| e.to_string())?;
+            if !path.exists() {
+                return Err(format!("{} does not exist", path.display()));
+            }
+            apply_dropped_path(win, &path);
+            done
+        }
+        DriverStep::WaitFrames(ticks) => {
+            driver.wait_ticks = *ticks;
+            done
+        }
+        DriverStep::AssertTitleContains(expected) => {
+            sync_native_window_state(win);
+            check(
+                win.last_os_title.contains(expected.as_str()),
+                format!("title is '{}'", win.last_os_title),
+            )
+        }
+        DriverStep::AssertDecorated(expected) => {
+            let decorated = win.os_window.is_decorated();
+            check(decorated == *expected, format!("decorated = {decorated}"))
+        }
+        DriverStep::AssertActiveEditor(expected) => {
+            let title = win
+                .window
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| t.title.clone())
+                .unwrap_or_default();
+            check(title == *expected, format!("active editor is '{title}'"))
+        }
+        DriverStep::AssertCaretMatchesGlyphs(tolerance) => {
+            let difference = caret_glyph_difference(win)?;
+            check(
+                difference <= *tolerance,
+                format!("layout and glyphs differ by {difference} px"),
+            )
+        }
+        DriverStep::AssertIdleRedraws { .. } => done,
+        DriverStep::AssertMaxFrameMs(limit) => {
+            let slowest = driver.max_frame.as_secs_f64() * 1000.0;
+            driver.max_frame = Duration::ZERO;
+            check(slowest <= *limit, format!("slowest frame {slowest:.1} ms"))
+        }
+        DriverStep::Screenshot(name) => {
+            let path = driver.report_path.with_file_name(name);
+            capture_smoke_screenshot(win, &path)?;
+            Ok(path.display().to_string())
+        }
+    }
+}
+
 struct DesktopApp {
     context: RustCodeContext,
     runtime_loop: RuntimeLoop,
@@ -697,6 +938,8 @@ struct DesktopApp {
     runtime_shutdown_done: bool,
     smoke: Option<SmokeCapture>,
     smoke_result: Option<Result<(), String>>,
+    driver: Option<DriverState>,
+    driver_result: Option<Result<(), String>>,
 }
 
 impl DesktopApp {
@@ -724,6 +967,8 @@ impl DesktopApp {
             runtime_shutdown_done: false,
             smoke: None,
             smoke_result: None,
+            driver: None,
+            driver_result: None,
         }
     }
 
@@ -978,6 +1223,59 @@ impl DesktopApp {
         }
     }
 
+    /// Advance the test script by at most one step; finish and exit after the last one.
+    fn drive_test(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        let Some(win) = self.windows.values_mut().next() else {
+            return;
+        };
+        if driver.wait_ticks > 0 {
+            driver.wait_ticks -= 1;
+            return;
+        }
+        if let Some((deadline, start, max)) = driver.idle {
+            if Instant::now() < deadline {
+                return;
+            }
+            driver.idle = None;
+            let seen = driver.report.redraws - start;
+            driver.record(check(
+                seen <= u64::from(max),
+                format!("{seen} redraws while idle"),
+            ));
+            return;
+        }
+        if let Some(step) = driver.steps.get(driver.next).cloned() {
+            if let DriverStep::AssertIdleRedraws { ms, max } = step {
+                let deadline = Instant::now() + Duration::from_millis(ms);
+                driver.idle = Some((deadline, driver.report.redraws, max));
+                return;
+            }
+            let outcome = run_driver_step(win, driver, &step);
+            driver.record(outcome);
+            // Give the input one tick to be presented before the next step.
+            driver.wait_ticks = driver.wait_ticks.max(1);
+            return;
+        }
+
+        let Some(mut driver) = self.driver.take() else {
+            return;
+        };
+        driver.report.passed = driver.report.steps.iter().all(|s| s.ok);
+        let written = driver.report.write(&driver.report_path);
+        self.driver_result = Some(written.and_then(|()| {
+            check(
+                driver.report.passed,
+                format!("test driver report: {}", driver.report_path.display()),
+            )
+            .map(|_| ())
+        }));
+        self.perform_global_shutdown();
+        event_loop.exit();
+    }
+
     fn process_ipc_requests(&mut self, event_loop: &ActiveEventLoop) {
         let requests = self
             .ipc_server
@@ -1108,6 +1406,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 }
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
+                self.drive_test(event_loop);
             }
             DesktopWakeEvent::IpcOpenRequest => {
                 self.process_ipc_requests(event_loop);
@@ -1231,34 +1530,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             WindowEvent::DroppedFile(path) => {
                 win.hovered_drop_files.clear();
                 win.window.view.os_drop_overlay = None;
-                if path.is_dir() {
-                    if win.window.view.workspace.folders().is_empty() {
-                        win.window.open_workspace(&path);
-                    } else {
-                        let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.clone());
-                        win.window.view.workspace.add_folder(cleaned, None);
-                        win.window
-                            .view
-                            .explorer
-                            .model
-                            .sync_from_workspace(&win.window.view.workspace);
-                    }
-                    let _ = win.window.storage_backend.add_recent_workspace(&path);
-                    workspace_roots_changed = true;
-                } else {
-                    win.window.open_path(&path, false);
-                }
-                win.window.sync_all();
-                attach_webviews_to_window(
-                    &mut win.window,
-                    &win.os_window,
-                    &mut win.attached_webviews,
-                );
-                win.window
-                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
-                sync_native_window_state(win);
-                sync_ime_state(win);
-                schedule_redraw_if_damaged(win);
+                workspace_roots_changed = apply_dropped_path(win, &path);
             }
             WindowEvent::ModifiersChanged(mods) => {
                 win.modifiers = translate_winit_modifiers(mods.state());
@@ -1271,18 +1543,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     event.state,
                     win.modifiers,
                 ) {
-                    reset_caret_blink(win);
-                    win.window.dispatch_event(&input_ev, win.bounds);
-                    attach_webviews_to_window(
-                        &mut win.window,
-                        &win.os_window,
-                        &mut win.attached_webviews,
-                    );
-                    win.window
-                        .sync_webview_presentation(win.bounds, can_present_window(win), false);
-                    sync_native_window_state(win);
-                    sync_ime_state(win);
-                    schedule_redraw_if_damaged(win);
+                    deliver_input(win, &input_ev);
                 }
             }
             WindowEvent::Ime(ime) => {
@@ -1403,6 +1664,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 schedule_redraw_if_damaged(win);
             }
             WindowEvent::RedrawRequested => {
+                let frame_start = Instant::now();
                 attach_webviews_to_window(
                     &mut win.window,
                     &win.os_window,
@@ -1443,6 +1705,10 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                             }
                         }
                     }
+                }
+                if let Some(driver) = &mut self.driver {
+                    driver.report.redraws += 1;
+                    driver.max_frame = driver.max_frame.max(frame_start.elapsed());
                 }
                 if let Some(smoke) = &mut self.smoke {
                     smoke.frames_remaining = smoke.frames_remaining.saturating_sub(1);
@@ -1498,8 +1764,25 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     let request = OpenRequest::from_cli(&opts);
     let wake_slot: Arc<Mutex<Option<EventLoopProxy<DesktopWakeEvent>>>> = Arc::new(Mutex::new(None));
     let wake_cb_slot = Arc::clone(&wake_slot);
-    // A smoke run must render its own window, never forward to a running instance.
-    let ipc_server = if opts.smoke_screenshot.is_some() {
+    let driver = match &opts.test_driver {
+        Some(script) => {
+            let text = std::fs::read_to_string(script)
+                .map_err(|e| format!("Cannot read {}: {e}", script.display()))?;
+            Some(DriverState {
+                steps: parse_script(&text)?,
+                next: 0,
+                // Let the first frames and the workspace settle.
+                wait_ticks: 10,
+                idle: None,
+                max_frame: Duration::ZERO,
+                report: DriverReport::default(),
+                report_path: report_path(script),
+            })
+        }
+        None => None,
+    };
+    // A scripted run must render its own window, never forward to a running instance.
+    let ipc_server = if opts.smoke_screenshot.is_some() || driver.is_some() {
         None
     } else {
         match SingleInstanceIpc::try_bind_or_forward(
@@ -1528,6 +1811,7 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     let proxy = event_loop.create_proxy();
     *wake_slot.lock() = Some(proxy.clone());
     let mut app = DesktopApp::new(bootstrapped, proxy, ipc_server);
+    app.driver = driver;
     app.smoke = opts.smoke_screenshot.clone().map(|path| SmokeCapture {
         path,
         frames_remaining: opts.smoke_frames.unwrap_or(DEFAULT_SMOKE_FRAMES).max(1),
@@ -1540,6 +1824,12 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
             .smoke_result
             .take()
             .unwrap_or_else(|| Err("The window closed before a screenshot was captured".to_string()));
+    }
+    if opts.test_driver.is_some() {
+        return app
+            .driver_result
+            .take()
+            .unwrap_or_else(|| Err("The window closed before the test script ended".to_string()));
     }
     Ok(())
 }

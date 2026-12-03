@@ -1,0 +1,11 @@
+[
+  { "open": "long.rs" },
+  { "wait_frames": 20 },
+  { "assert_idle_redraws": { "ms": 2000, "max": 10 } },
+  { "assert_max_frame_ms": 5000 },
+  { "scroll": { "x": 600, "y": 400, "dy": -200 } },
+  { "scroll": { "x": 600, "y": 400, "dy": -200 } },
+  { "scroll": { "x": 600, "y": 400, "dy": -200 } },
+  { "scroll": { "x": 600, "y": 400, "dy": -200 } },
+  { "assert_max_frame_ms": 500 }
+]

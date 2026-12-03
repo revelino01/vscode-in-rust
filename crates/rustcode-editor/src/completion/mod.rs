@@ -497,8 +497,8 @@ impl AutocompleteWidget {
         *self.last_bounds.lock() = Some(list_rect);
 
         // 1. Popover background & border
-        let bg_color = theme.command_palette_bg;
-        let border_color = theme.command_palette_border;
+        let bg_color = theme.widgets.suggest_bg;
+        let border_color = theme.widgets.suggest_border;
         scene.push_finite_quad(
             Quad::new(list_rect)
                 .with_background(bg_color)
@@ -528,7 +528,7 @@ impl AutocompleteWidget {
             if is_selected {
                 scene.push_finite_quad(
                     Quad::new(item_rect)
-                        .with_background(theme.command_palette_selected_bg)
+                        .with_background(theme.widgets.suggest_selected_bg)
                         .with_border_edges(theme.activity_bar_active_border, Edges::new(0.0, 0.0, 0.0, 2.0)),
                 );
             }
@@ -627,7 +627,7 @@ impl AutocompleteWidget {
                     // Background & border
                     scene.push_finite_quad(
                         Quad::new(doc_rect)
-                            .with_background(theme.sidebar_bg)
+                            .with_background(theme.widgets.widget_bg)
                             .with_border_edges(border_color, Edges::all(1.0)),
                     );
 

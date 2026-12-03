@@ -511,8 +511,8 @@ impl FindReplaceWidget {
 
         scene.push_quad(
             Quad::new(layout.widget_rect)
-                .with_background(theme.command_palette_bg)
-                .with_border(theme.command_palette_border, 1.0)
+                .with_background(theme.widgets.widget_bg)
+                .with_border(theme.widgets.widget_border, 1.0)
                 .with_corner_radius(4.0),
         );
         theme.push_contrast_outline(scene, layout.widget_rect, false);
@@ -529,11 +529,11 @@ impl FindReplaceWidget {
             let border = if focused {
                 theme.activity_bar_active_border
             } else {
-                theme.command_palette_border
+                theme.widgets.input_border
             };
             scene.push_quad(
                 Quad::new(rect)
-                    .with_background(theme.editor_background)
+                    .with_background(theme.widgets.input_bg)
                     .with_border(border, 1.0)
                     .with_corner_radius(2.0),
             );
@@ -583,14 +583,14 @@ impl FindReplaceWidget {
                 return;
             }
             let bg = if active {
-                theme.command_palette_selected_bg
+                theme.widgets.button_bg
             } else {
-                theme.tab_inactive_bg
+                theme.widgets.button_secondary_bg
             };
             scene.push_quad(
                 Quad::new(rect)
                     .with_background(bg)
-                    .with_border(theme.command_palette_border, 1.0)
+                    .with_border(theme.widgets.widget_border, 1.0)
                     .with_corner_radius(2.0),
             );
             if rect.width() > 4.0 && rect.height() > 4.0 {

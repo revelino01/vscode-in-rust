@@ -196,8 +196,8 @@ impl EditorContextMenu {
 
         scene.push_finite_quad(
             Quad::new(menu_rect)
-                .with_background(theme.command_palette_bg)
-                .with_border_edges(theme.command_palette_border, Edges::all(1.0))
+                .with_background(theme.widgets.menu_bg)
+                .with_border_edges(theme.widgets.menu_border, Edges::all(1.0))
                 .with_corner_radius(4.0),
         );
 
@@ -213,7 +213,7 @@ impl EditorContextMenu {
             if is_selected {
                 scene.push_finite_quad(
                     Quad::new(item_rect)
-                        .with_background(theme.command_palette_selected_bg)
+                        .with_background(theme.widgets.menu_selection_bg)
                         .with_corner_radius(2.0),
                 );
             }

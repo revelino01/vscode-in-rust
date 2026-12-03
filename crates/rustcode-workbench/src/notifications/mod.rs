@@ -484,8 +484,8 @@ impl View for NotificationsOverlay {
 
             scene.push_finite_quad(
                 Quad::new(card.card_rect)
-                    .with_background(theme.command_palette_bg)
-                    .with_border(theme.command_palette_border, 1.0)
+                    .with_background(theme.widgets.notification_bg)
+                    .with_border(theme.widgets.notification_border, 1.0)
                     .with_corner_radius(4.0),
             );
 
@@ -508,7 +508,7 @@ impl View for NotificationsOverlay {
                     card.message_rect,
                     font,
                     font.font_size,
-                    theme.command_palette_fg,
+                    theme.widgets.notification_fg,
                     false,
                     false,
                     false,
@@ -556,7 +556,7 @@ impl View for NotificationsOverlay {
                 }
                 scene.push_finite_quad(
                     Quad::new(*btn_rect)
-                        .with_background(theme.command_palette_selected_bg)
+                        .with_background(theme.widgets.button_bg)
                         .with_corner_radius(3.0),
                 );
                 let tx = (btn_rect.min_x() + 7.0).min(btn_rect.max_x());

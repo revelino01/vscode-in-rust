@@ -316,8 +316,8 @@ pub fn render_markdown_hover_popover_on_line(
     });
     scene.push_finite_quad(
         Quad::new(card_rect)
-            .with_background(theme.command_palette_bg)
-            .with_border_edges(theme.panel_border, Edges::all(1.0))
+            .with_background(theme.widgets.hover_bg)
+            .with_border_edges(theme.widgets.hover_border, Edges::all(1.0))
             .with_corner_radius(4.0),
     );
 
@@ -685,8 +685,8 @@ impl SignatureHelpWidget {
         });
         scene.push_finite_quad(
             Quad::new(rect)
-                .with_background(theme.command_palette_bg)
-                .with_border_edges(theme.panel_border, Edges::all(1.0))
+                .with_background(theme.widgets.hover_bg)
+                .with_border_edges(theme.widgets.hover_border, Edges::all(1.0))
                 .with_corner_radius(4.0),
         );
 
@@ -1161,8 +1161,8 @@ impl PeekViewWidget {
         });
         scene.push_finite_quad(
             Quad::new(rect)
-                .with_background(theme.sidebar_bg)
-                .with_border_edges(theme.activity_bar_active_border, Edges::all(1.5))
+                .with_background(theme.widgets.peek_editor_bg)
+                .with_border_edges(theme.widgets.peek_border, Edges::all(1.5))
                 .with_corner_radius(3.0),
         );
 
@@ -1170,7 +1170,7 @@ impl PeekViewWidget {
         let header_rect = Rect::from_xywh(rect.min_x(), rect.min_y(), rect.width(), Self::HEADER_HEIGHT);
         scene.push_finite_quad(
             Quad::new(header_rect)
-                .with_background(theme.panel_bg)
+                .with_background(theme.widgets.peek_title_bg)
                 .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
         );
         let header_title = format!(
@@ -1413,7 +1413,7 @@ impl RenameInputWidget {
         });
         scene.push_finite_quad(
             Quad::new(rect)
-                .with_background(theme.command_palette_bg)
+                .with_background(theme.widgets.widget_bg)
                 .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0))
                 .with_corner_radius(3.0),
         );

@@ -551,8 +551,8 @@ impl View for WorkbenchContextMenu {
         });
         scene.push_finite_quad(
             Quad::new(rect)
-                .with_background(theme.command_palette_bg)
-                .with_border_edges(theme.command_palette_border, Edges::all(1.0)),
+                .with_background(theme.widgets.menu_bg)
+                .with_border_edges(theme.widgets.menu_border, Edges::all(1.0)),
         );
 
         let mut cur_y = rect.min_y() + Self::PAD_V;
@@ -585,7 +585,7 @@ impl View for WorkbenchContextMenu {
                     );
                     if self.selected_item == Some(idx) {
                         scene.push_finite_quad(
-                            Quad::new(row_rect).with_background(theme.command_palette_selected_bg),
+                            Quad::new(row_rect).with_background(theme.widgets.menu_selection_bg),
                         );
                     }
                     let text_y = cur_y + ((Self::ITEM_HEIGHT - font.line_height) * 0.5).max(0.0);

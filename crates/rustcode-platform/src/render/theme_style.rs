@@ -10,6 +10,106 @@ use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+/// Colours of floating widgets (suggest, hover, peek, find, menus, notifications, inputs).
+/// Themes that leave a token unset fall back to the quick input and list colours.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct WidgetColors {
+    pub widget_bg: Rgba,
+    pub widget_fg: Rgba,
+    pub widget_border: Rgba,
+    pub widget_shadow: Rgba,
+    pub hover_bg: Rgba,
+    pub hover_border: Rgba,
+    pub suggest_bg: Rgba,
+    pub suggest_border: Rgba,
+    pub suggest_selected_bg: Rgba,
+    pub peek_border: Rgba,
+    pub peek_title_bg: Rgba,
+    pub peek_editor_bg: Rgba,
+    pub input_bg: Rgba,
+    pub input_fg: Rgba,
+    pub input_border: Rgba,
+    pub menu_bg: Rgba,
+    pub menu_fg: Rgba,
+    pub menu_border: Rgba,
+    pub menu_selection_bg: Rgba,
+    pub notification_bg: Rgba,
+    pub notification_fg: Rgba,
+    pub notification_border: Rgba,
+    pub button_bg: Rgba,
+    pub button_secondary_bg: Rgba,
+    pub scrollbar_slider: Rgba,
+}
+
+impl WidgetColors {
+    fn derived(base: &WorkbenchThemeStyles) -> Self {
+        Self {
+            widget_bg: base.command_palette_bg,
+            widget_fg: base.command_palette_fg,
+            widget_border: base.command_palette_border,
+            widget_shadow: Rgba::new(0.0, 0.0, 0.0, 0.36),
+            hover_bg: base.command_palette_bg,
+            hover_border: base.command_palette_border,
+            suggest_bg: base.command_palette_bg,
+            suggest_border: base.command_palette_border,
+            suggest_selected_bg: base.command_palette_selected_bg,
+            peek_border: base.activity_bar_active_border,
+            peek_title_bg: base.panel_bg,
+            peek_editor_bg: base.sidebar_bg,
+            input_bg: base.editor_background,
+            input_fg: base.command_palette_fg,
+            input_border: base.command_palette_border,
+            menu_bg: base.command_palette_bg,
+            menu_fg: base.command_palette_fg,
+            menu_border: base.command_palette_border,
+            menu_selection_bg: base.command_palette_selected_bg,
+            notification_bg: base.command_palette_bg,
+            notification_fg: base.command_palette_fg,
+            notification_border: base.command_palette_border,
+            button_bg: base.command_palette_selected_bg,
+            button_secondary_bg: base.tab_inactive_bg,
+            scrollbar_slider: base.minimap_slider_bg,
+        }
+    }
+
+    fn from_theme(theme: &ColorTheme, base: &WorkbenchThemeStyles) -> Self {
+        let fallback = Self::derived(base);
+        let pick = |tokens: &[&str], otherwise: Rgba| {
+            tokens
+                .iter()
+                .find_map(|token| WorkbenchThemeStyles::resolve_opt(theme, token))
+                .unwrap_or(otherwise)
+        };
+        Self {
+            widget_bg: pick(&["editorWidget.background"], fallback.widget_bg),
+            widget_fg: pick(&["editorWidget.foreground"], fallback.widget_fg),
+            widget_border: pick(&["editorWidget.border", "widget.border"], fallback.widget_border),
+            widget_shadow: pick(&["widget.shadow"], fallback.widget_shadow),
+            hover_bg: pick(&["editorHoverWidget.background", "editorWidget.background"], fallback.hover_bg),
+            hover_border: pick(&["editorHoverWidget.border", "editorWidget.border"], fallback.hover_border),
+            suggest_bg: pick(&["editorSuggestWidget.background", "editorWidget.background"], fallback.suggest_bg),
+            suggest_border: pick(&["editorSuggestWidget.border", "editorWidget.border"], fallback.suggest_border),
+            suggest_selected_bg: pick(&["editorSuggestWidget.selectedBackground", "list.activeSelectionBackground"], fallback.suggest_selected_bg),
+            peek_border: pick(&["peekView.border"], fallback.peek_border),
+            peek_title_bg: pick(&["peekViewTitle.background"], fallback.peek_title_bg),
+            peek_editor_bg: pick(&["peekViewEditor.background", "peekViewResult.background"], fallback.peek_editor_bg),
+            input_bg: pick(&["input.background"], fallback.input_bg),
+            input_fg: pick(&["input.foreground"], fallback.input_fg),
+            input_border: pick(&["input.border"], fallback.input_border),
+            menu_bg: pick(&["menu.background"], fallback.menu_bg),
+            menu_fg: pick(&["menu.foreground"], fallback.menu_fg),
+            menu_border: pick(&["menu.border"], fallback.menu_border),
+            menu_selection_bg: pick(&["menu.selectionBackground", "list.activeSelectionBackground"], fallback.menu_selection_bg),
+            notification_bg: pick(&["notifications.background"], fallback.notification_bg),
+            notification_fg: pick(&["notifications.foreground"], fallback.notification_fg),
+            notification_border: pick(&["notificationToast.border", "notifications.border"], fallback.notification_border),
+            button_bg: pick(&["button.background"], fallback.button_bg),
+            button_secondary_bg: pick(&["button.secondaryBackground"], fallback.button_secondary_bg),
+            scrollbar_slider: pick(&["scrollbarSlider.background"], fallback.scrollbar_slider),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkbenchThemeStyles {
     // Editor styles
@@ -87,6 +187,8 @@ pub struct WorkbenchThemeStyles {
     pub contrast_border: Option<Rgba>,
     #[serde(default)]
     pub contrast_active_border: Option<Rgba>,
+    #[serde(default)]
+    pub widgets: WidgetColors,
 }
 
 impl Default for WorkbenchThemeStyles {
@@ -97,7 +199,7 @@ impl Default for WorkbenchThemeStyles {
 
 impl WorkbenchThemeStyles {
     pub fn dark_default() -> Self {
-        Self {
+        let mut styles = Self {
             editor_background: Rgba::from_hex("#1e1e1e").unwrap(),
             editor_foreground: Rgba::from_hex("#d4d4d4").unwrap(),
             editor_line_number: Rgba::from_hex("#858585").unwrap(),
@@ -158,12 +260,15 @@ impl WorkbenchThemeStyles {
             focus_border: Rgba::from_hex("#007fd4").unwrap(),
             contrast_border: None,
             contrast_active_border: None,
-        }
+            widgets: WidgetColors::default(),
+        };
+        styles.widgets = WidgetColors::derived(&styles);
+        styles
     }
 
     /// VS Code light-theme defaults for tokens a light theme leaves unset.
     pub fn light_default() -> Self {
-        Self {
+        let mut styles = Self {
             editor_background: Rgba::from_hex("#ffffff").unwrap(),
             editor_foreground: Rgba::from_hex("#000000").unwrap(),
             editor_line_number: Rgba::from_hex("#237893").unwrap(),
@@ -213,7 +318,9 @@ impl WorkbenchThemeStyles {
             activity_bar_border: Rgba::from_hex("#e5e5e5").unwrap(),
             focus_border: Rgba::from_hex("#005fb8").unwrap(),
             ..Self::dark_default()
-        }
+        };
+        styles.widgets = WidgetColors::derived(&styles);
+        styles
     }
 
     /// Resolve color with fallback.
@@ -244,7 +351,7 @@ impl WorkbenchThemeStyles {
             contrast_active_border.unwrap_or(d.focus_border),
         );
 
-        Self {
+        let mut styles = Self {
             editor_background: Self::resolve(theme, "editor.background", d.editor_background),
             editor_foreground: Self::resolve(theme, "editor.foreground", d.editor_foreground),
             editor_line_number: Self::resolve(theme, "editorLineNumber.foreground", d.editor_line_number),
@@ -381,7 +488,10 @@ impl WorkbenchThemeStyles {
             focus_border,
             contrast_border,
             contrast_active_border,
-        }
+            widgets: WidgetColors::default(),
+        };
+        styles.widgets = WidgetColors::from_theme(theme, &styles);
+        styles
     }
 
     /// Whether the active theme defines High Contrast border tokens.
@@ -514,6 +624,21 @@ pub fn render_ime_preedit(
 mod tests {
     use super::*;
     use crate::theme::ThemeService;
+
+    #[test]
+    fn test_widget_colors_use_theme_tokens_with_fallbacks() {
+        let mut theme = ThemeService::default_dark_theme();
+        let plain = WorkbenchThemeStyles::from_theme(&theme);
+        assert_eq!(plain.widgets.hover_bg, plain.command_palette_bg);
+
+        theme
+            .colors
+            .insert("editorWidget.background".to_string(), "#010203".to_string());
+        let themed = WorkbenchThemeStyles::from_theme(&theme);
+        let expected = Rgba::from_hex("#010203").unwrap();
+        assert_eq!(themed.widgets.hover_bg, expected);
+        assert_eq!(themed.widgets.suggest_bg, expected);
+    }
 
     #[test]
     fn test_theme_styles_from_theme() {

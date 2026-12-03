@@ -111,7 +111,7 @@ The tables above describe 1.0. Phase 13 added (not yet verified by CI): full scr
 selection commands, marker navigation, Go Back/Forward, editor history, Open Recent, theme and
 profile pickers, a keyboard shortcuts list, and a Welcome page.
 
-Still missing: remote explorer and ports views, notebook kernel picker, compact folders, file
-nesting, theme preview while picking, a table-style keybindings editor, a native macOS menu, and
+Still missing: remote explorer and ports views, notebook kernel picker, file nesting, a
+table-style keybindings editor, a native macOS menu, and
 VS Code styling for hover, peek, find, quick input, notifications, dialogs and scrollbars. See
 the Phase 13 section of `rustcode-implementation-plan.md`.

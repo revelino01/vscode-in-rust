@@ -199,13 +199,16 @@ impl View for SearchView {
         // 1. Header (height 28.0)
         let header_h = 28.0;
         let header_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), header_h);
-        scene.push_text(GlyphRun::new(
-            self.localizer.t("search.title", "SEARCH"),
-            Point::new(bounds.min_x() + 12.0, cur_y + (header_h - font.line_height) / 2.0),
-            header_rect,
-            theme.sidebar_header_fg,
-            font.font_size * 0.85,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                self.localizer.t("search.title", "SEARCH"),
+                Point::new(bounds.min_x() + 12.0, cur_y + (header_h - font.line_height) / 2.0),
+                header_rect,
+                theme.sidebar_header_fg,
+                font.font_size * 0.85,
+            )
+            .with_font_metrics(font),
+        );
         cur_y += header_h;
 
         // 2. Query input box (height 26.0)
@@ -226,22 +229,28 @@ impl View for SearchView {
         let text_x = input_rect.min_x() + 6.0;
 
         if self.query.query.is_empty() {
-            scene.push_text(GlyphRun::new(
-                self.localizer.t("search.placeholder", "Search..."),
-                Point::new(text_x, text_y),
-                input_rect,
-                theme.tab_inactive_fg,
-                font.font_size * 0.9,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    self.localizer.t("search.placeholder", "Search..."),
+                    Point::new(text_x, text_y),
+                    input_rect,
+                    theme.tab_inactive_fg,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
         } else {
-            let q_w = font.text_width(&self.query.query);
-            scene.push_text(GlyphRun::new(
-                self.query.query.clone(),
-                Point::new(text_x, text_y),
-                input_rect,
-                theme.sidebar_fg,
-                font.font_size * 0.9,
-            ));
+            let q_w = font.text_width_sized(&self.query.query, font.font_size * 0.9);
+            scene.push_text(
+                GlyphRun::new(
+                    self.query.query.clone(),
+                    Point::new(text_x, text_y),
+                    input_rect,
+                    theme.sidebar_fg,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
 
             if self.focused_input == SearchInputFocus::Query {
                 let cursor_rect = Rect::from_xywh(text_x + q_w, text_y, 1.5, font.line_height);
@@ -287,13 +296,16 @@ impl View for SearchView {
 
         if !summary_text.is_empty() {
             let summary_rect = Rect::from_xywh(bounds.min_x() + pad_x, cur_y, input_w, 18.0);
-            scene.push_text(GlyphRun::new(
-                summary_text,
-                Point::new(bounds.min_x() + pad_x, cur_y),
-                summary_rect,
-                summary_color,
-                font.font_size * 0.8,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    summary_text,
+                    Point::new(bounds.min_x() + pad_x, cur_y),
+                    summary_rect,
+                    summary_color,
+                    font.font_size * 0.8,
+                )
+                .with_font_metrics(font),
+            );
             cur_y += 20.0;
         }
 
@@ -327,15 +339,18 @@ impl View for SearchView {
                         relative_path.to_string_lossy(),
                         match_count
                     );
-                    let label_w = font.text_width(&header_label);
+                    let label_w = font.text_width_sized(&header_label, font.font_size * 0.9);
 
-                    scene.push_text(GlyphRun::new(
-                        header_label,
-                        Point::new(bounds.min_x() + 8.0, cur_y),
-                        Rect::from_xywh(bounds.min_x() + 8.0, cur_y, label_w, row_h),
-                        theme.sidebar_fg,
-                        font.font_size * 0.9,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            header_label,
+                            Point::new(bounds.min_x() + 8.0, cur_y),
+                            Rect::from_xywh(bounds.min_x() + 8.0, cur_y, label_w, row_h),
+                            theme.sidebar_fg,
+                            font.font_size * 0.9,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
                 SearchRow::MatchLine {
                     line_number,
@@ -343,15 +358,18 @@ impl View for SearchView {
                     ..
                 } => {
                     let line_label = format!("  {}: {}", line_number, line_content.trim());
-                    let label_w = font.text_width(&line_label);
+                    let label_w = font.text_width_sized(&line_label, font.font_size * 0.85);
 
-                    scene.push_text(GlyphRun::new(
-                        line_label,
-                        Point::new(bounds.min_x() + 16.0, cur_y),
-                        Rect::from_xywh(bounds.min_x() + 16.0, cur_y, label_w, row_h),
-                        theme.tab_inactive_fg,
-                        font.font_size * 0.85,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            line_label,
+                            Point::new(bounds.min_x() + 16.0, cur_y),
+                            Rect::from_xywh(bounds.min_x() + 16.0, cur_y, label_w, row_h),
+                            theme.tab_inactive_fg,
+                            font.font_size * 0.85,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
             }
 
@@ -529,17 +547,20 @@ fn render_chip(
 
     scene.push_quad(Quad::new(bounds).with_background(bg).with_corner_radius(2.0));
 
-    let text_w = font.text_width(label);
+    let text_w = font.text_width_sized(label, font.font_size * 0.75);
     let text_x = bounds.min_x() + (bounds.width() - text_w) / 2.0;
     let text_y = bounds.min_y() + (bounds.height() - font.line_height) / 2.0;
 
-    scene.push_text(GlyphRun::new(
-        label.to_string(),
-        Point::new(text_x, text_y),
-        bounds,
-        fg,
-        font.font_size * 0.75,
-    ));
+    scene.push_text(
+        GlyphRun::new(
+            label.to_string(),
+            Point::new(text_x, text_y),
+            bounds,
+            fg,
+            font.font_size * 0.75,
+        )
+        .with_font_metrics(font),
+    );
 }
 
 #[cfg(test)]

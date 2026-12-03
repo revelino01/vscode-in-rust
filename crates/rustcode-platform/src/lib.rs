@@ -56,11 +56,16 @@ pub use profiles::{
 };
 pub use render::geometry::MAX_RECT_COORD;
 pub use render::{
-    ime_text_display_width, render_ime_preedit, Corners, Edges, EventResult, FontMetrics, GlyphRun,
+    ime_text_display_width, measure_label_width, push_label_glyph_runs, render_ime_preedit,
+    truncate_label_to_width, Corners, Edges, EventResult, FontLigatures, FontMetrics, GlyphRun,
     GpuiElement, Hsla, ImeComposition, InputEvent, KeyCode, KeyEvent, MockRenderSurface,
     MouseButton, MouseEvent, MouseMoveEvent, Point, Quad, Rect, RenderSurface, Rgba, Scene,
-    SceneNode, ScrollEvent, Shadow, Size, View, ViewContext, WorkbenchThemeStyles,
+    SceneNode, ScrollEvent, Shadow, SharedTextMeasurer, Size, TextMeasureSpec, TextMeasurer, View,
+    ViewContext, WorkbenchThemeStyles, CODICON_FONT_BYTES, CODICON_FONT_FAMILY, SETI_FONT_BYTES,
+    SETI_FONT_FAMILY,
 };
+#[cfg(feature = "desktop")]
+pub use render::{desktop_text_measurer, CosmicTextMeasurer};
 #[cfg(feature = "desktop")]
 pub use storage::SqliteStorageService;
 pub use storage::{

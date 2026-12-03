@@ -9,8 +9,9 @@ use rustcode_ext_host::manifest::CustomEditorContribution;
 use rustcode_ext_host::webview::{ExtHostWebviewManager, WebviewOptions};
 use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba,
-    Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, truncate_label_to_width, Edges, EventResult,
+    FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
+    WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ThemeService;
 use rustcode_protocols::lsp::{DocumentChange, WorkspaceEdit};
@@ -696,6 +697,7 @@ pub struct EditorAreaView {
     pub active_sash_drag: Option<(Vec<bool>, Rect)>,
     pub active_tab_drag: Option<TabDragState>,
     known_workspace: Option<Workspace>,
+    last_ui_font: RwLock<FontMetrics>,
 }
 
 impl Default for EditorAreaView {
@@ -739,6 +741,7 @@ impl EditorAreaView {
             active_sash_drag: None,
             active_tab_drag: None,
             known_workspace: None,
+            last_ui_font: RwLock::new(FontMetrics::default_monospace()),
         }
     }
 
@@ -998,6 +1001,10 @@ impl EditorAreaView {
             .map(|(gid, _)| gid)
     }
 
+    fn compute_tab_width(title: &str, font: &FontMetrics) -> f32 {
+        (measure_label_width(title, font, font.font_size) + 40.0).clamp(80.0, 220.0)
+    }
+
     pub fn tab_rects_for_group(
         &self,
         group_id: usize,
@@ -1011,7 +1018,7 @@ impl EditorAreaView {
         let mut cur_x = group_rect.min_x();
         let mut list = Vec::with_capacity(group.tabs.len());
         for (idx, tab) in group.tabs.iter().enumerate() {
-            let tab_w = (font.text_width(&tab.title) + 40.0).clamp(80.0, 220.0);
+            let tab_w = Self::compute_tab_width(&tab.title, font);
             let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, tab_bar_h);
             list.push((idx, tab_rect, cur_x + tab_w - 22.0));
             cur_x += tab_w;
@@ -2368,21 +2375,27 @@ impl EditorAreaView {
 }
 
 
-impl View for EditorAreaView {
-    fn render(
+impl EditorAreaView {
+    /// Render the editor grid using distinct proportional UI chrome font (`ui_font`) for tabs,
+    /// breadcrumbs, and settings/webview pages, and monospace `editor_font` for code/diff/merge.
+    pub fn render_with_fonts(
         &self,
         bounds: Rect,
         theme: &WorkbenchThemeStyles,
-        font: &FontMetrics,
+        ui_font: &FontMetrics,
+        editor_font: &FontMetrics,
         scene: &mut Scene,
     ) {
         if !bounds.is_finite_positive()
-            || !font.is_finite()
+            || !ui_font.is_finite()
+            || !editor_font.is_finite()
             || !(bounds.min_y() + 35.0).is_finite()
         {
             return;
         }
+        *self.last_ui_font.write() = ui_font.clone();
 
+        let font = ui_font;
         let tab_bar_h = 35.0;
         let group_rects = self.model.compute_group_rects(bounds);
         let sashes = self.model.compute_sashes(bounds);
@@ -2413,7 +2426,7 @@ impl View for EditorAreaView {
             let mut cur_x = group_rect.min_x();
             for (idx, tab) in group.tabs.iter().enumerate() {
                 let is_active = group.active_tab_index == Some(idx);
-                let tab_w = (font.text_width(&tab.title) + 40.0).clamp(80.0, 220.0);
+                let tab_w = Self::compute_tab_width(&tab.title, font);
                 let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, tab_bar_h);
                 if !tab_rect.is_finite() {
                     break;
@@ -2459,26 +2472,33 @@ impl View for EditorAreaView {
 
                 let title_y = group_rect.min_y() + (tab_bar_h - font.line_height) / 2.0;
                 let title_x = cur_x + 10.0;
-                let mut run = GlyphRun::new(
-                    title_text,
+                let title_max_w = (tab_w - 30.0).max(16.0);
+                let display_title =
+                    truncate_label_to_width(&title_text, title_max_w, font, font.font_size);
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &display_title,
                     Point::new(title_x, title_y),
-                    Rect::from_xywh(title_x, title_y, tab_w - 24.0, font.line_height),
-                    fg_color,
+                    Rect::from_xywh(title_x, title_y, title_max_w + 6.0, font.line_height),
+                    font,
                     font.font_size,
+                    fg_color,
+                    false,
+                    tab.is_preview,
+                    false,
                 );
-                if tab.is_preview {
-                    run = run.with_style(false, true, false);
-                }
-                scene.push_text(run);
 
                 let close_x = cur_x + tab_w - 18.0;
-                scene.push_text(GlyphRun::new(
-                    "x".to_string(),
-                    Point::new(close_x, title_y),
-                    Rect::from_xywh(close_x, title_y, 14.0, font.line_height),
-                    fg_color,
-                    font.font_size * 0.85,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        "x".to_string(),
+                        Point::new(close_x, title_y),
+                        Rect::from_xywh(close_x, title_y, 14.0, font.line_height),
+                        fg_color,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
 
                 cur_x += tab_w;
             }
@@ -2494,9 +2514,9 @@ impl View for EditorAreaView {
             let content_rect = self.content_rect_for_group(group_id, group_rect);
             if let Some(tab) = group.active_tab() {
                 if let Some(diff_view) = self.diff_editors.get(&tab.uri) {
-                    diff_view.render(content_rect, theme, font, scene);
+                    diff_view.render(content_rect, theme, editor_font, scene);
                 } else if let Some(merge_view) = self.merge_editors.get(&tab.uri) {
-                    merge_view.render(content_rect, theme, font, scene);
+                    merge_view.render(content_rect, theme, editor_font, scene);
                 } else if let Some(webview) = self.webview_for_group(group_id, &tab.uri) {
                     webview.render(content_rect, theme, font, scene);
                 } else if let Some(settings_view) = self.settings_views.get(&tab.uri) {
@@ -2506,7 +2526,7 @@ impl View for EditorAreaView {
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
-                    editor.render(content_rect, theme, font, scene);
+                    editor.render(content_rect, theme, editor_font, scene);
                 } else {
                     scene.push_finite_quad(
                         Quad::new(content_rect).with_background(theme.editor_background),
@@ -2602,6 +2622,18 @@ impl View for EditorAreaView {
             }
         }
     }
+}
+
+impl View for EditorAreaView {
+    fn render(
+        &self,
+        bounds: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        self.render_with_fonts(bounds, theme, font, font, scene);
+    }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
         let tab_bar_h = 35.0;
@@ -2642,7 +2674,7 @@ impl View for EditorAreaView {
                 }
 
                 if mouse.position.y < group_rect.min_y() + tab_bar_h {
-                    let font = FontMetrics::default_monospace();
+                    let font = self.last_ui_font.read().clone();
                     let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
 
                     for (idx, tab_rect, close_min_x) in tab_rects {

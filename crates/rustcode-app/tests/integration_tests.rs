@@ -540,7 +540,11 @@ async fn test_end_to_end_diagnostics_and_problems_panel() {
     // 3. Render: verify status bar item reflects error & warning count badges
     let mut surface = MockRenderSurface::new(1024.0, 768.0);
     let scene = window.render(&mut surface);
-    assert!(scene.contains_text("$(error) 1  $(warning) 1"));
+    let err_icon = rustcode_platform::render::codicon("error").unwrap().to_string();
+    let warn_icon = rustcode_platform::render::codicon("warning").unwrap().to_string();
+    assert!(scene.contains_text(&err_icon));
+    assert!(scene.contains_text(&warn_icon));
+    assert!(scene.contains_text(" 1"));
 
     // Verify squiggly waves rendered in editor
     let editor_theme = window.theme.current();

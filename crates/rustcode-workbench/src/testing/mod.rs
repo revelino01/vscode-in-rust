@@ -7,8 +7,8 @@ use rustcode_ext_host::testing::{
 };
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Scene, View,
-    WorkbenchThemeStyles,
+    push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point,
+    Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use serde_json::Value;
@@ -481,7 +481,8 @@ impl View for TestingSidebarView {
                         tr,
                         theme.sidebar_header_fg,
                         font.font_size * 0.85,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
 
@@ -508,7 +509,8 @@ impl View for TestingSidebarView {
                         br,
                         theme.activity_bar_fg,
                         font.font_size * 0.85,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
         }
@@ -531,7 +533,8 @@ impl View for TestingSidebarView {
                         er,
                         theme.tab_inactive_fg,
                         font.font_size * 0.9,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
             return;
@@ -560,7 +563,10 @@ impl View for TestingSidebarView {
                     "running" | "enqueued" => ("[RUN]", theme.activity_bar_active_border),
                     _ => ("[TEST]", theme.tab_inactive_fg),
                 };
-                let bw = font.text_width(badge).min((item_layout.rect.max_x() - cur_x).max(0.0));
+                let badge_size = font.font_size * 0.85;
+                let bw = font
+                    .text_width_sized(badge, badge_size)
+                    .min((item_layout.rect.max_x() - cur_x).max(0.0));
                 if bw > 0.0 {
                     let br = Rect::from_xywh(
                         cur_x,
@@ -575,17 +581,19 @@ impl View for TestingSidebarView {
                             Point::new(cur_x, text_y),
                             br,
                             badge_color,
-                            font.font_size * 0.85,
-                        ),
+                            badge_size,
+                        )
+                        .with_font_metrics(font),
                     );
                     cur_x = (cur_x + bw + 6.0).min(item_layout.rect.max_x());
                 }
             }
 
+            let dur_size = font.font_size * 0.8;
             let dur_str = row.duration_ms.map(|ms| format!("{}ms", ms));
             let dur_w = dur_str
                 .as_ref()
-                .map(|s| font.text_width(s) + 8.0)
+                .map(|s| font.text_width_sized(s, dur_size) + 8.0)
                 .unwrap_or(0.0);
 
             let label_w = (item_layout.rect.max_x() - cur_x - dur_w - 4.0).max(0.0);
@@ -602,19 +610,22 @@ impl View for TestingSidebarView {
                 } else {
                     theme.sidebar_fg
                 };
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        row.label.clone(),
-                        Point::new(cur_x, text_y),
-                        lr,
-                        fg,
-                        font.font_size * 0.9,
-                    ),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &row.label,
+                    Point::new(cur_x, text_y),
+                    lr,
+                    font,
+                    font.font_size * 0.9,
+                    fg,
+                    false,
+                    false,
+                    false,
                 );
             }
 
             if let Some(d_text) = dur_str {
-                let raw_dw = font.text_width(&d_text);
+                let raw_dw = font.text_width_sized(&d_text, dur_size);
                 let dx = (item_layout.rect.max_x() - raw_dw - 6.0).max(cur_x);
                 let dw = raw_dw.min((item_layout.rect.max_x() - dx).max(0.0));
                 if dw > 0.0 {
@@ -631,8 +642,9 @@ impl View for TestingSidebarView {
                             Point::new(dx, text_y),
                             dr,
                             theme.tab_inactive_fg,
-                            font.font_size * 0.8,
-                        ),
+                            dur_size,
+                        )
+                        .with_font_metrics(font),
                     );
                 }
             }
@@ -648,14 +660,17 @@ impl View for TestingSidebarView {
                         font.line_height.min(d_rect.height()),
                     )
                     .clamp_to_bounds(d_rect);
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            msg.clone(),
-                            Point::new(mx, my),
-                            mr,
-                            theme.editor_error_foreground,
-                            font.font_size * 0.85,
-                        ),
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        msg,
+                        Point::new(mx, my),
+                        mr,
+                        font,
+                        font.font_size * 0.85,
+                        theme.editor_error_foreground,
+                        false,
+                        false,
+                        false,
                     );
                 }
             }

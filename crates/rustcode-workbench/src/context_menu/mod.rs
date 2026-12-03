@@ -589,22 +589,28 @@ impl View for WorkbenchContextMenu {
                         );
                     }
                     let text_y = cur_y + ((Self::ITEM_HEIGHT - font.line_height) * 0.5).max(0.0);
-                    scene.push_finite_text(GlyphRun::new(
-                        label.clone(),
-                        Point::new(row_rect.min_x() + 10.0, text_y),
-                        row_rect,
-                        theme.command_palette_fg,
-                        font.font_size,
-                    ));
-                    if let Some(sc) = shortcut {
-                        let sw = font.text_width(sc);
-                        scene.push_finite_text(GlyphRun::new(
-                            sc.clone(),
-                            Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            label.clone(),
+                            Point::new(row_rect.min_x() + 10.0, text_y),
                             row_rect,
-                            theme.breadcrumb_fg,
-                            font.font_size * 0.9,
-                        ));
+                            theme.command_palette_fg,
+                            font.font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    if let Some(sc) = shortcut {
+                        let sw = font.text_width_sized(sc, font.font_size * 0.9);
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                sc.clone(),
+                                Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
+                                row_rect,
+                                theme.breadcrumb_fg,
+                                font.font_size * 0.9,
+                            )
+                            .with_font_metrics(font),
+                        );
                     }
                     cur_y += Self::ITEM_HEIGHT;
                 }

@@ -1,7 +1,7 @@
 //! In-editor Find and Replace widget, match engine, and layout/rendering helpers.
 
 use crate::cursor::{Position, Range};
-use crate::model::piece_table::{str_display_width, PieceTable};
+use crate::model::piece_table::PieceTable;
 use regex::{Regex, RegexBuilder};
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
@@ -170,14 +170,14 @@ impl FindReplaceWidget {
         if !rect.is_finite_positive() {
             return None;
         }
-        let base_w = str_display_width(text) as f32 * font.char_width;
+        let base_w = font.line_full_width(text, 4);
         let preedit_w = self
             .ime_composition
             .as_ref()
             .filter(|c| !c.text.is_empty())
             .map_or(0.0, |c| {
                 let (_, end) = c.selection_range();
-                str_display_width(&c.text[..end]) as f32 * font.char_width
+                font.line_prefix_width(&c.text, end, 4)
             });
         let caret_x = (rect.min_x() + 4.0 + base_w + preedit_w)
             .clamp(rect.min_x(), (rect.max_x() - 2.0).max(rect.min_x()));
@@ -545,15 +545,18 @@ impl FindReplaceWidget {
                 let text_y = rect.min_y() + ((rect.height() - font.line_height) / 2.0).max(0.0);
                 let avail_w = (rect.max_x() - text_x - 2.0).max(0.0);
                 let text_h = font.line_height.min((rect.max_y() - text_y).max(0.0));
-                let text_w = (str_display_width(text) as f32 * font.char_width).min(avail_w);
+                let text_w = font.line_full_width(text, 4).min(avail_w);
                 if !text.is_empty() && avail_w > 0.0 && text_h > 0.0 {
-                    scene.push_text(GlyphRun::new(
-                        text.to_string(),
-                        Point::new(text_x, text_y),
-                        Rect::from_xywh(text_x, text_y, text_w, text_h),
-                        theme.command_palette_fg,
-                        font.font_size,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            text.to_string(),
+                            Point::new(text_x, text_y),
+                            Rect::from_xywh(text_x, text_y, text_w, text_h),
+                            theme.command_palette_fg,
+                            font.font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
                 if focused {
                     if let Some(comp) = preedit {
@@ -591,18 +594,24 @@ impl FindReplaceWidget {
                     .with_corner_radius(2.0),
             );
             if rect.width() > 4.0 && rect.height() > 4.0 {
-                let label_w = font.text_width(label).min((rect.width() - 4.0).max(0.0));
+                let btn_font_size = font.font_size * 0.85;
+                let label_w = font
+                    .text_width_sized(label, btn_font_size)
+                    .min((rect.width() - 4.0).max(0.0));
                 let lx = rect.min_x() + ((rect.width() - label_w) / 2.0).max(1.0);
                 let ly = rect.min_y() + ((rect.height() - font.line_height) / 2.0).max(0.0);
                 let lh = font.line_height.min((rect.max_y() - ly).max(0.0));
                 if label_w > 0.0 && lh > 0.0 {
-                    scene.push_text(GlyphRun::new(
-                        label.to_string(),
-                        Point::new(lx, ly),
-                        Rect::from_xywh(lx, ly, label_w, lh),
-                        theme.command_palette_fg,
-                        font.font_size * 0.85,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            label.to_string(),
+                            Point::new(lx, ly),
+                            Rect::from_xywh(lx, ly, label_w, lh),
+                            theme.command_palette_fg,
+                            btn_font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
             }
         };
@@ -628,20 +637,24 @@ impl FindReplaceWidget {
             let sx = layout.status_rect.min_x() + 2.0;
             let sy = layout.status_rect.min_y()
                 + ((layout.status_rect.height() - font.line_height) / 2.0).max(0.0);
+            let status_size = font.font_size * 0.85;
             let sw = font
-                .text_width(&status)
+                .text_width_sized(&status, status_size)
                 .min((layout.status_rect.max_x() - sx).max(0.0));
             let sh = font
                 .line_height
                 .min((layout.status_rect.max_y() - sy).max(0.0));
             if sw > 0.0 && sh > 0.0 {
-                scene.push_text(GlyphRun::new(
-                    status,
-                    Point::new(sx, sy),
-                    Rect::from_xywh(sx, sy, sw, sh),
-                    status_color,
-                    font.font_size * 0.85,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        status,
+                        Point::new(sx, sy),
+                        Rect::from_xywh(sx, sy, sw, sh),
+                        status_color,
+                        status_size,
+                    )
+                    .with_font_metrics(font),
+                );
             }
         }
 

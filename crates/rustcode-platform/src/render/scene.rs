@@ -1,6 +1,7 @@
 //! Scene graph and display list primitives mirroring GPUI element rendering pipeline.
 
 use crate::render::color::Rgba;
+use crate::render::font::{FontLigatures, FontMetrics};
 use crate::render::geometry::{Corners, Edges, Point, Rect, MAX_RECT_COORD};
 use serde::{Deserialize, Serialize};
 
@@ -47,6 +48,10 @@ impl Quad {
     }
 }
 
+fn default_glyph_weight() -> u16 {
+    400
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GlyphRun {
     pub text: String,
@@ -58,6 +63,12 @@ pub struct GlyphRun {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    #[serde(default = "default_glyph_weight")]
+    pub font_weight: u16,
+    #[serde(default)]
+    pub letter_spacing: f32,
+    #[serde(default)]
+    pub font_ligatures: FontLigatures,
 }
 
 impl GlyphRun {
@@ -72,6 +83,9 @@ impl GlyphRun {
             bold: false,
             italic: false,
             underline: false,
+            font_weight: 400,
+            letter_spacing: 0.0,
+            font_ligatures: FontLigatures::Disabled,
         }
     }
 
@@ -84,6 +98,33 @@ impl GlyphRun {
         self.bold = bold;
         self.italic = italic;
         self.underline = underline;
+        self
+    }
+
+    pub fn with_weight(mut self, weight: u16) -> Self {
+        self.font_weight = weight.clamp(100, 1000);
+        self
+    }
+
+    pub fn with_letter_spacing(mut self, letter_spacing: f32) -> Self {
+        self.letter_spacing = if letter_spacing.is_finite() {
+            letter_spacing
+        } else {
+            0.0
+        };
+        self
+    }
+
+    pub fn with_font_ligatures(mut self, ligatures: FontLigatures) -> Self {
+        self.font_ligatures = ligatures;
+        self
+    }
+
+    pub fn with_font_metrics(mut self, font: &FontMetrics) -> Self {
+        self.font_family = font.font_family.clone();
+        self.font_weight = font.font_weight;
+        self.letter_spacing = font.letter_spacing;
+        self.font_ligatures = font.font_ligatures.clone();
         self
     }
 }

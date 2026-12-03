@@ -297,34 +297,43 @@ impl View for ScmView {
                 .localize("scm.titleBranch", "SOURCE CONTROL: {0}", &[branch]),
             None => self.localizer.t("scm.title", "SOURCE CONTROL"),
         };
-        scene.push_text(GlyphRun::new(
-            title_text.clone(),
-            Point::new(bounds.min_x() + 12.0, bounds.min_y() + 10.0),
-            Rect::from_xywh(bounds.min_x() + 12.0, bounds.min_y() + 10.0, 180.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.85,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                title_text.clone(),
+                Point::new(bounds.min_x() + 12.0, bounds.min_y() + 10.0),
+                Rect::from_xywh(bounds.min_x() + 12.0, bounds.min_y() + 10.0, 180.0, font.line_height),
+                theme.sidebar_header_fg,
+                font.font_size * 0.85,
+            )
+            .with_font_metrics(font),
+        );
 
         // Header Actions: Stage All [+] and Unstage All [-]
         let btn_stage_all = Rect::from_xywh(bounds.max_x() - 44.0, bounds.min_y() + 8.0, 18.0, 18.0);
         targets.push((btn_stage_all, ScmClickTarget::StageAllButton));
-        scene.push_text(GlyphRun::new(
-            "+".to_string(),
-            Point::new(btn_stage_all.min_x() + 4.0, btn_stage_all.min_y()),
-            btn_stage_all,
-            theme.sidebar_header_fg,
-            font.font_size,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                "+".to_string(),
+                Point::new(btn_stage_all.min_x() + 4.0, btn_stage_all.min_y()),
+                btn_stage_all,
+                theme.sidebar_header_fg,
+                font.font_size,
+            )
+            .with_font_metrics(font),
+        );
 
         let btn_unstage_all = Rect::from_xywh(bounds.max_x() - 24.0, bounds.min_y() + 8.0, 18.0, 18.0);
         targets.push((btn_unstage_all, ScmClickTarget::UnstageAllButton));
-        scene.push_text(GlyphRun::new(
-            "-".to_string(),
-            Point::new(btn_unstage_all.min_x() + 4.0, btn_unstage_all.min_y()),
-            btn_unstage_all,
-            theme.sidebar_header_fg,
-            font.font_size,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                "-".to_string(),
+                Point::new(btn_unstage_all.min_x() + 4.0, btn_unstage_all.min_y()),
+                btn_unstage_all,
+                theme.sidebar_header_fg,
+                font.font_size,
+            )
+            .with_font_metrics(font),
+        );
 
         let mut cur_y = bounds.min_y() + header_h + 8.0;
 
@@ -348,26 +357,32 @@ impl View for ScmView {
         );
 
         if self.commit_message.is_empty() {
-            scene.push_text(GlyphRun::new(
-                "Message (Ctrl+Enter to commit)".to_string(),
-                Point::new(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0),
-                Rect::from_xywh(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0, input_w - 16.0, font.line_height),
-                theme.sidebar_header_fg,
-                font.font_size * 0.85,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    "Message (Ctrl+Enter to commit)".to_string(),
+                    Point::new(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0),
+                    Rect::from_xywh(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0, input_w - 16.0, font.line_height),
+                    theme.sidebar_header_fg,
+                    font.font_size * 0.85,
+                )
+                .with_font_metrics(font),
+            );
         } else {
-            scene.push_text(GlyphRun::new(
-                self.commit_message.clone(),
-                Point::new(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0),
-                Rect::from_xywh(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0, input_w - 16.0, font.line_height),
-                theme.editor_foreground,
-                font.font_size * 0.9,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    self.commit_message.clone(),
+                    Point::new(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0),
+                    Rect::from_xywh(input_rect.min_x() + 8.0, input_rect.min_y() + 7.0, input_w - 16.0, font.line_height),
+                    theme.editor_foreground,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         // Blinking / solid cursor if focused
         if self.commit_input_focused {
-            let cursor_x = input_rect.min_x() + 8.0 + font.text_width(&self.commit_message);
+            let cursor_x = input_rect.min_x() + 8.0 + font.text_width_sized(&self.commit_message, font.font_size * 0.9);
             scene.push_quad(
                 Quad::new(Rect::from_xywh(cursor_x, input_rect.min_y() + 6.0, 1.5, font.line_height))
                     .with_background(theme.editor_cursor),
@@ -389,15 +404,18 @@ impl View for ScmView {
         );
 
         let btn_label = "✔ Commit";
-        let btn_w = font.text_width(btn_label);
+        let btn_w = font.text_width_sized(btn_label, font.font_size * 0.9);
         let btn_x = commit_btn_rect.min_x() + (input_w - btn_w) / 2.0;
-        scene.push_text(GlyphRun::new(
-            btn_label.to_string(),
-            Point::new(btn_x, commit_btn_rect.min_y() + 4.0),
-            Rect::from_xywh(btn_x, commit_btn_rect.min_y() + 4.0, btn_w, font.line_height),
-            theme.editor_foreground,
-            font.font_size * 0.9,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                btn_label.to_string(),
+                Point::new(btn_x, commit_btn_rect.min_y() + 4.0),
+                Rect::from_xywh(btn_x, commit_btn_rect.min_y() + 4.0, btn_w, font.line_height),
+                theme.editor_foreground,
+                font.font_size * 0.9,
+            )
+            .with_font_metrics(font),
+        );
 
         cur_y += commit_btn_h + 8.0;
 
@@ -408,14 +426,17 @@ impl View for ScmView {
             } else {
                 theme.editor_error_foreground
             };
-            let status_w = font.text_width(status).min(bounds.width() - 20.0);
-            scene.push_text(GlyphRun::new(
-                status.clone(),
-                Point::new(bounds.min_x() + input_padding, cur_y + 2.0),
-                Rect::from_xywh(bounds.min_x() + input_padding, cur_y + 2.0, status_w, font.line_height),
-                status_color,
-                font.font_size * 0.8,
-            ));
+            let status_w = font.text_width_sized(status, font.font_size * 0.8).min(bounds.width() - 20.0);
+            scene.push_text(
+                GlyphRun::new(
+                    status.clone(),
+                    Point::new(bounds.min_x() + input_padding, cur_y + 2.0),
+                    Rect::from_xywh(bounds.min_x() + input_padding, cur_y + 2.0, status_w, font.line_height),
+                    status_color,
+                    font.font_size * 0.8,
+                )
+                .with_font_metrics(font),
+            );
             cur_y += font.line_height + 4.0;
         }
 
@@ -447,13 +468,16 @@ impl View for ScmView {
             scene.push_quad(Quad::new(merge_hdr_rect).with_background(theme.panel_bg));
             let arrow = if self.merge_collapsed { "▶" } else { "▼" };
             let merge_title = format!("{} MERGE CHANGES ({})", arrow, merge_indices.len());
-            scene.push_text(GlyphRun::new(
-                merge_title,
-                Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-                Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
-                theme.sidebar_header_fg,
-                font.font_size * 0.8,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    merge_title,
+                    Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
+                    Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
+                    theme.sidebar_header_fg,
+                    font.font_size * 0.8,
+                )
+                .with_font_metrics(font),
+            );
             cur_y += section_h;
 
             if !self.merge_collapsed {
@@ -464,13 +488,16 @@ impl View for ScmView {
 
                     let btn_stage = Rect::from_xywh(bounds.max_x() - 24.0, cur_y + 2.0, 18.0, 18.0);
                     targets.push((btn_stage, ScmClickTarget::StageItem(idx)));
-                    scene.push_text(GlyphRun::new(
-                        "+".to_string(),
-                        Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
-                        btn_stage,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.85,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            "+".to_string(),
+                            Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
+                            btn_stage,
+                            theme.sidebar_header_fg,
+                            font.font_size * 0.85,
+                        )
+                        .with_font_metrics(font),
+                    );
 
                     self.render_file_row(row_rect, entry, bounds, theme, font, scene);
                     cur_y += 22.0;
@@ -486,13 +513,16 @@ impl View for ScmView {
         scene.push_quad(Quad::new(staged_hdr_rect).with_background(theme.panel_bg));
         let arrow = if self.staged_collapsed { "▶" } else { "▼" };
         let staged_title = format!("{} STAGED CHANGES ({})", arrow, self.repo.staged.len());
-        scene.push_text(GlyphRun::new(
-            staged_title,
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                staged_title,
+                Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
+                Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
+                theme.sidebar_header_fg,
+                font.font_size * 0.8,
+            )
+            .with_font_metrics(font),
+        );
         cur_y += section_h;
 
         if !self.staged_collapsed {
@@ -503,13 +533,16 @@ impl View for ScmView {
                 // Unstage button [-] on right
                 let btn_unstage = Rect::from_xywh(bounds.max_x() - 24.0, cur_y + 2.0, 18.0, 18.0);
                 targets.push((btn_unstage, ScmClickTarget::UnstageItem(idx)));
-                scene.push_text(GlyphRun::new(
-                    "-".to_string(),
-                    Point::new(btn_unstage.min_x() + 4.0, btn_unstage.min_y()),
-                    btn_unstage,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.85,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        "-".to_string(),
+                        Point::new(btn_unstage.min_x() + 4.0, btn_unstage.min_y()),
+                        btn_unstage,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
 
                 self.render_file_row(row_rect, entry, bounds, theme, font, scene);
                 cur_y += 22.0;
@@ -525,13 +558,16 @@ impl View for ScmView {
         scene.push_quad(Quad::new(changes_hdr_rect).with_background(theme.panel_bg));
         let arrow = if self.changes_collapsed { "▶" } else { "▼" };
         let changes_title = format!("{} CHANGES ({})", arrow, regular_indices.len());
-        scene.push_text(GlyphRun::new(
-            changes_title,
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                changes_title,
+                Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
+                Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
+                theme.sidebar_header_fg,
+                font.font_size * 0.8,
+            )
+            .with_font_metrics(font),
+        );
         cur_y += section_h;
 
         if !self.changes_collapsed {
@@ -543,24 +579,30 @@ impl View for ScmView {
                 // Stage button [+] on right
                 let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, cur_y + 2.0, 18.0, 18.0);
                 targets.push((btn_stage, ScmClickTarget::StageItem(idx)));
-                scene.push_text(GlyphRun::new(
-                    "+".to_string(),
-                    Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
-                    btn_stage,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.85,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        "+".to_string(),
+                        Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
+                        btn_stage,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
 
                 // Discard button [✕] on right
                 let btn_discard = Rect::from_xywh(bounds.max_x() - 24.0, cur_y + 2.0, 18.0, 18.0);
                 targets.push((btn_discard, ScmClickTarget::DiscardItem(idx)));
-                scene.push_text(GlyphRun::new(
-                    "✕".to_string(),
-                    Point::new(btn_discard.min_x() + 4.0, btn_discard.min_y()),
-                    btn_discard,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.75,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        "✕".to_string(),
+                        Point::new(btn_discard.min_x() + 4.0, btn_discard.min_y()),
+                        btn_discard,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.75,
+                    )
+                    .with_font_metrics(font),
+                );
 
                 self.render_file_row(row_rect, entry, bounds, theme, font, scene);
                 cur_y += 22.0;
@@ -576,13 +618,16 @@ impl View for ScmView {
         scene.push_quad(Quad::new(untracked_hdr_rect).with_background(theme.panel_bg));
         let arrow = if self.untracked_collapsed { "▶" } else { "▼" };
         let untracked_title = format!("{} UNTRACKED ({})", arrow, self.repo.untracked.len());
-        scene.push_text(GlyphRun::new(
-            untracked_title,
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                untracked_title,
+                Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
+                Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, bounds.width() - 16.0, font.line_height),
+                theme.sidebar_header_fg,
+                font.font_size * 0.8,
+            )
+            .with_font_metrics(font),
+        );
         cur_y += section_h;
 
         if !self.untracked_collapsed {
@@ -593,13 +638,16 @@ impl View for ScmView {
                 // Stage button [+] on right
                 let btn_stage = Rect::from_xywh(bounds.max_x() - 24.0, cur_y + 2.0, 18.0, 18.0);
                 targets.push((btn_stage, ScmClickTarget::StageUntrackedItem(idx)));
-                scene.push_text(GlyphRun::new(
-                    "+".to_string(),
-                    Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
-                    btn_stage,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.85,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        "+".to_string(),
+                        Point::new(btn_stage.min_x() + 4.0, btn_stage.min_y()),
+                        btn_stage,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
 
                 self.render_file_row(row_rect, entry, bounds, theme, font, scene);
                 cur_y += 22.0;
@@ -781,28 +829,34 @@ impl ScmView {
             .unwrap_or("");
 
         let text_x = bounds.min_x() + 20.0;
-        let file_w = font.text_width(&file_name);
+        let file_w = font.text_width_sized(&file_name, font.font_size * 0.85);
 
         // File name
-        scene.push_text(GlyphRun::new(
-            file_name,
-            Point::new(text_x, row_rect.min_y() + 3.0),
-            Rect::from_xywh(text_x, row_rect.min_y() + 3.0, file_w, font.line_height),
-            theme.editor_foreground,
-            font.font_size * 0.85,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                file_name,
+                Point::new(text_x, row_rect.min_y() + 3.0),
+                Rect::from_xywh(text_x, row_rect.min_y() + 3.0, file_w, font.line_height),
+                theme.editor_foreground,
+                font.font_size * 0.85,
+            )
+            .with_font_metrics(font),
+        );
 
         // Directory hint
         if !dir_path.is_empty() {
             let dir_x = text_x + file_w + 6.0;
-            let dir_w = font.text_width(dir_path);
-            scene.push_text(GlyphRun::new(
-                dir_path.to_string(),
-                Point::new(dir_x, row_rect.min_y() + 3.0),
-                Rect::from_xywh(dir_x, row_rect.min_y() + 3.0, dir_w, font.line_height),
-                theme.sidebar_header_fg,
-                font.font_size * 0.75,
-            ));
+            let dir_w = font.text_width_sized(dir_path, font.font_size * 0.75);
+            scene.push_text(
+                GlyphRun::new(
+                    dir_path.to_string(),
+                    Point::new(dir_x, row_rect.min_y() + 3.0),
+                    Rect::from_xywh(dir_x, row_rect.min_y() + 3.0, dir_w, font.line_height),
+                    theme.sidebar_header_fg,
+                    font.font_size * 0.75,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         // Status badge: M / A / D / U
@@ -814,13 +868,16 @@ impl ScmView {
             _ => theme.sidebar_header_fg,
         };
         let badge_x = bounds.max_x() - 60.0;
-        scene.push_text(GlyphRun::new(
-            badge.to_string(),
-            Point::new(badge_x, row_rect.min_y() + 3.0),
-            Rect::from_xywh(badge_x, row_rect.min_y() + 3.0, 16.0, font.line_height),
-            badge_color,
-            font.font_size * 0.85,
-        ));
+        scene.push_text(
+            GlyphRun::new(
+                badge.to_string(),
+                Point::new(badge_x, row_rect.min_y() + 3.0),
+                Rect::from_xywh(badge_x, row_rect.min_y() + 3.0, 16.0, font.line_height),
+                badge_color,
+                font.font_size * 0.85,
+            )
+            .with_font_metrics(font),
+        );
     }
 
     fn file_diff_contents(&self, path: &Path) -> (String, String) {

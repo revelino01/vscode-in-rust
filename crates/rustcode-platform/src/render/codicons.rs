@@ -9,6 +9,12 @@ pub const CODICON_FONT_FAMILY: &str = "codicon";
 /// The bundled Codicon TrueType font.
 pub const CODICON_FONT_BYTES: &[u8] = include_bytes!("../../../../resources/fonts/codicon.ttf");
 
+/// Font family name declared by `seti.ttf`.
+pub const SETI_FONT_FAMILY: &str = "seti";
+
+/// The bundled Seti file-icon TrueType font.
+pub const SETI_FONT_BYTES: &[u8] = include_bytes!("../../../../resources/fonts/seti.ttf");
+
 /// `(name, glyph)` pairs sorted by name.
 pub const CODICONS: &[(&str, char)] = &[
     ("account", '\u{eb99}'),
@@ -805,9 +811,232 @@ pub fn parse_label(label: &str) -> Vec<LabelSegment<'_>> {
     segments
 }
 
+/// Measure the rendered pixel width of a `$(name)`-aware label using `font` for text
+/// segments and [`CODICON_FONT_FAMILY`] for Codicon icon glyphs.
+pub fn measure_label_width(
+    label: &str,
+    font: &crate::render::font::FontMetrics,
+    font_size: f32,
+) -> f32 {
+    measure_label_width_styled(label, font, font_size, false, false)
+}
+
+/// Variant of [`measure_label_width`] taking explicit `bold` and `italic` flags.
+pub fn measure_label_width_styled(
+    label: &str,
+    font: &crate::render::font::FontMetrics,
+    font_size: f32,
+    bold: bool,
+    italic: bool,
+) -> f32 {
+    if label.is_empty() || !font.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
+        return 0.0;
+    }
+    let mut width = 0.0_f32;
+    let mut glyph_buf = [0u8; 4];
+    for segment in parse_label(label) {
+        match segment {
+            LabelSegment::Text(text) => {
+                width += font.measure_styled_text(text, &font.font_family, font_size, bold, italic);
+            }
+            LabelSegment::Icon { glyph, .. } => {
+                let icon_str = glyph.encode_utf8(&mut glyph_buf);
+                width += font.measure_styled_text(
+                    icon_str,
+                    CODICON_FONT_FAMILY,
+                    font_size,
+                    false,
+                    false,
+                );
+            }
+        }
+    }
+    width
+}
+
+/// Truncate a `$(name)`-aware label with `"..."` to fit within `max_width` pixels without
+/// slicing inside a `$(name)` icon token.
+pub fn truncate_label_to_width(
+    label: &str,
+    max_width: f32,
+    font: &crate::render::font::FontMetrics,
+    font_size: f32,
+) -> String {
+    if label.is_empty() || !max_width.is_finite() || max_width <= 0.0 || !font.is_finite() {
+        return String::new();
+    }
+    if measure_label_width(label, font, font_size) <= max_width {
+        return label.to_string();
+    }
+    let ellipsis = "...";
+    let ellipsis_w = font.text_width_sized(ellipsis, font_size);
+    if max_width <= ellipsis_w {
+        return ellipsis.to_string();
+    }
+    let budget = max_width - ellipsis_w;
+    let mut out = String::new();
+    let mut cur_w = 0.0_f32;
+    let mut glyph_buf = [0u8; 4];
+    for segment in parse_label(label) {
+        match segment {
+            LabelSegment::Icon { name, glyph } => {
+                let icon_str = glyph.encode_utf8(&mut glyph_buf);
+                let w = font.measure_styled_text(
+                    icon_str,
+                    CODICON_FONT_FAMILY,
+                    font_size,
+                    false,
+                    false,
+                );
+                if cur_w + w <= budget {
+                    out.push_str("$(");
+                    out.push_str(name);
+                    out.push(')');
+                    cur_w += w;
+                } else {
+                    out.push_str(ellipsis);
+                    return out;
+                }
+            }
+            LabelSegment::Text(text) => {
+                for ch in text.chars() {
+                    let mut ch_buf = [0u8; 4];
+                    let s = ch.encode_utf8(&mut ch_buf);
+                    let w =
+                        font.measure_styled_text(s, &font.font_family, font_size, false, false);
+                    if cur_w + w <= budget {
+                        out.push(ch);
+                        cur_w += w;
+                    } else {
+                        out.push_str(ellipsis);
+                        return out;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Split `label` with [`parse_label`] and emit [`crate::render::scene::GlyphRun`] nodes,
+/// rendering `$(name)` references using [`CODICON_FONT_FAMILY`] and text segments using
+/// `font`. Returns the total measured horizontal advance width emitted.
+#[allow(clippy::too_many_arguments)]
+pub fn push_label_glyph_runs(
+    scene: &mut crate::render::scene::Scene,
+    label: &str,
+    origin: crate::render::geometry::Point,
+    bounds: crate::render::geometry::Rect,
+    font: &crate::render::font::FontMetrics,
+    font_size: f32,
+    color: crate::render::color::Rgba,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+) -> f32 {
+    if label.is_empty()
+        || !font.is_finite()
+        || !origin.x.is_finite()
+        || !origin.y.is_finite()
+        || !bounds.is_finite()
+        || !font_size.is_finite()
+        || font_size <= 0.0
+    {
+        return 0.0;
+    }
+    let mut cur_x = origin.x;
+    let mut glyph_buf = [0u8; 4];
+    for segment in parse_label(label) {
+        match segment {
+            LabelSegment::Text(text) => {
+                let w = font.measure_styled_text(text, &font.font_family, font_size, bold, italic);
+                let run = crate::render::scene::GlyphRun::new(
+                    text.to_string(),
+                    crate::render::geometry::Point::new(cur_x, origin.y),
+                    bounds,
+                    color,
+                    font_size,
+                )
+                .with_font_metrics(font)
+                .with_style(bold, italic, underline);
+                scene.push_finite_text(run);
+                cur_x += w;
+            }
+            LabelSegment::Icon { glyph, .. } => {
+                let icon_str = glyph.encode_utf8(&mut glyph_buf);
+                let w = font.measure_styled_text(
+                    icon_str,
+                    CODICON_FONT_FAMILY,
+                    font_size,
+                    false,
+                    false,
+                );
+                let run = crate::render::scene::GlyphRun::new(
+                    icon_str.to_string(),
+                    crate::render::geometry::Point::new(cur_x, origin.y),
+                    bounds,
+                    color,
+                    font_size,
+                )
+                .with_font_family(CODICON_FONT_FAMILY)
+                .with_style(false, false, underline);
+                scene.push_finite_text(run);
+                cur_x += w;
+            }
+        }
+    }
+    cur_x - origin.x
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_push_label_glyph_runs_splits_codicons_and_advances() {
+        let font = crate::render::font::FontMetrics::default_ui();
+        let mut scene = crate::render::scene::Scene::new();
+        let bounds = crate::render::geometry::Rect::from_xywh(10.0, 4.0, 200.0, 20.0);
+        let width = push_label_glyph_runs(
+            &mut scene,
+            "$(git-branch) main",
+            crate::render::geometry::Point::new(10.0, 4.0),
+            bounds,
+            &font,
+            font.font_size,
+            crate::render::color::Rgba::WHITE,
+            false,
+            false,
+            false,
+        );
+        let runs = scene.glyph_runs();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].font_family, CODICON_FONT_FAMILY);
+        assert_eq!(runs[0].text, codicon("git-branch").unwrap().to_string());
+        assert_eq!(runs[1].font_family, font.font_family);
+        assert_eq!(runs[1].text, " main");
+        assert!(runs[1].origin.x > runs[0].origin.x);
+        assert!(width > 0.0);
+        assert_eq!(
+            measure_label_width("$(git-branch) main", &font, font.font_size),
+            width
+        );
+    }
+
+    #[test]
+    fn test_truncate_label_with_icons_preserves_icon_tokens() {
+        let font = crate::render::font::FontMetrics::default_monospace();
+        let truncated = truncate_label_to_width(
+            "$(git-branch) very-long-branch-name",
+            font.char_width * 8.0,
+            &font,
+            font.font_size,
+        );
+        assert!(truncated.starts_with("$(git-branch) "));
+        assert!(truncated.ends_with("..."));
+        assert!(!SETI_FONT_BYTES.is_empty());
+        assert_eq!(SETI_FONT_FAMILY, "seti");
+    }
 
     #[test]
     fn test_codicon_table_is_sorted_and_resolves_names() {

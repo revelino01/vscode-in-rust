@@ -157,25 +157,31 @@ pub fn render_sticky_scroll(
         let line_num = (item.buffer_line + 1).to_string();
         let num_w = font.text_width(&line_num);
         let num_x = (bounds.min_x() + gutter_w - 20.0 - num_w).max(bounds.min_x() + 4.0);
-        scene.push_finite_text(GlyphRun::new(
-            line_num,
-            Point::new(num_x, y),
-            Rect::from_xywh(num_x, y, num_w, font.line_height),
-            theme.editor_line_number,
-            font.font_size,
-        ));
-        scene.push_finite_text(GlyphRun::new(
-            item.text.clone(),
-            Point::new(text_x, y),
-            Rect::from_xywh(
-                bounds.min_x() + gutter_w,
-                y,
-                code_area_w.max(16.0),
-                font.line_height,
-            ),
-            theme.editor_foreground,
-            font.font_size,
-        ));
+        scene.push_finite_text(
+            GlyphRun::new(
+                line_num,
+                Point::new(num_x, y),
+                Rect::from_xywh(num_x, y, num_w, font.line_height),
+                theme.editor_line_number,
+                font.font_size,
+            )
+            .with_font_metrics(font),
+        );
+        scene.push_finite_text(
+            GlyphRun::new(
+                item.text.clone(),
+                Point::new(text_x, y),
+                Rect::from_xywh(
+                    bounds.min_x() + gutter_w,
+                    y,
+                    code_area_w.max(16.0),
+                    font.line_height,
+                ),
+                theme.editor_foreground,
+                font.font_size,
+            )
+            .with_font_metrics(font),
+        );
     }
 
     total_h

@@ -448,6 +448,7 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         mut wb_window: WorkbenchWindow,
     ) -> Result<WindowId, String> {
+        wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         let attrs = WindowAttributes::default()
             .with_title("RustCode")
             .with_inner_size(LogicalSize::new(1280.0, 800.0))

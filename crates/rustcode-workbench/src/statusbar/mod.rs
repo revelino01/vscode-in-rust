@@ -1,8 +1,9 @@
 //! Status bar item management, sorting, and GPUI StatusBarView component.
 
+use parking_lot::RwLock;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
-    WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, InputEvent,
+    Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
@@ -136,6 +137,7 @@ pub struct StatusBarView {
     pub model: StatusBar,
     pub last_action: Option<StatusBarAction>,
     pub localizer: Localizer,
+    last_font: RwLock<FontMetrics>,
 }
 
 impl Default for StatusBarView {
@@ -150,6 +152,7 @@ impl StatusBarView {
             model,
             last_action: None,
             localizer: Localizer::default(),
+            last_font: RwLock::new(FontMetrics::default_monospace()),
         }
     }
 
@@ -181,13 +184,14 @@ impl StatusBarView {
 
     pub fn item_rects(&self, bounds: Rect, font: &FontMetrics) -> Vec<(StatusBarItem, Rect)> {
         let mut result = Vec::new();
+        let item_font_size = (font.font_size * 0.9).max(1.0);
 
         // Left items
         let mut cur_x = bounds.min_x() + 8.0;
         for item in self.model.left_items() {
             let mut localized = item.clone();
             localized.text = self.localized_item_text(item);
-            let w = font.text_width(&localized.text);
+            let w = measure_label_width(&localized.text, font, item_font_size);
             let rect = Rect::from_xywh(cur_x, bounds.min_y(), w, bounds.height());
             result.push((localized, rect));
             cur_x += w + 14.0;
@@ -198,7 +202,7 @@ impl StatusBarView {
         for item in self.model.right_items() {
             let mut localized = item.clone();
             localized.text = self.localized_item_text(item);
-            let w = font.text_width(&localized.text);
+            let w = measure_label_width(&localized.text, font, item_font_size);
             right_x -= w;
             let rect = Rect::from_xywh(right_x, bounds.min_y(), w, bounds.height());
             result.push((localized, rect));
@@ -217,20 +221,31 @@ impl View for StatusBarView {
         font: &FontMetrics,
         scene: &mut Scene,
     ) {
+        if !bounds.is_finite_positive() || !font.is_finite() {
+            return;
+        }
+        *self.last_font.write() = font.clone();
+
         // Status bar background quad + optional High Contrast top edge border
         scene.push_quad(Quad::new(bounds).with_background(theme.statusbar_bg));
         theme.push_contrast_edges(scene, bounds, Edges::new(1.0, 0.0, 0.0, 0.0));
 
+        let item_font_size = font.font_size * 0.9;
         let rects = self.item_rects(bounds, font);
         for (item, rect) in rects {
             let text_y = rect.min_y() + (bounds.height() - font.line_height) / 2.0;
-            scene.push_text(GlyphRun::new(
-                item.text,
+            let _ = push_label_glyph_runs(
+                scene,
+                &item.text,
                 Point::new(rect.min_x(), text_y),
                 rect,
+                font,
+                item_font_size,
                 theme.statusbar_fg,
-                font.font_size * 0.9,
-            ));
+                false,
+                false,
+                false,
+            );
         }
     }
 
@@ -239,7 +254,7 @@ impl View for StatusBarView {
             if !bounds.contains(mouse.position) {
                 return EventResult::Ignored;
             }
-            let font = FontMetrics::default_monospace();
+            let font = self.last_font.read().clone();
             let rects = self.item_rects(bounds, &font);
 
             for (item, rect) in rects {

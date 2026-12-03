@@ -404,18 +404,22 @@ pub fn render_ime_preedit(
         return 0.0;
     }
 
-    let total_w = (ime_text_display_width(&comp.text) as f32 * font.char_width)
+    let total_w = font
+        .line_full_width(&comp.text, 4)
         .max(font.char_width * 0.5);
     let raw_run = Rect::from_xywh(origin_x, line_y, total_w, font.line_height);
     let run_bounds = raw_run.clamp_to_bounds(clip_rect);
     if run_bounds.is_finite_positive() {
-        scene.push_finite_text(GlyphRun::new(
-            comp.text.clone(),
-            Point::new(origin_x, line_y),
-            run_bounds,
-            text_fg,
-            font.font_size,
-        ));
+        scene.push_finite_text(
+            GlyphRun::new(
+                comp.text.clone(),
+                Point::new(origin_x, line_y),
+                run_bounds,
+                text_fg,
+                font.font_size,
+            )
+            .with_font_metrics(font),
+        );
     }
 
     let underline_y = line_y + font.line_height - 2.0;
@@ -425,11 +429,10 @@ pub fn render_ime_preedit(
     }
 
     let (sel_start, sel_end) = comp.selection_range();
+    let prefix_w = font.line_prefix_width(&comp.text, sel_start, 4);
+    let caret_offset_w = font.line_prefix_width(&comp.text, sel_end, 4);
     if sel_end > sel_start {
-        let prefix_w = ime_text_display_width(&comp.text[..sel_start]) as f32 * font.char_width;
-        let sel_w =
-            (ime_text_display_width(&comp.text[sel_start..sel_end]) as f32 * font.char_width)
-                .max(2.0);
+        let sel_w = (caret_offset_w - prefix_w).max(2.0);
         let thick_ul =
             Rect::from_xywh(origin_x + prefix_w, line_y + font.line_height - 3.0, sel_w, 2.5)
                 .clamp_to_bounds(clip_rect);
@@ -438,7 +441,6 @@ pub fn render_ime_preedit(
         }
     }
 
-    let caret_offset_w = ime_text_display_width(&comp.text[..sel_end]) as f32 * font.char_width;
     let caret_rect =
         Rect::from_xywh(origin_x + caret_offset_w, line_y, 2.0, font.line_height)
             .clamp_to_bounds(clip_rect);

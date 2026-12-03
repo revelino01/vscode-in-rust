@@ -6,8 +6,8 @@ use rustcode_ext_host::window::{
 };
 use rustcode_platform::accessibility::{AccessibleLive, AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    ime_text_display_width, render_ime_preedit, EventResult, FontMetrics, GlyphRun,
-    ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene, Shadow, View,
+    measure_label_width, push_label_glyph_runs, render_ime_preedit, EventResult, FontMetrics,
+    GlyphRun, ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene, Shadow, View,
     WorkbenchThemeStyles,
 };
 use serde_json::Value;
@@ -237,7 +237,7 @@ impl NotificationsOverlay {
                 if actual_btn_h > 0.0 {
                     let mut cur_bx = card_rect.min_x() + pad.min(card_rect.width() * 0.1);
                     for item in &notif.items {
-                        let bw = (font.text_width(&item.title) + 14.0)
+                        let bw = (measure_label_width(&item.title, font, font.font_size * 0.9) + 14.0)
                             .max(36.0)
                             .min((card_rect.max_x() - cur_bx - 4.0).max(0.0));
                         if bw <= 4.0 {
@@ -319,7 +319,7 @@ impl NotificationsOverlay {
             if actual_btn_h > 0.0 {
                 let mut cur_bx = card_rect.min_x() + pad;
                 for item in &modal.items {
-                    let bw = (font.text_width(&item.title) + 18.0)
+                    let bw = (measure_label_width(&item.title, font, font.font_size * 0.9) + 18.0)
                         .max(44.0)
                         .min((card_rect.max_x() - cur_bx - 4.0).max(0.0));
                     if bw <= 4.0 {
@@ -501,28 +501,34 @@ impl View for NotificationsOverlay {
 
             // Message
             if card.message_rect.width() > 0.0 && card.message_rect.height() > 0.0 {
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        card.message.clone(),
-                        card.message_rect.origin,
-                        card.message_rect,
-                        theme.command_palette_fg,
-                        font.font_size,
-                    ),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &card.message,
+                    card.message_rect.origin,
+                    card.message_rect,
+                    font,
+                    font.font_size,
+                    theme.command_palette_fg,
+                    false,
+                    false,
+                    false,
                 );
             }
 
             // Modal detail
             if let (Some(detail), Some(d_rect)) = (&card.detail, card.detail_rect) {
                 if d_rect.width() > 0.0 && d_rect.height() > 0.0 {
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            detail.clone(),
-                            d_rect.origin,
-                            d_rect,
-                            theme.tab_inactive_fg,
-                            font.font_size * 0.9,
-                        ),
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        detail,
+                        d_rect.origin,
+                        d_rect,
+                        font,
+                        font.font_size * 0.9,
+                        theme.tab_inactive_fg,
+                        false,
+                        false,
+                        false,
                     );
                 }
             }
@@ -538,7 +544,8 @@ impl View for NotificationsOverlay {
                         card.dismiss_rect,
                         theme.tab_inactive_fg,
                         font.font_size * 0.9,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
 
@@ -561,14 +568,17 @@ impl View for NotificationsOverlay {
                     font.line_height.min(btn_rect.height()),
                 )
                 .clamp_to_bounds(*btn_rect);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        title.clone(),
-                        Point::new(tx, ty),
-                        text_rect,
-                        theme.activity_bar_fg,
-                        font.font_size * 0.9,
-                    ),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    title,
+                    Point::new(tx, ty),
+                    text_rect,
+                    font,
+                    font.font_size * 0.9,
+                    theme.activity_bar_fg,
+                    false,
+                    false,
+                    false,
                 );
             }
         }
@@ -875,7 +885,7 @@ impl PromptOverlay {
                 }
             }
         };
-        let base_w = ime_text_display_width(&typed) as f32 * font.char_width;
+        let base_w = font.line_full_width(&typed, 4);
         let preedit_w = self
             .ime_composition
             .read()
@@ -883,7 +893,7 @@ impl PromptOverlay {
             .filter(|c| !c.text.is_empty())
             .map_or(0.0, |c| {
                 let (_, sel_end) = c.selection_range();
-                ime_text_display_width(&c.text[..sel_end]) as f32 * font.char_width
+                font.line_prefix_width(&c.text, sel_end, 4)
             });
         let caret_x = (input_rect.min_x() + 8.0 + base_w + preedit_w)
             .clamp(input_rect.min_x(), (input_rect.max_x() - 2.0).max(input_rect.min_x()));
@@ -1273,14 +1283,17 @@ impl View for PromptOverlay {
                     )
                     .clamp_to_bounds(dialog_rect);
                     if t_rect.width() > 0.0 && t_rect.height() > 0.0 {
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                t.to_string(),
-                                t_rect.origin,
-                                t_rect,
-                                theme.sidebar_header_fg,
-                                font.font_size * 0.9,
-                            ),
+                        let _ = push_label_glyph_runs(
+                            scene,
+                            t,
+                            t_rect.origin,
+                            t_rect,
+                            font,
+                            font.font_size * 0.9,
+                            theme.sidebar_header_fg,
+                            false,
+                            false,
+                            false,
                         );
                     }
                     cur_y = (t_rect.max_y() + 6.0).min(dialog_rect.max_y());
@@ -1324,11 +1337,12 @@ impl View for PromptOverlay {
                 .clamp_to_bounds(input_rect);
                 if !display_str.is_empty() && avail_w > 0.0 {
                     scene.push_finite_text(
-                        GlyphRun::new(display_str, Point::new(tx, ty), tr, display_color, font.font_size),
+                        GlyphRun::new(display_str, Point::new(tx, ty), tr, display_color, font.font_size)
+                            .with_font_metrics(font),
                     );
                 }
                 if let Some(comp) = active_preedit {
-                    let pre_x = tx + ime_text_display_width(filter_query) as f32 * font.char_width;
+                    let pre_x = tx + font.line_full_width(filter_query, 4);
                     render_ime_preedit(
                         scene,
                         comp,
@@ -1398,14 +1412,17 @@ impl View for PromptOverlay {
                             font.line_height.min(row_rect.height()),
                         )
                         .clamp_to_bounds(row_rect);
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                text,
-                                Point::new(tx, ty),
-                                tr,
-                                theme.command_palette_fg,
-                                font.font_size,
-                            ),
+                        let _ = push_label_glyph_runs(
+                            scene,
+                            &text,
+                            Point::new(tx, ty),
+                            tr,
+                            font,
+                            font.font_size,
+                            theme.command_palette_fg,
+                            false,
+                            false,
+                            false,
                         );
                     }
                 }
@@ -1428,14 +1445,17 @@ impl View for PromptOverlay {
                         font.line_height,
                     )
                     .clamp_to_bounds(dialog_rect);
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            t.to_string(),
-                            t_rect.origin,
-                            t_rect,
-                            theme.sidebar_header_fg,
-                            font.font_size * 0.9,
-                        ),
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        t,
+                        t_rect.origin,
+                        t_rect,
+                        font,
+                        font.font_size * 0.9,
+                        theme.sidebar_header_fg,
+                        false,
+                        false,
+                        false,
                     );
                     cur_y = (t_rect.max_y() + 6.0).min(dialog_rect.max_y());
                 }
@@ -1488,7 +1508,8 @@ impl View for PromptOverlay {
                     .clamp_to_bounds(input_rect);
                     if !shown.is_empty() {
                         scene.push_finite_text(
-                            GlyphRun::new(shown, Point::new(tx, ty), tr, color, font.font_size),
+                            GlyphRun::new(shown, Point::new(tx, ty), tr, color, font.font_size)
+                                .with_font_metrics(font),
                         );
                     }
                     if let Some(comp) = active_preedit {
@@ -1497,7 +1518,7 @@ impl View for PromptOverlay {
                         } else {
                             input_text.clone()
                         };
-                        let pre_x = tx + ime_text_display_width(&base) as f32 * font.char_width;
+                        let pre_x = tx + font.line_full_width(&base, 4);
                         render_ime_preedit(
                             scene,
                             comp,
@@ -1522,14 +1543,17 @@ impl View for PromptOverlay {
                     )
                     .clamp_to_bounds(dialog_rect);
                     if pr.width() > 0.0 && pr.height() > 0.0 {
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                p_txt.to_string(),
-                                pr.origin,
-                                pr,
-                                theme.tab_inactive_fg,
-                                font.font_size * 0.9,
-                            ),
+                        let _ = push_label_glyph_runs(
+                            scene,
+                            p_txt,
+                            pr.origin,
+                            pr,
+                            font,
+                            font.font_size * 0.9,
+                            theme.tab_inactive_fg,
+                            false,
+                            false,
+                            false,
                         );
                     }
                     cur_y = (pr.max_y() + 6.0).min(dialog_rect.max_y());
@@ -1544,14 +1568,17 @@ impl View for PromptOverlay {
                     )
                     .clamp_to_bounds(dialog_rect);
                     if er.width() > 0.0 && er.height() > 0.0 {
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                err.to_string(),
-                                er.origin,
-                                er,
-                                theme.editor_error_foreground,
-                                font.font_size * 0.9,
-                            ),
+                        let _ = push_label_glyph_runs(
+                            scene,
+                            err,
+                            er.origin,
+                            er,
+                            font,
+                            font.font_size * 0.9,
+                            theme.editor_error_foreground,
+                            false,
+                            false,
+                            false,
                         );
                     }
                 }

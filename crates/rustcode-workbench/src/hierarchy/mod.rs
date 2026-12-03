@@ -3,8 +3,8 @@
 use parking_lot::Mutex;
 use rustcode_editor::{Position, Range};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Scene, View, WorkbenchThemeStyles,
+    push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode,
+    MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_protocols::lsp::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, LspRange, SymbolKind,
@@ -292,13 +292,21 @@ impl View for HierarchyView {
                 .with_background(theme.panel_bg)
                 .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
         );
-        scene.push_finite_text(GlyphRun::new(
-            self.mode.title().to_string(),
-            Point::new(header.min_x() + 8.0, header.min_y() + 6.0),
-            Rect::from_xywh(header.min_x() + 8.0, header.min_y() + 4.0, (header.width() - 72.0).max(20.0), font.line_height),
-            theme.editor_foreground,
-            font.font_size * 0.85,
-        ));
+        scene.push_finite_text(
+            GlyphRun::new(
+                self.mode.title().to_string(),
+                Point::new(header.min_x() + 8.0, header.min_y() + 6.0),
+                Rect::from_xywh(
+                    header.min_x() + 8.0,
+                    header.min_y() + 4.0,
+                    (header.width() - 72.0).max(20.0),
+                    font.line_height,
+                ),
+                theme.editor_foreground,
+                font.font_size * 0.85,
+            )
+            .with_font_metrics(font),
+        );
 
         // Switch direction button at top-right of header
         let toggle_label = "Flip";
@@ -310,23 +318,34 @@ impl View for HierarchyView {
                     .with_border_edges(theme.panel_border, Edges::all(1.0))
                     .with_corner_radius(3.0),
             );
-            scene.push_finite_text(GlyphRun::new(
-                toggle_label.to_string(),
-                Point::new(btn_rect.min_x() + 6.0, btn_rect.min_y() + 2.0),
-                btn_rect,
-                theme.editor_foreground,
-                font.font_size * 0.8,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    toggle_label.to_string(),
+                    Point::new(btn_rect.min_x() + 6.0, btn_rect.min_y() + 2.0),
+                    btn_rect,
+                    theme.editor_foreground,
+                    font.font_size * 0.8,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         if self.flat_rows.is_empty() {
-            scene.push_finite_text(GlyphRun::new(
-                "No hierarchy results".to_string(),
-                Point::new(bounds.min_x() + 12.0, bounds.min_y() + Self::HEADER_HEIGHT + 12.0),
-                Rect::from_xywh(bounds.min_x() + 12.0, bounds.min_y() + Self::HEADER_HEIGHT + 12.0, (bounds.width() - 24.0).max(20.0), font.line_height),
-                theme.editor_line_number,
-                font.font_size,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "No hierarchy results".to_string(),
+                    Point::new(bounds.min_x() + 12.0, bounds.min_y() + Self::HEADER_HEIGHT + 12.0),
+                    Rect::from_xywh(
+                        bounds.min_x() + 12.0,
+                        bounds.min_y() + Self::HEADER_HEIGHT + 12.0,
+                        (bounds.width() - 24.0).max(20.0),
+                        font.line_height,
+                    ),
+                    theme.editor_line_number,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
             return;
         }
 
@@ -356,13 +375,23 @@ impl View for HierarchyView {
             } else {
                 format!("{}{} ({})", prefix, row.label, row.detail)
             };
-            scene.push_finite_text(GlyphRun::new(
-                text,
+            let _ = push_label_glyph_runs(
+                scene,
+                &text,
                 Point::new(bounds.min_x() + indent, ry + 3.0),
-                Rect::from_xywh(bounds.min_x() + indent, ry + 3.0, (bounds.width() - indent - 8.0).max(16.0), Self::ROW_HEIGHT),
-                theme.editor_foreground,
+                Rect::from_xywh(
+                    bounds.min_x() + indent,
+                    ry + 3.0,
+                    (bounds.width() - indent - 8.0).max(16.0),
+                    Self::ROW_HEIGHT,
+                ),
+                font,
                 font.font_size * 0.9,
-            ));
+                theme.editor_foreground,
+                false,
+                false,
+                false,
+            );
         }
     }
 

@@ -2,12 +2,12 @@
 //! Peek References/Implementations, Inline Rename, Inlay Hints, CodeLens, and Document Links.
 
 use crate::cursor::{Position, Range};
-use crate::model::piece_table::utf16_col_to_display_col;
 use crate::syntax::{GrammarRegistry, SyntaxHighlighter};
 use parking_lot::Mutex;
 use rustcode_platform::render::{
-    Edges, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad,
-    Rect, Rgba, Scene, Shadow, WorkbenchThemeStyles,
+    measure_label_width, measure_label_width_styled, push_label_glyph_runs, Edges, FontMetrics,
+    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow,
+    WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
 
@@ -168,15 +168,29 @@ pub fn parse_markdown_hover(markdown: &str) -> Vec<MarkdownBlock> {
     blocks
 }
 
-fn spans_plain_len(spans: &[MarkdownSpan]) -> usize {
+fn measure_markdown_spans_width(
+    spans: &[MarkdownSpan],
+    font: &FontMetrics,
+    force_bold: bool,
+) -> f32 {
     spans
         .iter()
         .map(|s| match s {
-            MarkdownSpan::Plain(t)
-            | MarkdownSpan::Bold(t)
-            | MarkdownSpan::Italic(t)
-            | MarkdownSpan::InlineCode(t) => t.chars().count(),
-            MarkdownSpan::Link { label, .. } => label.chars().count(),
+            MarkdownSpan::Plain(t) => {
+                measure_label_width_styled(t, font, font.font_size, force_bold, false)
+            }
+            MarkdownSpan::Bold(t) => {
+                measure_label_width_styled(t, font, font.font_size, true, false)
+            }
+            MarkdownSpan::Italic(t) => {
+                measure_label_width_styled(t, font, font.font_size, force_bold, true)
+            }
+            MarkdownSpan::InlineCode(t) => {
+                measure_label_width_styled(t, font, font.font_size, force_bold, false)
+            }
+            MarkdownSpan::Link { label, .. } => {
+                measure_label_width_styled(label, font, font.font_size, force_bold, false)
+            }
         })
         .sum()
 }
@@ -195,6 +209,39 @@ pub fn render_markdown_hover_popover(
     color_theme: &ColorTheme,
     scene: &mut Scene,
 ) {
+    render_markdown_hover_popover_on_line(
+        markdown,
+        anchor_pos,
+        None,
+        scroll_left,
+        scroll_top,
+        gutter_w,
+        bounds,
+        theme,
+        font,
+        registry,
+        color_theme,
+        4,
+        scene,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_markdown_hover_popover_on_line(
+    markdown: &str,
+    anchor_pos: Position,
+    anchor_line: Option<&str>,
+    scroll_left: f32,
+    scroll_top: f32,
+    gutter_w: f32,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    registry: &GrammarRegistry,
+    color_theme: &ColorTheme,
+    tab_size: usize,
+    scene: &mut Scene,
+) {
     if !bounds.is_finite_positive() || !font.is_finite() {
         return;
     }
@@ -203,24 +250,31 @@ pub fn render_markdown_hover_popover(
         return;
     }
 
-    let mut max_chars = 20usize;
+    let mut max_line_w = (20.0 * font.char_width).max(font.font_size * 12.0);
     let mut est_height = 12.0_f32;
     for b in &blocks {
         match b {
-            MarkdownBlock::Heading { spans, .. } | MarkdownBlock::Paragraph(spans) => {
-                max_chars = max_chars.max(spans_plain_len(spans));
+            MarkdownBlock::Heading { spans, .. } => {
+                max_line_w = max_line_w.max(measure_markdown_spans_width(spans, font, true));
+                est_height += font.line_height + 4.0;
+            }
+            MarkdownBlock::Paragraph(spans) => {
+                max_line_w = max_line_w.max(measure_markdown_spans_width(spans, font, false));
                 est_height += font.line_height + 4.0;
             }
             MarkdownBlock::ListItem(spans) => {
-                max_chars = max_chars.max(spans_plain_len(spans) + 2);
+                max_line_w = max_line_w
+                    .max(measure_markdown_spans_width(spans, font, false) + font.char_width * 2.0);
                 est_height += font.line_height + 2.0;
             }
             MarkdownBlock::HorizontalRule => {
                 est_height += 8.0;
             }
             MarkdownBlock::CodeBlock { code, .. } => {
+                let code_font_size = font.font_size * 0.92;
                 for l in code.lines() {
-                    max_chars = max_chars.max(l.chars().count() + 2);
+                    let lw = font.text_width_sized(l, code_font_size) + 12.0;
+                    max_line_w = max_line_w.max(lw);
                     est_height += font.line_height;
                 }
                 est_height += 10.0;
@@ -229,14 +283,15 @@ pub fn render_markdown_hover_popover(
     }
 
     let max_card_w = (bounds.width() - 24.0).max(160.0);
-    let card_w = (max_chars as f32 * font.char_width + 24.0).clamp(180.0, max_card_w);
+    let card_w = (max_line_w + 24.0).clamp(180.0, max_card_w);
     let max_card_h = (bounds.height() - 16.0).max(font.line_height + 16.0);
     let card_h = est_height.min(max_card_h);
 
-    let anchor_x = bounds.min_x()
-        + gutter_w
-        + 8.0
-        + (anchor_pos.column as f32 - scroll_left) * font.char_width;
+    let anchor_col_x = match anchor_line {
+        Some(line) => font.line_utf16_col_x(line, anchor_pos.column, tab_size),
+        None => anchor_pos.column as f32 * font.char_width,
+    };
+    let anchor_x = bounds.min_x() + gutter_w + 8.0 + anchor_col_x - scroll_left * font.char_width;
     let anchor_y = bounds.min_y() + (anchor_pos.line as f32 - scroll_top + 1.0) * font.line_height;
     let card_x = anchor_x.clamp(
         bounds.min_x() + 4.0,
@@ -310,13 +365,16 @@ pub fn render_markdown_hover_popover(
                 cur_y += font.line_height + 3.0;
             }
             MarkdownBlock::ListItem(spans) => {
-                scene.push_finite_text(GlyphRun::new(
-                    "•".to_string(),
-                    Point::new(inner_x, cur_y),
-                    Rect::from_xywh(inner_x, cur_y, font.char_width, font.line_height),
-                    theme.editor_line_number,
-                    font.font_size,
-                ));
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        "•".to_string(),
+                        Point::new(inner_x, cur_y),
+                        Rect::from_xywh(inner_x, cur_y, font.char_width, font.line_height),
+                        theme.editor_line_number,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
                 render_markdown_spans(
                     &spans,
                     inner_x + font.char_width * 2.0,
@@ -346,33 +404,43 @@ pub fn render_markdown_hover_popover(
                     registry,
                 );
                 cur_y += 4.0;
+                let code_font_size = font.font_size * 0.92;
                 for (line_idx, line_str) in code_lines.iter().enumerate() {
                     if cur_y + font.line_height > max_y {
                         break;
                     }
                     let tokens = highlighter.get_line_tokens(line_idx, line_str);
                     if tokens.is_empty() {
-                        scene.push_finite_text(GlyphRun::new(
-                            (*line_str).to_string(),
-                            Point::new(inner_x + 4.0, cur_y),
-                            Rect::from_xywh(inner_x + 4.0, cur_y, inner_w - 8.0, font.line_height),
-                            theme.editor_foreground,
-                            font.font_size * 0.92,
-                        ));
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                (*line_str).to_string(),
+                                Point::new(inner_x + 4.0, cur_y),
+                                Rect::from_xywh(
+                                    inner_x + 4.0,
+                                    cur_y,
+                                    inner_w - 8.0,
+                                    font.line_height,
+                                ),
+                                theme.editor_foreground,
+                                code_font_size,
+                            )
+                            .with_font_metrics(font),
+                        );
                     } else {
                         let mut x = inner_x + 4.0;
                         for tok in tokens {
                             if tok.start < tok.end && tok.end <= line_str.len() {
                                 let txt = &line_str[tok.start..tok.end];
-                                let w = font.text_width(txt);
+                                let w = font.text_width_sized(txt, code_font_size);
                                 scene.push_finite_text(
                                     GlyphRun::new(
                                         txt.to_string(),
                                         Point::new(x, cur_y),
                                         Rect::from_xywh(x, cur_y, w, font.line_height),
                                         tok.color.unwrap_or(theme.editor_foreground),
-                                        font.font_size * 0.92,
+                                        code_font_size,
                                     )
+                                    .with_font_metrics(font)
                                     .with_style(
                                         tok.metadata.is_bold(),
                                         tok.metadata.is_italic(),
@@ -427,17 +495,22 @@ fn render_markdown_spans(
                 true,
             ),
         };
-        let w = font.text_width(text).min((right_limit - x).max(0.0));
+        let avail = (right_limit - x).max(0.0);
+        let measured = measure_label_width_styled(text, font, font.font_size, bold, italic);
+        let w = measured.min(avail);
         if w > 0.0 {
-            scene.push_finite_text(
-                GlyphRun::new(
-                    text.to_string(),
-                    Point::new(x, y),
-                    Rect::from_xywh(x, y, w, font.line_height),
-                    fg,
-                    font.font_size,
-                )
-                .with_style(bold, italic, underline),
+            let clip_box = Rect::from_xywh(x, y, avail, font.line_height);
+            let _ = push_label_glyph_runs(
+                scene,
+                text,
+                Point::new(x, y),
+                clip_box,
+                font,
+                font.font_size,
+                fg,
+                bold,
+                italic,
+                underline,
             );
             x += w;
         }
@@ -569,15 +642,17 @@ impl SignatureHelpWidget {
             String::new()
         };
 
-        let sig_line_len = count_prefix.chars().count() + entry.label.chars().count();
         let doc_text = active_param
             .and_then(|p| p.documentation.as_deref())
             .or(entry.documentation.as_deref())
             .unwrap_or("");
 
+        let count_font_size = font.font_size * 0.9;
+        let sig_line_w = font.text_width_sized(&count_prefix, count_font_size)
+            + font.text_width(&entry.label);
+        let doc_w_est = font.text_width_sized(doc_text, count_font_size);
         let max_w = (editor_bounds.width() - 24.0).max(160.0);
-        let box_w = ((sig_line_len.max(doc_text.chars().count()) as f32 * font.char_width) + 24.0)
-            .clamp(180.0, max_w);
+        let box_w = (sig_line_w.max(doc_w_est) + 24.0).clamp(180.0, max_w);
         let box_h = if doc_text.is_empty() {
             font.line_height + 12.0
         } else {
@@ -618,14 +693,18 @@ impl SignatureHelpWidget {
         let mut x = box_x + 8.0;
         let y = box_y + 6.0;
         if !count_prefix.is_empty() {
-            let pw = font.text_width(&count_prefix);
-            scene.push_finite_text(GlyphRun::new(
-                count_prefix,
-                Point::new(x, y),
-                Rect::from_xywh(x, y, pw, font.line_height),
-                theme.editor_line_number,
-                font.font_size * 0.9,
-            ));
+            let count_size = font.font_size * 0.9;
+            let pw = font.text_width_sized(&count_prefix, count_size);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    count_prefix,
+                    Point::new(x, y),
+                    Rect::from_xywh(x, y, pw, font.line_height),
+                    theme.editor_line_number,
+                    count_size,
+                )
+                .with_font_metrics(font),
+            );
             x += pw;
         }
 
@@ -657,16 +736,19 @@ impl SignatureHelpWidget {
             let post = &entry.label[he..];
             if !pre.is_empty() {
                 let w = font.text_width(pre);
-                scene.push_finite_text(GlyphRun::new(
-                    pre.to_string(),
-                    Point::new(x, y),
-                    Rect::from_xywh(x, y, w, font.line_height),
-                    theme.editor_foreground,
-                    font.font_size,
-                ));
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        pre.to_string(),
+                        Point::new(x, y),
+                        Rect::from_xywh(x, y, w, font.line_height),
+                        theme.editor_foreground,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
                 x += w;
             }
-            let mw = font.text_width(mid);
+            let mw = font.measure_styled_text(mid, &font.font_family, font.font_size, true, false);
             scene.push_finite_text(
                 GlyphRun::new(
                     mid.to_string(),
@@ -675,40 +757,53 @@ impl SignatureHelpWidget {
                     Rgba::new(0.32, 0.76, 1.0, 1.0),
                     font.font_size,
                 )
+                .with_font_metrics(font)
                 .with_style(true, false, true),
             );
             x += mw;
             if !post.is_empty() {
                 let w = font.text_width(post);
-                scene.push_finite_text(GlyphRun::new(
-                    post.to_string(),
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        post.to_string(),
+                        Point::new(x, y),
+                        Rect::from_xywh(x, y, w, font.line_height),
+                        theme.editor_foreground,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
+            }
+        } else {
+            let w = font.text_width(&entry.label);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    entry.label.clone(),
                     Point::new(x, y),
                     Rect::from_xywh(x, y, w, font.line_height),
                     theme.editor_foreground,
                     font.font_size,
-                ));
-            }
-        } else {
-            let w = font.text_width(&entry.label);
-            scene.push_finite_text(GlyphRun::new(
-                entry.label.clone(),
-                Point::new(x, y),
-                Rect::from_xywh(x, y, w, font.line_height),
-                theme.editor_foreground,
-                font.font_size,
-            ));
+                )
+                .with_font_metrics(font),
+            );
         }
 
         if !doc_text.is_empty() {
             let doc_y = y + font.line_height + 4.0;
-            let dw = font.text_width(doc_text).min((box_w - 16.0).max(20.0));
-            scene.push_finite_text(GlyphRun::new(
-                doc_text.to_string(),
-                Point::new(box_x + 8.0, doc_y),
-                Rect::from_xywh(box_x + 8.0, doc_y, dw, font.line_height),
-                Rgba::new(0.75, 0.78, 0.82, 1.0),
-                font.font_size * 0.9,
-            ));
+            let doc_size = font.font_size * 0.9;
+            let dw = font
+                .text_width_sized(doc_text, doc_size)
+                .min((box_w - 16.0).max(20.0));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    doc_text.to_string(),
+                    Point::new(box_x + 8.0, doc_y),
+                    Rect::from_xywh(box_x + 8.0, doc_y, dw, font.line_height),
+                    Rgba::new(0.75, 0.78, 0.82, 1.0),
+                    doc_size,
+                )
+                .with_font_metrics(font),
+            );
         }
     }
 }
@@ -756,48 +851,64 @@ pub fn render_inline_annotations(
     font: &FontMetrics,
     scene: &mut Scene,
 ) {
+    let line_origin_x = text_area_x - scroll_left * font.char_width;
+    let badge_font_size = font.font_size * 0.85;
+
     // 1. Inlay hints on this line
     for hint in inlay_hints {
         if hint.position.line != line_idx || hint.label.is_empty() {
             continue;
         }
-        let vis_col = utf16_col_to_display_col(line_content, hint.position.column);
+        let col_x = font.line_utf16_col_x(line_content, hint.position.column, 4);
         let pad_l = if hint.padding_left { 4.0 } else { 0.0 };
-        let hx = text_area_x + (vis_col as f32 - scroll_left) * font.char_width + pad_l;
-        let hw = font.text_width(&hint.label) + 6.0;
+        let hx = line_origin_x + col_x + pad_l;
+        let hw = measure_label_width(&hint.label, font, badge_font_size) + 6.0;
         let rect = Rect::from_xywh(hx, line_y + 1.0, hw, (font.line_height - 2.0).max(4.0));
-        if rect.max_x() >= code_clip_rect.min_x() && rect.min_x() <= code_clip_rect.max_x() && rect.is_finite_positive() {
+        if rect.max_x() >= code_clip_rect.min_x()
+            && rect.min_x() <= code_clip_rect.max_x()
+            && rect.is_finite_positive()
+        {
             scene.push_finite_quad(
                 Quad::new(rect)
                     .with_background(Rgba::new(0.22, 0.25, 0.30, 0.55))
                     .with_corner_radius(3.0),
             );
-            scene.push_finite_text(GlyphRun::new(
-                hint.label.clone(),
+            let _ = push_label_glyph_runs(
+                scene,
+                &hint.label,
                 Point::new(hx + 3.0, line_y + 1.0),
                 rect,
+                font,
+                badge_font_size,
                 Rgba::new(0.60, 0.66, 0.74, 0.95),
-                font.font_size * 0.85,
-            ));
+                false,
+                false,
+                false,
+            );
         }
     }
 
     // 2. CodeLens badges on this line (rendered inline right of line end)
     let lenses: Vec<&EditorCodeLens> = code_lenses.iter().filter(|l| l.line == line_idx).collect();
     if !lenses.is_empty() {
-        let line_vis = utf16_col_to_display_col(line_content, line_content.chars().map(|c| c.len_utf16()).sum());
-        let mut lx = text_area_x + (line_vis as f32 - scroll_left + 2.0) * font.char_width;
+        let line_w = font.line_full_width(line_content, 4);
+        let mut lx = line_origin_x + line_w + 2.0 * font.char_width;
         for lens in lenses {
-            let lw = font.text_width(&lens.title) + 8.0;
+            let lw = measure_label_width(&lens.title, font, badge_font_size) + 8.0;
             let rect = Rect::from_xywh(lx, line_y + 1.0, lw, (font.line_height - 2.0).max(4.0));
             if rect.is_finite_positive() {
-                scene.push_finite_text(GlyphRun::new(
-                    lens.title.clone(),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &lens.title,
                     Point::new(lx + 4.0, line_y + 1.0),
                     rect,
+                    font,
+                    badge_font_size,
                     Rgba::new(0.55, 0.65, 0.82, 0.92),
-                    font.font_size * 0.85,
-                ));
+                    false,
+                    false,
+                    false,
+                );
             }
             lx += lw + 8.0;
         }
@@ -808,10 +919,12 @@ pub fn render_inline_annotations(
         if link.range.start.line != line_idx {
             continue;
         }
-        let s_vis = utf16_col_to_display_col(line_content, link.range.start.column);
-        let e_vis = utf16_col_to_display_col(line_content, link.range.end.column).max(s_vis + 1);
-        let x = text_area_x + (s_vis as f32 - scroll_left) * font.char_width;
-        let w = ((e_vis - s_vis) as f32 * font.char_width).max(4.0);
+        let sx = font.line_utf16_col_x(line_content, link.range.start.column, 4);
+        let ex = font
+            .line_utf16_col_x(line_content, link.range.end.column, 4)
+            .max(sx + font.char_width.max(4.0));
+        let x = line_origin_x + sx;
+        let w = (ex - sx).max(4.0);
         let ul_rect = Rect::from_xywh(x, line_y + font.line_height - 2.0, w, 1.0);
         if ul_rect.is_finite_positive() {
             scene.push_finite_quad(
@@ -835,10 +948,11 @@ pub fn hit_test_codelens<'a>(
     if point.y < line_y || point.y > line_y + font.line_height {
         return None;
     }
-    let line_vis = utf16_col_to_display_col(line_content, line_content.chars().map(|c| c.len_utf16()).sum());
-    let mut lx = text_area_x + (line_vis as f32 - scroll_left + 2.0) * font.char_width;
+    let line_w = font.line_full_width(line_content, 4);
+    let badge_font_size = font.font_size * 0.85;
+    let mut lx = text_area_x - scroll_left * font.char_width + line_w + 2.0 * font.char_width;
     for lens in code_lenses.iter().filter(|l| l.line == line_idx) {
-        let lw = font.text_width(&lens.title) + 8.0;
+        let lw = measure_label_width(&lens.title, font, badge_font_size) + 8.0;
         let rect = Rect::from_xywh(lx, line_y, lw, font.line_height);
         if rect.contains(point) {
             return Some(lens);
@@ -1065,20 +1179,31 @@ impl PeekViewWidget {
             self.items.len(),
             self.title
         );
-        scene.push_finite_text(GlyphRun::new(
-            header_title,
-            Point::new(rect.min_x() + 10.0, rect.min_y() + 4.0),
-            Rect::from_xywh(rect.min_x() + 10.0, rect.min_y() + 4.0, (rect.width() - 42.0).max(20.0), font.line_height),
-            theme.editor_foreground,
-            font.font_size * 0.9,
-        ));
-        scene.push_finite_text(GlyphRun::new(
-            "✕".to_string(),
-            Point::new(rect.max_x() - 20.0, rect.min_y() + 4.0),
-            Rect::from_xywh(rect.max_x() - 24.0, rect.min_y() + 4.0, 20.0, font.line_height),
-            theme.editor_line_number,
-            font.font_size * 0.9,
-        ));
+        scene.push_finite_text(
+            GlyphRun::new(
+                header_title,
+                Point::new(rect.min_x() + 10.0, rect.min_y() + 4.0),
+                Rect::from_xywh(
+                    rect.min_x() + 10.0,
+                    rect.min_y() + 4.0,
+                    (rect.width() - 42.0).max(20.0),
+                    font.line_height,
+                ),
+                theme.editor_foreground,
+                font.font_size * 0.9,
+            )
+            .with_font_metrics(font),
+        );
+        scene.push_finite_text(
+            GlyphRun::new(
+                "✕".to_string(),
+                Point::new(rect.max_x() - 20.0, rect.min_y() + 4.0),
+                Rect::from_xywh(rect.max_x() - 24.0, rect.min_y() + 4.0, 20.0, font.line_height),
+                theme.editor_line_number,
+                font.font_size * 0.9,
+            )
+            .with_font_metrics(font),
+        );
 
         let body_y = rect.min_y() + Self::HEADER_HEIGHT;
         let body_h = (rect.height() - Self::HEADER_HEIGHT).max(0.0);
@@ -1106,13 +1231,21 @@ impl PeekViewWidget {
                     );
                 }
                 let formatted = format!("{:>4} | {}", line_num + 1, line_text);
-                scene.push_finite_text(GlyphRun::new(
-                    formatted,
-                    Point::new(rect.min_x() + 6.0, py),
-                    Rect::from_xywh(rect.min_x() + 6.0, py, (preview_w - 12.0).max(20.0), font.line_height),
-                    theme.editor_foreground,
-                    font.font_size * 0.9,
-                ));
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        formatted,
+                        Point::new(rect.min_x() + 6.0, py),
+                        Rect::from_xywh(
+                            rect.min_x() + 6.0,
+                            py,
+                            (preview_w - 12.0).max(20.0),
+                            font.line_height,
+                        ),
+                        theme.editor_foreground,
+                        font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
                 py += font.line_height;
             }
         }
@@ -1131,17 +1264,20 @@ impl PeekViewWidget {
                 );
             }
             let label = format!("{}:{}", item.display_path, item.range.start.line + 1);
-            scene.push_finite_text(GlyphRun::new(
-                label,
-                Point::new(list_x + 8.0, row_y + 2.0),
-                row_rect,
-                if selected {
-                    theme.command_palette_fg
-                } else {
-                    theme.editor_foreground
-                },
-                font.font_size * 0.88,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    label,
+                    Point::new(list_x + 8.0, row_y + 2.0),
+                    row_rect,
+                    if selected {
+                        theme.command_palette_fg
+                    } else {
+                        theme.editor_foreground
+                    },
+                    font.font_size * 0.88,
+                )
+                .with_font_metrics(font),
+            );
         }
     }
 }
@@ -1281,13 +1417,16 @@ impl RenameInputWidget {
                 .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0))
                 .with_corner_radius(3.0),
         );
-        scene.push_finite_text(GlyphRun::new(
-            self.buffer.clone(),
-            Point::new(x + 6.0, y + 4.0),
-            Rect::from_xywh(x + 6.0, y + 4.0, (w - 12.0).max(16.0), font.line_height),
-            theme.editor_foreground,
-            font.font_size,
-        ));
+        scene.push_finite_text(
+            GlyphRun::new(
+                self.buffer.clone(),
+                Point::new(x + 6.0, y + 4.0),
+                Rect::from_xywh(x + 6.0, y + 4.0, (w - 12.0).max(16.0), font.line_height),
+                theme.editor_foreground,
+                font.font_size,
+            )
+            .with_font_metrics(font),
+        );
     }
 }
 
@@ -1327,6 +1466,27 @@ mod tests {
         );
         assert!(scene.glyph_runs().iter().any(|r| r.text.contains("calc")));
         assert!(scene.glyph_runs().iter().any(|r| r.text.contains("sum") && r.bold));
+
+        // Hover labels containing `$(name)` render Codicon glyphs using CODICON_FONT_FAMILY
+        let codicon_md = "$(symbol-function) calc";
+        let mut icon_scene = Scene::new();
+        render_markdown_hover_popover(
+            codicon_md,
+            Position::new(0, 0),
+            0.0,
+            0.0,
+            40.0,
+            bounds,
+            &theme,
+            &font,
+            &reg,
+            &color_theme,
+            &mut icon_scene,
+        );
+        assert!(icon_scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.font_family == rustcode_platform::render::CODICON_FONT_FAMILY));
     }
 
     #[test]

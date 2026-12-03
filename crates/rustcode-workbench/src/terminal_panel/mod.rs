@@ -3,8 +3,9 @@
 use parking_lot::RwLock;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent,
-    Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
+    ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, View,
+    WorkbenchThemeStyles,
 };
 use rustcode_terminal::{TerminalGridSnapshot, TerminalManager};
 use std::collections::HashMap;
@@ -72,6 +73,7 @@ pub struct TerminalPanelView {
     pub ime_composition: Option<ImeComposition>,
     pub ime_enabled: bool,
     last_font: RwLock<FontMetrics>,
+    last_ui_font: RwLock<FontMetrics>,
     last_body_height: RwLock<f32>,
     last_layout_bounds: RwLock<Option<Rect>>,
 }
@@ -102,6 +104,7 @@ impl TerminalPanelView {
             ime_composition: None,
             ime_enabled: false,
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
             last_layout_bounds: RwLock::new(None),
         }
@@ -111,7 +114,8 @@ impl TerminalPanelView {
         if !self.is_focused || !bounds.is_finite_positive() || !font.is_finite() {
             return None;
         }
-        let layout = self.compute_layout(bounds, font);
+        let ui_font = self.last_ui_font.read().clone();
+        let layout = self.compute_layout(bounds, &ui_font);
         let term = self.manager.active_terminal()?;
         let active_id = term.id.as_str();
         let pane_rect = layout
@@ -132,7 +136,7 @@ impl TerminalPanelView {
         }
         let prompt = term.prompt_prefix();
         let prompt_w = font.text_width(&prompt);
-        let input_w = font.text_width(term.input_before_cursor());
+        let input_w = font.line_full_width(term.input_before_cursor(), 4);
         let cx = (pane_rect.min_x() + pad_x + prompt_w + input_w)
             .clamp(pane_rect.min_x(), (pane_rect.max_x() - 2.0).max(pane_rect.min_x()));
         let cy = (pane_rect.max_y() - line_h).max(pane_rect.min_y());
@@ -508,7 +512,7 @@ impl TerminalPanelView {
         for (idx, tab) in self.manager.tabs().iter().enumerate() {
             let label = self.tab_label(idx, tab);
             let close_w = 14.0;
-            let tab_w = (font.text_width(&label) + 26.0).max(58.0);
+            let tab_w = (measure_label_width(&label, font, font.font_size * 0.85) + 26.0).max(58.0);
             if cur_x + tab_w > tabs_max_x && !tab_rects.is_empty() {
                 break;
             }
@@ -760,15 +764,16 @@ fn render_grid_snapshot(
                 text.trim_end_matches(' ').to_string()
             };
             if !emit_text.is_empty() {
-                let text_w = (emit_text.chars().count() as f32 * char_w).max(char_w);
+                let text_w = font.text_width(&emit_text).max(char_w);
                 scene.push_finite_text(
                     GlyphRun::new(
                         emit_text,
                         Point::new(run_x, y),
                         Rect::from_xywh(run_x, y, text_w, line_h),
                         rgba_from_u8(style.0),
-                        font.font_size * 0.9,
+                        font.font_size,
                     )
+                    .with_font_metrics(font)
                     .with_style(style.2, style.3, style.4),
                 );
             }
@@ -810,21 +815,25 @@ fn key_event_to_char(key: &KeyEvent) -> Option<char> {
     }
 }
 
-impl View for TerminalPanelView {
-    fn render(
+impl TerminalPanelView {
+    /// Render the terminal panel using `ui_font` for header tabs/buttons and `terminal_font`
+    /// (`terminal.integrated.*`) for terminal session grids and prompt lines.
+    pub fn render_with_fonts(
         &self,
         bounds: Rect,
         theme: &WorkbenchThemeStyles,
-        font: &FontMetrics,
+        ui_font: &FontMetrics,
+        terminal_font: &FontMetrics,
         scene: &mut Scene,
     ) {
-        if !bounds.is_finite_positive() || !font.is_finite() {
+        if !bounds.is_finite_positive() || !ui_font.is_finite() || !terminal_font.is_finite() {
             return;
         }
-        *self.last_font.write() = font.clone();
+        *self.last_ui_font.write() = ui_font.clone();
+        *self.last_font.write() = terminal_font.clone();
         *self.last_layout_bounds.write() = Some(bounds);
 
-        let layout = self.compute_layout(bounds, font);
+        let layout = self.compute_layout(bounds, ui_font);
         *self.last_body_height.write() = layout.body_rect.height();
 
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.panel_bg));
@@ -856,19 +865,22 @@ impl View for TerminalPanelView {
                 } else {
                     theme.tab_inactive_fg
                 };
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        label,
-                        Point::new(tab_rect.min_x() + 6.0, tab_rect.min_y() + 5.0),
-                        Rect::from_xywh(
-                            tab_rect.min_x() + 6.0,
-                            tab_rect.min_y() + 5.0,
-                            (tab_rect.width() - 22.0).max(0.0),
-                            font.line_height,
-                        ),
-                        text_color,
-                        font.font_size * 0.85,
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &label,
+                    Point::new(tab_rect.min_x() + 6.0, tab_rect.min_y() + 5.0),
+                    Rect::from_xywh(
+                        tab_rect.min_x() + 6.0,
+                        tab_rect.min_y() + 5.0,
+                        (tab_rect.width() - 22.0).max(0.0),
+                        ui_font.line_height,
                     ),
+                    ui_font,
+                    ui_font.font_size * 0.85,
+                    text_color,
+                    false,
+                    false,
+                    false,
                 );
             }
             scene.push_finite_text(
@@ -877,8 +889,9 @@ impl View for TerminalPanelView {
                     Point::new(close_rect.min_x() + 3.0, close_rect.min_y() + 1.0),
                     *close_rect,
                     theme.sidebar_header_fg,
-                    font.font_size * 0.8,
-                ),
+                    ui_font.font_size * 0.8,
+                )
+                .with_font_metrics(ui_font),
             );
         }
 
@@ -900,11 +913,13 @@ impl View for TerminalPanelView {
                     Point::new(btn_rect.min_x() + 6.0, btn_rect.min_y() + 3.0),
                     btn_rect,
                     theme.tab_active_fg,
-                    font.font_size * 0.8,
-                ),
+                    ui_font.font_size * 0.8,
+                )
+                .with_font_metrics(ui_font),
             );
         }
 
+        let font = terminal_font;
         // Body panes
         if self.manager.active_tab_terminals().is_empty() {
             if layout.body_rect.height() >= font.line_height {
@@ -921,7 +936,8 @@ impl View for TerminalPanelView {
                         ),
                         theme.sidebar_header_fg,
                         font.font_size * 0.9,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
                 scene.pop_clip();
             }
@@ -1025,8 +1041,9 @@ impl View for TerminalPanelView {
                                         line_h,
                                     ),
                                     color,
-                                    font.font_size * 0.9,
-                                ),
+                                    font.font_size,
+                                )
+                                .with_font_metrics(font),
                             );
                         } else if !term.exited {
                             let prompt = term.prompt_prefix();
@@ -1042,11 +1059,12 @@ impl View for TerminalPanelView {
                                         line_h,
                                     ),
                                     theme.editor_info_foreground,
-                                    font.font_size * 0.9,
-                                ),
+                                    font.font_size,
+                                )
+                                .with_font_metrics(font),
                             );
                             if !term.input_buffer.is_empty() {
-                                let input_w = font.text_width(&term.input_buffer);
+                                let input_w = font.line_full_width(&term.input_buffer, 4);
                                 scene.push_finite_text(
                                     GlyphRun::new(
                                         term.input_buffer.clone(),
@@ -1058,15 +1076,16 @@ impl View for TerminalPanelView {
                                             line_h,
                                         ),
                                         theme.editor_foreground,
-                                        font.font_size * 0.9,
-                                    ),
+                                        font.font_size,
+                                    )
+                                    .with_font_metrics(font),
                                 );
                             }
                             if is_active_pane && self.is_focused {
                                 let cursor_x = pane_rect.min_x()
                                     + pad_x
                                     + prompt_w
-                                    + font.text_width(term.input_before_cursor());
+                                    + font.line_full_width(term.input_before_cursor(), 4);
                                 scene.push_finite_quad(
                                     Quad::new(Rect::from_xywh(cursor_x, y, 2.0, line_h))
                                         .with_background(theme.editor_cursor),
@@ -1083,6 +1102,18 @@ impl View for TerminalPanelView {
         *self.click_targets.write() = self.build_click_targets(&layout);
         theme.push_contrast_outline(scene, bounds, self.is_focused);
     }
+}
+
+impl View for TerminalPanelView {
+    fn render(
+        &self,
+        bounds: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        self.render_with_fonts(bounds, theme, font, font, scene);
+    }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
         if !bounds.is_finite_positive() {
@@ -1098,7 +1129,7 @@ impl View for TerminalPanelView {
                     return EventResult::Ignored;
                 }
 
-                let font = self.last_font.read().clone();
+                let font = self.last_ui_font.read().clone();
                 let layout = self.compute_layout(bounds, &font);
                 let targets = self.build_click_targets(&layout);
                 *self.click_targets.write() = targets.clone();
@@ -1763,6 +1794,7 @@ mod tests {
             char_width: f32::MAX,
             ascent: f32::MAX,
             descent: 0.0,
+            ..FontMetrics::default_monospace()
         };
         let valid_bounds = Rect::from_xywh(0.0, 0.0, 600.0, 200.0);
         let mut scene = Scene::new();

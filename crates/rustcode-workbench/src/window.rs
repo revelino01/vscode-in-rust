@@ -64,8 +64,10 @@ use rustcode_platform::os_ux::{
 };
 use rustcode_platform::profiles::ProfileManager;
 use rustcode_platform::render::{
-    EventResult, FontMetrics, InputEvent, Rect, RenderSurface, Scene, View,
-    WorkbenchThemeStyles,
+    default_monospace_font_family, default_ui_font_family, headless_text_measurer,
+    parse_font_ligatures_value, parse_font_weight_value, EventResult, FontLigatures, FontMetrics,
+    InputEvent, Rect, RenderSurface, Scene, SharedTextMeasurer, View, WorkbenchThemeStyles,
+    EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT,
 };
 use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
 use rustcode_platform::theme::ThemeService;
@@ -193,6 +195,11 @@ pub struct WorkbenchWindow {
     pub commands: CommandRegistry,
     pub context_keys: ContextKeyService,
     pub font_metrics: FontMetrics,
+    pub ui_font_metrics: FontMetrics,
+    pub terminal_font_metrics: FontMetrics,
+    text_measurer: SharedTextMeasurer,
+    synced_config_revision: u64,
+    last_synced_zoom_config: f32,
     pub file_system: Arc<FileSystemService>,
     pub clipboard_backend: Arc<dyn ClipboardBackend>,
     pub file_dialog_backend: Arc<dyn FileDialogBackend>,
@@ -326,7 +333,11 @@ impl WorkbenchWindow {
         commands: CommandRegistry,
         context_keys: ContextKeyService,
     ) -> Self {
-        let font_metrics = FontMetrics::default_monospace();
+        let text_measurer = headless_text_measurer();
+        let font_metrics = FontMetrics::default_monospace().with_measurer(text_measurer.clone());
+        let ui_font_metrics = FontMetrics::default_ui().with_measurer(text_measurer.clone());
+        let terminal_font_metrics =
+            FontMetrics::default_monospace().with_measurer(text_measurer.clone());
         let view = WorkbenchView::new();
         let command_sink = Arc::new(WindowCommandSink {
             layout: view.layout.handle(),
@@ -350,6 +361,11 @@ impl WorkbenchWindow {
             commands,
             context_keys,
             font_metrics,
+            ui_font_metrics,
+            terminal_font_metrics,
+            text_measurer,
+            synced_config_revision: 0,
+            last_synced_zoom_config: 0.0,
             file_system: Arc::new(FileSystemService::new()),
             clipboard_backend: Arc::new(InMemoryClipboardBackend::new()),
             file_dialog_backend: Arc::new(MockFileDialogBackend::new()),
@@ -418,6 +434,16 @@ impl WorkbenchWindow {
         win.sync_workspace_trust();
         win.sync_focus_context_keys();
         win
+    }
+
+    pub fn with_text_measurer(mut self, measurer: SharedTextMeasurer) -> Self {
+        self.set_text_measurer(measurer);
+        self
+    }
+
+    pub fn set_text_measurer(&mut self, measurer: SharedTextMeasurer) {
+        self.text_measurer = measurer;
+        self.sync_font_and_zoom_config();
     }
 
     pub fn with_trust_service(mut self, trust_service: WorkspaceTrustService) -> Self {
@@ -1374,6 +1400,121 @@ impl WorkbenchWindow {
         self.view.editor_area.for_each_editor_mut(|_, ed| {
             ed.set_inline_blame_enabled(inline_enabled);
         });
+        self.sync_font_and_zoom_config();
+        self.synced_config_revision = self.config.revision();
+    }
+
+    fn sync_font_and_zoom_config(&mut self) {
+        let measurer = self.text_measurer.clone();
+
+        let ui_family = default_ui_font_family();
+        self.ui_font_metrics = FontMetrics::from_configured(
+            ui_family,
+            UI_FONT_SIZE_DEFAULT,
+            0.0,
+            400,
+            0.0,
+            FontLigatures::Disabled,
+            measurer.clone(),
+        );
+
+        let editor_family = self
+            .config
+            .get::<String>("editor.fontFamily")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_monospace_font_family().to_string());
+        let editor_size = self
+            .config
+            .get::<f64>("editor.fontSize")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(EDITOR_FONT_SIZE_DEFAULT);
+        let editor_line_height = self
+            .config
+            .get::<f64>("editor.lineHeight")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let editor_weight = self
+            .config
+            .get_value("editor.fontWeight")
+            .map(|v| parse_font_weight_value(&v))
+            .unwrap_or(400);
+        let editor_letter_spacing = self
+            .config
+            .get::<f64>("editor.letterSpacing")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let editor_ligatures = self
+            .config
+            .get_value("editor.fontLigatures")
+            .map(|v| parse_font_ligatures_value(&v))
+            .unwrap_or(FontLigatures::Disabled);
+
+        self.font_metrics = FontMetrics::from_configured(
+            &editor_family,
+            editor_size,
+            editor_line_height,
+            editor_weight,
+            editor_letter_spacing,
+            editor_ligatures,
+            measurer.clone(),
+        );
+
+        let terminal_family = self
+            .config
+            .get::<String>("terminal.integrated.fontFamily")
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| editor_family.clone());
+        let terminal_size = self
+            .config
+            .get::<f64>("terminal.integrated.fontSize")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(editor_size);
+        let terminal_line_height = self
+            .config
+            .get::<f64>("terminal.integrated.lineHeight")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let terminal_weight = self
+            .config
+            .get_value("terminal.integrated.fontWeight")
+            .map(|v| parse_font_weight_value(&v))
+            .unwrap_or(400);
+        let terminal_letter_spacing = self
+            .config
+            .get::<f64>("terminal.integrated.letterSpacing")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+
+        self.terminal_font_metrics = FontMetrics::from_configured(
+            &terminal_family,
+            terminal_size,
+            terminal_line_height,
+            terminal_weight,
+            terminal_letter_spacing,
+            FontLigatures::Disabled,
+            measurer,
+        );
+
+        self.view.ui_font_metrics = Some(self.ui_font_metrics.clone());
+        self.view.terminal_font_metrics = Some(self.terminal_font_metrics.clone());
+
+        let cfg_zoom = self
+            .config
+            .get::<f64>("window.zoomLevel")
+            .map(|v| v as f32)
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+            .clamp(-5.0, 5.0);
+        if (cfg_zoom - self.last_synced_zoom_config).abs() > f32::EPSILON {
+            self.last_synced_zoom_config = cfg_zoom;
+            self.view.layout.mutate(|l| l.zoom_level = cfg_zoom);
+        }
     }
 
     pub fn open_settings(&mut self) {
@@ -5475,6 +5616,9 @@ impl WorkbenchWindow {
                 }
             }
             self.poll_runtime_events();
+        }
+        if self.config.revision() != self.synced_config_revision {
+            self.sync_configuration();
         }
 
         res
@@ -12275,5 +12419,112 @@ mod tests {
         assert_eq!(remaining[0].uri, untitled_uri);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_sync_configuration_applies_font_roles_settings_and_zoom() {
+        let mut win = WorkbenchWindow::default();
+
+        // Separate defaults for workbench chrome UI vs editor/terminal monospace
+        assert_eq!(win.ui_font_metrics.font_size, UI_FONT_SIZE_DEFAULT);
+        assert_eq!(win.ui_font_metrics.font_family, default_ui_font_family());
+        assert_eq!(win.font_metrics.font_size, EDITOR_FONT_SIZE_DEFAULT);
+        assert_eq!(
+            win.font_metrics.font_family,
+            default_monospace_font_family()
+        );
+        // Empty terminal.integrated.fontFamily inherits editor.fontFamily
+        assert_eq!(
+            win.terminal_font_metrics.font_family,
+            win.font_metrics.font_family
+        );
+
+        // Live configuration changes for editor, terminal, and zoomLevel
+        let _ = win
+            .config
+            .update("editor.fontFamily", serde_json::json!("'Fira Code', monospace"), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("editor.fontSize", serde_json::json!(16), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("editor.lineHeight", serde_json::json!(2.0), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("editor.fontWeight", serde_json::json!("600"), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("editor.letterSpacing", serde_json::json!(1.25), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("editor.fontLigatures", serde_json::json!(true), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("terminal.integrated.fontFamily", serde_json::json!("Iosevka"), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("terminal.integrated.fontSize", serde_json::json!(12), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("terminal.integrated.lineHeight", serde_json::json!(22), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("terminal.integrated.fontWeight", serde_json::json!("bold"), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("terminal.integrated.letterSpacing", serde_json::json!(0.5), rustcode_platform::configuration::ConfigurationTarget::User);
+        let _ = win
+            .config
+            .update("window.zoomLevel", serde_json::json!(1.0), rustcode_platform::configuration::ConfigurationTarget::User);
+
+        win.sync_configuration();
+
+        assert_eq!(win.font_metrics.font_family, "'Fira Code', monospace");
+        assert_eq!(win.font_metrics.font_size, 16.0);
+        assert_eq!(win.font_metrics.line_height, 32.0);
+        assert_eq!(win.font_metrics.font_weight, 600);
+        assert_eq!(win.font_metrics.letter_spacing, 1.25);
+        assert_eq!(win.font_metrics.font_ligatures, FontLigatures::Enabled);
+
+        assert_eq!(win.terminal_font_metrics.font_family, "Iosevka");
+        assert_eq!(win.terminal_font_metrics.font_size, 12.0);
+        assert_eq!(win.terminal_font_metrics.line_height, 22.0);
+        assert_eq!(win.terminal_font_metrics.font_weight, 700);
+        assert_eq!(win.terminal_font_metrics.letter_spacing, 0.5);
+
+        assert_eq!(win.view.layout.zoom_level, 1.0);
+        assert!((win.view.layout.zoom_factor() - 1.2).abs() < 1e-4);
+
+        // Render routes distinct font roles into Scene GlyphRuns
+        win.open_file("file:///workspace/sample.rs", "sample.rs", "fn main() {}", false);
+        let mut surface = rustcode_platform::render::MockRenderSurface::new(1024.0, 768.0);
+        let scene = win.render(&mut surface);
+        let has_ui_run = scene.glyph_runs().iter().any(|r| {
+            r.font_family == default_ui_font_family() && r.text.contains("sample.rs")
+        });
+        let has_editor_run = scene.glyph_runs().iter().any(|r| {
+            r.font_family == "'Fira Code', monospace"
+                && (r.font_size - 16.0 * 1.2).abs() < 0.05
+                && r.font_weight == 600
+                && r.font_ligatures == FontLigatures::Enabled
+        });
+        assert!(has_ui_run, "Expected UI tab text with system UI font");
+        assert!(has_editor_run, "Expected editor code run with zoomed Fira Code");
+
+        // User zoom command (Ctrl+=) is preserved across sync_configuration() when config unchanged
+        win.view.layout.zoom_in();
+        assert_eq!(win.view.layout.zoom_level, 2.0);
+        win.sync_configuration();
+        assert_eq!(win.view.layout.zoom_level, 2.0);
+
+        // Revision change in ConfigurationService triggers live re-sync on next dispatch_event
+        let _ = win
+            .config
+            .update("editor.fontSize", serde_json::json!(18), rustcode_platform::configuration::ConfigurationTarget::User);
+        let mv = InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+            position: rustcode_platform::render::Point::new(10.0, 10.0),
+        });
+        win.dispatch_event(&mv, Rect::from_xywh(0.0, 0.0, 1024.0, 768.0));
+        assert_eq!(win.font_metrics.font_size, 18.0);
     }
 }

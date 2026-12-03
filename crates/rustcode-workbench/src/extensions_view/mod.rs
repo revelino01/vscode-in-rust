@@ -916,24 +916,7 @@ fn key_event_to_char(key: &KeyEvent) -> Option<char> {
 }
 
 fn truncate_text_to_width(text: &str, max_width: f32, font: &FontMetrics, scale: f32) -> String {
-    let eff_char_w = font.char_width * scale.max(0.1);
-    if max_width <= 0.0 || eff_char_w <= 0.0 {
-        return String::new();
-    }
-    let max_chars = (max_width / eff_char_w).floor() as usize;
-    if max_chars == 0 {
-        return String::new();
-    }
-    let char_count = text.chars().count();
-    if char_count <= max_chars {
-        return text.to_string();
-    }
-    if max_chars <= 3 {
-        return text.chars().take(max_chars).collect();
-    }
-    let mut out: String = text.chars().take(max_chars - 3).collect();
-    out.push_str("...");
-    out
+    font.truncate_text_to_width(text, max_width, (font.font_size * scale.max(0.1)).max(1.0))
 }
 
 impl View for ExtensionsSidebarView {
@@ -1184,14 +1167,21 @@ impl View for ExtensionsSidebarView {
                         } else {
                             theme.editor_warning_foreground
                         };
-                        let ver_w = font.text_width(&ver_label);
-                        scene.push_text(GlyphRun::new(
-                            ver_label,
-                            Point::new((bounds.max_x() - ver_w - 8.0).max(bounds.min_x() + 10.0), y + 4.0),
-                            row_rect,
-                            ver_color,
-                            font.font_size * 0.78,
-                        ));
+                        let ver_size = font.font_size * 0.78;
+                        let ver_w = font.text_width_sized(&ver_label, ver_size);
+                        scene.push_text(
+                            GlyphRun::new(
+                                ver_label,
+                                Point::new(
+                                    (bounds.max_x() - ver_w - 8.0).max(bounds.min_x() + 10.0),
+                                    y + 4.0,
+                                ),
+                                row_rect,
+                                ver_color,
+                                ver_size,
+                            )
+                            .with_font_metrics(font),
+                        );
 
                         // Line 2: publisher - description
                         let sub_raw = if item.description.is_empty() {
@@ -1217,7 +1207,9 @@ impl View for ExtensionsSidebarView {
                         let btn_y = y + 34.0;
                         let btn_h = 16.0;
                         let toggle_label = if item.enabled { "Disable" } else { "Enable" };
-                        let toggle_w = (font.text_width(toggle_label) + 12.0).max(54.0);
+                        let toggle_size = font.font_size * 0.78;
+                        let toggle_w = (font.text_width_sized(toggle_label, toggle_size) + 12.0)
+                            .max(54.0);
                         let toggle_rect = Rect::from_xywh(bounds.min_x() + 10.0, btn_y, toggle_w, btn_h);
                         scene.push_quad(
                             Quad::new(toggle_rect)
@@ -1225,13 +1217,16 @@ impl View for ExtensionsSidebarView {
                                 .with_border(theme.command_palette_border, 1.0)
                                 .with_corner_radius(2.0),
                         );
-                        scene.push_text(GlyphRun::new(
-                            toggle_label.to_string(),
-                            Point::new(toggle_rect.min_x() + 6.0, btn_y + 1.0),
-                            toggle_rect,
-                            theme.sidebar_fg,
-                            font.font_size * 0.78,
-                        ));
+                        scene.push_text(
+                            GlyphRun::new(
+                                toggle_label.to_string(),
+                                Point::new(toggle_rect.min_x() + 6.0, btn_y + 1.0),
+                                toggle_rect,
+                                theme.sidebar_fg,
+                                toggle_size,
+                            )
+                            .with_font_metrics(font),
+                        );
                         let toggle_target = if item.enabled {
                             ExtensionsClickTarget::DisableBtn(item.id.clone())
                         } else {

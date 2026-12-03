@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -45,6 +45,7 @@ pub struct ConfigurationService {
     merged: Arc<RwLock<Value>>,
     workspace_trusted: Arc<AtomicBool>,
     restricted_settings: Arc<RwLock<HashSet<String>>>,
+    revision: Arc<AtomicU64>,
     pub on_did_change: Emitter<ConfigurationChangeEvent>,
 }
 
@@ -58,7 +59,12 @@ impl ConfigurationService {
     pub fn new() -> Self {
         let defaults = json!({
             "editor": {
+                "fontFamily": crate::render::default_monospace_font_family(),
                 "fontSize": 14,
+                "lineHeight": 0,
+                "fontWeight": "normal",
+                "letterSpacing": 0,
+                "fontLigatures": false,
                 "tabSize": 4,
                 "insertSpaces": true,
                 "wordWrap": "off",
@@ -122,7 +128,11 @@ impl ConfigurationService {
             },
             "terminal": {
                 "integrated": {
+                    "fontFamily": "",
                     "fontSize": 14,
+                    "fontWeight": "normal",
+                    "lineHeight": 0,
+                    "letterSpacing": 0,
                     "shell": {
                         "linux": "/bin/bash",
                         "windows": "cmd.exe"
@@ -167,10 +177,16 @@ impl ConfigurationService {
             merged: Arc::new(RwLock::new(defaults)),
             workspace_trusted: Arc::new(AtomicBool::new(true)),
             restricted_settings: Arc::new(RwLock::new(HashSet::new())),
+            revision: Arc::new(AtomicU64::new(0)),
             on_did_change: Emitter::new(),
         };
         s.recompute();
         s
+    }
+
+    /// Monotonic revision counter bumped whenever configuration layers change.
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
     }
 
     /// Return whether workspace- and folder-scoped restricted settings are allowed.
@@ -567,6 +583,7 @@ impl ConfigurationService {
                     set_nested_value(map, path, value);
                     key
                 };
+                self.revision.fetch_add(1, Ordering::SeqCst);
                 self.on_did_change.fire(ConfigurationChangeEvent {
                     affected_keys: vec![path.to_string()],
                     affected_folders: vec![key],
@@ -626,6 +643,7 @@ impl ConfigurationService {
                     }
                 };
                 if let Some(key) = removed_key {
+                    self.revision.fetch_add(1, Ordering::SeqCst);
                     self.on_did_change.fire(ConfigurationChangeEvent {
                         affected_keys: vec![path.to_string()],
                         affected_folders: vec![key],
@@ -654,6 +672,7 @@ impl ConfigurationService {
         merge_json_values(&mut merged, &ws);
 
         *self.merged.write() = merged;
+        self.revision.fetch_add(1, Ordering::SeqCst);
         self.on_did_change.fire(ConfigurationChangeEvent {
             affected_keys,
             affected_folders: Vec::new(),

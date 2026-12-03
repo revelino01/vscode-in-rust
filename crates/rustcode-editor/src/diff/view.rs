@@ -78,20 +78,28 @@ impl View for DiffEditorView {
         );
 
         // Title
-        let title_w = font.text_width(&self.title);
+        let title_size = font.font_size * 0.9;
+        let title_w = font.text_width_sized(&self.title, title_size);
         scene.push_finite_text(
             GlyphRun::new(
                 self.title.clone(),
                 Point::new(bounds.min_x() + 10.0, bounds.min_y() + 5.0),
-                Rect::from_xywh(bounds.min_x() + 10.0, bounds.min_y() + 5.0, title_w, font.line_height),
+                Rect::from_xywh(
+                    bounds.min_x() + 10.0,
+                    bounds.min_y() + 5.0,
+                    title_w,
+                    font.line_height,
+                ),
                 theme.editor_foreground,
-                font.font_size * 0.9,
-            ),
+                title_size,
+            )
+            .with_font_metrics(font),
         );
 
         // Stats badge: "+X -Y"
         let stats_text = format!("+{} -{}", self.model.additions, self.model.deletions);
-        let stats_w = font.text_width(&stats_text);
+        let stats_size = font.font_size * 0.85;
+        let stats_w = font.text_width_sized(&stats_text, stats_size);
         let stats_x = bounds.min_x() + 20.0 + title_w;
         scene.push_finite_text(
             GlyphRun::new(
@@ -99,8 +107,9 @@ impl View for DiffEditorView {
                 Point::new(stats_x, bounds.min_y() + 5.0),
                 Rect::from_xywh(stats_x, bounds.min_y() + 5.0, stats_w, font.line_height),
                 theme.editor_info_foreground,
-                font.font_size * 0.85,
-            ),
+                stats_size,
+            )
+            .with_font_metrics(font),
         );
 
         // Mode switch button on right
@@ -108,7 +117,8 @@ impl View for DiffEditorView {
             DiffViewMode::SideBySide => "Mode: Side-by-Side (click to switch)",
             DiffViewMode::Inline => "Mode: Inline (click to switch)",
         };
-        let mode_w = font.text_width(mode_label) + 16.0;
+        let mode_size = font.font_size * 0.8;
+        let mode_w = font.text_width_sized(mode_label, mode_size) + 16.0;
         let btn_rect = Rect::from_xywh(
             bounds.max_x() - mode_w - 12.0,
             bounds.min_y() + 3.0,
@@ -134,8 +144,9 @@ impl View for DiffEditorView {
                         font.line_height,
                     ),
                     theme.editor_foreground,
-                    font.font_size * 0.8,
-                ),
+                    mode_size,
+                )
+                .with_font_metrics(font),
             );
         } else {
             *self.header_button_bounds.write() = None;
@@ -285,7 +296,8 @@ impl DiffEditorView {
 
                 if let Some(num) = left_cell.line_num {
                     let num_str = num.to_string();
-                    let num_w = font.text_width(&num_str);
+                    let num_size = font.font_size * 0.9;
+                    let num_w = font.text_width_sized(&num_str, num_size);
                     scene.push_finite_text(
                         GlyphRun::new(
                             num_str,
@@ -297,8 +309,9 @@ impl DiffEditorView {
                                 font.line_height,
                             ),
                             theme.editor_line_number,
-                            font.font_size * 0.9,
-                        ),
+                            num_size,
+                        )
+                        .with_font_metrics(font),
                     );
                 }
 
@@ -311,7 +324,8 @@ impl DiffEditorView {
                         Rect::from_xywh(text_x, row_y, text_w, font.line_height),
                         theme.editor_foreground,
                         font.font_size,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             } else {
                 // Empty filler slot on left
@@ -336,7 +350,8 @@ impl DiffEditorView {
 
                 if let Some(num) = right_cell.line_num {
                     let num_str = num.to_string();
-                    let num_w = font.text_width(&num_str);
+                    let num_size = font.font_size * 0.9;
+                    let num_w = font.text_width_sized(&num_str, num_size);
                     scene.push_finite_text(
                         GlyphRun::new(
                             num_str,
@@ -348,8 +363,9 @@ impl DiffEditorView {
                                 font.line_height,
                             ),
                             theme.editor_line_number,
-                            font.font_size * 0.9,
-                        ),
+                            num_size,
+                        )
+                        .with_font_metrics(font),
                     );
                 }
 
@@ -362,7 +378,8 @@ impl DiffEditorView {
                         Rect::from_xywh(text_x, row_y, text_w, font.line_height),
                         theme.editor_foreground,
                         font.font_size,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             } else {
                 // Empty filler slot on right
@@ -443,7 +460,8 @@ impl DiffEditorView {
             // Old line number
             if let Some(num) = row.old_line {
                 let s = num.to_string();
-                let w = font.text_width(&s);
+                let num_size = font.font_size * 0.9;
+                let w = font.text_width_sized(&s, num_size);
                 scene.push_finite_text(
                     GlyphRun::new(
                         s,
@@ -455,15 +473,17 @@ impl DiffEditorView {
                             font.line_height,
                         ),
                         theme.editor_line_number,
-                        font.font_size * 0.9,
-                    ),
+                        num_size,
+                    )
+                    .with_font_metrics(font),
                 );
             }
 
             // New line number
             if let Some(num) = row.new_line {
                 let s = num.to_string();
-                let w = font.text_width(&s);
+                let num_size = font.font_size * 0.9;
+                let w = font.text_width_sized(&s, num_size);
                 let x = bounds.min_x() + single_gutter_w * 2.0 - w - 2.0;
                 scene.push_finite_text(
                     GlyphRun::new(
@@ -471,8 +491,9 @@ impl DiffEditorView {
                         Point::new(x, row_y),
                         Rect::from_xywh(x, row_y, w, font.line_height),
                         theme.editor_line_number,
-                        font.font_size * 0.9,
-                    ),
+                        num_size,
+                    )
+                    .with_font_metrics(font),
                 );
             }
 
@@ -491,7 +512,8 @@ impl DiffEditorView {
                     Rect::from_xywh(prefix_x, row_y, 12.0, font.line_height),
                     prefix_color,
                     font.font_size,
-                ),
+                )
+                .with_font_metrics(font),
             );
 
             // Text
@@ -504,7 +526,8 @@ impl DiffEditorView {
                     Rect::from_xywh(text_x, row_y, text_w, font.line_height),
                     theme.editor_foreground,
                     font.font_size,
-                ),
+                )
+                .with_font_metrics(font),
             );
         }
     }

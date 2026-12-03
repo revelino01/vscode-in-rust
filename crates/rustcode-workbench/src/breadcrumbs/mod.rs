@@ -4,8 +4,8 @@ use crate::search::search_document_symbols;
 use crate::workspace::Workspace;
 use parking_lot::RwLock;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
-    WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
+    InputEvent, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_protocols::lsp::types::SymbolKind;
 use std::path::{Component, PathBuf};
@@ -240,12 +240,13 @@ impl BreadcrumbsBar {
         if !cur_x.is_finite() {
             return rects;
         }
-        let sep_w = font.text_width(" > ");
+        let item_font_size = font.font_size * 0.9;
+        let sep_w = font.text_width_sized(" > ", item_font_size);
         for (idx, item) in self.items.iter().enumerate() {
             if !cur_x.is_finite() || cur_x >= bounds.max_x() - 4.0 {
                 break;
             }
-            let label_w = font.text_width(&item.label).max(8.0);
+            let label_w = measure_label_width(&item.label, font, item_font_size).max(8.0);
             let clamped_w = label_w.min((bounds.max_x() - cur_x).max(0.0));
             let rect = Rect::from_xywh(cur_x, bounds.min_y(), clamped_w, bounds.height());
             if !rect.is_finite() {
@@ -282,7 +283,8 @@ impl View for BreadcrumbsBar {
         *self.item_bounds.write() = rects.clone();
 
         let text_y = bounds.min_y() + ((bounds.height() - font.line_height) / 2.0).max(0.0);
-        let sep_w = font.text_width(" > ");
+        let item_font_size = font.font_size * 0.9;
+        let sep_w = font.text_width_sized(" > ", item_font_size);
         let total = rects.len();
 
         scene.push_clip(bounds);
@@ -296,22 +298,30 @@ impl View for BreadcrumbsBar {
                     theme.breadcrumb_fg
                 };
 
-                scene.push_text(GlyphRun::new(
-                    item.label.clone(),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &item.label,
                     Point::new(rect.min_x(), text_y),
                     Rect::from_xywh(rect.min_x(), text_y, rect.width(), font.line_height),
+                    font,
+                    item_font_size,
                     fg,
-                    font.font_size * 0.9,
-                ));
+                    false,
+                    false,
+                    false,
+                );
 
                 if pos_idx + 1 < total && rect.max_x() + sep_w < bounds.max_x() {
-                    scene.push_text(GlyphRun::new(
-                        " > ".to_string(),
-                        Point::new(rect.max_x(), text_y),
-                        Rect::from_xywh(rect.max_x(), text_y, sep_w, font.line_height),
-                        theme.breadcrumb_fg,
-                        font.font_size * 0.9,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            " > ".to_string(),
+                            Point::new(rect.max_x(), text_y),
+                            Rect::from_xywh(rect.max_x(), text_y, sep_w, font.line_height),
+                            theme.breadcrumb_fg,
+                            item_font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
             }
         }

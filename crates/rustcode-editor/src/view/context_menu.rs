@@ -2,7 +2,8 @@
 
 use parking_lot::Mutex;
 use rustcode_platform::render::{
-    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, Shadow, WorkbenchThemeStyles,
+    push_label_glyph_runs, Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, Shadow,
+    WorkbenchThemeStyles,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -224,24 +225,33 @@ impl EditorContextMenu {
                 theme.editor_foreground
             };
             let label_x = menu_rect.min_x() + 10.0;
-            scene.push_finite_text(GlyphRun::new(
-                item.label.clone(),
+            let _ = push_label_glyph_runs(
+                scene,
+                &item.label,
                 Point::new(label_x, text_y),
                 Rect::from_xywh(label_x, text_y, (menu_rect.width() - 80.0).max(20.0), font.line_height),
-                fg,
+                font,
                 font.font_size * 0.92,
-            ));
+                fg,
+                false,
+                false,
+                false,
+            );
 
             if let Some(sc) = &item.shortcut {
-                let sc_w = font.text_width(sc);
+                let sc_size = font.font_size * 0.85;
+                let sc_w = font.text_width_sized(sc, sc_size);
                 let sc_x = (menu_rect.max_x() - sc_w - 10.0).max(label_x + 40.0);
-                scene.push_finite_text(GlyphRun::new(
-                    sc.clone(),
-                    Point::new(sc_x, text_y),
-                    Rect::from_xywh(sc_x, text_y, sc_w, font.line_height),
-                    Rgba::new(0.6, 0.6, 0.6, 0.9),
-                    font.font_size * 0.85,
-                ));
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        sc.clone(),
+                        Point::new(sc_x, text_y),
+                        Rect::from_xywh(sc_x, text_y, sc_w, font.line_height),
+                        Rgba::new(0.6, 0.6, 0.6, 0.9),
+                        sc_size,
+                    )
+                    .with_font_metrics(font),
+                );
             }
         }
     }

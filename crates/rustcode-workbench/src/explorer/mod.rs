@@ -7,8 +7,8 @@ use rustcode_ext_host::provider::{TreeItem, TreeItemCheckbox, TreeItemCollapsibl
 use rustcode_ext_host::TreeViewOptionsMeta;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad,
-    Rect, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
+    InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_protocols::git::{format_relative_time_now, CommitInfo};
 use rustcode_platform::Localizer;
@@ -1692,7 +1692,8 @@ impl View for FileExplorerView {
                         tr,
                         theme.sidebar_header_fg,
                         font.font_size * 0.85,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
 
@@ -1720,7 +1721,8 @@ impl View for FileExplorerView {
                             lr,
                             theme.activity_bar_fg,
                             font.font_size * 0.85,
-                        ),
+                        )
+                        .with_font_metrics(font),
                     );
                 }
             }
@@ -1760,7 +1762,8 @@ impl View for FileExplorerView {
                                 tr,
                                 theme.sidebar_fg,
                                 font.font_size * 0.9,
-                            ),
+                            )
+                            .with_font_metrics(font),
                         );
                     }
                 }
@@ -1785,7 +1788,8 @@ impl View for FileExplorerView {
                                 clamped,
                                 theme.editor_error_foreground,
                                 font.font_size * 0.85,
-                            ),
+                            )
+                            .with_font_metrics(font),
                         );
                     }
                 }
@@ -1816,7 +1820,8 @@ impl View for FileExplorerView {
                                 pr,
                                 theme.sidebar_fg,
                                 font.font_size * 0.85,
-                            ),
+                            )
+                            .with_font_metrics(font),
                         );
                         if let Some(dr) = layout.confirm_delete_btn_rect {
                             if dr.width() > 2.0 && dr.height() > 2.0 {
@@ -1842,7 +1847,8 @@ impl View for FileExplorerView {
                                         lr,
                                         theme.activity_bar_fg,
                                         font.font_size * 0.85,
-                                    ),
+                                    )
+                                    .with_font_metrics(font),
                                 );
                             }
                         }
@@ -1870,7 +1876,8 @@ impl View for FileExplorerView {
                                         lr,
                                         theme.sidebar_fg,
                                         font.font_size * 0.85,
-                                    ),
+                                    )
+                                    .with_font_metrics(font),
                                 );
                             }
                         }
@@ -1929,7 +1936,8 @@ impl View for FileExplorerView {
                     text_rect,
                     theme.sidebar_fg,
                     font.font_size,
-                ),
+                )
+                .with_font_metrics(font),
             );
         }
 
@@ -1956,14 +1964,17 @@ impl View for FileExplorerView {
                     font.line_height.min(sec.header_rect.height()),
                 )
                 .clamp_to_bounds(sec.header_rect);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        header_label,
-                        Point::new(hx, hy),
-                        hr,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.85,
-                    ),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &header_label,
+                    Point::new(hx, hy),
+                    hr,
+                    font,
+                    font.font_size * 0.85,
+                    theme.sidebar_header_fg,
+                    false,
+                    false,
+                    false,
                 );
             }
 
@@ -1993,8 +2004,7 @@ impl View for FileExplorerView {
                     None => "",
                 };
                 let full_label = format!("{}{}{}", prefix, cb_prefix, node.label);
-                let lw = font
-                    .text_width(&full_label)
+                let lw = measure_label_width(&full_label, font, font.font_size)
                     .min((item_rect.max_x() - indent_x).max(0.0));
                 let lr = Rect::from_xywh(
                     indent_x,
@@ -2003,14 +2013,17 @@ impl View for FileExplorerView {
                     font.line_height.min(item_rect.height()),
                 )
                 .clamp_to_bounds(item_rect);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        full_label,
-                        Point::new(indent_x, item_rect.min_y()),
-                        lr,
-                        theme.sidebar_fg,
-                        font.font_size,
-                    ),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &full_label,
+                    Point::new(indent_x, item_rect.min_y()),
+                    lr,
+                    font,
+                    font.font_size,
+                    theme.sidebar_fg,
+                    false,
+                    false,
+                    false,
                 );
             }
         }

@@ -38,8 +38,9 @@ use rustcode_platform::accessibility::{
 };
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics,
+    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
+    WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use std::collections::HashMap;
@@ -142,6 +143,8 @@ pub struct WorkbenchView {
     pub(crate) pending_ext_status_bar: RwLock<Option<Vec<StatusBarItem>>>,
     pub is_restricted_mode: bool,
     pub trust_banner_rects: RwLock<Option<(Rect, Rect)>>,
+    pub ui_font_metrics: Option<FontMetrics>,
+    pub terminal_font_metrics: Option<FontMetrics>,
 }
 
 impl Default for WorkbenchView {
@@ -203,6 +206,8 @@ impl WorkbenchView {
             pending_ext_status_bar: RwLock::new(None),
             is_restricted_mode: false,
             trust_banner_rects: RwLock::new(None),
+            ui_font_metrics: None,
+            terminal_font_metrics: None,
         }
     }
 
@@ -258,13 +263,16 @@ impl WorkbenchView {
         if !bounds.is_finite_positive() || !font.is_finite() {
             return None;
         }
+        let eff_editor = self.effective_font_metrics(font);
+        let eff_ui = self.effective_ui_font_metrics(font);
+        let eff_terminal = self.effective_terminal_font_metrics(font);
         let regions = self.compute_regions(bounds);
         if self.prompt_overlay.is_open() {
-            return self.prompt_overlay.ime_cursor_area(bounds, font);
+            return self.prompt_overlay.ime_cursor_area(bounds, &eff_ui);
         }
         if self.is_command_palette_open {
             if let Some(palette) = &self.command_palette {
-                return palette.ime_cursor_area(regions.command_palette, font);
+                return palette.ime_cursor_area(regions.command_palette, &eff_ui);
             }
         }
         match self.focused_region {
@@ -272,9 +280,14 @@ impl WorkbenchView {
                 if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
             {
                 let content_rect = Self::panel_content_rect(regions.panel);
-                self.terminal_panel.ime_cursor_area(content_rect, font)
+                self.terminal_panel
+                    .ime_cursor_area(content_rect, &eff_terminal)
             }
-            FocusedRegion::Editor => self.editor_area.ime_cursor_area(regions.editor_area, font),
+            FocusedRegion::Editor => {
+                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                self.editor_area
+                    .ime_cursor_area(eff_editor_rect, &eff_editor)
+            }
             _ => None,
         }
     }
@@ -629,17 +642,15 @@ impl WorkbenchView {
 
     pub fn effective_font_metrics(&self, base: &FontMetrics) -> FontMetrics {
         let factor = self.layout.zoom_factor();
-        if (factor - 1.0).abs() < 1e-4 {
-            return base.clone();
-        }
-        FontMetrics {
-            font_family: base.font_family.clone(),
-            font_size: (base.font_size * factor).max(6.0),
-            line_height: (base.line_height * factor).max(8.0),
-            char_width: (base.char_width * factor).max(4.0),
-            ascent: (base.ascent * factor).max(5.0),
-            descent: (base.descent * factor).max(1.0),
-        }
+        base.scaled(factor)
+    }
+
+    pub fn effective_ui_font_metrics(&self, fallback: &FontMetrics) -> FontMetrics {
+        self.effective_font_metrics(self.ui_font_metrics.as_ref().unwrap_or(fallback))
+    }
+
+    pub fn effective_terminal_font_metrics(&self, fallback: &FontMetrics) -> FontMetrics {
+        self.effective_font_metrics(self.terminal_font_metrics.as_ref().unwrap_or(fallback))
     }
 
     fn compute_sashes(&self, regions: &WorkbenchRegions) -> Vec<(WorkbenchSash, Rect)> {
@@ -1703,7 +1714,8 @@ impl WorkbenchView {
                 view
             });
             let active_sb = merged_view.as_ref().unwrap_or(&self.status_bar);
-            let item_rects = active_sb.item_rects(regions.status_bar, font);
+            let eff_ui_font = self.effective_ui_font_metrics(font);
+            let item_rects = active_sb.item_rects(regions.status_bar, &eff_ui_font);
             for (item, rect) in item_rects {
                 let role = if item.command.is_some() {
                     AccessibleRole::Button
@@ -1863,8 +1875,10 @@ impl View for WorkbenchView {
         if !bounds.is_finite_positive() || !font.is_finite() {
             return;
         }
-        let eff_font = self.effective_font_metrics(font);
-        let font = &eff_font;
+        let eff_editor_font = self.effective_font_metrics(font);
+        let eff_ui_font = self.effective_ui_font_metrics(font);
+        let eff_terminal_font = self.effective_terminal_font_metrics(font);
+        let ui_font = &eff_ui_font;
         let regions = self.compute_regions(bounds);
 
         // 1. Overall base background
@@ -1872,33 +1886,40 @@ impl View for WorkbenchView {
 
         // 1b. Title bar
         if self.layout.title_bar_visible {
-            self.title_bar.render_bar(regions.title_bar, theme, font, scene);
+            self.title_bar
+                .render_bar(regions.title_bar, theme, ui_font, scene);
         }
 
         // 2. Activity bar
         if self.layout.activity_bar_visible {
-            self.activity_bar.render(regions.activity_bar, theme, font, scene);
+            self.activity_bar
+                .render(regions.activity_bar, theme, ui_font, scene);
         }
 
         // 3. Primary sidebar (Explorer / SCM / Debug / Search / Extensions)
         if self.layout.sidebar_visible {
             let view_id = self.layout.active_sidebar_view.as_str();
             if view_id == "scm" || view_id == "workbench.view.scm" {
-                self.scm_view.render(regions.sidebar, theme, font, scene);
+                self.scm_view.render(regions.sidebar, theme, ui_font, scene);
             } else if view_id == "debug" || view_id == "workbench.view.debug" {
-                self.debug_sidebar.render(regions.sidebar, theme, font, scene);
+                self.debug_sidebar
+                    .render(regions.sidebar, theme, ui_font, scene);
             } else if view_id == "search" || view_id == "workbench.view.search" {
-                self.search_view.render(regions.sidebar, theme, font, scene);
+                self.search_view
+                    .render(regions.sidebar, theme, ui_font, scene);
             } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
-                self.extensions_view.render(regions.sidebar, theme, font, scene);
+                self.extensions_view
+                    .render(regions.sidebar, theme, ui_font, scene);
             } else if view_id == "testing" || view_id == "workbench.view.testing" {
-                self.testing_view.render(regions.sidebar, theme, font, scene);
+                self.testing_view
+                    .render(regions.sidebar, theme, ui_font, scene);
             } else if view_id == "hierarchy" || view_id == "workbench.view.hierarchy" {
-                self.hierarchy_view.render(regions.sidebar, theme, font, scene);
+                self.hierarchy_view
+                    .render(regions.sidebar, theme, ui_font, scene);
             } else if let Some(wv_ed) = self.sidebar_webview_editors.get(view_id) {
-                wv_ed.render(regions.sidebar, theme, font, scene);
+                wv_ed.render(regions.sidebar, theme, ui_font, scene);
             } else {
-                self.explorer.render(regions.sidebar, theme, font, scene);
+                self.explorer.render(regions.sidebar, theme, ui_font, scene);
             }
         }
 
@@ -1910,8 +1931,9 @@ impl View for WorkbenchView {
                     .with_background(theme.panel_bg)
                     .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
             );
-            let manage_w = (font.text_width("Manage") + 16.0).max(66.0);
-            let trust_w = (font.text_width("Trust") + 16.0).max(58.0);
+            let btn_font_size = ui_font.font_size * 0.82;
+            let manage_w = (ui_font.text_width_sized("Manage", btn_font_size) + 16.0).max(66.0);
+            let trust_w = (ui_font.text_width_sized("Trust", btn_font_size) + 16.0).max(58.0);
             let manage_rect = Rect::from_xywh(
                 banner_rect.max_x() - manage_w - 8.0,
                 banner_rect.min_y() + 4.0,
@@ -1925,44 +1947,59 @@ impl View for WorkbenchView {
                 20.0,
             );
             let text_w = (trust_rect.min_x() - banner_rect.min_x() - 18.0).max(20.0);
-            scene.push_finite_text(GlyphRun::new(
-                "Restricted Mode is intended for safe code browsing.".to_string(),
-                Point::new(banner_rect.min_x() + 10.0, banner_rect.min_y() + 5.0),
-                Rect::from_xywh(banner_rect.min_x() + 10.0, banner_rect.min_y() + 5.0, text_w, font.line_height),
-                theme.editor_warning_foreground,
-                font.font_size * 0.86,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "Restricted Mode is intended for safe code browsing.".to_string(),
+                    Point::new(banner_rect.min_x() + 10.0, banner_rect.min_y() + 5.0),
+                    Rect::from_xywh(
+                        banner_rect.min_x() + 10.0,
+                        banner_rect.min_y() + 5.0,
+                        text_w,
+                        ui_font.line_height,
+                    ),
+                    theme.editor_warning_foreground,
+                    ui_font.font_size * 0.86,
+                )
+                .with_font_metrics(ui_font),
+            );
             scene.push_finite_quad(
                 Quad::new(trust_rect)
                     .with_background(theme.command_palette_selected_bg)
                     .with_corner_radius(2.0),
             );
-            scene.push_finite_text(GlyphRun::new(
-                "Trust".to_string(),
-                Point::new(trust_rect.min_x() + 8.0, trust_rect.min_y() + 2.0),
-                trust_rect,
-                theme.activity_bar_fg,
-                font.font_size * 0.82,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "Trust".to_string(),
+                    Point::new(trust_rect.min_x() + 8.0, trust_rect.min_y() + 2.0),
+                    trust_rect,
+                    theme.activity_bar_fg,
+                    btn_font_size,
+                )
+                .with_font_metrics(ui_font),
+            );
             scene.push_finite_quad(
                 Quad::new(manage_rect)
                     .with_background(theme.editor_background)
                     .with_border(theme.panel_border, 1.0)
                     .with_corner_radius(2.0),
             );
-            scene.push_finite_text(GlyphRun::new(
-                "Manage".to_string(),
-                Point::new(manage_rect.min_x() + 8.0, manage_rect.min_y() + 2.0),
-                manage_rect,
-                theme.editor_foreground,
-                font.font_size * 0.82,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "Manage".to_string(),
+                    Point::new(manage_rect.min_x() + 8.0, manage_rect.min_y() + 2.0),
+                    manage_rect,
+                    theme.editor_foreground,
+                    btn_font_size,
+                )
+                .with_font_metrics(ui_font),
+            );
             *self.trust_banner_rects.write() = Some((trust_rect, manage_rect));
         } else {
             *self.trust_banner_rects.write() = None;
         }
 
-        self.editor_area.render(eff_editor_rect, theme, font, scene);
+        self.editor_area
+            .render_with_fonts(eff_editor_rect, theme, ui_font, &eff_editor_font, scene);
 
         if self.pending_settings_open.load(Ordering::SeqCst)
             && !self.editor_area.settings_views.contains_key("rustcode://settings")
@@ -1976,16 +2013,19 @@ impl View for WorkbenchView {
             );
             if tab_rect.is_finite_positive() {
                 scene.push_quad(Quad::new(tab_rect).with_background(theme.tab_active_bg));
-                scene.push_text(GlyphRun::new(
-                    "Settings".to_string(),
-                    Point::new(
-                        tab_rect.min_x() + 10.0,
-                        tab_rect.min_y() + (tab_bar_h - font.line_height) / 2.0,
-                    ),
-                    tab_rect,
-                    theme.tab_active_fg,
-                    font.font_size,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        "Settings".to_string(),
+                        Point::new(
+                            tab_rect.min_x() + 10.0,
+                            tab_rect.min_y() + (tab_bar_h - ui_font.line_height) / 2.0,
+                        ),
+                        tab_rect,
+                        theme.tab_active_fg,
+                        ui_font.font_size,
+                    )
+                    .with_font_metrics(ui_font),
+                );
             }
             let content_rect = Rect::from_xywh(
                 eff_editor_rect.min_x(),
@@ -1999,13 +2039,13 @@ impl View for WorkbenchView {
                 if let Some(cfg) = &self.cached_config {
                     settings_view.set_config(cfg.clone());
                 }
-                settings_view.render(content_rect, theme, font, scene);
+                settings_view.render(content_rect, theme, ui_font, scene);
             }
         }
 
         if self.debug_toolbar.is_visible {
             let tb_bounds = self.debug_toolbar.toolbar_bounds(eff_editor_rect);
-            self.debug_toolbar.render(tb_bounds, theme, font, scene);
+            self.debug_toolbar.render(tb_bounds, theme, ui_font, scene);
         }
 
         // 5. Panel (terminal / problems / debug_console / output)
@@ -2028,9 +2068,10 @@ impl View for WorkbenchView {
                 ("terminal", "TERMINAL".to_string()),
             ];
 
+            let tab_font_size = ui_font.font_size * 0.85;
             for (tab_id, label) in tabs {
                 let is_active = self.layout.active_panel_tab == tab_id;
-                let text_w = font.text_width(&label);
+                let text_w = measure_label_width(&label, ui_font, tab_font_size);
                 let tab_w = text_w + 16.0;
                 let tab_rect = Rect::from_xywh(cur_x, regions.panel.min_y(), tab_w, tab_h);
                 tab_bounds.push((tab_id.to_string(), tab_rect));
@@ -2049,13 +2090,18 @@ impl View for WorkbenchView {
                     theme.tab_inactive_fg
                 };
 
-                scene.push_text(GlyphRun::new(
-                    label,
+                push_label_glyph_runs(
+                    scene,
+                    &label,
                     Point::new(cur_x + 8.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(cur_x + 8.0, regions.panel.min_y() + 5.0, text_w, font.line_height),
+                    Rect::from_xywh(cur_x + 8.0, regions.panel.min_y() + 5.0, text_w, ui_font.line_height),
+                    ui_font,
+                    tab_font_size,
                     text_color,
-                    font.font_size * 0.85,
-                ));
+                    false,
+                    false,
+                    false,
+                );
 
                 cur_x += tab_w + 4.0;
             }
@@ -2063,13 +2109,16 @@ impl View for WorkbenchView {
             // Close button on right edge
             let close_rect = Rect::from_xywh(regions.panel.max_x() - 28.0, regions.panel.min_y(), 24.0, tab_h);
             tab_bounds.push(("close".to_string(), close_rect));
-            scene.push_text(GlyphRun::new(
-                "✕".to_string(),
-                Point::new(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0),
-                Rect::from_xywh(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0, 16.0, font.line_height),
-                theme.sidebar_header_fg,
-                font.font_size * 0.85,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    "✕".to_string(),
+                    Point::new(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0),
+                    Rect::from_xywh(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0, 16.0, ui_font.line_height),
+                    theme.sidebar_header_fg,
+                    tab_font_size,
+                )
+                .with_font_metrics(ui_font),
+            );
 
             *self.panel_tab_bounds.write() = tab_bounds;
 
@@ -2077,10 +2126,16 @@ impl View for WorkbenchView {
             let content_rect = Self::panel_content_rect(regions.panel);
 
             match self.layout.active_panel_tab.as_str() {
-                "problems" => self.problems_panel.render(content_rect, theme, font, scene),
-                "debug_console" => self.debug_console.render(content_rect, theme, font, scene),
-                "terminal" => self.terminal_panel.render(content_rect, theme, font, scene),
-                "output" => self.output_panel.render(content_rect, theme, font, scene),
+                "problems" => self.problems_panel.render(content_rect, theme, ui_font, scene),
+                "debug_console" => self.debug_console.render(content_rect, theme, ui_font, scene),
+                "terminal" => self.terminal_panel.render_with_fonts(
+                    content_rect,
+                    theme,
+                    ui_font,
+                    &eff_terminal_font,
+                    scene,
+                ),
+                "output" => self.output_panel.render(content_rect, theme, ui_font, scene),
                 _ => {
                     scene.push_finite_quad(
                         Quad::new(content_rect).with_background(theme.panel_bg),
@@ -2092,9 +2147,9 @@ impl View for WorkbenchView {
         // 6. Status bar
         if self.layout.status_bar_visible {
             if let Some(merged) = self.merged_status_bar() {
-                StatusBarView::new(merged).render(regions.status_bar, theme, font, scene);
+                StatusBarView::new(merged).render(regions.status_bar, theme, ui_font, scene);
             } else {
-                self.status_bar.render(regions.status_bar, theme, font, scene);
+                self.status_bar.render(regions.status_bar, theme, ui_font, scene);
             }
         }
 
@@ -2109,39 +2164,51 @@ impl View for WorkbenchView {
             let (tab_outline, tab_hierarchy, close_rect, content_rect) =
                 Self::secondary_sidebar_rects(sr);
             let is_hier = self.layout.active_secondary_sidebar_view == "hierarchy";
-            scene.push_finite_text(GlyphRun::new(
-                "OUTLINE".to_string(),
-                Point::new(tab_outline.min_x() + 2.0, tab_outline.min_y() + 5.0),
-                tab_outline,
-                if !is_hier { theme.tab_active_fg } else { theme.tab_inactive_fg },
-                font.font_size * 0.85,
-            ));
-            scene.push_finite_text(GlyphRun::new(
-                "HIERARCHY".to_string(),
-                Point::new(tab_hierarchy.min_x() + 2.0, tab_hierarchy.min_y() + 5.0),
-                tab_hierarchy,
-                if is_hier { theme.tab_active_fg } else { theme.tab_inactive_fg },
-                font.font_size * 0.85,
-            ));
-            scene.push_finite_text(GlyphRun::new(
-                "x".to_string(),
-                Point::new(close_rect.min_x() + 6.0, close_rect.min_y() + 5.0),
-                close_rect,
-                theme.sidebar_header_fg,
-                font.font_size * 0.85,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "OUTLINE".to_string(),
+                    Point::new(tab_outline.min_x() + 2.0, tab_outline.min_y() + 5.0),
+                    tab_outline,
+                    if !is_hier { theme.tab_active_fg } else { theme.tab_inactive_fg },
+                    ui_font.font_size * 0.85,
+                )
+                .with_font_metrics(ui_font),
+            );
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "HIERARCHY".to_string(),
+                    Point::new(tab_hierarchy.min_x() + 2.0, tab_hierarchy.min_y() + 5.0),
+                    tab_hierarchy,
+                    if is_hier { theme.tab_active_fg } else { theme.tab_inactive_fg },
+                    ui_font.font_size * 0.85,
+                )
+                .with_font_metrics(ui_font),
+            );
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "x".to_string(),
+                    Point::new(close_rect.min_x() + 6.0, close_rect.min_y() + 5.0),
+                    close_rect,
+                    theme.sidebar_header_fg,
+                    ui_font.font_size * 0.85,
+                )
+                .with_font_metrics(ui_font),
+            );
             if is_hier {
-                self.hierarchy_view.render(content_rect, theme, font, scene);
+                self.hierarchy_view.render(content_rect, theme, ui_font, scene);
             } else {
                 let symbols = self.secondary_sidebar_outline_items();
                 if symbols.is_empty() {
-                    scene.push_finite_text(GlyphRun::new(
-                        "No symbols in active editor".to_string(),
-                        Point::new(content_rect.min_x() + 10.0, content_rect.min_y() + 10.0),
-                        content_rect,
-                        theme.breadcrumb_fg,
-                        font.font_size * 0.9,
-                    ));
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            "No symbols in active editor".to_string(),
+                            Point::new(content_rect.min_x() + 10.0, content_rect.min_y() + 10.0),
+                            content_rect,
+                            theme.breadcrumb_fg,
+                            ui_font.font_size * 0.9,
+                        )
+                        .with_font_metrics(ui_font),
+                    );
                 } else {
                     for (idx, (sym_name, sym_line)) in symbols.iter().enumerate() {
                         let ry = content_rect.min_y() + 4.0 + (idx as f32) * 22.0;
@@ -2149,13 +2216,16 @@ impl View for WorkbenchView {
                             break;
                         }
                         let row_rect = Rect::from_xywh(content_rect.min_x() + 4.0, ry, content_rect.width() - 8.0, 20.0);
-                        scene.push_finite_text(GlyphRun::new(
-                            format!("{} :{}", sym_name, sym_line + 1),
-                            Point::new(row_rect.min_x() + 6.0, ry + 3.0),
-                            row_rect,
-                            theme.sidebar_fg,
-                            font.font_size * 0.9,
-                        ));
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                format!("{} :{}", sym_name, sym_line + 1),
+                                Point::new(row_rect.min_x() + 6.0, ry + 3.0),
+                                row_rect,
+                                theme.sidebar_fg,
+                                ui_font.font_size * 0.9,
+                            )
+                            .with_font_metrics(ui_font),
+                        );
                     }
                 }
             }
@@ -2192,31 +2262,31 @@ impl View for WorkbenchView {
             if let Some(palette) = &self.command_palette {
                 // Dim backdrop
                 scene.push_quad(Quad::new(bounds).with_background(Rgba::new(0.0, 0.0, 0.0, 0.35)));
-                palette.render(regions.command_palette, theme, font, scene);
+                palette.render(regions.command_palette, theme, ui_font, scene);
             }
         }
 
         // 8. Notifications overlay (toasts & modal dialogs)
-        self.notifications.render(bounds, theme, font, scene);
+        self.notifications.render(bounds, theme, ui_font, scene);
 
         // 9. Interactive prompt overlay (showQuickPick / showInputBox)
         if self.prompt_overlay.is_open() {
-            self.prompt_overlay.render(bounds, theme, font, scene);
+            self.prompt_overlay.render(bounds, theme, ui_font, scene);
         }
 
         // 10. Multi-file Refactoring Preview overlay
         if self.refactor_preview.is_visible {
             scene.push_quad(Quad::new(bounds).with_background(Rgba::new(0.0, 0.0, 0.0, 0.35)));
-            self.refactor_preview.render(bounds, theme, font, scene);
+            self.refactor_preview.render(bounds, theme, ui_font, scene);
         }
 
         // 11. Custom TitleBar dropdown menu & Workbench Context Menu overlays (top z-order)
         if self.layout.title_bar_visible {
             self.title_bar
-                .render_dropdown(regions.title_bar, bounds, theme, font, scene);
+                .render_dropdown(regions.title_bar, bounds, theme, ui_font, scene);
         }
         if self.context_menu.is_open {
-            self.context_menu.render(bounds, theme, font, scene);
+            self.context_menu.render(bounds, theme, ui_font, scene);
         }
     }
 
@@ -3058,6 +3128,7 @@ impl View for WorkbenchView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustcode_platform::render::codicon;
     use crate::quickinput::{CommandPalette, PaletteItem};
 
     #[test]
@@ -3746,6 +3817,7 @@ mod tests {
             char_width: f32::MAX,
             ascent: f32::MAX,
             descent: 0.0,
+            ..FontMetrics::default_monospace()
         };
         assert!(!max_font.is_finite());
 
@@ -4167,7 +4239,9 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
         let mut scene = Scene::new();
         wb.render(bounds, &theme, &font, &mut scene);
-        assert!(scene.contains_text("$(git-branch) feature/ui-wire*"));
+        let branch_icon = codicon("git-branch").unwrap().to_string();
+        assert!(scene.contains_text(&branch_icon));
+        assert!(scene.contains_text("feature/ui-wire*"));
 
         wb.scm_view.stage_all().unwrap();
         wb.scm_view.commit_with_message("update lib").unwrap();

@@ -188,18 +188,22 @@ impl View for ActivityBarView {
             let text_x = bounds.min_x() + (bounds.width() - text_w) / 2.0;
             let text_y = slot_y + (slot_h - font.line_height) / 2.0;
 
-            scene.push_text(GlyphRun::new(
-                icon_str.to_string(),
-                Point::new(text_x, text_y),
-                Rect::from_xywh(text_x, text_y, text_w, font.line_height),
-                text_color,
-                font.font_size,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    icon_str.to_string(),
+                    Point::new(text_x, text_y),
+                    Rect::from_xywh(text_x, text_y, text_w, font.line_height),
+                    text_color,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
 
             // Badge indicator if present
             if let Some(badge) = item.badge {
                 let badge_str = badge.to_string();
-                let b_w = (font.text_width(&badge_str) + 8.0).max(16.0);
+                let badge_size = font.font_size * 0.8;
+                let b_w = (font.text_width_sized(&badge_str, badge_size) + 8.0).max(16.0);
                 let b_h = 14.0;
                 let b_x = bounds.max_x() - b_w - 4.0;
                 let b_y = slot_y + 4.0;
@@ -210,13 +214,16 @@ impl View for ActivityBarView {
                         .with_corner_radius(4.0),
                 );
 
-                scene.push_text(GlyphRun::new(
-                    badge_str,
-                    Point::new(b_x + 4.0, b_y),
-                    Rect::from_xywh(b_x + 4.0, b_y, b_w - 8.0, b_h),
-                    theme.activity_bar_badge_fg,
-                    font.font_size * 0.8,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        badge_str,
+                        Point::new(b_x + 4.0, b_y),
+                        Rect::from_xywh(b_x + 4.0, b_y, b_w - 8.0, b_h),
+                        theme.activity_bar_badge_fg,
+                        badge_size,
+                    )
+                    .with_font_metrics(font),
+                );
             }
         }
     }

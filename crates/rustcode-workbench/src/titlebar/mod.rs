@@ -323,13 +323,16 @@ impl TitleBarView {
             if is_active {
                 scene.push_finite_quad(Quad::new(*rect).with_background(theme.list_hover_bg));
             }
-            scene.push_finite_text(GlyphRun::new(
-                self.localized_menu_label(menu),
-                Point::new(rect.min_x() + 7.0, text_y),
-                *rect,
-                theme.sidebar_fg,
-                font.font_size,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    self.localized_menu_label(menu),
+                    Point::new(rect.min_x() + 7.0, text_y),
+                    *rect,
+                    theme.sidebar_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         // Centered window title in remaining gap
@@ -339,13 +342,16 @@ impl TitleBarView {
             let title_w = font.text_width(&self.title);
             let title_x = (gap_left + (gap_right - gap_left - title_w) * 0.5).max(gap_left);
             let title_rect = Rect::from_xywh(gap_left, layout.bar_rect.min_y(), gap_right - gap_left, layout.bar_rect.height());
-            scene.push_finite_text(GlyphRun::new(
-                self.title.clone(),
-                Point::new(title_x, text_y),
-                title_rect,
-                theme.breadcrumb_fg,
-                font.font_size,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    self.title.clone(),
+                    Point::new(title_x, text_y),
+                    title_rect,
+                    theme.breadcrumb_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         for (btn_rect, label, fg) in [
@@ -361,13 +367,16 @@ impl TitleBarView {
             }
             let lw = font.text_width(label);
             let lx = btn_rect.min_x() + ((btn_rect.width() - lw) * 0.5).max(2.0);
-            scene.push_finite_text(GlyphRun::new(
-                label.to_string(),
-                Point::new(lx, text_y),
-                btn_rect,
-                fg,
-                font.font_size,
-            ));
+            scene.push_finite_text(
+                GlyphRun::new(
+                    label.to_string(),
+                    Point::new(lx, text_y),
+                    btn_rect,
+                    fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
         }
     }
 
@@ -419,22 +428,28 @@ impl TitleBarView {
                 );
             }
             let text_y = ry + ((Self::DROPDOWN_ROW_H - font.line_height) * 0.5).max(0.0);
-            scene.push_finite_text(GlyphRun::new(
-                item.label.clone(),
-                Point::new(row_rect.min_x() + 10.0, text_y),
-                row_rect,
-                theme.command_palette_fg,
-                font.font_size,
-            ));
-            if !item.shortcut.is_empty() {
-                let sw = font.text_width(&item.shortcut);
-                scene.push_finite_text(GlyphRun::new(
-                    item.shortcut.clone(),
-                    Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
+            scene.push_finite_text(
+                GlyphRun::new(
+                    item.label.clone(),
+                    Point::new(row_rect.min_x() + 10.0, text_y),
                     row_rect,
-                    theme.breadcrumb_fg,
-                    font.font_size * 0.9,
-                ));
+                    theme.command_palette_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
+            if !item.shortcut.is_empty() {
+                let sw = font.text_width_sized(&item.shortcut, font.font_size * 0.9);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        item.shortcut.clone(),
+                        Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
+                        row_rect,
+                        theme.breadcrumb_fg,
+                        font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
             }
             ry += Self::DROPDOWN_ROW_H;
         }

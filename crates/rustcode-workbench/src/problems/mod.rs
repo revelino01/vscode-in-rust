@@ -229,13 +229,14 @@ impl View for ProblemsPanel {
                 Rect::from_xywh(bounds.min_x() + 10.0, bounds.min_y() + 4.0, 300.0, font.line_height),
                 theme.sidebar_header_fg,
                 font.font_size * 0.85,
-            ),
+            )
+            .with_font_metrics(font),
         );
 
         // Filter notice if filter applied
         if !self.filter.is_empty() {
             let filter_str = format!("Filter: \"{}\"", self.filter);
-            let filter_w = font.text_width(&filter_str);
+            let filter_w = font.text_width_sized(&filter_str, font.font_size * 0.85);
             scene.push_finite_text(
                 GlyphRun::new(
                     filter_str,
@@ -248,7 +249,8 @@ impl View for ProblemsPanel {
                     ),
                     theme.editor_info_foreground,
                     font.font_size * 0.85,
-                ),
+                )
+                .with_font_metrics(font),
             );
         }
 
@@ -294,7 +296,8 @@ impl View for ProblemsPanel {
                     Rect::from_xywh(bounds.min_x() + 16.0, content_top + 8.0, 400.0, font.line_height),
                     theme.editor_line_number,
                     font.font_size * 0.9,
-                ),
+                )
+                .with_font_metrics(font),
             );
         } else {
             for (uri, diags) in filtered {
@@ -314,8 +317,8 @@ impl View for ProblemsPanel {
                     let file_label = format!("{}{}", arrow, uri);
                     let badge = format!(" ({})", diags.len());
 
-                    let file_w = font.text_width(&file_label);
-                    let badge_w = font.text_width(&badge);
+                    let file_w = font.text_width_sized(&file_label, font.font_size * 0.9);
+                    let badge_w = font.text_width_sized(&badge, font.font_size * 0.85);
 
                     scene.push_finite_text(
                         GlyphRun::new(
@@ -325,7 +328,8 @@ impl View for ProblemsPanel {
                             theme.editor_foreground,
                             font.font_size * 0.9,
                         )
-                        .with_style(true, false, false),
+                        .with_style(true, false, false)
+                        .with_font_metrics(font),
                     );
 
                     scene.push_finite_text(
@@ -335,7 +339,8 @@ impl View for ProblemsPanel {
                             Rect::from_xywh(bounds.min_x() + 8.0 + file_w, cur_y + 3.0, badge_w, font.line_height),
                             theme.editor_line_number,
                             font.font_size * 0.85,
-                        ),
+                        )
+                        .with_font_metrics(font),
                     );
                 }
 
@@ -374,10 +379,10 @@ impl View for ProblemsPanel {
                             let pos_str = format!("[{}:{}] ", diag.range.start.line + 1, diag.range.start.column + 1);
                             let source_str = diag.formatted_header();
 
-                            let sev_w = font.text_width(sev_str);
-                            let pos_w = font.text_width(&pos_str);
-                            let msg_w = font.text_width(&diag.message);
-                            let src_w = font.text_width(&source_str);
+                            let sev_w = font.text_width_sized(sev_str, font.font_size * 0.85);
+                            let pos_w = font.text_width_sized(&pos_str, font.font_size * 0.85);
+                            let msg_w = font.text_width_sized(&diag.message, font.font_size * 0.85);
+                            let src_w = font.text_width_sized(&source_str, font.font_size * 0.8);
 
                             let mut item_x = bounds.min_x() + 24.0;
 
@@ -390,7 +395,8 @@ impl View for ProblemsPanel {
                                     sev_color,
                                     font.font_size * 0.85,
                                 )
-                                .with_style(true, false, false),
+                                .with_style(true, false, false)
+                                .with_font_metrics(font),
                             );
                             item_x += sev_w;
 
@@ -402,7 +408,8 @@ impl View for ProblemsPanel {
                                     Rect::from_xywh(item_x, cur_y + 3.0, pos_w, font.line_height),
                                     theme.editor_line_number,
                                     font.font_size * 0.85,
-                                ),
+                                )
+                                .with_font_metrics(font),
                             );
                             item_x += pos_w;
 
@@ -419,7 +426,8 @@ impl View for ProblemsPanel {
                                     Rect::from_xywh(item_x, cur_y + 3.0, msg_w, font.line_height),
                                     msg_color,
                                     font.font_size * 0.85,
-                                ),
+                                )
+                                .with_font_metrics(font),
                             );
                             item_x += msg_w + 8.0;
 
@@ -431,7 +439,8 @@ impl View for ProblemsPanel {
                                     Rect::from_xywh(item_x, cur_y + 3.0, src_w, font.line_height),
                                     theme.editor_line_number,
                                     font.font_size * 0.8,
-                                ),
+                                )
+                                .with_font_metrics(font),
                             );
                         }
 

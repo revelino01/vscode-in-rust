@@ -921,12 +921,188 @@ fn fs_main(in: GlyphOut) -> @location(0) vec4<f32> {
 #[cfg(feature = "desktop")]
 mod desktop_impl {
     use super::*;
-    use cosmic_text::{
-        Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style, SwashCache, SwashContent,
-        Weight,
+    use crate::render::codicons::{CODICON_FONT_BYTES, SETI_FONT_BYTES};
+    use crate::render::font::{
+        default_monospace_font_family, default_ui_font_family, parse_css_font_features,
+        parse_font_family_list, FontLigatures, FontMetrics, SharedTextMeasurer, TextMeasureSpec,
+        TextMeasurer,
     };
+    use cosmic_text::{
+        Attrs, Buffer, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style,
+        SwashCache, SwashContent, Weight, Wrap,
+    };
+    use parking_lot::Mutex;
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
+    use std::sync::OnceLock;
+    use unicode_segmentation::UnicodeSegmentation;
     use wgpu::util::DeviceExt;
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    enum ResolvedFamily {
+        Named(String),
+        Monospace,
+        SansSerif,
+        Serif,
+        Cursive,
+        Fantasy,
+    }
+
+    impl ResolvedFamily {
+        fn as_cosmic(&self) -> Family<'_> {
+            match self {
+                Self::Named(n) => Family::Name(n.as_str()),
+                Self::Monospace => Family::Monospace,
+                Self::SansSerif => Family::SansSerif,
+                Self::Serif => Family::Serif,
+                Self::Cursive => Family::Cursive,
+                Self::Fantasy => Family::Fantasy,
+            }
+        }
+    }
+
+    fn find_installed_family(
+        db: &cosmic_text::fontdb::Database,
+        candidate: &str,
+    ) -> Option<String> {
+        for face in db.faces() {
+            for (fam, _) in &face.families {
+                if fam.eq_ignore_ascii_case(candidate) {
+                    return Some(fam.clone());
+                }
+            }
+        }
+        None
+    }
+
+    fn resolve_family_spec(
+        db: &cosmic_text::fontdb::Database,
+        cache: &mut HashMap<String, ResolvedFamily>,
+        raw_spec: &str,
+    ) -> ResolvedFamily {
+        if let Some(hit) = cache.get(raw_spec) {
+            return hit.clone();
+        }
+        let resolved = resolve_family_spec_uncached(db, raw_spec);
+        if cache.len() >= 256 {
+            cache.clear();
+        }
+        cache.insert(raw_spec.to_string(), resolved.clone());
+        resolved
+    }
+
+    fn resolve_family_spec_uncached(
+        db: &cosmic_text::fontdb::Database,
+        raw_spec: &str,
+    ) -> ResolvedFamily {
+        let candidates = parse_font_family_list(raw_spec);
+        for candidate in candidates {
+            let lower = candidate.to_ascii_lowercase();
+            match lower.as_str() {
+                "monospace" => return ResolvedFamily::Monospace,
+                "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" => {
+                    return ResolvedFamily::SansSerif;
+                }
+                "serif" => return ResolvedFamily::Serif,
+                "cursive" => return ResolvedFamily::Cursive,
+                "fantasy" => return ResolvedFamily::Fantasy,
+                _ => {
+                    if let Some(exact) = find_installed_family(db, &candidate) {
+                        return ResolvedFamily::Named(exact);
+                    }
+                }
+            }
+        }
+        ResolvedFamily::Monospace
+    }
+
+    /// Construct a `cosmic_text::FontSystem` with bundled Codicon & Seti fonts loaded and
+    /// platform-default UI/monospace fallbacks configured identically for shaping and measuring.
+    pub fn create_configured_font_system() -> FontSystem {
+        let mut font_system = FontSystem::new();
+        font_system.db_mut().load_font_data(CODICON_FONT_BYTES.to_vec());
+        font_system.db_mut().load_font_data(SETI_FONT_BYTES.to_vec());
+
+        let ui_candidates = parse_font_family_list(default_ui_font_family());
+        for candidate in ui_candidates {
+            if let Some(found) = find_installed_family(font_system.db(), &candidate) {
+                font_system.db_mut().set_sans_serif_family(found);
+                break;
+            }
+        }
+        let mono_candidates = parse_font_family_list(default_monospace_font_family());
+        for candidate in mono_candidates {
+            if let Some(found) = find_installed_family(font_system.db(), &candidate) {
+                font_system.db_mut().set_monospace_family(found);
+                break;
+            }
+        }
+        font_system
+    }
+
+    fn build_font_features(ligatures: &FontLigatures) -> FontFeatures {
+        let mut features = FontFeatures::new();
+        match ligatures {
+            FontLigatures::Disabled => {
+                features.disable(FeatureTag::STANDARD_LIGATURES);
+                features.disable(FeatureTag::CONTEXTUAL_LIGATURES);
+                features.disable(FeatureTag::CONTEXTUAL_ALTERNATES);
+            }
+            FontLigatures::Enabled => {
+                features.enable(FeatureTag::STANDARD_LIGATURES);
+                features.enable(FeatureTag::CONTEXTUAL_LIGATURES);
+                features.enable(FeatureTag::CONTEXTUAL_ALTERNATES);
+            }
+            FontLigatures::Custom(spec) => {
+                for (tag, val) in parse_css_font_features(spec) {
+                    features.set(FeatureTag::new(&tag), val);
+                }
+            }
+        }
+        features
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn shape_text_into_buffer(
+        font_system: &mut FontSystem,
+        buffer: &mut Buffer,
+        family_cache: &mut HashMap<String, ResolvedFamily>,
+        text: &str,
+        font_family: &str,
+        font_size: f32,
+        line_height: f32,
+        font_weight: u16,
+        letter_spacing: f32,
+        ligatures: &FontLigatures,
+        bold: bool,
+        italic: bool,
+        tab_size: usize,
+    ) {
+        let safe_size = font_size.max(1.0);
+        let safe_lh = line_height.max(1.0);
+        let resolved_family = resolve_family_spec(font_system.db(), family_cache, font_family);
+        let weight_num = if bold {
+            font_weight.clamp(700, 1000)
+        } else {
+            font_weight.clamp(100, 1000)
+        };
+        let style = if italic { Style::Italic } else { Style::Normal };
+        let features = build_font_features(ligatures);
+        let mut attrs = Attrs::new()
+            .family(resolved_family.as_cosmic())
+            .weight(Weight(weight_num))
+            .style(style)
+            .font_features(features);
+        if letter_spacing.is_finite() && letter_spacing != 0.0 {
+            attrs = attrs.letter_spacing(letter_spacing / safe_size);
+        }
+
+        buffer.set_tab_width(font_system, tab_size.clamp(1, 64) as u16);
+        buffer.set_metrics(font_system, Metrics::new(safe_size, safe_lh));
+        buffer.set_size(font_system, None, None);
+        buffer.set_wrap(font_system, Wrap::None);
+        buffer.set_text(font_system, text, &attrs, Shaping::Advanced);
+        buffer.shape_until_scroll(font_system, false);
+    }
 
     struct ThreadWaker(std::thread::Thread);
 
@@ -992,6 +1168,7 @@ mod desktop_impl {
         pub font_system: FontSystem,
         pub swash_cache: SwashCache,
         scratch_buffer: Buffer,
+        family_cache: HashMap<String, ResolvedFamily>,
     }
 
     impl Default for TextShaper {
@@ -1002,31 +1179,40 @@ mod desktop_impl {
 
     impl TextShaper {
         pub fn new() -> Self {
-            let mut font_system = FontSystem::new();
+            let mut font_system = create_configured_font_system();
             let swash_cache = SwashCache::new();
             let scratch_buffer = Buffer::new(&mut font_system, Metrics::new(14.0, 21.0));
             Self {
                 font_system,
                 swash_cache,
                 scratch_buffer,
+                family_cache: HashMap::new(),
             }
         }
 
         pub fn load_font_bytes(&mut self, data: Vec<u8>) {
             self.font_system.db_mut().load_font_data(data);
+            self.family_cache.clear();
         }
 
-        fn map_family(name: &str) -> Family<'_> {
-            let trimmed = name.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("monospace") {
-                Family::Monospace
-            } else if trimmed.eq_ignore_ascii_case("sans-serif") {
-                Family::SansSerif
-            } else if trimmed.eq_ignore_ascii_case("serif") {
-                Family::Serif
-            } else {
-                Family::Name(trimmed)
-            }
+        fn prepare_scratch_buffer_for_run(&mut self, run: &GlyphRun, capped_text: &str) {
+            let font_size = run.font_size;
+            let line_height = (font_size * 1.5).round().max(1.0);
+            shape_text_into_buffer(
+                &mut self.font_system,
+                &mut self.scratch_buffer,
+                &mut self.family_cache,
+                capped_text,
+                &run.font_family,
+                font_size,
+                line_height,
+                run.font_weight,
+                run.letter_spacing,
+                &run.font_ligatures,
+                run.bold,
+                run.italic,
+                4,
+            );
         }
 
         const MAX_SHAPED_RUN_CHARS: usize = 16_384;
@@ -1071,26 +1257,8 @@ mod desktop_impl {
                     baseline_y: 0.0,
                 };
             }
-            let font_size = run.font_size;
             let capped_text = Self::truncate_run_text(&run.text);
-            let line_height = (font_size * 1.5).round().max(1.0);
-            self.scratch_buffer
-                .set_metrics(&mut self.font_system, Metrics::new(font_size, line_height));
-            self.scratch_buffer.set_size(&mut self.font_system, None, None);
-
-            let attrs = Attrs::new()
-                .family(Self::map_family(&run.font_family))
-                .weight(if run.bold { Weight::BOLD } else { Weight::NORMAL })
-                .style(if run.italic { Style::Italic } else { Style::Normal });
-
-            self.scratch_buffer.set_text(
-                &mut self.font_system,
-                capped_text,
-                &attrs,
-                Shaping::Advanced,
-            );
-            self.scratch_buffer
-                .shape_until_scroll(&mut self.font_system, false);
+            self.prepare_scratch_buffer_for_run(run, capped_text);
 
             let mut glyphs = Vec::new();
             let mut total_advance_width = 0.0_f32;
@@ -1907,26 +2075,7 @@ mod desktop_impl {
 
                         let font_size = run.font_size;
                         let capped_text = TextShaper::truncate_run_text(&run.text);
-                        let line_height = (font_size * 1.5).round().max(1.0);
-                        self.shaper
-                            .scratch_buffer
-                            .set_metrics(&mut self.shaper.font_system, Metrics::new(font_size, line_height));
-                        self.shaper
-                            .scratch_buffer
-                            .set_size(&mut self.shaper.font_system, None, None);
-                        let attrs = Attrs::new()
-                            .family(TextShaper::map_family(&run.font_family))
-                            .weight(if run.bold { Weight::BOLD } else { Weight::NORMAL })
-                            .style(if run.italic { Style::Italic } else { Style::Normal });
-                        self.shaper.scratch_buffer.set_text(
-                            &mut self.shaper.font_system,
-                            capped_text,
-                            &attrs,
-                            Shaping::Advanced,
-                        );
-                        self.shaper
-                            .scratch_buffer
-                            .shape_until_scroll(&mut self.shaper.font_system, false);
+                        self.shaper.prepare_scratch_buffer_for_run(run, capped_text);
 
                         let mut max_line_w = 0.0_f32;
                         let mut last_line_y = font_size * 0.8;
@@ -2236,10 +2385,366 @@ mod desktop_impl {
             self.resize_surface(width, height, scale_factor);
         }
     }
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct MeasureCacheKey {
+        text: String,
+        font_family: String,
+        font_size_bits: u32,
+        font_weight: u16,
+        letter_spacing_bits: u32,
+        ligatures: FontLigatures,
+        bold: bool,
+        italic: bool,
+        tab_size: u16,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CachedGlyphCluster {
+        byte_start: usize,
+        byte_end: usize,
+        x_start: f32,
+        x_end: f32,
+    }
+
+    #[derive(Clone, Debug)]
+    struct CachedShapedLine {
+        total_width: f32,
+        clusters: Vec<CachedGlyphCluster>,
+    }
+
+    struct CosmicMeasurerState {
+        font_system: FontSystem,
+        scratch_buffer: Buffer,
+        family_cache: HashMap<String, ResolvedFamily>,
+        line_cache: HashMap<MeasureCacheKey, CachedShapedLine>,
+    }
+
+    impl CosmicMeasurerState {
+        const MAX_CACHE_ENTRIES: usize = 4096;
+
+        fn new() -> Self {
+            let mut font_system = create_configured_font_system();
+            let scratch_buffer = Buffer::new(&mut font_system, Metrics::new(14.0, 21.0));
+            Self {
+                font_system,
+                scratch_buffer,
+                family_cache: HashMap::new(),
+                line_cache: HashMap::new(),
+            }
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn shape_cached(
+            &mut self,
+            text: &str,
+            font_family: &str,
+            font_size: f32,
+            line_height: f32,
+            font_weight: u16,
+            letter_spacing: f32,
+            ligatures: &FontLigatures,
+            bold: bool,
+            italic: bool,
+            tab_size: usize,
+        ) -> CachedShapedLine {
+            let capped = TextShaper::truncate_run_text(text);
+            let safe_size = font_size.max(1.0);
+            let key = MeasureCacheKey {
+                text: capped.to_string(),
+                font_family: font_family.to_string(),
+                font_size_bits: safe_size.to_bits(),
+                font_weight,
+                letter_spacing_bits: if letter_spacing.is_finite() {
+                    letter_spacing.to_bits()
+                } else {
+                    0.0_f32.to_bits()
+                },
+                ligatures: ligatures.clone(),
+                bold,
+                italic,
+                tab_size: tab_size.clamp(1, 64) as u16,
+            };
+            if let Some(hit) = self.line_cache.get(&key) {
+                return hit.clone();
+            }
+
+            let safe_lh = if line_height.is_finite() && line_height > 0.0 {
+                line_height
+            } else {
+                (safe_size * 1.5).round().max(1.0)
+            };
+            shape_text_into_buffer(
+                &mut self.font_system,
+                &mut self.scratch_buffer,
+                &mut self.family_cache,
+                capped,
+                font_family,
+                safe_size,
+                safe_lh,
+                font_weight,
+                letter_spacing,
+                ligatures,
+                bold,
+                italic,
+                tab_size,
+            );
+
+            let mut total_width = 0.0_f32;
+            let mut clusters: Vec<CachedGlyphCluster> = Vec::new();
+            let mut first_run = true;
+            for layout_run in self.scratch_buffer.layout_runs() {
+                total_width = total_width.max(layout_run.line_w);
+                if first_run {
+                    first_run = false;
+                    for g in layout_run.glyphs.iter() {
+                        let x_start = g.x;
+                        let x_end = g.x + g.w;
+                        if let Some(prev) = clusters.last_mut() {
+                            if prev.byte_start == g.start && prev.byte_end == g.end {
+                                prev.x_start = prev.x_start.min(x_start);
+                                prev.x_end = prev.x_end.max(x_end);
+                                continue;
+                            }
+                        }
+                        clusters.push(CachedGlyphCluster {
+                            byte_start: g.start,
+                            byte_end: g.end,
+                            x_start,
+                            x_end,
+                        });
+                    }
+                }
+            }
+            let shaped = CachedShapedLine {
+                total_width,
+                clusters,
+            };
+            if self.line_cache.len() >= Self::MAX_CACHE_ENTRIES {
+                self.line_cache.clear();
+            }
+            self.line_cache.insert(key, shaped.clone());
+            shaped
+        }
+    }
+
+    /// Cached desktop [`TextMeasurer`] backed by the shared `cosmic_text::FontSystem` setup.
+    pub struct CosmicTextMeasurer {
+        state: Mutex<CosmicMeasurerState>,
+    }
+
+    impl std::fmt::Debug for CosmicTextMeasurer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("CosmicTextMeasurer").finish_non_exhaustive()
+        }
+    }
+
+    impl Default for CosmicTextMeasurer {
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl CosmicTextMeasurer {
+        pub fn new() -> Self {
+            Self {
+                state: Mutex::new(CosmicMeasurerState::new()),
+            }
+        }
+    }
+
+    fn clamp_to_char_boundary(s: &str, byte_idx: usize) -> usize {
+        let mut idx = byte_idx.min(s.len());
+        while idx > 0 && !s.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        idx
+    }
+
+    impl TextMeasurer for CosmicTextMeasurer {
+        fn measure_text(
+            &self,
+            text: &str,
+            font: &FontMetrics,
+            spec: &TextMeasureSpec<'_>,
+        ) -> f32 {
+            if text.is_empty()
+                || !spec.font_size.is_finite()
+                || spec.font_size <= 0.0
+                || spec.font_size > TextShaper::MAX_SAFE_FONT_SIZE
+            {
+                return 0.0;
+            }
+            let lh = if font.line_height.is_finite() && font.line_height > 0.0 {
+                (spec.font_size * 1.5).round().max(1.0)
+            } else {
+                1.0
+            };
+            let mut state = self.state.lock();
+            state
+                .shape_cached(
+                    text,
+                    spec.font_family,
+                    spec.font_size,
+                    lh,
+                    spec.font_weight,
+                    spec.letter_spacing,
+                    spec.font_ligatures,
+                    spec.bold,
+                    spec.italic,
+                    spec.tab_size,
+                )
+                .total_width
+        }
+
+        fn measure_line_prefix_width(
+            &self,
+            line: &str,
+            byte_end: usize,
+            font: &FontMetrics,
+            tab_size: usize,
+        ) -> f32 {
+            if line.is_empty() || byte_end == 0 || !font.is_finite() || font.font_size <= 0.0 {
+                return 0.0;
+            }
+            let clamped = clamp_to_char_boundary(line, byte_end);
+            if clamped == 0 {
+                return 0.0;
+            }
+            let shaped = {
+                let mut state = self.state.lock();
+                state.shape_cached(
+                    line,
+                    &font.font_family,
+                    font.font_size,
+                    font.line_height,
+                    font.font_weight,
+                    font.letter_spacing,
+                    &font.font_ligatures,
+                    false,
+                    false,
+                    tab_size,
+                )
+            };
+            let capped_len = TextShaper::truncate_run_text(line).len();
+            if clamped >= capped_len {
+                return shaped.total_width;
+            }
+            if let Some(inside) = shaped
+                .clusters
+                .iter()
+                .find(|c| c.byte_start < clamped && clamped < c.byte_end)
+            {
+                let seg = &line[inside.byte_start..inside.byte_end];
+                let total_g = UnicodeSegmentation::graphemes(seg, true).count();
+                if total_g > 1 {
+                    let prefix_g =
+                        UnicodeSegmentation::graphemes(&line[inside.byte_start..clamped], true)
+                            .count();
+                    let t = prefix_g as f32 / total_g as f32;
+                    return inside.x_start + (inside.x_end - inside.x_start) * t;
+                }
+                return inside.x_start;
+            }
+            if let Some(exact) = shaped.clusters.iter().rfind(|c| c.byte_end == clamped) {
+                return exact.x_end;
+            }
+            if let Some(next) = shaped.clusters.iter().find(|c| c.byte_start == clamped) {
+                return next.x_start;
+            }
+            shaped
+                .clusters
+                .iter()
+                .filter(|c| c.byte_end <= clamped)
+                .map(|c| c.x_end)
+                .max_by(|a, b| a.total_cmp(b))
+                .unwrap_or(0.0)
+        }
+
+        fn hit_test_line_utf16(
+            &self,
+            line: &str,
+            rel_x: f32,
+            font: &FontMetrics,
+            tab_size: usize,
+            round: bool,
+        ) -> usize {
+            if line.is_empty()
+                || !rel_x.is_finite()
+                || rel_x <= 0.0
+                || !font.is_finite()
+                || font.font_size <= 0.0
+            {
+                return 0;
+            }
+            let shaped = {
+                let mut state = self.state.lock();
+                state.shape_cached(
+                    line,
+                    &font.font_family,
+                    font.font_size,
+                    font.line_height,
+                    font.font_weight,
+                    font.letter_spacing,
+                    &font.font_ligatures,
+                    false,
+                    false,
+                    tab_size,
+                )
+            };
+            if shaped.clusters.is_empty() || rel_x >= shaped.total_width {
+                return line.encode_utf16().count();
+            }
+            for c in &shaped.clusters {
+                let seg_end = c.byte_end.min(line.len());
+                let seg_start = c.byte_start.min(seg_end);
+                let seg = &line[seg_start..seg_end];
+                let graphemes: Vec<(usize, &str)> =
+                    UnicodeSegmentation::grapheme_indices(seg, true).collect();
+                if graphemes.len() > 1 {
+                    let slot_w = (c.x_end - c.x_start) / graphemes.len() as f32;
+                    for (i, (rel_b, g)) in graphemes.iter().enumerate() {
+                        let sx = c.x_start + i as f32 * slot_w;
+                        let ex = sx + slot_w;
+                        let threshold = if round { (sx + ex) * 0.5 } else { ex };
+                        if rel_x < threshold {
+                            return line[..seg_start + *rel_b].encode_utf16().count();
+                        }
+                        if i + 1 == graphemes.len() && rel_x <= c.x_end {
+                            let end_b = seg_start + *rel_b + g.len();
+                            return line[..end_b].encode_utf16().count();
+                        }
+                    }
+                } else if round {
+                    let mid = (c.x_start + c.x_end) * 0.5;
+                    if rel_x < mid {
+                        return line[..seg_start].encode_utf16().count();
+                    }
+                    if rel_x <= c.x_end {
+                        return line[..seg_end].encode_utf16().count();
+                    }
+                } else if rel_x < c.x_end {
+                    return line[..seg_start].encode_utf16().count();
+                }
+            }
+            line.encode_utf16().count()
+        }
+    }
+
+    /// Return the process-wide cached [`CosmicTextMeasurer`] handle.
+    pub fn desktop_text_measurer() -> SharedTextMeasurer {
+        static DESKTOP_MEASURER: OnceLock<SharedTextMeasurer> = OnceLock::new();
+        DESKTOP_MEASURER
+            .get_or_init(|| SharedTextMeasurer::new(CosmicTextMeasurer::new()))
+            .clone()
+    }
 }
 
 #[cfg(feature = "desktop")]
-pub use desktop_impl::{ShapedGlyphInfo, ShapedGlyphRun, TextShaper, WgpuRenderSurface};
+pub use desktop_impl::{
+    create_configured_font_system, desktop_text_measurer, CosmicTextMeasurer, ShapedGlyphInfo,
+    ShapedGlyphRun, TextShaper, WgpuRenderSurface,
+};
 
 #[cfg(test)]
 mod tests {
@@ -2519,6 +3024,84 @@ mod tests {
         let shaped_long = shaper.shape_run(&long_run, 1.0);
         assert!(shaped_long.glyphs.len() <= 16_384);
         assert!(shaped_long.text.chars().count() <= 16_384);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_cosmic_text_measurer_matches_text_shaper_and_handles_tabs_cjk() {
+        use crate::render::codicons::{codicon, CODICON_FONT_FAMILY, SETI_FONT_FAMILY};
+        use crate::render::font::{default_monospace_font_family, default_ui_font_family, FontMetrics};
+
+        let mut shaper = TextShaper::new();
+        assert!(shaper
+            .font_system
+            .db()
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == CODICON_FONT_FAMILY)));
+        assert!(shaper
+            .font_system
+            .db()
+            .faces()
+            .any(|f| f.families.iter().any(|(n, _)| n == SETI_FONT_FAMILY)));
+
+        let measurer = desktop_text_measurer();
+        let ui_font = FontMetrics::new(default_ui_font_family(), 13.0)
+            .with_measurer(measurer.clone());
+        let mono_font = FontMetrics::new(default_monospace_font_family(), 14.0)
+            .with_measurer(measurer);
+
+        let ui_run = GlyphRun::new(
+            "Explorer: Workspace File Status".to_string(),
+            Point::new(0.0, 0.0),
+            Rect::from_xywh(0.0, 0.0, 600.0, 24.0),
+            Rgba::white(),
+            ui_font.font_size,
+        )
+        .with_font_metrics(&ui_font);
+        let ui_shaped = shaper.shape_run(&ui_run, 1.0);
+        let ui_measured = ui_font.text_width(&ui_run.text);
+        assert!((ui_measured - ui_shaped.total_advance_width).abs() < 1e-3);
+
+        let mono_run = GlyphRun::new(
+            "let value = \"中文 🚀\";".to_string(),
+            Point::new(0.0, 0.0),
+            Rect::from_xywh(0.0, 0.0, 600.0, 24.0),
+            Rgba::white(),
+            mono_font.font_size,
+        )
+        .with_font_metrics(&mono_font);
+        let mono_shaped = shaper.shape_run(&mono_run, 1.0);
+        let mono_measured = mono_font.text_width(&mono_run.text);
+        assert!((mono_measured - mono_shaped.total_advance_width).abs() < 1e-3);
+
+        let branch_glyph = codicon("git-branch").unwrap().to_string();
+        let icon_run = GlyphRun::new(
+            branch_glyph.clone(),
+            Point::new(0.0, 0.0),
+            Rect::from_xywh(0.0, 0.0, 50.0, 24.0),
+            Rgba::white(),
+            ui_font.font_size,
+        )
+        .with_font_family(CODICON_FONT_FAMILY);
+        let icon_shaped = shaper.shape_run(&icon_run, 1.0);
+        let icon_measured = ui_font.measure_styled_text(
+            &branch_glyph,
+            CODICON_FONT_FAMILY,
+            ui_font.font_size,
+            false,
+            false,
+        );
+        assert!(icon_measured > 0.0);
+        assert!((icon_measured - icon_shaped.total_advance_width).abs() < 1e-3);
+
+        // Tabs expand wider at tab_size = 8 than tab_size = 2, and hit-testing round-trips
+        let tab_line = "\tx";
+        let w2 = mono_font.line_full_width(tab_line, 2);
+        let w8 = mono_font.line_full_width(tab_line, 8);
+        assert!(w8 > w2);
+        let prefix_after_tab = mono_font.line_prefix_width(tab_line, 1, 4);
+        assert!(prefix_after_tab > 0.0 && prefix_after_tab < mono_font.line_full_width(tab_line, 4));
+        assert_eq!(mono_font.hit_test_line_utf16(tab_line, prefix_after_tab + 0.1, 4, false), 1);
     }
 
     #[cfg(feature = "desktop")]

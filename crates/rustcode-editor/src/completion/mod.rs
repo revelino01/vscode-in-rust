@@ -525,6 +525,7 @@ impl AutocompleteWidget {
                     badge_color,
                     font.font_size * 0.9,
                 )
+                .with_font_metrics(font)
                 .with_style(true, false, false),
             );
 
@@ -544,13 +545,15 @@ impl AutocompleteWidget {
                     Rect::from_xywh(label_x, badge_y, 140.0, font.line_height),
                     label_fg,
                     font.font_size,
-                ),
+                )
+                .with_font_metrics(font),
             );
 
             // Item detail (type/signature preview)
             if let Some(detail) = &item.detail {
                 let detail_fg = Rgba::new(0.60, 0.60, 0.60, 0.85);
-                let raw_detail_w = font.text_width(detail);
+                let detail_size = font.font_size * 0.85;
+                let raw_detail_w = font.measure_styled_text(detail, &font.font_family, detail_size, false, true);
                 let detail_w = if raw_detail_w.is_finite() {
                     raw_detail_w.clamp(0.0, 90.0)
                 } else {
@@ -563,8 +566,9 @@ impl AutocompleteWidget {
                         Point::new(detail_x, badge_y),
                         Rect::from_xywh(detail_x, badge_y, detail_w, font.line_height),
                         detail_fg,
-                        font.font_size * 0.85,
+                        detail_size,
                     )
+                    .with_font_metrics(font)
                     .with_style(false, true, false),
                 );
             }
@@ -618,10 +622,16 @@ impl AutocompleteWidget {
                                 GlyphRun::new(
                                     detail.clone(),
                                     Point::new(doc_x + 8.0, cur_y),
-                                    Rect::from_xywh(doc_x + 8.0, cur_y, doc_w - 16.0, font.line_height),
+                                    Rect::from_xywh(
+                                        doc_x + 8.0,
+                                        cur_y,
+                                        doc_w - 16.0,
+                                        font.line_height,
+                                    ),
                                     theme.editor_foreground,
                                     font.font_size * 0.9,
                                 )
+                                .with_font_metrics(font)
                                 .with_style(true, false, false),
                             );
                             cur_y += font.line_height + 4.0;
@@ -651,10 +661,16 @@ impl AutocompleteWidget {
                                 GlyphRun::new(
                                     line.to_string(),
                                     Point::new(doc_x + 8.0, cur_y),
-                                    Rect::from_xywh(doc_x + 8.0, cur_y, doc_w - 16.0, font.line_height),
+                                    Rect::from_xywh(
+                                        doc_x + 8.0,
+                                        cur_y,
+                                        doc_w - 16.0,
+                                        font.line_height,
+                                    ),
                                     doc_fg,
                                     font.font_size * 0.85,
-                                ),
+                                )
+                                .with_font_metrics(font),
                             );
                             cur_y += font.line_height;
                         }

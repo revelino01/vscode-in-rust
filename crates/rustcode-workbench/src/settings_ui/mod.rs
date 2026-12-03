@@ -84,12 +84,52 @@ impl SettingsItem {
 pub fn default_settings_schema() -> Vec<SettingsItem> {
     vec![
         SettingsItem::new(
+            "editor.fontFamily",
+            "Editor",
+            "Font Family",
+            "Controls the font family (comma-separated CSS list).",
+            SettingsValueType::String,
+            Value::from(rustcode_platform::render::default_monospace_font_family()),
+        ),
+        SettingsItem::new(
             "editor.fontSize",
             "Editor",
             "Font Size",
             "Controls the font size in pixels.",
             SettingsValueType::Number,
             Value::from(14),
+        ),
+        SettingsItem::new(
+            "editor.lineHeight",
+            "Editor",
+            "Line Height",
+            "Controls the line height. 0 uses auto (1.35x, 1.5x on macOS); < 8 is a multiplier.",
+            SettingsValueType::Number,
+            Value::from(0),
+        ),
+        SettingsItem::new(
+            "editor.fontWeight",
+            "Editor",
+            "Font Weight",
+            "Controls the font weight (normal, bold, or 100..1000).",
+            SettingsValueType::String,
+            Value::from("normal"),
+        ),
+        SettingsItem::new(
+            "editor.letterSpacing",
+            "Editor",
+            "Letter Spacing",
+            "Controls the letter spacing in pixels.",
+            SettingsValueType::Number,
+            Value::from(0),
+        ),
+        SettingsItem::new(
+            "editor.fontLigatures",
+            "Editor",
+            "Font Ligatures",
+            "Enables/disables font ligatures or specifies OpenType feature settings.",
+            SettingsValueType::Bool,
+            Value::from(false),
         ),
         SettingsItem::new(
             "editor.tabSize",
@@ -253,12 +293,44 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             Value::from("auto"),
         ),
         SettingsItem::new(
+            "terminal.integrated.fontFamily",
+            "Terminal",
+            "Font Family",
+            "Controls the font family of the terminal (inherits editor.fontFamily when empty).",
+            SettingsValueType::String,
+            Value::from(""),
+        ),
+        SettingsItem::new(
             "terminal.integrated.fontSize",
             "Terminal",
             "Font Size",
             "Controls the font size in pixels of the terminal.",
             SettingsValueType::Number,
             Value::from(14),
+        ),
+        SettingsItem::new(
+            "terminal.integrated.fontWeight",
+            "Terminal",
+            "Font Weight",
+            "Controls the font weight of the terminal (normal, bold, or 100..1000).",
+            SettingsValueType::String,
+            Value::from("normal"),
+        ),
+        SettingsItem::new(
+            "terminal.integrated.lineHeight",
+            "Terminal",
+            "Line Height",
+            "Controls the line height of the terminal.",
+            SettingsValueType::Number,
+            Value::from(0),
+        ),
+        SettingsItem::new(
+            "terminal.integrated.letterSpacing",
+            "Terminal",
+            "Letter Spacing",
+            "Controls the letter spacing in pixels of the terminal.",
+            SettingsValueType::Number,
+            Value::from(0),
         ),
         #[cfg(not(windows))]
         SettingsItem::new(
@@ -1549,7 +1621,7 @@ mod tests {
     fn test_settings_ui_category_and_search_filtering() {
         let mut view = SettingsUiView::default();
 
-        // Top-level category: editor (12 items incl. accessibilitySupport)
+        // Top-level category: editor (17 items incl. font settings & accessibilitySupport)
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
         let editor_items: Vec<_> = view
             .state
@@ -1557,7 +1629,7 @@ mod tests {
             .into_iter()
             .map(|i| i.key.as_str())
             .collect();
-        assert_eq!(editor_items.len(), 12);
+        assert_eq!(editor_items.len(), 17);
         assert!(editor_items.contains(&"editor.fontSize"));
 
         // Combined category + search
@@ -1575,7 +1647,7 @@ mod tests {
 
         // Clear search while category remains selected
         view.handle_action(SettingsUiAction::Search(String::new()));
-        assert_eq!(view.state.get_filtered().len(), 12);
+        assert_eq!(view.state.get_filtered().len(), 17);
 
         // Nested categories
         view.handle_action(SettingsUiAction::SelectCategory("editor.font".into()));
@@ -1585,7 +1657,12 @@ mod tests {
                 .iter()
                 .map(|i| i.key.as_str())
                 .collect::<Vec<_>>(),
-            vec!["editor.fontSize"]
+            vec![
+                "editor.fontFamily",
+                "editor.fontSize",
+                "editor.fontWeight",
+                "editor.fontLigatures"
+            ]
         );
 
         view.handle_action(SettingsUiAction::SelectCategory("editor.cursor".into()));

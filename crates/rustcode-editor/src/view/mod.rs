@@ -30,8 +30,7 @@ use crate::folding::FoldingModel;
 use crate::language_config::{LanguageConfiguration, LanguageConfigurationRegistry};
 use crate::merge::{parse_merge_conflicts, ConflictRegion};
 use crate::model::piece_table::{
-    display_col_to_utf16_col, display_x_col_to_utf16_col, grapheme_display_width,
-    str_display_width, utf16_col_to_byte_offset, utf16_col_to_display_col, PieceTable,
+    display_col_to_utf16_col, utf16_col_to_byte_offset, utf16_col_to_display_col, PieceTable,
 };
 use crate::model::undo_redo::{TextEdit, UndoRedoStack};
 use crate::snippets::{expand_snippet_with_context, SnippetContext, SnippetSession};
@@ -46,8 +45,9 @@ use rustcode_platform::accessibility::{
 };
 use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
-    render_ime_preedit, Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent,
-    KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    measure_label_width, measure_label_width_styled, push_label_glyph_runs, render_ime_preedit,
+    Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode, MouseButton,
+    Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
 use std::collections::{BTreeSet, HashMap};
@@ -660,8 +660,9 @@ impl EditorView {
         let header_text = diag.formatted_header();
         let message_text = &diag.message;
 
-        let header_w = font.text_width(&header_text);
-        let message_w = font.text_width(message_text);
+        let header_w =
+            measure_label_width_styled(&header_text, font, font.font_size * 0.9, true, false);
+        let message_w = measure_label_width(message_text, font, font.font_size);
         let card_w = (header_w.max(message_w) + 28.0).max(180.0).min(bounds.width() - 40.0);
         let card_h = font.line_height * 2.0 + 16.0;
 
@@ -913,18 +914,31 @@ impl EditorView {
         };
 
         let primary_pos = self.primary_position();
-        let (vis_row, vis_col) = visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
-        let preedit_cols = self
+        let (vis_row, _vis_col) =
+            visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
+        let caret_rel_x = if let Some(seg) = visual.segment_at(vis_row, &buf) {
+            let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
+            let seg_slice = &line_content[seg.byte_start..seg.byte_end];
+            let rel_col = if primary_pos.line == seg.buffer_line {
+                primary_pos.column.saturating_sub(seg.utf16_start)
+            } else {
+                seg.utf16_end.saturating_sub(seg.utf16_start)
+            };
+            font.line_utf16_col_x(seg_slice, rel_col, self.tab_size)
+        } else {
+            0.0
+        };
+        let preedit_w = self
             .ime_composition
             .as_ref()
             .filter(|c| !c.text.is_empty())
-            .map_or(0, |c| {
+            .map_or(0.0, |c| {
                 let (_, sel_end) = c.selection_range();
-                str_display_width(&c.text[..sel_end])
+                font.line_prefix_width(&c.text, sel_end, self.tab_size)
             });
 
         let text_area_x = bounds.min_x() + gutter_w + 8.0;
-        let raw_x = text_area_x + (vis_col as f32 + preedit_cols as f32 - scroll_left) * font.char_width;
+        let raw_x = text_area_x - scroll_left * font.char_width + caret_rel_x + preedit_w;
         let raw_y = bounds.min_y() + (vis_row as f32 - scroll_top) * font.line_height;
         let x = raw_x.clamp(bounds.min_x(), (bounds.max_x() - 2.0).max(bounds.min_x()));
         let y = raw_y.clamp(
@@ -1504,13 +1518,9 @@ impl EditorView {
     }
 
     pub fn caret_x_offset(&self, pos: Position, font: &FontMetrics) -> f32 {
-        let vis_col = self.visual_column_at(pos);
-        let char_w = if font.char_width.is_finite() && font.char_width > 0.0 {
-            font.char_width
-        } else {
-            8.0
-        };
-        vis_col as f32 * char_w
+        let buf = self.buffer.read();
+        let line_content = buf.get_line_content(pos.line).unwrap_or_default();
+        font.line_utf16_col_x(&line_content, pos.column, self.tab_size)
     }
 
     fn sync_highlighter_on_edit(&self, min_affected_line: Option<usize>) {
@@ -3924,14 +3934,10 @@ impl EditorView {
         } else {
             8.0
         };
-        let rel_vis_x = (pt.x - text_area_x) / char_w + eff_scroll_left;
+        let rel_px = (pt.x - text_area_x) + eff_scroll_left * char_w;
         let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
         let seg_slice = &line_content[seg.byte_start..seg.byte_end];
-        let rel_utf16 = if round {
-            display_x_col_to_utf16_col(seg_slice, rel_vis_x)
-        } else {
-            display_col_to_utf16_col(seg_slice, rel_vis_x.floor().max(0.0) as usize)
-        };
+        let rel_utf16 = font.hit_test_line_utf16(seg_slice, rel_px, self.tab_size, round);
         Position::new(seg.buffer_line, seg.utf16_start + rel_utf16)
     }
 
@@ -4003,18 +4009,18 @@ impl EditorView {
         let text_area_x = bounds.min_x() + gutter_w + 8.0;
         let visible_cols = ((code_right - text_area_x).max(0.0) / char_w).floor();
         let buf = self.buffer.read();
-        let mut max_cols = 0usize;
+        let mut max_w = 0.0_f32;
         let line_count = buf.line_count();
         let sample_limit = line_count.min(2000);
         for l in 0..sample_limit {
             if let Some(line) = buf.get_line_content(l) {
-                let w = str_display_width(&line);
-                if w > max_cols {
-                    max_cols = w;
+                let w = font.line_full_width(&line, self.tab_size);
+                if w > max_w {
+                    max_w = w;
                 }
             }
         }
-        ((max_cols as f32 + 4.0) - visible_cols).max(0.0)
+        ((max_w / char_w + 4.0) - visible_cols).max(0.0)
     }
 
     fn vertical_thumb_rect(&self, track: Rect, total_rows: usize, font: &FontMetrics) -> Rect {
@@ -4259,7 +4265,8 @@ impl View for EditorView {
                         Rect::from_xywh(arrow_x, line_y, 12.0, font.line_height),
                         Rgba::new(1.0, 0.85, 0.2, 1.0),
                         font.font_size * 0.85,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
 
@@ -4280,7 +4287,8 @@ impl View for EditorView {
                     Rect::from_xywh(num_x, line_y, num_w, font.line_height),
                     num_color,
                     font.font_size,
-                ),
+                )
+                .with_font_metrics(font),
             );
 
             // Gutter fold chevron indicator in [min_x + gutter_w - 16.0, min_x + gutter_w)
@@ -4298,7 +4306,8 @@ impl View for EditorView {
                         Rect::from_xywh(fold_x, line_y, 12.0, font.line_height),
                         theme.editor_line_number,
                         font.font_size,
-                    ),
+                    )
+                    .with_font_metrics(font),
                 );
             }
         }
@@ -4391,6 +4400,7 @@ impl View for EditorView {
             let line_content = buf.get_line_content(line_idx).unwrap_or_default();
             let seg_text = &line_content[seg.byte_start..seg.byte_end];
             let line_utf16_len: usize = line_content.chars().map(|c| c.len_utf16()).sum();
+            let seg_origin_x = text_area_x - scroll_left * font.char_width;
 
             // 5b. Selections intersecting this visual segment
             for sel in &self.cursor_state.selections {
@@ -4410,19 +4420,18 @@ impl View for EditorView {
                         let seg_sel_end = line_end_col.clamp(seg.utf16_start, seg.utf16_end);
 
                         if seg_sel_end > seg_sel_start {
-                            let start_visual = utf16_col_to_display_col(
+                            let start_x = font.line_utf16_col_x(
                                 seg_text,
                                 seg_sel_start - seg.utf16_start,
+                                self.tab_size,
                             );
-                            let end_visual = utf16_col_to_display_col(
+                            let end_x = font.line_utf16_col_x(
                                 seg_text,
                                 seg_sel_end - seg.utf16_start,
+                                self.tab_size,
                             );
-                            let sel_x =
-                                text_area_x + (start_visual as f32 - scroll_left) * font.char_width;
-                            let sel_w =
-                                ((end_visual.saturating_sub(start_visual)) as f32 * font.char_width)
-                                    .max(4.0);
+                            let sel_x = seg_origin_x + start_x;
+                            let sel_w = (end_x - start_x).max(4.0);
                             let sel_rect = Rect::from_xywh(sel_x, line_y, sel_w, font.line_height);
                             scene.push_finite_quad(
                                 Quad::new(sel_rect).with_background(theme.editor_selection),
@@ -4442,11 +4451,20 @@ impl View for EditorView {
                             && (seg.is_last_segment || bpos.column < seg.utf16_end);
                         if on_seg {
                             let rel_utf16 = bpos.column.saturating_sub(seg.utf16_start);
-                            let b_vis = utf16_col_to_display_col(seg_text, rel_utf16);
-                            let bx =
-                                text_area_x + (b_vis as f32 - scroll_left) * font.char_width;
-                            let brect =
-                                Rect::from_xywh(bx, line_y, font.char_width.max(4.0), font.line_height);
+                            let bx_start =
+                                font.line_utf16_col_x(seg_text, rel_utf16, self.tab_size);
+                            let bx_end = font.line_utf16_col_x(
+                                seg_text,
+                                rel_utf16.saturating_add(1),
+                                self.tab_size,
+                            );
+                            let bx = seg_origin_x + bx_start;
+                            let bw = if bx_end > bx_start {
+                                (bx_end - bx_start).max(4.0)
+                            } else {
+                                font.char_width.max(4.0)
+                            };
+                            let brect = Rect::from_xywh(bx, line_y, bw, font.line_height);
                             scene.push_finite_quad(
                                 Quad::new(brect)
                                     .with_background(bracket_bg)
@@ -4480,19 +4498,18 @@ impl View for EditorView {
                                 && seg_m_start >= seg.utf16_start
                                 && (seg.is_last_segment || seg_m_start < seg.utf16_end))
                         {
-                            let start_visual = utf16_col_to_display_col(
+                            let start_x = font.line_utf16_col_x(
                                 seg_text,
                                 seg_m_start - seg.utf16_start,
+                                self.tab_size,
                             );
-                            let end_visual = utf16_col_to_display_col(
+                            let end_x = font.line_utf16_col_x(
                                 seg_text,
                                 seg_m_end - seg.utf16_start,
+                                self.tab_size,
                             );
-                            let hl_x = text_area_x
-                                + (start_visual as f32 - scroll_left) * font.char_width;
-                            let hl_w = ((end_visual.saturating_sub(start_visual)) as f32
-                                * font.char_width)
-                                .max(4.0);
+                            let hl_x = seg_origin_x + start_x;
+                            let hl_w = (end_x - start_x).max(4.0);
                             let hl_rect = Rect::from_xywh(hl_x, line_y, hl_w, font.line_height);
                             let is_current = self.find_replace.current_match == Some(m_idx);
                             let color = if is_current {
@@ -4523,7 +4540,7 @@ impl View for EditorView {
                     }
                 });
             let ime_preedit_w = caret_byte_for_ime.map_or(0.0, |(comp, _)| {
-                str_display_width(&comp.text) as f32 * font.char_width
+                font.line_full_width(&comp.text, self.tab_size)
             });
 
             // 5c. Text content for this visual segment
@@ -4542,75 +4559,50 @@ impl View for EditorView {
                         return;
                     }
                     let base_x = |b: usize| {
-                        let vis = str_display_width(&line_content[seg.byte_start..b]);
-                        text_area_x + (vis as f32 - scroll_left) * font.char_width
+                        seg_origin_x
+                            + font.line_prefix_width(
+                                seg_text,
+                                b.saturating_sub(seg.byte_start),
+                                self.tab_size,
+                            )
                     };
+                    let emit_subrange =
+                        |scene: &mut Scene, s0: usize, s1: usize, extra_shift: f32| {
+                            let mut pos = s0;
+                            while pos < s1 {
+                                let slice = &line_content[pos..s1];
+                                if slice.starts_with('\t') {
+                                    pos += 1;
+                                    continue;
+                                }
+                                let end = slice.find('\t').map_or(s1, |rel| pos + rel);
+                                push_clipped_code_glyph_run(
+                                    scene,
+                                    &line_content[pos..end],
+                                    base_x(pos) + extra_shift,
+                                    line_y,
+                                    color,
+                                    font,
+                                    bold,
+                                    italic,
+                                    underline,
+                                    code_clip_rect,
+                                    self.tab_size,
+                                );
+                                pos = end;
+                            }
+                        };
                     if let Some((_, cb)) = caret_byte_for_ime {
                         if b1 <= cb {
-                            push_clipped_code_glyph_run(
-                                scene,
-                                &line_content[b0..b1],
-                                base_x(b0),
-                                line_y,
-                                color,
-                                font,
-                                bold,
-                                italic,
-                                underline,
-                                code_clip_rect,
-                            );
+                            emit_subrange(scene, b0, b1, 0.0);
                         } else if b0 >= cb {
-                            push_clipped_code_glyph_run(
-                                scene,
-                                &line_content[b0..b1],
-                                base_x(b0) + ime_preedit_w,
-                                line_y,
-                                color,
-                                font,
-                                bold,
-                                italic,
-                                underline,
-                                code_clip_rect,
-                            );
+                            emit_subrange(scene, b0, b1, ime_preedit_w);
                         } else {
-                            push_clipped_code_glyph_run(
-                                scene,
-                                &line_content[b0..cb],
-                                base_x(b0),
-                                line_y,
-                                color,
-                                font,
-                                bold,
-                                italic,
-                                underline,
-                                code_clip_rect,
-                            );
-                            push_clipped_code_glyph_run(
-                                scene,
-                                &line_content[cb..b1],
-                                base_x(cb) + ime_preedit_w,
-                                line_y,
-                                color,
-                                font,
-                                bold,
-                                italic,
-                                underline,
-                                code_clip_rect,
-                            );
+                            emit_subrange(scene, b0, cb, 0.0);
+                            emit_subrange(scene, cb, b1, ime_preedit_w);
                         }
                     } else {
-                        push_clipped_code_glyph_run(
-                            scene,
-                            &line_content[b0..b1],
-                            base_x(b0),
-                            line_y,
-                            color,
-                            font,
-                            bold,
-                            italic,
-                            underline,
-                            code_clip_rect,
-                        );
+                        emit_subrange(scene, b0, b1, 0.0);
                     }
                 };
 
@@ -4706,8 +4698,6 @@ impl View for EditorView {
                             && line_content.is_char_boundary(bspan.byte_end)
                         {
                             let ch_str = &line_content[bspan.byte_start..bspan.byte_end];
-                            let start_vis =
-                                str_display_width(&line_content[seg.byte_start..bspan.byte_start]);
                             let shift = if caret_byte_for_ime
                                 .is_some_and(|(_, cb)| bspan.byte_start >= cb)
                             {
@@ -4715,8 +4705,12 @@ impl View for EditorView {
                             } else {
                                 0.0
                             };
-                            let bx = text_area_x
-                                + (start_vis as f32 - scroll_left) * font.char_width
+                            let bx = seg_origin_x
+                                + font.line_prefix_width(
+                                    seg_text,
+                                    bspan.byte_start.saturating_sub(seg.byte_start),
+                                    self.tab_size,
+                                )
                                 + shift;
                             push_clipped_code_glyph_run(
                                 scene,
@@ -4729,6 +4723,7 @@ impl View for EditorView {
                                 false,
                                 false,
                                 code_clip_rect,
+                                self.tab_size,
                             );
                         }
                     }
@@ -4737,8 +4732,12 @@ impl View for EditorView {
 
             // 5c3. Inline IME preedit composition overlay with underlines
             if let Some((comp, cb)) = caret_byte_for_ime {
-                let pre_vis = str_display_width(&line_content[seg.byte_start..cb]);
-                let pre_x = text_area_x + (pre_vis as f32 - scroll_left) * font.char_width;
+                let pre_x = seg_origin_x
+                    + font.line_prefix_width(
+                        seg_text,
+                        cb.saturating_sub(seg.byte_start),
+                        self.tab_size,
+                    );
                 render_ime_preedit(
                     scene,
                     comp,
@@ -4754,8 +4753,7 @@ impl View for EditorView {
 
             // Collapsed fold summary badge (" ...") on folded header lines
             if seg.is_last_segment && self.folding_model.is_collapsed(line_idx) {
-                let seg_vis = str_display_width(seg_text);
-                let badge_x = text_area_x + (seg_vis as f32 - scroll_left) * font.char_width;
+                let badge_x = seg_origin_x + font.line_full_width(seg_text, self.tab_size);
                 push_clipped_code_glyph_run(
                     scene,
                     " ...",
@@ -4767,6 +4765,7 @@ impl View for EditorView {
                     false,
                     false,
                     code_clip_rect,
+                    self.tab_size,
                 );
             }
 
@@ -4792,13 +4791,19 @@ impl View for EditorView {
 
                 let clamped_start = line_start_col.clamp(seg.utf16_start, seg.utf16_end);
                 let clamped_end = line_end_col.clamp(seg.utf16_start, seg.utf16_end);
-                let start_vis =
-                    utf16_col_to_display_col(seg_text, clamped_start - seg.utf16_start);
-                let end_vis = utf16_col_to_display_col(seg_text, clamped_end - seg.utf16_start)
-                    .max(start_vis + 1);
+                let start_x = font.line_utf16_col_x(
+                    seg_text,
+                    clamped_start - seg.utf16_start,
+                    self.tab_size,
+                );
+                let end_x = font.line_utf16_col_x(
+                    seg_text,
+                    clamped_end - seg.utf16_start,
+                    self.tab_size,
+                );
 
-                let sq_x = text_area_x + (start_vis as f32 - scroll_left) * font.char_width;
-                let sq_w = ((end_vis - start_vis) as f32 * font.char_width).max(4.0);
+                let sq_x = seg_origin_x + start_x;
+                let sq_w = (end_x - start_x).max(font.char_width.max(4.0));
                 let sq_y = line_y + font.line_height - 2.5;
 
                 let color = match diag.severity {
@@ -4847,13 +4852,14 @@ impl View for EditorView {
                         .get(&line_idx)
                         .filter(|s| !s.is_empty())
                     {
-                        let line_vis = utf16_col_to_display_col(&line_content, line_utf16_len);
-                        let mut bx =
-                            text_area_x + (line_vis as f32 - scroll_left + 3.0) * font.char_width;
+                        let line_w = font.line_full_width(&line_content, self.tab_size);
+                        let lens_size = font.font_size * 0.85;
+                        let mut bx = seg_origin_x + line_w + 3.0 * font.char_width;
                         for lens in effective_lenses.iter().filter(|l| l.line == line_idx) {
-                            bx += font.text_width(&lens.title) + 16.0;
+                            bx += measure_label_width(&lens.title, font, lens_size) + 16.0;
                         }
-                        let bw = font.text_width(blame_text);
+                        let blame_size = font.font_size * 0.88;
+                        let bw = font.text_width_sized(blame_text, blame_size);
                         let blame_rect = Rect::from_xywh(
                             bx,
                             line_y + 1.0,
@@ -4864,13 +4870,16 @@ impl View for EditorView {
                             && blame_rect.min_x() <= code_clip_rect.max_x()
                             && blame_rect.is_finite_positive()
                         {
-                            scene.push_finite_text(GlyphRun::new(
-                                blame_text.clone(),
-                                Point::new(bx, line_y + 1.0),
-                                blame_rect,
-                                Rgba::new(0.56, 0.59, 0.65, 0.65),
-                                font.font_size * 0.88,
-                            ));
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    blame_text.clone(),
+                                    Point::new(bx, line_y + 1.0),
+                                    blame_rect,
+                                    Rgba::new(0.56, 0.59, 0.65, 0.65),
+                                    blame_size,
+                                )
+                                .with_font_metrics(font),
+                            );
                         }
                     }
                 }
@@ -4897,13 +4906,12 @@ impl View for EditorView {
                             } else {
                                 0.0
                             };
-                            let visual_col = utf16_col_to_display_col(
+                            let rel_x = font.line_utf16_col_x(
                                 seg_text,
                                 sel.active.column.saturating_sub(seg.utf16_start),
+                                self.tab_size,
                             );
-                            let cursor_x = text_area_x
-                                + (visual_col as f32 - scroll_left) * font.char_width
-                                + extra_shift;
+                            let cursor_x = seg_origin_x + rel_x + extra_shift;
                             let cursor_rect =
                                 Rect::from_xywh(cursor_x, line_y, 2.0, font.line_height);
                             scene.push_finite_quad(
@@ -4944,9 +4952,21 @@ impl View for EditorView {
             || self.signature_help.is_visible
             || self.rename_input.is_visible;
         let cursor_anchor_pt = if needs_cursor_anchor {
-            let (ac_row, ac_col) =
+            let (ac_row, _ac_col) =
                 visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
-            let px = text_area_x + (ac_col as f32 - scroll_left) * font.char_width;
+            let rel_x = if let Some(seg) = visual.segment_at(ac_row, &buf) {
+                let lc = buf.get_line_content(seg.buffer_line).unwrap_or_default();
+                let seg_slice = &lc[seg.byte_start..seg.byte_end];
+                let rel_col = if primary_pos.line == seg.buffer_line {
+                    primary_pos.column.saturating_sub(seg.utf16_start)
+                } else {
+                    seg.utf16_end.saturating_sub(seg.utf16_start)
+                };
+                font.line_utf16_col_x(seg_slice, rel_col, self.tab_size)
+            } else {
+                0.0
+            };
+            let px = text_area_x - scroll_left * font.char_width + rel_x;
             let py = bounds.min_y() + (ac_row as f32 - scroll_top) * font.line_height;
             (px.is_finite() && py.is_finite()).then_some(Point::new(px, py))
         } else {
@@ -5043,8 +5063,10 @@ impl View for EditorView {
             let header_text = diag.formatted_header();
             let message_text = &diag.message;
 
-            let header_w = font.text_width(&header_text);
-            let message_w = font.text_width(message_text);
+            let header_size = font.font_size * 0.9;
+            let header_w =
+                measure_label_width_styled(&header_text, font, header_size, true, false);
+            let message_w = measure_label_width(message_text, font, font.font_size);
             let card_rect = Self::hover_card_bounds(diag, mouse_pt, bounds, font);
             if card_rect.is_finite() {
                 let card_x = card_rect.min_x();
@@ -5082,26 +5104,31 @@ impl View for EditorView {
                 );
 
                 let header_pt = Point::new(card_x + 10.0, card_y + 6.0);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        header_text,
-                        header_pt,
-                        Rect::from_xywh(header_pt.x, header_pt.y, header_w, font.line_height),
-                        sev_color,
-                        font.font_size * 0.9,
-                    )
-                    .with_style(true, false, false),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &header_text,
+                    header_pt,
+                    Rect::from_xywh(header_pt.x, header_pt.y, header_w, font.line_height),
+                    font,
+                    header_size,
+                    sev_color,
+                    true,
+                    false,
+                    false,
                 );
 
                 let msg_pt = Point::new(card_x + 10.0, card_y + 6.0 + font.line_height);
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        message_text.clone(),
-                        msg_pt,
-                        Rect::from_xywh(msg_pt.x, msg_pt.y, message_w, font.line_height),
-                        theme.editor_foreground,
-                        font.font_size,
-                    ),
+                let _ = push_label_glyph_runs(
+                    scene,
+                    message_text,
+                    msg_pt,
+                    Rect::from_xywh(msg_pt.x, msg_pt.y, message_w, font.line_height),
+                    font,
+                    font.font_size,
+                    theme.editor_foreground,
+                    false,
+                    false,
+                    false,
                 );
             }
         } else if let Some(hover) = &self.lsp_hover {
@@ -5113,9 +5140,11 @@ impl View for EditorView {
                     |sh| sh.theme().clone(),
                 );
                 let anchor_pos = hover.range.map_or(primary_pos, |r| r.start);
-                render_markdown_hover_popover(
+                let anchor_line = self.buffer.read().get_line_content(anchor_pos.line);
+                lsp_widgets::render_markdown_hover_popover_on_line(
                     &hover.contents,
                     anchor_pos,
+                    anchor_line.as_deref(),
                     scroll_left,
                     scroll_top,
                     gutter_w,
@@ -5124,6 +5153,7 @@ impl View for EditorView {
                     font,
                     registry,
                     &color_theme,
+                    self.tab_size,
                     scene,
                 );
             }
@@ -6575,6 +6605,7 @@ fn clamp_selection_to_buffer(buf: &PieceTable, sel: &Selection) -> Selection {
 
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn push_clipped_code_glyph_run(
     scene: &mut Scene,
     text: &str,
@@ -6586,6 +6617,7 @@ fn push_clipped_code_glyph_run(
     italic: bool,
     underline: bool,
     clip_rect: Rect,
+    tab_size: usize,
 ) {
     if text.is_empty()
         || !x.is_finite()
@@ -6598,58 +6630,53 @@ fn push_clipped_code_glyph_run(
     {
         return;
     }
-    let char_w = if font.char_width.is_finite() {
-        font.char_width.max(1.0)
-    } else {
-        1.0
-    };
-    let skip_cols = if x < clip_rect.min_x() {
-        ((clip_rect.min_x() - x) / char_w).floor().max(0.0) as usize
-    } else {
-        0
-    };
 
-    let mut cur_col = 0usize;
-    let mut byte_start = None;
-    let mut start_vis_col = 0usize;
-    for (byte_idx, g) in text.grapheme_indices(true) {
-        let gw = grapheme_display_width(g);
-        if cur_col >= skip_cols {
-            byte_start = Some(byte_idx);
-            start_vis_col = cur_col;
-            break;
+    let (byte_start, clipped_x) = if x < clip_rect.min_x() {
+        let start_utf16 =
+            font.hit_test_line_utf16(text, (clip_rect.min_x() - x).max(0.0), tab_size, false);
+        let b_start = utf16_col_to_byte_offset(text, start_utf16);
+        if b_start >= text.len() {
+            return;
         }
-        cur_col += gw;
-    }
-    let Some(byte_start) = byte_start else {
-        return;
+        let cx = x + font.line_prefix_width(text, b_start, tab_size);
+        (b_start, cx)
+    } else {
+        (0, x)
     };
 
-    let clipped_x = x + start_vis_col as f32 * char_w;
-    if !clipped_x.is_finite() || !clip_rect.max_x().is_finite() || clipped_x >= clip_rect.max_x() {
+    if !clipped_x.is_finite()
+        || !clip_rect.max_x().is_finite()
+        || clipped_x >= clip_rect.max_x()
+    {
         return;
     }
     let avail_w = (clip_rect.max_x() - clipped_x).max(0.0);
     if !avail_w.is_finite() || avail_w <= 0.0 {
         return;
     }
-    let max_cols = ((avail_w / char_w).ceil() as usize).max(1);
 
     let rest = &text[byte_start..];
-    let mut end_byte = rest.len();
-    let mut taken_cols = 0usize;
-    for (byte_idx, g) in rest.grapheme_indices(true) {
-        if taken_cols >= max_cols {
-            end_byte = byte_idx;
-            break;
+    let rest_w = font.line_full_width(rest, tab_size);
+    let (end_byte, measured_w) = if rest_w.is_finite() && rest_w <= avail_w {
+        (rest.len(), rest_w)
+    } else {
+        let hit_utf16 = font.hit_test_line_utf16(rest, avail_w, tab_size, false);
+        let mut eb = utf16_col_to_byte_offset(rest, hit_utf16.saturating_add(1));
+        if eb == 0 {
+            eb = rest.chars().next().map_or(0, char::len_utf8);
         }
-        taken_cols += grapheme_display_width(g);
-    }
+        eb = eb.min(rest.len());
+        (eb, font.line_prefix_width(rest, eb, tab_size))
+    };
     let clipped_text = rest[..end_byte].to_string();
     if clipped_text.is_empty() {
         return;
     }
-    let mut clipped_w = (str_display_width(&clipped_text) as f32 * char_w).min(avail_w);
+    let mut clipped_w = if measured_w.is_finite() {
+        measured_w.min(avail_w)
+    } else {
+        avail_w
+    };
     while clipped_x + clipped_w > clip_rect.max_x() && clipped_w > 0.0 {
         clipped_w = f32::from_bits(clipped_w.to_bits() - 1);
     }
@@ -6663,7 +6690,8 @@ fn push_clipped_code_glyph_run(
         bounds,
         color,
         font.font_size,
-    );
+    )
+    .with_font_metrics(font);
     if bold || italic || underline {
         run = run.with_style(bold, italic, underline);
     }

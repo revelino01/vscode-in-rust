@@ -3,8 +3,8 @@
 use crate::search::engine::{parse_nucleo_pattern, score_nucleo_match};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher};
 use rustcode_platform::render::{
-    ime_text_display_width, render_ime_preedit, EventResult, FontMetrics, GlyphRun,
-    ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Scene, Shadow, View,
+    measure_label_width, push_label_glyph_runs, render_ime_preedit, EventResult, FontMetrics,
+    GlyphRun, ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Scene, Shadow, View,
     WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
@@ -453,14 +453,14 @@ impl CommandPaletteView {
                 ("> ", self.model.query.as_str())
             };
         let prompt_w = font.text_width(prompt_str);
-        let query_w = ime_text_display_width(display_query) as f32 * font.char_width;
+        let query_w = font.line_full_width(display_query, 4);
         let preedit_w = self
             .ime_composition
             .as_ref()
             .filter(|c| !c.text.is_empty())
             .map_or(0.0, |c| {
                 let (_, sel_end) = c.selection_range();
-                ime_text_display_width(&c.text[..sel_end]) as f32 * font.char_width
+                font.line_prefix_width(&c.text, sel_end, 4)
             });
         let x = (prompt_x + prompt_w + query_w + preedit_w)
             .clamp(bounds.min_x(), (max_input_x - 2.0).max(bounds.min_x()));
@@ -528,29 +528,36 @@ impl View for CommandPaletteView {
 
         // Prompt
         if prompt_w > 0.0 && text_h > 0.0 {
-            scene.push_text(GlyphRun::new(
-                prompt_str.to_string(),
-                Point::new(prompt_x, text_y),
-                Rect::from_xywh(prompt_x, text_y, prompt_w, text_h),
-                theme.command_palette_fg,
-                font.font_size,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    prompt_str.to_string(),
+                    Point::new(prompt_x, text_y),
+                    Rect::from_xywh(prompt_x, text_y, prompt_w, text_h),
+                    theme.command_palette_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         // Query text or placeholder
         let query_x = (prompt_x + prompt_w).min(max_input_x);
-        let query_w = (ime_text_display_width(display_query) as f32 * font.char_width)
+        let query_w = font
+            .line_full_width(display_query, 4)
             .min((max_input_x - query_x).max(0.0));
         let active_preedit = self.ime_composition.as_ref().filter(|c| !c.text.is_empty());
 
         if !display_query.is_empty() && query_w > 0.0 && text_h > 0.0 {
-            scene.push_text(GlyphRun::new(
-                display_query.to_string(),
-                Point::new(query_x, text_y),
-                Rect::from_xywh(query_x, text_y, query_w, text_h),
-                theme.command_palette_fg,
-                font.font_size,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    display_query.to_string(),
+                    Point::new(query_x, text_y),
+                    Rect::from_xywh(query_x, text_y, query_w, text_h),
+                    theme.command_palette_fg,
+                    font.font_size,
+                )
+                .with_font_metrics(font),
+            );
         } else if display_query.is_empty() && active_preedit.is_none() && text_h > 0.0 {
             let placeholder = match self.model.mode {
                 QuickInputMode::Command => self
@@ -569,16 +576,20 @@ impl View for CommandPaletteView {
                     .localizer
                     .t("commandPalette.linePlaceholder", "Type a line number to go to..."),
             };
-            let ph_w = (ime_text_display_width(&placeholder) as f32 * font.char_width)
+            let ph_w = font
+                .line_full_width(&placeholder, 4)
                 .min((max_input_x - query_x).max(0.0));
             if ph_w > 0.0 {
-                scene.push_text(GlyphRun::new(
-                    placeholder,
-                    Point::new(query_x, text_y),
-                    Rect::from_xywh(query_x, text_y, ph_w, text_h),
-                    theme.tab_inactive_fg,
-                    font.font_size,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        placeholder,
+                        Point::new(query_x, text_y),
+                        Rect::from_xywh(query_x, text_y, ph_w, text_h),
+                        theme.tab_inactive_fg,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
             }
         }
 
@@ -656,13 +667,16 @@ impl View for CommandPaletteView {
                 } else {
                     theme.command_palette_fg
                 };
-                scene.push_text(GlyphRun::new(
-                    prompt_msg,
-                    Point::new(label_x, item_y),
-                    Rect::from_xywh(label_x, item_y, label_w, item_h),
-                    color,
-                    font.font_size,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        prompt_msg,
+                        Point::new(label_x, item_y),
+                        Rect::from_xywh(label_x, item_y, label_w, item_h),
+                        color,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
             }
             return;
         }
@@ -678,13 +692,16 @@ impl View for CommandPaletteView {
             let label_w = font.text_width(msg).min(avail_w);
             let item_h = font.line_height.min((bounds.max_y() - item_y).max(0.0));
             if label_w > 0.0 && item_h > 0.0 {
-                scene.push_text(GlyphRun::new(
-                    msg.to_string(),
-                    Point::new(label_x, item_y),
-                    Rect::from_xywh(label_x, item_y, label_w, item_h),
-                    theme.tab_inactive_fg,
-                    font.font_size,
-                ));
+                scene.push_text(
+                    GlyphRun::new(
+                        msg.to_string(),
+                        Point::new(label_x, item_y),
+                        Rect::from_xywh(label_x, item_y, label_w, item_h),
+                        theme.tab_inactive_fg,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
             }
             return;
         }
@@ -711,7 +728,7 @@ impl View for CommandPaletteView {
                 );
             }
 
-            // Category + label
+            // Category + label (renders `$(name)` Codicons when present)
             let display_str = match &item.category {
                 Some(cat) => format!("{}: {}", cat, item.label),
                 None => item.label.clone(),
@@ -720,31 +737,40 @@ impl View for CommandPaletteView {
             let item_y = row_y + ((clamped_row_h - font.line_height) / 2.0).max(0.0);
             let item_h = font.line_height.min((bounds.max_y() - item_y).max(0.0));
             let avail_label_w = (bounds.max_x() - label_x - 8.0).max(0.0);
-            let label_w = font.text_width(&display_str).min(avail_label_w);
+            let label_w = measure_label_width(&display_str, font, font.font_size).min(avail_label_w);
 
             if label_w > 0.0 && item_h > 0.0 {
-                scene.push_text(GlyphRun::new(
-                    display_str,
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &display_str,
                     Point::new(label_x, item_y),
                     Rect::from_xywh(label_x, item_y, label_w, item_h),
-                    theme.command_palette_fg,
+                    font,
                     font.font_size,
-                ));
+                    theme.command_palette_fg,
+                    false,
+                    false,
+                    false,
+                );
             }
 
             // Keybinding badge if present
             if let Some(kb) = &item.keybinding {
-                let raw_kb_w = font.text_width(kb);
+                let kb_size = font.font_size * 0.9;
+                let raw_kb_w = font.text_width_sized(kb, kb_size);
                 let kb_x = (bounds.max_x() - 14.0 - raw_kb_w).max(label_x);
                 let kb_w = raw_kb_w.min((bounds.max_x() - kb_x - 4.0).max(0.0));
                 if kb_w > 0.0 && item_h > 0.0 {
-                    scene.push_text(GlyphRun::new(
-                        kb.clone(),
-                        Point::new(kb_x, item_y),
-                        Rect::from_xywh(kb_x, item_y, kb_w, item_h),
-                        theme.tab_inactive_fg,
-                        font.font_size * 0.9,
-                    ));
+                    scene.push_text(
+                        GlyphRun::new(
+                            kb.clone(),
+                            Point::new(kb_x, item_y),
+                            Rect::from_xywh(kb_x, item_y, kb_w, item_h),
+                            theme.tab_inactive_fg,
+                            kb_size,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
             }
         }

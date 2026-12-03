@@ -191,7 +191,7 @@ impl WorkbenchWindow {
         self.view.focused_region = FocusedRegion::Editor;
     }
 
-    fn show_pick(&mut self, id: &str, title: &str, items: Vec<Value>) {
+    pub(super) fn show_pick(&mut self, id: &str, title: &str, items: Vec<Value>) {
         self.view.prompt_overlay.open_builtin_quick_pick(
             id,
             Some(title.to_string()),
@@ -556,6 +556,7 @@ impl WorkbenchWindow {
     pub(super) fn handle_workbench_pick(&mut self, id: &str, value: &Value) {
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
         match id {
+            super::notebooks::KERNEL_PICK => self.choose_notebook_kernel(value),
             RECENT_EDITORS_PICK => {
                 if let Some(uri) = text("uri") {
                     self.activate_uri(&uri);

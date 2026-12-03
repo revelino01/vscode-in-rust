@@ -1552,6 +1552,7 @@ impl RuntimeLoop {
 
         // 4. Poll WorkbenchWindow runtime events (PTY, LSP, DAP, Webview IPC, commands)
         window.poll_runtime_events();
+        self.start_notebook_runs(window);
 
         // 5. Drive NodeExtHostProcess auto-activation & bounded crash recovery
         self.process_ext_host(window);
@@ -1579,6 +1580,32 @@ impl RuntimeLoop {
                     .notifications
                     .push_builtin_info("builtin:debugStart", &err, &[]);
             }
+        }
+    }
+
+    /// Send queued cells to their extension notebook controllers.
+    fn start_notebook_runs(&self, window: &mut WorkbenchWindow) {
+        let Some(bridge) = window.language_bridge.clone() else {
+            return;
+        };
+        for run in window.take_notebook_runs() {
+            let bridge = Arc::clone(&bridge);
+            self.runtime.handle().spawn(async move {
+                let result = bridge
+                    .request_notebook_execute_cells(
+                        &run.controller_id,
+                        &run.uri,
+                        &run.indices,
+                        &run.cells,
+                    )
+                    .await;
+                // The request times out while a long cell is still running.
+                if let Err(err) = result {
+                    if !err.starts_with("Timed out") {
+                        eprintln!("Warning: notebook execution failed: {err}");
+                    }
+                }
+            });
         }
     }
 

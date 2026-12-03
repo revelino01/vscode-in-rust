@@ -188,6 +188,8 @@ struct PendingDapSnapshot {
 }
 
 mod commands;
+mod notebooks;
+pub use notebooks::NotebookRun;
 
 pub struct WorkbenchWindow {
     pub view: WorkbenchView,
@@ -223,6 +225,7 @@ pub struct WorkbenchWindow {
     pending_keybinding_command: Option<String>,
     /// Set by F5; the runtime loop starts the debug session (it is async).
     pub pending_debug_start: bool,
+    notebook_runs: notebooks::NotebookRunState,
     pub json_validation: JsonValidationRegistry,
     pub problem_matchers: ProblemMatcherRegistry,
     pub workspace_edit_undo: WorkspaceEditUndoStack,
@@ -480,6 +483,7 @@ impl WorkbenchWindow {
             user_keybindings_path: None,
             pending_keybinding_command: None,
             pending_debug_start: false,
+            notebook_runs: Default::default(),
             json_validation: JsonValidationRegistry::new(),
             problem_matchers: ProblemMatcherRegistry::new(),
             workspace_edit_undo: WorkspaceEditUndoStack::new(),
@@ -3264,6 +3268,7 @@ impl WorkbenchWindow {
 
     pub fn poll_runtime_events(&mut self) {
         self.poll_terminal_ptys();
+        self.poll_notebooks();
         self.sync_webview_outbound_messages();
         self.sync_all();
     }

@@ -1637,8 +1637,24 @@ pub enum NotebookAction {
     DocumentChanged,
 }
 
+/// An extension controller chosen in the kernel picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalKernel {
+    pub id: String,
+    pub label: String,
+}
+
+/// What the view needs the window to do for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotebookRequest {
+    SelectKernel,
+    /// Run these cells on the selected extension controller.
+    Execute(Vec<usize>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotebookClickTarget {
+    SelectKernel,
     RunAll,
     AddCode,
     AddMarkdown,
@@ -1658,6 +1674,9 @@ pub struct NotebookEditorView {
     pub editing_cell: bool,
     pub scroll_top: f32,
     pub last_action: Option<NotebookAction>,
+    /// `None` runs cells on the built-in kernel.
+    pub external_kernel: Option<ExternalKernel>,
+    pending_request: Option<NotebookRequest>,
     pub grammar_registry: Arc<GrammarRegistry>,
     pub theme: ColorTheme,
     pub hit_targets: RwLock<Vec<(Rect, NotebookClickTarget)>>,
@@ -1688,6 +1707,8 @@ impl NotebookEditorView {
             editing_cell: false,
             scroll_top: 0.0,
             last_action: None,
+            external_kernel: None,
+            pending_request: None,
             grammar_registry: Arc::new(GrammarRegistry::new()),
             theme: ThemeService::default_dark_theme(),
             hit_targets: RwLock::new(Vec::new()),
@@ -1721,14 +1742,30 @@ impl NotebookEditorView {
         Self::new(doc)
     }
 
+    pub fn take_request(&mut self) -> Option<NotebookRequest> {
+        self.pending_request.take()
+    }
+
+    fn request_execution(&mut self, indices: Vec<usize>) {
+        match &mut self.pending_request {
+            Some(NotebookRequest::Execute(queued)) => queued.extend(indices),
+            _ => self.pending_request = Some(NotebookRequest::Execute(indices)),
+        }
+    }
+
     pub fn execute_cell(&mut self, index: usize) {
-        if let Some(cell) = self.document.cells.get_mut(index) {
-            if cell.kind == CellKind::Code {
+        let Some(kind) = self.document.cells.get(index).map(|cell| cell.kind) else {
+            return;
+        };
+        if kind == CellKind::Code {
+            if self.external_kernel.is_some() {
+                self.request_execution(vec![index]);
+            } else if let Some(cell) = self.document.cells.get_mut(index) {
                 self.kernel.execute_cell(cell);
                 self.document.is_dirty = true;
             }
-            self.last_action = Some(NotebookAction::CellExecuted(index));
         }
+        self.last_action = Some(NotebookAction::CellExecuted(index));
     }
 
     pub fn execute_active_cell(&mut self) {
@@ -1738,7 +1775,19 @@ impl NotebookEditorView {
     }
 
     pub fn execute_all_cells(&mut self) {
-        self.kernel.execute_all(&mut self.document);
+        if self.external_kernel.is_some() {
+            let code: Vec<usize> = self
+                .document
+                .cells
+                .iter()
+                .enumerate()
+                .filter(|(_, cell)| cell.kind == CellKind::Code)
+                .map(|(index, _)| index)
+                .collect();
+            self.request_execution(code);
+        } else {
+            self.kernel.execute_all(&mut self.document);
+        }
         self.last_action = Some(NotebookAction::AllExecuted);
     }
 
@@ -1944,12 +1993,19 @@ impl View for NotebookEditorView {
             btn_x += btn_w + 6.0;
         }
 
-        // Right-aligned kernel label
-        let kernel_label = format!("{} (#{})", self.kernel.label, self.kernel.execution_counter);
+        // Right-aligned kernel picker
+        let kernel_label = match &self.external_kernel {
+            Some(kernel) => kernel.label.clone(),
+            None => format!("{} (#{})", self.kernel.label, self.kernel.execution_counter),
+        };
         let kernel_w = font.text_width(&kernel_label) + 12.0;
         if bounds.max_x() - kernel_w > btn_x + 8.0 {
             let kx = bounds.max_x() - kernel_w - 8.0;
             let ky = bounds.min_y() + (toolbar_h - font.line_height) / 2.0;
+            targets.push((
+                Rect::from_xywh(kx - 4.0, btn_y, kernel_w + 8.0, btn_h),
+                NotebookClickTarget::SelectKernel,
+            ));
             scene.push_text(GlyphRun::new(
                 kernel_label,
                 Point::new(kx, ky),
@@ -2291,6 +2347,9 @@ impl View for NotebookEditorView {
                     return EventResult::Ignored;
                 };
                 match target {
+                    NotebookClickTarget::SelectKernel => {
+                        self.pending_request = Some(NotebookRequest::SelectKernel);
+                    }
                     NotebookClickTarget::RunAll => self.execute_all_cells(),
                     NotebookClickTarget::AddCode => {
                         self.add_code_cell();
@@ -2450,6 +2509,24 @@ impl View for NotebookEditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_external_kernel_queues_code_cells_instead_of_running_them() {
+        let mut view = NotebookEditorView::default();
+        view.document.cells = vec![NotebookCell::markdown("# t"), NotebookCell::code("1")];
+        view.external_kernel = Some(ExternalKernel {
+            id: "ext".to_string(),
+            label: "Extension Kernel".to_string(),
+        });
+        view.execute_all_cells();
+        view.execute_cell(1);
+        assert_eq!(
+            view.take_request(),
+            Some(NotebookRequest::Execute(vec![1, 1]))
+        );
+        assert!(view.document.cells[1].outputs.is_empty());
+        assert_eq!(view.take_request(), None);
+    }
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{MouseEvent, ScrollEvent};
 

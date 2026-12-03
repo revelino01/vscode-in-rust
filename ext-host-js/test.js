@@ -120,8 +120,10 @@ const serDisp = vscode.notebooks.registerNotebookSerializer('jupyter-notebook', 
 });
 
 let executedCount = 0;
+let executedCells = [];
 const ctrl = vscode.notebooks.createNotebookController('pure-rust', 'jupyter-notebook', 'Pure Rust', (cells) => {
   executedCount += cells.length;
+  executedCells = cells;
 });
 const exec = ctrl.createNotebookCellExecution({ index: 0, notebookUri: 'file:///demo.ipynb' });
 exec.start(100);
@@ -144,9 +146,13 @@ exec.end(true, 200);
   await rpc.handleIncomingRequest('notebooks.executeCells', {
     controllerId: 'pure-rust',
     cells: [nbCell],
+    cellIndices: [3],
     notebook: { uri: 'file:///demo.ipynb' },
   });
   assert(executedCount === 1, 'executeCells RPC failed');
+  assert(executedCells[0].index === 3, 'executeCells did not set the cell index');
+  assert(executedCells[0].notebookUri === 'file:///demo.ipynb', 'executeCells did not set the notebook');
+  assert(executedCells[0].document.getText() === 'x = 1', 'executeCells did not provide the document');
 
   ctrl.dispose();
   serDisp.dispose();

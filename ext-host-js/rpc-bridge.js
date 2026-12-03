@@ -1139,12 +1139,26 @@ const rpc = {
       return res instanceof Uint8Array ? Array.from(res) : res;
     }
     if (method === 'notebooks.executeCells' || method === 'NotebookController.execute') {
-      const { controllerId, providerId, cells, notebook } = params;
+      const { controllerId, providerId, cells, cellIndices, notebook } = params;
+      const notebookUri = (notebook && notebook.uri) || '';
+      // Controllers read `cell.document` and report results against `cell.index`.
+      const documents = (cells || []).map((cell, i) => ({
+        ...cell,
+        index:
+          Array.isArray(cellIndices) && typeof cellIndices[i] === 'number'
+            ? cellIndices[i]
+            : cell.index,
+        notebookUri,
+        document: cell.document || {
+          getText: () => cell.value || '',
+          languageId: cell.languageId || '',
+        },
+      }));
       return await this.invokeProvider(
         'NotebookController',
         controllerId || providerId,
         'execute',
-        cells || [],
+        documents,
         notebook || {}
       );
     }

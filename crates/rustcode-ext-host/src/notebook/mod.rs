@@ -222,6 +222,13 @@ impl ExtHostNotebookManager {
             .cloned()
     }
 
+    /// Forget a cell's outputs before it runs again.
+    pub fn clear_cell_outputs(&self, notebook_uri: &str, cell_index: usize) {
+        self.cell_outputs
+            .write()
+            .remove(&(notebook_uri.to_string(), cell_index));
+    }
+
     pub fn get_cell_outputs(
         &self,
         notebook_uri: &str,

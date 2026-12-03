@@ -58,7 +58,20 @@ impl Default for ConfigurationService {
 impl ConfigurationService {
     pub fn new() -> Self {
         let defaults = json!({
-            "explorer": { "compactFolders": true },
+            "explorer": {
+                "compactFolders": true,
+                "fileNesting": {
+                    "enabled": false,
+                    "patterns": {
+                        "*.ts": "${capture}.js",
+                        "*.js": "${capture}.js.map, ${capture}.min.js, ${capture}.d.ts",
+                        "*.jsx": "${capture}.js",
+                        "*.tsx": "${capture}.ts",
+                        "tsconfig.json": "tsconfig.*.json",
+                        "package.json": "package-lock.json, yarn.lock, pnpm-lock.yaml"
+                    }
+                }
+            },
             "editor": {
                 "fontFamily": crate::render::default_monospace_font_family(),
                 "smoothScrolling": false,
@@ -806,7 +819,10 @@ fn lookup_in_layer_parts(cur: &Value, parts: &[&str]) -> Option<Value> {
 fn is_leaf_object_setting(path: &str) -> bool {
     matches!(
         path,
-        "files.exclude" | "search.exclude" | "workbench.colorCustomizations"
+        "files.exclude"
+            | "search.exclude"
+            | "workbench.colorCustomizations"
+            | "explorer.fileNesting.patterns"
     )
         || path.ends_with(".files.exclude")
         || path.ends_with(".search.exclude")

@@ -1517,6 +1517,34 @@ impl WorkbenchWindow {
         }
     }
 
+    /// `explorer.fileNesting.patterns` when nesting is enabled.
+    fn nesting_patterns(&self) -> Vec<(String, Vec<String>)> {
+        let enabled = self
+            .config
+            .get::<bool>("explorer.fileNesting.enabled")
+            .unwrap_or(false);
+        if !enabled {
+            return Vec::new();
+        }
+        let Some(patterns) = self.config.get_value("explorer.fileNesting.patterns") else {
+            return Vec::new();
+        };
+        patterns
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(parent, children)| {
+                let children = children
+                    .as_str()?
+                    .split(',')
+                    .map(|c| c.trim().to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect();
+                Some((parent.clone(), children))
+            })
+            .collect()
+    }
+
     /// Apply `workbench.iconTheme` to every view that draws file icons.
     fn sync_file_icons(&mut self) {
         let id = self.config.get::<String>("workbench.iconTheme");
@@ -1553,6 +1581,7 @@ impl WorkbenchWindow {
             }
         }
         self.sync_file_icons();
+        self.view.explorer.file_nesting = self.nesting_patterns();
         self.view.explorer.compact_folders = self
             .config
             .get::<bool>("explorer.compactFolders")

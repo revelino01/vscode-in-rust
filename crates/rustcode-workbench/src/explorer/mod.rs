@@ -86,6 +86,62 @@ fn copy_tree(source: &Path, destination: &Path, depth: usize) -> std::io::Result
     }
 }
 
+/// `explorer.fileNesting.patterns`: parent pattern and the child patterns nested under it.
+pub type NestingPatterns = Vec<(String, Vec<String>)>;
+
+/// The part of `name` matched by the single `*` of `pattern`; for a literal pattern, the name
+/// without its extension.
+fn nesting_capture<'a>(pattern: &str, name: &'a str) -> Option<&'a str> {
+    match pattern.split_once('*') {
+        Some((prefix, suffix)) => name.strip_prefix(prefix)?.strip_suffix(suffix),
+        None => (pattern == name).then(|| name.rsplit_once('.').map_or(name, |(stem, _)| stem)),
+    }
+}
+
+/// Files of one folder, each with the siblings nested under it.
+fn nest_siblings<'a>(
+    siblings: &'a [FileTreeNode],
+    patterns: &NestingPatterns,
+) -> Vec<(&'a FileTreeNode, Vec<&'a FileTreeNode>)> {
+    let mut nested: Vec<Vec<&FileTreeNode>> = vec![Vec::new(); siblings.len()];
+    let mut taken = vec![false; siblings.len()];
+    for (parent_index, parent) in siblings.iter().enumerate() {
+        if parent.is_dir || taken[parent_index] {
+            continue;
+        }
+        for (parent_pattern, child_patterns) in patterns {
+            let Some(capture) = nesting_capture(parent_pattern, &parent.name) else {
+                continue;
+            };
+            for child_pattern in child_patterns {
+                let expected = child_pattern.replace("${capture}", capture);
+                for (index, child) in siblings.iter().enumerate() {
+                    let matches = match expected.split_once('*') {
+                        Some(_) => nesting_capture(&expected, &child.name).is_some(),
+                        None => child.name == expected,
+                    };
+                    if matches
+                        && index != parent_index
+                        && !child.is_dir
+                        && !taken[index]
+                        && nested[index].is_empty()
+                    {
+                        taken[index] = true;
+                        nested[parent_index].push(child);
+                    }
+                }
+            }
+        }
+    }
+    siblings
+        .iter()
+        .zip(nested)
+        .zip(taken)
+        .filter(|(_, taken)| !taken)
+        .map(|(pair, _)| pair)
+        .collect()
+}
+
 /// Badge colour VS Code uses for a git status.
 fn git_color(status: GitStatusKind, fallback: Rgba) -> Rgba {
     let hex = match status {
@@ -428,6 +484,8 @@ pub struct ExplorerRow {
     pub depth: usize,
     pub is_expanded: bool,
     pub is_selected: bool,
+    /// A file with other files nested under it.
+    pub has_nested: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -858,6 +916,8 @@ pub struct FileExplorerView {
     pub git_decorations: HashMap<PathBuf, GitStatusKind>,
     /// `explorer.compactFolders`: show chains of single child folders as one row.
     pub compact_folders: bool,
+    /// Empty unless `explorer.fileNesting.enabled`.
+    pub file_nesting: NestingPatterns,
     /// Copied or cut entry; `true` means cut.
     clipboard: Option<(PathBuf, bool)>,
 }
@@ -885,6 +945,7 @@ impl FileExplorerView {
             file_icons: FileIcons::default(),
             git_decorations: HashMap::new(),
             compact_folders: false,
+            file_nesting: Vec::new(),
             clipboard: None,
         }
     }
@@ -912,6 +973,7 @@ impl FileExplorerView {
                 &self.model.expanded_paths,
                 &self.model.selected_path,
                 self.compact_folders,
+                &self.file_nesting,
                 &mut rows,
             );
         }
@@ -924,6 +986,7 @@ impl FileExplorerView {
         expanded_paths: &HashSet<PathBuf>,
         selected_path: &Option<PathBuf>,
         compact: bool,
+        nesting: &NestingPatterns,
         rows: &mut Vec<ExplorerRow>,
     ) {
         // Follow single-folder chains (never the workspace root) and act on the deepest one.
@@ -953,19 +1016,40 @@ impl FileExplorerView {
             depth,
             is_expanded,
             is_selected,
+            has_nested: false,
         });
 
         if node.is_dir && is_expanded {
             if let Some(children) = &node.children {
-                for child in children {
+                for (child, nested) in nest_siblings(children, nesting) {
+                    let row = rows.len();
                     Self::flatten_node(
                         child,
                         depth + 1,
                         expanded_paths,
                         selected_path,
                         compact,
+                        nesting,
                         rows,
                     );
+                    if nested.is_empty() {
+                        continue;
+                    }
+                    rows[row].has_nested = true;
+                    if !rows[row].is_expanded {
+                        continue;
+                    }
+                    for file in nested {
+                        Self::flatten_node(
+                            file,
+                            depth + 2,
+                            expanded_paths,
+                            selected_path,
+                            compact,
+                            nesting,
+                            rows,
+                        );
+                    }
                 }
             }
         }
@@ -2087,6 +2171,25 @@ impl View for FileExplorerView {
             let indent_offset = (8.0 + (row.depth as f32 * 14.0)).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
             let name_x = indent_x + 18.0;
+            if row.has_nested {
+                let chevron = if row.is_expanded {
+                    "$(chevron-down)"
+                } else {
+                    "$(chevron-right)"
+                };
+                let _ = push_label_glyph_runs(
+                    scene,
+                    chevron,
+                    Point::new(indent_x, row_rect.min_y()),
+                    row_rect,
+                    font,
+                    font.font_size,
+                    theme.sidebar_fg,
+                    false,
+                    false,
+                    false,
+                );
+            }
             let icon_advance = if row.is_dir {
                 let chevron = if row.is_expanded {
                     "$(chevron-down)"
@@ -2394,7 +2497,10 @@ impl View for FileExplorerView {
                                 current_pos: mouse.position,
                                 active: false,
                             });
-                            if row.is_dir {
+                            let on_chevron = row.has_nested
+                                && mouse.position.x
+                                    < row_rect.min_x() + 26.0 + row.depth as f32 * 14.0;
+                            if row.is_dir || on_chevron {
                                 self.model.toggle_expanded(&row.path);
                                 self.last_action = Some(ExplorerAction::ToggleDir(row.path.clone()));
                             } else {
@@ -2765,6 +2871,32 @@ mod tests {
         assert_eq!(names, ["ws", "a/b", "x.rs"]);
         view.compact_folders = false;
         assert_eq!(view.flattened_rows().len(), 2);
+    }
+
+    #[test]
+    fn test_explorer_file_nesting_hides_children_until_expanded() {
+        let mut root = FileTreeNode::new_dir(PathBuf::from("/ws"));
+        root.children = Some(
+            ["app.js", "app.js.map", "app.ts", "other.txt"]
+                .iter()
+                .map(|name| FileTreeNode::new_file(PathBuf::from(format!("/ws/{name}"))))
+                .collect(),
+        );
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![root]);
+        explorer.expanded_paths.insert(PathBuf::from("/ws"));
+        let mut view = FileExplorerView::new(explorer);
+        view.file_nesting = vec![("*.ts".to_string(), vec!["${capture}.js".to_string()])];
+
+        let names = |view: &FileExplorerView| -> Vec<String> {
+            view.flattened_rows().into_iter().map(|r| r.name).collect()
+        };
+        assert_eq!(names(&view), ["ws", "app.js.map", "app.ts", "other.txt"]);
+        view.model.toggle_expanded(&PathBuf::from("/ws/app.ts"));
+        assert_eq!(
+            names(&view),
+            ["ws", "app.js.map", "app.ts", "app.js", "other.txt"]
+        );
     }
 
     #[test]

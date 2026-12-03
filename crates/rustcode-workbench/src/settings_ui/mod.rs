@@ -485,6 +485,42 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             SettingsValueType::String,
             Value::from("Default Light Modern"),
         ),
+        SettingsItem::new(
+            "workbench.startupEditor",
+            "Workbench",
+            "Startup Editor",
+            "Which editor is shown at startup when nothing is opened.",
+            SettingsValueType::Enum(vec!["welcomePage".into(), "none".into()]),
+            Value::from("welcomePage"),
+        ),
+        SettingsItem::new(
+            "workbench.colorCustomizations",
+            "Workbench",
+            "Color Customizations",
+            "Overrides colours of the current color theme; \"[Theme Name]\" blocks apply to one theme.",
+            SettingsValueType::Object,
+            serde_json::json!({}),
+        ),
+        SettingsItem::new(
+            "editor.cursorBlinking",
+            "Editor",
+            "Cursor Blinking",
+            "Controls the cursor animation style.",
+            SettingsValueType::Enum(vec!["blink".into(), "solid".into()]),
+            Value::from("blink"),
+        ),
+        SettingsItem::new(
+            "files.hotExit",
+            "Files",
+            "Hot Exit",
+            "Whether unsaved files are remembered between sessions.",
+            SettingsValueType::Enum(vec![
+                "off".into(),
+                "onExit".into(),
+                "onExitAndWindowClose".into(),
+            ]),
+            Value::from("onExit"),
+        ),
     ]
 }
 
@@ -1707,7 +1743,7 @@ mod tests {
     fn test_settings_ui_category_and_search_filtering() {
         let mut view = SettingsUiView::default();
 
-        // Top-level category: editor (17 items incl. font settings & accessibilitySupport)
+        // Top-level category: editor (18 items incl. font settings, cursorBlinking & accessibilitySupport)
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
         let editor_items: Vec<_> = view
             .state
@@ -1715,7 +1751,7 @@ mod tests {
             .into_iter()
             .map(|i| i.key.as_str())
             .collect();
-        assert_eq!(editor_items.len(), 17);
+        assert_eq!(editor_items.len(), 18);
         assert!(editor_items.contains(&"editor.fontSize"));
 
         // Combined category + search
@@ -1733,7 +1769,7 @@ mod tests {
 
         // Clear search while category remains selected
         view.handle_action(SettingsUiAction::Search(String::new()));
-        assert_eq!(view.state.get_filtered().len(), 17);
+        assert_eq!(view.state.get_filtered().len(), 18);
 
         // Nested categories
         view.handle_action(SettingsUiAction::SelectCategory("editor.font".into()));

@@ -77,6 +77,10 @@ rustcode --remote tcp+host:8000                              # rustcode-server -
 RustCode installs `rustcode-server` on SSH hosts with a matching platform. Language servers,
 debuggers, terminals and the extension host run on the remote side.
 
+The Remote Explorer in the activity bar lists SSH hosts and running containers. To reach a
+service running on the remote, open the **Ports** panel and choose **Forward a Port**; it is then
+available on `localhost`. Dev container `forwardPorts` are forwarded automatically.
+
 ## Tasks, debugging, terminal
 
 - Tasks come from `.vscode/tasks.json` (Ctrl+Shift+B runs the default build task). Problem
@@ -95,6 +99,11 @@ debuggers, terminals and the extension host run on the remote side.
 | Open recent folder | Ctrl+R | Ctrl+R |
 | Color theme | Ctrl+K Ctrl+T | Cmd+K Cmd+T |
 | Keyboard shortcuts | Ctrl+K Ctrl+S | Cmd+K Cmd+S |
+
+Keyboard Shortcuts opens a table: type to search, Enter rebinds the selected command, Delete
+resets it. In a notebook, click the kernel name to run cells on a kernel from an extension.
+`explorer.fileNesting.enabled` groups related files, and `editor.smoothScrolling` animates
+wheel scrolling.
 
 Theme picks and rebinding write `settings.json` / `keybindings.json`; a file that contains
 comments is left untouched and you are asked to edit it by hand.

@@ -109,9 +109,10 @@ Status: **parity** = behaves like VS Code for everyday use; **partial** = presen
 
 The tables above describe 1.0. Phase 13 added (not yet verified by CI): full screen, line and
 selection commands, marker navigation, Go Back/Forward, editor history, Open Recent, theme and
-profile pickers, a keyboard shortcuts list, and a Welcome page.
+profile pickers, a table-style keyboard shortcuts editor, a Welcome page, file nesting, the
+Remote Explorer view, a Ports panel with port forwarding, a notebook kernel picker, a macOS
+application menu, overlay scrollbars, smooth scrolling and widget color tokens.
 
-Still missing: remote explorer and ports views, notebook kernel picker, file nesting, a
-table-style keybindings editor, a native macOS menu, and
-VS Code styling for hover, peek, find, quick input, notifications, dialogs and scrollbars. See
+Still missing: VS Code's full color-token list and keybinding `when` clauses, interrupt for
+extension notebook kernels, automatic port detection, and committed reference screenshots. See
 the Phase 13 section of `rustcode-implementation-plan.md`.

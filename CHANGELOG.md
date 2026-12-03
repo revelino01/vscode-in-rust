@@ -18,6 +18,10 @@ Phase 13 (native GUI and VS Code parity). Written without local builds; not yet 
 - Line and selection commands, Go Back/Forward, reopen closed editor, recent pickers, theme and
   profile pickers, keyboard shortcuts list, Welcome page, explorer git badges and file
   copy/paste, search results editor.
+- Table-style keyboard shortcuts editor, explorer file nesting, notebook kernel picker.
+- Remote Explorer view, Ports panel and port forwarding (`rustcode-server` gains `tcp.connect`,
+  loopback only; dev container `forwardPorts` are forwarded).
+- macOS application menu, overlay scrollbars, `editor.smoothScrolling`, widget color tokens.
 - `--smoke-screenshot`, `--test-driver`, `tests/phase13-e2e`, golden screenshot tests.
 
 ### Changed

@@ -55,6 +55,11 @@ pub struct CliOptions {
     pub import_from: Option<String>,
     /// `--dry-run` for `--import-vscode`: report without writing or installing anything.
     pub dry_run: bool,
+    /// `--smoke-screenshot <PNG>`: GUI smoke test. Render the desktop window, write a screenshot
+    /// rendered through `WgpuRenderSurface::new_headless`, then exit.
+    pub smoke_screenshot: Option<PathBuf>,
+    /// `--smoke-frames <N>`: window frames to present before the smoke screenshot.
+    pub smoke_frames: Option<u32>,
 }
 
 impl CliOptions {
@@ -141,7 +146,10 @@ Options:
                               from VS Code, then exit
       --from <SOURCE>         With --import-vscode: code, insiders, vscodium, portable, or a
                               path to a VS Code User directory
-      --dry-run               With --import-vscode: show what would be imported"
+      --dry-run               With --import-vscode: show what would be imported
+      --smoke-screenshot <PNG>
+                              GUI smoke test: render, save a screenshot and exit
+      --smoke-frames <N>      Frames to present before the smoke screenshot (default 10)"
 }
 
 /// Parse arguments from `std::env::args_os()` (skipping argv[0]).
@@ -186,6 +194,25 @@ where
             "--disable-extensions" => opts.disable_extensions = true,
             "--import-vscode" => opts.import_vscode = true,
             "--dry-run" => opts.dry_run = true,
+            "--smoke-screenshot" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue(s.to_string()))?;
+                if val.is_empty() {
+                    return Err(CliError::EmptyValue(s.to_string()));
+                }
+                opts.smoke_screenshot = Some(PathBuf::from(val));
+            }
+            "--smoke-frames" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| CliError::MissingValue(s.to_string()))?;
+                let frames = val
+                    .to_str()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .ok_or_else(|| CliError::EmptyValue(s.to_string()))?;
+                opts.smoke_frames = Some(frames.max(1));
+            }
             "--from" => {
                 let val = iter
                     .next()
@@ -602,5 +629,16 @@ mod tests {
             parse_cli_args(["--locale="]).unwrap_err(),
             CliError::EmptyValue("--locale".to_string())
         );
+    }
+
+    #[test]
+    fn test_parse_smoke_screenshot_flags() {
+        let args = ["--gui", "--smoke-screenshot", "out.png", "--smoke-frames", "3"];
+        let CliAction::Run(opts) = parse_cli_args(args).unwrap() else {
+            panic!("expected a run action");
+        };
+        assert_eq!(opts.smoke_screenshot, Some(PathBuf::from("out.png")));
+        assert_eq!(opts.smoke_frames, Some(3));
+        assert_eq!(opts.startup_mode(true), StartupMode::Desktop);
     }
 }

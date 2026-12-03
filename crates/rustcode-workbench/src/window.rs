@@ -953,7 +953,10 @@ impl WorkbenchWindow {
             PendingTrustAction::RunTestTask => {
                 self.handle_task_command("workbench.action.tasks.test");
             }
-            PendingTrustAction::RunDebugSession(_) => {
+            PendingTrustAction::RunDebugSession(config_index) => {
+                if let Some(idx) = config_index {
+                    self.view.debug_sidebar.select_launch_configuration(idx);
+                }
                 self.view.notifications.push_builtin_info(
                     "builtin:trustGrantedDebugReady",
                     "Workspace trusted. Re-run Debug to launch launch.json session.",

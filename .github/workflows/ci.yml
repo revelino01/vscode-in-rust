@@ -173,7 +173,7 @@ jobs:
 
       - name: Upload performance budget reports
         if: always()
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: perf-budgets-${{ matrix.os }}
           path: target/perf-budgets/*.json
@@ -272,7 +272,7 @@ jobs:
         run: pwsh -File scripts/package-installers.ps1
 
       - name: Upload installers
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v6
         with:
           name: installers-${{ matrix.os }}
           path: dist/installers/
@@ -281,3 +281,72 @@ jobs:
       - name: Enforce build-size budget (target/)
         shell: bash
         run: bash scripts/check-build-size.sh "${CARGO_TARGET_DIR}"
+
+  gui-smoke:
+    name: GUI smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux desktop system dependencies and software GPU drivers
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libssl-dev \
+            xvfb \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri \
+            fonts-dejavu-core
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build desktop binary
+        run: cargo build -j 2 -p rustcode-app --features desktop --bin rustcode
+
+      - name: Launch GUI and capture screenshot (Linux)
+        if: runner.os == 'Linux'
+        run: >-
+          xvfb-run -a -s "-screen 0 1920x1080x24"
+          cargo run -j 2 -p rustcode-app --features desktop --bin rustcode --
+          --gui --disable-extensions
+          --user-data-dir "${{ runner.temp }}/rustcode-data"
+          --extensions-dir "${{ runner.temp }}/rustcode-extensions"
+          --smoke-screenshot "gui-smoke/${{ matrix.os }}.png" .
+
+      - name: Launch GUI and capture screenshot (Windows/macOS)
+        if: runner.os != 'Linux'
+        run: >-
+          cargo run -j 2 -p rustcode-app --features desktop --bin rustcode --
+          --gui --disable-extensions
+          --user-data-dir "${{ runner.temp }}/rustcode-data"
+          --extensions-dir "${{ runner.temp }}/rustcode-extensions"
+          --smoke-screenshot "gui-smoke/${{ matrix.os }}.png" .
+
+      - name: Upload screenshots
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gui-smoke-${{ matrix.os }}
+          path: gui-smoke/
+          if-no-files-found: error

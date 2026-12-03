@@ -22,6 +22,7 @@ use rustcode_platform::render::{
 use rustcode_platform::storage::StorageBackend;
 use rustcode_workbench::WorkbenchWindow;
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
@@ -367,6 +368,35 @@ impl ManagedDesktopWindow {
     }
 }
 
+/// Window frames presented before `--smoke-screenshot` captures, unless `--smoke-frames` is given.
+const DEFAULT_SMOKE_FRAMES: u32 = 10;
+
+struct SmokeCapture {
+    path: PathBuf,
+    frames_remaining: u32,
+}
+
+/// Render the window's workbench into a headless surface of the same size and save it as PNG.
+/// Fails when the window has no GPU surface or the frame is a single flat colour.
+fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Result<(), String> {
+    if win.surface.is_none() {
+        return Err("The desktop window has no GPU surface".to_string());
+    }
+    let phys = win.os_window.inner_size();
+    let mut headless = WgpuRenderSurface::new_headless(phys.width, phys.height, win.scale_factor)?;
+    let _ = win.window.render(&mut headless);
+    let rgba = headless.read_rgba()?;
+    let first = rgba.get(..4).ok_or_else(|| "Empty screenshot".to_string())?;
+    if rgba.chunks_exact(4).all(|px| px == first) {
+        return Err("Screenshot is a single flat colour; nothing was drawn".to_string());
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    }
+    headless.save_png(path)
+}
+
 struct DesktopApp {
     context: RustCodeContext,
     runtime_loop: RuntimeLoop,
@@ -381,6 +411,8 @@ struct DesktopApp {
     proxy: EventLoopProxy<DesktopWakeEvent>,
     ticker_started: bool,
     runtime_shutdown_done: bool,
+    smoke: Option<SmokeCapture>,
+    smoke_result: Option<Result<(), String>>,
 }
 
 impl DesktopApp {
@@ -406,6 +438,8 @@ impl DesktopApp {
             proxy,
             ticker_started: false,
             runtime_shutdown_done: false,
+            smoke: None,
+            smoke_result: None,
         }
     }
 
@@ -702,6 +736,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         };
         let logical_id = win.logical_id;
         let mut focus_gained = false;
+        let mut smoke_finished = false;
 
         match event {
             WindowEvent::Resized(new_size) => {
@@ -808,8 +843,22 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         let _ = win.window.render(surface);
                     }
                 }
+                if let Some(smoke) = &mut self.smoke {
+                    smoke.frames_remaining = smoke.frames_remaining.saturating_sub(1);
+                    if smoke.frames_remaining == 0 {
+                        self.smoke_result = Some(capture_smoke_screenshot(win, &smoke.path));
+                        smoke_finished = true;
+                    }
+                }
             }
             _ => {}
+        }
+
+        if smoke_finished {
+            self.smoke = None;
+            self.perform_global_shutdown();
+            event_loop.exit();
+            return;
         }
 
         if focus_gained {
@@ -832,20 +881,25 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     let request = OpenRequest::from_cli(&opts);
     let wake_slot: Arc<Mutex<Option<EventLoopProxy<DesktopWakeEvent>>>> = Arc::new(Mutex::new(None));
     let wake_cb_slot = Arc::clone(&wake_slot);
-    let ipc_server = match SingleInstanceIpc::try_bind_or_forward(
-        &app_paths.user_data_dir,
-        &request,
-        Some(Arc::new(move || {
-            if let Some(proxy) = wake_cb_slot.lock().as_ref() {
-                let _ = proxy.send_event(DesktopWakeEvent::IpcOpenRequest);
+    // A smoke run must render its own window, never forward to a running instance.
+    let ipc_server = if opts.smoke_screenshot.is_some() {
+        None
+    } else {
+        match SingleInstanceIpc::try_bind_or_forward(
+            &app_paths.user_data_dir,
+            &request,
+            Some(Arc::new(move || {
+                if let Some(proxy) = wake_cb_slot.lock().as_ref() {
+                    let _ = proxy.send_event(DesktopWakeEvent::IpcOpenRequest);
+                }
+            })),
+        ) {
+            Ok(SingleInstanceBind::Forwarded) => return Ok(()),
+            Ok(SingleInstanceBind::Leader(srv)) => Some(srv),
+            Err(err) => {
+                eprintln!("Warning: single-instance IPC disabled ({err})");
+                None
             }
-        })),
-    ) {
-        Ok(SingleInstanceBind::Forwarded) => return Ok(()),
-        Ok(SingleInstanceBind::Leader(srv)) => Some(srv),
-        Err(err) => {
-            eprintln!("Warning: single-instance IPC disabled ({err})");
-            None
         }
     };
 
@@ -857,9 +911,20 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     let proxy = event_loop.create_proxy();
     *wake_slot.lock() = Some(proxy.clone());
     let mut app = DesktopApp::new(bootstrapped, proxy, ipc_server);
+    app.smoke = opts.smoke_screenshot.clone().map(|path| SmokeCapture {
+        path,
+        frames_remaining: opts.smoke_frames.unwrap_or(DEFAULT_SMOKE_FRAMES).max(1),
+    });
     event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("Desktop event loop error: {e}"))
+        .map_err(|e| format!("Desktop event loop error: {e}"))?;
+    if opts.smoke_screenshot.is_some() {
+        return app
+            .smoke_result
+            .take()
+            .unwrap_or_else(|| Err("The window closed before a screenshot was captured".to_string()));
+    }
+    Ok(())
 }
 
 /// Run the native `winit` + `WgpuRenderSurface` desktop event loop from an already-bootstrapped app.

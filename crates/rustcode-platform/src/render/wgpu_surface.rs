@@ -948,6 +948,24 @@ mod desktop_impl {
         }
     }
 
+    /// Request an adapter, retrying with the software fallback (WARP / llvmpipe).
+    fn request_adapter_with_fallback(
+        instance: &wgpu::Instance,
+        power_preference: wgpu::PowerPreference,
+        compatible_surface: Option<&wgpu::Surface<'_>>,
+    ) -> Result<wgpu::Adapter, String> {
+        let mut options = wgpu::RequestAdapterOptions {
+            power_preference,
+            compatible_surface,
+            force_fallback_adapter: false,
+        };
+        if let Ok(adapter) = block_on(instance.request_adapter(&options)) {
+            return Ok(adapter);
+        }
+        options.force_fallback_adapter = true;
+        block_on(instance.request_adapter(&options)).map_err(|e| e.to_string())
+    }
+
     /// Inspectable shaped glyph metadata produced by `TextShaper`.
     #[derive(Debug, Clone)]
     pub struct ShapedGlyphInfo {
@@ -1246,11 +1264,11 @@ mod desktop_impl {
         /// Returns `Err(...)` cleanly if no compatible GPU adapter is available.
         pub fn new_headless(width: u32, height: u32, scale_factor: f32) -> Result<Self, String> {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::default(),
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            }))
+            let adapter = request_adapter_with_fallback(
+                &instance,
+                wgpu::PowerPreference::default(),
+                None,
+            )
             .map_err(|e| format!("No GPU adapter available for headless wgpu surface: {e}"))?;
 
             let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
@@ -1288,11 +1306,11 @@ mod desktop_impl {
             height: u32,
             scale_factor: f32,
         ) -> Result<Self, String> {
-            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: false,
-            }))
+            let adapter = request_adapter_with_fallback(
+                &instance,
+                wgpu::PowerPreference::HighPerformance,
+                Some(&surface),
+            )
             .map_err(|e| format!("No compatible GPU adapter found for window surface: {e}"))?;
 
             let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
@@ -1635,6 +1653,82 @@ mod desktop_impl {
                 multiview: None,
                 cache: None,
             })
+        }
+
+        /// Read back a headless surface as tightly packed RGBA8 rows.
+        pub fn read_rgba(&self) -> Result<Vec<u8>, String> {
+            let RenderTarget::Offscreen { texture, .. } = &self.target else {
+                return Err("Pixel readback is only supported for headless surfaces".to_string());
+            };
+            let size = texture.size();
+            let unpadded = size.width * 4;
+            let padded = unpadded.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rustcode_readback"),
+                size: u64::from(padded) * u64::from(size.height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rustcode_readback_encoder"),
+                });
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded),
+                        rows_per_image: Some(size.height),
+                    },
+                },
+                size,
+            );
+            self.queue.submit(std::iter::once(encoder.finish()));
+
+            let slice = buffer.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |result| {
+                let _ = tx.send(result);
+            });
+            self.device
+                .poll(wgpu::PollType::Wait)
+                .map_err(|e| format!("GPU poll failed during readback: {e:?}"))?;
+            rx.recv()
+                .map_err(|e| format!("Readback callback dropped: {e}"))?
+                .map_err(|e| format!("Failed to map readback buffer: {e:?}"))?;
+
+            let data = slice.get_mapped_range();
+            let mut rgba = Vec::with_capacity((unpadded * size.height) as usize);
+            for row in data.chunks_exact(padded as usize) {
+                rgba.extend_from_slice(&row[..unpadded as usize]);
+            }
+            drop(data);
+            buffer.unmap();
+            Ok(rgba)
+        }
+
+        /// Encode a headless surface as an RGBA PNG at `path`.
+        pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
+            let rgba = self.read_rgba()?;
+            let file = std::fs::File::create(path)
+                .map_err(|e| format!("Cannot create {}: {e}", path.display()))?;
+            let mut encoder = png::Encoder::new(
+                std::io::BufWriter::new(file),
+                self.physical_width,
+                self.physical_height,
+            );
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| format!("PNG header: {e}"))?;
+            writer
+                .write_image_data(&rgba)
+                .map_err(|e| format!("PNG data: {e}"))?;
+            writer.finish().map_err(|e| format!("PNG finish: {e}"))
         }
 
         /// Load custom font bytes (e.g., Codicons `.ttf` or bundled monospace font) into `FontSystem`.

@@ -3140,7 +3140,8 @@ exports.activate = (context) => {
             // 2. Setting files.hotExit = "off" clears backups on clean shutdown
             app2.window
                 .config
-                .set_global("files.hotExit", serde_json::json!("off"));
+                .update("files.hotExit", json!("off"), ConfigurationTarget::User)
+                .unwrap();
             app2.runtime_loop.shutdown(&mut app2.window);
         }
 

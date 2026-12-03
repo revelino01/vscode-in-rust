@@ -11,5 +11,14 @@
   { "command": "workbench.action.previousEditor" },
   { "assert_active_editor": "main.rs" },
   { "command": "workbench.action.toggleSidebar" },
-  { "screenshot": "no-sidebar.png" }
+  { "screenshot": "no-sidebar.png" },
+  { "command": "workbench.action.toggleFullScreen" },
+  { "wait_frames": 40 },
+  { "assert_full_screen": true },
+  { "command": "workbench.action.toggleFullScreen" },
+  { "wait_frames": 40 },
+  { "assert_full_screen": false },
+  { "resize": { "width": 900, "height": 600 } },
+  { "wait_frames": 20 },
+  { "assert_window_size": { "width": 900, "height": 600 } }
 ]

@@ -916,6 +916,26 @@ fn run_driver_step(
             driver.max_frame = Duration::ZERO;
             check(slowest <= *limit, format!("slowest frame {slowest:.1} ms"))
         }
+        DriverStep::Resize { width, height } => {
+            let size = LogicalSize::new(f64::from(*width), f64::from(*height));
+            let _ = win.os_window.request_inner_size(size);
+            done
+        }
+        DriverStep::AssertWindowSize { width, height } => {
+            let size = win
+                .os_window
+                .inner_size()
+                .to_logical::<f64>(win.os_window.scale_factor());
+            check(
+                (size.width - f64::from(*width)).abs() <= 2.0
+                    && (size.height - f64::from(*height)).abs() <= 2.0,
+                format!("window is {} x {}", size.width, size.height),
+            )
+        }
+        DriverStep::AssertFullScreen(expected) => {
+            let full_screen = win.os_window.fullscreen().is_some();
+            check(full_screen == *expected, format!("full screen is {full_screen}"))
+        }
         DriverStep::Screenshot(name) => {
             let path = driver.report_path.with_file_name(name);
             capture_smoke_screenshot(win, &path)?;

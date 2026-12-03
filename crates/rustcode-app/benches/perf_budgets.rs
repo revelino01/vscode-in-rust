@@ -9,7 +9,9 @@ use rustcode_app::RustCodeContext;
 use rustcode_platform::bench_support::{current_rss_bytes, BenchmarkStats, BudgetReport, PerfBudget};
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::path_to_file_uri;
-use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent, MockRenderSurface, Rect};
+use rustcode_platform::render::{
+    InputEvent, KeyCode, KeyEvent, MockRenderSurface, Point, Rect, ScrollEvent,
+};
 use rustcode_workbench::search::{try_search_text, SearchQuery};
 use rustcode_workbench::{FocusedRegion, Workspace, WorkspaceFolder};
 use std::ffi::OsStr;
@@ -266,6 +268,34 @@ fn bench_keystroke_and_frame_pacing(tmp_root: &Path, report: &mut BudgetReport) 
         8.33,
         Some(frame_stats.percentile(95.0)),
     );
+
+    // Scrolling a large file must also fit in a 120 FPS frame.
+    let long_path = dir.join("long.rs");
+    let long_source = generate_source_payload("rs", 200 * 1024, 2);
+    fs::write(&long_path, &long_source).expect("write long.rs");
+    let long_uri = path_to_file_uri(&long_path);
+    window.open_file(&long_uri, "long.rs", &long_source, false);
+    let mut scroll_samples = Vec::with_capacity(FRAME_SAMPLES);
+    for i in 0..FRAME_SAMPLES {
+        // Fifty frames one way, then fifty back.
+        let delta = if (i / 50) % 2 == 0 { -120.0 } else { 120.0 };
+        let ev = InputEvent::ScrollWheel(ScrollEvent::new(Point::new(960.0, 500.0), 0.0, delta));
+        surface.clear();
+        let start = Instant::now();
+        let _ = window.dispatch_event(&ev, bounds);
+        let scene = window.render(&mut surface);
+        let elapsed = start.elapsed();
+        assert!(!scene.quads().is_empty());
+        scroll_samples.push(elapsed);
+    }
+    let scroll_stats = BenchmarkStats::new("Scroll frame (200 KB file)", scroll_samples);
+    scroll_stats.print_with_ops();
+    report.record_duration_ms(
+        "Scroll frame (200 KB file p95)",
+        8.33,
+        Some(scroll_stats.percentile(95.0)),
+    );
+    window.open_file(&uri, "main.rs", &source, false);
 
     // Keystroke latency warm-up + benchmark (dispatch key event + re-render workbench frame)
     for i in 0..20 {

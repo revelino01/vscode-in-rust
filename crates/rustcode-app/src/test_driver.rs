@@ -38,6 +38,10 @@ pub enum DriverStep {
     AssertMaxFrameMs(f64),
     /// Save a PNG next to the report.
     Screenshot(String),
+    /// Ask for a window of this logical size.
+    Resize { width: f32, height: f32 },
+    AssertWindowSize { width: f32, height: f32 },
+    AssertFullScreen(bool),
 }
 
 #[derive(Debug, Clone, Serialize)]

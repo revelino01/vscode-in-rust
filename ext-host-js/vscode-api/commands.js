@@ -11,6 +11,9 @@ const commands = {
     if (typeof command !== 'string' || !command.trim()) {
       throw new Error('registerCommand requires a non-empty command string');
     }
+    if (typeof callback !== 'function') {
+      throw new Error('registerCommand requires a callback function');
+    }
     const handler = thisArg !== undefined ? callback.bind(thisArg) : callback;
     localCommands.set(command, handler);
     const token = typeof rpc.registerCommandHandler === 'function'
@@ -39,6 +42,32 @@ const commands = {
     });
   },
 
+  registerTextEditorCommand(command, callback, thisArg) {
+    if (typeof command !== 'string' || !command.trim()) {
+      throw new Error('registerTextEditorCommand requires a non-empty command string');
+    }
+    if (typeof callback !== 'function') {
+      throw new Error('registerTextEditorCommand requires a callback function');
+    }
+    return commands.registerCommand(command, async (...args) => {
+      const win = require('./window');
+      const editor = win.activeTextEditor;
+      if (!editor) {
+        return undefined;
+      }
+      let callbackResult;
+      let ran = false;
+      await editor.edit((editBuilder) => {
+        callbackResult = callback.call(thisArg, editor, editBuilder, ...args);
+        ran = true;
+      });
+      if (!ran) {
+        return undefined;
+      }
+      return await callbackResult;
+    });
+  },
+
   async executeCommand(command, ...args) {
     // When shared rpc-bridge command registry is available, treat it as the sole
     // authoritative JS command registry (avoids stale module-local fallback after
@@ -50,8 +79,9 @@ const commands = {
     if (localHandler) {
       return await localHandler(...args);
     }
-    // Route to Rust Core
-    return await rpc.call('commands.executeCommand', { command, args });
+    // Forward all arguments cleanly to Rust Core and await the real result
+    const res = await rpc.call('commands.executeCommand', { command, args });
+    return res === null ? undefined : res;
   },
 
   async getCommands(filterInternal = false) {
@@ -71,7 +101,7 @@ const commands = {
     const filtered = filter ? list.filter(c => !c.startsWith('_')) : list;
     filtered.sort();
     return filtered;
-  }
+  },
 };
 
 module.exports = commands;

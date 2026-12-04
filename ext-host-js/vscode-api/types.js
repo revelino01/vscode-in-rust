@@ -2,8 +2,8 @@
 
 class Position {
   constructor(line, character) {
-    this.line = Math.max(0, line);
-    this.character = Math.max(0, character);
+    this.line = Math.max(0, Number.isFinite(line) ? Math.trunc(line) : 0);
+    this.character = Math.max(0, Number.isFinite(character) ? Math.trunc(character) : 0);
   }
 
   isBefore(other) {
@@ -36,26 +36,60 @@ class Position {
     return 0;
   }
 
-  translate(lineDelta = 0, characterDelta = 0) {
-    return new Position(this.line + lineDelta, this.character + characterDelta);
+  translate(lineDeltaOrChange = 0, characterDelta = 0) {
+    if (lineDeltaOrChange && typeof lineDeltaOrChange === 'object') {
+      return new Position(
+        this.line + (lineDeltaOrChange.lineDelta || 0),
+        this.character + (lineDeltaOrChange.characterDelta || 0)
+      );
+    }
+    return new Position(this.line + lineDeltaOrChange, this.character + characterDelta);
   }
 
-  with(line, character) {
+  with(lineOrChange, character) {
+    if (lineOrChange && typeof lineOrChange === 'object') {
+      return new Position(
+        lineOrChange.line !== undefined ? lineOrChange.line : this.line,
+        lineOrChange.character !== undefined ? lineOrChange.character : this.character
+      );
+    }
     return new Position(
-      line !== undefined ? line : this.line,
+      lineOrChange !== undefined ? lineOrChange : this.line,
       character !== undefined ? character : this.character
     );
   }
 }
 
+function toPositionObj(p) {
+  if (p instanceof Position) return p;
+  if (p && typeof p === 'object') {
+    return new Position(p.line || 0, p.character || 0);
+  }
+  return new Position(0, 0);
+}
+
 class Range {
   constructor(startLineOrStart, startCharOrEnd, endLine, endChar) {
-    if (startLineOrStart instanceof Position && startCharOrEnd instanceof Position) {
-      this.start = startLineOrStart;
-      this.end = startCharOrEnd;
+    let start;
+    let end;
+    if (
+      startLineOrStart &&
+      typeof startLineOrStart === 'object' &&
+      startCharOrEnd &&
+      typeof startCharOrEnd === 'object'
+    ) {
+      start = toPositionObj(startLineOrStart);
+      end = toPositionObj(startCharOrEnd);
     } else {
-      this.start = new Position(startLineOrStart, startCharOrEnd);
-      this.end = new Position(endLine, endChar);
+      start = new Position(startLineOrStart, startCharOrEnd);
+      end = new Position(endLine, endChar);
+    }
+    if (start.isBeforeOrEqual(end)) {
+      this.start = start;
+      this.end = end;
+    } else {
+      this.start = end;
+      this.end = start;
     }
   }
 
@@ -68,19 +102,47 @@ class Range {
   }
 
   contains(positionOrRange) {
-    if (positionOrRange instanceof Range) {
+    if (positionOrRange instanceof Range || (positionOrRange && positionOrRange.start && positionOrRange.end)) {
       return this.contains(positionOrRange.start) && this.contains(positionOrRange.end);
     }
-    return positionOrRange.isAfterOrEqual(this.start) && positionOrRange.isBeforeOrEqual(this.end);
+    const pos = toPositionObj(positionOrRange);
+    return pos.isAfterOrEqual(this.start) && pos.isBeforeOrEqual(this.end);
   }
 
   isEqual(other) {
-    return this.start.isEqual(other.start) && this.end.isEqual(other.end);
+    return Boolean(other && this.start.isEqual(other.start) && this.end.isEqual(other.end));
   }
 
-  with(start, end) {
+  intersection(other) {
+    if (!other) return undefined;
+    const start = this.start.isAfter(other.start) ? this.start : toPositionObj(other.start);
+    const end = this.end.isBefore(other.end) ? this.end : toPositionObj(other.end);
+    if (start.isAfter(end)) {
+      return undefined;
+    }
+    return new Range(start, end);
+  }
+
+  union(other) {
+    const start = this.start.isBefore(other.start) ? this.start : toPositionObj(other.start);
+    const end = this.end.isAfter(other.end) ? this.end : toPositionObj(other.end);
+    return new Range(start, end);
+  }
+
+  with(startOrChange, end) {
+    if (
+      startOrChange &&
+      typeof startOrChange === 'object' &&
+      !(startOrChange instanceof Position) &&
+      ('start' in startOrChange || 'end' in startOrChange)
+    ) {
+      return new Range(
+        startOrChange.start !== undefined ? startOrChange.start : this.start,
+        startOrChange.end !== undefined ? startOrChange.end : this.end
+      );
+    }
     return new Range(
-      start !== undefined ? start : this.start,
+      startOrChange !== undefined ? startOrChange : this.start,
       end !== undefined ? end : this.end
     );
   }
@@ -89,9 +151,14 @@ class Range {
 class Selection extends Range {
   constructor(anchorLineOrAnchor, anchorCharOrActive, activeLine, activeChar) {
     super(anchorLineOrAnchor, anchorCharOrActive, activeLine, activeChar);
-    if (anchorLineOrAnchor instanceof Position && anchorCharOrActive instanceof Position) {
-      this.anchor = anchorLineOrAnchor;
-      this.active = anchorCharOrActive;
+    if (
+      anchorLineOrAnchor &&
+      typeof anchorLineOrAnchor === 'object' &&
+      anchorCharOrActive &&
+      typeof anchorCharOrActive === 'object'
+    ) {
+      this.anchor = toPositionObj(anchorLineOrAnchor);
+      this.active = toPositionObj(anchorCharOrActive);
     } else {
       this.anchor = new Position(anchorLineOrAnchor, anchorCharOrActive);
       this.active = new Position(activeLine, activeChar);
@@ -114,6 +181,24 @@ function hasWindowsDrivePrefix(str, offset) {
     str.charCodeAt(offset + 1) === 58 &&
     (str.length === offset + 2 || str.charCodeAt(offset + 2) === 47)
   );
+}
+
+function hasUriSchemeStr(str) {
+  const colonIdx = str.indexOf(':');
+  if (colonIdx <= 1) {
+    return false;
+  }
+  const scheme = str.slice(0, colonIdx);
+  for (let i = 0; i < scheme.length; i++) {
+    const ch = scheme.charCodeAt(i);
+    const isAlpha = (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
+    const isDigit = ch >= 48 && ch <= 57;
+    const isExtra = ch === 43 || ch === 45 || ch === 46;
+    if (i === 0 ? !isAlpha : !(isAlpha || isDigit || isExtra)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function safeDecodeUriPath(p) {
@@ -140,13 +225,54 @@ function encodeUriPath(p) {
   }
 }
 
+function normalizePosixJoinPath(basePath, segments) {
+  const rawBase = typeof basePath === 'string' ? basePath.split('\\').join('/') : '';
+  const hasLeadingSlash = rawBase.startsWith('/');
+  let drivePrefix = '';
+  let workBase = rawBase;
+  if (hasLeadingSlash && hasWindowsDrivePrefix(rawBase, 1)) {
+    drivePrefix = rawBase.slice(0, 3); // e.g. '/C:'
+    workBase = rawBase.slice(3);
+  }
+  const parts = [];
+  const allParts = workBase.split('/');
+  for (const seg of segments) {
+    if (seg === undefined || seg === null) continue;
+    const s = String(seg).split('\\').join('/');
+    for (const piece of s.split('/')) {
+      allParts.push(piece);
+    }
+  }
+  for (const part of allParts) {
+    if (!part || part === '.') {
+      continue;
+    }
+    if (part === '..') {
+      if (parts.length > 0 && parts[parts.length - 1] !== '..') {
+        parts.pop();
+      } else if (!hasLeadingSlash && !drivePrefix) {
+        parts.push('..');
+      }
+    } else {
+      parts.push(part);
+    }
+  }
+  if (drivePrefix) {
+    return `${drivePrefix}/${parts.join('/')}`;
+  }
+  if (hasLeadingSlash) {
+    return '/' + parts.join('/');
+  }
+  return parts.join('/');
+}
+
 class Uri {
   constructor(scheme, authority, path, query, fragment) {
-    this.scheme = scheme || 'file';
-    this.authority = authority || '';
-    this.path = path || '';
-    this.query = query || '';
-    this.fragment = fragment || '';
+    this.scheme = scheme !== undefined && scheme !== null ? String(scheme) : 'file';
+    this.authority = authority !== undefined && authority !== null ? String(authority) : '';
+    this.path = path !== undefined && path !== null ? String(path) : '';
+    this.query = query !== undefined && query !== null ? String(query) : '';
+    this.fragment = fragment !== undefined && fragment !== null ? String(fragment) : '';
   }
 
   get fsPath() {
@@ -168,6 +294,55 @@ class Uri {
     return decodedPath;
   }
 
+  with(change) {
+    if (!change || typeof change !== 'object') {
+      return this;
+    }
+    const scheme = change.scheme === undefined ? this.scheme : (change.scheme === null ? '' : String(change.scheme));
+    const authority = change.authority === undefined ? this.authority : (change.authority === null ? '' : String(change.authority));
+    const path = change.path === undefined ? this.path : (change.path === null ? '' : String(change.path));
+    const query = change.query === undefined ? this.query : (change.query === null ? '' : String(change.query));
+    const fragment = change.fragment === undefined ? this.fragment : (change.fragment === null ? '' : String(change.fragment));
+    if (
+      scheme === this.scheme &&
+      authority === this.authority &&
+      path === this.path &&
+      query === this.query &&
+      fragment === this.fragment
+    ) {
+      return this;
+    }
+    return new Uri(scheme, authority, path, query, fragment);
+  }
+
+  static isUri(thing) {
+    if (thing instanceof Uri) {
+      return true;
+    }
+    if (!thing || typeof thing !== 'object') {
+      return false;
+    }
+    return (
+      typeof thing.scheme === 'string' &&
+      typeof thing.authority === 'string' &&
+      typeof thing.path === 'string' &&
+      typeof thing.query === 'string' &&
+      typeof thing.fragment === 'string' &&
+      typeof thing.fsPath === 'string' &&
+      typeof thing.with === 'function' &&
+      typeof thing.toString === 'function'
+    );
+  }
+
+  static joinPath(base, ...pathSegments) {
+    const baseUri = coerceUri(base);
+    if (!pathSegments || pathSegments.length === 0) {
+      return baseUri;
+    }
+    const joinedPath = normalizePosixJoinPath(baseUri.path || '/', pathSegments);
+    return baseUri.with({ path: joinedPath });
+  }
+
   static file(path) {
     const raw = typeof path === 'string' ? path : String(path || '');
     const normalized = raw.split('\\').join('/');
@@ -185,10 +360,10 @@ class Uri {
     return new Uri('file', '', normalized, '', '');
   }
 
-  static parse(value) {
+  static parse(value, strict = false) {
     const str = typeof value === 'string' ? value : String(value || '');
     const slashNorm = str.split('\\').join('/');
-    if (hasWindowsDrivePrefix(slashNorm, 0)) {
+    if (!strict && hasWindowsDrivePrefix(slashNorm, 0)) {
       return Uri.file(str);
     }
     try {
@@ -203,13 +378,16 @@ class Uri {
         fragment
       );
     } catch {
+      if (strict) {
+        throw new Error(`Invalid URI: ${str}`);
+      }
       return new Uri('file', '', str, '', '');
     }
   }
 
   static from(components = {}) {
     return new Uri(
-      components.scheme || 'file',
+      components.scheme !== undefined ? components.scheme : 'file',
       components.authority || '',
       components.path || '',
       components.query || '',
@@ -248,6 +426,22 @@ class Uri {
   }
 }
 
+function coerceUri(value) {
+  if (value instanceof Uri) {
+    return value;
+  }
+  if (Uri.isUri(value)) {
+    return Uri.from(value);
+  }
+  if (typeof value === 'string') {
+    return hasUriSchemeStr(value) ? Uri.parse(value) : Uri.file(value);
+  }
+  if (value && typeof value === 'object' && typeof value.scheme === 'string') {
+    return Uri.from(value);
+  }
+  return Uri.file(String(value || ''));
+}
+
 class Disposable {
   constructor(callOnDispose) {
     this.callOnDispose = callOnDispose;
@@ -255,8 +449,9 @@ class Disposable {
 
   dispose() {
     if (typeof this.callOnDispose === 'function') {
-      this.callOnDispose();
+      const fn = this.callOnDispose;
       this.callOnDispose = null;
+      fn();
     }
   }
 
@@ -270,6 +465,77 @@ class Disposable {
     });
   }
 }
+
+class CancellationToken {
+  constructor(cancelled = false) {
+    this.isCancellationRequested = Boolean(cancelled);
+    this._listeners = [];
+  }
+
+  _cancel() {
+    if (!this.isCancellationRequested) {
+      this.isCancellationRequested = true;
+      const snapshot = this._listeners.slice();
+      this._listeners.length = 0;
+      for (const fn of snapshot) {
+        try {
+          fn();
+        } catch (err) {
+          console.error('[RustCode ExtHost] Error in cancellation listener:', err);
+        }
+      }
+    }
+  }
+
+  onCancellationRequested(listener, thisArgs, disposables) {
+    const fn = thisArgs !== undefined && thisArgs !== null ? listener.bind(thisArgs) : listener;
+    let disp;
+    if (this.isCancellationRequested) {
+      try {
+        fn();
+      } catch (err) {
+        console.error('[RustCode ExtHost] Error in cancellation listener:', err);
+      }
+      disp = new Disposable(() => {});
+    } else {
+      this._listeners.push(fn);
+      disp = new Disposable(() => {
+        const idx = this._listeners.indexOf(fn);
+        if (idx !== -1) this._listeners.splice(idx, 1);
+      });
+    }
+    if (Array.isArray(disposables)) {
+      disposables.push(disp);
+    }
+    return disp;
+  }
+}
+
+CancellationToken.None = Object.freeze({
+  isCancellationRequested: false,
+  onCancellationRequested(_listener, _thisArgs, disposables) {
+    const disp = new Disposable(() => {});
+    if (Array.isArray(disposables)) {
+      disposables.push(disp);
+    }
+    return disp;
+  },
+});
+
+CancellationToken.Cancelled = Object.freeze({
+  isCancellationRequested: true,
+  onCancellationRequested(listener, thisArgs, disposables) {
+    const fn = thisArgs !== undefined && thisArgs !== null ? listener.bind(thisArgs) : listener;
+    try {
+      fn();
+    } catch (_) {}
+    const disp = new Disposable(() => {});
+    if (Array.isArray(disposables)) {
+      disposables.push(disp);
+    }
+    return disp;
+  },
+});
 
 class CancellationTokenSource {
   constructor() {
@@ -285,40 +551,33 @@ class CancellationTokenSource {
   }
 }
 
-class CancellationToken {
-  constructor() {
-    this.isCancellationRequested = false;
-    this._listeners = [];
-  }
-
-  _cancel() {
-    if (!this.isCancellationRequested) {
-      this.isCancellationRequested = true;
-      for (const fn of this._listeners) {
-        fn();
-      }
-    }
-  }
-
-  onCancellationRequested(listener) {
-    if (this.isCancellationRequested) {
-      listener();
-      return new Disposable(() => {});
-    }
-    this._listeners.push(listener);
-    return new Disposable(() => {
-      const idx = this._listeners.indexOf(listener);
-      if (idx !== -1) this._listeners.splice(idx, 1);
-    });
-  }
-}
-
 const DiagnosticSeverity = {
   Error: 0,
   Warning: 1,
   Information: 2,
   Hint: 3,
 };
+
+const DiagnosticTag = {
+  Unnecessary: 1,
+  Deprecated: 2,
+};
+
+class DiagnosticRelatedInformation {
+  constructor(location, message) {
+    this.location = location;
+    this.message = String(message ?? '');
+  }
+
+  toJSON() {
+    return {
+      location: this.location && typeof this.location.toJSON === 'function'
+        ? this.location.toJSON()
+        : this.location,
+      message: this.message,
+    };
+  }
+}
 
 class Diagnostic {
   constructor(range, message, severity = DiagnosticSeverity.Error) {
@@ -327,6 +586,8 @@ class Diagnostic {
     this.severity = severity;
     this.source = '';
     this.code = undefined;
+    this.relatedInformation = undefined;
+    this.tags = undefined;
   }
 }
 
@@ -356,15 +617,43 @@ const CompletionItemKind = {
   Event: 22,
   Operator: 23,
   TypeParameter: 24,
+  User: 25,
+  Issue: 26,
+};
+
+const CompletionItemTag = {
+  Deprecated: 1,
+};
+
+const CompletionTriggerKind = {
+  Invoke: 0,
+  TriggerCharacter: 1,
+  TriggerForIncompleteCompletions: 2,
 };
 
 class CompletionItem {
   constructor(label, kind = CompletionItemKind.Text) {
     this.label = label;
     this.kind = kind;
+    this.tags = undefined;
     this.detail = '';
     this.documentation = '';
+    this.sortText = undefined;
+    this.filterText = undefined;
+    this.preselect = undefined;
     this.insertText = undefined;
+    this.range = undefined;
+    this.commitCharacters = undefined;
+    this.keepWhitespace = undefined;
+    this.additionalTextEdits = undefined;
+    this.command = undefined;
+  }
+}
+
+class CompletionList {
+  constructor(items = [], isIncomplete = false) {
+    this.isIncomplete = Boolean(isIncomplete);
+    this.items = Array.isArray(items) ? items : [];
   }
 }
 
@@ -387,23 +676,66 @@ class ThemeColor {
 }
 
 class ThemeIcon {
-  constructor(id) {
+  constructor(id, color) {
     this.id = id;
+    this.color = color;
   }
 }
 
+ThemeIcon.File = new ThemeIcon('file');
+ThemeIcon.Folder = new ThemeIcon('folder');
+
+const SNIPPET_TEXT_ESCAPE_RE = new RegExp('[\\$\\\\}]', 'g');
+const SNIPPET_CHOICE_ESCAPE_RE = new RegExp('[,|\\\\]', 'g');
+
 class SnippetString {
   constructor(value = '') {
-    this.value = value;
+    this.value = String(value ?? '');
   }
 
   appendText(string) {
-    this.value += string;
+    this.value += String(string ?? '').replace(SNIPPET_TEXT_ESCAPE_RE, '\\$&');
     return this;
   }
 
   appendTabstop(number = 0) {
     this.value += `$${number}`;
+    return this;
+  }
+
+  appendPlaceholder(value, number) {
+    const idx = number !== undefined ? number : 1;
+    if (typeof value === 'function') {
+      const nested = new SnippetString();
+      value(nested);
+      this.value += '${' + idx + ':' + nested.value + '}';
+    } else {
+      const escaped = String(value ?? '').replace(SNIPPET_TEXT_ESCAPE_RE, '\\$&');
+      this.value += '${' + idx + ':' + escaped + '}';
+    }
+    return this;
+  }
+
+  appendChoice(values, number) {
+    const idx = number !== undefined ? number : 1;
+    const escaped = (Array.isArray(values) ? values : [])
+      .map((v) => String(v ?? '').replace(SNIPPET_CHOICE_ESCAPE_RE, '\\$&'))
+      .join(',');
+    this.value += '${' + idx + '|' + escaped + '|}';
+    return this;
+  }
+
+  appendVariable(name, defaultValue) {
+    if (typeof defaultValue === 'function') {
+      const nested = new SnippetString();
+      defaultValue(nested);
+      this.value += '${' + name + ':' + nested.value + '}';
+    } else if (defaultValue !== undefined) {
+      const escaped = String(defaultValue).replace(SNIPPET_TEXT_ESCAPE_RE, '\\$&');
+      this.value += '${' + name + ':' + escaped + '}';
+    } else {
+      this.value += '${' + name + '}';
+    }
     return this;
   }
 }
@@ -412,6 +744,7 @@ class TextEdit {
   constructor(range, newText) {
     this.range = range;
     this.newText = newText;
+    this.newEol = undefined;
   }
 
   static replace(range, newText) {
@@ -425,47 +758,100 @@ class TextEdit {
   static delete(range) {
     return new TextEdit(range, '');
   }
+
+  static setEndOfLine(eol) {
+    const edit = new TextEdit(new Range(0, 0, 0, 0), '');
+    edit.newEol = eol;
+    return edit;
+  }
+}
+
+class SnippetTextEdit {
+  constructor(range, snippet) {
+    this.range = range;
+    this.snippet = snippet instanceof SnippetString ? snippet : new SnippetString(snippet);
+  }
+
+  static replace(range, snippet) {
+    return new SnippetTextEdit(range, snippet);
+  }
+
+  static insert(position, snippet) {
+    return new SnippetTextEdit(new Range(position, position), snippet);
+  }
 }
 
 class WorkspaceEdit {
   constructor() {
     this._changes = new Map();
+    this._fileOperations = [];
   }
 
   set(uri, edits) {
-    const key = uri.toString();
+    const key = coerceUri(uri).toString();
     this._changes.set(key, (edits || []).slice());
   }
 
   get(uri) {
-    const key = uri.toString();
+    const key = coerceUri(uri).toString();
     return this._changes.get(key) || [];
   }
 
   has(uri) {
-    const key = uri.toString();
+    const key = coerceUri(uri).toString();
     return this._changes.has(key);
   }
 
-  replace(uri, range, newText) {
+  replace(uri, range, newText, metadata) {
     const edit = TextEdit.replace(range, newText);
+    if (metadata !== undefined) edit.metadata = metadata;
     const edits = this.get(uri);
     edits.push(edit);
     this.set(uri, edits);
   }
 
-  insert(uri, position, newText) {
+  insert(uri, position, newText, metadata) {
     const edit = TextEdit.insert(position, newText);
+    if (metadata !== undefined) edit.metadata = metadata;
     const edits = this.get(uri);
     edits.push(edit);
     this.set(uri, edits);
   }
 
-  delete(uri, range) {
+  delete(uri, range, metadata) {
     const edit = TextEdit.delete(range);
+    if (metadata !== undefined) edit.metadata = metadata;
     const edits = this.get(uri);
     edits.push(edit);
     this.set(uri, edits);
+  }
+
+  createFile(uri, options, metadata) {
+    this._fileOperations.push({
+      kind: 'create',
+      uri: coerceUri(uri),
+      options: options ? { ...options } : {},
+      metadata,
+    });
+  }
+
+  deleteFile(uri, options, metadata) {
+    this._fileOperations.push({
+      kind: 'delete',
+      uri: coerceUri(uri),
+      options: options ? { ...options } : {},
+      metadata,
+    });
+  }
+
+  renameFile(oldUri, newUri, options, metadata) {
+    this._fileOperations.push({
+      kind: 'rename',
+      oldUri: coerceUri(oldUri),
+      newUri: coerceUri(newUri),
+      options: options ? { ...options } : {},
+      metadata,
+    });
   }
 
   entries() {
@@ -473,7 +859,7 @@ class WorkspaceEdit {
   }
 
   get size() {
-    let count = 0;
+    let count = this._fileOperations.length;
     for (const edits of this._changes.values()) {
       count += edits.length;
     }
@@ -485,7 +871,31 @@ class WorkspaceEdit {
     for (const [uri, edits] of this._changes.entries()) {
       changes[uri] = edits;
     }
-    return { changes };
+    if (this._fileOperations.length === 0) {
+      return { changes };
+    }
+    const fileOperations = this._fileOperations.map((op) => {
+      if (op.kind === 'rename') {
+        return {
+          kind: 'rename',
+          oldUri: op.oldUri.toString(),
+          newUri: op.newUri.toString(),
+          options: op.options || {},
+          ...(op.metadata ? { metadata: op.metadata } : {}),
+        };
+      }
+      const opts = op.options ? { ...op.options } : {};
+      if (opts.contents instanceof Uint8Array) {
+        opts.contents = Array.from(opts.contents);
+      }
+      return {
+        kind: op.kind,
+        uri: op.uri.toString(),
+        options: opts,
+        ...(op.metadata ? { metadata: op.metadata } : {}),
+      };
+    });
+    return { changes, documentChanges: fileOperations, fileOperations };
   }
 }
 
@@ -495,10 +905,12 @@ const CodeActionKind = {
   Refactor: 'refactor',
   RefactorExtract: 'refactor.extract',
   RefactorInline: 'refactor.inline',
+  RefactorMove: 'refactor.move',
   RefactorRewrite: 'refactor.rewrite',
   Source: 'source',
   SourceOrganizeImports: 'source.organizeImports',
   SourceFixAll: 'source.fixAll',
+  Notebook: 'notebook',
 };
 
 const CodeActionTriggerKind = {
@@ -512,6 +924,7 @@ class CodeAction {
     this.kind = kind;
     this.diagnostics = [];
     this.isPreferred = false;
+    this.disabled = undefined;
     this.edit = undefined;
     this.command = undefined;
   }
@@ -627,6 +1040,8 @@ class TreeItem {
     this.iconPath = undefined;
     this.contextValue = undefined;
     this.command = undefined;
+    this.checkboxState = undefined;
+    this.accessibilityInformation = undefined;
   }
 }
 
@@ -671,6 +1086,127 @@ const TextEditorSelectionChangeKind = {
   Keyboard: 1,
   Mouse: 2,
   Command: 3,
+};
+
+const TextEditorCursorStyle = {
+  Line: 1,
+  Block: 2,
+  Underline: 3,
+  LineThin: 4,
+  BlockOutline: 5,
+  UnderlineThin: 6,
+};
+
+const TextEditorLineNumbersStyle = {
+  Off: 0,
+  On: 1,
+  Relative: 2,
+  Interval: 3,
+};
+
+const TextDocumentSaveReason = {
+  Manual: 1,
+  AfterDelay: 2,
+  FocusOut: 3,
+};
+
+const TextDocumentChangeReason = {
+  Undo: 1,
+  Redo: 2,
+};
+
+const DecorationRangeBehavior = {
+  OpenOpen: 0,
+  ClosedClosed: 1,
+  OpenClosed: 2,
+  ClosedOpen: 3,
+};
+
+const OverviewRulerLane = {
+  Left: 1,
+  Center: 2,
+  Right: 4,
+  Full: 7,
+};
+
+const ProgressLocation = {
+  SourceControl: 1,
+  Window: 10,
+  Notification: 15,
+};
+
+const QuickPickItemKind = {
+  Separator: -1,
+  Default: 0,
+};
+
+const QuickInputButtons = {
+  Back: Object.freeze({
+    iconPath: new ThemeIcon('arrow-left'),
+    tooltip: 'Back',
+  }),
+};
+
+const InputBoxValidationSeverity = {
+  Info: 1,
+  Warning: 2,
+  Error: 3,
+};
+
+const ColorThemeKind = {
+  Light: 1,
+  Dark: 2,
+  HighContrast: 3,
+  HighContrastLight: 4,
+};
+
+const ExtensionMode = {
+  Production: 1,
+  Development: 2,
+  Test: 3,
+};
+
+const ExtensionKind = {
+  UI: 1,
+  Workspace: 2,
+};
+
+const LanguageStatusSeverity = {
+  Information: 0,
+  Warning: 1,
+  Error: 2,
+};
+
+const EnvironmentVariableMutatorType = {
+  Replace: 1,
+  Append: 2,
+  Prepend: 3,
+};
+
+const IndentAction = {
+  None: 0,
+  Indent: 1,
+  IndentOutdent: 2,
+  Outdent: 3,
+};
+
+const SignatureHelpTriggerKind = {
+  Invoke: 1,
+  TriggerCharacter: 2,
+  ContentChange: 3,
+};
+
+const TerminalExitReason = {
+  Unknown: 0,
+  Shutdown: 1,
+  Process: 2,
+  User: 3,
+  Extension: 4,
+};
+
+const TerminalLocation = {
+  Panel: 1,
+  Editor: 2,
 };
 
 const FileType = {
@@ -719,11 +1255,11 @@ class FileSystemError extends Error {
 class RelativePattern {
   constructor(base, pattern) {
     if (base && typeof base === 'object' && base.uri) {
-      this.baseUri = base.uri;
-      this.base = base.uri.fsPath || base.uri.path || String(base.uri);
+      this.baseUri = coerceUri(base.uri);
+      this.base = this.baseUri.fsPath || this.baseUri.path || String(base.uri);
     } else if (base && typeof base === 'object' && (base.fsPath || base.path)) {
-      this.baseUri = base;
-      this.base = base.fsPath || base.path || String(base);
+      this.baseUri = coerceUri(base);
+      this.base = this.baseUri.fsPath || this.baseUri.path || String(base);
     } else {
       this.base = String(base || '');
       this.baseUri = Uri.file(this.base);
@@ -746,6 +1282,7 @@ class MarkdownString {
     this.isTrusted = false;
     this.supportThemeIcons = Boolean(supportThemeIcons);
     this.supportHtml = false;
+    this.baseUri = undefined;
   }
 
   appendText(value) {
@@ -766,12 +1303,26 @@ class MarkdownString {
 
 class Location {
   constructor(uri, rangeOrPosition) {
-    this.uri = uri instanceof Uri ? uri.toString() : String(uri || '');
+    this.uri = coerceUri(uri);
     if (rangeOrPosition instanceof Position) {
       this.range = new Range(rangeOrPosition, rangeOrPosition);
+    } else if (rangeOrPosition && typeof rangeOrPosition === 'object' && rangeOrPosition.start && rangeOrPosition.end) {
+      this.range = rangeOrPosition instanceof Range
+        ? rangeOrPosition
+        : new Range(rangeOrPosition.start, rangeOrPosition.end);
+    } else if (rangeOrPosition && typeof rangeOrPosition === 'object' && typeof rangeOrPosition.line === 'number') {
+      const p = toPositionObj(rangeOrPosition);
+      this.range = new Range(p, p);
     } else {
       this.range = rangeOrPosition;
     }
+  }
+
+  toJSON() {
+    return {
+      uri: this.uri instanceof Uri ? this.uri.toString() : String(this.uri || ''),
+      range: this.range,
+    };
   }
 }
 
@@ -892,6 +1443,7 @@ class InlayHint {
     this.paddingLeft = false;
     this.paddingRight = false;
     this.tooltip = undefined;
+    this.textEdits = undefined;
   }
 }
 
@@ -909,8 +1461,16 @@ class CodeLens {
 class DocumentLink {
   constructor(range, target) {
     this.range = range;
-    this.target = target instanceof Uri ? target.toString() : target;
+    this.target = target !== undefined && target !== null ? coerceUri(target) : undefined;
     this.tooltip = undefined;
+  }
+
+  toJSON() {
+    return {
+      range: this.range,
+      target: this.target instanceof Uri ? this.target.toString() : this.target,
+      tooltip: this.tooltip,
+    };
   }
 }
 
@@ -943,14 +1503,215 @@ const SymbolKind = {
   TypeParameter: 25,
 };
 
+const SymbolTag = {
+  Deprecated: 1,
+};
+
+class DocumentSymbol {
+  constructor(name, detail, kind, range, selectionRange) {
+    this.name = String(name ?? '');
+    this.detail = detail !== undefined && detail !== null ? String(detail) : '';
+    this.kind = kind;
+    this.tags = [];
+    this.range = range;
+    this.selectionRange = selectionRange || range;
+    this.children = [];
+  }
+}
+
+class SymbolInformation {
+  constructor(name, kind, containerNameOrRange, locationOrUri, containerName) {
+    this.name = String(name ?? '');
+    this.kind = kind;
+    this.tags = [];
+    if (
+      containerNameOrRange instanceof Range ||
+      (containerNameOrRange && typeof containerNameOrRange === 'object' && containerNameOrRange.start && containerNameOrRange.end)
+    ) {
+      this.location = new Location(locationOrUri, containerNameOrRange);
+      this.containerName = containerName !== undefined ? String(containerName) : '';
+    } else {
+      this.containerName = containerNameOrRange !== undefined && containerNameOrRange !== null
+        ? String(containerNameOrRange)
+        : '';
+      this.location = locationOrUri instanceof Location
+        ? locationOrUri
+        : (locationOrUri && locationOrUri.uri ? new Location(locationOrUri.uri, locationOrUri.range) : locationOrUri);
+    }
+  }
+
+  toJSON() {
+    return {
+      name: this.name,
+      kind: this.kind,
+      tags: this.tags,
+      containerName: this.containerName,
+      location: this.location && typeof this.location.toJSON === 'function'
+        ? this.location.toJSON()
+        : this.location,
+    };
+  }
+}
+
+class Color {
+  constructor(red, green, blue, alpha) {
+    this.red = Number(red);
+    this.green = Number(green);
+    this.blue = Number(blue);
+    this.alpha = Number(alpha);
+  }
+}
+
+class ColorInformation {
+  constructor(range, color) {
+    this.range = range;
+    this.color = color;
+  }
+}
+
+class ColorPresentation {
+  constructor(label) {
+    this.label = String(label ?? '');
+    this.textEdit = undefined;
+    this.additionalTextEdits = undefined;
+  }
+}
+
+const FoldingRangeKind = {
+  Comment: 1,
+  Imports: 2,
+  Region: 3,
+};
+
+class FoldingRange {
+  constructor(start, end, kind) {
+    this.start = start;
+    this.end = end;
+    this.kind = kind;
+  }
+}
+
+class SelectionRange {
+  constructor(range, parent) {
+    this.range = range;
+    this.parent = parent;
+  }
+}
+
+const DocumentHighlightKind = {
+  Text: 0,
+  Read: 1,
+  Write: 2,
+};
+
+class DocumentHighlight {
+  constructor(range, kind = DocumentHighlightKind.Text) {
+    this.range = range;
+    this.kind = kind;
+  }
+}
+
+class LinkedEditingRanges {
+  constructor(ranges, wordPattern) {
+    this.ranges = Array.isArray(ranges) ? ranges : [];
+    this.wordPattern = wordPattern;
+  }
+}
+
+class EvaluatableExpression {
+  constructor(range, expression) {
+    this.range = range;
+    this.expression = expression;
+  }
+}
+
+class InlineValueText {
+  constructor(range, text) {
+    this.range = range;
+    this.text = String(text ?? '');
+  }
+}
+
+class InlineValueVariableLookup {
+  constructor(range, variableName, caseSensitiveLookup = true) {
+    this.range = range;
+    this.variableName = variableName;
+    this.caseSensitiveLookup = Boolean(caseSensitiveLookup);
+  }
+}
+
+class InlineValueEvaluatableExpression {
+  constructor(range, expression) {
+    this.range = range;
+    this.expression = expression;
+  }
+}
+
+class DocumentDropOrPasteEditKind {
+  constructor(value) {
+    this.value = String(value ?? '');
+  }
+
+  append(...parts) {
+    const joined = [this.value, ...parts].filter(Boolean).join('.');
+    return new DocumentDropOrPasteEditKind(joined);
+  }
+
+  intersects(other) {
+    return this.contains(other) || (other && typeof other.contains === 'function' && other.contains(this));
+  }
+
+  contains(other) {
+    const otherVal = other && typeof other.value === 'string' ? other.value : String(other ?? '');
+    return this.value === otherVal || otherVal.startsWith(this.value + '.') || this.value === '';
+  }
+}
+
+DocumentDropOrPasteEditKind.Empty = new DocumentDropOrPasteEditKind('');
+DocumentDropOrPasteEditKind.Text = new DocumentDropOrPasteEditKind('text');
+DocumentDropOrPasteEditKind.TextPlain = new DocumentDropOrPasteEditKind('text.plain');
+
+class DocumentDropEdit {
+  constructor(insertText, title, kind) {
+    this.insertText = insertText;
+    this.title = title;
+    this.kind = kind;
+    this.additionalEdit = undefined;
+    this.yieldTo = undefined;
+  }
+}
+
+class DocumentPasteEdit {
+  constructor(insertText, title, kind) {
+    this.insertText = insertText;
+    this.title = title;
+    this.kind = kind;
+    this.additionalEdit = undefined;
+    this.yieldTo = undefined;
+  }
+}
+
 class CallHierarchyItem {
   constructor(kind, name, detail, uri, range, selectionRange) {
     this.kind = kind;
     this.name = name;
     this.detail = detail;
-    this.uri = uri instanceof Uri ? uri.toString() : String(uri || '');
+    this.uri = coerceUri(uri);
     this.range = range;
     this.selectionRange = selectionRange;
+    this.tags = undefined;
+  }
+
+  toJSON() {
+    return {
+      kind: this.kind,
+      name: this.name,
+      detail: this.detail,
+      uri: this.uri instanceof Uri ? this.uri.toString() : String(this.uri || ''),
+      range: this.range,
+      selectionRange: this.selectionRange,
+      ...(this.tags ? { tags: this.tags } : {}),
+    };
   }
 }
 
@@ -973,9 +1734,90 @@ class TypeHierarchyItem {
     this.kind = kind;
     this.name = name;
     this.detail = detail;
-    this.uri = uri instanceof Uri ? uri.toString() : String(uri || '');
+    this.uri = coerceUri(uri);
     this.range = range;
     this.selectionRange = selectionRange;
+    this.tags = undefined;
+  }
+
+  toJSON() {
+    return {
+      kind: this.kind,
+      name: this.name,
+      detail: this.detail,
+      uri: this.uri instanceof Uri ? this.uri.toString() : String(this.uri || ''),
+      range: this.range,
+      selectionRange: this.selectionRange,
+      ...(this.tags ? { tags: this.tags } : {}),
+    };
+  }
+}
+
+class TabInputText {
+  constructor(uri) {
+    this.uri = coerceUri(uri);
+  }
+}
+
+class TabInputTextDiff {
+  constructor(original, modified) {
+    this.original = coerceUri(original);
+    this.modified = coerceUri(modified);
+  }
+}
+
+class TabInputCustom {
+  constructor(uri, viewType) {
+    this.uri = coerceUri(uri);
+    this.viewType = String(viewType ?? '');
+  }
+}
+
+class TabInputWebview {
+  constructor(viewType) {
+    this.viewType = String(viewType ?? '');
+  }
+}
+
+class TabInputNotebook {
+  constructor(uri, notebookType) {
+    this.uri = coerceUri(uri);
+    this.notebookType = String(notebookType ?? '');
+  }
+}
+
+class TabInputNotebookDiff {
+  constructor(original, modified, notebookType) {
+    this.original = coerceUri(original);
+    this.modified = coerceUri(modified);
+    this.notebookType = String(notebookType ?? '');
+  }
+}
+
+class TabInputTerminal {
+  constructor() {}
+}
+
+class FileDecoration {
+  constructor(badge, tooltip, color) {
+    this.badge = badge;
+    this.tooltip = tooltip;
+    this.color = color;
+    this.propagate = undefined;
+  }
+}
+
+class TerminalLink {
+  constructor(startIndex, length, tooltip) {
+    this.startIndex = startIndex;
+    this.length = length;
+    this.tooltip = tooltip;
+  }
+}
+
+class TerminalProfile {
+  constructor(options) {
+    this.options = options;
   }
 }
 
@@ -1070,15 +1912,21 @@ module.exports = {
   CancellationToken,
   EventEmitter,
   DiagnosticSeverity,
+  DiagnosticTag,
+  DiagnosticRelatedInformation,
   Diagnostic,
   CompletionItemKind,
+  CompletionItemTag,
+  CompletionTriggerKind,
   CompletionItem,
+  CompletionList,
   Hover,
   StatusBarAlignment,
   ThemeColor,
   ThemeIcon,
   SnippetString,
   TextEdit,
+  SnippetTextEdit,
   WorkspaceEdit,
   CodeActionKind,
   CodeActionTriggerKind,
@@ -1091,6 +1939,25 @@ module.exports = {
   ViewColumn,
   TextEditorRevealType,
   TextEditorSelectionChangeKind,
+  TextEditorCursorStyle,
+  TextEditorLineNumbersStyle,
+  TextDocumentSaveReason,
+  TextDocumentChangeReason,
+  DecorationRangeBehavior,
+  OverviewRulerLane,
+  ProgressLocation,
+  QuickPickItemKind,
+  QuickInputButtons,
+  InputBoxValidationSeverity,
+  ColorThemeKind,
+  ExtensionMode,
+  ExtensionKind,
+  LanguageStatusSeverity,
+  EnvironmentVariableMutatorType,
+  IndentAction,
+  SignatureHelpTriggerKind,
+  TerminalExitReason,
+  TerminalLocation,
   FileType,
   FileSystemError,
   RelativePattern,
@@ -1108,10 +1975,39 @@ module.exports = {
   CodeLens,
   DocumentLink,
   SymbolKind,
+  SymbolTag,
+  DocumentSymbol,
+  SymbolInformation,
+  Color,
+  ColorInformation,
+  ColorPresentation,
+  FoldingRangeKind,
+  FoldingRange,
+  SelectionRange,
+  DocumentHighlightKind,
+  DocumentHighlight,
+  LinkedEditingRanges,
+  EvaluatableExpression,
+  InlineValueText,
+  InlineValueVariableLookup,
+  InlineValueEvaluatableExpression,
+  DocumentDropOrPasteEditKind,
+  DocumentDropEdit,
+  DocumentPasteEdit,
   CallHierarchyItem,
   CallHierarchyIncomingCall,
   CallHierarchyOutgoingCall,
   TypeHierarchyItem,
+  TabInputText,
+  TabInputTextDiff,
+  TabInputCustom,
+  TabInputWebview,
+  TabInputNotebook,
+  TabInputNotebookDiff,
+  TabInputTerminal,
+  FileDecoration,
+  TerminalLink,
+  TerminalProfile,
   LogLevel,
   FileChangeType,
   TreeItemCheckboxState,

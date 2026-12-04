@@ -1,7 +1,7 @@
 // vscode.tests API implementation
 
 const rpc = require('../rpc-bridge');
-const { Disposable, CancellationTokenSource, EventEmitter } = require('./types');
+const { Disposable, CancellationTokenSource, EventEmitter, Uri } = require('./types');
 
 const TestRunProfileKind = {
   Run: 1,
@@ -12,6 +12,109 @@ const TestRunProfileKind = {
 function _uriToString(uri) {
   if (!uri) return undefined;
   return typeof uri.toString === 'function' ? uri.toString() : String(uri);
+}
+
+function _toUriObject(uri) {
+  if (!uri) return undefined;
+  if (uri instanceof Uri) return uri;
+  if (typeof uri === 'string') {
+    return uri.indexOf('://') !== -1 ? Uri.parse(uri) : Uri.file(uri);
+  }
+  if (typeof uri === 'object' && typeof uri.scheme === 'string') {
+    return Uri.from(uri);
+  }
+  return Uri.file(String(uri));
+}
+
+class TestCoverageCount {
+  constructor(covered, total) {
+    this.covered = Math.max(0, Number(covered) || 0);
+    this.total = Math.max(0, Number(total) || 0);
+  }
+}
+
+class BranchCoverage {
+  constructor(executed, location, label) {
+    this.executed = executed;
+    this.location = location;
+    this.label = label;
+  }
+}
+
+class StatementCoverage {
+  constructor(executed, location, branches = []) {
+    this.executed = executed;
+    this.location = location;
+    this.branches = Array.isArray(branches) ? branches.slice() : [];
+  }
+}
+
+class DeclarationCoverage {
+  constructor(name, executed, location) {
+    this.name = String(name ?? '');
+    this.executed = executed;
+    this.location = location;
+  }
+}
+
+class FileCoverage {
+  constructor(uri, statementCoverage, branchCoverage, declarationCoverage, includesTests) {
+    this.uri = _toUriObject(uri);
+    this.statementCoverage = statementCoverage || new TestCoverageCount(0, 0);
+    this.branchCoverage = branchCoverage;
+    this.declarationCoverage = declarationCoverage;
+    this.includesTests = Array.isArray(includesTests) ? includesTests.slice() : undefined;
+  }
+
+  static fromDetails(uri, details = []) {
+    let stmtCovered = 0;
+    let stmtTotal = 0;
+    let branchCovered = 0;
+    let branchTotal = 0;
+    let declCovered = 0;
+    let declTotal = 0;
+
+    for (const d of details || []) {
+      if (d instanceof StatementCoverage) {
+        stmtTotal += 1;
+        if (d.executed === true || (typeof d.executed === 'number' && d.executed > 0)) {
+          stmtCovered += 1;
+        }
+        if (Array.isArray(d.branches)) {
+          for (const b of d.branches) {
+            branchTotal += 1;
+            if (b && (b.executed === true || (typeof b.executed === 'number' && b.executed > 0))) {
+              branchCovered += 1;
+            }
+          }
+        }
+      } else if (d instanceof DeclarationCoverage) {
+        declTotal += 1;
+        if (d.executed === true || (typeof d.executed === 'number' && d.executed > 0)) {
+          declCovered += 1;
+        }
+      }
+    }
+
+    return new FileCoverage(
+      uri,
+      new TestCoverageCount(stmtCovered, stmtTotal),
+      branchTotal > 0 ? new TestCoverageCount(branchCovered, branchTotal) : undefined,
+      declTotal > 0 ? new TestCoverageCount(declCovered, declTotal) : undefined
+    );
+  }
+
+  toJSON() {
+    return {
+      uri: _uriToString(this.uri),
+      statementCoverage: this.statementCoverage,
+      branchCoverage: this.branchCoverage,
+      declarationCoverage: this.declarationCoverage,
+      includesTests: Array.isArray(this.includesTests)
+        ? this.includesTests.map((t) => (t && t.id ? t.id : t))
+        : undefined,
+    };
+  }
 }
 
 class TestMessage {
@@ -80,12 +183,16 @@ class TestItemCollection {
   }
 
   replace(items) {
+    for (const oldItem of this._items.values()) {
+      oldItem._attached = false;
+    }
     this._items.clear();
     for (const item of items || []) {
       if (item && item.id) {
         if (this._parentItem) {
           item.parent = this._parentItem;
         }
+        item._attached = true;
         this._items.set(item.id, item);
       }
     }
@@ -103,12 +210,17 @@ class TestItemCollection {
     if (this._parentItem) {
       item.parent = this._parentItem;
     }
+    item._attached = true;
     this._items.set(item.id, item);
     this._sync();
   }
 
   delete(id) {
+    const existing = this._items.get(id);
     const removed = this._items.delete(id);
+    if (existing) {
+      existing._attached = false;
+    }
     if (removed) {
       this._sync();
     }
@@ -132,33 +244,92 @@ class TestItemCollection {
 class TestItem {
   constructor(id, label, uri, controllerId) {
     this.id = id;
-    this.label = label;
-    this.uri = uri;
     this._controllerId = controllerId;
+    this._attached = false;
+    this._label = label;
+    this.uri = uri;
     this.children = new TestItemCollection(controllerId, this);
     this.parent = undefined;
-    this.tags = [];
-    this.canResolveChildren = false;
-    this.busy = false;
-    this.description = undefined;
-    this.sortText = undefined;
-    this.range = undefined;
-    this.error = undefined;
+    this._tags = [];
+    this._canResolveChildren = false;
+    this._busy = false;
+    this._description = undefined;
+    this._sortText = undefined;
+    this._range = undefined;
+    this._error = undefined;
+  }
+
+  _syncField(field, value) {
+    if (!this._controllerId || !this._attached) return;
+    rpc.fireAndForget('tests.updateTestItem', {
+      controllerId: this._controllerId,
+      id: this.id,
+      patch: { [field]: value },
+    });
+  }
+
+  get label() { return this._label; }
+  set label(v) {
+    this._label = String(v ?? '');
+    this._syncField('label', this._label);
+  }
+
+  get tags() { return this._tags; }
+  set tags(v) {
+    this._tags = Array.isArray(v) ? v.slice() : [];
+    this._syncField('tags', this._tags.map((t) => (t && t.id ? t.id : t)));
+  }
+
+  get canResolveChildren() { return this._canResolveChildren; }
+  set canResolveChildren(v) {
+    this._canResolveChildren = Boolean(v);
+    this._syncField('canResolveChildren', this._canResolveChildren);
+  }
+
+  get busy() { return this._busy; }
+  set busy(v) {
+    this._busy = Boolean(v);
+    this._syncField('busy', this._busy);
+  }
+
+  get description() { return this._description; }
+  set description(v) {
+    this._description = v;
+    this._syncField('description', this._description);
+  }
+
+  get sortText() { return this._sortText; }
+  set sortText(v) {
+    this._sortText = v;
+    this._syncField('sortText', this._sortText);
+  }
+
+  get range() { return this._range; }
+  set range(v) {
+    this._range = v;
+    this._syncField('range', this._range);
+  }
+
+  get error() { return this._error; }
+  set error(v) {
+    this._error = v;
+    const serialized = v && typeof v === 'object' && typeof v.value === 'string' ? v.value : v;
+    this._syncField('error', serialized);
   }
 
   toJSON() {
     return {
       id: this.id,
-      label: this.label,
+      label: this._label,
       uri: _uriToString(this.uri),
       children: this.children ? this.children.toJSON() : [],
-      tags: this.tags.map((t) => (t && t.id ? t.id : t)),
-      canResolveChildren: this.canResolveChildren,
-      busy: this.busy,
-      description: this.description,
-      sortText: this.sortText,
-      range: this.range,
-      error: this.error,
+      tags: this._tags.map((t) => (t && t.id ? t.id : t)),
+      canResolveChildren: this._canResolveChildren,
+      busy: this._busy,
+      description: this._description,
+      sortText: this._sortText,
+      range: this._range,
+      error: this._error,
     };
   }
 }
@@ -170,7 +341,7 @@ function _normalizeMessages(message) {
     message: typeof m === 'string' ? m : m && m.message ? String(m.message) : '',
     expectedOutput: m && m.expectedOutput,
     actualOutput: m && m.actualOutput,
-    location: m && m.location,
+    location: m && m.location && typeof m.location.toJSON === 'function' ? m.location.toJSON() : (m && m.location),
   }));
 }
 
@@ -188,6 +359,7 @@ class TestRun {
     this._onDidDispose = new EventEmitter();
     this.onDidDispose = this._onDidDispose.event;
     this._ended = false;
+    this._coverage = [];
   }
 
   _updateState(test, state, extra = {}) {
@@ -237,8 +409,18 @@ class TestRun {
       runId: this._id,
       controllerId: this._controllerId,
       output: output !== undefined && output !== null ? String(output) : '',
-      location,
+      location: location && typeof location.toJSON === 'function' ? location.toJSON() : location,
       testId: test && test.id ? test.id : undefined,
+    });
+  }
+
+  addCoverage(fileCoverage) {
+    if (this._ended || !fileCoverage) return;
+    this._coverage.push(fileCoverage);
+    rpc.fireAndForget('tests.addCoverage', {
+      runId: this._id,
+      controllerId: this._controllerId,
+      coverage: typeof fileCoverage.toJSON === 'function' ? fileCoverage.toJSON() : fileCoverage,
     });
   }
 
@@ -265,6 +447,8 @@ class TestRunProfile {
     this.tag = tag;
     this.supportsContinuousRun = Boolean(supportsContinuousRun);
     this.configureHandler = undefined;
+    this.loadDetailedCoverage = undefined;
+    this.loadDetailedCoverageForTest = undefined;
     this._disposed = false;
     this._onDispose = onDispose || null;
   }
@@ -416,8 +600,16 @@ const tests = {
           }
           return undefined;
         },
+        loadDetailedCoverage: (testRun, fileCoverage, token) => {
+          for (const p of controller._profiles.values()) {
+            if (typeof p.loadDetailedCoverage === 'function') {
+              return p.loadDetailedCoverage(testRun, fileCoverage, token);
+            }
+          }
+          return [];
+        },
       },
-      ['resolveChildren', 'refreshTests', 'runTests'],
+      ['resolveChildren', 'refreshTests', 'runTests', 'loadDetailedCoverage'],
       { selector: id, id, label }
     );
 
@@ -440,4 +632,9 @@ module.exports = {
   TestRun,
   TestRunProfile,
   TestController,
+  TestCoverageCount,
+  FileCoverage,
+  StatementCoverage,
+  BranchCoverage,
+  DeclarationCoverage,
 };

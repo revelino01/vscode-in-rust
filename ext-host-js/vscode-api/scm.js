@@ -1,7 +1,7 @@
 // vscode.scm API implementation
 
 const rpc = require('../rpc-bridge');
-const { Disposable } = require('./types');
+const { Disposable, Uri } = require('./types');
 
 const SourceControlInputBoxValidationType = {
   Error: 0,
@@ -14,12 +14,51 @@ function _uriToString(uri) {
   return typeof uri.toString === 'function' ? uri.toString() : String(uri);
 }
 
+function _serializeIconPath(iconPath) {
+  if (!iconPath) return undefined;
+  if (typeof iconPath === 'string') return iconPath;
+  if (iconPath instanceof Uri) return iconPath.toString();
+  if (typeof iconPath === 'object') {
+    if (typeof iconPath.id === 'string') {
+      return { id: iconPath.id, ...(iconPath.color ? { color: iconPath.color } : {}) };
+    }
+    if (iconPath.light || iconPath.dark) {
+      return {
+        light: _serializeIconPath(iconPath.light),
+        dark: _serializeIconPath(iconPath.dark),
+      };
+    }
+    if (typeof iconPath.toString === 'function') return iconPath.toString();
+  }
+  return undefined;
+}
+
+function _normalizeResourceDecorations(dec) {
+  if (!dec || typeof dec !== 'object') return undefined;
+  const out = {};
+  if (dec.strikeThrough !== undefined) out.strikeThrough = Boolean(dec.strikeThrough);
+  if (dec.faded !== undefined) out.faded = Boolean(dec.faded);
+  if (dec.tooltip !== undefined) out.tooltip = String(dec.tooltip);
+  if (dec.iconPath !== undefined) out.iconPath = _serializeIconPath(dec.iconPath);
+  if (dec.light && typeof dec.light === 'object') {
+    out.light = {
+      ...(dec.light.iconPath !== undefined ? { iconPath: _serializeIconPath(dec.light.iconPath) } : {}),
+    };
+  }
+  if (dec.dark && typeof dec.dark === 'object') {
+    out.dark = {
+      ...(dec.dark.iconPath !== undefined ? { iconPath: _serializeIconPath(dec.dark.iconPath) } : {}),
+    };
+  }
+  return out;
+}
+
 function _normalizeResourceState(state) {
   if (!state) return state;
   return {
     resourceUri: _uriToString(state.resourceUri),
     command: state.command || undefined,
-    decorations: state.decorations || undefined,
+    decorations: _normalizeResourceDecorations(state.decorations),
     contextValue: state.contextValue || undefined,
   };
 }
@@ -182,6 +221,8 @@ class SourceControl {
     this.inputBox = new SourceControlInputBox(id);
     this._count = undefined;
     this._quickDiffProvider = undefined;
+    this._historyProvider = undefined;
+    this._actionButton = undefined;
     this._commitTemplate = undefined;
     this._acceptInputCommand = undefined;
     this._statusBarCommands = undefined;
@@ -200,7 +241,9 @@ class SourceControl {
       commitTemplate: this._commitTemplate,
       acceptInputCommand: this._acceptInputCommand,
       statusBarCommands: this._statusBarCommands,
+      actionButton: this._actionButton,
       hasQuickDiffProvider: Boolean(this._quickDiffProvider),
+      hasHistoryProvider: Boolean(this._historyProvider),
     });
   }
 
@@ -219,6 +262,24 @@ class SourceControl {
 
   set quickDiffProvider(val) {
     this._quickDiffProvider = val;
+    this._sync();
+  }
+
+  get historyProvider() {
+    return this._historyProvider;
+  }
+
+  set historyProvider(val) {
+    this._historyProvider = val;
+    this._sync();
+  }
+
+  get actionButton() {
+    return this._actionButton;
+  }
+
+  set actionButton(val) {
+    this._actionButton = val;
     this._sync();
   }
 
@@ -287,7 +348,9 @@ class SourceControl {
       rootUri: _uriToString(this.rootUri),
       count: this._count,
       commitTemplate: this._commitTemplate,
+      actionButton: this._actionButton,
       hasQuickDiffProvider: Boolean(this._quickDiffProvider),
+      hasHistoryProvider: Boolean(this._historyProvider),
     };
   }
 }
@@ -318,8 +381,41 @@ const scm = {
           }
           return sc.acceptInputCommand || { accepted: true, value: sc.inputBox._value };
         },
+        provideHistoryItems: (options, token) => {
+          if (
+            sc.historyProvider &&
+            typeof sc.historyProvider.provideHistoryItems === 'function'
+          ) {
+            return sc.historyProvider.provideHistoryItems(options, token);
+          }
+          return [];
+        },
+        provideHistoryItemChanges: (historyItemId, historyItemParentId, token) => {
+          if (
+            sc.historyProvider &&
+            typeof sc.historyProvider.provideHistoryItemChanges === 'function'
+          ) {
+            return sc.historyProvider.provideHistoryItemChanges(historyItemId, historyItemParentId, token);
+          }
+          return [];
+        },
+        provideHistoryItemRefs: (initial, token) => {
+          if (
+            sc.historyProvider &&
+            typeof sc.historyProvider.provideHistoryItemRefs === 'function'
+          ) {
+            return sc.historyProvider.provideHistoryItemRefs(initial, token);
+          }
+          return [];
+        },
       },
-      ['provideOriginalResource', 'acceptInput'],
+      [
+        'provideOriginalResource',
+        'acceptInput',
+        'provideHistoryItems',
+        'provideHistoryItemChanges',
+        'provideHistoryItemRefs',
+      ],
       { selector: id, id, label, rootUri: rootUriStr }
     );
 

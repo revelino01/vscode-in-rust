@@ -1,8 +1,18 @@
 // vscode.env and vscode.extensions
 
+const os = require('os');
 const path = require('path');
+const url = require('url');
 const rpc = require('../rpc-bridge');
-const { Uri, UIKind, EventEmitter } = require('./types');
+const {
+  Uri,
+  UIKind,
+  EventEmitter,
+  LogLevel,
+  ExtensionMode,
+  ExtensionKind,
+  EnvironmentVariableMutatorType,
+} = require('./types');
 
 const BRIDGE_STATE_SYMBOL = Symbol.for('rustcode.rpcBridgeState');
 const rootGlobal = typeof globalThis !== 'undefined'
@@ -12,8 +22,15 @@ const sharedState = rootGlobal[BRIDGE_STATE_SYMBOL] || {};
 if (!sharedState.activatedExtensions) {
   sharedState.activatedExtensions = new Map();
 }
+if (!sharedState.extensionReloadCounts) {
+  sharedState.extensionReloadCounts = new Map();
+}
 const globalDeno = typeof Deno !== 'undefined' ? Deno : null;
 const hasDenoOps = Boolean(globalDeno && globalDeno.core && globalDeno.core.ops && globalDeno.core.ops.op_rpc_call);
+
+function hasRpcTransport() {
+  return rpc.isLiveStdioMode() || rpc.hasSyncTransport() || hasDenoOps;
+}
 
 function defaultShell() {
   if (typeof process === 'undefined') {
@@ -32,7 +49,35 @@ function defaultAppRoot() {
   return '.';
 }
 
+function sanitizeStorageSegment(str) {
+  return String(str || 'extension').replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+function toRealUri(val) {
+  if (!val) return undefined;
+  if (val instanceof Uri) return val;
+  if (typeof val === 'string') {
+    return val.indexOf('://') !== -1 ? Uri.parse(val) : Uri.file(val);
+  }
+  if (typeof val === 'object' && typeof val.scheme === 'string') {
+    return Uri.from(val);
+  }
+  return Uri.file(String(val));
+}
+
 const pidSuffix = typeof process !== 'undefined' && process.pid ? process.pid : 1;
+
+const _onDidChangeLogLevel = new EventEmitter();
+const _onDidChangeShell = new EventEmitter();
+const _onDidChangeTelemetryEnabled = new EventEmitter();
+
+let _logLevel = LogLevel.Info;
+let _isTelemetryEnabled = false;
+let _storageRoots = {
+  globalStorageRoot: null,
+  workspaceStorageRoot: null,
+  logsRoot: null,
+};
 
 const env = {
   appName: 'RustCode',
@@ -44,14 +89,30 @@ const env = {
   shell: defaultShell(),
   uriScheme: 'rustcode',
   uiKind: UIKind.Desktop,
+  isNewAppInstall: false,
   // `undefined` for local windows; `ssh-remote`, `dev-container`, ... in remote windows.
   remoteName: (typeof process !== 'undefined' && process.env && process.env.RUSTCODE_REMOTE_NAME) || undefined,
   _hydrated: false,
+
+  get logLevel() {
+    return _logLevel;
+  },
+
+  get isTelemetryEnabled() {
+    return _isTelemetryEnabled;
+  },
+
+  onDidChangeLogLevel: _onDidChangeLogLevel.event,
+  onDidChangeShell: _onDidChangeShell.event,
+  onDidChangeTelemetryEnabled: _onDidChangeTelemetryEnabled.event,
 
   _hydrate(info) {
     if (!info || typeof info !== 'object') {
       return env;
     }
+    const prevShell = env.shell;
+    const prevLogLevel = _logLevel;
+    const prevTelemetry = _isTelemetryEnabled;
     if (typeof info.appName === 'string' && info.appName) env.appName = info.appName;
     if (typeof info.appRoot === 'string' && info.appRoot) env.appRoot = info.appRoot;
     if (typeof info.appHost === 'string' && info.appHost) env.appHost = info.appHost;
@@ -62,7 +123,28 @@ const env = {
     if (typeof info.uriScheme === 'string' && info.uriScheme) env.uriScheme = info.uriScheme;
     if (typeof info.uiKind === 'number') env.uiKind = info.uiKind;
     if (typeof info.remoteName === 'string') env.remoteName = info.remoteName || undefined;
+    if (typeof info.isNewAppInstall === 'boolean') env.isNewAppInstall = info.isNewAppInstall;
+    if (typeof info.isTelemetryEnabled === 'boolean') _isTelemetryEnabled = info.isTelemetryEnabled;
+    if (typeof info.logLevel === 'number') _logLevel = info.logLevel;
+    if (typeof info.globalStorageRoot === 'string' && info.globalStorageRoot) {
+      _storageRoots.globalStorageRoot = info.globalStorageRoot;
+    }
+    if (typeof info.workspaceStorageRoot === 'string' && info.workspaceStorageRoot) {
+      _storageRoots.workspaceStorageRoot = info.workspaceStorageRoot;
+    }
+    if (typeof info.logsRoot === 'string' && info.logsRoot) {
+      _storageRoots.logsRoot = info.logsRoot;
+    }
     env._hydrated = true;
+    if (env.shell !== prevShell) {
+      _onDidChangeShell.fire(env.shell);
+    }
+    if (_logLevel !== prevLogLevel) {
+      _onDidChangeLogLevel.fire(_logLevel);
+    }
+    if (_isTelemetryEnabled !== prevTelemetry) {
+      _onDidChangeTelemetryEnabled.fire(_isTelemetryEnabled);
+    }
     return env;
   },
 
@@ -81,8 +163,9 @@ const env = {
     writeText(value) {
       const text = value === undefined || value === null ? '' : String(value);
       return rpc.call('env.clipboardWrite', { value: text });
-    }
+    },
   },
+
   openExternal(uri) {
     if (!uri) {
       return Promise.resolve(false);
@@ -94,12 +177,44 @@ const env = {
       return Promise.resolve(false);
     }
     return rpc.call('env.openExternal', { uri: uriStr });
-  }
+  },
+
+  async asExternalUri(target) {
+    const targetUri = toRealUri(target);
+    if (!targetUri) {
+      throw new Error('asExternalUri requires a valid Uri');
+    }
+    const res = await rpc.call('env.asExternalUri', { uri: targetUri.toString() });
+    if (typeof res === 'string' && res) {
+      return Uri.parse(res);
+    }
+    if (res && typeof res === 'object') {
+      if (typeof res.uri === 'string' && res.uri) {
+        return Uri.parse(res.uri);
+      }
+      if (typeof res.scheme === 'string') {
+        return Uri.from(res);
+      }
+    }
+    return targetUri;
+  },
 };
 
-function createMemento() {
+function createMemento(extensionId, scope, initialValues) {
+  const extId = String(extensionId || 'default-extension');
+  const scopeName = scope === 'workspace' ? 'workspace' : 'global';
   const store = new Map();
-  return {
+  let keysForSync = [];
+
+  if (initialValues && typeof initialValues === 'object' && !Array.isArray(initialValues)) {
+    for (const [k, v] of Object.entries(initialValues)) {
+      if (v !== undefined) {
+        store.set(k, v);
+      }
+    }
+  }
+
+  const memento = {
     keys() {
       return Array.from(store.keys());
     },
@@ -107,41 +222,190 @@ function createMemento() {
       return store.has(key) ? store.get(key) : defaultValue;
     },
     async update(key, value) {
+      const k = String(key);
       if (value === undefined) {
-        store.delete(key);
+        store.delete(k);
       } else {
-        store.set(key, value);
+        store.set(k, value);
+      }
+      try {
+        await rpc.call('storage.updateState', {
+          extensionId: extId,
+          scope: scopeName,
+          key: k,
+          value: value === undefined ? null : value,
+          delete: value === undefined,
+        });
+      } catch (err) {
+        if (err && err.code === 'ERR_RPC_CLOSED') {
+          return;
+        }
+        throw err;
       }
     },
-    setKeysForSync() {},
+    setKeysForSync(keys) {
+      keysForSync = Array.isArray(keys) ? keys.map(String) : [];
+      rpc.fireAndForget('storage.setKeysForSync', {
+        extensionId: extId,
+        keys: keysForSync,
+      });
+    },
+    _hydrate(data) {
+      if (!data || typeof data !== 'object' || Array.isArray(data)) {
+        return;
+      }
+      store.clear();
+      for (const [k, v] of Object.entries(data)) {
+        if (v !== undefined) {
+          store.set(k, v);
+        }
+      }
+    },
+    _getKeysForSync() {
+      return keysForSync.slice();
+    },
   };
+
+  return memento;
 }
 
-function createEnvironmentVariableCollection() {
+function serializeDescription(desc) {
+  if (desc === undefined || desc === null) return undefined;
+  if (typeof desc === 'string') return desc;
+  if (typeof desc === 'object' && typeof desc.value === 'string') return desc.value;
+  return String(desc);
+}
+
+function createEnvironmentVariableCollection(extensionId, scopeKey = null, parentSync = null) {
+  const extId = String(extensionId || 'default-extension');
   const map = new Map();
-  return {
-    persistent: true,
-    description: undefined,
-    replace(variable, value) { map.set(variable, { type: 1, value }); },
-    append(variable, value) { map.set(variable, { type: 2, value }); },
-    prepend(variable, value) { map.set(variable, { type: 3, value }); },
-    get(variable) { return map.get(variable); },
-    forEach(cb, thisArg) { map.forEach((v, k) => cb.call(thisArg, k, v, this)); },
-    delete(variable) { map.delete(variable); },
-    clear() { map.clear(); },
+  const scopedCollections = new Map();
+  let _persistent = true;
+  let _description = undefined;
+
+  const syncToHost = () => {
+    const mutators = [];
+    for (const [variable, entry] of map.entries()) {
+      mutators.push({
+        variable,
+        type: entry.type,
+        value: entry.value,
+        options: entry.options || { applyAtProcessCreation: true, applyAtShellIntegration: false },
+      });
+    }
+    rpc.fireAndForget('env.updateEnvironmentVariables', {
+      extensionId: extId,
+      scope: scopeKey,
+      persistent: _persistent,
+      description: serializeDescription(_description),
+      mutators,
+    });
+    if (typeof parentSync === 'function') {
+      parentSync();
+    }
   };
+
+  const normalizeOptions = (options) => {
+    if (!options || typeof options !== 'object') {
+      return { applyAtProcessCreation: true, applyAtShellIntegration: false };
+    }
+    return {
+      applyAtProcessCreation: options.applyAtProcessCreation !== false,
+      applyAtShellIntegration: Boolean(options.applyAtShellIntegration),
+    };
+  };
+
+  const collection = {
+    get persistent() {
+      return _persistent;
+    },
+    set persistent(val) {
+      _persistent = Boolean(val);
+      syncToHost();
+    },
+    get description() {
+      return _description;
+    },
+    set description(val) {
+      _description = val;
+      syncToHost();
+    },
+    replace(variable, value, options) {
+      map.set(String(variable), {
+        type: EnvironmentVariableMutatorType.Replace,
+        value: String(value ?? ''),
+        options: normalizeOptions(options),
+      });
+      syncToHost();
+    },
+    append(variable, value, options) {
+      map.set(String(variable), {
+        type: EnvironmentVariableMutatorType.Append,
+        value: String(value ?? ''),
+        options: normalizeOptions(options),
+      });
+      syncToHost();
+    },
+    prepend(variable, value, options) {
+      map.set(String(variable), {
+        type: EnvironmentVariableMutatorType.Prepend,
+        value: String(value ?? ''),
+        options: normalizeOptions(options),
+      });
+      syncToHost();
+    },
+    get(variable) {
+      return map.get(String(variable));
+    },
+    forEach(cb, thisArg) {
+      for (const [k, v] of map.entries()) {
+        cb.call(thisArg, k, v, collection);
+      }
+    },
+    delete(variable) {
+      const removed = map.delete(String(variable));
+      if (removed) {
+        syncToHost();
+      }
+    },
+    clear() {
+      map.clear();
+      syncToHost();
+    },
+    [Symbol.iterator]() {
+      return map.entries();
+    },
+  };
+
+  if (scopeKey === null) {
+    collection.getScoped = function getScoped(scope) {
+      let key = 'default';
+      if (scope && typeof scope === 'object' && scope.workspaceFolder && scope.workspaceFolder.uri) {
+        key = scope.workspaceFolder.uri.toString();
+      } else if (typeof scope === 'string' && scope) {
+        key = scope;
+      }
+      let scoped = scopedCollections.get(key);
+      if (!scoped) {
+        scoped = createEnvironmentVariableCollection(extId, key);
+        scopedCollections.set(key, scoped);
+      }
+      return scoped;
+    };
+  }
+
+  return collection;
 }
 
 function createSecretStorage(extensionId) {
   const extId = String(extensionId || 'default-extension');
   const localCache = new Map();
   const emitter = new EventEmitter();
-  const hasTransport = () => rpc.isLiveStdioMode() || rpc.hasSyncTransport() || hasDenoOps;
 
   return {
     onDidChange: emitter.event,
     async get(key) {
-      if (hasTransport()) {
+      if (hasRpcTransport()) {
         try {
           const res = await rpc.call('secrets.get', { extensionId: extId, key: String(key) });
           return res && res.value !== undefined && res.value !== null ? res.value : undefined;
@@ -153,7 +417,7 @@ function createSecretStorage(extensionId) {
       const k = String(key);
       const v = String(value);
       localCache.set(k, v);
-      if (hasTransport()) {
+      if (hasRpcTransport()) {
         await rpc.call('secrets.store', { extensionId: extId, key: k, value: v });
       }
       emitter.fire({ key: k });
@@ -161,7 +425,7 @@ function createSecretStorage(extensionId) {
     async delete(key) {
       const k = String(key);
       localCache.delete(k);
-      if (hasTransport()) {
+      if (hasRpcTransport()) {
         await rpc.call('secrets.delete', { extensionId: extId, key: k });
       }
       emitter.fire({ key: k });
@@ -169,28 +433,65 @@ function createSecretStorage(extensionId) {
   };
 }
 
-function createExtensionContext(ext) {
+function resolveIsolatedStorageUris(extId, hostParams = {}) {
+  const safeId = sanitizeStorageSegment(extId);
+  const envGlobalRoot =
+    _storageRoots.globalStorageRoot ||
+    (typeof process !== 'undefined' && process.env && process.env.RUSTCODE_GLOBAL_STORAGE_DIR) ||
+    path.join(os.tmpdir(), 'rustcode-user-data', 'globalStorage');
+  const envWorkspaceRoot =
+    _storageRoots.workspaceStorageRoot ||
+    (typeof process !== 'undefined' && process.env && process.env.RUSTCODE_WORKSPACE_STORAGE_DIR) ||
+    path.join(os.tmpdir(), 'rustcode-user-data', 'workspaceStorage', 'default');
+  const envLogsRoot =
+    _storageRoots.logsRoot ||
+    (typeof process !== 'undefined' && process.env && process.env.RUSTCODE_LOGS_DIR) ||
+    path.join(os.tmpdir(), 'rustcode-user-data', 'logs');
+
+  const globalStorageUri =
+    toRealUri(hostParams.globalStorageUri || hostParams.globalStoragePath) ||
+    Uri.file(path.join(envGlobalRoot, safeId));
+  const storageUri =
+    toRealUri(hostParams.storageUri || hostParams.storagePath) ||
+    Uri.file(path.join(envWorkspaceRoot, safeId));
+  const logUri =
+    toRealUri(hostParams.logUri || hostParams.logPath) ||
+    Uri.file(path.join(envLogsRoot, safeId));
+
+  return { storageUri, globalStorageUri, logUri };
+}
+
+function createExtensionContext(ext, hostParams = {}) {
+  const extId = ext.id || (ext.packageJSON && ext.packageJSON.name) || 'ext';
   const extPath = ext.extensionPath || '';
-  const extUri = ext.extensionUri || Uri.file(extPath);
-  const secrets = createSecretStorage(ext.id || (ext.packageJSON && ext.packageJSON.name) || 'ext');
+  const extUri = toRealUri(ext.extensionUri) || Uri.file(extPath);
+  const secrets = createSecretStorage(extId);
+  const { storageUri, globalStorageUri, logUri } = resolveIsolatedStorageUris(extId, hostParams);
+  const globalState = createMemento(extId, 'global', hostParams.globalState);
+  const workspaceState = createMemento(extId, 'workspace', hostParams.workspaceState);
+  const environmentVariableCollection = createEnvironmentVariableCollection(extId);
+  const extensionMode = typeof hostParams.extensionMode === 'number'
+    ? hostParams.extensionMode
+    : ExtensionMode.Production;
+
   return {
     subscriptions: [],
     extensionPath: extPath,
     extensionUri: extUri,
     extension: ext,
-    extensionMode: 1,
+    extensionMode,
     asAbsolutePath(relativePath) {
       return path.resolve(extPath, relativePath || '');
     },
-    globalState: createMemento(),
-    workspaceState: createMemento(),
-    environmentVariableCollection: createEnvironmentVariableCollection(),
-    storagePath: extPath ? path.join(extPath, '.storage') : undefined,
-    storageUri: extPath ? Uri.file(path.join(extPath, '.storage')) : undefined,
-    globalStoragePath: extPath ? path.join(extPath, '.globalStorage') : undefined,
-    globalStorageUri: extPath ? Uri.file(path.join(extPath, '.globalStorage')) : undefined,
-    logPath: extPath ? path.join(extPath, '.logs') : undefined,
-    logUri: extPath ? Uri.file(path.join(extPath, '.logs')) : undefined,
+    globalState,
+    workspaceState,
+    environmentVariableCollection,
+    storagePath: storageUri ? storageUri.fsPath : undefined,
+    storageUri,
+    globalStoragePath: globalStorageUri ? globalStorageUri.fsPath : undefined,
+    globalStorageUri,
+    logPath: logUri ? logUri.fsPath : undefined,
+    logUri,
     secrets,
   };
 }
@@ -210,7 +511,78 @@ function isPathInsideBase(basePath, targetPath) {
   return cmpTarget.startsWith(prefix);
 }
 
-async function _activateLocalModule(ext) {
+function shouldLoadAsEsm(entryPath, packageJSON) {
+  const lower = String(entryPath || '').toLowerCase();
+  if (lower.endsWith('.mjs')) {
+    return true;
+  }
+  if (lower.endsWith('.cjs')) {
+    return false;
+  }
+  if (packageJSON && typeof packageJSON === 'object' && packageJSON.type === 'module') {
+    return true;
+  }
+  return false;
+}
+
+async function loadExtensionModule(entryPath, packageJSON, reloadCount) {
+  const isEsm = shouldLoadAsEsm(entryPath, packageJSON);
+  if (isEsm) {
+    const fileUrl = url.pathToFileURL(entryPath).href;
+    const importSpec = reloadCount > 0 ? `${fileUrl}?rustcode_reload=${reloadCount}` : fileUrl;
+    const ns = await import(importSpec);
+    return { mod: ns, isEsm: true };
+  }
+  try {
+    const mod = require(entryPath);
+    return { mod, isEsm: false };
+  } catch (err) {
+    if (err && (err.code === 'ERR_REQUIRE_ESM' || err.code === 'ERR_REQUIRE_ASYNC_MODULE')) {
+      const fileUrl = url.pathToFileURL(entryPath).href;
+      const importSpec = reloadCount > 0 ? `${fileUrl}?rustcode_reload=${reloadCount}` : fileUrl;
+      const ns = await import(importSpec);
+      return { mod: ns, isEsm: true };
+    }
+    throw err;
+  }
+}
+
+function resolveLifecycleFn(mod, fnName) {
+  if (!mod || (typeof mod !== 'object' && typeof mod !== 'function')) {
+    return null;
+  }
+  if (typeof mod[fnName] === 'function') {
+    return mod[fnName].bind(mod);
+  }
+  if (mod.default && typeof mod.default[fnName] === 'function') {
+    return mod.default[fnName].bind(mod.default);
+  }
+  return null;
+}
+
+async function hydrateMementoFromHost(context, extId, hostParams) {
+  if (!hasRpcTransport()) {
+    return;
+  }
+  if (!hostParams.globalState) {
+    try {
+      const gState = await rpc.call('storage.getState', { extensionId: extId, scope: 'global' });
+      if (gState && typeof gState === 'object') {
+        context.globalState._hydrate(gState);
+      }
+    } catch (_) {}
+  }
+  if (!hostParams.workspaceState) {
+    try {
+      const wState = await rpc.call('storage.getState', { extensionId: extId, scope: 'workspace' });
+      if (wState && typeof wState === 'object') {
+        context.workspaceState._hydrate(wState);
+      }
+    } catch (_) {}
+  }
+}
+
+async function _activateLocalModule(ext, hostParams = {}) {
   const key = (ext.id || '').toLowerCase();
   const existing = key ? sharedState.activatedExtensions.get(key) : null;
   if (existing && existing.isActive) {
@@ -229,34 +601,42 @@ async function _activateLocalModule(ext) {
     let exportsVal = ext.exports;
     let mod = null;
     let context = null;
+    let entryPath = null;
+    let isEsm = false;
 
     if (mainRel && ext.extensionPath) {
       if (typeof rpc.installVscodeModuleHook === 'function') {
         rpc.installVscodeModuleHook();
       }
-      const entryPath = path.resolve(ext.extensionPath, mainRel);
+      entryPath = path.resolve(ext.extensionPath, mainRel);
       if (!isPathInsideBase(ext.extensionPath, entryPath)) {
         throw new Error(`Extension '${ext.id}' main '${mainRel}' escapes extensionPath`);
       }
-      context = createExtensionContext(ext);
-      mod = require(entryPath);
-      if (mod && typeof mod.activate === 'function') {
+      context = createExtensionContext(ext, hostParams);
+      await hydrateMementoFromHost(context, ext.id, hostParams);
+      const reloadCount = (key && sharedState.extensionReloadCounts.get(key)) || 0;
+      const loaded = await loadExtensionModule(entryPath, ext.packageJSON, reloadCount);
+      mod = loaded.mod;
+      isEsm = loaded.isEsm;
+      const activateFn = resolveLifecycleFn(mod, 'activate');
+      if (activateFn) {
         const t0 = Date.now();
+        const activationEvent = (hostParams && hostParams.activationEvent) || '*';
         try {
-          exportsVal = await mod.activate(context);
-          if (rpc.isLiveStdioMode() || rpc.hasSyncTransport() || hasDenoOps) {
+          exportsVal = await activateFn(context);
+          if (hasRpcTransport()) {
             rpc.fireAndForget('extHost.recordActivation', {
               extensionId: ext.id,
-              activationEvent: '*',
+              activationEvent,
               durationMs: Math.max(0, Date.now() - t0),
               succeeded: true,
             });
           }
         } catch (actErr) {
-          if (rpc.isLiveStdioMode() || rpc.hasSyncTransport() || hasDenoOps) {
+          if (hasRpcTransport()) {
             rpc.fireAndForget('extHost.recordActivation', {
               extensionId: ext.id,
-              activationEvent: '*',
+              activationEvent,
               durationMs: Math.max(0, Date.now() - t0),
               succeeded: false,
               error: String((actErr && actErr.message) || actErr),
@@ -271,10 +651,14 @@ async function _activateLocalModule(ext) {
     ext.exports = exportsVal;
     if (key) {
       sharedState.activatedExtensions.set(key, {
+        id: ext.id,
+        ext,
         isActive: true,
         exports: exportsVal,
         context,
         module: mod,
+        entryPath,
+        isEsm,
       });
     }
     return exportsVal;
@@ -283,6 +667,8 @@ async function _activateLocalModule(ext) {
   const activatingPromise = runActivation();
   if (key) {
     sharedState.activatedExtensions.set(key, {
+      id: ext.id,
+      ext,
       isActive: false,
       exports: undefined,
       activatingPromise,
@@ -298,13 +684,139 @@ async function _activateLocalModule(ext) {
   }
 }
 
+async function _deactivateExtension(extensionId, options = {}) {
+  const targetId = String(extensionId || '');
+  const key = targetId.toLowerCase();
+  const entry = key ? sharedState.activatedExtensions.get(key) : null;
+  if (!entry) {
+    return { deactivated: false, id: targetId, hadDeactivate: false, timedOut: false };
+  }
+
+  // Wait briefly if currently activating
+  if (!entry.isActive && entry.activatingPromise) {
+    try {
+      await entry.activatingPromise;
+    } catch (_) {}
+  }
+
+  const activeEntry = sharedState.activatedExtensions.get(key) || entry;
+  const timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0
+    ? options.timeoutMs
+    : 5000;
+  let hadDeactivate = false;
+  let timedOut = false;
+  let error = null;
+
+  const deactivateFn = resolveLifecycleFn(activeEntry.module, 'deactivate');
+  if (deactivateFn) {
+    hadDeactivate = true;
+    let timer = null;
+    try {
+      const work = Promise.resolve().then(() => deactivateFn());
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve();
+        }, timeoutMs);
+      });
+      await Promise.race([work, timeoutPromise]);
+    } catch (err) {
+      error = String((err && err.message) || err);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  // Dispose subscriptions in reverse order
+  if (activeEntry.context && Array.isArray(activeEntry.context.subscriptions)) {
+    const subs = activeEntry.context.subscriptions.splice(0).reverse();
+    for (const sub of subs) {
+      if (sub && typeof sub.dispose === 'function') {
+        try {
+          sub.dispose();
+        } catch (_) {}
+      }
+    }
+  }
+
+  if (activeEntry.ext) {
+    activeEntry.ext.isActive = false;
+    activeEntry.ext.exports = undefined;
+  }
+  const listed = extensions.getExtension(activeEntry.id || targetId);
+  if (listed) {
+    listed.isActive = false;
+    listed.exports = undefined;
+  }
+
+  // Clear CJS require cache for reload cleanly; bump reload counter for ESM cache busting
+  if (activeEntry.entryPath && !activeEntry.isEsm && typeof require !== 'undefined' && require.cache) {
+    try {
+      const resolved = require.resolve(activeEntry.entryPath);
+      delete require.cache[resolved];
+    } catch (_) {}
+  }
+  const prevReload = sharedState.extensionReloadCounts.get(key) || 0;
+  sharedState.extensionReloadCounts.set(key, prevReload + 1);
+  sharedState.activatedExtensions.delete(key);
+
+  if (hasRpcTransport()) {
+    rpc.fireAndForget('extHost.recordDeactivation', {
+      extensionId: activeEntry.id || targetId,
+      reason: options.reason || 'deactivate',
+      timedOut,
+      error,
+    });
+  }
+
+  return {
+    deactivated: true,
+    id: activeEntry.id || targetId,
+    hadDeactivate,
+    timedOut,
+    error,
+  };
+}
+
+async function _deactivateAllExtensions(options = {}) {
+  const keys = Array.from(sharedState.activatedExtensions.keys());
+  const results = await Promise.all(
+    keys.map((k) => {
+      const entry = sharedState.activatedExtensions.get(k);
+      const id = (entry && entry.id) || k;
+      return _deactivateExtension(id, options);
+    })
+  );
+  return {
+    deactivated: results,
+    count: results.filter((r) => r && r.deactivated).length,
+  };
+}
+
+function resolveExtensionKind(raw) {
+  if (typeof raw.extensionKind === 'number') {
+    return raw.extensionKind;
+  }
+  const pkgKind = raw.packageJSON && raw.packageJSON.extensionKind;
+  if (Array.isArray(pkgKind) && pkgKind.length > 0) {
+    const first = String(pkgKind[0]).toLowerCase();
+    return first === 'workspace' ? ExtensionKind.Workspace : ExtensionKind.UI;
+  }
+  if (typeof pkgKind === 'string') {
+    return pkgKind.toLowerCase() === 'workspace' ? ExtensionKind.Workspace : ExtensionKind.UI;
+  }
+  return ExtensionKind.UI;
+}
+
 function normalizeExtension(raw) {
   if (!raw || typeof raw !== 'object') {
     return null;
   }
   const extensionPath = typeof raw.extensionPath === 'string' ? raw.extensionPath : '';
   const extensionUri = raw.extensionUri
-    ? (typeof raw.extensionUri === 'string' ? Uri.parse(raw.extensionUri) : raw.extensionUri)
+    ? toRealUri(raw.extensionUri)
     : Uri.file(extensionPath);
   const id = raw.id || '';
   const cached = id ? sharedState.activatedExtensions.get(id.toLowerCase()) : null;
@@ -314,7 +826,7 @@ function normalizeExtension(raw) {
     extensionPath,
     isActive: Boolean(raw.isActive || (cached && cached.isActive)),
     packageJSON: raw.packageJSON || {},
-    extensionKind: raw.extensionKind || 1,
+    extensionKind: resolveExtensionKind(raw),
     exports: cached && cached.isActive ? cached.exports : raw.exports,
     async activate() {
       const entry = ext.id ? sharedState.activatedExtensions.get(ext.id.toLowerCase()) : null;
@@ -323,7 +835,7 @@ function normalizeExtension(raw) {
         ext.exports = entry.exports;
         return ext.exports;
       }
-      if (!ext.isActive && (rpc.isLiveStdioMode() || rpc.hasSyncTransport() || hasDenoOps)) {
+      if (!ext.isActive && hasRpcTransport()) {
         const res = await rpc.call('extensions.activate', { id: ext.id });
         if (res && res.activated === false) {
           ext.isActive = false;
@@ -337,7 +849,7 @@ function normalizeExtension(raw) {
         }
       }
       return await _activateLocalModule(ext);
-    }
+    },
   };
   return ext;
 }
@@ -373,7 +885,7 @@ const extensions = {
         e => e.packageJSON && typeof e.packageJSON.name === 'string' && e.packageJSON.name.toLowerCase() === target
       )
     );
-  }
+  },
 };
 
 async function _activateExtensionFromHost(params) {
@@ -393,11 +905,21 @@ async function _activateExtensionFromHost(params) {
     ext = normalizeExtension({
       id: targetId,
       extensionPath: params.extensionPath || '',
+      extensionUri: params.extensionUri,
       packageJSON: params.packageJSON || {},
+      extensionKind: params.extensionKind,
       isActive: false,
     });
     if (ext) {
       extensions.all.push(ext);
+    }
+  } else if (ext && params && typeof params === 'object') {
+    if (params.extensionPath && !ext.extensionPath) {
+      ext.extensionPath = params.extensionPath;
+      ext.extensionUri = toRealUri(params.extensionUri) || Uri.file(params.extensionPath);
+    }
+    if (params.packageJSON && Object.keys(ext.packageJSON || {}).length === 0) {
+      ext.packageJSON = params.packageJSON;
     }
   }
   if (!ext) {
@@ -405,7 +927,7 @@ async function _activateExtensionFromHost(params) {
     err.code = 'NOT_FOUND';
     throw err;
   }
-  await _activateLocalModule(ext);
+  await _activateLocalModule(ext, params || {});
   return { activated: true, id: ext.id };
 }
 
@@ -422,6 +944,26 @@ if (rpc.hasSyncTransport()) {
 
 rpc.createEvent('env.onDidChangeEnvironment')((payload) => {
   env._hydrate(payload);
+});
+
+rpc.createEvent('env.onDidChangeLogLevel')((payload) => {
+  const next = typeof payload === 'number'
+    ? payload
+    : (payload && typeof payload.logLevel === 'number' ? payload.logLevel : undefined);
+  if (next !== undefined && next !== _logLevel) {
+    _logLevel = next;
+    _onDidChangeLogLevel.fire(_logLevel);
+  }
+});
+
+rpc.createEvent('env.onDidChangeShell')((payload) => {
+  const next = typeof payload === 'string'
+    ? payload
+    : (payload && typeof payload.shell === 'string' ? payload.shell : undefined);
+  if (next && next !== env.shell) {
+    env.shell = next;
+    _onDidChangeShell.fire(env.shell);
+  }
 });
 
 onDidChangeExtensions((payload) => {
@@ -447,4 +989,9 @@ module.exports = {
   env,
   extensions,
   _activateExtensionFromHost,
+  _deactivateExtension,
+  _deactivateAllExtensions,
+  _createExtensionContext: createExtensionContext,
+  _createMemento: createMemento,
+  _createEnvironmentVariableCollection: createEnvironmentVariableCollection,
 };

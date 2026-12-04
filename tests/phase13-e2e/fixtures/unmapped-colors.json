@@ -18,75 +18,26 @@
     "modernActivityBarItem.hoverForeground",
     "surface.border"
   ],
-  "hover state is not tracked on this surface": [
-    "button.hoverBackground",
-    "button.secondaryHoverBackground",
-    "statusBarItem.compactHoverBackground",
-    "statusBarItem.hoverForeground",
-    "tab.hoverBackground",
-    "tab.unfocusedHoverBackground",
-    "textLink.activeForeground"
+  "compact status bar item hover state is not separately tracked": [
+    "statusBarItem.compactHoverBackground"
   ],
-  "tabs cannot be pinned or multi-selected": [
-    "tab.lastPinnedBorder",
-    "tab.selectedBackground",
-    "tab.selectedBorderTop",
-    "tab.selectedForeground"
-  ],
-  "the active tab covers the header line, so it needs no bottom border": [
-    "tab.activeBorder",
+  "the unfocused active tab uses no bottom border": [
     "tab.unfocusedActiveBorder"
   ],
-  "the status bar takes no keyboard focus, has no error or prominent items and does not dim": [
-    "statusBar.focusBorder",
-    "statusBar.inactiveBackground",
-    "statusBarItem.errorBackground",
-    "statusBarItem.focusBorder",
-    "statusBarItem.prominentBackground"
+  "the status bar does not dim when the window is inactive": [
+    "statusBar.inactiveBackground"
   ],
-  "Markdown is shown as plain text": [
-    "textBlockQuote.background",
-    "textBlockQuote.border",
-    "textCodeBlock.background",
-    "textPreformat.background",
-    "textPreformat.foreground",
-    "textSeparator.foreground"
-  ],
-  "not drawn: git gutter, overview ruler, indentation guides (only bracket-pair guides), occurrence and peek match highlights, terminal selection": [
-    "editor.selectionHighlightBackground",
-    "editorGutter.addedBackground",
-    "editorGutter.deletedBackground",
-    "editorGutter.modifiedBackground",
-    "editorIndentGuide.activeBackground1",
-    "editorIndentGuide.background1",
-    "editorOverviewRuler.border",
-    "peekViewEditor.matchHighlightBackground",
-    "peekViewResult.matchHighlightBackground",
-    "terminal.inactiveSelectionBackground"
-  ],
-  "no such widget: toggle action bar, notification center, progress bar, quick pick groups and match highlights, drop-down list, list drag and drop": [
+  "no such widget: toggle action bar, drop-down list": [
     "actionBar.toggledBackground",
-    "dropdown.listBackground",
-    "list.dropBackground",
-    "notificationCenterHeader.background",
-    "notificationCenterHeader.foreground",
-    "pickerGroup.border",
-    "pickerGroup.foreground",
-    "progressBar.background",
-    "quickInputList.focusHighlightForeground"
+    "dropdown.listBackground"
   ],
-  "icons and outlines follow the surrounding text and focus colors": [
-    "icon.foreground",
+  "selection icons follow the surrounding selection foreground color": [
     "list.activeSelectionIconForeground",
-    "list.focusAndSelectionOutline",
     "quickInputList.focusIconForeground"
   ],
-  "no separate surface: diff unchanged regions, panel inputs, search editor box, ports process icon, welcome tiles": [
-    "diffEditor.unchangedRegionBackground",
+  "no separate surface: panel inputs, search editor box, ports process icon": [
     "panelInput.border",
     "ports.iconRunningProcessForeground",
-    "searchEditor.textInputBorder",
-    "welcomePage.progress.foreground",
-    "welcomePage.tileBackground"
+    "searchEditor.textInputBorder"
   ]
 }

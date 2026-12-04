@@ -862,7 +862,8 @@ pub struct NodeExtHostProcess {
     node_runtime_status: Option<crate::runtime_health::ManagedNodeStatus>,
     is_running: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
-    shutdown_tx: watch::Sender<bool>,
+    writer_shutdown_tx: watch::Sender<bool>,
+    reader_shutdown_tx: watch::Sender<bool>,
     reader_handle: Option<JoinHandle<()>>,
     writer_handle: Option<JoinHandle<()>>,
     stderr_handle: Option<JoinHandle<()>>,
@@ -1076,7 +1077,8 @@ impl NodeExtHostProcess {
         rpc_bridge.set_reader_closed(false);
         rpc_bridge.set_transport_active(true);
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (writer_shutdown_tx, mut writer_shutdown) = watch::channel(false);
+        let (reader_shutdown_tx, mut reader_shutdown_rx) = watch::channel(false);
         let (response_tx, mut response_rx) = mpsc::unbounded_channel::<RpcMessage>();
         let (notif_tx, mut notif_rx) = mpsc::unbounded_channel::<IncomingNotifWork>();
         *rpc_bridge.notif_barrier_tx.lock() = Some(notif_tx.clone());
@@ -1117,7 +1119,6 @@ impl NodeExtHostProcess {
 
         let writer_bridge = Arc::clone(&rpc_bridge);
         let writer_running = Arc::clone(&is_running);
-        let mut writer_shutdown = shutdown_rx.clone();
         let writer_handle = tokio::spawn(async move {
             let mut writer = writer;
             let outbound_notify = Arc::clone(writer_bridge.outbound_notify());
@@ -1158,6 +1159,7 @@ impl NodeExtHostProcess {
                 }
 
                 if *writer_shutdown.borrow() {
+                    let _ = writer.shutdown().await;
                     break;
                 }
                 if wrote_any {
@@ -1208,6 +1210,7 @@ impl NodeExtHostProcess {
                     _ = notified => {}
                     changed = writer_shutdown.changed() => {
                         if changed.is_err() || *writer_shutdown.borrow() {
+                            let _ = writer.shutdown().await;
                             break;
                         }
                     }
@@ -1217,8 +1220,7 @@ impl NodeExtHostProcess {
 
         let reader_bridge = Arc::clone(&rpc_bridge);
         let reader_running = Arc::clone(&is_running);
-        let reader_shutdown_tx = shutdown_tx.clone();
-        let mut reader_shutdown_rx = shutdown_rx.clone();
+        let reader_writer_shutdown_tx = writer_shutdown_tx.clone();
         let reader_handle = tokio::spawn(async move {
             let mut buf_reader = BufReader::new(reader);
             let mut frame_buf = Vec::new();
@@ -1307,7 +1309,7 @@ impl NodeExtHostProcess {
                         drop(response_tx);
                         reader_running.store(false, Ordering::SeqCst);
                         reader_bridge.set_transport_active(false);
-                        let _ = reader_shutdown_tx.send(true);
+                        let _ = reader_writer_shutdown_tx.send(true);
                         reader_bridge.fail_all_pending(&err);
                         break;
                     }
@@ -1322,7 +1324,8 @@ impl NodeExtHostProcess {
             node_runtime_status: None,
             is_running,
             stderr_tail,
-            shutdown_tx,
+            writer_shutdown_tx,
+            reader_shutdown_tx,
             reader_handle: Some(reader_handle),
             writer_handle: Some(writer_handle),
             stderr_handle: None,
@@ -1374,7 +1377,8 @@ impl NodeExtHostProcess {
     /// Immediately terminate a hung child process and abort transport tasks without waiting
     /// for graceful shutdown. Used by the unresponsive-host watchdog before restarting.
     pub async fn force_kill(&mut self) -> Option<std::process::ExitStatus> {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.writer_shutdown_tx.send(true);
+        let _ = self.reader_shutdown_tx.send(true);
         self.is_running.store(false, Ordering::SeqCst);
         self.rpc_bridge.set_reader_closed(true);
         self.rpc_bridge.set_transport_active(false);
@@ -1402,11 +1406,13 @@ impl NodeExtHostProcess {
         exit_status
     }
 
-    /// Gracefully shut down the transport and child process, closing stdin and reaping the child.
+    /// Gracefully shut down the transport and child process, closing stdin first so the child
+    /// observes EOF and exits cleanly before tearing down stdout/stderr readers.
     pub async fn shutdown(&mut self) -> Result<Option<std::process::ExitStatus>, String> {
-        let _ = self.shutdown_tx.send(true);
+        // Close child stdin first while keeping stdout/stderr readers draining until the child
+        // exits, avoiding premature EPIPE when Node.js flushes late init-hook frames.
+        let _ = self.writer_shutdown_tx.send(true);
         self.is_running.store(false, Ordering::SeqCst);
-        self.rpc_bridge.set_reader_closed(true);
         self.rpc_bridge.set_transport_active(false);
 
         if let Some(wh) = self.writer_handle.take() {
@@ -1422,7 +1428,7 @@ impl NodeExtHostProcess {
         let mut exit_status = None;
         let mut wait_err: Option<String> = None;
         if let Some(mut child) = self.child.take() {
-            match tokio::time::timeout(Duration::from_millis(500), child.wait()).await {
+            match tokio::time::timeout(Duration::from_secs(2), child.wait()).await {
                 Ok(Ok(status)) => exit_status = Some(status),
                 Ok(Err(e)) => {
                     wait_err = Some(format!("Failed waiting for Node.js child exit: {}", e));
@@ -1433,6 +1439,9 @@ impl NodeExtHostProcess {
                 }
             }
         }
+
+        let _ = self.reader_shutdown_tx.send(true);
+        self.rpc_bridge.set_reader_closed(true);
 
         if let Some(rh) = self.reader_handle.take() {
             let mut rh = rh;
@@ -1464,7 +1473,8 @@ impl NodeExtHostProcess {
 
 impl Drop for NodeExtHostProcess {
     fn drop(&mut self) {
-        let _ = self.shutdown_tx.send(true);
+        let _ = self.writer_shutdown_tx.send(true);
+        let _ = self.reader_shutdown_tx.send(true);
         self.is_running.store(false, Ordering::SeqCst);
         self.rpc_bridge.set_reader_closed(true);
         self.rpc_bridge.set_transport_active(false);

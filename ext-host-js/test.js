@@ -3311,6 +3311,40 @@ exec.end(true, 200);
     assert(safeCfg.ok === true && safeCfg.fromHost === 7, 'Legitimate config keys must still merge cleanly after filtering unsafe keys');
   }
 
+  console.log('[Test] Testing stdio transport EPIPE and destroyed-output shutdown safety...');
+  {
+    const { PassThrough } = require('stream');
+    // 1. Async EPIPE on output stops transport cleanly and rejects pending calls without uncaught crash.
+    const in1 = new PassThrough();
+    const out1 = new PassThrough();
+    rpc.startStdioTransport({ input: in1, output: out1, format: 'content-length', redirectConsole: false });
+    const pending = rpc.call('window.getActiveTextEditor', {}, { timeoutMs: 2000 });
+    const epipeErr = Object.assign(new Error('write EPIPE'), { code: 'EPIPE' });
+    out1.emit('error', epipeErr);
+    let caughtCode = null;
+    try {
+      await pending;
+    } catch (err) {
+      caughtCode = err && err.code;
+    }
+    assert(caughtCode === 'ERR_RPC_CLOSED', 'EPIPE must close transport and reject pending call with ERR_RPC_CLOSED, got: ' + caughtCode);
+    assert(!rpc.isLiveStdioMode(), 'Transport must be inactive after EPIPE');
+
+    // 2. Writing to an already-destroyed output rejects cleanly with ERR_RPC_CLOSED.
+    const in2 = new PassThrough();
+    const out2 = new PassThrough();
+    rpc.startStdioTransport({ input: in2, output: out2, format: 'content-length', redirectConsole: false });
+    out2.destroy();
+    let destroyedCode = null;
+    try {
+      await rpc.call('workspace.isTrusted', {}, { timeoutMs: 2000 });
+    } catch (err) {
+      destroyedCode = err && err.code;
+    }
+    assert(destroyedCode === 'ERR_RPC_CLOSED', 'Destroyed output write must reject with ERR_RPC_CLOSED, got: ' + destroyedCode);
+    assert(!rpc.isLiveStdioMode(), 'Transport must stop cleanly after writing to destroyed output');
+  }
+
   console.log('All JavaScript extension host tests passed successfully!');
 })();
 

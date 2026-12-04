@@ -524,17 +524,41 @@ impl ExtHostSupervisor {
             return outcome;
         }
 
-        self.restart_and_rehydrate_internal(true).await
+        self.restart_and_rehydrate_internal(true, &[]).await
     }
 
     /// Force-kill any current process and immediately restart + re-hydrate previously active extensions.
     pub async fn force_restart_and_rehydrate(&mut self) -> WatchdogRecoveryOutcome {
-        self.restart_and_rehydrate_internal(false).await
+        self.restart_and_rehydrate_internal(false, &[]).await
     }
 
-    async fn restart_and_rehydrate_internal(&mut self, use_backoff: bool) -> WatchdogRecoveryOutcome {
-        // Snapshot active extensions before tearing down the hung host
-        let previously_active = self.bridge.active_extension_ids();
+    /// Force-kill any current process and immediately restart + re-hydrate previously active
+    /// extensions together with any caller-snapshotted `extra_extension_ids` (e.g., captured
+    /// before a graceful `deactivate_all_extensions("reload")` call).
+    pub async fn force_restart_and_rehydrate_with_ids(
+        &mut self,
+        extra_extension_ids: &[String],
+    ) -> WatchdogRecoveryOutcome {
+        self.restart_and_rehydrate_internal(false, extra_extension_ids)
+            .await
+    }
+
+    async fn restart_and_rehydrate_internal(
+        &mut self,
+        use_backoff: bool,
+        extra_extension_ids: &[String],
+    ) -> WatchdogRecoveryOutcome {
+        // Snapshot active extensions before tearing down the hung host, merged with any
+        // caller-snapshotted extension IDs (preserving order, deduplicating case-insensitively).
+        let mut previously_active = self.bridge.active_extension_ids();
+        for ext_id in extra_extension_ids {
+            if !previously_active
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(ext_id))
+            {
+                previously_active.push(ext_id.clone());
+            }
+        }
 
         let old_pid = self.process.as_ref().and_then(NodeExtHostProcess::pid);
         if let Some(mut proc) = self.process.take() {

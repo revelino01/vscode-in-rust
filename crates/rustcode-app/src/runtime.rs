@@ -1213,6 +1213,7 @@ struct WindowExtHostState {
     pending_heartbeat_result: PendingHeartbeatSlot,
     pending_recovery_outcome: Arc<Mutex<Option<WatchdogRecoveryOutcome>>>,
     recovery_in_flight: Arc<AtomicBool>,
+    manual_restart_pending_outcome: bool,
     recovery_history: Vec<WatchdogRecoveryOutcome>,
     last_supervisor_poll: Option<Instant>,
     watchdog_warning_shown: bool,
@@ -1254,6 +1255,7 @@ impl WindowExtHostState {
             pending_heartbeat_result: Arc::new(Mutex::new(None)),
             pending_recovery_outcome: Arc::new(Mutex::new(None)),
             recovery_in_flight: Arc::new(AtomicBool::new(false)),
+            manual_restart_pending_outcome: false,
             recovery_history: Vec::new(),
             last_supervisor_poll: None,
             watchdog_warning_shown: false,
@@ -2013,75 +2015,163 @@ impl RuntimeLoop {
                 == tokio::runtime::RuntimeFlavor::MultiThread;
         let handle = self.runtime.handle().clone();
 
-        // If this window has an active ExtHostSupervisor and we can block, run graceful reload +
-        // supervisor force_restart_and_rehydrate directly.
+        // If this window has an active ExtHostSupervisor, always run graceful reload +
+        // supervisor force_restart_and_rehydrate_with_ids serialized under the supervisor lock
+        // (blocking on Owned/MultiThread runtimes, or via a single serialized async task on
+        // current-thread runtimes so teardown never races with the newly spawned host on the
+        // shared RpcBridge).
         let existing_sup = self
             .window_state_mut(window)
             .ext_host
             .supervisor
             .clone();
-        if let (Some(sup), true) = (existing_sup, can_block) {
-            if let Some(bridge) = window.language_bridge.clone() {
-                let _ = tokio::task::block_in_place(|| {
-                    handle.block_on(bridge.deactivate_all_extensions("reload"))
+        if let Some(sup) = existing_sup {
+            if can_block {
+                let outcome = tokio::task::block_in_place(|| {
+                    handle.block_on(async move {
+                        let mut guard = sup.lock().await;
+                        // Snapshot active extensions BEFORE graceful reload deactivation clears
+                        // every extension's `is_active` flag.
+                        let previously_active = guard.bridge().active_extension_ids();
+                        let _ = guard.bridge().deactivate_all_extensions("reload").await;
+                        guard.watchdog_mut().reset_restart_budget(Instant::now());
+                        guard
+                            .force_restart_and_rehydrate_with_ids(&previously_active)
+                            .await
+                    })
                 });
+                let state = self.window_state_mut(window);
+                state.ext_host.activating_extension_ids.lock().clear();
+                state.ext_host.spawn_failed_permanently = false;
+                state.ext_host.next_restart_at = None;
+                state.ext_host.watchdog.reset_restart_budget(Instant::now());
+                state.ext_host.watchdog_warning_shown = false;
+                state.ext_host.recovery_history.push(outcome.clone());
+                match outcome {
+                    WatchdogRecoveryOutcome::Restarted {
+                        new_pid,
+                        ref rehydrated_extensions,
+                        ..
+                    } => {
+                        state.ext_host.restart_count += 1;
+                        state.ext_host.running_flag.store(true, Ordering::Release);
+                        state
+                            .ext_host
+                            .pid_cache
+                            .store(new_pid.unwrap_or(0), Ordering::Release);
+                        state.ext_host.last_healthy_at = Some(Instant::now());
+                        for ext_id in rehydrated_extensions {
+                            state
+                                .ext_host
+                                .activated_extension_ids
+                                .insert(ext_id.clone());
+                        }
+                        return true;
+                    }
+                    _ => {
+                        state.ext_host.running_flag.store(false, Ordering::Release);
+                        return false;
+                    }
+                }
             }
-            let outcome = tokio::task::block_in_place(|| {
-                handle.block_on(async move {
+
+            // Current-thread runtime path: snapshot active extensions and mark them inactive
+            // synchronously before returning so callers polling `is_activated` wait for real
+            // re-hydration, then run deactivate + restart + rehydrate in one serialized task.
+            let mut previously_active: Vec<String> = window
+                .language_bridge
+                .as_ref()
+                .map(|b| b.active_extension_ids())
+                .unwrap_or_default();
+            let (outcome_slot, in_flight, running_flag, pid_cache) = {
+                let state = self.window_state_mut(window);
+                for ext_id in &state.ext_host.activated_extension_ids {
+                    if !previously_active
+                        .iter()
+                        .any(|existing| existing.eq_ignore_ascii_case(ext_id))
+                    {
+                        previously_active.push(ext_id.clone());
+                    }
+                }
+                state.ext_host.activating_extension_ids.lock().clear();
+                state.ext_host.spawn_failed_permanently = false;
+                state.ext_host.shutting_down = false;
+                state.ext_host.next_restart_at = None;
+                state.ext_host.watchdog.reset_restart_budget(Instant::now());
+                state.ext_host.watchdog_warning_shown = false;
+                state.ext_host.restart_count += 1;
+                state.ext_host.manual_restart_pending_outcome = true;
+                *state.ext_host.pending_recovery_outcome.lock() = None;
+                state.ext_host.recovery_in_flight.store(true, Ordering::Release);
+                state.ext_host.last_supervisor_poll = Some(Instant::now());
+                (
+                    Arc::clone(&state.ext_host.pending_recovery_outcome),
+                    Arc::clone(&state.ext_host.recovery_in_flight),
+                    Arc::clone(&state.ext_host.running_flag),
+                    Arc::clone(&state.ext_host.pid_cache),
+                )
+            };
+            if let Some(ref b) = window.language_bridge {
+                b.mark_all_extensions_inactive();
+            }
+            let wake = Arc::clone(&self.wake_callback);
+            handle.spawn(async move {
+                let outcome = {
                     let mut guard = sup.lock().await;
+                    let mut ids = guard.bridge().active_extension_ids();
+                    for ext_id in previously_active {
+                        if !ids.iter().any(|existing| existing.eq_ignore_ascii_case(&ext_id)) {
+                            ids.push(ext_id);
+                        }
+                    }
+                    let _ = guard.bridge().deactivate_all_extensions("reload").await;
                     guard.watchdog_mut().reset_restart_budget(Instant::now());
-                    guard.force_restart_and_rehydrate().await
-                })
+                    let res = guard.force_restart_and_rehydrate_with_ids(&ids).await;
+                    let alive = guard.process().is_some_and(NodeExtHostProcess::is_running);
+                    let pid = guard
+                        .process()
+                        .and_then(NodeExtHostProcess::pid)
+                        .unwrap_or(0);
+                    running_flag.store(alive, Ordering::Release);
+                    pid_cache.store(pid, Ordering::Release);
+                    res
+                };
+                *outcome_slot.lock() = Some(outcome);
+                in_flight.store(false, Ordering::Release);
+                if let Some(cb) = wake.lock().as_ref().cloned() {
+                    cb();
+                }
             });
-            let state = self.window_state_mut(window);
-            state.ext_host.activating_extension_ids.lock().clear();
-            state.ext_host.spawn_failed_permanently = false;
-            state.ext_host.next_restart_at = None;
-            state.ext_host.watchdog.reset_restart_budget(Instant::now());
-            state.ext_host.watchdog_warning_shown = false;
-            state.ext_host.recovery_history.push(outcome.clone());
-            match outcome {
-                WatchdogRecoveryOutcome::Restarted { new_pid, .. } => {
-                    state.ext_host.restart_count += 1;
-                    state.ext_host.running_flag.store(true, Ordering::Release);
-                    state
-                        .ext_host
-                        .pid_cache
-                        .store(new_pid.unwrap_or(0), Ordering::Release);
-                    state.ext_host.last_healthy_at = Some(Instant::now());
-                    return true;
-                }
-                _ => {
-                    state.ext_host.running_flag.store(false, Ordering::Release);
-                    return false;
-                }
-            }
+            return true;
         }
 
-        // Fallback path when no supervisor is running yet (or on a current-thread runtime):
+        // Fallback path when no supervisor is running yet (manual/remote process or cold start):
         if let Some(state) = self.window_states.get_mut(&window_runtime_key(window)) {
             if state.ext_host.bridge.is_none() {
                 state.ext_host.bridge = window.language_bridge.clone();
             }
+            if let Some(ref b) = window.language_bridge {
+                for ext_id in b.active_extension_ids() {
+                    state.ext_host.activated_extension_ids.insert(ext_id);
+                }
+            }
             // Temporarily extract to avoid borrowing `self` while calling shutdown helper
-            let sup = state.ext_host.supervisor.take();
             let manual = state.ext_host.manual_process.take();
-            let bridge = window.language_bridge.clone();
-            let fut = async move {
-                if let Some(ref b) = bridge {
-                    let _ = b.deactivate_all_extensions("reload").await;
-                }
-                if let Some(s) = sup {
-                    let _ = s.lock().await.shutdown(Duration::from_secs(2)).await;
-                }
-                if let Some(mut proc) = manual {
-                    let _ = proc.shutdown_graceful(Duration::from_secs(2)).await;
-                }
-            };
             if can_block {
+                let bridge = window.language_bridge.clone();
+                let fut = async move {
+                    if let Some(ref b) = bridge {
+                        let _ = b.deactivate_all_extensions("reload").await;
+                    }
+                    if let Some(mut proc) = manual {
+                        let _ = proc.shutdown_graceful(Duration::from_secs(2)).await;
+                    }
+                };
                 tokio::task::block_in_place(|| handle.block_on(fut));
             } else {
-                handle.spawn(fut);
+                // Drop the old manual process synchronously BEFORE spawning the replacement so
+                // an async teardown task cannot clobber the shared `RpcBridge` transport flags.
+                drop(manual);
             }
         }
         if let Some(bridge) = &window.language_bridge {
@@ -3412,6 +3502,8 @@ impl RuntimeLoop {
             let healthy_reset = self.config.ext_host_healthy_reset_after;
             let warn_msg = {
                 let state = self.window_state_mut(window);
+                let from_manual_restart =
+                    std::mem::take(&mut state.ext_host.manual_restart_pending_outcome);
                 state.ext_host.recovery_history.push(outcome.clone());
                 match &outcome {
                     WatchdogRecoveryOutcome::Healthy { latency_ms } => {
@@ -3425,14 +3517,26 @@ impl RuntimeLoop {
                         }
                         None
                     }
-                    WatchdogRecoveryOutcome::Restarted { new_pid, .. } => {
-                        state.ext_host.restart_count += 1;
+                    WatchdogRecoveryOutcome::Restarted {
+                        new_pid,
+                        rehydrated_extensions,
+                        ..
+                    } => {
+                        if !from_manual_restart {
+                            state.ext_host.restart_count += 1;
+                            state.ext_host.watchdog.record_restart(Instant::now());
+                        }
                         state.ext_host.running_flag.store(true, Ordering::Release);
                         state
                             .ext_host
                             .pid_cache
                             .store(new_pid.unwrap_or(0), Ordering::Release);
-                        state.ext_host.watchdog.record_restart(Instant::now());
+                        for ext_id in rehydrated_extensions {
+                            state
+                                .ext_host
+                                .activated_extension_ids
+                                .insert(ext_id.clone());
+                        }
                         state.ext_host.watchdog_warning_shown = false;
                         state.ext_host.last_healthy_at = Some(Instant::now());
                         changed = true;
@@ -3466,6 +3570,10 @@ impl RuntimeLoop {
                         }
                     }
                     WatchdogRecoveryOutcome::RestartFailed { error, .. } => {
+                        if from_manual_restart {
+                            state.ext_host.restart_count =
+                                state.ext_host.restart_count.saturating_sub(1);
+                        }
                         state.ext_host.running_flag.store(false, Ordering::Release);
                         if !state.ext_host.watchdog_warning_shown {
                             state.ext_host.watchdog_warning_shown = true;
@@ -5593,5 +5701,101 @@ exports.activate = (context) => {
         assert_eq!(reloaded.get::<u32>("editor.tabSize"), Some(2));
 
         app.runtime_loop.shutdown(&mut app.window);
+    }
+
+    #[test]
+    fn test_restart_ext_host_blocking_rehydrates_active_extensions() {
+        let tmp = TempDirGuard::new("rustcode_rt_blocking_restart");
+        let ext_dir = tmp.path.join("ext");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            ext_dir.join("package.json"),
+            json!({
+                "name": "blocking-restart-probe",
+                "publisher": "TestPub",
+                "version": "1.0.0",
+                "main": "./extension.js",
+                "activationEvents": ["*"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            ext_dir.join("extension.js"),
+            r#"
+const vscode = require('vscode');
+exports.activate = (context) => {
+    context.subscriptions.push(
+        vscode.commands.registerCommand('blockingRestartProbe.ping', () => 'pong')
+    );
+};
+exports.deactivate = () => {};
+"#,
+        )
+        .unwrap();
+
+        let mut ctx = crate::RustCodeContext::new();
+        ctx.ext_loader.load_from_dir(&ext_dir).unwrap();
+        let shared_loader = Arc::new(RwLock::new(ctx.ext_loader.clone()));
+        ctx.language_bridge
+            .set_extension_loader(Arc::clone(&shared_loader));
+
+        let mut win = ctx.create_window();
+        let mut rt_loop = RuntimeLoop::new_with_shared_loader(
+            RuntimeLoopConfig {
+                disable_extensions: false,
+                ext_host_restart_backoff: Duration::from_millis(50),
+                ..Default::default()
+            },
+            Arc::clone(&shared_loader),
+        )
+        .unwrap();
+
+        rt_loop.tick(&mut win);
+        if rt_loop.is_ext_host_running() {
+            for _ in 0..60 {
+                std::thread::sleep(Duration::from_millis(40));
+                rt_loop.tick(&mut win);
+                if shared_loader
+                    .read()
+                    .is_activated("TestPub.blocking-restart-probe")
+                {
+                    break;
+                }
+            }
+            assert!(
+                shared_loader
+                    .read()
+                    .is_activated("TestPub.blocking-restart-probe"),
+                "extension should activate before restart"
+            );
+
+            // Blocking supervisor restart path (Owned Tokio runtime):
+            // must snapshot active extensions BEFORE deactivate_all_extensions("reload")
+            // and rehydrate them immediately on the fresh host.
+            assert!(rt_loop.restart_ext_host(&mut win));
+            assert_eq!(rt_loop.ext_host_restart_count_for_window(&win), 1);
+            assert!(
+                shared_loader
+                    .read()
+                    .is_activated("TestPub.blocking-restart-probe"),
+                "extension must be rehydrated immediately after blocking restart_ext_host"
+            );
+            let history = rt_loop.ext_host_recovery_history_for_window(&win);
+            assert!(
+                history.iter().any(|h| matches!(
+                    h,
+                    WatchdogRecoveryOutcome::Restarted {
+                        rehydrated_extensions,
+                        ..
+                    } if rehydrated_extensions
+                        .iter()
+                        .any(|id| id == "TestPub.blocking-restart-probe")
+                )),
+                "recovery history should record rehydrated extension, got: {history:?}"
+            );
+        }
+
+        rt_loop.shutdown(&mut win);
     }
 }

@@ -1,8 +1,6 @@
 //! Settings and configuration management mirroring VS Code's `IConfigurationService`.
 
-// MERGE-WIRE(ra-jsonc): once `jsonc_edit.rs` lands, expose `pub mod jsonc_edit;` and delegate
-// `jsonc_save` calls to `jsonc_edit::{FormattingOptions, JsonPathSegment, modify_jsonc, insert_jsonc_array_element, set_jsonc_property}`.
-pub mod jsonc_save;
+pub mod jsonc_edit;
 
 use parking_lot::RwLock;
 use rustcode_base::event::Emitter;
@@ -360,15 +358,15 @@ impl ConfigurationService {
         }
 
         let mut text = existing;
-        let eol = jsonc_save::FormattingOptions::detect(&text).eol;
+        let eol = jsonc_edit::FormattingOptions::detect(&text).eol;
         for (key, value) in updates {
-            text = jsonc_save::set_jsonc_property(&text, key, value.as_ref())?;
+            text = apply_jsonc_setting_edit(&text, key, value.as_ref())?;
         }
         if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
             text.push_str(&eol);
         }
 
-        jsonc_save::atomic_write_text(path, &text)
+        atomic_write_text(path, &text)
     }
 
     /// Persist the current user settings layer to disk, preserving existing JSONC comments
@@ -387,21 +385,21 @@ impl ConfigurationService {
                         flatten_settings_map(desired_obj, "", &mut desired_flat);
 
                         let mut text = existing;
-                        let eol = jsonc_save::FormattingOptions::detect(&text).eol;
+                        let eol = jsonc_edit::FormattingOptions::detect(&text).eol;
                         for key in existing_flat.keys() {
                             if !desired_flat.contains_key(key) {
-                                text = jsonc_save::set_jsonc_property(&text, key, None)?;
+                                text = apply_jsonc_setting_edit(&text, key, None)?;
                             }
                         }
                         for (key, val) in &desired_flat {
                             if existing_flat.get(key) != Some(val) {
-                                text = jsonc_save::set_jsonc_property(&text, key, Some(val))?;
+                                text = apply_jsonc_setting_edit(&text, key, Some(val))?;
                             }
                         }
                         if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
                             text.push_str(&eol);
                         }
-                        return jsonc_save::atomic_write_text(path, &text);
+                        return atomic_write_text(path, &text);
                     }
                 }
             }
@@ -409,7 +407,7 @@ impl ConfigurationService {
 
         let mut serialized = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
         serialized.push('\n');
-        jsonc_save::atomic_write_text(path, &serialized)
+        atomic_write_text(path, &serialized)
     }
 
     /// Load workspace settings from JSON or JSONC string.
@@ -1027,59 +1025,284 @@ fn set_nested_value(target_map: &mut serde_json::Map<String, Value>, path: &str,
     }
 }
 
-/// JSONC comment & trailing comma stripper (handles //, /* ... */, and trailing commas).
-pub fn strip_json_comments(s: &str) -> String {
-    let s = s.strip_prefix('\u{FEFF}').unwrap_or(s);
-    let mut no_comments = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    let mut in_string = false;
-    let mut string_char = '"';
-    let mut escaped = false;
+/// Locate the byte offset of the root JSON object's opening `{` (skipping UTF-8 BOM,
+/// whitespace, and any file-level `//` or `/* */` comments preceding `{`).
+fn find_root_open_brace(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = if text.starts_with('\u{FEFF}') {
+        '\u{FEFF}'.len_utf8()
+    } else {
+        0
+    };
 
-    while let Some(c) = chars.next() {
-        if in_string {
-            no_comments.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == string_char {
-                in_string = false;
+    while pos < len {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+        } else if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            pos += 2;
+            while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                pos += 1;
+            }
+        } else if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            pos += 2;
+            let mut closed = false;
+            while pos + 1 < len {
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    closed = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if !closed {
+                return None;
             }
         } else {
-            if c == '"' || c == '\'' {
-                in_string = true;
-                string_char = c;
-                no_comments.push(c);
-            } else if c == '/' && chars.peek() == Some(&'/') {
-                // Line comment
-                chars.next();
-                for next_c in chars.by_ref() {
-                    if next_c == '\n' {
-                        no_comments.push('\n');
-                        break;
-                    }
-                }
-            } else if c == '/' && chars.peek() == Some(&'*') {
-                // Block comment
-                chars.next();
-                while let Some(bc) = chars.next() {
-                    if bc == '*' && chars.peek() == Some(&'/') {
-                        chars.next();
-                        break;
-                    }
-                }
-            } else {
-                no_comments.push(c);
-            }
+            break;
         }
     }
+
+    (bytes.get(pos) == Some(&b'{')).then_some(pos)
+}
+
+/// Extract any comment lines/blocks located inside the root `{` before the first property
+/// (or closing `}`). Returns `(slice_after_open_brace_up_to_last_comment_end, ends_with_line_comment)`.
+fn extract_root_leading_header_comments(text: &str) -> Option<(&str, bool)> {
+    let open_brace = find_root_open_brace(text)?;
+    let after_open = open_brace + 1;
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut pos = after_open;
+    let mut last_comment_end: Option<usize> = None;
+    let mut ends_with_line_comment = false;
+
+    while pos < len {
+        let b = bytes[pos];
+        if b.is_ascii_whitespace() {
+            pos += 1;
+        } else if b == b'/' && bytes.get(pos + 1) == Some(&b'/') {
+            pos += 2;
+            while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+                pos += 1;
+            }
+            last_comment_end = Some(pos);
+            ends_with_line_comment = true;
+        } else if b == b'/' && bytes.get(pos + 1) == Some(&b'*') {
+            pos += 2;
+            let mut closed = false;
+            while pos + 1 < len {
+                if bytes[pos] == b'*' && bytes[pos + 1] == b'/' {
+                    pos += 2;
+                    closed = true;
+                    break;
+                }
+                pos += 1;
+            }
+            if !closed {
+                return None;
+            }
+            last_comment_end = Some(pos);
+            ends_with_line_comment = false;
+        } else {
+            break;
+        }
+    }
+
+    let end = last_comment_end?;
+    Some((&text[after_open..end], ends_with_line_comment))
+}
+
+/// Apply a single setting edit via `jsonc_edit::set_jsonc_property`, preserving any
+/// top-of-object header comments between `{` and property 0 when deleting property 0
+/// (`jsonc-parser@3.3.1`'s raw `modify_jsonc` removes `[open_brace + 1 .. next_prop.offset]`).
+fn apply_jsonc_setting_edit(
+    text: &str,
+    key: &str,
+    value: Option<&Value>,
+) -> Result<String, String> {
+    let header_before = if value.is_none() {
+        extract_root_leading_header_comments(text)
+    } else {
+        None
+    };
+
+    let updated = jsonc_edit::set_jsonc_property(text, key, value)?;
+
+    let Some((header_slice, ends_with_line_comment)) = header_before else {
+        return Ok(updated);
+    };
+    if updated == text || extract_root_leading_header_comments(&updated).is_some() {
+        return Ok(updated);
+    }
+    let Some(open_brace) = find_root_open_brace(&updated) else {
+        return Ok(updated);
+    };
+    let insert_at = open_brace + 1;
+    let rest = &updated[insert_at..];
+    let needs_eol = ends_with_line_comment && !rest.starts_with('\n') && !rest.starts_with('\r');
+    let eol = if needs_eol {
+        jsonc_edit::FormattingOptions::detect(text).eol
+    } else {
+        String::new()
+    };
+
+    let mut out = String::with_capacity(updated.len() + header_slice.len() + eol.len());
+    out.push_str(&updated[..insert_at]);
+    out.push_str(header_slice);
+    out.push_str(&eol);
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Comment-preserving update for VS Code's `keybindings.json` array powered by `jsonc_edit`.
+/// When `chord` is empty, removes all entries targeting `command`.
+/// When `chord` is non-empty, updates the first matching entry's `"key"` in place
+/// (removing duplicates) or appends a new `{ "key": chord, "command": command }` entry.
+pub fn update_keybindings_jsonc(
+    text: &str,
+    command: &str,
+    chord: &str,
+) -> Result<String, String> {
+    let options = jsonc_edit::FormattingOptions::detect(text);
+    let stripped = strip_json_comments(text);
+
+    if stripped.trim().is_empty() {
+        if chord.is_empty() {
+            return Ok(if text.trim().is_empty() {
+                "[]\n".to_string()
+            } else {
+                text.to_string()
+            });
+        }
+        let entry = json!({ "key": chord, "command": command });
+        let mut out = if text.trim().is_empty() {
+            jsonc_edit::insert_jsonc_array_element(text, &[], 0, &entry, &options)?
+        } else {
+            let arr = jsonc_edit::insert_jsonc_array_element("", &[], 0, &entry, &options)?;
+            let mut combined = text.to_string();
+            if !combined.ends_with('\n') && !combined.ends_with('\r') {
+                combined.push_str(&options.eol);
+            }
+            combined.push_str(&arr);
+            combined
+        };
+        if !out.ends_with('\n') && !out.ends_with('\r') {
+            out.push_str(&options.eol);
+        }
+        return Ok(out);
+    }
+
+    let parsed: Value = serde_json::from_str(&stripped)
+        .map_err(|e| format!("Failed to parse keybindings.json: {e}"))?;
+    let Some(elements) = parsed.as_array() else {
+        return Err("keybindings.json root must be a JSON array".to_string());
+    };
+
+    let matching_indices: Vec<usize> = elements
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, val)| {
+            if val.get("command").and_then(Value::as_str) == Some(command) {
+                Some(idx)
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    let mut current = text.to_string();
+    if chord.is_empty() {
+        for idx in matching_indices.into_iter().rev() {
+            current = jsonc_edit::modify_jsonc(
+                &current,
+                &[jsonc_edit::JsonPathSegment::Index(idx)],
+                None,
+                &options,
+            )?;
+        }
+    } else if let Some(&first_idx) = matching_indices.first() {
+        for idx in matching_indices.into_iter().skip(1).rev() {
+            current = jsonc_edit::modify_jsonc(
+                &current,
+                &[jsonc_edit::JsonPathSegment::Index(idx)],
+                None,
+                &options,
+            )?;
+        }
+        current = jsonc_edit::modify_jsonc(
+            &current,
+            &[
+                jsonc_edit::JsonPathSegment::Index(first_idx),
+                jsonc_edit::JsonPathSegment::Key("key".to_string()),
+            ],
+            Some(&json!(chord)),
+            &options,
+        )?;
+    } else {
+        let entry = json!({ "key": chord, "command": command });
+        current =
+            jsonc_edit::insert_jsonc_array_element(&current, &[], usize::MAX, &entry, &options)?;
+    }
+
+    if !current.is_empty() && !current.ends_with('\n') && !current.ends_with('\r') {
+        current.push_str(&options.eol);
+    }
+    Ok(current)
+}
+
+/// Atomically write UTF-8 text to `path`, creating parent directories as needed.
+pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                format!(
+                    "Failed to create directory '{}': {}",
+                    parent.display(),
+                    err
+                )
+            })?;
+        }
+    }
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config.json");
+    let temp_path = path.with_file_name(format!(".{}.tmp-{}", file_name, uuid::Uuid::new_v4()));
+
+    if let Err(err) = std::fs::write(&temp_path, content.as_bytes()) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "Failed to write temporary file '{}': {}",
+            temp_path.display(),
+            err
+        ));
+    }
+
+    if let Err(err) = std::fs::rename(&temp_path, path) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(format!(
+            "Failed to commit file '{}': {}",
+            path.display(),
+            err
+        ));
+    }
+
+    Ok(())
+}
+
+/// JSONC comment & trailing comma stripper (handles BOM, //, /* ... */, and trailing commas).
+pub fn strip_json_comments(s: &str) -> String {
+    let s = s.strip_prefix('\u{FEFF}').unwrap_or(s);
+    let no_comments = jsonc_edit::strip_jsonc_comments(s);
 
     // Second pass: remove trailing commas before } or ]
     let mut result = String::with_capacity(no_comments.len());
     let chars_vec: Vec<char> = no_comments.chars().collect();
-    in_string = false;
-    escaped = false;
+    let mut in_string = false;
+    let mut escaped = false;
     let len = chars_vec.len();
 
     for i in 0..len {
@@ -1090,12 +1313,11 @@ pub fn strip_json_comments(s: &str) -> String {
                 escaped = false;
             } else if c == '\\' {
                 escaped = true;
-            } else if c == string_char {
+            } else if c == '"' {
                 in_string = false;
             }
-        } else if c == '"' || c == '\'' {
+        } else if c == '"' {
             in_string = true;
-            string_char = c;
             result.push(c);
         } else if c == ',' {
             let mut is_trailing = false;
@@ -1913,5 +2135,97 @@ mod tests {
         );
         // Workspace layer STILL cannot disable security.workspace.trust.enabled
         assert_eq!(cfg.get::<bool>("security.workspace.trust.enabled"), Some(true));
+    }
+
+    #[test]
+    fn test_update_keybindings_jsonc_preserves_comments() {
+        let src = "[\n  // User shortcuts\n  {\n    \"key\": \"ctrl+alt+1\", // keep me\n    \"command\": \"editor.action.deleteLines\"\n  }\n]\n";
+        // Update existing command in place
+        let updated =
+            update_keybindings_jsonc(src, "editor.action.deleteLines", "ctrl+k ctrl+d").unwrap();
+        assert!(updated.contains("// User shortcuts"));
+        assert!(updated.contains("// keep me"));
+        assert!(updated.contains("\"ctrl+k ctrl+d\""));
+
+        // Append a new command
+        let appended =
+            update_keybindings_jsonc(&updated, "workbench.action.zoomReset", "ctrl+numpad0")
+                .unwrap();
+        assert!(appended.contains("// User shortcuts"));
+        assert!(appended.contains("// keep me"));
+        let parsed: Vec<Value> = serde_json::from_str(&strip_json_comments(&appended)).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1]["key"], json!("ctrl+numpad0"));
+
+        // Remove the first command
+        let removed =
+            update_keybindings_jsonc(&appended, "editor.action.deleteLines", "").unwrap();
+        assert!(removed.contains("// User shortcuts"));
+        let parsed2: Vec<Value> = serde_json::from_str(&strip_json_comments(&removed)).unwrap();
+        assert_eq!(parsed2.len(), 1);
+        assert_eq!(parsed2[0]["command"], json!("workbench.action.zoomReset"));
+    }
+
+    #[test]
+    fn test_reset_first_setting_preserves_header_comments_while_modify_jsonc_keeps_upstream_parity()
+    {
+        // 1. Raw `jsonc_edit::modify_jsonc` keeps exact upstream `jsonc-parser@3.3.1` parity.
+        let upstream_src = "{\n  // c1\n  \"a\": 1,\n  \"b\": 2\n}\n";
+        let upstream_out = jsonc_edit::modify_jsonc(
+            upstream_src,
+            &[jsonc_edit::JsonPathSegment::Key("a".into())],
+            None,
+            &jsonc_edit::FormattingOptions {
+                tab_size: 2,
+                insert_spaces: true,
+                eol: "\n".to_string(),
+            },
+        )
+        .unwrap();
+        assert_eq!(upstream_out, "{\n  \"b\": 2\n}\n");
+
+        // 2. `ConfigurationService::save_setting_to_disk(..., None)` preserves top-of-object
+        //    header comments when resetting key 0 (including sole key, BOM, CRLF+tabs, and block comments).
+        let dir = std::env::temp_dir().join(format!("rustcode_cfg_hdr_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ConfigurationService::new();
+
+        let p1 = dir.join("settings1.json");
+        std::fs::write(
+            &p1,
+            "{\n  // Keep my comment\n  \"editor.fontSize\": 20, // inline\n  \"editor.wordWrap\": \"off\"\n}\n",
+        )
+        .unwrap();
+        cfg.save_setting_to_disk(&p1, "editor.fontSize", None).unwrap();
+        let after1 = std::fs::read_to_string(&p1).unwrap();
+        assert!(after1.contains("// Keep my comment"), "got:\n{after1}");
+        let parsed1: Value = serde_json::from_str(&strip_json_comments(&after1)).unwrap();
+        assert!(parsed1.get("editor.fontSize").is_none());
+        assert_eq!(parsed1["editor.wordWrap"], json!("off"));
+
+        // Resetting the sole remaining key still preserves the header comment and yields valid JSONC
+        cfg.save_setting_to_disk(&p1, "editor.wordWrap", None).unwrap();
+        let after_empty = std::fs::read_to_string(&p1).unwrap();
+        assert!(after_empty.contains("// Keep my comment"), "got:\n{after_empty}");
+        let parsed_empty: Value = serde_json::from_str(&strip_json_comments(&after_empty)).unwrap();
+        assert_eq!(parsed_empty, json!({}));
+
+        // BOM + file-level comment + CRLF + tabs + block header comment
+        let p2 = dir.join("settings2.json");
+        std::fs::write(
+            &p2,
+            "\u{FEFF}// outer\r\n{\r\n\t/* block header 🚀 */\r\n\t\"a\": 1,\r\n\t\"b\": 2\r\n}\r\n",
+        )
+        .unwrap();
+        cfg.save_setting_to_disk(&p2, "a", None).unwrap();
+        let after2 = std::fs::read_to_string(&p2).unwrap();
+        assert!(after2.starts_with('\u{FEFF}'));
+        assert!(after2.contains("// outer"));
+        assert!(after2.contains("/* block header 🚀 */"));
+        assert!(after2.contains("\r\n"));
+        let parsed2: Value = serde_json::from_str(&strip_json_comments(&after2)).unwrap();
+        assert_eq!(parsed2, json!({ "b": 2 }));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

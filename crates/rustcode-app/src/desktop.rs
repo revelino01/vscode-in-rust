@@ -1591,8 +1591,8 @@ impl DesktopApp {
                 .terminal_panel
                 .manager
                 .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
-            // MERGE-WIRE: wb_window.set_pty_enabled(true);
         }
+        wb_window.set_pty_enabled(true);
         crate::crash_recovery::register_crash_backup_service(&wb_window.backup_service);
         self.context.set_active_window(&wb_window);
         wb_window.set_wake_callback(self.make_wake_callback());
@@ -1799,7 +1799,8 @@ impl DesktopApp {
             .with_storage_backend(Arc::clone(&self.storage_backend))
             .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
             .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend))
-            .with_backup_service(Arc::new(BackupService::in_memory()));
+            .with_backup_service(Arc::new(BackupService::in_memory()))
+            .with_pty_enabled(true);
         if let Some(app_paths) = &self.runtime_loop.app_paths {
             window = window
                 .with_argv_path(app_paths.argv_file())
@@ -1811,7 +1812,6 @@ impl DesktopApp {
             .terminal_panel
             .manager
             .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
-        // MERGE-WIRE: window.set_pty_enabled(true);
         self.runtime_loop.register_contributed_command_stubs(&mut window);
         // Before any folder opens: without it every folder counts as trusted.
         window.set_trust_service(self.trust_service.for_new_window());

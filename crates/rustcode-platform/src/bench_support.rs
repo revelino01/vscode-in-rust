@@ -430,8 +430,8 @@ impl BudgetReport {
         );
         let _ = writeln!(
             out,
-            "{:<48} | {:>14} | {:>18} | {}",
-            "Budget", "Measured", "Limit", "Status"
+            "{:<48} | {:>14} | {:>18} | Status",
+            "Budget", "Measured", "Limit"
         );
         let _ = writeln!(out, "{:-<48}-+-{:-<14}-+-{:-<18}-+-{:-<22}", "", "", "", "");
         for r in &self.results {

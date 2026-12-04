@@ -1,5 +1,8 @@
 //! VS Code extension manifest parser (`package.json`) and loader.
 
+pub mod registry;
+pub use registry::{ContributedItem, ExtensionContributionRegistry};
+
 use rustcode_platform::i18n::{
     locale_fallback_chain, normalize_locale_tag, parse_nls_bundle_json, RegisteredLanguagePack,
 };
@@ -7,6 +10,38 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Vec::new()
+            } else {
+                vec![trimmed.to_string()]
+            }
+        }
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ExtensionBadge {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub href: String,
+    #[serde(default)]
+    pub description: String,
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExtensionManifest {
@@ -19,12 +54,26 @@ pub struct ExtensionManifest {
     pub display_name: Option<String>,
     pub description: Option<String>,
     pub main: Option<String>,
+    #[serde(default)]
+    pub browser: Option<String>,
+    #[serde(rename = "type", default)]
+    pub module_type: Option<String>,
     #[serde(rename = "activationEvents", default)]
     pub activation_events: Vec<String>,
     #[serde(rename = "extensionPack", default)]
     pub extension_pack: Vec<String>,
     #[serde(rename = "extensionDependencies", default)]
     pub extension_dependencies: Vec<String>,
+    #[serde(
+        rename = "extensionKind",
+        default,
+        deserialize_with = "deserialize_string_or_vec"
+    )]
+    pub extension_kind: Vec<String>,
+    #[serde(default)]
+    pub l10n: Option<String>,
+    #[serde(default)]
+    pub badges: Vec<ExtensionBadge>,
     #[serde(default)]
     pub categories: Vec<String>,
     #[serde(default)]
@@ -168,6 +217,488 @@ impl ExtensionManifest {
         }
         out
     }
+
+    /// Parse the VS Code engine version requirement (`engines.vscode`) into `(major, minor, patch)`.
+    /// Returns `None` for `"*"`, missing, or unparseable specs.
+    pub fn vscode_engine_version(&self) -> Option<(u32, u32, u32)> {
+        self.engines
+            .get("vscode")
+            .and_then(|spec| parse_vscode_engine_version(spec))
+    }
+
+    /// Returns `true` if VS Code 1.74+ implicit activation event derivation applies to this manifest.
+    ///
+    /// Applies when `engines.vscode` is `>= 1.74.0`, `"*"`, omitted, OR when `activationEvents`
+    /// is empty (matching VS Code's implicit activation behavior).
+    pub fn supports_implicit_activation_events(&self) -> bool {
+        if self.activation_events.is_empty() {
+            return true;
+        }
+        match self.engines.get("vscode").map(|s| s.trim()) {
+            None | Some("") | Some("*") => true,
+            Some(spec) => match parse_vscode_engine_version(spec) {
+                Some((major, minor, _)) => (major, minor) >= (1, 74),
+                None => true,
+            },
+        }
+    }
+
+    /// Derive VS Code 1.74+ implicit activation events from `contributes.*`.
+    pub fn implicit_activation_events(&self) -> Vec<String> {
+        let mut events = Vec::new();
+        let mut push_unique = |ev: String| {
+            if !ev.is_empty() && !events.contains(&ev) {
+                events.push(ev);
+            }
+        };
+
+        let Some(contributes) = self.contributes.as_ref() else {
+            return events;
+        };
+
+        if let Some(commands) = contributes.commands.as_ref() {
+            for cmd in commands {
+                let id = cmd.command.trim();
+                if !id.is_empty() {
+                    push_unique(format!("onCommand:{id}"));
+                }
+            }
+        }
+
+        if let Some(languages) = contributes.languages.as_ref() {
+            for lang in languages {
+                let id = lang.id.trim();
+                if !id.is_empty() {
+                    push_unique(format!("onLanguage:{id}"));
+                }
+            }
+        }
+
+        if let Some(views) = contributes.views.as_ref() {
+            for view_list in views.values() {
+                for view in view_list {
+                    let id = view.id.trim();
+                    if !id.is_empty() {
+                        push_unique(format!("onView:{id}"));
+                    }
+                }
+            }
+        }
+
+        for ce in &contributes.custom_editors {
+            let vt = ce.view_type.trim();
+            if !vt.is_empty() {
+                push_unique(format!("onCustomEditor:{vt}"));
+            }
+        }
+
+        if let Some(debuggers) = contributes.debuggers.as_ref() {
+            let mut has_debugger = false;
+            for dbg in debuggers {
+                let ty = dbg.debugger_type.trim();
+                if !ty.is_empty() {
+                    has_debugger = true;
+                    push_unique(format!("onDebugResolve:{ty}"));
+                    push_unique(format!("onDebugAdapterProtocolTracker:{ty}"));
+                }
+            }
+            if has_debugger {
+                push_unique("onDebug".to_string());
+                push_unique("onDebugInitialConfigurations".to_string());
+                push_unique("onDebugDynamicConfigurations".to_string());
+            }
+        }
+
+        if let Some(task_defs) = contributes.task_definitions.as_ref() {
+            for td in task_defs {
+                let ty = td.task_type.trim();
+                if !ty.is_empty() {
+                    push_unique(format!("onTaskType:{ty}"));
+                }
+            }
+        }
+
+        if let Some(auths) = contributes.authentication.as_ref() {
+            for auth in auths {
+                let id = auth.id.trim();
+                if !id.is_empty() {
+                    push_unique(format!("onAuthenticationRequest:{id}"));
+                }
+            }
+        }
+
+        if let Some(localizations) = contributes.localizations.as_ref() {
+            for loc in localizations {
+                let lang = loc.language_id.trim();
+                if !lang.is_empty() {
+                    push_unique(format!("onLocalization:{lang}"));
+                }
+            }
+        }
+
+        if let Some(notebooks) = contributes.notebooks.as_ref() {
+            for nb in notebooks {
+                let ty = nb.notebook_type.trim();
+                if !ty.is_empty() {
+                    push_unique(format!("onNotebook:{ty}"));
+                    push_unique(format!("onNotebookSerializer:{ty}"));
+                }
+            }
+        }
+
+        if let Some(terminal) = contributes.terminal.as_ref() {
+            for profile in &terminal.profiles {
+                let id = profile.id.trim();
+                if !id.is_empty() {
+                    push_unique(format!("onTerminalProfile:{id}"));
+                }
+            }
+        }
+
+        events
+    }
+
+    /// Return the combined deduplicated list of explicit `activationEvents` plus VS Code 1.74+
+    /// implicit activation events derived from `contributes`.
+    pub fn effective_activation_events(&self) -> Vec<String> {
+        let mut events = Vec::new();
+        for ev in &self.activation_events {
+            let trimmed = ev.trim();
+            if !trimmed.is_empty() && !events.iter().any(|e: &String| e == trimmed) {
+                events.push(trimmed.to_string());
+            }
+        }
+        if self.supports_implicit_activation_events() {
+            for ev in self.implicit_activation_events() {
+                if !events.contains(&ev) {
+                    events.push(ev);
+                }
+            }
+        }
+        events
+    }
+
+    /// Return `true` if this extension should activate for `event` (including `*`, explicit
+    /// activation events, VS Code 1.74+ implicit events, and `onDebug` parent hierarchy).
+    pub fn matches_activation_event(&self, event: &str) -> bool {
+        let query = event.trim();
+        if query.is_empty() {
+            return false;
+        }
+        let effective = self.effective_activation_events();
+        effective.iter().any(|declared| activation_event_matches(declared, query))
+    }
+
+    /// Extract all `workspaceContains:<glob>` patterns from effective activation events.
+    pub fn workspace_contains_patterns(&self) -> Vec<String> {
+        self.effective_activation_events()
+            .into_iter()
+            .filter_map(|ev| ev.strip_prefix("workspaceContains:").map(str::to_string))
+            .filter(|pat| !pat.trim().is_empty())
+            .collect()
+    }
+
+    /// Return `true` if any `workspaceContains:<glob>` activation event matches `workspace_roots`.
+    pub fn matches_workspace(&self, workspace_roots: &[PathBuf]) -> bool {
+        let patterns = self.workspace_contains_patterns();
+        if patterns.is_empty() || workspace_roots.is_empty() {
+            return false;
+        }
+        patterns
+            .iter()
+            .any(|pat| workspace_roots.iter().any(|root| workspace_root_matches_glob(root, pat)))
+    }
+
+    /// Resolve numeric VS Code `ExtensionKind` (`1` = UI, `2` = Workspace).
+    pub fn primary_extension_kind_code(&self) -> u8 {
+        match self.extension_kind.first().map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("workspace") => 2,
+            _ => 1,
+        }
+    }
+}
+
+/// Typed representation of VS Code activation events.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ActivationEvent {
+    Star,
+    OnStartupFinished,
+    WorkspaceContains(String),
+    OnLanguage(String),
+    OnCommand(String),
+    OnView(String),
+    OnUri,
+    OnWebviewPanel(String),
+    OnFileSystem(String),
+    OnCustomEditor(String),
+    OnDebug,
+    OnDebugInitialConfigurations,
+    OnDebugResolve(String),
+    OnDebugDynamicConfigurations,
+    OnDebugAdapterProtocolTracker(String),
+    OnTaskType(String),
+    OnAuthenticationRequest(String),
+    OnNotebook(String),
+    OnNotebookSerializer(String),
+    OnTerminalProfile(String),
+    OnLocalization(String),
+    Other(String),
+}
+
+impl ActivationEvent {
+    pub fn parse(raw: &str) -> Self {
+        let s = raw.trim();
+        match s {
+            "*" => Self::Star,
+            "onStartupFinished" => Self::OnStartupFinished,
+            "onUri" => Self::OnUri,
+            "onDebug" => Self::OnDebug,
+            "onDebugInitialConfigurations" => Self::OnDebugInitialConfigurations,
+            "onDebugDynamicConfigurations" => Self::OnDebugDynamicConfigurations,
+            _ => {
+                if let Some(rest) = s.strip_prefix("workspaceContains:") {
+                    Self::WorkspaceContains(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onLanguage:") {
+                    Self::OnLanguage(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onCommand:") {
+                    Self::OnCommand(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onView:") {
+                    Self::OnView(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onWebviewPanel:") {
+                    Self::OnWebviewPanel(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onFileSystem:") {
+                    Self::OnFileSystem(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onCustomEditor:") {
+                    Self::OnCustomEditor(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onDebugResolve:") {
+                    Self::OnDebugResolve(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onDebugAdapterProtocolTracker:") {
+                    Self::OnDebugAdapterProtocolTracker(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onTaskType:") {
+                    Self::OnTaskType(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onAuthenticationRequest:") {
+                    Self::OnAuthenticationRequest(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onNotebook:") {
+                    Self::OnNotebook(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onNotebookSerializer:") {
+                    Self::OnNotebookSerializer(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onTerminalProfile:") {
+                    Self::OnTerminalProfile(rest.to_string())
+                } else if let Some(rest) = s.strip_prefix("onLocalization:") {
+                    Self::OnLocalization(rest.to_string())
+                } else {
+                    Self::Other(s.to_string())
+                }
+            }
+        }
+    }
+
+    pub fn as_event_string(&self) -> String {
+        match self {
+            Self::Star => "*".to_string(),
+            Self::OnStartupFinished => "onStartupFinished".to_string(),
+            Self::WorkspaceContains(g) => format!("workspaceContains:{g}"),
+            Self::OnLanguage(id) => format!("onLanguage:{id}"),
+            Self::OnCommand(cmd) => format!("onCommand:{cmd}"),
+            Self::OnView(id) => format!("onView:{id}"),
+            Self::OnUri => "onUri".to_string(),
+            Self::OnWebviewPanel(t) => format!("onWebviewPanel:{t}"),
+            Self::OnFileSystem(s) => format!("onFileSystem:{s}"),
+            Self::OnCustomEditor(t) => format!("onCustomEditor:{t}"),
+            Self::OnDebug => "onDebug".to_string(),
+            Self::OnDebugInitialConfigurations => "onDebugInitialConfigurations".to_string(),
+            Self::OnDebugResolve(t) => format!("onDebugResolve:{t}"),
+            Self::OnDebugDynamicConfigurations => "onDebugDynamicConfigurations".to_string(),
+            Self::OnDebugAdapterProtocolTracker(t) => {
+                format!("onDebugAdapterProtocolTracker:{t}")
+            }
+            Self::OnTaskType(t) => format!("onTaskType:{t}"),
+            Self::OnAuthenticationRequest(id) => format!("onAuthenticationRequest:{id}"),
+            Self::OnNotebook(t) => format!("onNotebook:{t}"),
+            Self::OnNotebookSerializer(t) => format!("onNotebookSerializer:{t}"),
+            Self::OnTerminalProfile(id) => format!("onTerminalProfile:{id}"),
+            Self::OnLocalization(id) => format!("onLocalization:{id}"),
+            Self::Other(raw) => raw.clone(),
+        }
+    }
+}
+
+/// Parse a VS Code engine constraint such as `"^1.74.0"`, `">=1.85.0"`, `"1.90.2"` into `(major, minor, patch)`.
+pub fn parse_vscode_engine_version(spec: &str) -> Option<(u32, u32, u32)> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return None;
+    }
+    let digits_start = trimmed.find(|c: char| c.is_ascii_digit())?;
+    let rest = &trimmed[digits_start..];
+    let version_token = rest
+        .split(|c: char| c.is_whitespace() || c == '-' || c == '+')
+        .next()
+        .unwrap_or(rest);
+    let mut parts = version_token.split('.');
+    let major = parts.next()?.parse::<u32>().ok()?;
+    let minor = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+fn activation_event_matches(declared: &str, query: &str) -> bool {
+    if declared == "*" || declared == query {
+        return true;
+    }
+    // VS Code `onDebug` matches all specific debug activation triggers
+    if declared == "onDebug"
+        && (query == "onDebugInitialConfigurations"
+            || query == "onDebugDynamicConfigurations"
+            || query.starts_with("onDebugResolve:")
+            || query.starts_with("onDebugAdapterProtocolTracker:"))
+    {
+        return true;
+    }
+    // Bare `onLanguage` matches `onLanguage:<id>` (and similarly for `onNotebook:*`)
+    if declared == "onLanguage" && query.starts_with("onLanguage:") {
+        return true;
+    }
+    if declared == "onNotebook:*" && query.starts_with("onNotebook:") {
+        return true;
+    }
+    if declared == "onNotebookSerializer:*" && query.starts_with("onNotebookSerializer:") {
+        return true;
+    }
+    if declared == "onUri" && query.starts_with("onUri:") {
+        return true;
+    }
+    false
+}
+
+fn is_safe_workspace_relative_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if has_absolute_or_drive_prefix(trimmed) {
+        return false;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path.is_absolute()
+        || raw_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let stripped = strip_leading_dot_slashes(&normalized);
+    if stripped.is_empty() || has_absolute_or_drive_prefix(stripped) {
+        return false;
+    }
+    let norm_path = Path::new(stripped);
+    !(norm_path.is_absolute()
+        || norm_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        }))
+}
+
+fn has_absolute_or_drive_prefix(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with('\\') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_leading_dot_slashes(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s
+}
+
+fn workspace_root_matches_glob(root: &Path, raw_pattern: &str) -> bool {
+    if !root.is_dir() || !is_safe_workspace_relative_pattern(raw_pattern) {
+        return false;
+    }
+    let normalized = raw_pattern.trim().replace('\\', "/");
+    let pattern = strip_leading_dot_slashes(&normalized).to_string();
+    if pattern.is_empty() {
+        return false;
+    }
+    if !pattern.contains('*') && !pattern.contains('?') {
+        return root.join(&pattern).exists();
+    }
+
+    let allow_hidden_dirs = pattern.contains(".git") || pattern.contains("node_modules");
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut visited = 0usize;
+    const MAX_DEPTH: usize = 6;
+    const MAX_ENTRIES: usize = 4096;
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read_dir) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in read_dir.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return false;
+            }
+            let path = entry.path();
+            let Ok(rel) = path.strip_prefix(root) else {
+                continue;
+            };
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if glob_match_path(&pattern, &rel_str) {
+                return true;
+            }
+            if depth < MAX_DEPTH && path.is_dir() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !allow_hidden_dirs
+                    && (name == ".git" || name == "node_modules" || name == "target")
+                {
+                    continue;
+                }
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn glob_match_path(pattern: &str, path: &str) -> bool {
+    let normalized_pat = pattern.replace('\\', "/");
+    let normalized_path = path.replace('\\', "/");
+    let file_name = normalized_path
+        .rsplit('/')
+        .next()
+        .unwrap_or(&normalized_path);
+
+    if let Some(rest) = normalized_pat.strip_prefix("**/") {
+        if rest.contains('/') {
+            glob_match(rest, &normalized_path)
+                || normalized_path
+                    .match_indices('/')
+                    .any(|(idx, _)| glob_match(rest, &normalized_path[idx + 1..]))
+        } else {
+            glob_match(rest, file_name)
+        }
+    } else if normalized_pat.contains('/') {
+        glob_match(&normalized_pat, &normalized_path)
+    } else {
+        glob_match(&normalized_pat, file_name)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -207,6 +738,277 @@ pub struct Contributions {
     pub product_icon_themes: Option<Vec<ProductIconThemeContribution>>,
     #[serde(default)]
     pub localizations: Option<Vec<LocalizationContribution>>,
+    #[serde(rename = "configurationDefaults", default)]
+    pub configuration_defaults: Option<Value>,
+    #[serde(default)]
+    pub colors: Option<Vec<ColorContribution>>,
+    #[serde(default)]
+    pub breakpoints: Option<Vec<BreakpointContribution>>,
+    #[serde(default)]
+    pub notebooks: Option<Vec<NotebookContribution>>,
+    #[serde(rename = "notebookRenderer", default)]
+    pub notebook_renderer: Option<Vec<NotebookRendererContribution>>,
+    #[serde(rename = "notebookPreload", default)]
+    pub notebook_preload: Option<Vec<NotebookPreloadContribution>>,
+    #[serde(rename = "semanticTokenTypes", default)]
+    pub semantic_token_types: Option<Vec<SemanticTokenTypeContribution>>,
+    #[serde(rename = "semanticTokenModifiers", default)]
+    pub semantic_token_modifiers: Option<Vec<SemanticTokenModifierContribution>>,
+    #[serde(rename = "semanticTokenScopes", default)]
+    pub semantic_token_scopes: Option<Vec<SemanticTokenScopeContribution>>,
+    #[serde(rename = "typescriptServerPlugins", default)]
+    pub typescript_server_plugins: Option<Vec<TypeScriptServerPluginContribution>>,
+    #[serde(rename = "markdown.markdownItPlugins", default)]
+    pub markdown_it_plugins: Option<bool>,
+    #[serde(rename = "markdown.previewStyles", default)]
+    pub markdown_preview_styles: Option<Vec<String>>,
+    #[serde(rename = "markdown.previewScripts", default)]
+    pub markdown_preview_scripts: Option<Vec<String>>,
+    #[serde(default)]
+    pub terminal: Option<TerminalContribution>,
+    #[serde(default)]
+    pub walkthroughs: Option<Vec<WalkthroughContribution>>,
+    #[serde(rename = "resourceLabelFormatters", default)]
+    pub resource_label_formatters: Option<Vec<ResourceLabelFormatterContribution>>,
+    #[serde(rename = "html.customData", default)]
+    pub html_custom_data: Option<Vec<String>>,
+    #[serde(rename = "css.customData", default)]
+    pub css_custom_data: Option<Vec<String>>,
+    #[serde(rename = "problemPatterns", default)]
+    pub problem_patterns: Option<Vec<crate::tasks::ProblemPattern>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorDefaults {
+    #[serde(default)]
+    pub dark: Option<String>,
+    #[serde(default)]
+    pub light: Option<String>,
+    #[serde(default)]
+    pub high_contrast: Option<String>,
+    #[serde(default)]
+    pub high_contrast_light: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ColorContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
+    pub description: String,
+    #[serde(default)]
+    pub defaults: ColorDefaults,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct BreakpointContribution {
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookSelector {
+    #[serde(default)]
+    pub filename_pattern: String,
+    #[serde(default)]
+    pub exclude_file_name_pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookContribution {
+    #[serde(rename = "type", default)]
+    pub notebook_type: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
+    pub display_name: String,
+    #[serde(default)]
+    pub selector: Vec<NotebookSelector>,
+    #[serde(default)]
+    pub priority: Option<String>,
+}
+
+impl NotebookContribution {
+    pub fn matches_path(&self, path: &str) -> bool {
+        let trimmed = path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        self.selector.iter().any(|sel| {
+            let pat = sel.filename_pattern.trim();
+            if pat.is_empty() {
+                return false;
+            }
+            if !glob_match_path(pat, trimmed) {
+                return false;
+            }
+            if let Some(excl) = sel.exclude_file_name_pattern.as_deref() {
+                if !excl.trim().is_empty() && glob_match_path(excl.trim(), trimmed) {
+                    return false;
+                }
+            }
+            true
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookRendererContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
+    pub display_name: String,
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    #[serde(default)]
+    pub entrypoint: Option<Value>,
+    #[serde(default)]
+    pub dependencies: Vec<String>,
+    #[serde(default)]
+    pub optional_dependencies: Vec<String>,
+    #[serde(default)]
+    pub requires_messaging: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NotebookPreloadContribution {
+    #[serde(rename = "type", default)]
+    pub notebook_type: String,
+    #[serde(default)]
+    pub entrypoint: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokenTypeContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub super_type: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokenModifierContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub description: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokenScopeContribution {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub scopes: HashMap<String, Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TypeScriptServerPluginContribution {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub enable_for_workspace_type_script_versions: Option<bool>,
+    #[serde(default)]
+    pub languages: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalProfileContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
+    pub title: String,
+    #[serde(default)]
+    pub icon: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalContribution {
+    #[serde(default)]
+    pub profiles: Vec<TerminalProfileContribution>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkthroughStepContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_localized")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub media: Option<Value>,
+    #[serde(default)]
+    pub completion_events: Vec<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WalkthroughContribution {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
+    pub title: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_localized")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub when: Option<String>,
+    #[serde(default)]
+    pub featured_for: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<WalkthroughStepContribution>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceLabelFormatting {
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub separator: Option<String>,
+    #[serde(default)]
+    pub tildify: Option<bool>,
+    #[serde(default)]
+    pub normalize_drive_letter: Option<bool>,
+    #[serde(default)]
+    pub workspace_suffix: Option<String>,
+    #[serde(default)]
+    pub workspace_tooltip: Option<String>,
+    #[serde(default)]
+    pub authority_prefix: Option<String>,
+    #[serde(default)]
+    pub strip_path_starting_separator: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ResourceLabelFormatterContribution {
+    #[serde(default)]
+    pub scheme: String,
+    #[serde(default)]
+    pub authority: Option<String>,
+    #[serde(default)]
+    pub formatting: ResourceLabelFormatting,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -441,6 +1243,8 @@ pub struct MenuContribution {
 pub struct CustomEditorSelector {
     #[serde(default)]
     pub filename_pattern: String,
+    #[serde(default)]
+    pub scheme: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -457,17 +1261,31 @@ pub struct CustomEditorContribution {
 
 impl CustomEditorContribution {
     pub fn matches_path(&self, path: &str) -> bool {
-        let trimmed_path = path.trim();
-        if trimmed_path.is_empty() {
+        self.matches_uri(path)
+    }
+
+    pub fn matches_uri(&self, uri_or_path: &str) -> bool {
+        let trimmed = uri_or_path.trim();
+        if trimmed.is_empty() {
             return false;
         }
-        let normalized_path = trimmed_path.replace('\\', "/");
+        let (uri_scheme, path_part) = split_uri_scheme_and_path(trimmed);
+        let normalized_path = path_part.replace('\\', "/");
         let file_name = normalized_path
             .rsplit('/')
             .next()
             .unwrap_or(&normalized_path);
 
         self.selector.iter().any(|sel| {
+            if let Some(expected_scheme) = sel.scheme.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let actual_scheme = uri_scheme.unwrap_or("file");
+                if !expected_scheme.eq_ignore_ascii_case(actual_scheme) {
+                    return false;
+                }
+                if sel.filename_pattern.trim().is_empty() {
+                    return true;
+                }
+            }
             let pat = sel.filename_pattern.trim();
             if pat.is_empty() {
                 return false;
@@ -489,6 +1307,39 @@ impl CustomEditorContribution {
             }
         })
     }
+}
+
+fn split_uri_scheme_and_path(input: &str) -> (Option<&str>, &str) {
+    // Do not misinterpret Windows drive paths (`C:\foo` or `C:/foo`) as URI schemes.
+    let bytes = input.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        return (None, input);
+    }
+    if let Some(idx) = input.find("://") {
+        let scheme = &input[..idx];
+        if !scheme.is_empty()
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        {
+            return (Some(scheme), &input[idx + 3..]);
+        }
+    }
+    if let Some(idx) = input.find(':') {
+        let scheme = &input[..idx];
+        if scheme.len() > 1
+            && scheme
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'-' || b == b'.')
+        {
+            return (Some(scheme), &input[idx + 1..]);
+        }
+    }
+    (None, input)
 }
 
 fn glob_match(pattern: &str, text: &str) -> bool {
@@ -570,6 +1421,12 @@ pub struct DebuggerContribution {
     pub languages: Vec<String>,
     #[serde(rename = "configurationAttributes", default)]
     pub configuration_attributes: Option<Value>,
+    #[serde(rename = "initialConfigurations", default)]
+    pub initial_configurations: Option<Value>,
+    #[serde(rename = "configurationSnippets", default)]
+    pub configuration_snippets: Option<Vec<Value>>,
+    #[serde(default)]
+    pub variables: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -615,6 +1472,12 @@ pub struct GrammarContribution {
     pub scope_name: Option<String>,
     #[serde(default)]
     pub path: String,
+    #[serde(rename = "injectTo", default)]
+    pub inject_to: Vec<String>,
+    #[serde(rename = "embeddedLanguages", default)]
+    pub embedded_languages: HashMap<String, String>,
+    #[serde(rename = "tokenTypes", default)]
+    pub token_types: HashMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -625,6 +1488,16 @@ pub struct ContributedCommand {
     pub title: String,
     #[serde(default, deserialize_with = "deserialize_opt_string_or_localized")]
     pub category: Option<String>,
+    #[serde(default)]
+    pub enablement: Option<String>,
+    #[serde(default)]
+    pub icon: Option<Value>,
+    #[serde(
+        rename = "shortTitle",
+        default,
+        deserialize_with = "deserialize_opt_string_or_localized"
+    )]
+    pub short_title: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -635,6 +1508,16 @@ pub struct LanguageContribution {
     pub extensions: Vec<String>,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default)]
+    pub filenames: Vec<String>,
+    #[serde(rename = "filenamePatterns", default)]
+    pub filename_patterns: Vec<String>,
+    #[serde(rename = "firstLine", default)]
+    pub first_line: Option<String>,
+    #[serde(default)]
+    pub mimetypes: Vec<String>,
+    #[serde(default)]
+    pub icon: Option<Value>,
     #[serde(default)]
     pub configuration: Option<String>,
 }
@@ -656,7 +1539,15 @@ pub struct KeybindingContribution {
     #[serde(default)]
     pub key: String,
     #[serde(default)]
+    pub mac: Option<String>,
+    #[serde(default)]
+    pub win: Option<String>,
+    #[serde(default)]
+    pub linux: Option<String>,
+    #[serde(default)]
     pub when: Option<String>,
+    #[serde(default)]
+    pub args: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -691,6 +1582,43 @@ impl LoadedExtension {
 
     pub fn restricted_configuration_keys(&self) -> Vec<String> {
         self.manifest.restricted_configuration_keys()
+    }
+
+    pub fn effective_activation_events(&self) -> Vec<String> {
+        self.manifest.effective_activation_events()
+    }
+
+    pub fn matches_activation_event(&self, event: &str) -> bool {
+        self.manifest.matches_activation_event(event)
+    }
+
+    pub fn matches_workspace(&self, workspace_roots: &[PathBuf]) -> bool {
+        self.manifest.matches_workspace(workspace_roots)
+    }
+
+    /// Resolve the best matching `l10n` bundle file for `locale` inside this extension's `l10n` dir.
+    pub fn resolve_l10n_bundle_path(&self, locale: &str) -> Option<PathBuf> {
+        let rel = self.manifest.l10n.as_deref()?.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let l10n_dir = self
+            .root_dir
+            .join(rel.trim_start_matches("./").trim_start_matches(".\\"));
+        if !l10n_dir.is_dir() {
+            return None;
+        }
+        for loc in locale_fallback_chain(locale) {
+            let candidate = l10n_dir.join(format!("bundle.l10n.{loc}.json"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        let default_bundle = l10n_dir.join("bundle.l10n.json");
+        if default_bundle.is_file() {
+            return Some(default_bundle);
+        }
+        None
     }
 
     /// Extract contributed language packs from `contributes.localizations`.
@@ -767,7 +1695,7 @@ impl ExtensionSnapshot {
             extension_path: ext.root_dir.to_string_lossy().into_owned(),
             is_active: ext.is_activated,
             package_json,
-            extension_kind: 1,
+            extension_kind: ext.manifest.primary_extension_kind_code(),
         }
     }
 }
@@ -849,14 +1777,12 @@ impl ExtensionLoader {
         Ok(self.extensions.last().unwrap())
     }
 
-    /// Find extensions that should activate for a given activation event.
+    /// Find extensions that should activate for a given activation event (including explicit
+    /// activation events, `*`, VS Code 1.74+ implicit activation events, and `onDebug` hierarchy).
     pub fn extensions_for_event(&self, event: &str) -> Vec<&LoadedExtension> {
         self.extensions
             .iter()
-            .filter(|ext| {
-                ext.manifest.activation_events.contains(&"*".to_string())
-                    || ext.manifest.activation_events.contains(&event.to_string())
-            })
+            .filter(|ext| ext.matches_activation_event(event))
             .collect()
     }
 
@@ -870,6 +1796,42 @@ impl ExtensionLoader {
             .into_iter()
             .filter(|ext| is_workspace_trusted || ext.is_supported_in_untrusted_workspace())
             .collect()
+    }
+
+    /// Find extensions whose `workspaceContains:<glob>` activation events match `workspace_roots`.
+    pub fn extensions_for_workspace(&self, workspace_roots: &[PathBuf]) -> Vec<&LoadedExtension> {
+        self.extensions
+            .iter()
+            .filter(|ext| ext.matches_workspace(workspace_roots))
+            .collect()
+    }
+
+    /// Find extensions matching `workspaceContains:<glob>` that are permitted under `is_workspace_trusted`.
+    pub fn extensions_for_workspace_with_trust(
+        &self,
+        workspace_roots: &[PathBuf],
+        is_workspace_trusted: bool,
+    ) -> Vec<&LoadedExtension> {
+        self.extensions_for_workspace(workspace_roots)
+            .into_iter()
+            .filter(|ext| is_workspace_trusted || ext.is_supported_in_untrusted_workspace())
+            .collect()
+    }
+
+    /// Build a complete `ExtensionContributionRegistry` from all currently loaded extensions.
+    pub fn contribution_registry(&self) -> ExtensionContributionRegistry {
+        ExtensionContributionRegistry::from_loader(self)
+    }
+
+    /// Insert an already-loaded extension directly (useful for testing or programmatic registration).
+    pub fn add_loaded_extension(&mut self, ext: LoadedExtension) {
+        self.extensions.push(ext);
+    }
+
+    /// Remove an extension from the loader by ID or name (e.g., on uninstall).
+    pub fn remove_extension(&mut self, id_or_name: &str) -> Option<LoadedExtension> {
+        let idx = self.find_index_by_id(id_or_name)?;
+        Some(self.extensions.remove(idx))
     }
 
     /// Collect all restricted configuration keys contributed by loaded extensions.
@@ -1191,6 +2153,7 @@ mod tests {
             display_name: "Nested".to_string(),
             selector: vec![CustomEditorSelector {
                 filename_pattern: "**/sub/*.cscratch".to_string(),
+                scheme: None,
             }],
             priority: None,
         };
@@ -1206,6 +2169,7 @@ mod tests {
             display_name: "Win".to_string(),
             selector: vec![CustomEditorSelector {
                 filename_pattern: "sub\\*.bin".to_string(),
+                scheme: None,
             }],
             priority: None,
         };
@@ -1218,6 +2182,7 @@ mod tests {
             display_name: "Ext".to_string(),
             selector: vec![CustomEditorSelector {
                 filename_pattern: "*.bin".to_string(),
+                scheme: None,
             }],
             priority: None,
         };

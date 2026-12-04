@@ -1,5 +1,6 @@
 //! Extension Host Window UI Management (`vscode.window.show*Message`, `showQuickPick`, `showInputBox`).
 
+use crate::rpc::RpcBridge;
 use parking_lot::{Mutex, RwLock};
 use rustcode_protocols::lsp::{LspPosition, LspRange};
 use serde::{Deserialize, Serialize};
@@ -123,6 +124,125 @@ pub struct ShowTextDocumentRequest {
     pub selection: Option<LspRange>,
 }
 
+/// Active progress notification tracked from `window.startProgress`/`reportProgress`/`endProgress`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtProgressState {
+    pub id: String,
+    pub location: Value,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub percentage: Option<f64>,
+    pub cancellable: bool,
+    pub cancelled: bool,
+    pub completed: bool,
+}
+
+/// Stateful `QuickPick` / `InputBox` created via `window.createQuickPick` / `window.createInputBox`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtQuickInputState {
+    pub id: String,
+    pub kind: String,
+    pub visible: bool,
+    pub disposed: bool,
+    pub state: Value,
+}
+
+/// Registered `TextEditorDecorationType` options (`window.createTextEditorDecorationType`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDecorationTypeState {
+    pub key: String,
+    pub options: Value,
+    pub disposed: bool,
+}
+
+/// Applied decorations for a `(uri, decoration_type_key)` pair (`window.setTextEditorDecorations`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtEditorDecorationEntry {
+    pub editor_id: Option<String>,
+    pub uri: String,
+    pub decoration_type_key: String,
+    pub ranges_or_options: Vec<Value>,
+}
+
+/// Kind of native/workbench dialog requested by an extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtDialogKind {
+    OpenDialog,
+    SaveDialog,
+    WorkspaceFolderPick,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDialogRequest {
+    pub id: String,
+    pub kind: ExtDialogKind,
+    pub options: Value,
+    pub response: Option<Value>,
+    pub resolved: bool,
+}
+
+/// Active color theme snapshot returned by `window.getActiveColorTheme` (`1=Light, 2=Dark, 3=HighContrast, 4=HighContrastLight`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtColorTheme {
+    pub kind: u8,
+}
+
+impl Default for ExtColorTheme {
+    fn default() -> Self {
+        Self { kind: 2 }
+    }
+}
+
+/// Window focus/active state returned by `window.getWindowState`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtWindowFocusState {
+    pub focused: bool,
+    pub active: bool,
+}
+
+impl Default for ExtWindowFocusState {
+    fn default() -> Self {
+        Self {
+            focused: true,
+            active: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTabState {
+    pub label: String,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub is_dirty: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub is_preview: bool,
+    #[serde(default)]
+    pub input: Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTabGroupState {
+    pub view_column: i32,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub tabs: Vec<ExtTabState>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum ExtWindowEvent {
@@ -147,11 +267,83 @@ pub enum ExtWindowEvent {
         id: String,
         response: Option<Value>,
     },
+    DialogRequested {
+        id: String,
+        kind: ExtDialogKind,
+        options: Value,
+    },
+    DialogResolved {
+        id: String,
+        response: Option<Value>,
+    },
+    ProgressStarted {
+        progress: ExtProgressState,
+    },
+    ProgressReported {
+        id: String,
+        message: Option<String>,
+        increment: Option<f64>,
+        percentage: Option<f64>,
+    },
+    ProgressEnded {
+        id: String,
+        cancelled: bool,
+    },
+    QuickInputChanged {
+        quick_input: ExtQuickInputState,
+    },
+    DecorationTypeCreated {
+        key: String,
+        options: Value,
+    },
+    DecorationTypeDisposed {
+        key: String,
+    },
+    EditorDecorationsUpdated {
+        uri: String,
+        decoration_type_key: String,
+        count: usize,
+    },
+    TextEditorRevealRequested {
+        editor_id: Option<String>,
+        uri: String,
+        range: Value,
+        reveal_type: u8,
+    },
+    TextEditorSnippetRequested {
+        editor_id: Option<String>,
+        uri: String,
+        snippet: String,
+        location: Option<Value>,
+    },
+    TextEditorEolChanged {
+        editor_id: Option<String>,
+        uri: String,
+        eol: u8,
+    },
+    TextEditorSelectionsChanged {
+        editor_id: Option<String>,
+        uri: String,
+        selections: Value,
+    },
+    TextEditorOptionsChanged {
+        editor_id: Option<String>,
+        uri: String,
+        options: Value,
+    },
+    FileDecorationsChanged {
+        provider_id: String,
+        uris: Option<Vec<String>>,
+    },
+    CloseTabsRequested {
+        tabs: Vec<Value>,
+    },
 }
 
 pub type WindowEventListener = Arc<dyn Fn(&ExtWindowEvent) + Send + Sync>;
 pub type NotificationResponder = Arc<dyn Fn(&ExtNotificationState) -> Option<Value> + Send + Sync>;
 pub type PromptResponder = Arc<dyn Fn(&ExtPromptState) -> Option<Value> + Send + Sync>;
+pub type DialogResponder = Arc<dyn Fn(&ExtDialogRequest) -> Option<Value> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ExtHostWindowManager {
@@ -159,25 +351,412 @@ pub struct ExtHostWindowManager {
     notification_order: Arc<RwLock<Vec<String>>>,
     prompts: Arc<RwLock<HashMap<String, ExtPromptState>>>,
     prompt_order: Arc<RwLock<Vec<String>>>,
+    dialogs: Arc<RwLock<HashMap<String, ExtDialogRequest>>>,
+    dialog_order: Arc<RwLock<Vec<String>>>,
     pending_events: Arc<RwLock<Vec<ExtWindowEvent>>>,
     listeners: Arc<RwLock<Vec<WindowEventListener>>>,
     revision: Arc<AtomicU64>,
     next_id: Arc<AtomicU64>,
     notification_responder: Arc<RwLock<Option<NotificationResponder>>>,
     prompt_responder: Arc<RwLock<Option<PromptResponder>>>,
+    dialog_responder: Arc<RwLock<Option<DialogResponder>>>,
     await_responses: Arc<AtomicBool>,
     response_timeout: Arc<RwLock<Option<Duration>>>,
     pending_notification_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Option<Value>>>>>,
     pending_prompt_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Option<Value>>>>>,
+    pending_dialog_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<Option<Value>>>>>,
     cancelled_client_ids: Arc<Mutex<HashSet<String>>>,
     active_editor: Arc<RwLock<Option<ExtTextEditorState>>>,
     visible_editors: Arc<RwLock<Vec<ExtTextEditorState>>>,
     pending_show_document_requests: Arc<Mutex<Vec<ShowTextDocumentRequest>>>,
+    progress_items: Arc<RwLock<HashMap<String, ExtProgressState>>>,
+    quick_inputs: Arc<RwLock<HashMap<String, ExtQuickInputState>>>,
+    decoration_types: Arc<RwLock<HashMap<String, ExtDecorationTypeState>>>,
+    editor_decorations: Arc<RwLock<HashMap<(String, String), ExtEditorDecorationEntry>>>,
+    color_theme: Arc<RwLock<ExtColorTheme>>,
+    window_state: Arc<RwLock<ExtWindowFocusState>>,
+    tab_groups: Arc<RwLock<Vec<ExtTabGroupState>>>,
+    uri_handlers: Arc<RwLock<HashSet<String>>>,
+    terminal_link_providers: Arc<RwLock<HashSet<String>>>,
+    terminal_profile_providers: Arc<RwLock<HashSet<String>>>,
+    file_decoration_providers: Arc<RwLock<HashSet<String>>>,
+    webview_panel_serializers: Arc<RwLock<HashSet<String>>>,
 }
 
 impl ExtHostWindowManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Production configuration for desktop/workbench wiring: awaits interactive UI responses
+    /// (`showInformationMessage`, `showQuickPick`, `showInputBox`, dialogs) with a generous timeout.
+    pub fn production_default() -> Self {
+        let mgr = Self::new();
+        mgr.set_await_responses(true);
+        mgr.set_response_timeout(Some(Duration::from_secs(300)));
+        mgr
+    }
+
+    pub fn with_await_responses(self, enabled: bool) -> Self {
+        self.set_await_responses(enabled);
+        self
+    }
+
+    pub fn await_responses(&self) -> bool {
+        self.await_responses.load(Ordering::SeqCst)
+    }
+
+    pub fn set_dialog_responder<F>(&self, responder: F)
+    where
+        F: Fn(&ExtDialogRequest) -> Option<Value> + Send + Sync + 'static,
+    {
+        *self.dialog_responder.write() = Some(Arc::new(responder));
+    }
+
+    pub fn clear_dialog_responder(&self) {
+        *self.dialog_responder.write() = None;
+    }
+
+    pub fn list_dialogs(&self) -> Vec<ExtDialogRequest> {
+        let order = self.dialog_order.read();
+        let map = self.dialogs.read();
+        order.iter().filter_map(|id| map.get(id).cloned()).collect()
+    }
+
+    pub fn active_dialogs(&self) -> Vec<ExtDialogRequest> {
+        self.list_dialogs()
+            .into_iter()
+            .filter(|d| !d.resolved)
+            .collect()
+    }
+
+    pub fn respond_dialog(&self, id: &str, response: Option<Value>) -> bool {
+        {
+            let mut map = self.dialogs.write();
+            let Some(req) = map.get_mut(id) else {
+                return false;
+            };
+            if req.resolved {
+                return false;
+            }
+            req.response = response.clone();
+            req.resolved = true;
+        }
+        self.emit(ExtWindowEvent::DialogResolved {
+            id: id.to_string(),
+            response: response.clone(),
+        });
+        if let Some(tx) = self.pending_dialog_waiters.lock().remove(id) {
+            let _ = tx.send(response);
+        }
+        true
+    }
+
+    // -------------------------------------------------------------------------
+    // Progress, QuickInput, Decorations, Theme, WindowState, TabGroups, Providers
+    // -------------------------------------------------------------------------
+
+    pub fn list_progress(&self) -> Vec<ExtProgressState> {
+        let mut out: Vec<_> = self.progress_items.read().values().cloned().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn active_progress(&self) -> Vec<ExtProgressState> {
+        self.list_progress()
+            .into_iter()
+            .filter(|p| !p.completed)
+            .collect()
+    }
+
+    pub fn get_progress(&self, id: &str) -> Option<ExtProgressState> {
+        self.progress_items.read().get(id).cloned()
+    }
+
+    pub fn cancel_progress(&self, rpc: &RpcBridge, id: &str) -> bool {
+        let mut found = false;
+        if let Some(p) = self.progress_items.write().get_mut(id) {
+            if p.cancellable && !p.completed {
+                p.cancelled = true;
+                found = true;
+            }
+        }
+        if found {
+            rpc.notify("window.cancelProgress", json!({ "id": id }));
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+        found
+    }
+
+    pub fn list_quick_inputs(&self) -> Vec<ExtQuickInputState> {
+        let mut out: Vec<_> = self.quick_inputs.read().values().cloned().collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn get_quick_input(&self, id: &str) -> Option<ExtQuickInputState> {
+        self.quick_inputs.read().get(id).cloned()
+    }
+
+    /// Emit a stateful `window.quickInputEvent` notification back to JS (`didChangeValue`,
+    /// `didAccept`, `didHide`, `didChangeSelection`, `didChangeActive`, `didTriggerButton`,
+    /// `didTriggerItemButton`). Also normalizes short aliases (`changeValue`, `accept`, etc.).
+    pub fn emit_quick_input_event(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        event: &str,
+        extra: Value,
+    ) {
+        let canonical = match event {
+            "changeValue" => "didChangeValue",
+            "accept" => "didAccept",
+            "hide" => "didHide",
+            "changeSelection" => "didChangeSelection",
+            "changeActive" => "didChangeActive",
+            "triggerButton" => "didTriggerButton",
+            "triggerItemButton" => "didTriggerItemButton",
+            other => other,
+        };
+        let mut obj = match extra {
+            Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("id".to_string(), Value::String(id.to_string()));
+        obj.insert("event".to_string(), Value::String(canonical.to_string()));
+        rpc.notify("window.quickInputEvent", Value::Object(obj));
+    }
+
+    pub fn list_decoration_types(&self) -> Vec<ExtDecorationTypeState> {
+        let mut out: Vec<_> = self
+            .decoration_types
+            .read()
+            .values()
+            .filter(|d| !d.disposed)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.key.cmp(&b.key));
+        out
+    }
+
+    pub fn get_decoration_type(&self, key: &str) -> Option<ExtDecorationTypeState> {
+        self.decoration_types.read().get(key).cloned()
+    }
+
+    pub fn decorations_for_uri(&self, uri: &str) -> Vec<ExtEditorDecorationEntry> {
+        let mut out: Vec<_> = self
+            .editor_decorations
+            .read()
+            .values()
+            .filter(|e| e.uri == uri)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.decoration_type_key.cmp(&b.decoration_type_key));
+        out
+    }
+
+    pub fn active_color_theme(&self) -> ExtColorTheme {
+        *self.color_theme.read()
+    }
+
+    pub fn set_active_color_theme(&self, theme: ExtColorTheme, rpc: Option<&RpcBridge>) {
+        *self.color_theme.write() = theme;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(rpc) = rpc {
+            rpc.notify(
+                "window.onDidChangeActiveColorTheme",
+                json!({ "kind": theme.kind }),
+            );
+        }
+    }
+
+    pub fn window_focus_state(&self) -> ExtWindowFocusState {
+        *self.window_state.read()
+    }
+
+    pub fn set_window_focus_state(&self, state: ExtWindowFocusState, rpc: Option<&RpcBridge>) {
+        *self.window_state.write() = state;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(rpc) = rpc {
+            rpc.notify(
+                "window.onDidChangeWindowState",
+                json!({ "focused": state.focused, "active": state.active }),
+            );
+        }
+    }
+
+    pub fn tab_groups(&self) -> Vec<ExtTabGroupState> {
+        self.tab_groups.read().clone()
+    }
+
+    pub fn set_tab_groups(&self, groups: Vec<ExtTabGroupState>, rpc: Option<&RpcBridge>) {
+        let payload = serde_json::to_value(&groups).unwrap_or_else(|_| json!([]));
+        *self.tab_groups.write() = groups;
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        if let Some(rpc) = rpc {
+            rpc.notify(
+                "window.onDidChangeTabGroups",
+                json!({ "all": payload, "opened": [], "closed": [], "changed": [] }),
+            );
+        }
+    }
+
+    pub fn notify_tabs_changed(
+        &self,
+        rpc: &RpcBridge,
+        opened: Vec<Value>,
+        closed: Vec<Value>,
+        changed: Vec<Value>,
+    ) {
+        rpc.notify(
+            "window.onDidChangeTabs",
+            json!({ "opened": opened, "closed": closed, "changed": changed }),
+        );
+    }
+
+    pub fn uri_handlers(&self) -> Vec<String> {
+        let mut out: Vec<_> = self.uri_handlers.read().iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn terminal_link_providers(&self) -> Vec<String> {
+        let mut out: Vec<_> = self.terminal_link_providers.read().iter().cloned().collect();
+        out.sort();
+        out
+    }
+
+    pub fn terminal_profile_providers(&self) -> Vec<String> {
+        let mut out: Vec<_> = self
+            .terminal_profile_providers
+            .read()
+            .iter()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn file_decoration_providers(&self) -> Vec<String> {
+        let mut out: Vec<_> = self
+            .file_decoration_providers
+            .read()
+            .iter()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub fn webview_panel_serializers(&self) -> Vec<String> {
+        let mut out: Vec<_> = self
+            .webview_panel_serializers
+            .read()
+            .iter()
+            .cloned()
+            .collect();
+        out.sort();
+        out
+    }
+
+    pub async fn request_handle_uri(
+        &self,
+        rpc: &RpcBridge,
+        handler_id: &str,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "window.handleUri",
+            json!({ "id": handler_id, "uri": uri }),
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn request_provide_terminal_links(
+        &self,
+        rpc: &RpcBridge,
+        provider_id: &str,
+        line: &str,
+        terminal_id: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request_cancellable(
+            "window.provideTerminalLinks",
+            json!({ "providerId": provider_id, "line": line, "terminalId": terminal_id }),
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn request_handle_terminal_link(
+        &self,
+        rpc: &RpcBridge,
+        provider_id: &str,
+        link: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "window.handleTerminalLink",
+            json!({ "providerId": provider_id, "link": link }),
+            timeout,
+        )
+        .await
+    }
+
+    pub async fn request_provide_terminal_profile(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request_cancellable(
+            "window.provideTerminalProfile",
+            json!({ "id": id }),
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn request_provide_file_decoration(
+        &self,
+        rpc: &RpcBridge,
+        provider_id: &str,
+        uri: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request_cancellable(
+            "window.provideFileDecoration",
+            json!({ "providerId": provider_id, "uri": uri }),
+            timeout,
+            None,
+        )
+        .await
+    }
+
+    pub async fn request_deserialize_webview_panel(
+        &self,
+        rpc: &RpcBridge,
+        view_type: &str,
+        panel_id: &str,
+        title: &str,
+        state: Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "window.deserializeWebviewPanel",
+            json!({
+                "viewType": view_type,
+                "panelId": panel_id,
+                "title": title,
+                "state": state,
+            }),
+            timeout,
+        )
+        .await
     }
 
     pub fn revision(&self) -> u64 {
@@ -435,8 +1014,618 @@ impl ExtHostWindowManager {
                 let cancelled = self.cancel_prompt(target);
                 Ok(json!({ "cancelled": cancelled }))
             }
+            "window.showOpenDialog" => {
+                self.dispatch_dialog(
+                    ExtDialogKind::OpenDialog,
+                    params.get("options").cloned().unwrap_or_else(|| json!({})),
+                )
+                .await
+            }
+            "window.showSaveDialog" => {
+                self.dispatch_dialog(
+                    ExtDialogKind::SaveDialog,
+                    params.get("options").cloned().unwrap_or_else(|| json!({})),
+                )
+                .await
+            }
+            "window.showWorkspaceFolderPick" => {
+                self.dispatch_dialog(
+                    ExtDialogKind::WorkspaceFolderPick,
+                    params.get("options").cloned().unwrap_or_else(|| json!({})),
+                )
+                .await
+            }
+            "window.startProgress" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+                        format!("progress_{n}")
+                    });
+                let state = ExtProgressState {
+                    id: id.clone(),
+                    location: params.get("location").cloned().unwrap_or(json!(15)),
+                    title: params.get("title").and_then(Value::as_str).map(str::to_string),
+                    message: None,
+                    percentage: None,
+                    cancellable: params
+                        .get("cancellable")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    cancelled: false,
+                    completed: false,
+                };
+                self.progress_items.write().insert(id.clone(), state.clone());
+                self.emit(ExtWindowEvent::ProgressStarted { progress: state });
+                Ok(json!({ "started": true, "id": id }))
+            }
+            "window.reportProgress" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                let message = params
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let increment = params.get("increment").and_then(Value::as_f64);
+                let percentage = {
+                    let mut guard = self.progress_items.write();
+                    if let Some(p) = guard.get_mut(id) {
+                        if let Some(m) = &message {
+                            p.message = Some(m.clone());
+                        }
+                        if let Some(inc) = increment {
+                            let cur = p.percentage.unwrap_or(0.0);
+                            p.percentage = Some((cur + inc).clamp(0.0, 100.0));
+                        }
+                        p.percentage
+                    } else {
+                        increment.map(|inc| inc.clamp(0.0, 100.0))
+                    }
+                };
+                self.emit(ExtWindowEvent::ProgressReported {
+                    id: id.to_string(),
+                    message,
+                    increment,
+                    percentage,
+                });
+                Ok(json!({ "reported": true, "id": id, "percentage": percentage }))
+            }
+            "window.endProgress" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                let cancelled = {
+                    let mut guard = self.progress_items.write();
+                    if let Some(p) = guard.get_mut(id) {
+                        p.completed = true;
+                        p.cancelled
+                    } else {
+                        false
+                    }
+                };
+                self.emit(ExtWindowEvent::ProgressEnded {
+                    id: id.to_string(),
+                    cancelled,
+                });
+                Ok(json!({ "ended": true, "id": id }))
+            }
+            "window.createQuickInput" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?
+                    .to_string();
+                let kind = params
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("quickPick")
+                    .to_string();
+                let state = ExtQuickInputState {
+                    id: id.clone(),
+                    kind,
+                    visible: false,
+                    disposed: false,
+                    state: params.get("state").cloned().unwrap_or_else(|| params.clone()),
+                };
+                self.quick_inputs.write().insert(id.clone(), state.clone());
+                self.emit(ExtWindowEvent::QuickInputChanged { quick_input: state });
+                Ok(json!({ "created": true, "id": id }))
+            }
+            "window.updateQuickInput" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                let updated = {
+                    let mut guard = self.quick_inputs.write();
+                    let entry = guard.entry(id.to_string()).or_insert_with(|| ExtQuickInputState {
+                        id: id.to_string(),
+                        kind: "quickPick".to_string(),
+                        visible: false,
+                        disposed: false,
+                        state: json!({}),
+                    });
+                    let st = params.get("state").unwrap_or(params);
+                    entry.state = st.clone();
+                    entry.clone()
+                };
+                self.emit(ExtWindowEvent::QuickInputChanged {
+                    quick_input: updated,
+                });
+                Ok(json!({ "updated": true, "id": id }))
+            }
+            "window.showQuickInput" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                let updated = {
+                    let mut guard = self.quick_inputs.write();
+                    let entry = guard.entry(id.to_string()).or_insert_with(|| ExtQuickInputState {
+                        id: id.to_string(),
+                        kind: params
+                            .get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("quickPick")
+                            .to_string(),
+                        visible: true,
+                        disposed: false,
+                        state: json!({}),
+                    });
+                    entry.visible = true;
+                    let st = params.get("state").unwrap_or(params);
+                    entry.state = st.clone();
+                    entry.clone()
+                };
+                self.emit(ExtWindowEvent::QuickInputChanged {
+                    quick_input: updated,
+                });
+                Ok(json!({ "shown": true, "id": id }))
+            }
+            "window.hideQuickInput" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                let updated = {
+                    let mut guard = self.quick_inputs.write();
+                    if let Some(entry) = guard.get_mut(id) {
+                        entry.visible = false;
+                        Some(entry.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(qi) = updated {
+                    self.emit(ExtWindowEvent::QuickInputChanged { quick_input: qi });
+                }
+                Ok(json!({ "hidden": true, "id": id }))
+            }
+            "window.disposeQuickInput" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'id' parameter".to_string())?;
+                let updated = {
+                    let mut guard = self.quick_inputs.write();
+                    if let Some(entry) = guard.get_mut(id) {
+                        entry.visible = false;
+                        entry.disposed = true;
+                        Some(entry.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(qi) = updated {
+                    self.emit(ExtWindowEvent::QuickInputChanged { quick_input: qi });
+                }
+                Ok(json!({ "disposed": true, "id": id }))
+            }
+            "window.createTextEditorDecorationType" => {
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'key' parameter".to_string())?
+                    .to_string();
+                let options = params.get("options").cloned().unwrap_or_else(|| json!({}));
+                self.decoration_types.write().insert(
+                    key.clone(),
+                    ExtDecorationTypeState {
+                        key: key.clone(),
+                        options: options.clone(),
+                        disposed: false,
+                    },
+                );
+                self.emit(ExtWindowEvent::DecorationTypeCreated {
+                    key: key.clone(),
+                    options,
+                });
+                Ok(json!({ "created": true, "key": key }))
+            }
+            "window.disposeTextEditorDecorationType" => {
+                let key = params
+                    .get("key")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing string 'key' parameter".to_string())?;
+                if let Some(d) = self.decoration_types.write().get_mut(key) {
+                    d.disposed = true;
+                }
+                self.editor_decorations
+                    .write()
+                    .retain(|(_, k), _| k != key);
+                self.emit(ExtWindowEvent::DecorationTypeDisposed {
+                    key: key.to_string(),
+                });
+                Ok(json!({ "disposed": true, "key": key }))
+            }
+            "window.setTextEditorDecorations" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let key = params
+                    .get("decorationTypeKey")
+                    .or_else(|| params.get("key"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing 'decorationTypeKey' parameter".to_string())?
+                    .to_string();
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let ranges_or_options = params
+                    .get("decorations")
+                    .or_else(|| params.get("rangesOrOptions"))
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let count = ranges_or_options.len();
+                let map_key = (uri.clone(), key.clone());
+                if ranges_or_options.is_empty() {
+                    self.editor_decorations.write().remove(&map_key);
+                } else {
+                    self.editor_decorations.write().insert(
+                        map_key,
+                        ExtEditorDecorationEntry {
+                            editor_id,
+                            uri: uri.clone(),
+                            decoration_type_key: key.clone(),
+                            ranges_or_options,
+                        },
+                    );
+                }
+                self.emit(ExtWindowEvent::EditorDecorationsUpdated {
+                    uri,
+                    decoration_type_key: key,
+                    count,
+                });
+                Ok(json!({ "updated": true, "count": count }))
+            }
+            "window.revealTextEditorRange" => {
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let range = params.get("range").cloned().unwrap_or(Value::Null);
+                let reveal_type = params
+                    .get("revealType")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as u8;
+                self.emit(ExtWindowEvent::TextEditorRevealRequested {
+                    editor_id,
+                    uri,
+                    range,
+                    reveal_type,
+                });
+                Ok(json!({ "revealed": true }))
+            }
+            "window.insertSnippet" => {
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let snippet = params
+                    .get("snippet")
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("value").and_then(Value::as_str))
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let location = params
+                    .get("location")
+                    .or_else(|| params.get("locations"))
+                    .cloned();
+                self.emit(ExtWindowEvent::TextEditorSnippetRequested {
+                    editor_id,
+                    uri,
+                    snippet,
+                    location,
+                });
+                Ok(json!(true))
+            }
+            "window.setTextEditorEol" => {
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let eol = params.get("eol").and_then(Value::as_u64).unwrap_or(1) as u8;
+                self.emit(ExtWindowEvent::TextEditorEolChanged {
+                    editor_id,
+                    uri,
+                    eol,
+                });
+                Ok(json!(true))
+            }
+            "window.showTextEditor" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let view_column = params
+                    .get("viewColumn")
+                    .and_then(Value::as_i64)
+                    .map(|c| c as i32);
+                if !uri.is_empty() {
+                    self.push_show_document_request(ShowTextDocumentRequest {
+                        uri,
+                        view_column,
+                        preserve_focus: false,
+                        preview: None,
+                        selection: None,
+                    });
+                }
+                Ok(json!({ "shown": true }))
+            }
+            "window.hideTextEditor" => Ok(json!({ "hidden": true })),
+            "window.setTextEditorSelections" => {
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let selections = params
+                    .get("selections")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                self.emit(ExtWindowEvent::TextEditorSelectionsChanged {
+                    editor_id,
+                    uri,
+                    selections,
+                });
+                Ok(json!({ "updated": true }))
+            }
+            "window.setTextEditorOptions" => {
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let options = params.get("options").cloned().unwrap_or_else(|| json!({}));
+                self.emit(ExtWindowEvent::TextEditorOptionsChanged {
+                    editor_id,
+                    uri,
+                    options,
+                });
+                Ok(json!({ "updated": true }))
+            }
+            "window.registerUriHandler" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.uri_handlers.write().insert(id.to_string());
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "registered": true }))
+            }
+            "window.unregisterUriHandler" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.uri_handlers.write().remove(id);
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "unregistered": true }))
+            }
+            "window.registerTerminalLinkProvider" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.terminal_link_providers.write().insert(id.to_string());
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "registered": true }))
+            }
+            "window.unregisterTerminalLinkProvider" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.terminal_link_providers.write().remove(id);
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "unregistered": true }))
+            }
+            "window.registerTerminalProfileProvider" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.terminal_profile_providers
+                        .write()
+                        .insert(id.to_string());
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "registered": true }))
+            }
+            "window.unregisterTerminalProfileProvider" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.terminal_profile_providers.write().remove(id);
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "unregistered": true }))
+            }
+            "window.registerFileDecorationProvider" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.file_decoration_providers
+                        .write()
+                        .insert(id.to_string());
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "registered": true }))
+            }
+            "window.unregisterFileDecorationProvider" => {
+                if let Some(id) = params.get("id").and_then(Value::as_str) {
+                    self.file_decoration_providers.write().remove(id);
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "unregistered": true }))
+            }
+            "window.onDidChangeFileDecorations" => {
+                let provider_id = params
+                    .get("providerId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let uris = params.get("uris").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                });
+                self.emit(ExtWindowEvent::FileDecorationsChanged { provider_id, uris });
+                Ok(json!({ "recorded": true }))
+            }
+            "window.registerWebviewPanelSerializer" => {
+                if let Some(vt) = params.get("viewType").and_then(Value::as_str) {
+                    self.webview_panel_serializers
+                        .write()
+                        .insert(vt.to_string());
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "registered": true }))
+            }
+            "window.unregisterWebviewPanelSerializer" => {
+                if let Some(vt) = params.get("viewType").and_then(Value::as_str) {
+                    self.webview_panel_serializers.write().remove(vt);
+                    self.revision.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(json!({ "unregistered": true }))
+            }
+            "window.getActiveColorTheme" => {
+                let theme = self.active_color_theme();
+                Ok(json!({ "kind": theme.kind }))
+            }
+            "window.getWindowState" => {
+                let st = self.window_focus_state();
+                Ok(json!({ "focused": st.focused, "active": st.active }))
+            }
+            "window.getTabGroups" => {
+                let groups = self.tab_groups();
+                Ok(serde_json::to_value(groups).unwrap_or_else(|_| json!([])))
+            }
+            "window.closeTabs" => {
+                let tabs = params
+                    .get("tabs")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                self.emit(ExtWindowEvent::CloseTabsRequested { tabs });
+                Ok(json!(true))
+            }
             _ => Err(format!("Unsupported window RPC method: {}", method)),
         }
+    }
+
+    async fn dispatch_dialog(
+        &self,
+        kind: ExtDialogKind,
+        options: Value,
+    ) -> Result<Value, String> {
+        let n = self.next_id.fetch_add(1, Ordering::SeqCst) + 1;
+        let id = format!("dialog_{n}");
+        let req = ExtDialogRequest {
+            id: id.clone(),
+            kind,
+            options: options.clone(),
+            response: None,
+            resolved: false,
+        };
+
+        let should_await =
+            self.dialog_responder.read().is_none() && self.await_responses.load(Ordering::SeqCst);
+        let rx_opt = if should_await {
+            let (tx, rx) = oneshot::channel();
+            self.pending_dialog_waiters.lock().insert(id.clone(), tx);
+            Some(rx)
+        } else {
+            None
+        };
+
+        {
+            self.dialogs.write().insert(id.clone(), req.clone());
+            self.dialog_order.write().push(id.clone());
+        }
+        self.emit(ExtWindowEvent::DialogRequested {
+            id: id.clone(),
+            kind,
+            options,
+        });
+
+        let responder_opt = self.dialog_responder.read().clone();
+        if let Some(responder) = responder_opt {
+            let result = responder(&req);
+            self.respond_dialog(&id, result);
+            let final_val = self
+                .dialogs
+                .read()
+                .get(&id)
+                .and_then(|d| d.response.clone())
+                .unwrap_or(Value::Null);
+            return Ok(final_val);
+        }
+
+        if let Some(rx) = rx_opt {
+            let timeout_opt = *self.response_timeout.read();
+            let resolved = match timeout_opt {
+                Some(dur) => match tokio::time::timeout(dur, rx).await {
+                    Ok(Ok(val)) => val,
+                    _ => {
+                        self.pending_dialog_waiters.lock().remove(&id);
+                        self.respond_dialog(&id, None);
+                        None
+                    }
+                },
+                None => match rx.await {
+                    Ok(val) => val,
+                    Err(_) => {
+                        self.pending_dialog_waiters.lock().remove(&id);
+                        self.respond_dialog(&id, None);
+                        None
+                    }
+                },
+            };
+            return Ok(resolved.unwrap_or(Value::Null));
+        }
+
+        Ok(Value::Null)
     }
 
     async fn handle_show_message(

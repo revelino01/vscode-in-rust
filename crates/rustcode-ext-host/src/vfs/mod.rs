@@ -349,6 +349,49 @@ impl ExtHostVfsManager {
         .await
     }
 
+    pub async fn request_rename(
+        &self,
+        rpc: &RpcBridge,
+        old_uri: &str,
+        new_uri: &str,
+        overwrite: bool,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "vfs.rename",
+            json!({
+                "uri": old_uri,
+                "oldUri": old_uri,
+                "newUri": new_uri,
+                "target": new_uri,
+                "options": { "overwrite": overwrite },
+            }),
+            Duration::from_millis(800),
+        )
+        .await
+    }
+
+    pub async fn request_copy(
+        &self,
+        rpc: &RpcBridge,
+        source_uri: &str,
+        destination_uri: &str,
+        overwrite: bool,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "vfs.copy",
+            json!({
+                "uri": source_uri,
+                "source": source_uri,
+                "newUri": destination_uri,
+                "target": destination_uri,
+                "destination": destination_uri,
+                "options": { "overwrite": overwrite },
+            }),
+            Duration::from_millis(800),
+        )
+        .await
+    }
+
     pub async fn request_provide_text_document_content(
         &self,
         rpc: &RpcBridge,

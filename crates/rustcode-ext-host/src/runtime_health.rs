@@ -1,15 +1,21 @@
 //! Managed Node.js discovery/version checking and Extension Host unresponsive watchdog.
 
-use crate::rpc::resolve_node_binary;
+use crate::provider::LanguageFeatureBridge;
+use crate::rpc::{resolve_node_binary, NodeExtHostConfig, NodeExtHostProcess};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 pub const MINIMUM_NODE_MAJOR: u32 = 18;
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 pub const DEFAULT_UNRESPONSIVE_THRESHOLD: Duration = Duration::from_secs(15);
 pub const DEFAULT_MAX_AUTO_RESTARTS: u32 = 2;
+pub const DEFAULT_INITIAL_RESTART_BACKOFF: Duration = Duration::from_millis(500);
+pub const DEFAULT_MAX_RESTART_BACKOFF: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeVersion {
@@ -180,14 +186,19 @@ pub enum WatchdogHealth {
     },
 }
 
-/// Monitors Extension Host heartbeat responsiveness and tracks restart attempts.
+/// Monitors Extension Host heartbeat responsiveness and tracks restart attempts,
+/// exponential backoff, and the user auto-restart opt-out flag.
 #[derive(Debug, Clone)]
 pub struct ExtHostWatchdog {
     heartbeat_interval: Duration,
     unresponsive_threshold: Duration,
     max_auto_restarts: u32,
+    auto_restart_enabled: bool,
+    initial_backoff: Duration,
+    max_backoff: Duration,
     last_ack_at: Instant,
     pending_ping_since: Option<Instant>,
+    last_restart_at: Option<Instant>,
     consecutive_misses: u32,
     restarts: u32,
     last_latency_ms: Option<u64>,
@@ -213,12 +224,35 @@ impl ExtHostWatchdog {
             heartbeat_interval,
             unresponsive_threshold,
             max_auto_restarts,
+            auto_restart_enabled: true,
+            initial_backoff: DEFAULT_INITIAL_RESTART_BACKOFF,
+            max_backoff: DEFAULT_MAX_RESTART_BACKOFF,
             last_ack_at: Instant::now(),
             pending_ping_since: None,
+            last_restart_at: None,
             consecutive_misses: 0,
             restarts: 0,
             last_latency_ms: None,
         }
+    }
+
+    pub fn with_auto_restart_enabled(mut self, enabled: bool) -> Self {
+        self.auto_restart_enabled = enabled;
+        self
+    }
+
+    pub fn set_auto_restart_enabled(&mut self, enabled: bool) {
+        self.auto_restart_enabled = enabled;
+    }
+
+    pub fn is_auto_restart_enabled(&self) -> bool {
+        self.auto_restart_enabled
+    }
+
+    pub fn with_backoff(mut self, initial: Duration, max: Duration) -> Self {
+        self.initial_backoff = initial;
+        self.max_backoff = max.max(initial);
+        self
     }
 
     pub fn heartbeat_interval(&self) -> Duration {
@@ -229,12 +263,45 @@ impl ExtHostWatchdog {
         self.unresponsive_threshold
     }
 
+    pub fn max_auto_restarts(&self) -> u32 {
+        self.max_auto_restarts
+    }
+
     pub fn restarts(&self) -> u32 {
         self.restarts
     }
 
     pub fn last_latency_ms(&self) -> Option<u64> {
         self.last_latency_ms
+    }
+
+    pub fn last_restart_at(&self) -> Option<Instant> {
+        self.last_restart_at
+    }
+
+    /// Compute exponential backoff delay for the upcoming restart attempt (`initial * 2^restarts`, capped at `max_backoff`).
+    pub fn next_restart_backoff(&self) -> Duration {
+        let shift = self.restarts.min(16);
+        let factor = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        self.initial_backoff
+            .saturating_mul(factor)
+            .min(self.max_backoff)
+    }
+
+    /// Remaining backoff wait before another restart should occur relative to `now`.
+    pub fn remaining_backoff(&self, now: Instant) -> Duration {
+        let Some(last) = self.last_restart_at else {
+            return Duration::ZERO;
+        };
+        let required = self.next_restart_backoff();
+        let elapsed = now.saturating_duration_since(last);
+        required.saturating_sub(elapsed)
+    }
+
+    pub fn can_restart_now(&self, now: Instant) -> bool {
+        self.auto_restart_enabled
+            && self.restarts < self.max_auto_restarts
+            && self.remaining_backoff(now).is_zero()
     }
 
     pub fn should_send_heartbeat(&self, now: Instant) -> bool {
@@ -266,7 +333,14 @@ impl ExtHostWatchdog {
             .unwrap_or_else(|| now.saturating_duration_since(self.last_ack_at));
         if elapsed >= self.unresponsive_threshold || self.consecutive_misses >= 3 {
             let elapsed_ms = elapsed.as_millis() as u64;
-            if self.restarts < self.max_auto_restarts {
+            if !self.auto_restart_enabled {
+                WatchdogHealth::Unresponsive {
+                    elapsed_ms,
+                    consecutive_misses: self.consecutive_misses,
+                    can_auto_restart: false,
+                    restarts: self.restarts,
+                }
+            } else if self.restarts < self.max_auto_restarts {
                 WatchdogHealth::Unresponsive {
                     elapsed_ms,
                     consecutive_misses: self.consecutive_misses,
@@ -290,6 +364,7 @@ impl ExtHostWatchdog {
     pub fn record_restart(&mut self, now: Instant) {
         self.restarts = self.restarts.saturating_add(1);
         self.last_ack_at = now;
+        self.last_restart_at = Some(now);
         self.pending_ping_since = None;
         self.consecutive_misses = 0;
     }
@@ -297,8 +372,268 @@ impl ExtHostWatchdog {
     pub fn reset_restart_budget(&mut self, now: Instant) {
         self.restarts = 0;
         self.last_ack_at = now;
+        self.last_restart_at = None;
         self.pending_ping_since = None;
         self.consecutive_misses = 0;
+    }
+}
+
+/// Outcome of a single watchdog probe & recovery cycle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+pub enum WatchdogRecoveryOutcome {
+    Healthy {
+        latency_ms: u64,
+    },
+    UnresponsiveAutoRestartDisabled {
+        elapsed_ms: u64,
+    },
+    RestartLimitReached {
+        restarts: u32,
+    },
+    Restarted {
+        attempt: u32,
+        backoff_ms: u64,
+        old_pid: Option<u32>,
+        new_pid: Option<u32>,
+        rehydrated_extensions: Vec<String>,
+        failed_extensions: Vec<(String, String)>,
+    },
+    RestartFailed {
+        attempt: u32,
+        error: String,
+    },
+}
+
+/// Active supervisor managing a live `NodeExtHostProcess` with heartbeat probing,
+/// hung-process termination, exponential backoff restarts, and active-extension re-hydration.
+pub struct ExtHostSupervisor {
+    bridge: Arc<LanguageFeatureBridge>,
+    config: NodeExtHostConfig,
+    process: Option<NodeExtHostProcess>,
+    watchdog: ExtHostWatchdog,
+    ping_timeout: Duration,
+    recovery_history: Vec<WatchdogRecoveryOutcome>,
+}
+
+impl ExtHostSupervisor {
+    pub fn new(
+        bridge: Arc<LanguageFeatureBridge>,
+        config: NodeExtHostConfig,
+        mut watchdog: ExtHostWatchdog,
+    ) -> Self {
+        if !config.auto_restart_on_hang {
+            watchdog.set_auto_restart_enabled(false);
+        }
+        let ping_timeout = watchdog
+            .unresponsive_threshold()
+            .min(Duration::from_secs(5))
+            .max(Duration::from_millis(50));
+        Self {
+            bridge,
+            config,
+            process: None,
+            watchdog,
+            ping_timeout,
+            recovery_history: Vec::new(),
+        }
+    }
+
+    pub fn with_ping_timeout(mut self, timeout: Duration) -> Self {
+        self.ping_timeout = timeout;
+        self
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        let proc = NodeExtHostProcess::spawn(Arc::clone(&self.bridge), self.config.clone())?;
+        self.process = Some(proc);
+        self.bridge.push_initial_state();
+        self.watchdog.record_ack(Instant::now(), 0);
+        Ok(())
+    }
+
+    pub fn bridge(&self) -> &Arc<LanguageFeatureBridge> {
+        &self.bridge
+    }
+
+    pub fn process(&self) -> Option<&NodeExtHostProcess> {
+        self.process.as_ref()
+    }
+
+    pub fn process_mut(&mut self) -> Option<&mut NodeExtHostProcess> {
+        self.process.as_mut()
+    }
+
+    pub fn watchdog(&self) -> &ExtHostWatchdog {
+        &self.watchdog
+    }
+
+    pub fn watchdog_mut(&mut self) -> &mut ExtHostWatchdog {
+        &mut self.watchdog
+    }
+
+    pub fn set_auto_restart_enabled(&mut self, enabled: bool) {
+        self.config.auto_restart_on_hang = enabled;
+        self.watchdog.set_auto_restart_enabled(enabled);
+    }
+
+    pub fn is_auto_restart_enabled(&self) -> bool {
+        self.watchdog.is_auto_restart_enabled()
+    }
+
+    pub fn recovery_history(&self) -> &[WatchdogRecoveryOutcome] {
+        &self.recovery_history
+    }
+
+    /// Probe the live extension host with a heartbeat ping. If unresponsive or dead,
+    /// kill the hung host, wait exponential backoff, respawn, re-push state, and re-activate
+    /// all previously active extensions (unless disabled by user opt-out or restart limit).
+    pub async fn poll_and_recover(&mut self) -> WatchdogRecoveryOutcome {
+        let start = Instant::now();
+        self.watchdog.mark_ping_sent(start);
+
+        let alive = self.process.as_ref().is_some_and(NodeExtHostProcess::is_running);
+        if alive {
+            let ping_res = self
+                .bridge
+                .rpc_bridge
+                .request("extHost.ping", serde_json::json!({}), self.ping_timeout)
+                .await;
+            if ping_res.is_ok() {
+                let latency_ms = start.elapsed().as_millis() as u64;
+                self.watchdog.record_ack(Instant::now(), latency_ms);
+                return WatchdogRecoveryOutcome::Healthy { latency_ms };
+            }
+        }
+
+        // Unresponsive or exited unexpectedly
+        self.watchdog.record_miss();
+        let elapsed_ms = start.elapsed().as_millis() as u64;
+
+        if !self.watchdog.is_auto_restart_enabled() {
+            let outcome = WatchdogRecoveryOutcome::UnresponsiveAutoRestartDisabled { elapsed_ms };
+            self.recovery_history.push(outcome.clone());
+            return outcome;
+        }
+
+        if self.watchdog.restarts() >= self.watchdog.max_auto_restarts() {
+            let outcome = WatchdogRecoveryOutcome::RestartLimitReached {
+                restarts: self.watchdog.restarts(),
+            };
+            self.recovery_history.push(outcome.clone());
+            return outcome;
+        }
+
+        self.restart_and_rehydrate_internal(true).await
+    }
+
+    /// Force-kill any current process and immediately restart + re-hydrate previously active extensions.
+    pub async fn force_restart_and_rehydrate(&mut self) -> WatchdogRecoveryOutcome {
+        self.restart_and_rehydrate_internal(false).await
+    }
+
+    async fn restart_and_rehydrate_internal(&mut self, use_backoff: bool) -> WatchdogRecoveryOutcome {
+        // Snapshot active extensions before tearing down the hung host
+        let previously_active = self.bridge.active_extension_ids();
+
+        let old_pid = self.process.as_ref().and_then(NodeExtHostProcess::pid);
+        if let Some(mut proc) = self.process.take() {
+            proc.force_kill().await;
+        }
+
+        let backoff = if use_backoff {
+            self.watchdog.next_restart_backoff()
+        } else {
+            Duration::ZERO
+        };
+        if !backoff.is_zero() {
+            tokio::time::sleep(backoff).await;
+        }
+
+        // Clear stale provider registrations and active flags so restarted host re-hydrates cleanly
+        self.bridge.reset_for_host_restart();
+
+        let attempt = self.watchdog.restarts().saturating_add(1);
+        match NodeExtHostProcess::spawn(Arc::clone(&self.bridge), self.config.clone()) {
+            Ok(proc) => {
+                let new_pid = proc.pid();
+                self.process = Some(proc);
+                self.bridge.push_initial_state();
+                self.watchdog.record_restart(Instant::now());
+
+                let mut rehydrated = Vec::new();
+                let mut failed = Vec::new();
+                for ext_id in previously_active {
+                    match self
+                        .bridge
+                        .activate_extension_for_event(&ext_id, Some("onRestart"))
+                        .await
+                    {
+                        Ok(_) => rehydrated.push(ext_id),
+                        Err(err) => failed.push((ext_id, err.to_string())),
+                    }
+                }
+                self.bridge.rpc_bridge.sync_incoming_notifications().await;
+
+                let outcome = WatchdogRecoveryOutcome::Restarted {
+                    attempt,
+                    backoff_ms: backoff.as_millis() as u64,
+                    old_pid,
+                    new_pid,
+                    rehydrated_extensions: rehydrated,
+                    failed_extensions: failed,
+                };
+                self.recovery_history.push(outcome.clone());
+                outcome
+            }
+            Err(error) => {
+                self.watchdog.record_restart(Instant::now());
+                let outcome = WatchdogRecoveryOutcome::RestartFailed { attempt, error };
+                self.recovery_history.push(outcome.clone());
+                outcome
+            }
+        }
+    }
+
+    /// Gracefully shut down the supervised extension host (running `deactivate()` hooks first).
+    pub async fn shutdown(
+        &mut self,
+        deactivate_timeout: Duration,
+    ) -> Result<Option<std::process::ExitStatus>, String> {
+        if let Some(mut proc) = self.process.take() {
+            let res = proc.shutdown_graceful(deactivate_timeout).await;
+            self.bridge.mark_all_extensions_inactive();
+            res
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Spawn a background Tokio task polling `supervisor` every `poll_interval` until the returned
+    /// `watch::Sender<bool>` sends `true`.
+    pub fn spawn_background_loop(
+        supervisor: Arc<tokio::sync::Mutex<Self>>,
+        poll_interval: Duration,
+    ) -> (watch::Sender<bool>, JoinHandle<()>) {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(poll_interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let mut guard = supervisor.lock().await;
+                        let _ = guard.poll_and_recover().await;
+                    }
+                    changed = stop_rx.changed() => {
+                        if changed.is_err() || *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        (stop_tx, handle)
     }
 }
 

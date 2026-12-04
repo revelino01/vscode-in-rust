@@ -66,6 +66,10 @@ pub struct ExtDebugBreakpoint {
     #[serde(default)]
     pub function_name: Option<String>,
     #[serde(default)]
+    pub data_id: Option<String>,
+    #[serde(default)]
+    pub access_type: Option<String>,
+    #[serde(default)]
     pub condition: Option<String>,
     #[serde(default)]
     pub hit_condition: Option<String>,
@@ -137,9 +141,20 @@ pub enum ExtDebugEvent {
         event: String,
         body: Value,
     },
+    CustomRequestReceived {
+        session_id: String,
+        command: String,
+        args: Value,
+    },
+    InlineAdapterMessageReceived {
+        session_id: String,
+        message: Value,
+    },
 }
 
 pub type DebugEventListener = Arc<dyn Fn(&ExtDebugEvent) + Send + Sync>;
+pub type CustomDebugRequestHandler =
+    Arc<dyn Fn(&str, &str, &Value) -> Result<Value, String> + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ExtHostDebugManager {
@@ -151,6 +166,8 @@ pub struct ExtHostDebugManager {
     breakpoints: Arc<RwLock<HashMap<String, ExtDebugBreakpoint>>>,
     breakpoint_order: Arc<RwLock<Vec<String>>>,
     console_entries: Arc<RwLock<Vec<ExtDebugConsoleEntry>>>,
+    custom_request_handler: Arc<RwLock<Option<CustomDebugRequestHandler>>>,
+    inline_adapter_messages: Arc<RwLock<Vec<(String, Value)>>>,
     listeners: Arc<RwLock<Vec<DebugEventListener>>>,
     pending_events: Arc<RwLock<Vec<ExtDebugEvent>>>,
     revision: Arc<AtomicU64>,
@@ -222,6 +239,28 @@ fn parse_breakpoint_from_value(v: &Value) -> Option<ExtDebugBreakpoint> {
             line: None,
             character: None,
             function_name: Some(fn_name.to_string()),
+            data_id: None,
+            access_type: None,
+            condition,
+            hit_condition,
+            log_message,
+        });
+    }
+
+    if let Some(data_id) = v.get("dataId").and_then(|d| d.as_str()) {
+        return Some(ExtDebugBreakpoint {
+            id,
+            kind: "data".to_string(),
+            enabled,
+            uri: None,
+            line: None,
+            character: None,
+            function_name: None,
+            data_id: Some(data_id.to_string()),
+            access_type: v
+                .get("accessType")
+                .and_then(|a| a.as_str())
+                .map(|s| s.to_string()),
             condition,
             hit_condition,
             log_message,
@@ -261,6 +300,8 @@ fn parse_breakpoint_from_value(v: &Value) -> Option<ExtDebugBreakpoint> {
         line,
         character,
         function_name: None,
+        data_id: None,
+        access_type: None,
         condition,
         hit_condition,
         log_message,
@@ -326,6 +367,93 @@ impl ExtHostDebugManager {
 
     pub fn list_adapter_factories(&self) -> Vec<ExtDebugProviderInfo> {
         self.adapter_factories.read().values().cloned().collect()
+    }
+
+    pub fn list_tracker_factories(&self) -> Vec<ExtDebugProviderInfo> {
+        self.tracker_factories.read().values().cloned().collect()
+    }
+
+    pub fn set_custom_request_handler<F>(&self, handler: F)
+    where
+        F: Fn(&str, &str, &Value) -> Result<Value, String> + Send + Sync + 'static,
+    {
+        *self.custom_request_handler.write() = Some(Arc::new(handler));
+    }
+
+    pub fn clear_custom_request_handler(&self) {
+        *self.custom_request_handler.write() = None;
+    }
+
+    pub fn take_inline_adapter_messages(&self) -> Vec<(String, Value)> {
+        std::mem::take(&mut *self.inline_adapter_messages.write())
+    }
+
+    pub fn notify_active_stack_item(&self, rpc_bridge: &RpcBridge, item: Value) {
+        rpc_bridge.notify("debug.onDidChangeActiveStackItem", item);
+    }
+
+    pub async fn request_create_debug_adapter_tracker(
+        &self,
+        rpc_bridge: &RpcBridge,
+        factory_id: &str,
+        session: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "debug.createDebugAdapterTracker",
+                json!({ "factoryId": factory_id, "session": session }),
+                timeout,
+            )
+            .await
+    }
+
+    pub async fn request_tracker_event(
+        &self,
+        rpc_bridge: &RpcBridge,
+        session_id: &str,
+        event: &str,
+        payload: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "debug.trackerEvent",
+                json!({ "sessionId": session_id, "event": event, "payload": payload }),
+                timeout,
+            )
+            .await
+    }
+
+    pub async fn request_send_inline_adapter_message(
+        &self,
+        rpc_bridge: &RpcBridge,
+        session_id: &str,
+        message: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "debug.sendInlineAdapterMessage",
+                json!({ "sessionId": session_id, "message": message }),
+                timeout,
+            )
+            .await
+    }
+
+    pub async fn request_dispose_inline_adapter(
+        &self,
+        rpc_bridge: &RpcBridge,
+        session_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "debug.disposeInlineAdapter",
+                json!({ "sessionId": session_id }),
+                timeout,
+            )
+            .await
     }
 
     pub fn to_dap_source_breakpoints(&self, path_or_uri: &str) -> Vec<SourceBreakpoint> {
@@ -736,6 +864,69 @@ impl ExtHostDebugManager {
                     body,
                 });
                 Ok(json!({ "sent": true }))
+            }
+            "debug.customRequest" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .or_else(|| self.active_session_id.read().clone())
+                    .ok_or_else(|| "Missing sessionId for debug.customRequest".to_string())?;
+                let command = params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing command for debug.customRequest".to_string())?
+                    .to_string();
+                let args = params.get("args").cloned().unwrap_or(Value::Null);
+                self.emit(ExtDebugEvent::CustomRequestReceived {
+                    session_id: session_id.clone(),
+                    command: command.clone(),
+                    args: args.clone(),
+                });
+                if let Some(handler) = self.custom_request_handler.read().clone() {
+                    handler(&session_id, &command, &args)
+                } else {
+                    Ok(json!({
+                        "sessionId": session_id,
+                        "command": command,
+                        "handled": false,
+                    }))
+                }
+            }
+            "debug.getDebugProtocolBreakpoint" => {
+                let bp_id = params
+                    .get("breakpointId")
+                    .or_else(|| params.get("id"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing breakpointId".to_string())?;
+                let found = self.breakpoints.read().get(bp_id).cloned();
+                if let Some(bp) = found {
+                    Ok(json!({
+                        "id": bp.id,
+                        "verified": bp.enabled,
+                        "line": bp.line.map(|l| l.saturating_add(1)),
+                        "column": bp.character.map(|c| c.saturating_add(1)),
+                        "source": bp.uri.as_deref().map(to_dap_source),
+                    }))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "debug.inlineAdapterMessage" => {
+                let session_id = params
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let message = params.get("message").cloned().unwrap_or(Value::Null);
+                self.inline_adapter_messages
+                    .write()
+                    .push((session_id.clone(), message.clone()));
+                self.emit(ExtDebugEvent::InlineAdapterMessageReceived {
+                    session_id,
+                    message,
+                });
+                Ok(json!({ "received": true }))
             }
             _ => Err(format!("Unsupported debug RPC method: {}", method)),
         }

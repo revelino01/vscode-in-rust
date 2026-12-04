@@ -85,6 +85,10 @@ pub struct ExtSourceControlState {
     #[serde(default)]
     pub has_quick_diff_provider: bool,
     #[serde(default)]
+    pub has_history_provider: bool,
+    #[serde(default)]
+    pub action_button: Option<Value>,
+    #[serde(default)]
     pub groups: Vec<ExtScmResourceGroupState>,
     #[serde(default)]
     pub is_disposed: bool,
@@ -297,6 +301,8 @@ impl ExtHostScmManager {
                     accept_input_command: None,
                     status_bar_commands: Vec::new(),
                     has_quick_diff_provider: false,
+                    has_history_provider: false,
+                    action_button: None,
                     groups: Vec::new(),
                     is_disposed: false,
                 };
@@ -350,6 +356,13 @@ impl ExtHostScmManager {
                     if let Some(has_qd) = params.get("hasQuickDiffProvider").and_then(|v| v.as_bool())
                     {
                         sc.has_quick_diff_provider = has_qd;
+                    }
+                    if let Some(has_hp) = params.get("hasHistoryProvider").and_then(|v| v.as_bool())
+                    {
+                        sc.has_history_provider = has_hp;
+                    }
+                    if let Some(ab) = params.get("actionButton") {
+                        sc.action_button = if ab.is_null() { None } else { Some(ab.clone()) };
                     }
                     sc.count
                 };
@@ -552,6 +565,64 @@ impl ExtHostScmManager {
             }
             _ => Err(format!("Unsupported SCM RPC method: {}", method)),
         }
+    }
+
+    pub async fn request_provide_history_items(
+        &self,
+        rpc_bridge: &RpcBridge,
+        source_control_id: &str,
+        options: Value,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request_cancellable(
+                "scm.provideHistoryItems",
+                json!({
+                    "sourceControlId": source_control_id,
+                    "options": options,
+                }),
+                timeout,
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_provide_history_item_changes(
+        &self,
+        rpc_bridge: &RpcBridge,
+        source_control_id: &str,
+        history_item_id: &str,
+        history_item_parent_id: Option<&str>,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request_cancellable(
+                "scm.provideHistoryItemChanges",
+                json!({
+                    "sourceControlId": source_control_id,
+                    "historyItemId": history_item_id,
+                    "historyItemParentId": history_item_parent_id,
+                }),
+                timeout,
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_provide_history_item_refs(
+        &self,
+        rpc_bridge: &RpcBridge,
+        source_control_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request_cancellable(
+                "scm.provideHistoryItemRefs",
+                json!({ "sourceControlId": source_control_id }),
+                timeout,
+                None,
+            )
+            .await
     }
 
     pub async fn request_provide_original_resource(

@@ -176,6 +176,7 @@ enum IncomingNotifWork {
 struct PendingRequestGuard<'a> {
     bridge: &'a RpcBridge,
     id: u64,
+    cancellation_id: Option<String>,
     armed: bool,
 }
 
@@ -184,6 +185,16 @@ impl<'a> PendingRequestGuard<'a> {
         Self {
             bridge,
             id,
+            cancellation_id: None,
+            armed: true,
+        }
+    }
+
+    fn with_cancellation(bridge: &'a RpcBridge, id: u64, cancellation_id: String) -> Self {
+        Self {
+            bridge,
+            id,
+            cancellation_id: Some(cancellation_id),
             armed: true,
         }
     }
@@ -197,12 +208,16 @@ impl Drop for PendingRequestGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
             self.bridge.cancel_request(self.id);
+            if let Some(cancel_id) = self.cancellation_id.as_deref() {
+                self.bridge.send_cancel_request(cancel_id);
+            }
         }
     }
 }
 
 pub struct RpcBridge {
     next_id: AtomicU64,
+    next_cancellation_id: AtomicU64,
     pending: PendingResponseMap,
     outbound_requests: Mutex<VecDeque<RpcMessage>>,
     outbound_notifications: Mutex<VecDeque<RpcMessage>>,
@@ -222,6 +237,7 @@ impl RpcBridge {
     pub fn new() -> Self {
         Self {
             next_id: AtomicU64::new(1),
+            next_cancellation_id: AtomicU64::new(1),
             pending: Arc::new(Mutex::new(HashMap::new())),
             outbound_requests: Mutex::new(VecDeque::new()),
             outbound_notifications: Mutex::new(VecDeque::new()),
@@ -230,6 +246,24 @@ impl RpcBridge {
             reader_closed: AtomicBool::new(false),
             notif_barrier_tx: Mutex::new(None),
         }
+    }
+
+    /// Generate a unique cancellation ID suitable for `rpc.cancelRequest`.
+    pub fn next_cancellation_id(&self) -> String {
+        let seq = self.next_cancellation_id.fetch_add(1, Ordering::SeqCst);
+        format!("cancel-{seq}")
+    }
+
+    /// Send an `rpc.cancelRequest` notification to the JS extension host so the
+    /// remote `CancellationToken` for `cancellation_id` triggers immediately.
+    pub fn send_cancel_request(&self, cancellation_id: &str) {
+        if cancellation_id.trim().is_empty() {
+            return;
+        }
+        self.notify(
+            "rpc.cancelRequest",
+            serde_json::json!({ "cancellationId": cancellation_id }),
+        );
     }
 
     /// Wait until all incoming notifications already queued by the transport
@@ -433,6 +467,78 @@ impl RpcBridge {
             )),
         }
     }
+
+    /// Send an outbound RPC request with an attached `cancellationId` (injected into `params`
+    /// if it is a JSON object and doesn't already carry one). On timeout, explicit cancellation
+    /// via `cancel_signal`, or dropped future, sends an `rpc.cancelRequest` notification to JS.
+    pub async fn request_cancellable(
+        &self,
+        method: &str,
+        mut params: Value,
+        timeout: Duration,
+        cancel_signal: Option<Arc<Notify>>,
+    ) -> Result<Value, String> {
+        if self.reader_closed.load(Ordering::SeqCst) {
+            return Err("Extension host transport closed".to_string());
+        }
+        let cancellation_id = params
+            .get("cancellationId")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                let cid = self.next_cancellation_id();
+                if let Some(obj) = params.as_object_mut() {
+                    obj.insert("cancellationId".to_string(), Value::String(cid.clone()));
+                }
+                cid
+            });
+
+        let (msg, rx) = self.create_request(method, params);
+        let id = match msg {
+            RpcMessage::Request { id, .. } => id,
+            _ => unreachable!("create_request always produces RpcMessage::Request"),
+        };
+        let mut guard = PendingRequestGuard::with_cancellation(self, id, cancellation_id);
+
+        if let Some(signal) = cancel_signal {
+            tokio::select! {
+                res = tokio::time::timeout(timeout, rx) => {
+                    match res {
+                        Ok(Ok(val)) => {
+                            guard.disarm();
+                            val
+                        }
+                        Ok(Err(_)) => {
+                            guard.disarm();
+                            Err("RPC response channel closed".to_string())
+                        }
+                        Err(_) => Err(format!(
+                            "RPC request '{}' timed out after {:?}",
+                            method, timeout
+                        )),
+                    }
+                }
+                _ = signal.notified() => {
+                    Err(format!("RPC request '{}' cancelled", method))
+                }
+            }
+        } else {
+            match tokio::time::timeout(timeout, rx).await {
+                Ok(Ok(val)) => {
+                    guard.disarm();
+                    val
+                }
+                Ok(Err(_)) => {
+                    guard.disarm();
+                    Err("RPC response channel closed".to_string())
+                }
+                Err(_) => Err(format!(
+                    "RPC request '{}' timed out after {:?}",
+                    method, timeout
+                )),
+            }
+        }
+    }
 }
 
 /// Supported framing formats for live Rust <-> JS extension host transport.
@@ -466,7 +572,7 @@ pub trait RpcRequestHandler: Send + Sync + 'static {
 }
 
 /// Configuration for spawning a live Node.js extension host subprocess.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct NodeExtHostConfig {
     pub node_binary: Option<PathBuf>,
     pub entry_script: Option<PathBuf>,
@@ -474,6 +580,40 @@ pub struct NodeExtHostConfig {
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
     pub wire_format: RpcWireFormat,
+    /// Path to a JSON l10n bundle passed via `RUSTCODE_L10N_BUNDLE`.
+    pub l10n_bundle_path: Option<PathBuf>,
+    /// Isolated global storage root passed via `RUSTCODE_GLOBAL_STORAGE_DIR`.
+    pub global_storage_root: Option<PathBuf>,
+    /// Isolated workspace storage root passed via `RUSTCODE_WORKSPACE_STORAGE_DIR`.
+    pub workspace_storage_root: Option<PathBuf>,
+    /// Isolated logs root passed via `RUSTCODE_LOGS_DIR`.
+    pub logs_root: Option<PathBuf>,
+    /// Optional managed Node.js runtime directory inspected by `inspect_node_runtime`.
+    pub managed_node_dir: Option<PathBuf>,
+    /// Skip the Node >= 18 startup verification check (default: `false`).
+    pub skip_node_version_check: bool,
+    /// Enable watchdog auto-restart on unresponsive host (default: `true`; user opt-out flag).
+    pub auto_restart_on_hang: bool,
+}
+
+impl Default for NodeExtHostConfig {
+    fn default() -> Self {
+        Self {
+            node_binary: None,
+            entry_script: None,
+            args: Vec::new(),
+            cwd: None,
+            env: Vec::new(),
+            wire_format: RpcWireFormat::default(),
+            l10n_bundle_path: None,
+            global_storage_root: None,
+            workspace_storage_root: None,
+            logs_root: None,
+            managed_node_dir: None,
+            skip_node_version_check: false,
+            auto_restart_on_hang: true,
+        }
+    }
 }
 
 fn first_existing_file(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
@@ -718,6 +858,8 @@ async fn read_rpc_message<R: AsyncRead + Unpin>(
 pub struct NodeExtHostProcess {
     rpc_bridge: Arc<RpcBridge>,
     child: Option<Child>,
+    pid: Option<u32>,
+    node_runtime_status: Option<crate::runtime_health::ManagedNodeStatus>,
     is_running: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     shutdown_tx: watch::Sender<bool>,
@@ -730,8 +872,18 @@ impl NodeExtHostProcess {
     /// Spawn a live Node.js extension host subprocess wired to `LanguageFeatureBridge`.
     pub fn spawn(
         bridge: Arc<crate::provider::LanguageFeatureBridge>,
-        config: NodeExtHostConfig,
+        mut config: NodeExtHostConfig,
     ) -> Result<Self, String> {
+        let roots = bridge.storage_roots();
+        if config.global_storage_root.is_none() {
+            config.global_storage_root = roots.global_storage_root;
+        }
+        if config.workspace_storage_root.is_none() {
+            config.workspace_storage_root = roots.workspace_storage_root;
+        }
+        if config.logs_root.is_none() {
+            config.logs_root = roots.logs_root;
+        }
         let rpc_bridge = Arc::clone(&bridge.rpc_bridge);
         let handler: Arc<dyn RpcRequestHandler> = bridge;
         Self::spawn_with_handler(rpc_bridge, handler, config)
@@ -743,7 +895,37 @@ impl NodeExtHostProcess {
         handler: Arc<dyn RpcRequestHandler>,
         config: NodeExtHostConfig,
     ) -> Result<Self, String> {
-        let node_bin = resolve_node_binary(config.node_binary.as_deref())?;
+        let (node_bin, runtime_status) = if config.skip_node_version_check {
+            (resolve_node_binary(config.node_binary.as_deref())?, None)
+        } else {
+            let status = crate::runtime_health::inspect_node_runtime(
+                config.node_binary.as_deref(),
+                config.managed_node_dir.as_deref(),
+            );
+            if !status.meets_minimum {
+                let diag = status
+                    .error
+                    .clone()
+                    .unwrap_or_else(|| "Node.js runtime check failed".to_string());
+                let ver_info = status
+                    .version
+                    .map(|v| format!(" (found v{v})"))
+                    .unwrap_or_default();
+                let bin_info = status
+                    .binary_path
+                    .as_ref()
+                    .map(|p| format!(" at {}", p.display()))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Node.js runtime validation failed{bin_info}{ver_info}: {diag}"
+                ));
+            }
+            let bin = status
+                .binary_path
+                .clone()
+                .ok_or_else(|| "inspect_node_runtime succeeded without binary path".to_string())?;
+            (bin, Some(status))
+        };
         let entry_script = resolve_ext_host_entry(config.entry_script.as_deref())?;
 
         let mut cmd = Command::new(&node_bin);
@@ -754,8 +936,8 @@ impl NodeExtHostProcess {
         if let Some(cwd) = &config.cwd {
             cmd.current_dir(cwd);
         }
-        let has_format_env = config.env.iter().any(|(k, _)| k == "RUSTCODE_RPC_FORMAT");
-        if !has_format_env {
+        let has_env = |key: &str| config.env.iter().any(|(k, _)| k == key);
+        if !has_env("RUSTCODE_RPC_FORMAT") {
             let fmt_str = match config.wire_format {
                 RpcWireFormat::ContentLengthJson | RpcWireFormat::ContentLengthMsgPack => {
                     "content-length"
@@ -763,6 +945,26 @@ impl NodeExtHostProcess {
                 RpcWireFormat::NewlineJson => "newline-json",
             };
             cmd.env("RUSTCODE_RPC_FORMAT", fmt_str);
+        }
+        if !has_env("RUSTCODE_L10N_BUNDLE") {
+            if let Some(l10n_path) = &config.l10n_bundle_path {
+                cmd.env("RUSTCODE_L10N_BUNDLE", l10n_path);
+            }
+        }
+        if !has_env("RUSTCODE_GLOBAL_STORAGE_DIR") {
+            if let Some(dir) = &config.global_storage_root {
+                cmd.env("RUSTCODE_GLOBAL_STORAGE_DIR", dir);
+            }
+        }
+        if !has_env("RUSTCODE_WORKSPACE_STORAGE_DIR") {
+            if let Some(dir) = &config.workspace_storage_root {
+                cmd.env("RUSTCODE_WORKSPACE_STORAGE_DIR", dir);
+            }
+        }
+        if !has_env("RUSTCODE_LOGS_DIR") {
+            if let Some(dir) = &config.logs_root {
+                cmd.env("RUSTCODE_LOGS_DIR", dir);
+            }
         }
         for (k, v) in &config.env {
             cmd.env(k, v);
@@ -786,6 +988,7 @@ impl NodeExtHostProcess {
                 e
             )
         })?;
+        let pid = child.id();
 
         let stdin = child
             .stdin
@@ -805,6 +1008,8 @@ impl NodeExtHostProcess {
             config.wire_format,
         );
         proc.child = Some(child);
+        proc.pid = pid;
+        proc.node_runtime_status = runtime_status;
 
         if let Some(stderr_pipe) = stderr {
             let tail = Arc::clone(&proc.stderr_tail);
@@ -1107,6 +1312,8 @@ impl NodeExtHostProcess {
         Self {
             rpc_bridge,
             child: None,
+            pid: None,
+            node_runtime_status: None,
             is_running,
             stderr_tail,
             shutdown_tx,
@@ -1120,12 +1327,73 @@ impl NodeExtHostProcess {
         &self.rpc_bridge
     }
 
+    pub fn pid(&self) -> Option<u32> {
+        self.pid
+    }
+
+    pub fn node_runtime_status(&self) -> Option<&crate::runtime_health::ManagedNodeStatus> {
+        self.node_runtime_status.as_ref()
+    }
+
     pub fn is_running(&self) -> bool {
         self.is_running.load(Ordering::SeqCst)
     }
 
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr_tail.lock().iter().cloned().collect()
+    }
+
+    /// Gracefully invoke `extHost.shutdown` (which runs all extension `deactivate()` hooks)
+    /// before tearing down the transport and reaping the Node.js child process.
+    pub async fn shutdown_graceful(
+        &mut self,
+        deactivate_timeout: Duration,
+    ) -> Result<Option<std::process::ExitStatus>, String> {
+        if self.is_running() && self.rpc_bridge.has_active_transport() {
+            let timeout_ms = deactivate_timeout.as_millis().min(u64::MAX as u128) as u64;
+            let rpc_timeout = deactivate_timeout.saturating_add(Duration::from_millis(500));
+            let _ = self
+                .rpc_bridge
+                .request(
+                    "extHost.shutdown",
+                    serde_json::json!({ "timeoutMs": timeout_ms }),
+                    rpc_timeout,
+                )
+                .await;
+            self.rpc_bridge.sync_incoming_notifications().await;
+        }
+        self.shutdown().await
+    }
+
+    /// Immediately terminate a hung child process and abort transport tasks without waiting
+    /// for graceful shutdown. Used by the unresponsive-host watchdog before restarting.
+    pub async fn force_kill(&mut self) -> Option<std::process::ExitStatus> {
+        let _ = self.shutdown_tx.send(true);
+        self.is_running.store(false, Ordering::SeqCst);
+        self.rpc_bridge.set_reader_closed(true);
+        self.rpc_bridge.set_transport_active(false);
+
+        if let Some(wh) = self.writer_handle.take() {
+            wh.abort();
+        }
+        if let Some(rh) = self.reader_handle.take() {
+            rh.abort();
+        }
+        if let Some(sh) = self.stderr_handle.take() {
+            sh.abort();
+        }
+
+        let mut exit_status = None;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            exit_status = tokio::time::timeout(Duration::from_secs(2), child.wait())
+                .await
+                .ok()
+                .and_then(|res| res.ok());
+        }
+        self.rpc_bridge
+            .fail_all_pending("Extension host force-killed by watchdog");
+        exit_status
     }
 
     /// Gracefully shut down the transport and child process, closing stdin and reaping the child.

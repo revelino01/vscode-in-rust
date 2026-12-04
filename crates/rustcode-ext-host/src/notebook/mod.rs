@@ -80,6 +80,10 @@ pub struct NotebookControllerInfo {
     pub supports_execution_order: bool,
     pub is_disposed: bool,
     pub affinities: HashMap<String, i32>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -97,6 +101,7 @@ pub struct NotebookCellExecutionState {
 
 pub type NotebookEventListener = Arc<dyn Fn(String, Value) + Send + Sync>;
 type CellOutputMap = HashMap<(String, usize), Vec<ExtNotebookCellOutput>>;
+type RendererMessageRecord = (String, Option<String>, Value);
 
 #[derive(Clone, Default)]
 pub struct ExtHostNotebookManager {
@@ -104,6 +109,8 @@ pub struct ExtHostNotebookManager {
     controllers: Arc<RwLock<HashMap<String, NotebookControllerInfo>>>,
     executions: Arc<RwLock<HashMap<(String, usize), NotebookCellExecutionState>>>,
     cell_outputs: Arc<RwLock<CellOutputMap>>,
+    cell_status_bar_providers: Arc<RwLock<HashMap<String, String>>>,
+    renderer_messages: Arc<RwLock<Vec<RendererMessageRecord>>>,
     listeners: Arc<RwLock<Vec<NotebookEventListener>>>,
 }
 
@@ -178,6 +185,8 @@ impl ExtHostNotebookManager {
             supports_execution_order,
             is_disposed: false,
             affinities: HashMap::new(),
+            description: None,
+            detail: None,
         };
         self.controllers.write().insert(id_str, info.clone());
         self.emit_event(
@@ -209,6 +218,74 @@ impl ExtHostNotebookManager {
             .filter(|c| !c.is_disposed)
             .cloned()
             .collect()
+    }
+
+    pub fn list_cell_status_bar_providers(&self) -> Vec<(String, String)> {
+        let mut out: Vec<_> = self
+            .cell_status_bar_providers
+            .read()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    pub fn take_renderer_messages(&self) -> Vec<(String, Option<String>, Value)> {
+        std::mem::take(&mut *self.renderer_messages.write())
+    }
+
+    pub async fn request_provide_cell_status_bar_items(
+        &self,
+        rpc_bridge: &RpcBridge,
+        provider_id: &str,
+        notebook_uri: &str,
+        cell_index: usize,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request_cancellable(
+                "notebooks.provideCellStatusBarItems",
+                json!({
+                    "providerId": provider_id,
+                    "notebookUri": notebook_uri,
+                    "cellIndex": cell_index,
+                }),
+                timeout,
+                None,
+            )
+            .await
+    }
+
+    pub fn notify_renderer_message(
+        &self,
+        rpc_bridge: &RpcBridge,
+        renderer_id: &str,
+        editor_id: Option<&str>,
+        message: Value,
+    ) {
+        rpc_bridge.notify(
+            &format!("notebooks.onDidReceiveRendererMessage.{renderer_id}"),
+            json!({
+                "editorId": editor_id,
+                "message": message,
+            }),
+        );
+    }
+
+    pub fn notify_notebook_editor_visible_ranges_changed(
+        &self,
+        rpc_bridge: &RpcBridge,
+        editor_id: &str,
+        visible_ranges: Value,
+    ) {
+        rpc_bridge.notify(
+            "notebooks.onDidChangeNotebookEditorVisibleRanges",
+            json!({
+                "editorId": editor_id,
+                "visibleRanges": visible_ranges,
+            }),
+        );
     }
 
     pub fn get_execution(
@@ -482,6 +559,98 @@ impl ExtHostNotebookManager {
                     json!({ "id": id, "notebookUri": notebook_uri, "affinity": affinity }),
                 );
                 Ok(json!({ "updated": true }))
+            }
+            "notebooks.updateController" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing controller id".to_string())?;
+                {
+                    let mut guard = self.controllers.write();
+                    let ctrl = guard
+                        .get_mut(id)
+                        .ok_or_else(|| format!("Notebook controller '{}' not found", id))?;
+                    if ctrl.is_disposed {
+                        return Err(format!("Notebook controller '{}' is disposed", id));
+                    }
+                    if let Some(label) = params.get("label").and_then(Value::as_str) {
+                        ctrl.label = label.to_string();
+                    }
+                    if let Some(desc) = params.get("description") {
+                        ctrl.description = desc.as_str().map(str::to_string);
+                    }
+                    if let Some(detail) = params.get("detail") {
+                        ctrl.detail = detail.as_str().map(str::to_string);
+                    }
+                    if let Some(langs) = params.get("supportedLanguages").and_then(Value::as_array) {
+                        ctrl.supported_languages = langs
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    if let Some(exec_ord) = params
+                        .get("supportsExecutionOrder")
+                        .and_then(Value::as_bool)
+                    {
+                        ctrl.supports_execution_order = exec_ord;
+                    }
+                }
+                self.emit_event("notebooks.updateController", params.clone());
+                Ok(json!({ "updated": true, "id": id }))
+            }
+            "notebooks.postRendererMessage" => {
+                let renderer_id = params
+                    .get("rendererId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing rendererId".to_string())?
+                    .to_string();
+                let editor_id = params
+                    .get("editorId")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let message = params.get("message").cloned().unwrap_or(Value::Null);
+                self.renderer_messages.write().push((
+                    renderer_id.clone(),
+                    editor_id.clone(),
+                    message.clone(),
+                ));
+                self.emit_event(
+                    "notebooks.postRendererMessage",
+                    json!({ "rendererId": renderer_id, "editorId": editor_id, "message": message }),
+                );
+                Ok(json!(true))
+            }
+            "notebooks.registerCellStatusBarItemProvider" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing provider id".to_string())?
+                    .to_string();
+                let notebook_type = params
+                    .get("notebookType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("*")
+                    .to_string();
+                self.cell_status_bar_providers
+                    .write()
+                    .insert(id.clone(), notebook_type.clone());
+                self.emit_event(
+                    "notebooks.registerCellStatusBarItemProvider",
+                    json!({ "id": id, "notebookType": notebook_type }),
+                );
+                Ok(json!({ "registered": true, "id": id }))
+            }
+            "notebooks.unregisterCellStatusBarItemProvider" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing provider id".to_string())?;
+                let removed = self.cell_status_bar_providers.write().remove(id).is_some();
+                self.emit_event(
+                    "notebooks.unregisterCellStatusBarItemProvider",
+                    json!({ "id": id }),
+                );
+                Ok(json!({ "unregistered": removed, "id": id }))
             }
             _ => Err(format!("Unknown notebook RPC method: {}", method)),
         }

@@ -295,6 +295,7 @@ pub struct ExtHostWebviewManager {
     outbound_listeners: Arc<RwLock<HashMap<String, Vec<WebviewMessageListener>>>>,
     event_listeners: Arc<RwLock<Vec<WebviewEventListener>>>,
     pending_events: Arc<RwLock<Vec<WebviewEvent>>>,
+    pending_title_updates: Arc<RwLock<Vec<(String, String)>>>,
     revision: Arc<AtomicU64>,
 }
 
@@ -309,6 +310,10 @@ impl ExtHostWebviewManager {
 
     pub fn take_pending_events(&self) -> Vec<WebviewEvent> {
         std::mem::take(&mut *self.pending_events.write())
+    }
+
+    pub fn take_pending_title_updates(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.pending_title_updates.write())
     }
 
     pub fn on_webview_event<F>(&self, listener: F)
@@ -555,6 +560,31 @@ impl ExtHostWebviewManager {
                     id: id.to_string(),
                     html: html.to_string(),
                 });
+                Ok(Value::Bool(true))
+            }
+            "window.setWebviewTitle" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing id")?;
+                let title = params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing title")?;
+                {
+                    let mut guard = self.panels.write();
+                    let panel = guard
+                        .get_mut(id)
+                        .ok_or_else(|| format!("Webview panel '{}' not found", id))?;
+                    if panel.is_disposed {
+                        return Err(format!("Webview panel '{}' is disposed", id));
+                    }
+                    panel.title = title.to_string();
+                }
+                self.pending_title_updates
+                    .write()
+                    .push((id.to_string(), title.to_string()));
+                self.revision.fetch_add(1, Ordering::SeqCst);
                 Ok(Value::Bool(true))
             }
             "window.postMessageToWebview" => {

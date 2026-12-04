@@ -6,4 +6,7 @@ pub use piece_table::{
     grapheme_display_width, str_display_width, utf16_col_to_byte_offset, utf16_col_to_display_col,
     Piece, PieceSource, PieceTable,
 };
-pub use undo_redo::{TextEdit, UndoElement, UndoRedoStack};
+pub use undo_redo::{
+    TextEdit, TypingEditKind, UndoElement, UndoRedoStack, WorkspaceFileEdit, WorkspaceUndoElement,
+    WorkspaceUndoOutcome, WorkspaceUndoStack, DEFAULT_UNDO_COALESCE_TIMEOUT,
+};

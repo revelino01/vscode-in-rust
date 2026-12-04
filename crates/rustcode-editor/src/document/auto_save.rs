@@ -9,12 +9,35 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum AutoSaveMode {
+    #[default]
     Off,
     AfterDelay,
     OnFocusChange,
     OnWindowChange,
+}
+
+impl AutoSaveMode {
+    /// Parse a VS Code `files.autoSave` config string (`"off"`, `"afterDelay"`,
+    /// `"onFocusChange"`, `"onWindowChange"`). Unknown values default to `Off`.
+    pub fn from_config_str(value: &str) -> Self {
+        match value.trim() {
+            "afterDelay" | "afterdelay" => Self::AfterDelay,
+            "onFocusChange" | "onfocuschange" | "onFocusChangeEditors" => Self::OnFocusChange,
+            "onWindowChange" | "onwindowchange" => Self::OnWindowChange,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_config_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AfterDelay => "afterDelay",
+            Self::OnFocusChange => "onFocusChange",
+            Self::OnWindowChange => "onWindowChange",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -26,7 +49,7 @@ pub struct AutoSaveConfig {
 impl Default for AutoSaveConfig {
     fn default() -> Self {
         Self {
-            mode: AutoSaveMode::AfterDelay,
+            mode: AutoSaveMode::Off,
             delay: Duration::from_millis(1000), // Default 1000ms delay like VS Code
         }
     }
@@ -73,6 +96,32 @@ impl AutoSaveService {
     pub fn unregister(&mut self, path: &Path) {
         self.documents.remove(path);
         self.pending_delay_saves.remove(path);
+    }
+
+    /// Unregister a closing `TextDocument` (no-op for untitled documents without a path).
+    pub fn unregister_document(&mut self, doc: &TextDocument) {
+        if let Some(path) = doc.path.as_deref() {
+            self.unregister(path);
+        }
+    }
+
+    /// Cleanly unregister a document on close, returning `true` if it was tracked.
+    pub fn close_document(&mut self, path: &Path) -> bool {
+        let removed_doc = self.documents.remove(path).is_some();
+        let removed_pending = self.pending_delay_saves.remove(path).is_some();
+        removed_doc || removed_pending
+    }
+
+    pub fn is_registered(&self, path: &Path) -> bool {
+        self.documents.contains_key(path)
+    }
+
+    pub fn registered_count(&self) -> usize {
+        self.documents.len()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending_delay_saves.len()
     }
 
     /// Notify that document content changed.
@@ -261,6 +310,64 @@ mod tests {
         let blur_saved = auto_save.on_window_blur(&fs);
         assert_eq!(blur_saved.len(), 1);
         assert!(!doc1.read().is_dirty);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_auto_save_defaults_off_and_unregister_on_close() {
+        assert_eq!(AutoSaveMode::default(), AutoSaveMode::Off);
+        assert_eq!(AutoSaveConfig::default().mode, AutoSaveMode::Off);
+        assert_eq!(AutoSaveMode::from_config_str("off"), AutoSaveMode::Off);
+        assert_eq!(
+            AutoSaveMode::from_config_str("afterDelay"),
+            AutoSaveMode::AfterDelay
+        );
+        assert_eq!(
+            AutoSaveMode::from_config_str("onFocusChange"),
+            AutoSaveMode::OnFocusChange
+        );
+        assert_eq!(
+            AutoSaveMode::from_config_str("onWindowChange"),
+            AutoSaveMode::OnWindowChange
+        );
+        assert_eq!(AutoSaveMode::Off.as_config_str(), "off");
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_autosave_unreg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let path = tmp_dir.join("closed.rs");
+        let fs = FileSystemService::new();
+        let doc = Arc::new(RwLock::new(TextDocument::new(
+            "original",
+            Some(path.clone()),
+            Some("rust"),
+        )));
+
+        let mut svc = AutoSaveService::new(AutoSaveConfig {
+            mode: AutoSaveMode::AfterDelay,
+            delay: Duration::from_millis(10),
+        });
+        svc.register(doc.clone());
+        assert!(svc.is_registered(&path));
+        assert_eq!(svc.registered_count(), 1);
+
+        doc.write().buffer.write().insert(8, " modified");
+        doc.write().mark_edited();
+        svc.on_document_content_changed(&path);
+        assert_eq!(svc.pending_count(), 1);
+
+        // Close/unregister before delay fires: must remove both document and pending timer
+        assert!(svc.close_document(&path));
+        assert!(!svc.is_registered(&path));
+        assert_eq!(svc.registered_count(), 0);
+        assert_eq!(svc.pending_count(), 0);
+
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(svc.tick(&fs).is_empty());
+        assert!(!path.exists());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

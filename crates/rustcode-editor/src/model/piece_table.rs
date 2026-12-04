@@ -186,6 +186,121 @@ impl Node {
         }
     }
 
+    fn pop_min(mut node: Box<Node>) -> (Option<Box<Node>>, Box<Node>) {
+        if let Some(left) = node.left.take() {
+            let (new_left, min_node) = Self::pop_min(left);
+            node.left = new_left;
+            (Some(Self::rebalance(node)), min_node)
+        } else {
+            let right = node.right.take();
+            node.update();
+            (right, node)
+        }
+    }
+
+    fn first_byte(&self, orig: &str, add: &str) -> Option<u8> {
+        let mut cur = self;
+        while let Some(left) = cur.left.as_deref() {
+            cur = left;
+        }
+        if cur.piece.length == 0 {
+            return None;
+        }
+        let bytes = match cur.piece.source {
+            PieceSource::Original => orig.as_bytes(),
+            PieceSource::Add => add.as_bytes(),
+        };
+        bytes.get(cur.piece.start).copied()
+    }
+
+    fn last_byte(&self, orig: &str, add: &str) -> Option<u8> {
+        let mut cur = self;
+        while let Some(right) = cur.right.as_deref() {
+            cur = right;
+        }
+        if cur.piece.length == 0 {
+            return None;
+        }
+        let bytes = match cur.piece.source {
+            PieceSource::Original => orig.as_bytes(),
+            PieceSource::Add => add.as_bytes(),
+        };
+        bytes.get(cur.piece.start + cur.piece.length - 1).copied()
+    }
+
+    fn pop_rightmost_byte(
+        node: Option<Box<Node>>,
+        orig: &str,
+        add: &str,
+    ) -> (Option<Box<Node>>, Option<u8>) {
+        let Some(mut cur) = node else {
+            return (None, None);
+        };
+        if let Some(right) = cur.right.take() {
+            let (new_right, popped) = Self::pop_rightmost_byte(Some(right), orig, add);
+            cur.right = new_right;
+            (Some(Self::rebalance(cur)), popped)
+        } else {
+            if cur.piece.length == 0 {
+                let left = cur.left.take();
+                return (left, None);
+            }
+            let bytes = match cur.piece.source {
+                PieceSource::Original => orig.as_bytes(),
+                PieceSource::Add => add.as_bytes(),
+            };
+            let b = bytes[cur.piece.start + cur.piece.length - 1];
+            if cur.piece.length == 1 {
+                let (rest, _) = Self::pop_max(cur);
+                (rest, Some(b))
+            } else {
+                cur.piece.length -= 1;
+                if b == b'\n' {
+                    cur.piece.line_feeds = cur.piece.line_feeds.saturating_sub(1);
+                }
+                cur.update();
+                (Some(cur), Some(b))
+            }
+        }
+    }
+
+    fn pop_leftmost_byte(
+        node: Option<Box<Node>>,
+        orig: &str,
+        add: &str,
+    ) -> (Option<Box<Node>>, Option<u8>) {
+        let Some(mut cur) = node else {
+            return (None, None);
+        };
+        if let Some(left) = cur.left.take() {
+            let (new_left, popped) = Self::pop_leftmost_byte(Some(left), orig, add);
+            cur.left = new_left;
+            (Some(Self::rebalance(cur)), popped)
+        } else {
+            if cur.piece.length == 0 {
+                let right = cur.right.take();
+                return (right, None);
+            }
+            let bytes = match cur.piece.source {
+                PieceSource::Original => orig.as_bytes(),
+                PieceSource::Add => add.as_bytes(),
+            };
+            let b = bytes[cur.piece.start];
+            if cur.piece.length == 1 {
+                let (rest, _) = Self::pop_min(cur);
+                (rest, Some(b))
+            } else {
+                cur.piece.start += 1;
+                cur.piece.length -= 1;
+                if b == b'\n' {
+                    cur.piece.line_feeds = cur.piece.line_feeds.saturating_sub(1);
+                }
+                cur.update();
+                (Some(cur), Some(b))
+            }
+        }
+    }
+
     fn concat_avl(left: Option<Box<Node>>, right: Option<Box<Node>>) -> Option<Box<Node>> {
         match (left, right) {
             (None, r) => r,
@@ -504,27 +619,105 @@ impl PieceTable {
         offset
     }
 
-    /// Insert text at a specific byte offset in O(log n) amortized time.
-    pub fn insert(&mut self, offset: usize, text: &str) {
+    /// Align a start offset so it lies on a UTF-8 char boundary and never splits a `\r\n` pair.
+    /// If `offset` points directly to `\n` immediately preceded by `\r`, snaps back to `\r`.
+    pub fn align_crlf_start(&self, offset: usize) -> usize {
+        let aligned = self.floor_char_boundary(offset.min(self.len()));
+        if aligned > 0
+            && aligned < self.len()
+            && self.get_byte(aligned - 1) == Some(b'\r')
+            && self.get_byte(aligned) == Some(b'\n')
+        {
+            aligned - 1
+        } else {
+            aligned
+        }
+    }
+
+    /// Align an end offset so it lies on a UTF-8 char boundary and never splits a `\r\n` pair.
+    /// If `offset` points directly to `\n` immediately preceded by `\r`, expands past `\n`.
+    pub fn align_crlf_end(&self, offset: usize) -> usize {
+        let total = self.len();
+        let aligned = self.floor_char_boundary(offset.min(total));
+        if aligned > 0
+            && aligned < total
+            && self.get_byte(aligned - 1) == Some(b'\r')
+            && self.get_byte(aligned) == Some(b'\n')
+        {
+            aligned + 1
+        } else {
+            aligned
+        }
+    }
+
+    /// Returns `true` if any two adjacent pieces in the tree split a `\r\n` sequence
+    /// (i.e. one piece ends with `\r` and the next piece begins with `\n`).
+    pub fn has_split_crlf(&self) -> bool {
+        let mut prev_ended_cr = false;
+        let mut found_split = false;
+        self.visit_pieces_in_range(0, self.len(), |_doc_off, slice| {
+            if slice.is_empty() {
+                return true;
+            }
+            if prev_ended_cr && slice.as_bytes()[0] == b'\n' {
+                found_split = true;
+                return false;
+            }
+            prev_ended_cr = slice.as_bytes()[slice.len() - 1] == b'\r';
+            true
+        });
+        found_split
+    }
+
+    /// Insert text at a specific byte offset in O(log n) amortized time with CRLF split protection.
+    /// Returns the actual byte offset at which `text` was inserted (aligned to UTF-8 and `\r\n`).
+    pub fn insert_aligned(&mut self, offset: usize, text: &str) -> usize {
+        let total_len = self.len();
+        let target_offset = self.align_crlf_start(std::cmp::min(offset, total_len));
         if text.is_empty() {
-            return;
+            return target_offset;
         }
 
-        let total_len = self.len();
-        let target_offset = self.floor_char_boundary(std::cmp::min(offset, total_len));
+        let root = self.root.take();
+        let (mut left, mut right) = self.split_by_offset(root, target_offset);
+
+        // Keep `\r\n` atomic across piece boundaries when inserting `\n`-prefixed text
+        // after a `\r`-suffixed piece or `\r`-suffixed text before a `\n`-prefixed piece.
+        let stitch_left_cr = text.as_bytes()[0] == b'\n'
+            && left
+                .as_deref()
+                .and_then(|n| n.last_byte(&self.original, &self.add_buffer))
+                == Some(b'\r');
+        let stitch_right_lf = text.as_bytes()[text.len() - 1] == b'\r'
+            && right
+                .as_deref()
+                .and_then(|n| n.first_byte(&self.original, &self.add_buffer))
+                == Some(b'\n');
 
         let add_start = self.add_buffer.len();
         let before_lf_len = self.add_lf_offsets.len();
-        collect_lf_byte_offsets(text, add_start, &mut self.add_lf_offsets);
+
+        if stitch_left_cr {
+            let (new_left, _) = Node::pop_rightmost_byte(left, &self.original, &self.add_buffer);
+            left = new_left;
+            self.add_buffer.push('\r');
+        }
+        collect_lf_byte_offsets(text, self.add_buffer.len(), &mut self.add_lf_offsets);
         self.add_buffer.push_str(text);
-        let add_len = text.len();
+        if stitch_right_lf {
+            let (new_right, _) = Node::pop_leftmost_byte(right, &self.original, &self.add_buffer);
+            right = new_right;
+            self.add_lf_offsets.push(self.add_buffer.len());
+            self.add_buffer.push('\n');
+        }
+
+        let add_len = self.add_buffer.len() - add_start;
         let add_lf = self.add_lf_offsets.len() - before_lf_len;
 
-        let root = self.root.take();
-        let (mut left, right) = self.split_by_offset(root, target_offset);
-        let coalesced = left
-            .as_mut()
-            .is_some_and(|l| Node::try_append_rightmost_add(l, add_start, add_len, add_lf));
+        let coalesced = !stitch_left_cr
+            && left
+                .as_mut()
+                .is_some_and(|l| Node::try_append_rightmost_add(l, add_start, add_len, add_lf));
         if !coalesced {
             let mid = Box::new(Node::new(Piece::new(
                 PieceSource::Add,
@@ -535,26 +728,431 @@ impl PieceTable {
             left = Some(Node::join_avl(left, mid, None));
         }
         self.root = Node::concat_avl(left, right);
+        target_offset
+    }
+
+    /// Insert text at a specific byte offset in O(log n) amortized time with CRLF split protection.
+    pub fn insert(&mut self, offset: usize, text: &str) {
+        let _ = self.insert_aligned(offset, text);
+    }
+
+    /// Delete `length` bytes starting from `offset` in O(log n + length) time with CRLF split protection.
+    /// Returns `(actual_start_offset, deleted_text)`.
+    pub fn delete_aligned(&mut self, offset: usize, length: usize) -> (usize, String) {
+        let total = self.len();
+        if length == 0 || offset >= total {
+            return (offset.min(total), String::new());
+        }
+
+        let start = self.align_crlf_start(offset);
+        let del_end = self.align_crlf_end(std::cmp::min(offset.saturating_add(length), total));
+        if start >= del_end {
+            return (start, String::new());
+        }
+        let deleted_text = self.get_range(start, del_end);
+
+        let root = self.root.take();
+        let (mut left, mid_and_right) = self.split_by_offset(root, start);
+        let (_, mut right) = self.split_by_offset(mid_and_right, del_end - start);
+
+        // If deleting the middle brought a trailing `\r` on `left` adjacent to a leading `\n`
+        // on `right`, stitch them into a single atomic `\r\n` piece.
+        let needs_crlf_stitch = left
+            .as_deref()
+            .and_then(|n| n.last_byte(&self.original, &self.add_buffer))
+            == Some(b'\r')
+            && right
+                .as_deref()
+                .and_then(|n| n.first_byte(&self.original, &self.add_buffer))
+                == Some(b'\n');
+        if needs_crlf_stitch {
+            let (new_left, _) = Node::pop_rightmost_byte(left, &self.original, &self.add_buffer);
+            let (new_right, _) = Node::pop_leftmost_byte(right, &self.original, &self.add_buffer);
+            left = new_left;
+            right = new_right;
+            let add_start = self.add_buffer.len();
+            self.add_buffer.push_str("\r\n");
+            self.add_lf_offsets.push(add_start + 1);
+            let mid = Box::new(Node::new(Piece::new(PieceSource::Add, add_start, 2, 1)));
+            left = Some(Node::join_avl(left, mid, None));
+        }
+
+        self.root = Node::concat_avl(left, right);
+        (start, deleted_text)
     }
 
     /// Delete `length` bytes starting from `offset` in O(log n + length) time. Returns the deleted text.
     pub fn delete(&mut self, offset: usize, length: usize) -> String {
-        if length == 0 || offset >= self.len() {
-            return String::new();
+        self.delete_aligned(offset, length).1
+    }
+
+    /// Visit raw UTF-8 piece slices intersecting `[start, end)` in document order with zero heap allocation.
+    /// Callback receives `(doc_offset, slice)` and returns `true` to continue or `false` to stop early.
+    pub fn visit_pieces_in_range<F>(&self, start: usize, end: usize, mut f: F)
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
+        let total = self.len();
+        let start = start.min(total);
+        let end = end.min(total);
+        if start >= end {
+            return;
+        }
+        let _ = self.visit_pieces_recursive(&self.root, 0, start, end, &mut f);
+    }
+
+    /// Visit raw byte slices intersecting `[start, end)` in document order with zero heap allocation.
+    /// Safe for arbitrary byte offsets even if `start` or `end` lands inside a multi-byte UTF-8 sequence.
+    pub fn visit_piece_bytes_in_range<F>(&self, start: usize, end: usize, mut f: F)
+    where
+        F: FnMut(usize, &[u8]) -> bool,
+    {
+        let total = self.len();
+        let start = start.min(total);
+        let end = end.min(total);
+        if start >= end {
+            return;
+        }
+        let _ = self.visit_piece_bytes_recursive(&self.root, 0, start, end, &mut f);
+    }
+
+    fn visit_piece_bytes_recursive<F>(
+        &self,
+        node: &Option<Box<Node>>,
+        node_start: usize,
+        req_start: usize,
+        req_end: usize,
+        f: &mut F,
+    ) -> bool
+    where
+        F: FnMut(usize, &[u8]) -> bool,
+    {
+        let Some(n) = node else {
+            return true;
+        };
+        if node_start >= req_end || node_start + n.subtree_length <= req_start {
+            return true;
+        }
+        let left_len = Node::subtree_length(&n.left);
+        let mid_start = node_start + left_len;
+        let mid_end = mid_start + n.piece.length;
+
+        if req_start < mid_start
+            && !self.visit_piece_bytes_recursive(&n.left, node_start, req_start, req_end, f)
+        {
+            return false;
+        }
+        if mid_end > req_start && mid_start < req_end {
+            let seg_start = req_start.max(mid_start) - mid_start;
+            let seg_end = req_end.min(mid_end) - mid_start;
+            let bytes = match n.piece.source {
+                PieceSource::Original => {
+                    &self.original.as_bytes()[n.piece.start + seg_start..n.piece.start + seg_end]
+                }
+                PieceSource::Add => {
+                    &self.add_buffer.as_bytes()[n.piece.start + seg_start..n.piece.start + seg_end]
+                }
+            };
+            if !f(mid_start + seg_start, bytes) {
+                return false;
+            }
+        }
+        !(req_end > mid_end
+            && !self.visit_piece_bytes_recursive(&n.right, mid_end, req_start, req_end, f))
+    }
+
+    fn visit_pieces_recursive<F>(
+        &self,
+        node: &Option<Box<Node>>,
+        node_start: usize,
+        req_start: usize,
+        req_end: usize,
+        f: &mut F,
+    ) -> bool
+    where
+        F: FnMut(usize, &str) -> bool,
+    {
+        let Some(n) = node else {
+            return true;
+        };
+        if node_start >= req_end || node_start + n.subtree_length <= req_start {
+            return true;
+        }
+        let left_len = Node::subtree_length(&n.left);
+        let mid_start = node_start + left_len;
+        let mid_end = mid_start + n.piece.length;
+
+        if req_start < mid_start
+            && !self.visit_pieces_recursive(&n.left, node_start, req_start, req_end, f)
+        {
+            return false;
+        }
+        if mid_end > req_start && mid_start < req_end {
+            let seg_start = req_start.max(mid_start) - mid_start;
+            let seg_end = req_end.min(mid_end) - mid_start;
+            let buf: &str = match n.piece.source {
+                PieceSource::Original => &self.original,
+                PieceSource::Add => &self.add_buffer,
+            };
+            let mut s = (n.piece.start + seg_start).min(buf.len());
+            let mut e = (n.piece.start + seg_end).min(buf.len());
+            while s > n.piece.start && !buf.is_char_boundary(s) {
+                s -= 1;
+            }
+            while e > s && !buf.is_char_boundary(e) {
+                e -= 1;
+            }
+            if e > s && !f(mid_start + (s - n.piece.start), &buf[s..e]) {
+                return false;
+            }
+        }
+        !(req_end > mid_end
+            && !self.visit_pieces_recursive(&n.right, mid_end, req_start, req_end, f))
+    }
+
+    /// Append text in `[start, end)` into an existing `String` buffer without allocating a new `String`.
+    pub fn copy_range_into(&self, start: usize, end: usize, out: &mut String) {
+        let total = self.len();
+        let start = start.min(total);
+        let end = end.min(total);
+        if start >= end {
+            return;
+        }
+        out.reserve(end - start);
+        self.collect_range_recursive(&self.root, 0, start, end, out);
+    }
+
+    /// Find the first document byte offset of `needle` within `[start, end)` without materializing the buffer.
+    pub fn find_bytes_in_range(&self, start: usize, end: usize, needle: &[u8]) -> Option<usize> {
+        let total = self.len();
+        let start = start.min(total);
+        let end = end.min(total);
+        if needle.is_empty() {
+            return Some(start);
+        }
+        if start >= end || end - start < needle.len() {
+            return None;
         }
 
-        let offset = self.floor_char_boundary(offset);
-        let del_end = self.floor_char_boundary(std::cmp::min(offset + length, self.len()));
-        if offset >= del_end {
-            return String::new();
-        }
-        let deleted_text = self.get_range(offset, del_end);
+        let nlen = needle.len();
+        let first_byte = needle[0];
+        let overlap_cap = nlen - 1;
+        let mut tail: Vec<u8> = Vec::with_capacity(overlap_cap);
+        let mut bridge: Vec<u8> = Vec::with_capacity(overlap_cap * 2);
+        let mut found: Option<usize> = None;
 
-        let root = self.root.take();
-        let (left, mid_and_right) = self.split_by_offset(root, offset);
-        let (_, right) = self.split_by_offset(mid_and_right, del_end - offset);
-        self.root = Node::concat_avl(left, right);
-        deleted_text
+        self.visit_piece_bytes_in_range(start, end, |doc_off, bytes| {
+            if bytes.is_empty() {
+                return true;
+            }
+
+            // 1. Check matches spanning the piece boundary via small `tail + prefix` bridge.
+            if !tail.is_empty() && overlap_cap > 0 {
+                let take = bytes.len().min(overlap_cap);
+                bridge.clear();
+                bridge.extend_from_slice(&tail);
+                bridge.extend_from_slice(&bytes[..take]);
+                if bridge.len() >= nlen {
+                    if let Some(rel) = find_subslice(&bridge, needle, first_byte) {
+                        if rel < tail.len() {
+                            found = Some(doc_off - tail.len() + rel);
+                            return false;
+                        }
+                    }
+                }
+            }
+
+            // 2. Check matches wholly inside the current piece slice (zero copy).
+            if bytes.len() >= nlen {
+                if let Some(rel) = find_subslice(bytes, needle, first_byte) {
+                    found = Some(doc_off + rel);
+                    return false;
+                }
+            }
+
+            // 3. Update rolling tail of at most `nlen - 1` bytes.
+            if overlap_cap > 0 {
+                if bytes.len() >= overlap_cap {
+                    tail.clear();
+                    tail.extend_from_slice(&bytes[bytes.len() - overlap_cap..]);
+                } else {
+                    let combined = tail.len() + bytes.len();
+                    if combined > overlap_cap {
+                        let drop_n = combined - overlap_cap;
+                        tail.drain(..drop_n);
+                    }
+                    tail.extend_from_slice(bytes);
+                }
+            }
+            true
+        });
+
+        found
+    }
+
+    /// Returns `true` if `needle` appears anywhere in the buffer (streaming, zero full-buffer copy).
+    pub fn contains_bytes(&self, needle: &[u8]) -> bool {
+        self.find_bytes_in_range(0, self.len(), needle).is_some()
+    }
+
+    /// Find the first document byte offset of `needle` in `[start, end)` without materializing the buffer.
+    pub fn find_in_range(&self, start: usize, end: usize, needle: &str) -> Option<usize> {
+        self.find_bytes_in_range(start, end, needle.as_bytes())
+    }
+
+    /// Returns the byte length of line `line_index` excluding trailing `\r\n` or `\n`, in O(log n) with zero allocation.
+    pub fn line_len_bytes(&self, line_index: usize) -> Option<usize> {
+        let (start, mut end) = self.get_line_offsets(line_index)?;
+        if end > start && self.get_byte(end - 1) == Some(b'\n') {
+            end -= 1;
+            if end > start && self.get_byte(end - 1) == Some(b'\r') {
+                end -= 1;
+            }
+        }
+        Some(end.saturating_sub(start))
+    }
+
+    /// Returns `true` if line `line_index` starts with `prefix` without allocating the full line.
+    pub fn line_starts_with(&self, line_index: usize, prefix: &str) -> bool {
+        if prefix.is_empty() {
+            return line_index < self.line_count();
+        }
+        let Some((start, end)) = self.get_line_offsets(line_index) else {
+            return false;
+        };
+        let mut content_end = end;
+        if content_end > start && self.get_byte(content_end - 1) == Some(b'\n') {
+            content_end -= 1;
+            if content_end > start && self.get_byte(content_end - 1) == Some(b'\r') {
+                content_end -= 1;
+            }
+        }
+        let target = prefix.as_bytes();
+        if content_end.saturating_sub(start) < target.len() {
+            return false;
+        }
+        let mut matched = 0usize;
+        let mut ok = true;
+        self.visit_piece_bytes_in_range(start, start + target.len(), |_off, sb| {
+            let take = sb.len().min(target.len() - matched);
+            if sb[..take] != target[matched..matched + take] {
+                ok = false;
+                return false;
+            }
+            matched += take;
+            matched < target.len()
+        });
+        ok && matched == target.len()
+    }
+
+    /// Count `(crlf_count, lf_only_count)` across the entire buffer in a single zero-copy pass.
+    pub fn detect_eol_counts(&self) -> (usize, usize) {
+        let mut crlf = 0usize;
+        let mut lf_only = 0usize;
+        let mut prev_cr = false;
+        self.visit_piece_bytes_in_range(0, self.len(), |_off, bytes| {
+            for &b in bytes {
+                if b == b'\n' {
+                    if prev_cr {
+                        crlf += 1;
+                    } else {
+                        lf_only += 1;
+                    }
+                    prev_cr = false;
+                } else {
+                    prev_cr = b == b'\r';
+                }
+            }
+            true
+        });
+        (crlf, lf_only)
+    }
+
+    /// Convert all line endings in the buffer to CRLF (`to_crlf == true`) or LF (`to_crlf == false`).
+    /// Returns `true` if any line ending in the buffer was modified.
+    pub fn replace_all_eol(&mut self, to_crlf: bool) -> bool {
+        let (crlf_count, lf_only_count) = self.detect_eol_counts();
+        if to_crlf {
+            if lf_only_count == 0 {
+                return false;
+            }
+        } else if crlf_count == 0 {
+            return false;
+        }
+
+        let expected_len = if to_crlf {
+            self.len() + lf_only_count
+        } else {
+            self.len().saturating_sub(crlf_count)
+        };
+        let mut rebuilt = String::with_capacity(expected_len);
+        let mut orig_lf_offsets = Vec::with_capacity(crlf_count + lf_only_count);
+        let mut pending_cr = false;
+
+        self.visit_pieces_in_range(0, self.len(), |_off, slice| {
+            let bytes = slice.as_bytes();
+            let mut seg_start = 0usize;
+            for (i, &b) in bytes.iter().enumerate() {
+                if pending_cr {
+                    if b == b'\n' {
+                        // We had a pending `\r` right before this `\n` (which was at i == 0).
+                        if to_crlf {
+                            rebuilt.push('\r');
+                        }
+                        orig_lf_offsets.push(rebuilt.len());
+                        rebuilt.push('\n');
+                        seg_start = i + 1;
+                        pending_cr = false;
+                        continue;
+                    } else {
+                        rebuilt.push('\r');
+                        pending_cr = false;
+                    }
+                }
+                if b == b'\r' {
+                    if i > seg_start {
+                        rebuilt.push_str(&slice[seg_start..i]);
+                    }
+                    pending_cr = true;
+                    seg_start = i + 1;
+                } else if b == b'\n' {
+                    if i > seg_start {
+                        rebuilt.push_str(&slice[seg_start..i]);
+                    }
+                    if to_crlf {
+                        rebuilt.push('\r');
+                    }
+                    orig_lf_offsets.push(rebuilt.len());
+                    rebuilt.push('\n');
+                    seg_start = i + 1;
+                }
+            }
+            if seg_start < slice.len() {
+                rebuilt.push_str(&slice[seg_start..]);
+            }
+            true
+        });
+        if pending_cr {
+            rebuilt.push('\r');
+        }
+
+        let len = rebuilt.len();
+        let lf = orig_lf_offsets.len();
+        self.original = rebuilt;
+        self.add_buffer.clear();
+        self.orig_lf_offsets = orig_lf_offsets;
+        self.add_lf_offsets.clear();
+        self.root = if len > 0 {
+            Some(Box::new(Node::new(Piece::new(
+                PieceSource::Original,
+                0,
+                len,
+                lf,
+            ))))
+        } else {
+            None
+        };
+        true
     }
 
     /// Extract text in range [start_offset, end_offset) in O(log n + output_len).
@@ -769,6 +1367,25 @@ impl PieceTable {
             None => self.len(),
         }
     }
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8], first: u8) -> Option<usize> {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let last_start = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= last_start {
+        if haystack[i] == first && haystack[i..i + nlen] == *needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
 }
 
 impl fmt::Display for PieceTable {
@@ -1207,5 +1824,90 @@ mod tests {
             "O(log n) edit + line lookup took {:?} (expected < 50ms)",
             elapsed
         );
+    }
+
+    #[test]
+    fn test_piece_table_crlf_split_protection_and_stitching() {
+        let mut table = PieceTable::from_str("hello\r\nworld\r\n");
+        assert!(!table.has_split_crlf());
+        assert_eq!(table.detect_eol_counts(), (2, 0));
+
+        // 1. Inserting right between '\r' (index 5) and '\n' (index 6) aligns outside CRLF
+        let aligned = table.insert_aligned(6, "!");
+        assert_eq!(aligned, 5);
+        assert_eq!(table.to_string(), "hello!\r\nworld\r\n");
+        assert!(!table.has_split_crlf());
+        assert_eq!(table.line_count(), 3);
+        assert_eq!(table.get_line_content(0).as_deref(), Some("hello!"));
+
+        // 2. Deleting only '\r' or only '\n' of a CRLF deletes the entire CRLF pair
+        let (del_off, deleted) = table.delete_aligned(6, 1); // '\r'
+        assert_eq!(del_off, 6);
+        assert_eq!(deleted, "\r\n");
+        assert_eq!(table.to_string(), "hello!world\r\n");
+        assert!(!table.has_split_crlf());
+
+        let (del_off2, deleted2) = table.delete_aligned(12, 1); // '\n' of final "\r\n"
+        assert_eq!(del_off2, 11);
+        assert_eq!(deleted2, "\r\n");
+        assert_eq!(table.to_string(), "hello!world");
+        assert!(!table.has_split_crlf());
+
+        // 3. Cross-piece CRLF stitching: insert '\r' then '\n' separately
+        let mut stitched = PieceTable::from_str("ab");
+        stitched.insert(1, "\r");
+        stitched.insert(2, "\n");
+        assert_eq!(stitched.to_string(), "a\r\nb");
+        assert!(!stitched.has_split_crlf());
+        assert_eq!(stitched.detect_eol_counts(), (1, 0));
+        assert_eq!(stitched.line_count(), 2);
+        assert_eq!(stitched.get_line_content(0).as_deref(), Some("a"));
+        assert_eq!(stitched.get_line_content(1).as_deref(), Some("b"));
+
+        // 4. Deleting text between '\r' and '\n' stitches the adjacent pieces
+        let mut mid_del = PieceTable::from_str("x\rMIDDLE\ny");
+        mid_del.delete(2, 6);
+        assert_eq!(mid_del.to_string(), "x\r\ny");
+        assert!(!mid_del.has_split_crlf());
+        assert_eq!(mid_del.detect_eol_counts(), (1, 0));
+        assert_eq!(mid_del.get_line_content(0).as_deref(), Some("x"));
+        assert_eq!(mid_del.get_line_content(1).as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn test_piece_table_zero_copy_scanners_and_eol_conversion() {
+        let mut table = PieceTable::from_str("alpha 🦀\n<<<");
+        table.insert(table.len(), "<<<< HEAD\nbeta\r\ngamma\n");
+        assert_eq!(table.line_count(), 5);
+        assert_eq!(table.detect_eol_counts(), (1, 3));
+
+        // line_starts_with on multi-byte emoji line where start + prefix.len() splits '🦀' must not panic
+        assert!(!table.line_starts_with(0, "<<<<<<<"));
+        assert!(table.line_starts_with(0, "alpha 🦀"));
+        // Spans Original ("<<<") and Add ("<<<< HEAD") pieces
+        assert!(table.line_starts_with(1, "<<<<<<<"));
+        assert_eq!(table.line_len_bytes(0), Some("alpha 🦀".len()));
+        assert_eq!(table.line_len_bytes(2), Some(4));
+
+        // find_bytes_in_range / find_in_range across piece boundary
+        let hit = table.find_in_range(0, table.len(), "<<<<<<< HEAD");
+        assert_eq!(hit, Some("alpha 🦀\n".len()));
+        assert!(table.contains_bytes(b"<<<<<<<"));
+        assert!(!table.contains_bytes(b">>>>>>>"));
+
+        // copy_range_into
+        let mut scratch = String::new();
+        table.copy_range_into(0, "alpha 🦀".len(), &mut scratch);
+        assert_eq!(scratch, "alpha 🦀");
+
+        // replace_all_eol LF <-> CRLF
+        assert!(table.replace_all_eol(true));
+        assert!(!table.has_split_crlf());
+        assert_eq!(table.detect_eol_counts(), (4, 0));
+        assert!(!table.replace_all_eol(true));
+        assert!(table.replace_all_eol(false));
+        assert_eq!(table.detect_eol_counts(), (0, 4));
+        assert_eq!(table.get_line_content(0).as_deref(), Some("alpha 🦀"));
+        assert_eq!(table.get_line_content(1).as_deref(), Some("<<<<<<< HEAD"));
     }
 }

@@ -51,7 +51,7 @@ fn enclosing_brackets(text: &str, start: usize, end: usize) -> Option<(usize, us
 
 impl EditorView {
     /// Line ranges touched by the selections, sorted, with adjacent ranges merged.
-    fn selected_line_blocks(&self) -> Vec<(usize, usize)> {
+    pub(super) fn selected_line_blocks(&self) -> Vec<(usize, usize)> {
         let mut blocks: Vec<(usize, usize)> = self
             .cursor_state
             .selections
@@ -87,17 +87,22 @@ impl EditorView {
             self.selection_history.remove(0);
         }
         self.selection_history.push(selections);
+        self.selection_redo_history.clear();
     }
 
-    /// `editor.action.deleteLines` (Ctrl+Shift+K).
+    /// `editor.action.deleteLines` (Ctrl+Shift+K) — truly multi-cursor.
     pub fn delete_lines(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        let column = self.primary_position().column;
+        self.undo_stack.push_undo_stop();
+        let orig_sels = self.cursor_state.selections.clone();
         let blocks = self.selected_line_blocks();
-        let Some(&(target_line, _)) = blocks.first() else {
+        if blocks.is_empty() {
             return false;
-        };
+        }
         let edits: Vec<(usize, usize, String)> = {
             let buf = self.buffer.read();
             blocks
@@ -122,21 +127,43 @@ impl EditorView {
         if !self.apply_offset_edits(edits) {
             return false;
         }
-        let position = {
+        let new_sels: Vec<Selection> = {
             let buf = self.buffer.read();
-            let line = target_line.min(buf.line_count().saturating_sub(1));
-            let content = buf.get_line_content(line).unwrap_or_default();
-            Position::new(line, clamp_utf16_col(&content, column))
+            let max_line = buf.line_count().saturating_sub(1);
+            orig_sels
+                .iter()
+                .map(|sel| {
+                    let line = sel.start().line;
+                    let col = sel.active.column;
+                    let mut deleted_above = 0usize;
+                    let mut block_start = line;
+                    for &(b_first, b_last) in &blocks {
+                        if b_last < line {
+                            deleted_above += b_last - b_first + 1;
+                        } else if b_first <= line && line <= b_last {
+                            block_start = b_first;
+                            break;
+                        }
+                    }
+                    let target_line = block_start.saturating_sub(deleted_above).min(max_line);
+                    let content = buf.get_line_content(target_line).unwrap_or_default();
+                    Selection::cursor(Position::new(target_line, clamp_utf16_col(&content, col)))
+                })
+                .collect()
         };
-        self.cursor_state.clear_secondary_cursors();
-        self.cursor_state.set_primary(position);
+        self.cursor_state.selections = new_sels;
+        self.cursor_state.normalize_and_merge();
         true
     }
 
     /// `editor.action.indentLines`: indent every selected line by one unit.
     pub fn indent_lines(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
         let selections = self.cursor_state.selections.clone();
         let blocks = self.selected_line_blocks();
         let unit = self.indent_unit();
@@ -164,6 +191,7 @@ impl EditorView {
             .iter()
             .map(|sel| Selection::new(shift(sel.anchor), shift(sel.active)))
             .collect();
+        self.cursor_state.normalize_and_merge();
         true
     }
 
@@ -287,10 +315,15 @@ impl EditorView {
 
     /// `cursorUndo` (Ctrl+U): return to the previous selections without touching the text.
     pub fn cursor_undo(&mut self) -> bool {
+        let current = self.cursor_state.selections.clone();
         while let Some(previous) = self.selection_history.pop() {
-            if previous == self.cursor_state.selections {
+            if previous == current {
                 continue;
             }
+            if self.selection_redo_history.len() >= MAX_SELECTION_HISTORY {
+                self.selection_redo_history.remove(0);
+            }
+            self.selection_redo_history.push(current);
             let buf = self.buffer.read();
             self.cursor_state.selections = previous
                 .iter()
@@ -301,33 +334,1518 @@ impl EditorView {
         false
     }
 
-    /// Rectangular selection between two corners (Shift+Alt+drag).
+    /// `cursorRedo`: move forward in selection history undone by `cursorUndo`.
+    pub fn cursor_redo(&mut self) -> bool {
+        let current = self.cursor_state.selections.clone();
+        while let Some(next_sels) = self.selection_redo_history.pop() {
+            if next_sels == current {
+                continue;
+            }
+            if self.selection_history.len() >= MAX_SELECTION_HISTORY {
+                self.selection_history.remove(0);
+            }
+            self.selection_history.push(current);
+            let buf = self.buffer.read();
+            self.cursor_state.selections = next_sels
+                .iter()
+                .map(|sel| clamp_selection_to_buffer(&buf, sel))
+                .collect();
+            return true;
+        }
+        false
+    }
+
+    /// Rectangular selection between two corners (Shift+Alt+drag), aligned by visual display columns.
     pub fn select_column(&mut self, anchor: Position, target: Position) {
+        let (anchor_vis, target_vis) = {
+            let buf = self.buffer.read();
+            let a_line = buf.get_line_content(anchor.line).unwrap_or_default();
+            let t_line = buf.get_line_content(target.line).unwrap_or_default();
+            (
+                utf16_col_to_display_col(&a_line, anchor.column),
+                utf16_col_to_display_col(&t_line, target.column),
+            )
+        };
+        self.select_column_visual(anchor.line, anchor_vis, target.line, target_vis);
+    }
+
+    /// Rectangular/box selection using visual display columns (`Ctrl+Shift+Alt+Arrows` & Shift+Alt+drag).
+    pub fn select_column_visual(
+        &mut self,
+        anchor_line: usize,
+        anchor_vis_col: usize,
+        focus_line: usize,
+        focus_vis_col: usize,
+    ) {
         let selections: Vec<Selection> = {
             let buf = self.buffer.read();
-            let first = anchor.line.min(target.line);
-            let last = anchor
-                .line
-                .max(target.line)
-                .min(buf.line_count().saturating_sub(1));
+            let max_line = buf.line_count().saturating_sub(1);
+            let a_line = anchor_line.min(max_line);
+            let f_line = focus_line.min(max_line);
+            let first = a_line.min(f_line);
+            let last = a_line.max(f_line);
             let mut selections: Vec<Selection> = (first..=last)
                 .map(|line| {
                     let content = buf.get_line_content(line).unwrap_or_default();
-                    Selection::new(
-                        Position::new(line, clamp_utf16_col(&content, anchor.column)),
-                        Position::new(line, clamp_utf16_col(&content, target.column)),
-                    )
+                    let a_col = display_col_to_utf16_col(&content, anchor_vis_col);
+                    let f_col = display_col_to_utf16_col(&content, focus_vis_col);
+                    Selection::new(Position::new(line, a_col), Position::new(line, f_col))
                 })
                 .collect();
-            // The row under the pointer is the primary cursor.
-            if target.line >= anchor.line {
+            // The focus row stays the primary cursor (selections[0]).
+            if f_line >= a_line {
                 selections.reverse();
             }
             selections
         };
         if !selections.is_empty() {
+            self.column_select_anchor = Some((anchor_line, anchor_vis_col));
+            self.column_select_focus = Some((focus_line, focus_vis_col));
             self.cursor_state.selections = selections;
         }
+    }
+
+    /// Incremental visual-column box selection step (`Ctrl+Shift+Alt+Arrows` / PageUp / PageDown).
+    pub fn column_select_move(&mut self, delta_line: isize, delta_vis_col: isize) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+
+        let (anchor, focus) = {
+            let buf = self.buffer.read();
+            let max_line = buf.line_count().saturating_sub(1);
+            let (a_line, a_col) = self.column_select_anchor.unwrap_or_else(|| {
+                let p = self.cursor_state.primary().anchor;
+                let lc = buf.get_line_content(p.line).unwrap_or_default();
+                (p.line, utf16_col_to_display_col(&lc, p.column))
+            });
+            let (f_line, f_col) = self.column_select_focus.unwrap_or_else(|| {
+                let p = self.cursor_state.primary().active;
+                let lc = buf.get_line_content(p.line).unwrap_or_default();
+                (p.line, utf16_col_to_display_col(&lc, p.column))
+            });
+            let next_line = (f_line as isize + delta_line)
+                .clamp(0, max_line as isize) as usize;
+            let next_col = (f_col as isize + delta_vis_col).max(0) as usize;
+            ((a_line.min(max_line), a_col), (next_line, next_col))
+        };
+        self.select_column_visual(anchor.0, anchor.1, focus.0, focus.1);
+        self.ensure_line_visible(focus.0);
+    }
+
+    pub fn column_select_up(&mut self) {
+        self.column_select_move(-1, 0);
+    }
+
+    pub fn column_select_down(&mut self) {
+        self.column_select_move(1, 0);
+    }
+
+    pub fn column_select_left(&mut self) {
+        self.column_select_move(0, -1);
+    }
+
+    pub fn column_select_right(&mut self) {
+        self.column_select_move(0, 1);
+    }
+
+    pub fn column_select_page_up(&mut self) {
+        let step = self.viewport_page_lines() as isize;
+        self.column_select_move(-step, 0);
+    }
+
+    pub fn column_select_page_down(&mut self) {
+        let step = self.viewport_page_lines() as isize;
+        self.column_select_move(step, 0);
+    }
+
+    // --- Word & CamelCase/Subword Classification, Navigation & Deletion ---
+
+    pub(super) fn classify_word_char(&self, c: char) -> u8 {
+        if c.is_whitespace() {
+            0 // whitespace
+        } else if self.word_separators.contains(c) {
+            1 // separator / punctuation
+        } else {
+            2 // word
+        }
+    }
+
+    fn prev_word_position_in_buf(&self, buf: &PieceTable, pos: Position) -> Position {
+        let Some(line) = buf.get_line_content(pos.line) else {
+            return pos;
+        };
+        let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        if byte_col == 0 {
+            if pos.line > 0 {
+                let prev_line = pos.line - 1;
+                let prev_len = buf
+                    .get_line_content(prev_line)
+                    .map_or(0, |l| l.chars().map(char::len_utf16).sum());
+                return Position::new(prev_line, prev_len);
+            }
+            return pos;
+        }
+        let chars: Vec<(usize, char)> = line[..byte_col].char_indices().collect();
+        let mut idx = chars.len();
+        // Skip trailing whitespace
+        while idx > 0 && self.classify_word_char(chars[idx - 1].1) == 0 {
+            idx -= 1;
+        }
+        if idx == 0 {
+            return Position::new(pos.line, 0);
+        }
+        let target_class = self.classify_word_char(chars[idx - 1].1);
+        while idx > 0 && self.classify_word_char(chars[idx - 1].1) == target_class {
+            idx -= 1;
+        }
+        let target_byte = chars.get(idx).map_or(0, |&(b, _)| b);
+        Position::new(pos.line, byte_offset_to_utf16_col(&line, target_byte))
+    }
+
+    fn next_word_position_in_buf(&self, buf: &PieceTable, pos: Position) -> Position {
+        let Some(line) = buf.get_line_content(pos.line) else {
+            return pos;
+        };
+        let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        if byte_col >= line.len() {
+            if pos.line + 1 < buf.line_count() {
+                return Position::new(pos.line + 1, 0);
+            }
+            return pos;
+        }
+        let chars: Vec<(usize, char)> = line[byte_col..]
+            .char_indices()
+            .map(|(i, c)| (byte_col + i, c))
+            .collect();
+        let mut idx = 0usize;
+        // Skip leading whitespace
+        while idx < chars.len() && self.classify_word_char(chars[idx].1) == 0 {
+            idx += 1;
+        }
+        if idx >= chars.len() {
+            return Position::new(pos.line, byte_offset_to_utf16_col(&line, line.len()));
+        }
+        let target_class = self.classify_word_char(chars[idx].1);
+        while idx < chars.len() && self.classify_word_char(chars[idx].1) == target_class {
+            idx += 1;
+        }
+        let target_byte = chars.get(idx).map_or(line.len(), |&(b, _)| b);
+        Position::new(pos.line, byte_offset_to_utf16_col(&line, target_byte))
+    }
+
+    /// `cursorWordLeft` / `cursorWordLeftSelect` (`Ctrl+Left` / `Ctrl+Shift+Left`).
+    pub fn move_cursor_word_left(&mut self, select: bool) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let targets: Vec<Position> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .map(|sel| self.prev_word_position_in_buf(&buf, sel.active))
+                .collect()
+        };
+        for (sel, target) in self.cursor_state.selections.iter_mut().zip(targets) {
+            if select {
+                sel.active = target;
+            } else {
+                *sel = Selection::cursor(target);
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+    }
+
+    /// `cursorWordRight` / `cursorWordRightSelect` (`Ctrl+Right` / `Ctrl+Shift+Right`).
+    pub fn move_cursor_word_right(&mut self, select: bool) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let targets: Vec<Position> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .map(|sel| self.next_word_position_in_buf(&buf, sel.active))
+                .collect()
+        };
+        for (sel, target) in self.cursor_state.selections.iter_mut().zip(targets) {
+            if select {
+                sel.active = target;
+            } else {
+                *sel = Selection::cursor(target);
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+    }
+
+    /// `deleteWordLeft` (`Ctrl+Backspace`) — multi-cursor safe.
+    pub fn delete_word_left(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    if !sel.is_empty() {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let so = buf.position_to_offset(s.line, s.column);
+                        let eo = buf.position_to_offset(e.line, e.column);
+                        (idx, so.min(eo), so.max(eo), String::new(), eo != so)
+                    } else {
+                        let cur_off = buf.position_to_offset(sel.active.line, sel.active.column);
+                        let prev_pos = self.prev_word_position_in_buf(&buf, sel.active);
+                        let prev_off = buf.position_to_offset(prev_pos.line, prev_pos.column);
+                        (idx, prev_off, cur_off, String::new(), cur_off > prev_off)
+                    }
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(entries)
+    }
+
+    /// `deleteWordRight` (`Ctrl+Delete`) — multi-cursor safe.
+    pub fn delete_word_right(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    if !sel.is_empty() {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let so = buf.position_to_offset(s.line, s.column);
+                        let eo = buf.position_to_offset(e.line, e.column);
+                        (idx, so.min(eo), so.max(eo), String::new(), eo != so)
+                    } else {
+                        let cur_off = buf.position_to_offset(sel.active.line, sel.active.column);
+                        let next_pos = self.next_word_position_in_buf(&buf, sel.active);
+                        let next_off = buf.position_to_offset(next_pos.line, next_pos.column);
+                        (idx, cur_off, next_off, String::new(), next_off > cur_off)
+                    }
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(entries)
+    }
+
+    /// Compute CamelCase / snake_case subword boundary byte offsets within `line`.
+    fn subword_boundaries_in_line(&self, line: &str) -> Vec<usize> {
+        let chars: Vec<(usize, char)> = line.char_indices().collect();
+        let mut bounds = vec![0usize];
+        if chars.is_empty() {
+            return bounds;
+        }
+
+        let is_sep_or_ws = |c: char| c.is_whitespace() || self.word_separators.contains(c);
+        for i in 1..chars.len() {
+            let prev = chars[i - 1].1;
+            let cur = chars[i].1;
+            let next = chars.get(i + 1).map(|&(_, c)| c);
+
+            let prev_cls = self.classify_word_char(prev);
+            let cur_cls = self.classify_word_char(cur);
+
+            let is_boundary = if prev_cls != cur_cls {
+                true
+            } else if !is_sep_or_ws(cur) {
+                // Underscore boundaries (`snake_case`)
+                (prev == '_' && cur != '_')
+                    || (prev != '_' && cur == '_')
+                    // lower/digit -> Upper (`camelCase`, `v2Beta`)
+                    || ((prev.is_lowercase() || prev.is_numeric()) && cur.is_uppercase())
+                    // ACRONYM + Word (`XMLHttp` -> split before `H`)
+                    || (prev.is_uppercase()
+                        && cur.is_uppercase()
+                        && next.is_some_and(char::is_lowercase))
+                    // letters <-> digits (`foo123`, `123bar`)
+                    || (prev.is_alphabetic() && cur.is_numeric())
+                    || (prev.is_numeric() && cur.is_alphabetic())
+            } else {
+                false
+            };
+
+            if is_boundary {
+                bounds.push(chars[i].0);
+            }
+        }
+        bounds.push(line.len());
+        bounds.dedup();
+        bounds
+    }
+
+    fn prev_word_part_position_in_buf(&self, buf: &PieceTable, pos: Position) -> Position {
+        let Some(line) = buf.get_line_content(pos.line) else {
+            return pos;
+        };
+        let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        if byte_col == 0 {
+            if pos.line > 0 {
+                let prev_line = pos.line - 1;
+                let prev_len = buf
+                    .get_line_content(prev_line)
+                    .map_or(0, |l| l.chars().map(char::len_utf16).sum());
+                return Position::new(prev_line, prev_len);
+            }
+            return pos;
+        }
+        let bounds = self.subword_boundaries_in_line(&line);
+        // Find rightmost boundary strictly less than `byte_col`, skipping whitespace/underscore-only spans
+        let mut idx = bounds.partition_point(|&b| b < byte_col);
+        while idx > 0 {
+            idx -= 1;
+            let seg = &line[bounds[idx]..byte_col];
+            if !seg.chars().all(|c| c.is_whitespace() || c == '_') {
+                return Position::new(pos.line, byte_offset_to_utf16_col(&line, bounds[idx]));
+            }
+        }
+        Position::new(pos.line, 0)
+    }
+
+    fn next_word_part_position_in_buf(&self, buf: &PieceTable, pos: Position) -> Position {
+        let Some(line) = buf.get_line_content(pos.line) else {
+            return pos;
+        };
+        let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        if byte_col >= line.len() {
+            if pos.line + 1 < buf.line_count() {
+                return Position::new(pos.line + 1, 0);
+            }
+            return pos;
+        }
+        let bounds = self.subword_boundaries_in_line(&line);
+        let mut idx = bounds.partition_point(|&b| b <= byte_col);
+        while idx < bounds.len() {
+            let target = bounds[idx];
+            let seg = &line[byte_col..target];
+            if !seg.chars().all(|c| c.is_whitespace() || c == '_') {
+                return Position::new(pos.line, byte_offset_to_utf16_col(&line, target));
+            }
+            idx += 1;
+        }
+        Position::new(pos.line, byte_offset_to_utf16_col(&line, line.len()))
+    }
+
+    /// `cursorWordPartLeft` (CamelCase / snake_case subword left).
+    pub fn move_cursor_word_part_left(&mut self, select: bool) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let targets: Vec<Position> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .map(|sel| self.prev_word_part_position_in_buf(&buf, sel.active))
+                .collect()
+        };
+        for (sel, target) in self.cursor_state.selections.iter_mut().zip(targets) {
+            if select {
+                sel.active = target;
+            } else {
+                *sel = Selection::cursor(target);
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+    }
+
+    /// `cursorWordPartRight` (CamelCase / snake_case subword right).
+    pub fn move_cursor_word_part_right(&mut self, select: bool) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let targets: Vec<Position> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .map(|sel| self.next_word_part_position_in_buf(&buf, sel.active))
+                .collect()
+        };
+        for (sel, target) in self.cursor_state.selections.iter_mut().zip(targets) {
+            if select {
+                sel.active = target;
+            } else {
+                *sel = Selection::cursor(target);
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+    }
+
+    /// `deleteWordPartLeft` (CamelCase / snake_case subword delete left).
+    pub fn delete_word_part_left(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    if !sel.is_empty() {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let so = buf.position_to_offset(s.line, s.column);
+                        let eo = buf.position_to_offset(e.line, e.column);
+                        (idx, so.min(eo), so.max(eo), String::new(), eo != so)
+                    } else {
+                        let cur_off = buf.position_to_offset(sel.active.line, sel.active.column);
+                        let prev_pos = self.prev_word_part_position_in_buf(&buf, sel.active);
+                        let prev_off = buf.position_to_offset(prev_pos.line, prev_pos.column);
+                        (idx, prev_off, cur_off, String::new(), cur_off > prev_off)
+                    }
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(entries)
+    }
+
+    /// `deleteWordPartRight` (CamelCase / snake_case subword delete right).
+    pub fn delete_word_part_right(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    if !sel.is_empty() {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let so = buf.position_to_offset(s.line, s.column);
+                        let eo = buf.position_to_offset(e.line, e.column);
+                        (idx, so.min(eo), so.max(eo), String::new(), eo != so)
+                    } else {
+                        let cur_off = buf.position_to_offset(sel.active.line, sel.active.column);
+                        let next_pos = self.next_word_part_position_in_buf(&buf, sel.active);
+                        let next_off = buf.position_to_offset(next_pos.line, next_pos.column);
+                        (idx, cur_off, next_off, String::new(), next_off > cur_off)
+                    }
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(entries)
+    }
+
+    // --- Page, Document, Scroll, Line, Bracket, Drag-Drop & Transform Commands ---
+
+    pub(super) fn viewport_page_lines(&self) -> usize {
+        let cached = self.last_render_bounds.lock().clone();
+        match cached {
+            Some((bounds, font))
+                if bounds.is_finite_positive()
+                    && font.line_height.is_finite()
+                    && font.line_height > 0.0 =>
+            {
+                ((bounds.height() / font.line_height).floor() as usize).max(1)
+            }
+            _ => 20,
+        }
+    }
+
+    /// `cursorPageUp` / `cursorPageUpSelect`.
+    pub fn move_cursor_page_up(&mut self, select: bool) {
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let page = self.viewport_page_lines();
+        {
+            let buf = self.buffer.read();
+            let primary_pos = self.cursor_state.primary().active;
+            let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
+                let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
+                utf16_col_to_display_col(&line, primary_pos.column)
+            });
+            for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
+                let mut cur_line = sel.active.line;
+                let cur_content = buf.get_line_content(cur_line).unwrap_or_default();
+                let vis_col = if idx == 0 {
+                    desired_vis_col
+                } else {
+                    utf16_col_to_display_col(&cur_content, sel.active.column)
+                };
+                for _ in 0..page {
+                    if let Some(prev) = self.folding_model.prev_visible_line(cur_line) {
+                        cur_line = prev;
+                    } else {
+                        break;
+                    }
+                }
+                let content = buf.get_line_content(cur_line).unwrap_or_default();
+                let target = Position::new(cur_line, display_col_to_utf16_col(&content, vis_col));
+                if select {
+                    sel.active = target;
+                } else {
+                    *sel = Selection::cursor(target);
+                }
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+        self.scroll_viewport_lines(-(page as f32));
+        let line = self.primary_position().line;
+        self.ensure_line_visible(line);
+    }
+
+    /// `cursorPageDown` / `cursorPageDownSelect`.
+    pub fn move_cursor_page_down(&mut self, select: bool) {
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let page = self.viewport_page_lines();
+        {
+            let buf = self.buffer.read();
+            let line_count = buf.line_count();
+            let primary_pos = self.cursor_state.primary().active;
+            let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
+                let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
+                utf16_col_to_display_col(&line, primary_pos.column)
+            });
+            for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
+                let mut cur_line = sel.active.line;
+                let cur_content = buf.get_line_content(cur_line).unwrap_or_default();
+                let vis_col = if idx == 0 {
+                    desired_vis_col
+                } else {
+                    utf16_col_to_display_col(&cur_content, sel.active.column)
+                };
+                for _ in 0..page {
+                    if let Some(next) = self.folding_model.next_visible_line(cur_line, line_count) {
+                        cur_line = next;
+                    } else {
+                        break;
+                    }
+                }
+                let content = buf.get_line_content(cur_line).unwrap_or_default();
+                let target = Position::new(cur_line, display_col_to_utf16_col(&content, vis_col));
+                if select {
+                    sel.active = target;
+                } else {
+                    *sel = Selection::cursor(target);
+                }
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+        self.scroll_viewport_lines(page as f32);
+        let line = self.primary_position().line;
+        self.ensure_line_visible(line);
+    }
+
+    /// `cursorTop` (`Ctrl+Home` / `Ctrl+Shift+Home`).
+    pub fn move_cursor_document_start(&mut self, select: bool) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let target = Position::new(0, 0);
+        if select {
+            let anchor = self.cursor_state.primary().anchor;
+            self.cursor_state.clear_secondary_cursors();
+            *self.cursor_state.primary_mut() = Selection::new(anchor, target);
+        } else {
+            self.cursor_state.clear_secondary_cursors();
+            self.cursor_state.set_primary(target);
+        }
+        self.ensure_line_visible(0);
+    }
+
+    /// `cursorBottom` (`Ctrl+End` / `Ctrl+Shift+End`).
+    pub fn move_cursor_document_end(&mut self, select: bool) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        let target = {
+            let buf = self.buffer.read();
+            let last_line = buf.line_count().saturating_sub(1);
+            let last_col = buf
+                .get_line_content(last_line)
+                .map_or(0, |l| l.chars().map(char::len_utf16).sum());
+            Position::new(last_line, last_col)
+        };
+        if select {
+            let anchor = self.cursor_state.primary().anchor;
+            self.cursor_state.clear_secondary_cursors();
+            *self.cursor_state.primary_mut() = Selection::new(anchor, target);
+        } else {
+            self.cursor_state.clear_secondary_cursors();
+            self.cursor_state.set_primary(target);
+        }
+        self.ensure_line_visible(target.line);
+    }
+
+    /// Scroll viewport vertically by `delta_lines` (`Ctrl+Up` / `Ctrl+Down`) without moving cursor.
+    pub fn scroll_viewport_lines(&mut self, delta_lines: f32) {
+        if !delta_lines.is_finite() {
+            return;
+        }
+        let base = if self.scroll_top.is_finite() {
+            self.scroll_top
+        } else {
+            0.0
+        };
+        self.scroll_target = None;
+        self.scroll_top = (base + delta_lines).max(0.0);
+        self.clamp_scroll_top();
+    }
+
+    /// `expandLineSelection` (`Ctrl+L`) — multi-cursor line selection with progressive extension.
+    pub fn select_line(&mut self) {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        {
+            let buf = self.buffer.read();
+            let line_count = buf.line_count().max(1);
+            let last_line_idx = line_count - 1;
+            for sel in &mut self.cursor_state.selections {
+                let start = sel.start();
+                let end = sel.end();
+                let next_end_line = if start.column == 0 && end.column == 0 && end.line > start.line
+                {
+                    end.line
+                } else if end.line > start.line && end.column == 0 {
+                    end.line - 1
+                } else {
+                    end.line
+                };
+                let new_anchor = Position::new(start.line, 0);
+                let new_active = if next_end_line < last_line_idx {
+                    Position::new(next_end_line + 1, 0)
+                } else {
+                    let end_col = buf
+                        .get_line_content(last_line_idx)
+                        .map_or(0, |l| l.chars().map(char::len_utf16).sum());
+                    Position::new(last_line_idx, end_col)
+                };
+                *sel = Selection::new(new_anchor, new_active);
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+    }
+
+    /// `editor.action.insertLineAfter` (`Ctrl+Enter`) — multi-cursor, EOL & indent aware.
+    pub fn insert_line_below(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let eol = self.end_of_line().as_str();
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    let line_idx = sel.active.line;
+                    let content = buf.get_line_content(line_idx).unwrap_or_default();
+                    let indent: String = content
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let line_end_off = buf
+                        .get_line_offsets(line_idx)
+                        .map_or(buf.len(), |(s, _)| s + content.len());
+                    (idx, line_end_off, line_end_off, format!("{eol}{indent}"), true)
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(entries)
+    }
+
+    /// `editor.action.insertLineBefore` (`Ctrl+Shift+Enter`) — multi-cursor, EOL & indent aware.
+    pub fn insert_line_above(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let eol = self.end_of_line().as_str();
+        let eol_len = eol.len();
+        let entries_and_back: Vec<(usize, usize, usize, String, usize)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    let line_idx = sel.active.line;
+                    let content = buf.get_line_content(line_idx).unwrap_or_default();
+                    let indent: String = content
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    let line_start_off = buf.get_line_offsets(line_idx).map_or(0, |(s, _)| s);
+                    // Insert `{indent}{eol}` at line start, then place cursor right before `{eol}`!
+                    (
+                        idx,
+                        line_start_off,
+                        line_start_off,
+                        format!("{indent}{eol}"),
+                        eol_len,
+                    )
+                })
+                .collect()
+        };
+        let entries: Vec<(usize, usize, usize, String, bool)> = entries_and_back
+            .iter()
+            .map(|(idx, s, e, txt, _)| (*idx, *s, *e, txt.clone(), true))
+            .collect();
+        if !self.apply_cursor_edits(entries) {
+            return false;
+        }
+        // Step each cursor back past the inserted EOL so it sits on the newly opened line above.
+        {
+            let buf = self.buffer.read();
+            for sel in &mut self.cursor_state.selections {
+                let off = buf.position_to_offset(sel.active.line, sel.active.column);
+                let target_off = off.saturating_sub(eol_len);
+                let (l, c) = buf.offset_to_position(target_off);
+                *sel = Selection::cursor(Position::new(l, c));
+            }
+        }
+        self.cursor_state.normalize_and_merge();
+        true
+    }
+
+    /// `editor.action.jumpToBracket` (`Ctrl+Shift+\`).
+    pub fn jump_to_matching_bracket(&mut self) -> bool {
+        let Some((_, partner)) = self.matching_bracket_pair() else {
+            return false;
+        };
+        self.undo_stack.push_undo_stop();
+        self.jump_to_position_and_unfold(partner);
+        true
+    }
+
+    /// Move (or copy when `copy == true`) the primary selection to `target` atomically.
+    pub fn drag_drop_selection(&mut self, target: Position, copy: bool) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        let primary = self.cursor_state.primary().clone();
+        if primary.is_empty() {
+            return false;
+        }
+        let src_start = primary.start();
+        let src_end = primary.end();
+        if !copy && target >= src_start && target <= src_end {
+            return false;
+        }
+
+        let (s_off, e_off, target_off, payload) = {
+            let buf = self.buffer.read();
+            let so = buf.position_to_offset(src_start.line, src_start.column);
+            let eo = buf.position_to_offset(src_end.line, src_end.column);
+            let to = buf.position_to_offset(target.line, target.column);
+            if eo <= so {
+                return false;
+            }
+            (so, eo, to, buf.get_range(so, eo))
+        };
+
+        self.undo_stack.push_undo_stop();
+        let edits = if copy {
+            vec![(target_off, target_off, payload.clone())]
+        } else {
+            vec![
+                (s_off, e_off, String::new()),
+                (target_off, target_off, payload.clone()),
+            ]
+        };
+
+        if !self.apply_offset_edits(edits) {
+            return false;
+        }
+
+        let new_start_off = if !copy && target_off > e_off {
+            target_off - (e_off - s_off)
+        } else {
+            target_off
+        };
+        let new_end_off = new_start_off + payload.len();
+        let (ns, ne) = {
+            let buf = self.buffer.read();
+            let (sl, sc) = buf.offset_to_position(new_start_off.min(buf.len()));
+            let (el, ec) = buf.offset_to_position(new_end_off.min(buf.len()));
+            (Position::new(sl, sc), Position::new(el, ec))
+        };
+        self.cursor_state.clear_secondary_cursors();
+        *self.cursor_state.primary_mut() = Selection::new(ns, ne);
+        true
+    }
+
+    /// Queue a format-selection request for the current primary selection (or current line)
+    /// and emit `editor.action.formatSelection` through `EditorAction::ExecuteCommand`.
+    pub fn request_format_selection(&mut self) -> bool {
+        let primary = self.cursor_state.primary();
+        let range = if !primary.is_empty() {
+            primary.to_range()
+        } else {
+            let line = primary.active.line;
+            let end_col = self
+                .buffer
+                .read()
+                .get_line_content(line)
+                .map_or(0, |l| l.chars().map(char::len_utf16).sum());
+            Range::new(Position::new(line, 0), Position::new(line, end_col))
+        };
+        self.pending_format_selection = Some(range);
+        self.last_action = Some(EditorAction::ExecuteCommand(
+            "editor.action.formatSelection".to_string(),
+        ));
+        true
+    }
+
+    pub(super) fn maybe_trigger_format_on_type(&mut self, ch: char) {
+        if self.format_on_type_enabled && self.format_on_type_trigger_chars.contains(&ch) {
+            self.pending_format_on_type = Some((self.primary_position(), ch));
+            self.last_action = Some(EditorAction::ExecuteCommand(
+                "editor.action.formatOnType".to_string(),
+            ));
+        }
+    }
+
+    /// `editor.action.trimTrailingWhitespace` — strip trailing spaces/tabs from every line.
+    pub fn trim_trailing_whitespace(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        let orig_sels = self.cursor_state.selections.clone();
+        let edits: Vec<(usize, usize, String)> = {
+            let buf = self.buffer.read();
+            let mut out = Vec::new();
+            for l in 0..buf.line_count() {
+                let Some((ls, _)) = buf.get_line_offsets(l) else {
+                    continue;
+                };
+                let Some(content) = buf.get_line_content(l) else {
+                    continue;
+                };
+                let trimmed_len = content.trim_end_matches([' ', '\t']).len();
+                if trimmed_len < content.len() {
+                    out.push((ls + trimmed_len, ls + content.len(), String::new()));
+                }
+            }
+            out
+        };
+        if edits.is_empty() || !self.apply_offset_edits(edits) {
+            return false;
+        }
+        let clamped: Vec<Selection> = {
+            let buf = self.buffer.read();
+            orig_sels
+                .iter()
+                .map(|s| clamp_selection_to_buffer(&buf, s))
+                .collect()
+        };
+        self.cursor_state.selections = clamped;
+        self.cursor_state.normalize_and_merge();
+        true
+    }
+
+    /// `files.insertFinalNewline` — ensure non-empty buffers end with the document's EOL.
+    pub fn insert_final_newline(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        let orig_sels = self.cursor_state.selections.clone();
+        let eol = self.end_of_line().as_str().to_string();
+        let end_off = {
+            let buf = self.buffer.read();
+            let len = buf.len();
+            if len == 0 || buf.get_byte(len - 1) == Some(b'\n') {
+                return false;
+            }
+            len
+        };
+        if !self.apply_offset_edits(vec![(end_off, end_off, eol)]) {
+            return false;
+        }
+        let clamped: Vec<Selection> = {
+            let buf = self.buffer.read();
+            orig_sels
+                .iter()
+                .map(|s| clamp_selection_to_buffer(&buf, s))
+                .collect()
+        };
+        self.cursor_state.selections = clamped;
+        true
+    }
+
+    /// `files.trimFinalNewlines` — collapse multiple trailing empty lines down to at most one final newline.
+    pub fn trim_final_newlines(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        let orig_sels = self.cursor_state.selections.clone();
+        let edit = {
+            let buf = self.buffer.read();
+            let len = buf.len();
+            if len == 0 {
+                return false;
+            }
+            let mut cut = len;
+            let mut newline_ends: Vec<usize> = Vec::new();
+            while cut > 0 {
+                if buf.get_byte(cut - 1) == Some(b'\n') {
+                    let nl_start = if cut >= 2 && buf.get_byte(cut - 2) == Some(b'\r') {
+                        cut - 2
+                    } else {
+                        cut - 1
+                    };
+                    newline_ends.push(nl_start);
+                    cut = nl_start;
+                } else {
+                    break;
+                }
+            }
+            // Keep at most one trailing newline (the earliest newline immediately after content).
+            if newline_ends.len() <= 1 {
+                return false;
+            }
+            // `newline_ends` is ordered from EOF backward; keep the last element's newline and delete everything after it.
+            let Some(&first_nl_start) = newline_ends.last() else {
+                return false;
+            };
+            let keep_end = if first_nl_start + 1 < len
+                && buf.get_byte(first_nl_start) == Some(b'\r')
+                && buf.get_byte(first_nl_start + 1) == Some(b'\n')
+            {
+                first_nl_start + 2
+            } else {
+                first_nl_start + 1
+            };
+            if keep_end < len {
+                Some((keep_end, len, String::new()))
+            } else {
+                None
+            }
+        };
+        let Some(e) = edit else {
+            return false;
+        };
+        if !self.apply_offset_edits(vec![e]) {
+            return false;
+        }
+        let clamped: Vec<Selection> = {
+            let buf = self.buffer.read();
+            orig_sels
+                .iter()
+                .map(|s| clamp_selection_to_buffer(&buf, s))
+                .collect()
+        };
+        self.cursor_state.selections = clamped;
+        self.cursor_state.normalize_and_merge();
+        true
+    }
+
+    /// `editor.action.joinLines` (`Ctrl+J`) — multi-cursor line joining.
+    pub fn join_lines(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+
+        let blocks: Vec<(usize, usize)> = {
+            let buf = self.buffer.read();
+            let max_line = buf.line_count().saturating_sub(1);
+            let raw = self.selected_line_blocks();
+            let mut expanded: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+            for (first, last) in raw {
+                let target_last = if first == last {
+                    (last + 1).min(max_line)
+                } else {
+                    last.min(max_line)
+                };
+                if target_last > first {
+                    match expanded.last_mut() {
+                        Some(prev) if first <= prev.1 => prev.1 = prev.1.max(target_last),
+                        _ => expanded.push((first, target_last)),
+                    }
+                }
+            }
+            expanded
+        };
+        if blocks.is_empty() {
+            return false;
+        }
+
+        let (edits, cursor_targets) = {
+            let buf = self.buffer.read();
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            let mut targets: Vec<(usize, usize)> = Vec::new();
+            let mut lines_removed_so_far = 0usize;
+            for &(first, last) in &blocks {
+                let Some((rs, _)) = buf.get_line_offsets(first) else {
+                    continue;
+                };
+                let last_content = buf.get_line_content(last).unwrap_or_default();
+                let Some((last_ls, _)) = buf.get_line_offsets(last) else {
+                    continue;
+                };
+                let re = last_ls + last_content.len();
+                let mut joined = buf.get_line_content(first).unwrap_or_default();
+                let mut cursor_col_bytes = joined.len();
+                for l in (first + 1)..=last {
+                    let next = buf.get_line_content(l).unwrap_or_default();
+                    let trimmed = next.trim_start_matches([' ', '\t']);
+                    if !trimmed.is_empty() {
+                        if !joined.is_empty() && !joined.ends_with([' ', '\t']) {
+                            joined.push(' ');
+                        }
+                        cursor_col_bytes = joined.len();
+                        joined.push_str(trimmed);
+                    }
+                }
+                let final_line = first - lines_removed_so_far;
+                let col_u16 = byte_offset_to_utf16_col(&joined, cursor_col_bytes);
+                targets.push((final_line, col_u16));
+                lines_removed_so_far += last - first;
+                edits.push((rs, re, joined));
+            }
+            (edits, targets)
+        };
+
+        if !self.apply_offset_edits(edits) {
+            return false;
+        }
+        self.cursor_state.selections = cursor_targets
+            .into_iter()
+            .map(|(l, c)| Selection::cursor(Position::new(l, c)))
+            .collect();
+        self.cursor_state.normalize_and_merge();
+        true
+    }
+
+    fn sort_lines_impl(&mut self, descending: bool) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+
+        let (start_line, end_line) = {
+            let buf = self.buffer.read();
+            let max_line = buf.line_count().saturating_sub(1);
+            let primary = self.cursor_state.primary();
+            if primary.is_empty() || primary.start().line == primary.end().line {
+                // Single cursor or single-line selection: sort entire document (ignoring empty trailing line after final EOL)
+                let last = if max_line > 0
+                    && buf.get_line_content(max_line).is_some_and(|l| l.is_empty())
+                {
+                    max_line - 1
+                } else {
+                    max_line
+                };
+                (0, last)
+            } else {
+                let (s, e) = self.selected_line_range();
+                (s.min(max_line), e.min(max_line))
+            }
+        };
+        if end_line <= start_line {
+            return false;
+        }
+
+        let eol = self.end_of_line().as_str().to_string();
+        let (rs, re, sorted_text, changed) = {
+            let buf = self.buffer.read();
+            let Some((rs, _)) = buf.get_line_offsets(start_line) else {
+                return false;
+            };
+            let Some((end_ls, _)) = buf.get_line_offsets(end_line) else {
+                return false;
+            };
+            let end_content = buf.get_line_content(end_line).unwrap_or_default();
+            let re = end_ls + end_content.len();
+            let original: Vec<String> = (start_line..=end_line)
+                .map(|l| buf.get_line_content(l).unwrap_or_default())
+                .collect();
+            let mut sorted = original.clone();
+            if descending {
+                sorted.sort_by(|a, b| b.cmp(a));
+            } else {
+                sorted.sort();
+            }
+            let changed = sorted != original;
+            (rs, re, sorted.join(&eol), changed)
+        };
+        if !changed {
+            return false;
+        }
+        self.apply_offset_edits(vec![(rs, re, sorted_text)])
+    }
+
+    /// `editor.action.sortLinesAscending`.
+    pub fn sort_lines_ascending(&mut self) -> bool {
+        self.sort_lines_impl(false)
+    }
+
+    /// `editor.action.sortLinesDescending`.
+    pub fn sort_lines_descending(&mut self) -> bool {
+        self.sort_lines_impl(true)
+    }
+
+    /// `editor.action.removeDuplicateLines` — deduplicate lines preserving first occurrence order.
+    pub fn delete_duplicate_lines(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+
+        let (start_line, end_line) = {
+            let buf = self.buffer.read();
+            let max_line = buf.line_count().saturating_sub(1);
+            let primary = self.cursor_state.primary();
+            if primary.is_empty() || primary.start().line == primary.end().line {
+                let last = if max_line > 0
+                    && buf.get_line_content(max_line).is_some_and(|l| l.is_empty())
+                {
+                    max_line - 1
+                } else {
+                    max_line
+                };
+                (0, last)
+            } else {
+                let (s, e) = self.selected_line_range();
+                (s.min(max_line), e.min(max_line))
+            }
+        };
+        if end_line <= start_line {
+            return false;
+        }
+
+        let eol = self.end_of_line().as_str().to_string();
+        let (rs, re, deduped_text, changed) = {
+            let buf = self.buffer.read();
+            let Some((rs, _)) = buf.get_line_offsets(start_line) else {
+                return false;
+            };
+            let Some((end_ls, _)) = buf.get_line_offsets(end_line) else {
+                return false;
+            };
+            let end_content = buf.get_line_content(end_line).unwrap_or_default();
+            let re = end_ls + end_content.len();
+            let mut seen = std::collections::HashSet::new();
+            let mut kept = Vec::new();
+            let total = end_line - start_line + 1;
+            for l in start_line..=end_line {
+                let content = buf.get_line_content(l).unwrap_or_default();
+                if seen.insert(content.clone()) {
+                    kept.push(content);
+                }
+            }
+            let changed = kept.len() < total;
+            (rs, re, kept.join(&eol), changed)
+        };
+        if !changed {
+            return false;
+        }
+        self.apply_offset_edits(vec![(rs, re, deduped_text)])
+    }
+
+    /// Transform case (`Upper`/`Lower`/`Title`/`Snake`/`Camel`/`Kebab`) across all selections
+    /// (or the word under each empty cursor).
+    pub fn transform_case(&mut self, kind: TransformCaseKind) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let targets: Vec<(usize, usize, usize, String)> = {
+            let buf = self.buffer.read();
+            let mut out = Vec::new();
+            for (idx, sel) in self.cursor_state.selections.iter().enumerate() {
+                let (s, e) = if sel.is_empty() {
+                    self.word_range_at(sel.active)
+                } else {
+                    (sel.start(), sel.end())
+                };
+                let so = buf.position_to_offset(s.line, s.column);
+                let eo = buf.position_to_offset(e.line, e.column);
+                if eo <= so {
+                    continue;
+                }
+                let raw = buf.get_range(so, eo);
+                let transformed = apply_case_transform(&raw, kind);
+                if transformed != raw {
+                    out.push((idx, so, eo, transformed));
+                }
+            }
+            out
+        };
+        if targets.is_empty() {
+            return false;
+        }
+
+        // Compute new selection spans preserving selections after transform
+        let mut sorted = targets.clone();
+        sorted.sort_by_key(|t| t.1);
+        let mut shift: isize = 0;
+        let mut new_spans: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
+        let mut offset_edits: Vec<(usize, usize, String)> = Vec::with_capacity(sorted.len());
+        for (_, so, eo, rep) in sorted {
+            let new_s = (so as isize + shift).max(0) as usize;
+            let new_e = new_s + rep.len();
+            new_spans.push((new_s, new_e));
+            shift += rep.len() as isize - (eo - so) as isize;
+            offset_edits.push((so, eo, rep));
+        }
+
+        if !self.apply_offset_edits(offset_edits) {
+            return false;
+        }
+        let new_sels: Vec<Selection> = {
+            let buf = self.buffer.read();
+            new_spans
+                .into_iter()
+                .map(|(s, e)| {
+                    let (sl, sc) = buf.offset_to_position(s.min(buf.len()));
+                    let (el, ec) = buf.offset_to_position(e.min(buf.len()));
+                    Selection::new(Position::new(sl, sc), Position::new(el, ec))
+                })
+                .collect()
+        };
+        self.cursor_state.selections = new_sels;
+        self.cursor_state.normalize_and_merge();
+        true
+    }
+
+    /// `editor.action.transposeLetters` (`Ctrl+T`) — swap two grapheme clusters around each cursor.
+    pub fn transpose_characters(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    let pos = sel.active;
+                    let Some((ls, _)) = buf.get_line_offsets(pos.line) else {
+                        return (idx, 0, 0, String::new(), false);
+                    };
+                    let Some(line) = buf.get_line_content(pos.line) else {
+                        return (idx, ls, ls, String::new(), false);
+                    };
+                    let graphemes: Vec<(usize, &str)> = line.grapheme_indices(true).collect();
+                    if graphemes.len() < 2 {
+                        let off = buf.position_to_offset(pos.line, pos.column);
+                        return (idx, off, off, String::new(), false);
+                    }
+                    let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+                    let g_idx = graphemes
+                        .iter()
+                        .position(|&(start, _)| start >= byte_col)
+                        .unwrap_or(graphemes.len());
+
+                    let (left_i, right_i) = if g_idx == 0 {
+                        let off = ls + byte_col;
+                        return (idx, off, off, String::new(), false);
+                    } else if g_idx >= graphemes.len() {
+                        // At EOL: swap last two graphemes of line (VS Code behavior)
+                        (graphemes.len() - 2, graphemes.len() - 1)
+                    } else {
+                        (g_idx - 1, g_idx)
+                    };
+
+                    let swap_start = ls + graphemes[left_i].0;
+                    let swap_end = ls + graphemes[right_i].0 + graphemes[right_i].1.len();
+                    let swapped = format!("{}{}", graphemes[right_i].1, graphemes[left_i].1);
+                    (idx, swap_start, swap_end, swapped, true)
+                })
+                .collect()
+        };
+        self.apply_cursor_edits(entries)
+    }
+
+    /// `editor.action.moveSelectionToNextFindMatch` (`Ctrl+K Ctrl+D`):
+    /// skip the most recently added selection and select the next occurrence instead.
+    pub fn move_selection_to_next_find_match(&mut self) -> bool {
+        if self.cursor_state.selections.len() == 1 && self.cursor_state.primary().is_empty() {
+            return self.add_selection_to_next_find_match();
+        }
+        let primary = self.cursor_state.primary().clone();
+        if primary.is_empty() {
+            return false;
+        }
+        let needle = {
+            let buf = self.buffer.read();
+            let s = primary.start();
+            let e = primary.end();
+            let so = buf.position_to_offset(s.line, s.column);
+            let eo = buf.position_to_offset(e.line, e.column);
+            buf.get_range(so.min(eo), so.max(eo))
+        };
+        if needle.is_empty() {
+            return false;
+        }
+
+        let Some(last_sel) = self.cursor_state.selections.last().cloned() else {
+            return false;
+        };
+        let search_from = {
+            let buf = self.buffer.read();
+            let e = last_sel.end();
+            buf.position_to_offset(e.line, e.column)
+        };
+
+        // Existing selections EXCLUDING the one we are replacing (the last selection)
+        let kept_len = self.cursor_state.selections.len() - 1;
+        let existing_ranges: Vec<(usize, usize)> = {
+            let buf = self.buffer.read();
+            self.cursor_state.selections[..kept_len]
+                .iter()
+                .map(|sel| {
+                    let s = sel.start();
+                    let e = sel.end();
+                    let so = buf.position_to_offset(s.line, s.column);
+                    let eo = buf.position_to_offset(e.line, e.column);
+                    (so.min(eo), so.max(eo))
+                })
+                .collect()
+        };
+
+        let found = {
+            let buf = self.buffer.read();
+            let total = buf.len();
+            let find_next = |start_at: usize, limit: usize| -> Option<(usize, usize)> {
+                let mut cur = start_at.min(limit);
+                while cur < limit {
+                    let m_start = buf.find_in_range(cur, limit, &needle)?;
+                    let m_end = m_start + needle.len();
+                    let overlaps = existing_ranges
+                        .iter()
+                        .any(|&(es, ee)| m_start < ee && es < m_end);
+                    if !overlaps {
+                        return Some((m_start, m_end));
+                    }
+                    cur = buf.next_char_boundary(m_start).max(m_start + 1);
+                }
+                None
+            };
+            find_next(search_from, total).or_else(|| find_next(0, search_from))
+        };
+
+        if let Some((m_start, m_end)) = found {
+            let (s_pos, e_pos) = {
+                let buf = self.buffer.read();
+                let (sl, sc) = buf.offset_to_position(m_start);
+                let (el, ec) = buf.offset_to_position(m_end);
+                (Position::new(sl, sc), Position::new(el, ec))
+            };
+            let new_sel = Selection::new(s_pos, e_pos);
+            if let Some(last) = self.cursor_state.selections.last_mut() {
+                *last = new_sel;
+            }
+            self.folding_model.unfold_containing(s_pos.line);
+            self.folding_model.unfold_containing(e_pos.line);
+            self.cursor_state.normalize_and_merge();
+            self.ensure_line_visible(s_pos.line);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `editor.action.insertCursorAtEndOfEachLineSelected` (`Shift+Alt+I`).
+    pub fn add_cursors_to_line_ends(&mut self) -> bool {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        let blocks = self.selected_line_blocks();
+        if blocks.is_empty() {
+            return false;
+        }
+        let new_sels: Vec<Selection> = {
+            let buf = self.buffer.read();
+            let max_line = buf.line_count().saturating_sub(1);
+            let mut out = Vec::new();
+            for (first, last) in blocks {
+                for line in first..=last.min(max_line) {
+                    let end_col = buf
+                        .get_line_content(line)
+                        .map_or(0, |l| l.chars().map(char::len_utf16).sum());
+                    out.push(Selection::cursor(Position::new(line, end_col)));
+                }
+            }
+            out
+        };
+        if new_sels.is_empty() {
+            return false;
+        }
+        self.cursor_state.selections = new_sels;
+        self.cursor_state.normalize_and_merge();
+        true
     }
 
     /// `editor.action.marker.next` / `prev` (F8 / Shift+F8): jump to the neighbouring problem.
@@ -357,6 +1875,102 @@ impl EditorView {
         };
         self.jump_to_position_and_unfold(position);
         true
+    }
+}
+
+fn split_identifier_words(input: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let chars: Vec<char> = input.chars().collect();
+    for i in 0..chars.len() {
+        let c = chars[i];
+        if !c.is_alphanumeric() {
+            if !cur.is_empty() {
+                words.push(std::mem::take(&mut cur));
+            }
+            continue;
+        }
+        let split_here = if !cur.is_empty() {
+            let prev = chars[i - 1];
+            let next = chars.get(i + 1).copied();
+            ((prev.is_lowercase() || prev.is_numeric()) && c.is_uppercase())
+                || (prev.is_uppercase()
+                    && c.is_uppercase()
+                    && next.is_some_and(char::is_lowercase))
+        } else {
+            false
+        };
+        if split_here {
+            words.push(std::mem::take(&mut cur));
+        }
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words
+}
+
+fn apply_case_transform(input: &str, kind: TransformCaseKind) -> String {
+    match kind {
+        TransformCaseKind::Upper => input.to_uppercase(),
+        TransformCaseKind::Lower => input.to_lowercase(),
+        TransformCaseKind::Title => {
+            let mut out = String::with_capacity(input.len());
+            let mut start_of_word = true;
+            for ch in input.chars() {
+                if ch.is_alphanumeric() {
+                    if start_of_word {
+                        for uc in ch.to_uppercase() {
+                            out.push(uc);
+                        }
+                        start_of_word = false;
+                    } else {
+                        for lc in ch.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                } else {
+                    out.push(ch);
+                    start_of_word = true;
+                }
+            }
+            out
+        }
+        TransformCaseKind::Snake => split_identifier_words(input)
+            .into_iter()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("_"),
+        TransformCaseKind::Kebab => split_identifier_words(input)
+            .into_iter()
+            .map(|w| w.to_lowercase())
+            .collect::<Vec<_>>()
+            .join("-"),
+        TransformCaseKind::Camel => {
+            let words = split_identifier_words(input);
+            let mut out = String::with_capacity(input.len());
+            for (idx, w) in words.into_iter().enumerate() {
+                let mut chars = w.chars();
+                if let Some(first) = chars.next() {
+                    if idx == 0 {
+                        for lc in first.to_lowercase() {
+                            out.push(lc);
+                        }
+                    } else {
+                        for uc in first.to_uppercase() {
+                            out.push(uc);
+                        }
+                    }
+                    for rest in chars {
+                        for lc in rest.to_lowercase() {
+                            out.push(lc);
+                        }
+                    }
+                }
+            }
+            out
+        }
     }
 }
 

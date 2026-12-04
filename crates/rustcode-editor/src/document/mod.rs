@@ -5,7 +5,14 @@ pub mod auto_save;
 pub use auto_save::{AutoSaveConfig, AutoSaveMode, AutoSaveService};
 
 use crate::model::piece_table::PieceTable;
-use encoding_rs::{Encoding, SHIFT_JIS, UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1252};
+use encoding_rs::{
+    Encoding, BIG5, EUC_JP, EUC_KR, GB18030, GBK, IBM866, ISO_2022_JP, ISO_8859_10, ISO_8859_13,
+    ISO_8859_14, ISO_8859_15, ISO_8859_16, ISO_8859_2, ISO_8859_3, ISO_8859_4, ISO_8859_5,
+    ISO_8859_6, ISO_8859_7, ISO_8859_8, ISO_8859_8_I, KOI8_R, KOI8_U, MACINTOSH, SHIFT_JIS,
+    UTF_16BE, UTF_16LE, UTF_8, WINDOWS_1250, WINDOWS_1251, WINDOWS_1252, WINDOWS_1253,
+    WINDOWS_1254, WINDOWS_1255, WINDOWS_1256, WINDOWS_1257, WINDOWS_1258, WINDOWS_874,
+    X_MAC_CYRILLIC,
+};
 use parking_lot::RwLock;
 use rustcode_base::event::Emitter;
 use rustcode_platform::fs::{
@@ -17,7 +24,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
 
-/// Supported text encodings for loading and saving `TextDocument`s.
+/// Default maximum bytes formatted in the read-only hex viewer fallback (64 KiB -> 4,096 rows).
+pub const DEFAULT_BINARY_HEX_PREVIEW_BYTES: usize = 64 * 1024;
+
+/// Supported text encodings (40+ WHATWG / `encoding_rs` encodings) for loading and saving `TextDocument`s.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
 pub enum TextEncoding {
     #[default]
@@ -25,46 +35,383 @@ pub enum TextEncoding {
     Utf8Bom,
     Utf16Le,
     Utf16Be,
+    Utf16LeNoBom,
+    Utf16BeNoBom,
     Windows1252,
+    Iso8859_1,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_5,
+    Iso8859_6,
+    Iso8859_7,
+    Iso8859_8,
+    Iso8859_8I,
+    Iso8859_10,
+    Iso8859_13,
+    Iso8859_14,
+    Iso8859_15,
+    Iso8859_16,
+    Windows874,
+    Windows1250,
+    Windows1251,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    Ibm866,
+    Koi8R,
+    Koi8U,
+    Macintosh,
+    MacCyrillic,
     ShiftJis,
+    EucJp,
+    Iso2022Jp,
+    Gbk,
+    Gb18030,
+    Big5,
+    EucKr,
+    Ascii,
 }
 
+const ALL_ENCODINGS: &[TextEncoding] = &[
+    TextEncoding::Utf8,
+    TextEncoding::Utf8Bom,
+    TextEncoding::Utf16Le,
+    TextEncoding::Utf16Be,
+    TextEncoding::Utf16LeNoBom,
+    TextEncoding::Utf16BeNoBom,
+    TextEncoding::Windows1252,
+    TextEncoding::Iso8859_1,
+    TextEncoding::Iso8859_2,
+    TextEncoding::Iso8859_3,
+    TextEncoding::Iso8859_4,
+    TextEncoding::Iso8859_5,
+    TextEncoding::Iso8859_6,
+    TextEncoding::Iso8859_7,
+    TextEncoding::Iso8859_8,
+    TextEncoding::Iso8859_8I,
+    TextEncoding::Iso8859_10,
+    TextEncoding::Iso8859_13,
+    TextEncoding::Iso8859_14,
+    TextEncoding::Iso8859_15,
+    TextEncoding::Iso8859_16,
+    TextEncoding::Windows874,
+    TextEncoding::Windows1250,
+    TextEncoding::Windows1251,
+    TextEncoding::Windows1253,
+    TextEncoding::Windows1254,
+    TextEncoding::Windows1255,
+    TextEncoding::Windows1256,
+    TextEncoding::Windows1257,
+    TextEncoding::Windows1258,
+    TextEncoding::Ibm866,
+    TextEncoding::Koi8R,
+    TextEncoding::Koi8U,
+    TextEncoding::Macintosh,
+    TextEncoding::MacCyrillic,
+    TextEncoding::ShiftJis,
+    TextEncoding::EucJp,
+    TextEncoding::Iso2022Jp,
+    TextEncoding::Gbk,
+    TextEncoding::Gb18030,
+    TextEncoding::Big5,
+    TextEncoding::EucKr,
+    TextEncoding::Ascii,
+];
+
 impl TextEncoding {
+    /// Complete list of all 43 supported text encodings.
+    pub fn all() -> &'static [TextEncoding] {
+        ALL_ENCODINGS
+    }
+
+    /// VS Code canonical encoding identifier (e.g. `"utf8"`, `"windows1252"`, `"shiftjis"`).
+    pub fn id(&self) -> &'static str {
+        match self {
+            Self::Utf8 => "utf8",
+            Self::Utf8Bom => "utf8bom",
+            Self::Utf16Le => "utf16le",
+            Self::Utf16Be => "utf16be",
+            Self::Utf16LeNoBom => "utf16lenobom",
+            Self::Utf16BeNoBom => "utf16benobom",
+            Self::Windows1252 => "windows1252",
+            Self::Iso8859_1 => "iso88591",
+            Self::Iso8859_2 => "iso88592",
+            Self::Iso8859_3 => "iso88593",
+            Self::Iso8859_4 => "iso88594",
+            Self::Iso8859_5 => "iso88595",
+            Self::Iso8859_6 => "iso88596",
+            Self::Iso8859_7 => "iso88597",
+            Self::Iso8859_8 => "iso88598",
+            Self::Iso8859_8I => "iso88598i",
+            Self::Iso8859_10 => "iso885910",
+            Self::Iso8859_13 => "iso885913",
+            Self::Iso8859_14 => "iso885914",
+            Self::Iso8859_15 => "iso885915",
+            Self::Iso8859_16 => "iso885916",
+            Self::Windows874 => "windows874",
+            Self::Windows1250 => "windows1250",
+            Self::Windows1251 => "windows1251",
+            Self::Windows1253 => "windows1253",
+            Self::Windows1254 => "windows1254",
+            Self::Windows1255 => "windows1255",
+            Self::Windows1256 => "windows1256",
+            Self::Windows1257 => "windows1257",
+            Self::Windows1258 => "windows1258",
+            Self::Ibm866 => "cp866",
+            Self::Koi8R => "koi8r",
+            Self::Koi8U => "koi8u",
+            Self::Macintosh => "macroman",
+            Self::MacCyrillic => "maccyrillic",
+            Self::ShiftJis => "shiftjis",
+            Self::EucJp => "eucjp",
+            Self::Iso2022Jp => "iso2022jp",
+            Self::Gbk => "gbk",
+            Self::Gb18030 => "gb18030",
+            Self::Big5 => "big5",
+            Self::EucKr => "euckr",
+            Self::Ascii => "ascii",
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Self::Utf8 => "UTF-8",
             Self::Utf8Bom => "UTF-8 with BOM",
             Self::Utf16Le => "UTF-16 LE",
             Self::Utf16Be => "UTF-16 BE",
+            Self::Utf16LeNoBom => "UTF-16 LE (no BOM)",
+            Self::Utf16BeNoBom => "UTF-16 BE (no BOM)",
             Self::Windows1252 => "Windows-1252",
+            Self::Iso8859_1 => "ISO 8859-1",
+            Self::Iso8859_2 => "ISO 8859-2",
+            Self::Iso8859_3 => "ISO 8859-3",
+            Self::Iso8859_4 => "ISO 8859-4",
+            Self::Iso8859_5 => "ISO 8859-5",
+            Self::Iso8859_6 => "ISO 8859-6",
+            Self::Iso8859_7 => "ISO 8859-7",
+            Self::Iso8859_8 => "ISO 8859-8",
+            Self::Iso8859_8I => "ISO 8859-8-I",
+            Self::Iso8859_10 => "ISO 8859-10",
+            Self::Iso8859_13 => "ISO 8859-13",
+            Self::Iso8859_14 => "ISO 8859-14",
+            Self::Iso8859_15 => "ISO 8859-15",
+            Self::Iso8859_16 => "ISO 8859-16",
+            Self::Windows874 => "Windows-874",
+            Self::Windows1250 => "Windows-1250",
+            Self::Windows1251 => "Windows-1251",
+            Self::Windows1253 => "Windows-1253",
+            Self::Windows1254 => "Windows-1254",
+            Self::Windows1255 => "Windows-1255",
+            Self::Windows1256 => "Windows-1256",
+            Self::Windows1257 => "Windows-1257",
+            Self::Windows1258 => "Windows-1258",
+            Self::Ibm866 => "DOS (CP 866)",
+            Self::Koi8R => "KOI8-R",
+            Self::Koi8U => "KOI8-U",
+            Self::Macintosh => "Mac OS Roman",
+            Self::MacCyrillic => "Mac OS Cyrillic",
             Self::ShiftJis => "Shift JIS",
+            Self::EucJp => "EUC-JP",
+            Self::Iso2022Jp => "ISO-2022-JP",
+            Self::Gbk => "GBK",
+            Self::Gb18030 => "GB 18030",
+            Self::Big5 => "Big5",
+            Self::EucKr => "EUC-KR",
+            Self::Ascii => "US-ASCII",
+        }
+    }
+
+    pub fn from_encoding_rs(enc: &'static Encoding) -> Self {
+        if enc == UTF_8 {
+            Self::Utf8
+        } else if enc == UTF_16LE {
+            Self::Utf16Le
+        } else if enc == UTF_16BE {
+            Self::Utf16Be
+        } else if enc == WINDOWS_1252 {
+            Self::Windows1252
+        } else if enc == ISO_8859_2 {
+            Self::Iso8859_2
+        } else if enc == ISO_8859_3 {
+            Self::Iso8859_3
+        } else if enc == ISO_8859_4 {
+            Self::Iso8859_4
+        } else if enc == ISO_8859_5 {
+            Self::Iso8859_5
+        } else if enc == ISO_8859_6 {
+            Self::Iso8859_6
+        } else if enc == ISO_8859_7 {
+            Self::Iso8859_7
+        } else if enc == ISO_8859_8 {
+            Self::Iso8859_8
+        } else if enc == ISO_8859_8_I {
+            Self::Iso8859_8I
+        } else if enc == ISO_8859_10 {
+            Self::Iso8859_10
+        } else if enc == ISO_8859_13 {
+            Self::Iso8859_13
+        } else if enc == ISO_8859_14 {
+            Self::Iso8859_14
+        } else if enc == ISO_8859_15 {
+            Self::Iso8859_15
+        } else if enc == ISO_8859_16 {
+            Self::Iso8859_16
+        } else if enc == WINDOWS_874 {
+            Self::Windows874
+        } else if enc == WINDOWS_1250 {
+            Self::Windows1250
+        } else if enc == WINDOWS_1251 {
+            Self::Windows1251
+        } else if enc == WINDOWS_1253 {
+            Self::Windows1253
+        } else if enc == WINDOWS_1254 {
+            Self::Windows1254
+        } else if enc == WINDOWS_1255 {
+            Self::Windows1255
+        } else if enc == WINDOWS_1256 {
+            Self::Windows1256
+        } else if enc == WINDOWS_1257 {
+            Self::Windows1257
+        } else if enc == WINDOWS_1258 {
+            Self::Windows1258
+        } else if enc == IBM866 {
+            Self::Ibm866
+        } else if enc == KOI8_R {
+            Self::Koi8R
+        } else if enc == KOI8_U {
+            Self::Koi8U
+        } else if enc == MACINTOSH {
+            Self::Macintosh
+        } else if enc == X_MAC_CYRILLIC {
+            Self::MacCyrillic
+        } else if enc == SHIFT_JIS {
+            Self::ShiftJis
+        } else if enc == EUC_JP {
+            Self::EucJp
+        } else if enc == ISO_2022_JP {
+            Self::Iso2022Jp
+        } else if enc == GBK {
+            Self::Gbk
+        } else if enc == GB18030 {
+            Self::Gb18030
+        } else if enc == BIG5 {
+            Self::Big5
+        } else if enc == EUC_KR {
+            Self::EucKr
+        } else {
+            Self::Utf8
         }
     }
 
     pub fn from_label(label: &str) -> Option<Self> {
-        let norm = label.trim().to_ascii_lowercase().replace(['_', '-', ' '], "");
+        let trimmed = label.trim();
+        let norm = trimmed
+            .to_ascii_lowercase()
+            .replace(['_', '-', ' ', '(', ')'], "");
         match norm.as_str() {
-            "utf8" => Some(Self::Utf8),
-            "utf8bom" | "utf8withbom" => Some(Self::Utf8Bom),
-            "utf16le" => Some(Self::Utf16Le),
-            "utf16be" => Some(Self::Utf16Be),
-            "windows1252" | "cp1252" | "win1252" => Some(Self::Windows1252),
-            "shiftjis" | "sjis" => Some(Self::ShiftJis),
-            _ => None,
+            "utf8" => return Some(Self::Utf8),
+            "utf8bom" | "utf8withbom" => return Some(Self::Utf8Bom),
+            "utf16le" | "utf16lebom" => return Some(Self::Utf16Le),
+            "utf16be" | "utf16bebom" => return Some(Self::Utf16Be),
+            "utf16lenobom" => return Some(Self::Utf16LeNoBom),
+            "utf16benobom" => return Some(Self::Utf16BeNoBom),
+            "windows1252" | "cp1252" | "win1252" => return Some(Self::Windows1252),
+            "iso88591" | "latin1" => return Some(Self::Iso8859_1),
+            "iso88592" | "latin2" => return Some(Self::Iso8859_2),
+            "iso88593" | "latin3" => return Some(Self::Iso8859_3),
+            "iso88594" | "latin4" => return Some(Self::Iso8859_4),
+            "iso88595" => return Some(Self::Iso8859_5),
+            "iso88596" => return Some(Self::Iso8859_6),
+            "iso88597" => return Some(Self::Iso8859_7),
+            "iso88598" => return Some(Self::Iso8859_8),
+            "iso88598i" => return Some(Self::Iso8859_8I),
+            "iso885910" | "latin6" => return Some(Self::Iso8859_10),
+            "iso885913" => return Some(Self::Iso8859_13),
+            "iso885914" => return Some(Self::Iso8859_14),
+            "iso885915" | "latin9" => return Some(Self::Iso8859_15),
+            "iso885916" => return Some(Self::Iso8859_16),
+            "windows874" | "cp874" | "iso885911" | "tis620" => return Some(Self::Windows874),
+            "windows1250" | "cp1250" | "win1250" => return Some(Self::Windows1250),
+            "windows1251" | "cp1251" | "win1251" => return Some(Self::Windows1251),
+            "windows1253" | "cp1253" | "win1253" => return Some(Self::Windows1253),
+            "windows1254" | "cp1254" | "win1254" | "iso88599" => return Some(Self::Windows1254),
+            "windows1255" | "cp1255" | "win1255" => return Some(Self::Windows1255),
+            "windows1256" | "cp1256" | "win1256" => return Some(Self::Windows1256),
+            "windows1257" | "cp1257" | "win1257" => return Some(Self::Windows1257),
+            "windows1258" | "cp1258" | "win1258" => return Some(Self::Windows1258),
+            "ibm866" | "cp866" | "doscp866" | "866" => return Some(Self::Ibm866),
+            "koi8r" => return Some(Self::Koi8R),
+            "koi8u" => return Some(Self::Koi8U),
+            "macintosh" | "macroman" | "macosroman" => return Some(Self::Macintosh),
+            "xmaccyrillic" | "maccyrillic" | "macoscyrillic" => return Some(Self::MacCyrillic),
+            "shiftjis" | "sjis" | "cp932" | "windows31j" => return Some(Self::ShiftJis),
+            "eucjp" => return Some(Self::EucJp),
+            "iso2022jp" => return Some(Self::Iso2022Jp),
+            "gbk" | "gb2312" | "cp936" => return Some(Self::Gbk),
+            "gb18030" => return Some(Self::Gb18030),
+            "big5" | "cp950" | "big5hkscs" => return Some(Self::Big5),
+            "euckr" | "cp949" | "ksc5601" => return Some(Self::EucKr),
+            "ascii" | "usascii" => return Some(Self::Ascii),
+            _ => {}
         }
+        Encoding::for_label(trimmed.as_bytes()).map(Self::from_encoding_rs)
     }
 
     pub fn has_bom(&self) -> bool {
         matches!(self, Self::Utf8Bom | Self::Utf16Le | Self::Utf16Be)
     }
 
+    pub fn is_utf16(&self) -> bool {
+        matches!(
+            self,
+            Self::Utf16Le | Self::Utf16Be | Self::Utf16LeNoBom | Self::Utf16BeNoBom
+        )
+    }
+
     pub fn to_encoding_rs(&self) -> &'static Encoding {
         match self {
-            Self::Utf8 | Self::Utf8Bom => UTF_8,
-            Self::Utf16Le => UTF_16LE,
-            Self::Utf16Be => UTF_16BE,
-            Self::Windows1252 => WINDOWS_1252,
+            Self::Utf8 | Self::Utf8Bom | Self::Ascii => UTF_8,
+            Self::Utf16Le | Self::Utf16LeNoBom => UTF_16LE,
+            Self::Utf16Be | Self::Utf16BeNoBom => UTF_16BE,
+            Self::Windows1252 | Self::Iso8859_1 => WINDOWS_1252,
+            Self::Iso8859_2 => ISO_8859_2,
+            Self::Iso8859_3 => ISO_8859_3,
+            Self::Iso8859_4 => ISO_8859_4,
+            Self::Iso8859_5 => ISO_8859_5,
+            Self::Iso8859_6 => ISO_8859_6,
+            Self::Iso8859_7 => ISO_8859_7,
+            Self::Iso8859_8 => ISO_8859_8,
+            Self::Iso8859_8I => ISO_8859_8_I,
+            Self::Iso8859_10 => ISO_8859_10,
+            Self::Iso8859_13 => ISO_8859_13,
+            Self::Iso8859_14 => ISO_8859_14,
+            Self::Iso8859_15 => ISO_8859_15,
+            Self::Iso8859_16 => ISO_8859_16,
+            Self::Windows874 => WINDOWS_874,
+            Self::Windows1250 => WINDOWS_1250,
+            Self::Windows1251 => WINDOWS_1251,
+            Self::Windows1253 => WINDOWS_1253,
+            Self::Windows1254 => WINDOWS_1254,
+            Self::Windows1255 => WINDOWS_1255,
+            Self::Windows1256 => WINDOWS_1256,
+            Self::Windows1257 => WINDOWS_1257,
+            Self::Windows1258 => WINDOWS_1258,
+            Self::Ibm866 => IBM866,
+            Self::Koi8R => KOI8_R,
+            Self::Koi8U => KOI8_U,
+            Self::Macintosh => MACINTOSH,
+            Self::MacCyrillic => X_MAC_CYRILLIC,
             Self::ShiftJis => SHIFT_JIS,
+            Self::EucJp => EUC_JP,
+            Self::Iso2022Jp => ISO_2022_JP,
+            Self::Gbk => GBK,
+            Self::Gb18030 => GB18030,
+            Self::Big5 => BIG5,
+            Self::EucKr => EUC_KR,
         }
     }
 
@@ -94,22 +441,57 @@ impl TextEncoding {
                 }
                 out
             }
-            Self::Windows1252 => {
-                let (cow, _, _) = WINDOWS_1252.encode(text);
-                cow.into_owned()
+            Self::Utf16LeNoBom => {
+                let mut out = Vec::with_capacity(text.len() * 2);
+                for u in text.encode_utf16() {
+                    out.extend_from_slice(&u.to_le_bytes());
+                }
+                out
             }
-            Self::ShiftJis => {
-                let (cow, _, _) = SHIFT_JIS.encode(text);
+            Self::Utf16BeNoBom => {
+                let mut out = Vec::with_capacity(text.len() * 2);
+                for u in text.encode_utf16() {
+                    out.extend_from_slice(&u.to_be_bytes());
+                }
+                out
+            }
+            Self::Iso8859_1 => text
+                .chars()
+                .map(|c| {
+                    let cp = c as u32;
+                    if cp <= 0xFF {
+                        cp as u8
+                    } else {
+                        b'?'
+                    }
+                })
+                .collect(),
+            Self::Ascii => text
+                .chars()
+                .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+                .collect(),
+            other => {
+                let (cow, _, _) = other.to_encoding_rs().encode(text);
                 cow.into_owned()
             }
         }
     }
 
     /// Decode raw file bytes into UTF-8 text and detected/applied `TextEncoding`.
-    /// Rejects binary files (containing NUL bytes) and malformed byte sequences cleanly.
+    /// Auto-guessing (`files.autoGuessEncoding`) is enabled by default for compatibility.
+    /// Rejects binary files (containing NUL bytes, except valid UTF-16) and malformed byte sequences cleanly.
     pub fn decode(
         bytes: &[u8],
         hint: Option<TextEncoding>,
+    ) -> Result<(String, TextEncoding), FileSystemError> {
+        Self::decode_with_options(bytes, hint, true)
+    }
+
+    /// Decode raw file bytes with explicit control over `files.autoGuessEncoding`.
+    pub fn decode_with_options(
+        bytes: &[u8],
+        hint: Option<TextEncoding>,
+        auto_guess_encoding: bool,
     ) -> Result<(String, TextEncoding), FileSystemError> {
         // 1. Check explicit BOM first
         if let Some((enc, bom_len)) = Encoding::for_bom(bytes) {
@@ -127,105 +509,387 @@ impl TextEncoding {
                 return Ok((text.to_string(), TextEncoding::Utf8Bom));
             }
             if enc == UTF_16LE || enc == UTF_16BE {
-                if !payload.len().is_multiple_of(2) {
-                    return Err(FileSystemError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid UTF-16 byte length (odd number of bytes)",
-                    )));
-                }
-                let Some(cow) = enc.decode_without_bom_handling_and_without_replacement(payload)
-                else {
-                    return Err(FileSystemError::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "Invalid UTF-16 surrogate sequence",
-                    )));
-                };
-                if cow.contains('\0') {
-                    return Err(binary_file_error());
-                }
+                let decoded = decode_utf16_strict(enc, payload)?;
                 let detected = if enc == UTF_16LE {
                     TextEncoding::Utf16Le
                 } else {
                     TextEncoding::Utf16Be
                 };
-                return Ok((cow.into_owned(), detected));
+                return Ok((decoded, detected));
             }
         }
 
         // 2. Explicit UTF-16 hint without BOM
-        if let Some(enc_hint @ (TextEncoding::Utf16Le | TextEncoding::Utf16Be)) = hint {
-            if !bytes.len().is_multiple_of(2) {
-                return Err(FileSystemError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Invalid UTF-16 byte length (odd number of bytes)",
-                )));
-            }
-            let rs_enc = enc_hint.to_encoding_rs();
-            let Some(cow) = rs_enc.decode_without_bom_handling_and_without_replacement(bytes)
-            else {
-                return Err(FileSystemError::Io(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "Invalid UTF-16 surrogate sequence",
-                )));
-            };
-            if cow.contains('\0') {
-                return Err(binary_file_error());
-            }
-            return Ok((cow.into_owned(), enc_hint));
+        if let Some(enc_hint) = hint.filter(|e| e.is_utf16()) {
+            let decoded = decode_utf16_strict(enc_hint.to_encoding_rs(), bytes)?;
+            return Ok((decoded, enc_hint));
         }
 
-        // 3. Reject binary files containing NUL bytes
+        // 3. BOM-less UTF-16 LE / BE detection when NUL bytes are present
+        if hint.is_none() && bytes.contains(&0) {
+            if let Some((decoded, enc)) = detect_bomless_utf16(bytes) {
+                return Ok((decoded, enc));
+            }
+            return Err(binary_file_error());
+        }
+
+        // 4. Reject binary files containing NUL bytes
         if bytes.contains(&0) {
             return Err(binary_file_error());
         }
 
-        // 4. Explicit single-byte / multi-byte hint
+        // 5. Explicit non-UTF-16 encoding hint
         if let Some(enc_hint) = hint {
-            match enc_hint {
-                TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
-                    let text = std::str::from_utf8(bytes).map_err(|_| {
-                        FileSystemError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "Invalid UTF-8 file content",
-                        ))
-                    })?;
-                    return Ok((text.to_string(), enc_hint));
-                }
-                TextEncoding::Windows1252 => {
-                    let (cow, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
-                    return Ok((cow.into_owned(), TextEncoding::Windows1252));
-                }
-                TextEncoding::ShiftJis => {
-                    let Some(cow) =
-                        SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
-                    else {
-                        return Err(FileSystemError::Io(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "Invalid Shift-JIS byte sequence",
-                        )));
-                    };
-                    return Ok((cow.into_owned(), TextEncoding::ShiftJis));
-                }
-                TextEncoding::Utf16Le | TextEncoding::Utf16Be => unreachable!(),
+            return decode_with_explicit_encoding(bytes, enc_hint);
+        }
+
+        // 6. Strict UTF-8 check first (with ISO-2022-JP escape check because ISO-2022-JP is pure 7-bit ASCII!)
+        if auto_guess_encoding && looks_like_iso2022_jp(bytes) {
+            if let Some(cow) =
+                ISO_2022_JP.decode_without_bom_handling_and_without_replacement(bytes)
+            {
+                return Ok((cow.into_owned(), TextEncoding::Iso2022Jp));
             }
         }
 
-        // 5. Auto-detect: strict UTF-8 first, then Shift-JIS heuristic, then Windows-1252
         if let Ok(text) = std::str::from_utf8(bytes) {
             return Ok((text.to_string(), TextEncoding::Utf8));
         }
 
-        if let Some(sjis_cow) =
-            SHIFT_JIS.decode_without_bom_handling_and_without_replacement(bytes)
-        {
-            if looks_like_shift_jis(bytes, &sjis_cow) {
-                return Ok((sjis_cow.into_owned(), TextEncoding::ShiftJis));
-            }
+        // 7. When `files.autoGuessEncoding` is false, decode lossily as UTF-8 (VS Code default).
+        if !auto_guess_encoding {
+            let (cow, _) = UTF_8.decode_without_bom_handling(bytes);
+            return Ok((cow.into_owned(), TextEncoding::Utf8));
         }
 
-        let (win_cow, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
-        Ok((win_cow.into_owned(), TextEncoding::Windows1252))
+        // 8. `files.autoGuessEncoding` heuristic across CJK and single-byte encodings
+        let guessed = Self::guess_encoding(bytes).unwrap_or(TextEncoding::Windows1252);
+        let (cow, _) = guessed.to_encoding_rs().decode_without_bom_handling(bytes);
+        Ok((cow.into_owned(), guessed))
     }
+
+    /// Heuristic encoding detector (`files.autoGuessEncoding`).
+    /// Returns `None` if `bytes` appear to be binary.
+    pub fn guess_encoding(bytes: &[u8]) -> Option<TextEncoding> {
+        if let Some((enc, _)) = Encoding::for_bom(bytes) {
+            if enc == UTF_8 {
+                return Some(TextEncoding::Utf8Bom);
+            }
+            if enc == UTF_16LE {
+                return Some(TextEncoding::Utf16Le);
+            }
+            if enc == UTF_16BE {
+                return Some(TextEncoding::Utf16Be);
+            }
+        }
+        if bytes.contains(&0) {
+            return detect_bomless_utf16(bytes).map(|(_, enc)| enc);
+        }
+        if looks_like_iso2022_jp(bytes) {
+            return Some(TextEncoding::Iso2022Jp);
+        }
+        if std::str::from_utf8(bytes).is_ok() {
+            return Some(TextEncoding::Utf8);
+        }
+
+        // Probe multi-byte CJK encodings with strict (replacement-free) decoding and script scoring.
+        let mut best_cjk: Option<(i32, TextEncoding)> = None;
+        for enc in [
+            TextEncoding::ShiftJis,
+            TextEncoding::EucJp,
+            TextEncoding::EucKr,
+            TextEncoding::Gb18030,
+            TextEncoding::Big5,
+        ] {
+            if let Some(decoded) = enc
+                .to_encoding_rs()
+                .decode_without_bom_handling_and_without_replacement(bytes)
+            {
+                let score = score_cjk_candidate(enc, bytes, &decoded);
+                if score > 0 && best_cjk.is_none_or(|(best_s, _)| score > best_s) {
+                    best_cjk = Some((score, enc));
+                }
+            }
+        }
+        if let Some((_, enc)) = best_cjk {
+            return Some(enc);
+        }
+
+        // Probe single-byte script distributions (Cyrillic Windows-1251 vs KOI8-R vs Western Windows-1252).
+        if let Some(sb_enc) = guess_single_byte_encoding(bytes) {
+            return Some(sb_enc);
+        }
+
+        Some(TextEncoding::Windows1252)
+    }
+}
+
+fn decode_utf16_strict(
+    enc: &'static Encoding,
+    payload: &[u8],
+) -> Result<String, FileSystemError> {
+    if !payload.len().is_multiple_of(2) {
+        return Err(FileSystemError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid UTF-16 byte length (odd number of bytes)",
+        )));
+    }
+    let Some(cow) = enc.decode_without_bom_handling_and_without_replacement(payload) else {
+        return Err(FileSystemError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Invalid UTF-16 surrogate sequence",
+        )));
+    };
+    if cow.contains('\0') {
+        return Err(binary_file_error());
+    }
+    Ok(cow.into_owned())
+}
+
+fn decode_with_explicit_encoding(
+    bytes: &[u8],
+    enc_hint: TextEncoding,
+) -> Result<(String, TextEncoding), FileSystemError> {
+    match enc_hint {
+        TextEncoding::Utf8 | TextEncoding::Utf8Bom => {
+            let text = std::str::from_utf8(bytes).map_err(|_| {
+                FileSystemError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid UTF-8 file content",
+                ))
+            })?;
+            Ok((text.to_string(), enc_hint))
+        }
+        TextEncoding::Ascii => {
+            if !bytes.is_ascii() {
+                return Err(FileSystemError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Invalid US-ASCII file content",
+                )));
+            }
+            let text = std::str::from_utf8(bytes).unwrap_or_default().to_string();
+            Ok((text, TextEncoding::Ascii))
+        }
+        TextEncoding::Iso8859_1 => {
+            let text: String = bytes.iter().map(|&b| b as char).collect();
+            Ok((text, TextEncoding::Iso8859_1))
+        }
+        TextEncoding::ShiftJis
+        | TextEncoding::EucJp
+        | TextEncoding::Iso2022Jp
+        | TextEncoding::Gbk
+        | TextEncoding::Gb18030
+        | TextEncoding::Big5
+        | TextEncoding::EucKr => {
+            let Some(cow) = enc_hint
+                .to_encoding_rs()
+                .decode_without_bom_handling_and_without_replacement(bytes)
+            else {
+                return Err(FileSystemError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("Invalid {} byte sequence", enc_hint.label()),
+                )));
+            };
+            Ok((cow.into_owned(), enc_hint))
+        }
+        other => {
+            let (cow, _) = other.to_encoding_rs().decode_without_bom_handling(bytes);
+            Ok((cow.into_owned(), other))
+        }
+    }
+}
+
+fn is_printable_ascii_or_ws(b: u8) -> bool {
+    matches!(b, b'\t' | b'\n' | b'\r' | 0x20..=0x7E)
+}
+
+fn detect_bomless_utf16(bytes: &[u8]) -> Option<(String, TextEncoding)> {
+    if bytes.len() < 4 || !bytes.len().is_multiple_of(2) {
+        return None;
+    }
+    let sample_len = bytes.len().min(4096) & !1;
+    let pairs = sample_len / 2;
+    let mut le_ascii = 0usize;
+    let mut be_ascii = 0usize;
+    let mut even_nuls = 0usize;
+    let mut odd_nuls = 0usize;
+
+    for &[b0, b1] in bytes[..sample_len].as_chunks::<2>().0 {
+        if b0 == 0 && b1 == 0 {
+            return None;
+        }
+        if b0 == 0 {
+            even_nuls += 1;
+            if is_printable_ascii_or_ws(b1) {
+                be_ascii += 1;
+            }
+        }
+        if b1 == 0 {
+            odd_nuls += 1;
+            if is_printable_ascii_or_ws(b0) {
+                le_ascii += 1;
+            }
+        }
+    }
+
+    let validate = |enc: &'static Encoding, out_enc: TextEncoding| -> Option<(String, TextEncoding)> {
+        let cow = enc.decode_without_bom_handling_and_without_replacement(bytes)?;
+        if cow.contains('\0') {
+            return None;
+        }
+        let mut total_chars = 0usize;
+        let mut bad_ctrl = 0usize;
+        for ch in cow.chars().take(2048) {
+            total_chars += 1;
+            if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+                bad_ctrl += 1;
+            }
+        }
+        if total_chars == 0 || bad_ctrl * 50 > total_chars {
+            return None;
+        }
+        Some((cow.into_owned(), out_enc))
+    };
+
+    if le_ascii * 10 >= pairs * 6 && odd_nuls >= le_ascii && even_nuls * 10 <= pairs {
+        if let Some(res) = validate(UTF_16LE, TextEncoding::Utf16LeNoBom) {
+            return Some(res);
+        }
+    }
+    if be_ascii * 10 >= pairs * 6 && even_nuls >= be_ascii && odd_nuls * 10 <= pairs {
+        if let Some(res) = validate(UTF_16BE, TextEncoding::Utf16BeNoBom) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+fn looks_like_iso2022_jp(bytes: &[u8]) -> bool {
+    bytes.windows(3).any(|w| {
+        w == b"\x1B$B" || w == b"\x1B$@" || w == b"\x1B(J" || w == b"\x1B(I"
+    })
+}
+
+fn score_cjk_candidate(enc: TextEncoding, raw: &[u8], decoded: &str) -> i32 {
+    let mut hiragana_katakana = 0i32;
+    let mut cjk_ideographs = 0i32;
+    let mut hangul = 0i32;
+    let mut cjk_punct = 0i32;
+    let mut control_penalty = 0i32;
+
+    for c in decoded.chars().take(4096) {
+        match c {
+            '\u{3040}'..='\u{30FF}' => hiragana_katakana += 1,
+            '\u{4E00}'..='\u{9FFF}' => cjk_ideographs += 1,
+            '\u{AC00}'..='\u{D7AF}' => hangul += 1,
+            '\u{3000}'..='\u{303F}' | '\u{FF01}'..='\u{FF60}' => cjk_punct += 1,
+            c if c.is_control() && !matches!(c, '\t' | '\n' | '\r') => control_penalty += 20,
+            _ => {}
+        }
+    }
+
+    match enc {
+        TextEncoding::ShiftJis => {
+            if !looks_like_shift_jis(raw, decoded) {
+                return 0;
+            }
+            let score = hiragana_katakana * 12 + cjk_ideographs * 4 + cjk_punct * 3 - control_penalty;
+            if hiragana_katakana > 0 || cjk_ideographs >= 2 {
+                score
+            } else {
+                0
+            }
+        }
+        TextEncoding::EucJp => {
+            let has_euc_kana_prefix = raw.windows(2).any(|w| (w[0] == 0xA4 || w[0] == 0xA5) && w[1] >= 0xA1);
+            if !has_euc_kana_prefix && hiragana_katakana == 0 {
+                return 0;
+            }
+            hiragana_katakana * 14 + cjk_ideographs * 4 + cjk_punct * 2 - control_penalty
+        }
+        TextEncoding::EucKr => {
+            if hangul < 2 {
+                return 0;
+            }
+            hangul * 15 + cjk_punct * 2 - control_penalty
+        }
+        TextEncoding::Gb18030 => {
+            if cjk_ideographs < 2 {
+                return 0;
+            }
+            // Prefer GB18030 for Simplified Chinese when no kana/hangul dominate
+            cjk_ideographs * 6 + cjk_punct * 2 - control_penalty
+        }
+        TextEncoding::Big5 => {
+            if cjk_ideographs < 2 {
+                return 0;
+            }
+            // Big5 lead bytes 0xA1..=0xF9 with trail 0x40..=0x7E or 0xA1..=0xFE
+            let has_big5_low_trail = raw
+                .windows(2)
+                .any(|w| (0xA1..=0xF9).contains(&w[0]) && (0x40..=0x7E).contains(&w[1]));
+            let bonus = if has_big5_low_trail { 12 } else { 0 };
+            cjk_ideographs * 5 + bonus + cjk_punct - control_penalty
+        }
+        _ => 0,
+    }
+}
+
+fn guess_single_byte_encoding(bytes: &[u8]) -> Option<TextEncoding> {
+    let sample = &bytes[..bytes.len().min(4096)];
+    let high_bytes: Vec<u8> = sample.iter().copied().filter(|&b| b >= 0x80).collect();
+    if high_bytes.len() < 4 {
+        return None;
+    }
+
+    // Count consecutive runs of high bytes (Cyrillic/Greek/Hebrew/Arabic words form long
+    // runs of bytes >= 0xC0, whereas Western Latin-1/1252 has isolated accented bytes).
+    let mut in_run = 0usize;
+    let mut high_in_runs = 0usize;
+    for &b in sample {
+        if b >= 0x80 {
+            in_run += 1;
+        } else {
+            if in_run >= 3 {
+                high_in_runs += in_run;
+            }
+            in_run = 0;
+        }
+    }
+    if in_run >= 3 {
+        high_in_runs += in_run;
+    }
+
+    if high_in_runs * 10 < high_bytes.len() * 6 {
+        return None;
+    }
+
+    // Score Cyrillic Windows-1251 vs KOI8-R by lowercase frequent Russian letter density.
+    let mut win1251_score = 0usize;
+    let mut koi8r_score = 0usize;
+    for &b in &high_bytes {
+        // Common Russian lowercase letters (о, е, а, и, н, т, с, р, в, л) in Windows-1251
+        if matches!(b, 0xEE | 0xE5 | 0xE0 | 0xE8 | 0xED | 0xF2 | 0xF1 | 0xF0 | 0xE2 | 0xEB) {
+            win1251_score += 2;
+        } else if (0xE0..=0xFF).contains(&b) {
+            win1251_score += 1;
+        }
+        // Common Russian lowercase letters in KOI8-R (0xC0..=0xDF)
+        if matches!(b, 0xCF | 0xC5 | 0xC1 | 0xC9 | 0xCE | 0xD4 | 0xD3 | 0xD2 | 0xD7 | 0xCC) {
+            koi8r_score += 2;
+        } else if (0xC0..=0xDF).contains(&b) {
+            koi8r_score += 1;
+        }
+    }
+
+    if win1251_score > koi8r_score && win1251_score * 10 >= high_bytes.len() * 12 {
+        return Some(TextEncoding::Windows1251);
+    }
+    if koi8r_score > win1251_score && koi8r_score * 10 >= high_bytes.len() * 12 {
+        return Some(TextEncoding::Koi8R);
+    }
+
+    None
 }
 
 fn binary_file_error() -> FileSystemError {
@@ -233,6 +897,57 @@ fn binary_file_error() -> FileSystemError {
         std::io::ErrorKind::InvalidData,
         "Binary file detected (contains NUL bytes)",
     ))
+}
+
+/// Format raw binary bytes into a readable read-only hexadecimal + ASCII dump.
+/// Output is bounded to `max_bytes` (with a trailing truncation notice when exceeded)
+/// so huge binary files never cause unbounded allocations.
+pub fn format_hex_dump(bytes: &[u8], max_bytes: usize) -> String {
+    let limit = bytes.len().min(max_bytes);
+    let rows = limit.div_ceil(16);
+    let mut out = String::with_capacity(rows * 78 + 96);
+
+    for row in 0..rows {
+        let base = row * 16;
+        let end = (base + 16).min(limit);
+        let slice = &bytes[base..end];
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{base:08x}  ");
+        for i in 0..16 {
+            if i == 8 {
+                out.push(' ');
+            }
+            if let Some(&b) = slice.get(i) {
+                let _ = write!(&mut out, "{b:02x} ");
+            } else {
+                out.push_str("   ");
+            }
+        }
+        out.push_str(" |");
+        for &b in slice {
+            if (0x20..=0x7E).contains(&b) {
+                out.push(b as char);
+            } else {
+                out.push('.');
+            }
+        }
+        out.push('|');
+        if row + 1 < rows || bytes.len() > limit {
+            out.push('\n');
+        }
+    }
+
+    if bytes.len() > limit {
+        use std::fmt::Write as _;
+        let _ = write!(
+            &mut out,
+            "... ({} more bytes omitted; total {} bytes, read-only binary hex view)",
+            bytes.len() - limit,
+            bytes.len()
+        );
+    }
+
+    out
 }
 
 fn looks_like_shift_jis(raw: &[u8], decoded: &str) -> bool {
@@ -273,8 +988,31 @@ impl EndOfLine {
         }
     }
 
+    /// Majority EOL detection: selects `Crlf` only when `\r\n` endings outnumber bare `\n` endings.
     pub fn detect(text: &str) -> Self {
-        if text.contains("\r\n") {
+        let mut crlf = 0usize;
+        let mut lf_only = 0usize;
+        let bytes = text.as_bytes();
+        for (i, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                if i > 0 && bytes[i - 1] == b'\r' {
+                    crlf += 1;
+                } else {
+                    lf_only += 1;
+                }
+            }
+        }
+        if crlf > lf_only {
+            Self::Crlf
+        } else {
+            Self::Lf
+        }
+    }
+
+    /// Zero-copy majority EOL detection directly over a `PieceTable`.
+    pub fn detect_from_piece_table(buf: &PieceTable) -> Self {
+        let (crlf, lf_only) = buf.detect_eol_counts();
+        if crlf > lf_only {
             Self::Crlf
         } else {
             Self::Lf
@@ -298,9 +1036,20 @@ pub struct TextDocument {
     pub is_dirty: bool,
     pub version_id: u64,
     pub saved_version_id: u64,
+    /// Content-state version used to clear `is_dirty` when undoing/redoing back to the saved state.
+    pub alternative_version_id: u64,
+    /// `alternative_version_id` recorded at the last save/open/revert.
+    pub saved_alternative_version_id: u64,
+    next_alt_version_id: u64,
     pub language_id: String,
     pub encoding: TextEncoding,
     pub eol: EndOfLine,
+    /// `true` when opened through the read-only binary/hex viewer fallback.
+    pub is_binary: bool,
+    /// `true` when mutations are disallowed (e.g. binary hex viewer fallback).
+    pub is_read_only: bool,
+    /// Raw bytes retained for binary hex viewer documents.
+    pub raw_binary: Option<Arc<Vec<u8>>>,
     pub on_did_change_dirty: Emitter<bool>,
     pub on_did_save: Emitter<PathBuf>,
 }
@@ -324,9 +1073,39 @@ impl TextDocument {
             is_dirty: false,
             version_id: 1,
             saved_version_id: 1,
+            alternative_version_id: 0,
+            saved_alternative_version_id: 0,
+            next_alt_version_id: 1,
             language_id: lang,
             encoding: TextEncoding::Utf8,
             eol: EndOfLine::detect(content),
+            is_binary: false,
+            is_read_only: false,
+            raw_binary: None,
+            on_did_change_dirty: Emitter::new(),
+            on_did_save: Emitter::new(),
+        }
+    }
+
+    /// Construct a read-only binary/hex viewer document from raw bytes.
+    pub fn from_binary_bytes(bytes: Vec<u8>, path: Option<PathBuf>) -> Self {
+        let hex_view = format_hex_dump(&bytes, DEFAULT_BINARY_HEX_PREVIEW_BYTES);
+        Self {
+            buffer: Arc::new(RwLock::new(PieceTable::from_str(&hex_view))),
+            path,
+            metadata: None,
+            is_dirty: false,
+            version_id: 1,
+            saved_version_id: 1,
+            alternative_version_id: 0,
+            saved_alternative_version_id: 0,
+            next_alt_version_id: 1,
+            language_id: "plaintext".to_string(),
+            encoding: TextEncoding::Utf8,
+            eol: EndOfLine::Lf,
+            is_binary: true,
+            is_read_only: true,
+            raw_binary: Some(Arc::new(bytes)),
             on_did_change_dirty: Emitter::new(),
             on_did_save: Emitter::new(),
         }
@@ -344,8 +1123,14 @@ impl TextDocument {
         self.eol
     }
 
+    /// Update the document's line-ending mode AND convert all line endings in the underlying buffer.
     pub fn set_eol(&mut self, eol: EndOfLine) {
+        let converted = self.buffer.write().replace_all_eol(eol == EndOfLine::Crlf);
+        let mode_changed = self.eol != eol;
         self.eol = eol;
+        if converted || mode_changed {
+            self.mark_edited();
+        }
     }
 
     /// Open an existing file from disk synchronously with encoding auto-detection.
@@ -358,16 +1143,27 @@ impl TextDocument {
 
     /// Open an existing file from disk synchronously with an optional explicit encoding.
     pub fn open_with_encoding_sync<P: AsRef<Path>>(
+        fs: &FileSystemService,
+        path: P,
+        encoding_hint: Option<TextEncoding>,
+    ) -> Result<Self, FileSystemError> {
+        Self::open_with_options_sync(fs, path, encoding_hint, true)
+    }
+
+    /// Open an existing file synchronously with explicit encoding hint and `files.autoGuessEncoding` toggle.
+    pub fn open_with_options_sync<P: AsRef<Path>>(
         _fs: &FileSystemService,
         path: P,
         encoding_hint: Option<TextEncoding>,
+        auto_guess_encoding: bool,
     ) -> Result<Self, FileSystemError> {
         let p = path.as_ref();
         if !rustcode_platform::workspace_fs::exists(p) {
             return Err(FileSystemError::NotFound(p.to_path_buf()));
         }
         let raw_bytes = rustcode_platform::workspace_fs::read(p)?;
-        let (content, encoding) = TextEncoding::decode(&raw_bytes, encoding_hint)?;
+        let (content, encoding) =
+            TextEncoding::decode_with_options(&raw_bytes, encoding_hint, auto_guess_encoding)?;
         let meta = FileSystemService::compute_metadata(p, &content)?;
 
         let mut doc = Self::new(&content, Some(p.to_path_buf()), None);
@@ -375,7 +1171,49 @@ impl TextDocument {
         doc.metadata = Some(meta);
         doc.is_dirty = false;
         doc.saved_version_id = doc.version_id;
+        doc.saved_alternative_version_id = doc.alternative_version_id;
         Ok(doc)
+    }
+
+    /// Open a file synchronously, falling back to a read-only hex viewer buffer when binary content is detected.
+    pub fn open_or_binary_sync<P: AsRef<Path>>(
+        _fs: &FileSystemService,
+        path: P,
+        encoding_hint: Option<TextEncoding>,
+        auto_guess_encoding: bool,
+    ) -> Result<Self, FileSystemError> {
+        let p = path.as_ref();
+        if !rustcode_platform::workspace_fs::exists(p) {
+            return Err(FileSystemError::NotFound(p.to_path_buf()));
+        }
+        let raw_bytes = rustcode_platform::workspace_fs::read(p)?;
+        match TextEncoding::decode_with_options(&raw_bytes, encoding_hint, auto_guess_encoding) {
+            Ok((content, encoding)) => {
+                let meta = FileSystemService::compute_metadata(p, &content)?;
+                let mut doc = Self::new(&content, Some(p.to_path_buf()), None);
+                doc.encoding = encoding;
+                doc.metadata = Some(meta);
+                doc.is_dirty = false;
+                doc.saved_version_id = doc.version_id;
+                doc.saved_alternative_version_id = doc.alternative_version_id;
+                Ok(doc)
+            }
+            Err(FileSystemError::Io(ref io_err))
+                if io_err.kind() == std::io::ErrorKind::InvalidData =>
+            {
+                let mut doc = Self::from_binary_bytes(raw_bytes, Some(p.to_path_buf()));
+                if let Ok(meta) = std::fs::metadata(p) {
+                    doc.metadata = Some(FileMetadata {
+                        path: p.to_path_buf(),
+                        mtime: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+                        size: meta.len(),
+                        hash: 0,
+                    });
+                }
+                Ok(doc)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     /// Open an existing file from disk asynchronously with encoding auto-detection.
@@ -396,11 +1234,24 @@ impl TextDocument {
         self.buffer.read().to_string()
     }
 
-    /// Notify document that buffer content has changed.
+    /// Notify document that buffer content has changed with a fresh state ID.
     pub fn mark_edited(&mut self) {
+        let state_id = self.next_alt_version_id;
+        self.next_alt_version_id = self.next_alt_version_id.wrapping_add(1).max(1);
+        self.mark_state_id(state_id);
+    }
+
+    /// Notify document that buffer content transitioned to a known undo/redo `state_id`.
+    /// Increments monotonic `version_id` (for LSP `didChange`) and clears `is_dirty`
+    /// automatically when `state_id` returns to `saved_alternative_version_id`.
+    pub fn mark_state_id(&mut self, state_id: u64) {
         self.version_id = self.version_id.wrapping_add(1);
+        self.alternative_version_id = state_id;
+        if state_id >= self.next_alt_version_id {
+            self.next_alt_version_id = state_id.wrapping_add(1).max(1);
+        }
         let was_dirty = self.is_dirty;
-        self.is_dirty = self.version_id != self.saved_version_id;
+        self.is_dirty = self.alternative_version_id != self.saved_alternative_version_id;
 
         if was_dirty != self.is_dirty {
             self.on_did_change_dirty.fire(self.is_dirty);
@@ -411,6 +1262,7 @@ impl TextDocument {
     pub fn mark_saved(&mut self, metadata: FileMetadata) {
         self.metadata = Some(metadata.clone());
         self.saved_version_id = self.version_id;
+        self.saved_alternative_version_id = self.alternative_version_id;
         if self.is_dirty {
             self.is_dirty = false;
             self.on_did_change_dirty.fire(false);
@@ -498,6 +1350,7 @@ impl TextDocument {
         self.eol = EndOfLine::detect(&content);
         self.metadata = Some(meta);
         self.saved_version_id = self.version_id;
+        self.saved_alternative_version_id = self.alternative_version_id;
         if self.is_dirty {
             self.is_dirty = false;
             self.on_did_change_dirty.fire(false);
@@ -506,7 +1359,7 @@ impl TextDocument {
     }
 }
 
-fn write_atomic_bytes_sync(
+pub(crate) fn write_atomic_bytes_sync(
     fs: &FileSystemService,
     target: &Path,
     bytes: &[u8],
@@ -557,7 +1410,7 @@ fn write_atomic_bytes_sync(
     Ok(metadata)
 }
 
-async fn write_atomic_bytes_async(
+pub(crate) async fn write_atomic_bytes_async(
     fs: &FileSystemService,
     target: &Path,
     bytes: &[u8],
@@ -726,6 +1579,158 @@ mod tests {
             err,
             FileSystemError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::InvalidData
         ));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_document_40_plus_encodings_and_roundtrips() {
+        let all = TextEncoding::all();
+        assert!(
+            all.len() >= 40,
+            "expected at least 40 encodings, got {}",
+            all.len()
+        );
+        let mut ids = std::collections::HashSet::new();
+        for &enc in all {
+            assert!(!enc.id().is_empty());
+            assert!(!enc.label().is_empty());
+            assert!(ids.insert(enc.id()), "duplicate encoding id {}", enc.id());
+            assert_eq!(TextEncoding::from_label(enc.id()), Some(enc));
+            assert_eq!(TextEncoding::from_label(enc.label()), Some(enc));
+        }
+
+        // Round-trip representative encodings across Unicode, CJK, Cyrillic, Hebrew, Arabic, Greek, Western, Central European
+        let samples: &[(TextEncoding, &str)] = &[
+            (TextEncoding::Utf8, "hello café 🦀"),
+            (TextEncoding::Utf8Bom, "hello café 🦀"),
+            (TextEncoding::Utf16Le, "UTF-16 LE café 🚀"),
+            (TextEncoding::Utf16Be, "UTF-16 BE café 🚀"),
+            (TextEncoding::Utf16LeNoBom, "NoBOM LE café"),
+            (TextEncoding::Utf16BeNoBom, "NoBOM BE café"),
+            (TextEncoding::ShiftJis, "日本語のテスト"),
+            (TextEncoding::EucJp, "日本語のテスト"),
+            (TextEncoding::Iso2022Jp, "日本語のテスト"),
+            (TextEncoding::EucKr, "안녕하세요 테스트"),
+            (TextEncoding::Gb18030, "中文编码测试"),
+            (TextEncoding::Gbk, "中文编码测试"),
+            (TextEncoding::Big5, "繁體中文測試"),
+            (TextEncoding::Windows1250, "zażółć gęślą jaźń"),
+            (TextEncoding::Windows1251, "Привет мир"),
+            (TextEncoding::Windows1252, "café résumé naïve"),
+            (TextEncoding::Windows1253, "Καλημέρα κόσμε"),
+            (TextEncoding::Windows1254, "İstanbul Türkçe"),
+            (TextEncoding::Windows1255, "שלום עולם"),
+            (TextEncoding::Windows1256, "مرحبا بالعالم"),
+            (TextEncoding::Windows1257, "Lietuvių kalba"),
+            (TextEncoding::Windows1258, "Xin chào"),
+            (TextEncoding::Koi8R, "Привет мир"),
+            (TextEncoding::Koi8U, "Привіт світ"),
+            (TextEncoding::Ibm866, "Привет мир"),
+            (TextEncoding::Iso8859_2, "zażółć gęślą jaźń"),
+            (TextEncoding::Iso8859_5, "Привет мир"),
+            (TextEncoding::Iso8859_7, "Καλημέρα κόσμε"),
+            (TextEncoding::Iso8859_8, "שלום עולם"),
+            (TextEncoding::Iso8859_15, "café €"),
+            (TextEncoding::Windows874, "สวัสดีครับ"),
+            (TextEncoding::Macintosh, "café résumé"),
+        ];
+        for &(enc, sample) in samples {
+            let encoded = enc.encode(sample);
+            let (decoded, used_enc) = TextEncoding::decode(&encoded, Some(enc)).unwrap();
+            assert_eq!(used_enc, enc, "encoding mismatch for {:?}", enc);
+            assert_eq!(decoded, sample, "round-trip failed for {:?}", enc);
+        }
+    }
+
+    #[test]
+    fn test_document_bomless_utf16_and_auto_guess_encoding() {
+        // 1. BOM-less UTF-16 LE & BE detection
+        let src = "fn main() {\n    println!(\"hello world\");\n}\n";
+        let le_no_bom = TextEncoding::Utf16LeNoBom.encode(src);
+        let (dec_le, enc_le) = TextEncoding::decode_with_options(&le_no_bom, None, false).unwrap();
+        assert_eq!(enc_le, TextEncoding::Utf16LeNoBom);
+        assert_eq!(dec_le, src);
+
+        let be_no_bom = TextEncoding::Utf16BeNoBom.encode(src);
+        let (dec_be, enc_be) = TextEncoding::decode_with_options(&be_no_bom, None, false).unwrap();
+        assert_eq!(enc_be, TextEncoding::Utf16BeNoBom);
+        assert_eq!(dec_be, src);
+
+        // 2. ISO-2022-JP, Shift-JIS, EUC-JP, Windows-1251, KOI8-R auto-guess
+        let jp = "日本語のテキストファイルです。コードのエンコーディング自動判別テスト。";
+        let iso_bytes = TextEncoding::Iso2022Jp.encode(jp);
+        let (dec_iso, enc_iso) = TextEncoding::decode_with_options(&iso_bytes, None, true).unwrap();
+        assert_eq!(enc_iso, TextEncoding::Iso2022Jp);
+        assert_eq!(dec_iso, jp);
+
+        let sjis_bytes = TextEncoding::ShiftJis.encode(jp);
+        let (dec_sjis, enc_sjis) =
+            TextEncoding::decode_with_options(&sjis_bytes, None, true).unwrap();
+        assert_eq!(enc_sjis, TextEncoding::ShiftJis);
+        assert_eq!(dec_sjis, jp);
+
+        let eucjp_bytes = TextEncoding::EucJp.encode(jp);
+        let (dec_eucjp, enc_eucjp) =
+            TextEncoding::decode_with_options(&eucjp_bytes, None, true).unwrap();
+        assert_eq!(enc_eucjp, TextEncoding::EucJp);
+        assert_eq!(dec_eucjp, jp);
+
+        let ru = "Привет мир! Это тест автоматического определения кодировки текста на русском языке.";
+        let w1251_bytes = TextEncoding::Windows1251.encode(ru);
+        let (dec_1251, enc_1251) =
+            TextEncoding::decode_with_options(&w1251_bytes, None, true).unwrap();
+        assert_eq!(enc_1251, TextEncoding::Windows1251);
+        assert_eq!(dec_1251, ru);
+
+        let koi8r_bytes = TextEncoding::Koi8R.encode(ru);
+        let (dec_koi, enc_koi) =
+            TextEncoding::decode_with_options(&koi8r_bytes, None, true).unwrap();
+        assert_eq!(enc_koi, TextEncoding::Koi8R);
+        assert_eq!(dec_koi, ru);
+
+        // When auto_guess == false, non-UTF8 bytes decode lossily as UTF-8 (VS Code default)
+        let (_, enc_no_guess) =
+            TextEncoding::decode_with_options(&w1251_bytes, None, false).unwrap();
+        assert_eq!(enc_no_guess, TextEncoding::Utf8);
+    }
+
+    #[test]
+    fn test_document_majority_eol_buffer_converting_set_eol_and_binary_hex_viewer() {
+        // Majority EOL detection
+        assert_eq!(EndOfLine::detect("a\r\nb\r\nc\nd"), EndOfLine::Crlf);
+        assert_eq!(EndOfLine::detect("a\r\nb\nc\nd"), EndOfLine::Lf);
+        assert_eq!(EndOfLine::detect("a\r\nb\nc"), EndOfLine::Lf); // tie defaults to LF
+
+        // Buffer-converting set_eol
+        let mut doc = TextDocument::new("one\ntwo\nthree", None, Some("plaintext"));
+        assert_eq!(doc.eol, EndOfLine::Lf);
+        assert!(!doc.is_dirty);
+        doc.set_eol(EndOfLine::Crlf);
+        assert_eq!(doc.eol, EndOfLine::Crlf);
+        assert_eq!(doc.text(), "one\r\ntwo\r\nthree");
+        assert!(doc.is_dirty);
+        doc.set_eol(EndOfLine::Lf);
+        assert_eq!(doc.eol, EndOfLine::Lf);
+        assert_eq!(doc.text(), "one\ntwo\nthree");
+
+        // Binary / hex viewer fallback
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rustcode_bin_{}", uuid::Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let p_bin = tmp_dir.join("sample.bin");
+        let raw = b"\x7FELF\x00\x01\x02\x00HelloBin!\xFF\x00".to_vec();
+        std::fs::write(&p_bin, &raw).unwrap();
+
+        let fs = FileSystemService::new();
+        let bin_doc = TextDocument::open_or_binary_sync(&fs, &p_bin, None, false).unwrap();
+        assert!(bin_doc.is_binary);
+        assert!(bin_doc.is_read_only);
+        assert_eq!(bin_doc.raw_binary.as_deref(), Some(&raw));
+        let dump = bin_doc.text();
+        assert!(dump.contains("00000000  "));
+        assert!(dump.contains("7f 45 4c 46"));
+        assert!(dump.contains("HelloBin"));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

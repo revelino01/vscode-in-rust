@@ -55,6 +55,9 @@ impl Rgba {
     /// Parse hex color string `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`.
     pub fn from_hex(hex: &str) -> Option<Self> {
         let clean = hex.trim().trim_start_matches('#');
+        if !clean.is_ascii() {
+            return None;
+        }
         match clean.len() {
             3 => {
                 let r = u8::from_str_radix(&clean[0..1].repeat(2), 16).ok()? as f32 / 255.0;

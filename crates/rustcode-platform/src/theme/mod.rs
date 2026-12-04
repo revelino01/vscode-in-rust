@@ -2,9 +2,13 @@
 
 use crate::configuration::{ConfigurationService, ConfigurationTarget};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
+const EMBEDDED_DARK_VS_JSON: &str =
+    include_str!("../../../../resources/default-themes/dark_vs.json");
+const EMBEDDED_LIGHT_VS_JSON: &str =
+    include_str!("../../../../resources/default-themes/light_vs.json");
 const EMBEDDED_DARK_PLUS_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_plus.json");
 const EMBEDDED_LIGHT_PLUS_JSON: &str =
@@ -13,12 +17,57 @@ const EMBEDDED_DARK_MODERN_JSON: &str =
     include_str!("../../../../resources/default-themes/dark_modern.json");
 const EMBEDDED_LIGHT_MODERN_JSON: &str =
     include_str!("../../../../resources/default-themes/light_modern.json");
+const EMBEDDED_MONOKAI_JSON: &str =
+    include_str!("../../../../resources/default-themes/monokai.json");
+const EMBEDDED_MONOKAI_DIMMED_JSON: &str =
+    include_str!("../../../../resources/default-themes/monokai_dimmed.json");
+const EMBEDDED_SOLARIZED_DARK_JSON: &str =
+    include_str!("../../../../resources/default-themes/solarized_dark.json");
+const EMBEDDED_SOLARIZED_LIGHT_JSON: &str =
+    include_str!("../../../../resources/default-themes/solarized_light.json");
+const EMBEDDED_ABYSS_JSON: &str =
+    include_str!("../../../../resources/default-themes/abyss.json");
+const EMBEDDED_KIMBIE_DARK_JSON: &str =
+    include_str!("../../../../resources/default-themes/kimbie_dark.json");
+const EMBEDDED_QUIETLIGHT_JSON: &str =
+    include_str!("../../../../resources/default-themes/quietlight.json");
+const EMBEDDED_RED_JSON: &str =
+    include_str!("../../../../resources/default-themes/red.json");
+const EMBEDDED_TOMORROW_NIGHT_BLUE_JSON: &str =
+    include_str!("../../../../resources/default-themes/tomorrow_night_blue.json");
 const EMBEDDED_SETI_ICON_THEME_JSON: &str =
     include_str!("../../../../resources/icon-themes/vs-seti-icon-theme.json");
 const EMBEDDED_HC_BLACK_JSON: &str =
     include_str!("../../../../resources/themes/hc_black.json");
 const EMBEDDED_HC_LIGHT_JSON: &str =
     include_str!("../../../../resources/themes/hc_light.json");
+
+fn lookup_embedded_theme_by_include(include_path: &str) -> Option<&'static str> {
+    let file_name = Path::new(include_path)
+        .file_name()
+        .and_then(|n| n.to_str())?
+        .to_ascii_lowercase();
+    match file_name.as_str() {
+        "dark_vs.json" => Some(EMBEDDED_DARK_VS_JSON),
+        "light_vs.json" => Some(EMBEDDED_LIGHT_VS_JSON),
+        "dark_plus.json" => Some(EMBEDDED_DARK_PLUS_JSON),
+        "light_plus.json" => Some(EMBEDDED_LIGHT_PLUS_JSON),
+        "dark_modern.json" => Some(EMBEDDED_DARK_MODERN_JSON),
+        "light_modern.json" => Some(EMBEDDED_LIGHT_MODERN_JSON),
+        "monokai.json" => Some(EMBEDDED_MONOKAI_JSON),
+        "monokai_dimmed.json" => Some(EMBEDDED_MONOKAI_DIMMED_JSON),
+        "solarized_dark.json" => Some(EMBEDDED_SOLARIZED_DARK_JSON),
+        "solarized_light.json" => Some(EMBEDDED_SOLARIZED_LIGHT_JSON),
+        "abyss.json" => Some(EMBEDDED_ABYSS_JSON),
+        "kimbie_dark.json" => Some(EMBEDDED_KIMBIE_DARK_JSON),
+        "quietlight.json" => Some(EMBEDDED_QUIETLIGHT_JSON),
+        "red.json" => Some(EMBEDDED_RED_JSON),
+        "tomorrow_night_blue.json" => Some(EMBEDDED_TOMORROW_NIGHT_BLUE_JSON),
+        "hc_black.json" => Some(EMBEDDED_HC_BLACK_JSON),
+        "hc_light.json" => Some(EMBEDDED_HC_LIGHT_JSON),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ThemeKind {
@@ -38,10 +87,60 @@ impl ThemeKind {
     }
 }
 
+/// Returns `true` when a desktop/GTK theme name indicates High Contrast mode
+/// (e.g. `HighContrast`, `HighContrastInverse`, `HighContrast:dark`, `Adwaita-HighContrast`).
+pub fn is_high_contrast_theme_name(name: &str) -> bool {
+    let cleaned = name
+        .trim()
+        .trim_matches('\'')
+        .trim_matches('"')
+        .to_ascii_lowercase();
+    let base = cleaned.split(':').next().unwrap_or(&cleaned);
+    base.contains("highcontrast")
+        || base.contains("high-contrast")
+        || base.contains("high_contrast")
+        || base.contains("high contrast")
+}
+
+/// Parse GTK 3/4 `settings.ini` contents for `gtk-theme-name=HighContrast...`.
+pub fn parse_gtk_settings_ini_high_contrast(contents: &str) -> bool {
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("gtk-theme-name")
+                && is_high_contrast_theme_name(value)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parse `gdbus` / `dbus-send` output from `org.freedesktop.portal.Settings.Read`
+/// for `org.freedesktop.appearance` / `contrast` (`uint32 1` => high contrast).
+pub fn parse_freedesktop_contrast_output(stdout: &str) -> bool {
+    let lower = stdout.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    // gdbus prints `(<<uint32 1>>,)` or `(<uint32 1>,)` or `(<1>,)`; dbus-send prints `variant uint32 1`.
+    tokens.windows(2).any(|w| w == ["uint32", "1"])
+        || tokens == ["1"]
+        || lower.contains("<1>")
+}
+
 /// Detect whether the host OS currently has High Contrast mode enabled.
 ///
-/// On Windows, queries `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` via `windows-sys`; on
-/// macOS, reads the "Increase contrast" accessibility preference. Other platforms return `false`.
+/// - **Windows**: queries `SystemParametersInfoW(SPI_GETHIGHCONTRAST)` via `windows-sys`.
+/// - **macOS**: reads `com.apple.universalaccess` `increaseContrast`.
+/// - **Linux**: checks `GTK_THEME` env, XDG freedesktop portal `org.freedesktop.appearance`
+///   `contrast`, GNOME `gsettings` (`org.gnome.desktop.a11y.interface high-contrast` and
+///   `org.gnome.desktop.interface gtk-theme`), and `~/.config/gtk-{3,4}.0/settings.ini`.
 pub fn detect_os_high_contrast() -> bool {
     #[cfg(windows)]
     {
@@ -76,18 +175,137 @@ pub fn detect_os_high_contrast() -> bool {
             .filter(|out| out.status.success())
             .is_some_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "1")
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(target_os = "linux")]
+    {
+        // 1. Fast env check: GTK_THEME=HighContrast / HighContrastInverse.
+        if let Ok(gtk_theme) = std::env::var("GTK_THEME") {
+            if is_high_contrast_theme_name(&gtk_theme) {
+                return true;
+            }
+        }
+
+        // 2. XDG Desktop Portal (works on GNOME, KDE, Sway, Hyprland, Flatpak, etc.).
+        if let Ok(out) = std::process::Command::new("gdbus")
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.portal.Desktop",
+                "--object-path",
+                "/org/freedesktop/portal/desktop",
+                "--method",
+                "org.freedesktop.portal.Settings.Read",
+                "org.freedesktop.appearance",
+                "contrast",
+            ])
+            .output()
+        {
+            if out.status.success()
+                && parse_freedesktop_contrast_output(&String::from_utf8_lossy(&out.stdout))
+            {
+                return true;
+            }
+        }
+
+        // 3. GNOME gsettings accessibility flag & gtk-theme.
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.a11y.interface", "high-contrast"])
+            .output()
+        {
+            if out.status.success()
+                && String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .eq_ignore_ascii_case("true")
+            {
+                return true;
+            }
+        }
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "gtk-theme"])
+            .output()
+        {
+            if out.status.success()
+                && is_high_contrast_theme_name(&String::from_utf8_lossy(&out.stdout))
+            {
+                return true;
+            }
+        }
+
+        // 4. GTK 3/4 settings.ini fallback.
+        if let Some(config_dir) = dirs::config_dir() {
+            for rel in ["gtk-4.0/settings.ini", "gtk-3.0/settings.ini"] {
+                if let Ok(contents) = std::fs::read_to_string(config_dir.join(rel)) {
+                    if parse_gtk_settings_ini_high_contrast(&contents) {
+                        return true;
+                    }
+                }
+            }
+        }
+
+        false
+    }
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         false
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenColorRule {
     pub name: Option<String>,
     pub scope: Vec<String>,
     pub foreground: Option<String>,
+    #[serde(default)]
+    pub background: Option<String>,
     pub font_style: Option<String>,
+}
+
+/// Semantic token styling rule from `semanticTokenColors` or `editor.semanticTokenColorCustomizations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SemanticTokenColorRule {
+    #[serde(default)]
+    pub foreground: Option<String>,
+    #[serde(default)]
+    pub font_style: Option<String>,
+    #[serde(default)]
+    pub bold: Option<bool>,
+    #[serde(default)]
+    pub italic: Option<bool>,
+    #[serde(default)]
+    pub underline: Option<bool>,
+    #[serde(default)]
+    pub strikethrough: Option<bool>,
+}
+
+impl SemanticTokenColorRule {
+    pub fn from_foreground(color: impl Into<String>) -> Self {
+        Self {
+            foreground: Some(color.into()),
+            ..Self::default()
+        }
+    }
+
+    fn from_json_value(val: &serde_json::Value) -> Option<Self> {
+        match val {
+            serde_json::Value::String(s) => Some(Self::from_foreground(s.clone())),
+            serde_json::Value::Object(obj) => Some(Self {
+                foreground: obj
+                    .get("foreground")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                font_style: obj
+                    .get("fontStyle")
+                    .and_then(|v| v.as_str())
+                    .map(ToOwned::to_owned),
+                bold: obj.get("bold").and_then(|v| v.as_bool()),
+                italic: obj.get("italic").and_then(|v| v.as_bool()),
+                underline: obj.get("underline").and_then(|v| v.as_bool()),
+                strikethrough: obj.get("strikethrough").and_then(|v| v.as_bool()),
+            }),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -96,36 +314,345 @@ pub struct ColorTheme {
     pub kind: ThemeKind,
     pub colors: HashMap<String, String>,
     pub token_colors: Vec<TokenColorRule>,
+    #[serde(default)]
+    pub semantic_highlighting: Option<bool>,
+    #[serde(default)]
+    pub semantic_token_colors: HashMap<String, SemanticTokenColorRule>,
+}
+
+/// Case-insensitive wildcard matcher supporting `*` (0 or more Unicode characters).
+/// Operates on `char` slices so multi-byte UTF-8 theme names can never panic.
+fn wildcard_match_chars(pattern: &[char], text: &[char]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == '*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if let Some(si) = star_idx {
+            p = si + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+    while p < pattern.len() && pattern[p] == '*' {
+        p += 1;
+    }
+    p == pattern.len()
+}
+
+/// Specificity class of a matching bracketed theme customization block (`"[Theme A][*Dark*]"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeBlockMatch {
+    /// Matched via a wildcard pattern (e.g. `[*Dark*]`).
+    Wildcard,
+    /// Matched via an exact theme name (e.g. `[Default Dark Modern]` or `[A][Default Dark Modern]`).
+    Exact,
+}
+
+/// Parse a bracketed customization selector key such as `"[Default Dark Modern]"`,
+/// `"[Theme A][Theme B]"`, or `"[*Dark*][Monokai]"` and test whether it matches `theme_name`.
+pub fn match_theme_customization_key(key: &str, theme_name: &str) -> Option<bool> {
+    match classify_theme_customization_key(key, theme_name) {
+        Some(ThemeBlockMatch::Exact) => Some(true),
+        Some(ThemeBlockMatch::Wildcard) => Some(false),
+        None => None,
+    }
+}
+
+fn classify_theme_customization_key(key: &str, theme_name: &str) -> Option<ThemeBlockMatch> {
+    classify_theme_customization_key_with_kind(key, theme_name, None)
+}
+
+fn classify_theme_customization_key_with_kind(
+    key: &str,
+    theme_name: &str,
+    theme_kind: Option<ThemeKind>,
+) -> Option<ThemeBlockMatch> {
+    let trimmed = key.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let norm_theme: Vec<char> = normalize_theme_key(theme_name).chars().collect();
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0usize;
+    let mut best: Option<ThemeBlockMatch> = None;
+
+    while i < chars.len() {
+        while i < chars.len() && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= chars.len() {
+            break;
+        }
+        if chars[i] != '[' {
+            return None;
+        }
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i] != ']' {
+            if chars[i] == '[' {
+                return None;
+            }
+            i += 1;
+        }
+        if i >= chars.len() || chars[i] != ']' {
+            return None;
+        }
+        let segment: String = chars[start..i].iter().collect();
+        i += 1;
+        let norm_pat_str = normalize_theme_key(&segment);
+        if norm_pat_str.is_empty() {
+            continue;
+        }
+        let pat_chars: Vec<char> = norm_pat_str.chars().collect();
+        if pat_chars.contains(&'*') {
+            let kind_matches = match (norm_pat_str.as_str(), theme_kind) {
+                ("*dark*", Some(ThemeKind::Dark)) => true,
+                ("*light*", Some(ThemeKind::Light)) => true,
+                ("*highcontrast*" | "*high contrast*" | "*hc*", Some(k))
+                    if k.is_high_contrast() =>
+                {
+                    true
+                }
+                _ => false,
+            };
+            if (kind_matches || wildcard_match_chars(&pat_chars, &norm_theme)) && best.is_none() {
+                best = Some(ThemeBlockMatch::Wildcard);
+            }
+        } else if pat_chars == norm_theme {
+            best = Some(ThemeBlockMatch::Exact);
+        }
+    }
+
+    best
+}
+
+fn token_shorthand_scopes(key: &str) -> Option<&'static [&'static str]> {
+    match key {
+        "comments" => Some(&["comment", "punctuation.definition.comment"]),
+        "strings" => Some(&["string", "string.quoted"]),
+        "keywords" => Some(&["keyword", "storage.type", "storage.modifier"]),
+        "numbers" => Some(&["constant.numeric"]),
+        "types" => Some(&[
+            "entity.name.type",
+            "entity.name.class",
+            "support.type",
+            "support.class",
+        ]),
+        "functions" => Some(&["entity.name.function", "support.function"]),
+        "variables" => Some(&["variable", "entity.name.variable"]),
+        _ => None,
+    }
+}
+
+fn apply_token_customization_object(
+    theme: &mut ColorTheme,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) {
+    // 1. Shorthand keys (comments, strings, keywords, numbers, types, functions, variables)
+    for (key, value) in obj {
+        if let Some(scopes) = token_shorthand_scopes(key) {
+            let (foreground, font_style) = match value {
+                serde_json::Value::String(hex) => (Some(hex.clone()), None),
+                serde_json::Value::Object(settings) => (
+                    settings
+                        .get("foreground")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                    settings
+                        .get("fontStyle")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                ),
+                _ => continue,
+            };
+            if foreground.is_some() || font_style.is_some() {
+                theme.token_colors.push(TokenColorRule {
+                    name: Some(format!("customization.{key}")),
+                    scope: scopes.iter().map(|s| (*s).to_string()).collect(),
+                    foreground,
+                    background: None,
+                    font_style,
+                });
+            }
+        }
+    }
+
+    // 2. Full `textMateRules` array
+    if let Some(rules) = obj.get("textMateRules").and_then(|v| v.as_array()) {
+        for raw_rule in rules {
+            if let Ok(rt) = serde_json::from_value::<RawTokenColor>(raw_rule.clone()) {
+                theme.token_colors.push(rt.into_rule());
+            }
+        }
+    }
+}
+
+fn apply_semantic_customization_object(
+    theme: &mut ColorTheme,
+    obj: &serde_json::Map<String, serde_json::Value>,
+) {
+    if let Some(enabled) = obj.get("enabled").and_then(|v| v.as_bool()) {
+        theme.semantic_highlighting = Some(enabled);
+    }
+    if let Some(rules) = obj.get("rules").and_then(|v| v.as_object()) {
+        for (selector, val) in rules {
+            if let Some(rule) = SemanticTokenColorRule::from_json_value(val) {
+                theme.semantic_token_colors.insert(selector.clone(), rule);
+            }
+        }
+    }
 }
 
 impl ColorTheme {
-    /// Apply `workbench.colorCustomizations`: top-level `"token": "#hex"` entries, then
-    /// `"[Theme Name]"` blocks naming this theme.
+    pub fn is_semantic_highlighting_enabled(&self) -> bool {
+        self.semantic_highlighting.unwrap_or(false)
+    }
+
+    /// Apply `workbench.colorCustomizations`: top-level `"token": "#hex"` entries, then matching
+    /// wildcard blocks (`"[*Dark*]"`), then matching exact single/multi-theme blocks
+    /// (`"[Theme A][Theme B]"`).
     pub fn with_customizations(&self, customizations: &serde_json::Value) -> ColorTheme {
         let mut theme = self.clone();
         let Some(map) = customizations.as_object() else {
             return theme;
         };
+        // 1. Global top-level token overrides
         for (key, value) in map {
-            if let Some(color) = value.as_str() {
-                theme.colors.insert(key.clone(), color.to_string());
+            if !key.trim_start().starts_with('[') {
+                if let Some(color) = value.as_str() {
+                    theme.colors.insert(key.clone(), color.to_string());
+                }
             }
         }
-        let own = normalize_theme_key(&self.name);
+        // 2. Wildcard theme blocks (`[*Dark*]`, `[*Light*]`, `[Solarized*]`)
         for (key, value) in map {
-            let Some(name) = key.strip_prefix('[').and_then(|k| k.strip_suffix(']')) else {
-                continue;
-            };
-            if normalize_theme_key(name) != own {
-                continue;
-            }
-            if let Some(block) = value.as_object() {
-                for (token, color) in block {
-                    if let Some(color) = color.as_str() {
-                        theme.colors.insert(token.clone(), color.to_string());
+            if classify_theme_customization_key_with_kind(key, &self.name, Some(self.kind))
+                == Some(ThemeBlockMatch::Wildcard)
+            {
+                if let Some(block) = value.as_object() {
+                    for (token, color) in block {
+                        if let Some(color) = color.as_str() {
+                            theme.colors.insert(token.clone(), color.to_string());
+                        }
                     }
                 }
             }
+        }
+        // 3. Exact single or multi-theme blocks (`[Theme A]`, `[Theme A][Theme B]`)
+        for (key, value) in map {
+            if classify_theme_customization_key_with_kind(key, &self.name, Some(self.kind))
+                == Some(ThemeBlockMatch::Exact)
+            {
+                if let Some(block) = value.as_object() {
+                    for (token, color) in block {
+                        if let Some(color) = color.as_str() {
+                            theme.colors.insert(token.clone(), color.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        theme
+    }
+
+    /// Apply `editor.tokenColorCustomizations` (shorthands + `textMateRules`, supporting
+    /// global entries, wildcard `"[*Dark*]"` blocks, and multi-theme `"[A][B]"` blocks).
+    pub fn with_token_color_customizations(
+        &self,
+        customizations: &serde_json::Value,
+    ) -> ColorTheme {
+        let mut theme = self.clone();
+        let Some(map) = customizations.as_object() else {
+            return theme;
+        };
+        // 1. Global top-level shorthands + textMateRules
+        apply_token_customization_object(&mut theme, map);
+        // 2. Wildcard theme blocks
+        for (key, value) in map {
+            if classify_theme_customization_key_with_kind(key, &self.name, Some(self.kind))
+                == Some(ThemeBlockMatch::Wildcard)
+            {
+                if let Some(block) = value.as_object() {
+                    apply_token_customization_object(&mut theme, block);
+                }
+            }
+        }
+        // 3. Exact single/multi-theme blocks
+        for (key, value) in map {
+            if classify_theme_customization_key_with_kind(key, &self.name, Some(self.kind))
+                == Some(ThemeBlockMatch::Exact)
+            {
+                if let Some(block) = value.as_object() {
+                    apply_token_customization_object(&mut theme, block);
+                }
+            }
+        }
+        theme
+    }
+
+    /// Apply `editor.semanticTokenColorCustomizations` (`enabled` + `rules`, supporting
+    /// global entries, wildcard `"[*Dark*]"` blocks, and multi-theme `"[A][B]"` blocks).
+    pub fn with_semantic_token_color_customizations(
+        &self,
+        customizations: &serde_json::Value,
+    ) -> ColorTheme {
+        let mut theme = self.clone();
+        let Some(map) = customizations.as_object() else {
+            return theme;
+        };
+        // 1. Global top-level `enabled` + `rules`
+        apply_semantic_customization_object(&mut theme, map);
+        // 2. Wildcard theme blocks
+        for (key, value) in map {
+            if classify_theme_customization_key_with_kind(key, &self.name, Some(self.kind))
+                == Some(ThemeBlockMatch::Wildcard)
+            {
+                if let Some(block) = value.as_object() {
+                    apply_semantic_customization_object(&mut theme, block);
+                }
+            }
+        }
+        // 3. Exact single/multi-theme blocks
+        for (key, value) in map {
+            if classify_theme_customization_key_with_kind(key, &self.name, Some(self.kind))
+                == Some(ThemeBlockMatch::Exact)
+            {
+                if let Some(block) = value.as_object() {
+                    apply_semantic_customization_object(&mut theme, block);
+                }
+            }
+        }
+        theme
+    }
+
+    /// Apply all three VS Code theme customization settings in sequence:
+    /// `workbench.colorCustomizations`, `editor.tokenColorCustomizations`, and
+    /// `editor.semanticTokenColorCustomizations`.
+    pub fn with_all_customizations(
+        &self,
+        color_customizations: Option<&serde_json::Value>,
+        token_customizations: Option<&serde_json::Value>,
+        semantic_customizations: Option<&serde_json::Value>,
+    ) -> ColorTheme {
+        let mut theme = self.clone();
+        if let Some(cc) = color_customizations {
+            theme = theme.with_customizations(cc);
+        }
+        if let Some(tc) = token_customizations {
+            theme = theme.with_token_color_customizations(tc);
+        }
+        if let Some(sc) = semantic_customizations {
+            theme = theme.with_semantic_token_color_customizations(sc);
         }
         theme
     }
@@ -134,11 +661,16 @@ impl ColorTheme {
 #[derive(Debug, Deserialize)]
 struct RawThemeJson {
     name: Option<String>,
+    include: Option<String>,
     #[serde(rename = "type")]
     theme_type: Option<String>,
-    colors: Option<HashMap<String, String>>,
+    colors: Option<HashMap<String, serde_json::Value>>,
     #[serde(rename = "tokenColors")]
     token_colors: Option<Vec<RawTokenColor>>,
+    #[serde(rename = "semanticHighlighting")]
+    semantic_highlighting: Option<bool>,
+    #[serde(rename = "semanticTokenColors")]
+    semantic_token_colors: Option<HashMap<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,6 +678,27 @@ struct RawTokenColor {
     name: Option<String>,
     scope: Option<RawScope>,
     settings: RawTokenSettings,
+}
+
+impl RawTokenColor {
+    fn into_rule(self) -> TokenColorRule {
+        let scopes = match self.scope {
+            Some(RawScope::Single(s)) => s
+                .split(',')
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .collect(),
+            Some(RawScope::Multiple(vec)) => vec,
+            None => Vec::new(),
+        };
+        TokenColorRule {
+            name: self.name,
+            scope: scopes,
+            foreground: self.settings.foreground,
+            background: self.settings.background,
+            font_style: self.settings.font_style,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -158,6 +711,7 @@ enum RawScope {
 #[derive(Debug, Deserialize)]
 struct RawTokenSettings {
     foreground: Option<String>,
+    background: Option<String>,
     #[serde(rename = "fontStyle")]
     font_style: Option<String>,
 }
@@ -702,14 +1256,167 @@ impl ThemeService {
             .get(icon_id)
     }
 
-    /// Load a VS Code theme JSON/JSONC file from disk, register it, and return it.
+    /// Return the active [`ColorTheme`] with `workbench.colorCustomizations`,
+    /// `editor.tokenColorCustomizations`, and `editor.semanticTokenColorCustomizations`
+    /// applied from `config`.
+    pub fn resolved_theme_for_config(&self, config: &ConfigurationService) -> ColorTheme {
+        let color_cust = config.get::<serde_json::Value>("workbench.colorCustomizations");
+        let token_cust = config.get::<serde_json::Value>("editor.tokenColorCustomizations");
+        let semantic_cust =
+            config.get::<serde_json::Value>("editor.semanticTokenColorCustomizations");
+        self.current_theme.with_all_customizations(
+            color_cust.as_ref(),
+            token_cust.as_ref(),
+            semantic_cust.as_ref(),
+        )
+    }
+
+    /// Load a VS Code theme JSON/JSONC file from disk (recursively resolving cycle-safe
+    /// relative `include` inheritance chains), register it, and return it.
     pub fn load_theme_from_disk(&mut self, path: &Path) -> Result<ColorTheme, String> {
+        let mut visited = HashSet::new();
+        let theme = Self::load_theme_file_recursive(path, &mut visited, 0)?;
+        self.register_theme(theme.clone());
+        Ok(theme)
+    }
+
+    fn normalize_visit_key(path: &Path) -> String {
+        std::fs::canonicalize(path)
+            .unwrap_or_else(|_| path.to_path_buf())
+            .to_string_lossy()
+            .to_ascii_lowercase()
+    }
+
+    fn parse_theme_kind(raw_type: Option<&str>) -> Option<ThemeKind> {
+        match raw_type {
+            Some("light") => Some(ThemeKind::Light),
+            Some("hcLight") | Some("hc-light") => Some(ThemeKind::HighContrastLight),
+            Some("hc") | Some("hcDark") | Some("hc-black") => Some(ThemeKind::HighContrast),
+            Some("dark") => Some(ThemeKind::Dark),
+            _ => None,
+        }
+    }
+
+    fn merge_raw_onto_parent(parent: Option<ColorTheme>, raw: RawThemeJson) -> ColorTheme {
+        let mut colors = parent
+            .as_ref()
+            .map(|p| p.colors.clone())
+            .unwrap_or_default();
+        if let Some(child_colors) = raw.colors {
+            for (k, v) in child_colors {
+                match v {
+                    serde_json::Value::String(hex) => {
+                        colors.insert(k, hex);
+                    }
+                    serde_json::Value::Null => {
+                        colors.remove(&k);
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut token_colors = parent
+            .as_ref()
+            .map(|p| p.token_colors.clone())
+            .unwrap_or_default();
+        if let Some(raw_tokens) = raw.token_colors {
+            for rt in raw_tokens {
+                token_colors.push(rt.into_rule());
+            }
+        }
+
+        let mut semantic_token_colors = parent
+            .as_ref()
+            .map(|p| p.semantic_token_colors.clone())
+            .unwrap_or_default();
+        if let Some(raw_sem) = raw.semantic_token_colors {
+            for (selector, val) in raw_sem {
+                if let Some(rule) = SemanticTokenColorRule::from_json_value(&val) {
+                    semantic_token_colors.insert(selector, rule);
+                }
+            }
+        }
+
+        let semantic_highlighting = raw
+            .semantic_highlighting
+            .or_else(|| parent.as_ref().and_then(|p| p.semantic_highlighting));
+
+        let kind = Self::parse_theme_kind(raw.theme_type.as_deref())
+            .or_else(|| parent.as_ref().map(|p| p.kind))
+            .unwrap_or(ThemeKind::Dark);
+
+        let name = raw
+            .name
+            .or_else(|| parent.map(|p| p.name))
+            .unwrap_or_else(|| "Custom Theme".to_string());
+
+        ColorTheme {
+            name,
+            kind,
+            colors,
+            token_colors,
+            semantic_highlighting,
+            semantic_token_colors,
+        }
+    }
+
+    fn load_theme_file_recursive(
+        path: &Path,
+        visited: &mut HashSet<String>,
+        depth: usize,
+    ) -> Result<ColorTheme, String> {
+        const MAX_INCLUDE_DEPTH: usize = 16;
+        let visit_key = Self::normalize_visit_key(path);
+        visited.insert(visit_key);
+
         let content = std::fs::read_to_string(path).map_err(|err| {
             format!("Failed to read theme file '{}': {}", path.display(), err)
         })?;
-        let theme = Self::parse_theme_json(&content)?;
-        self.register_theme(theme.clone());
-        Ok(theme)
+        let stripped = crate::configuration::strip_json_comments(&content);
+        let raw: RawThemeJson = serde_json::from_str(&stripped).map_err(|e| e.to_string())?;
+
+        let parent = if let Some(include_rel) = raw.include.as_deref() {
+            if depth < MAX_INCLUDE_DEPTH {
+                let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+                let include_path: PathBuf = base_dir.join(include_rel);
+                let inc_key = Self::normalize_visit_key(&include_path);
+                if visited.contains(&inc_key) {
+                    None
+                } else if include_path.is_file() {
+                    Some(Self::load_theme_file_recursive(
+                        &include_path,
+                        visited,
+                        depth + 1,
+                    )?)
+                } else if let Some(embedded) = lookup_embedded_theme_by_include(include_rel) {
+                    let embed_key = format!("embedded:{}", include_rel.to_ascii_lowercase());
+                    if visited.contains(&embed_key) {
+                        None
+                    } else {
+                        visited.insert(embed_key);
+                        Some(Self::parse_theme_json_recursive(
+                            embedded,
+                            visited,
+                            depth + 1,
+                            &mut |rel| {
+                                lookup_embedded_theme_by_include(rel)
+                                    .map(ToOwned::to_owned)
+                                    .ok_or_else(|| format!("Theme include not found: {rel}"))
+                            },
+                        )?)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        Ok(Self::merge_raw_onto_parent(parent, raw))
     }
 
     /// Load `file` from `dir` when it exists there, else register the embedded copy.
@@ -729,9 +1436,8 @@ impl ThemeService {
         }
     }
 
-    /// Register built-in Dark+, Light+, High Contrast, and High Contrast Light themes
-    /// from `themes_dir` (if provided and files exist), falling back to `resources/default-themes`,
-    /// `resources/themes`, or embedded theme definitions.
+    /// Register all built-in VS Code color themes from `themes_dir` (if provided and files exist),
+    /// falling back to `resources/default-themes`, `resources/themes`, or embedded definitions.
     pub fn register_builtin_themes(&mut self, themes_dir: Option<&Path>) -> Result<(), String> {
         let fallback_dir = Path::new("resources").join("default-themes");
         let hc_fallback_dir = Path::new("resources").join("themes");
@@ -739,28 +1445,93 @@ impl ThemeService {
         let hc_dir_opt =
             themes_dir.or_else(|| hc_fallback_dir.is_dir().then_some(hc_fallback_dir.as_path()));
 
+        let dark_vs = self.load_or_embed(dir_opt, "dark_vs.json", EMBEDDED_DARK_VS_JSON)?;
+        let light_vs = self.load_or_embed(dir_opt, "light_vs.json", EMBEDDED_LIGHT_VS_JSON)?;
         let dark_theme = self.load_or_embed(dir_opt, "dark_plus.json", EMBEDDED_DARK_PLUS_JSON)?;
         let light_theme = self.load_or_embed(dir_opt, "light_plus.json", EMBEDDED_LIGHT_PLUS_JSON)?;
+        let dark_modern =
+            self.load_or_embed(dir_opt, "dark_modern.json", EMBEDDED_DARK_MODERN_JSON)?;
+        let light_modern =
+            self.load_or_embed(dir_opt, "light_modern.json", EMBEDDED_LIGHT_MODERN_JSON)?;
+        let monokai = self.load_or_embed(dir_opt, "monokai.json", EMBEDDED_MONOKAI_JSON)?;
+        let monokai_dimmed = self.load_or_embed(
+            dir_opt,
+            "monokai_dimmed.json",
+            EMBEDDED_MONOKAI_DIMMED_JSON,
+        )?;
+        let solarized_dark = self.load_or_embed(
+            dir_opt,
+            "solarized_dark.json",
+            EMBEDDED_SOLARIZED_DARK_JSON,
+        )?;
+        let solarized_light = self.load_or_embed(
+            dir_opt,
+            "solarized_light.json",
+            EMBEDDED_SOLARIZED_LIGHT_JSON,
+        )?;
+        let abyss = self.load_or_embed(dir_opt, "abyss.json", EMBEDDED_ABYSS_JSON)?;
+        let kimbie_dark =
+            self.load_or_embed(dir_opt, "kimbie_dark.json", EMBEDDED_KIMBIE_DARK_JSON)?;
+        let quietlight =
+            self.load_or_embed(dir_opt, "quietlight.json", EMBEDDED_QUIETLIGHT_JSON)?;
+        let red = self.load_or_embed(dir_opt, "red.json", EMBEDDED_RED_JSON)?;
+        let tomorrow_night_blue = self.load_or_embed(
+            dir_opt,
+            "tomorrow_night_blue.json",
+            EMBEDDED_TOMORROW_NIGHT_BLUE_JSON,
+        )?;
         let hc_black_theme = self.load_or_embed(hc_dir_opt, "hc_black.json", EMBEDDED_HC_BLACK_JSON)?;
         let hc_light_theme = self.load_or_embed(hc_dir_opt, "hc_light.json", EMBEDDED_HC_LIGHT_JSON)?;
 
+        for alias in ["Visual Studio Dark", "Dark (Visual Studio)", "dark_vs"] {
+            self.register_alias(alias, &dark_vs.name);
+        }
+        for alias in ["Visual Studio Light", "Light (Visual Studio)", "light_vs"] {
+            self.register_alias(alias, &light_vs.name);
+        }
         for alias in ["Default Dark+", "Dark+", "dark_plus"] {
             self.register_alias(alias, &dark_theme.name);
         }
         for alias in ["Default Light+", "Light+", "light_plus"] {
             self.register_alias(alias, &light_theme.name);
         }
-        let dark_modern =
-            self.load_or_embed(dir_opt, "dark_modern.json", EMBEDDED_DARK_MODERN_JSON)?;
-        let light_modern =
-            self.load_or_embed(dir_opt, "light_modern.json", EMBEDDED_LIGHT_MODERN_JSON)?;
         for alias in ["Default Dark Modern", "Dark Modern", "dark_modern"] {
             self.register_alias(alias, &dark_modern.name);
         }
         for alias in ["Default Light Modern", "Light Modern", "light_modern"] {
             self.register_alias(alias, &light_modern.name);
         }
-
+        for alias in ["Monokai", "monokai"] {
+            self.register_alias(alias, &monokai.name);
+        }
+        for alias in ["Monokai Dimmed", "monokai_dimmed", "monokai-dimmed"] {
+            self.register_alias(alias, &monokai_dimmed.name);
+        }
+        for alias in ["Solarized Dark", "solarized_dark", "solarized-dark"] {
+            self.register_alias(alias, &solarized_dark.name);
+        }
+        for alias in ["Solarized Light", "solarized_light", "solarized-light"] {
+            self.register_alias(alias, &solarized_light.name);
+        }
+        for alias in ["Abyss", "abyss"] {
+            self.register_alias(alias, &abyss.name);
+        }
+        for alias in ["Kimbie Dark", "kimbie_dark", "kimbie-dark"] {
+            self.register_alias(alias, &kimbie_dark.name);
+        }
+        for alias in ["Quiet Light", "quietlight", "quiet_light", "quiet-light"] {
+            self.register_alias(alias, &quietlight.name);
+        }
+        for alias in ["Red", "red"] {
+            self.register_alias(alias, &red.name);
+        }
+        for alias in [
+            "Tomorrow Night Blue",
+            "tomorrow_night_blue",
+            "tomorrow-night-blue",
+        ] {
+            self.register_alias(alias, &tomorrow_night_blue.name);
+        }
         for alias in [
             "Default High Contrast",
             "Default High Contrast Dark",
@@ -778,69 +1549,69 @@ impl ThemeService {
         }
 
         // Refresh active theme if it corresponds to one of the built-in themes
-        let active_key = normalize_theme_key(&self.current_theme.name);
-        if active_key == normalize_theme_key("Default Dark+")
-            || active_key == normalize_theme_key(&dark_theme.name)
-        {
-            self.current_theme = dark_theme;
-        } else if active_key == normalize_theme_key("Default Light+")
-            || active_key == normalize_theme_key(&light_theme.name)
-        {
-            self.current_theme = light_theme;
-        } else if active_key == normalize_theme_key(&dark_modern.name) {
-            self.current_theme = dark_modern;
-        } else if active_key == normalize_theme_key(&light_modern.name) {
-            self.current_theme = light_modern;
-        } else if active_key == normalize_theme_key(&hc_black_theme.name) {
-            self.current_theme = hc_black_theme;
-        } else if active_key == normalize_theme_key(&hc_light_theme.name) {
-            self.current_theme = hc_light_theme;
+        if let Some(refreshed) = self.get_theme(&self.current_theme.name).cloned() {
+            self.current_theme = refreshed;
         }
 
         Ok(())
     }
 
-    /// Parse a VS Code theme JSON string (supports JSONC).
+    /// Parse a VS Code theme JSON/JSONC string, resolving any built-in relative `include`
+    /// references (such as `"./dark_vs.json"` or `"./light_vs.json"`).
     pub fn parse_theme_json(json_str: &str) -> Result<ColorTheme, String> {
+        Self::parse_theme_json_with_resolver(json_str, |include_rel| {
+            lookup_embedded_theme_by_include(include_rel)
+                .map(ToOwned::to_owned)
+                .ok_or_else(|| format!("Theme include not found: {include_rel}"))
+        })
+    }
+
+    /// Parse a VS Code theme JSON/JSONC string using a custom cycle-safe `include` resolver.
+    pub fn parse_theme_json_with_resolver<F>(
+        json_str: &str,
+        mut resolver: F,
+    ) -> Result<ColorTheme, String>
+    where
+        F: FnMut(&str) -> Result<String, String>,
+    {
+        let mut visited = HashSet::new();
+        Self::parse_theme_json_recursive(json_str, &mut visited, 0, &mut resolver)
+    }
+
+    fn parse_theme_json_recursive<F>(
+        json_str: &str,
+        visited: &mut HashSet<String>,
+        depth: usize,
+        resolver: &mut F,
+    ) -> Result<ColorTheme, String>
+    where
+        F: FnMut(&str) -> Result<String, String>,
+    {
+        const MAX_INCLUDE_DEPTH: usize = 16;
         let stripped = crate::configuration::strip_json_comments(json_str);
         let raw: RawThemeJson = serde_json::from_str(&stripped).map_err(|e| e.to_string())?;
 
-        let name = raw.name.unwrap_or_else(|| "Custom Theme".to_string());
-        let kind = match raw.theme_type.as_deref() {
-            Some("light") => ThemeKind::Light,
-            Some("hcLight") | Some("hc-light") => ThemeKind::HighContrastLight,
-            Some("hc") | Some("hcDark") | Some("hc-black") => ThemeKind::HighContrast,
-            _ => ThemeKind::Dark,
+        let parent = if let Some(include_rel) = raw.include.as_deref() {
+            let norm_key = include_rel.trim().replace('\\', "/").to_ascii_lowercase();
+            if depth < MAX_INCLUDE_DEPTH && !visited.contains(&norm_key) {
+                visited.insert(norm_key);
+                match resolver(include_rel) {
+                    Ok(parent_json) => Some(Self::parse_theme_json_recursive(
+                        &parent_json,
+                        visited,
+                        depth + 1,
+                        resolver,
+                    )?),
+                    Err(_) => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
-        let colors = raw.colors.unwrap_or_default();
-        let mut token_colors = Vec::new();
-
-        if let Some(raw_tokens) = raw.token_colors {
-            for rt in raw_tokens {
-                let scopes = match rt.scope {
-                    Some(RawScope::Single(s)) => {
-                        s.split(',').map(|p| p.trim().to_string()).collect()
-                    }
-                    Some(RawScope::Multiple(vec)) => vec,
-                    None => Vec::new(),
-                };
-
-                token_colors.push(TokenColorRule {
-                    name: rt.name,
-                    scope: scopes,
-                    foreground: rt.settings.foreground,
-                    font_style: rt.settings.font_style,
-                });
-            }
-        }
-
-        Ok(ColorTheme {
-            name,
-            kind,
-            colors,
-            token_colors,
-        })
+        Ok(Self::merge_raw_onto_parent(parent, raw))
     }
 
     pub fn default_dark_theme() -> ColorTheme {
@@ -860,21 +1631,26 @@ impl ThemeService {
                     name: Some("Comment".to_string()),
                     scope: vec!["comment".to_string()],
                     foreground: Some("#6A9955".to_string()),
+                    background: None,
                     font_style: None,
                 },
                 TokenColorRule {
                     name: Some("Keyword".to_string()),
                     scope: vec!["keyword".to_string(), "storage".to_string()],
                     foreground: Some("#C586C0".to_string()),
+                    background: None,
                     font_style: None,
                 },
                 TokenColorRule {
                     name: Some("String".to_string()),
                     scope: vec!["string".to_string()],
                     foreground: Some("#CE9178".to_string()),
+                    background: None,
                     font_style: None,
                 },
             ],
+            semantic_highlighting: Some(true),
+            semantic_token_colors: HashMap::new(),
         }
     }
 
@@ -888,6 +1664,8 @@ impl ThemeService {
                 kind: ThemeKind::Light,
                 colors,
                 token_colors: Vec::new(),
+                semantic_highlighting: Some(true),
+                semantic_token_colors: HashMap::new(),
             }
         })
     }
@@ -1208,5 +1986,332 @@ mod tests {
         assert_eq!(id, "_rust");
         assert!(def.and_then(IconDefinition::glyph).is_some());
         assert_eq!(seti.resolve_file("a.unknownext", None).unwrap().0, "_default");
+    }
+
+    #[test]
+    fn test_theme_include_inheritance_chains_and_cycle_safety() {
+        let dir = std::env::temp_dir().join(format!("rustcode_theme_inc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+
+        // Grandparent -> Parent -> Child chain with color/token/semantic overrides
+        std::fs::write(
+            dir.join("base.json"),
+            r##"{
+                "name": "Base",
+                "type": "dark",
+                "semanticHighlighting": false,
+                "colors": {
+                    "editor.background": "#101010",
+                    "editor.foreground": "#eeeeee",
+                    "statusBar.background": "#111111"
+                },
+                "tokenColors": [
+                    { "scope": "comment", "settings": { "foreground": "#555555", "background": "#222222" } }
+                ],
+                "semanticTokenColors": {
+                    "variable": "#aaaaaa",
+                    "function": { "foreground": "#bbbbbb", "bold": true }
+                }
+            }"##,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("mid.json"),
+            r##"{
+                "include": "./base.json",
+                "semanticHighlighting": true,
+                "colors": {
+                    "statusBar.background": "#222222",
+                    "sideBar.background": "#181818"
+                },
+                "tokenColors": [
+                    { "scope": "keyword", "settings": { "foreground": "#ff00ff" } }
+                ],
+                "semanticTokenColors": {
+                    "function": "#cccccc"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        std::fs::write(
+            dir.join("sub").join("child.json"),
+            r##"{
+                "name": "Child Theme",
+                "include": "../mid.json",
+                "colors": {
+                    "editor.background": "#050505"
+                },
+                "tokenColors": [
+                    { "scope": "string", "settings": { "foreground": "#00ff00", "fontStyle": "italic" } }
+                ],
+                "semanticTokenColors": {
+                    "parameter": { "foreground": "#ff8800", "italic": true, "underline": true }
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let mut svc = ThemeService::new();
+        let child = svc.load_theme_from_disk(&dir.join("sub").join("child.json")).unwrap();
+        assert_eq!(child.name, "Child Theme");
+        assert_eq!(child.kind, ThemeKind::Dark);
+        assert_eq!(child.semantic_highlighting, Some(true));
+        // Child overrides grandparent; parent overrides grandparent; grandparent inherited
+        assert_eq!(child.colors["editor.background"], "#050505");
+        assert_eq!(child.colors["statusBar.background"], "#222222");
+        assert_eq!(child.colors["sideBar.background"], "#181818");
+        assert_eq!(child.colors["editor.foreground"], "#eeeeee");
+        // Token rules ordered grandparent -> parent -> child, preserving token `background`
+        assert_eq!(child.token_colors.len(), 3);
+        assert_eq!(child.token_colors[0].background.as_deref(), Some("#222222"));
+        assert_eq!(child.token_colors[1].foreground.as_deref(), Some("#ff00ff"));
+        assert_eq!(child.token_colors[2].font_style.as_deref(), Some("italic"));
+        // Semantic token colors merged with child overriding parent
+        assert_eq!(child.semantic_token_colors["variable"].foreground.as_deref(), Some("#aaaaaa"));
+        assert_eq!(child.semantic_token_colors["function"].foreground.as_deref(), Some("#cccccc"));
+        assert_eq!(child.semantic_token_colors["parameter"].italic, Some(true));
+        assert_eq!(child.semantic_token_colors["parameter"].underline, Some(true));
+
+        // Cycle safety: A -> B -> A must terminate cleanly without stack overflow or panic
+        std::fs::write(
+            dir.join("cycle_a.json"),
+            r##"{ "name": "Cycle A", "include": "./cycle_b.json", "colors": { "editor.background": "#111111" } }"##,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("cycle_b.json"),
+            r##"{ "name": "Cycle B", "include": "./cycle_a.json", "colors": { "editor.foreground": "#222222" } }"##,
+        )
+        .unwrap();
+        let cyclic = svc.load_theme_from_disk(&dir.join("cycle_a.json")).unwrap();
+        assert_eq!(cyclic.name, "Cycle A");
+        assert_eq!(cyclic.colors["editor.background"], "#111111");
+        assert_eq!(cyclic.colors["editor.foreground"], "#222222");
+
+        // Null color entry in child unsets inherited parent color without failing parse
+        let unset_path = dir.join("unset.json");
+        std::fs::write(
+            &unset_path,
+            r##"{
+                "name": "Unset Test",
+                "include": "./base.json",
+                "colors": {
+                    "sideBar.background": null,
+                    "editor.background": "#123456"
+                }
+            }"##,
+        )
+        .unwrap();
+        let unset_theme = svc.load_theme_from_disk(&unset_path).unwrap();
+        assert_eq!(unset_theme.colors["editor.background"], "#123456");
+        assert!(!unset_theme.colors.contains_key("sideBar.background"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_all_builtin_vscode_themes_registered_with_include_inheritance() {
+        let svc = ThemeService::new();
+        let expected = [
+            ("Visual Studio Dark", ThemeKind::Dark, "#1e1e1e"),
+            ("Visual Studio Light", ThemeKind::Light, "#ffffff"),
+            ("Default Dark+", ThemeKind::Dark, "#1e1e1e"),
+            ("Default Light+", ThemeKind::Light, "#ffffff"),
+            ("Default Dark Modern", ThemeKind::Dark, "#1F1F1F"),
+            ("Default Light Modern", ThemeKind::Light, "#FFFFFF"),
+            ("Monokai", ThemeKind::Dark, "#272822"),
+            ("Monokai Dimmed", ThemeKind::Dark, "#1e1e1e"),
+            ("Solarized Dark", ThemeKind::Dark, "#002b36"),
+            ("Solarized Light", ThemeKind::Light, "#fdf6e3"),
+            ("Abyss", ThemeKind::Dark, "#000c18"),
+            ("Kimbie Dark", ThemeKind::Dark, "#221a0f"),
+            ("Quiet Light", ThemeKind::Light, "#f5f5f5"),
+            ("Red", ThemeKind::Dark, "#390000"),
+            ("Tomorrow Night Blue", ThemeKind::Dark, "#002451"),
+            ("Default High Contrast", ThemeKind::HighContrast, "#000000"),
+            ("Default High Contrast Light", ThemeKind::HighContrastLight, "#ffffff"),
+        ];
+        for (name, kind, expected_bg) in expected {
+            let theme = svc
+                .get_theme(name)
+                .unwrap_or_else(|| panic!("missing built-in theme '{name}'"));
+            assert_eq!(theme.kind, kind, "wrong ThemeKind for '{name}'");
+            assert_eq!(
+                theme.colors.get("editor.background").map(String::as_str),
+                Some(expected_bg),
+                "unexpected editor.background for '{name}'"
+            );
+            let min_rules = if kind.is_high_contrast() { 5 } else { 10 };
+            assert!(
+                theme.token_colors.len() >= min_rules,
+                "expected at least {min_rules} tokenColors for '{name}', got {}",
+                theme.token_colors.len()
+            );
+        }
+
+        // Verify Dark+ inherited base rules from dark_vs.json AND added Dark+ rules
+        let dark_plus = svc.get_theme("Default Dark+").unwrap();
+        assert!(dark_plus.token_colors.len() > 40);
+        assert!(dark_plus.is_semantic_highlighting_enabled());
+        assert_eq!(
+            dark_plus.colors.get("terminal.ansiRed").map(String::as_str),
+            Some("#cd3131")
+        );
+        assert_eq!(
+            dark_plus
+                .semantic_token_colors
+                .get("newOperator")
+                .and_then(|r| r.foreground.as_deref()),
+            Some("#C586C0")
+        );
+
+        // Verify Light+ inherited base rules from light_vs.json AND added Light+ rules
+        let light_plus = svc.get_theme("Default Light+").unwrap();
+        assert!(light_plus.token_colors.len() > 40);
+        assert!(light_plus.is_semantic_highlighting_enabled());
+        assert_eq!(
+            light_plus
+                .semantic_token_colors
+                .get("newOperator")
+                .and_then(|r| r.foreground.as_deref()),
+            Some("#AF00DB")
+        );
+    }
+
+    #[test]
+    fn test_multi_theme_wildcard_token_and_semantic_customizations() {
+        let svc = ThemeService::new();
+        let dark_modern = svc.get_theme("Default Dark Modern").unwrap();
+        let solarized_light = svc.get_theme("Solarized Light").unwrap();
+
+        // Multi-theme `[A][B]` and wildcard `[*Dark*]` blocks; exact overrides wildcard
+        let color_cust = json!({
+            "editor.background": "#101010",
+            "[*Dark*]": {
+                "editor.background": "#202020",
+                "statusBar.background": "#222222"
+            },
+            "[Monokai][Default Dark Modern]": {
+                "statusBar.background": "#333333"
+            },
+            "[*Light*]": {
+                "editor.background": "#fefefe"
+            }
+        });
+        let dm_custom = dark_modern.with_customizations(&color_cust);
+        assert_eq!(dm_custom.colors["editor.background"], "#202020");
+        assert_eq!(dm_custom.colors["statusBar.background"], "#333333");
+
+        let sl_custom = solarized_light.with_customizations(&color_cust);
+        assert_eq!(sl_custom.colors["editor.background"], "#fefefe");
+
+        // `[*Dark*]` also matches dark themes whose name does not contain "Dark" (e.g. Monokai)
+        let monokai = svc.get_theme("Monokai").unwrap();
+        let monokai_custom = monokai.with_customizations(&color_cust);
+        assert_eq!(monokai_custom.colors["editor.background"], "#202020");
+        assert_eq!(monokai_custom.colors["statusBar.background"], "#333333");
+
+        // `editor.tokenColorCustomizations` shorthands + textMateRules + wildcard/multi-theme
+        let token_cust = json!({
+            "comments": "#888888",
+            "[*Dark*]": {
+                "strings": { "foreground": "#99ff99", "fontStyle": "italic" },
+                "textMateRules": [
+                    {
+                        "scope": "entity.name.function",
+                        "settings": { "foreground": "#ffcc00", "background": "#112233", "fontStyle": "bold" }
+                    }
+                ]
+            },
+            "[Solarized Light][Quiet Light]": {
+                "keywords": "#aa00aa"
+            }
+        });
+        let dm_tok = dark_modern.with_token_color_customizations(&token_cust);
+        assert!(dm_tok
+            .token_colors
+            .iter()
+            .any(|r| r.foreground.as_deref() == Some("#888888")));
+        assert!(dm_tok
+            .token_colors
+            .iter()
+            .any(|r| r.foreground.as_deref() == Some("#99ff99")
+                && r.font_style.as_deref() == Some("italic")));
+        assert!(dm_tok
+            .token_colors
+            .iter()
+            .any(|r| r.background.as_deref() == Some("#112233")
+                && r.font_style.as_deref() == Some("bold")));
+        assert!(!dm_tok
+            .token_colors
+            .iter()
+            .any(|r| r.foreground.as_deref() == Some("#aa00aa")));
+
+        // `editor.semanticTokenColorCustomizations` enabled + rules + wildcard/multi-theme
+        let sem_cust = json!({
+            "enabled": false,
+            "rules": {
+                "variable.readonly": "#abcdef"
+            },
+            "[*Dark*]": {
+                "enabled": true,
+                "rules": {
+                    "function.declaration:rust": { "foreground": "#11aaee", "bold": true, "strikethrough": true }
+                }
+            }
+        });
+        let dm_sem = dark_modern.with_semantic_token_color_customizations(&sem_cust);
+        assert_eq!(dm_sem.semantic_highlighting, Some(true));
+        assert_eq!(
+            dm_sem.semantic_token_colors["variable.readonly"].foreground.as_deref(),
+            Some("#abcdef")
+        );
+        let rust_fn = &dm_sem.semantic_token_colors["function.declaration:rust"];
+        assert_eq!(rust_fn.foreground.as_deref(), Some("#11aaee"));
+        assert_eq!(rust_fn.bold, Some(true));
+        assert_eq!(rust_fn.strikethrough, Some(true));
+
+        let sl_sem = solarized_light.with_semantic_token_color_customizations(&sem_cust);
+        assert_eq!(sl_sem.semantic_highlighting, Some(false));
+        assert!(!sl_sem
+            .semantic_token_colors
+            .contains_key("function.declaration:rust"));
+
+        // Unicode/multi-byte theme names match safely without UTF-8 panics
+        assert_eq!(
+            match_theme_customization_key("[*ダーク*][テーマ🌙]", "カスタムダーク"),
+            Some(false)
+        );
+        assert_eq!(
+            match_theme_customization_key("[*ダーク*][テーマ🌙]", "テーマ🌙"),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn test_linux_high_contrast_detection_parsers() {
+        assert!(is_high_contrast_theme_name("HighContrast"));
+        assert!(is_high_contrast_theme_name("'HighContrastInverse'"));
+        assert!(is_high_contrast_theme_name("HighContrast:dark"));
+        assert!(is_high_contrast_theme_name("Adwaita-High-Contrast"));
+        assert!(!is_high_contrast_theme_name("Adwaita-dark"));
+        assert!(!is_high_contrast_theme_name("Yaru"));
+
+        assert!(parse_gtk_settings_ini_high_contrast(
+            "[Settings]\ngtk-theme-name=HighContrastInverse\ngtk-application-prefer-dark-theme=1\n"
+        ));
+        assert!(!parse_gtk_settings_ini_high_contrast(
+            "[Settings]\n# gtk-theme-name=HighContrast\ngtk-theme-name=Adwaita\n"
+        ));
+
+        assert!(parse_freedesktop_contrast_output("(<<uint32 1>>,)"));
+        assert!(parse_freedesktop_contrast_output("(<uint32 1>,)"));
+        assert!(parse_freedesktop_contrast_output("variant uint32 1"));
+        assert!(!parse_freedesktop_contrast_output("(<<uint32 0>>,)"));
+        assert!(!parse_freedesktop_contrast_output("(<<uint32 10>>,)"));
+        assert!(!parse_freedesktop_contrast_output("serial=1 variant uint32 0"));
+        assert!(!parse_freedesktop_contrast_output(""));
     }
 }

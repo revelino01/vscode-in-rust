@@ -773,6 +773,32 @@ pub fn codicon(name: &str) -> Option<char> {
         .map(|i| CODICONS[i].1)
 }
 
+/// Animation modifier parsed from a `$(name~modifier)` Codicon reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CodiconModifier {
+    /// Continuous 360° clockwise rotation every 1.5s (`~spin`, matching VS Code CSS).
+    Spin,
+    /// Discrete 8-step (45° per step) clockwise rotation every 1.0s (`~pulse`, matching VS Code CSS).
+    Pulse,
+}
+
+impl CodiconModifier {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "spin" => Some(Self::Spin),
+            "pulse" => Some(Self::Pulse),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Spin => "spin",
+            Self::Pulse => "pulse",
+        }
+    }
+}
+
 /// One piece of a label containing `$(name)` icon references.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelSegment<'a> {
@@ -780,9 +806,19 @@ pub enum LabelSegment<'a> {
     Icon { name: &'a str, glyph: char },
 }
 
-/// Split a label into text and icon segments. Unknown names stay literal text; a
-/// `~spin` modifier is accepted and ignored.
-pub fn parse_label(label: &str) -> Vec<LabelSegment<'_>> {
+/// Rich label segment preserving optional `~spin` / `~pulse` animation modifiers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnimatedLabelSegment<'a> {
+    Text(&'a str),
+    Icon {
+        name: &'a str,
+        glyph: char,
+        modifier: Option<CodiconModifier>,
+    },
+}
+
+/// Split a label into text and icon segments, preserving `~spin` and `~pulse` modifiers.
+pub fn parse_label_animated(label: &str) -> Vec<AnimatedLabelSegment<'_>> {
     let mut segments = Vec::new();
     let mut text_start = 0;
     let mut search = 0;
@@ -793,22 +829,77 @@ pub fn parse_label(label: &str) -> Vec<LabelSegment<'_>> {
         };
         let end = start + 2 + len;
         let reference = &label[start + 2..end];
-        let name = reference.split('~').next().unwrap_or(reference);
+        let mut parts = reference.split('~');
+        let name = parts.next().unwrap_or(reference);
+        let modifier = parts.next().and_then(CodiconModifier::parse);
         let Some(glyph) = codicon(name) else {
             search = start + 2;
             continue;
         };
         if start > text_start {
-            segments.push(LabelSegment::Text(&label[text_start..start]));
+            segments.push(AnimatedLabelSegment::Text(&label[text_start..start]));
         }
-        segments.push(LabelSegment::Icon { name, glyph });
+        segments.push(AnimatedLabelSegment::Icon {
+            name,
+            glyph,
+            modifier,
+        });
         text_start = end + 1;
         search = end + 1;
     }
     if text_start < label.len() {
-        segments.push(LabelSegment::Text(&label[text_start..]));
+        segments.push(AnimatedLabelSegment::Text(&label[text_start..]));
     }
     segments
+}
+
+/// Returns `true` when `label` contains at least one `~spin` or `~pulse` Codicon.
+pub fn label_has_animation(label: &str) -> bool {
+    parse_label_animated(label).into_iter().any(|seg| {
+        matches!(
+            seg,
+            AnimatedLabelSegment::Icon {
+                modifier: Some(_),
+                ..
+            }
+        )
+    })
+}
+
+/// Compute the 2D rotation transform for a `~spin` or `~pulse` Codicon around `pivot` at `elapsed_secs`.
+pub fn codicon_modifier_transform(
+    modifier: CodiconModifier,
+    elapsed_secs: f32,
+    pivot: crate::render::geometry::Point,
+) -> crate::render::geometry::Transform2D {
+    let t = if elapsed_secs.is_finite() {
+        elapsed_secs
+    } else {
+        0.0
+    };
+    let angle = match modifier {
+        CodiconModifier::Spin => {
+            let phase = (t / 1.5).rem_euclid(1.0);
+            phase * std::f32::consts::TAU
+        }
+        CodiconModifier::Pulse => {
+            let step = ((t.rem_euclid(1.0)) * 8.0).floor();
+            (step / 8.0) * std::f32::consts::TAU
+        }
+    };
+    crate::render::geometry::Transform2D::rotate_around(angle, pivot)
+}
+
+/// Split a label into text and icon segments. Unknown names stay literal text; `~spin` and
+/// `~pulse` modifiers are accepted (use [`parse_label_animated`] to inspect them).
+pub fn parse_label(label: &str) -> Vec<LabelSegment<'_>> {
+    parse_label_animated(label)
+        .into_iter()
+        .map(|seg| match seg {
+            AnimatedLabelSegment::Text(t) => LabelSegment::Text(t),
+            AnimatedLabelSegment::Icon { name, glyph, .. } => LabelSegment::Icon { name, glyph },
+        })
+        .collect()
 }
 
 /// Measure the rendered pixel width of a `$(name)`-aware label using `font` for text
@@ -877,9 +968,13 @@ pub fn truncate_label_to_width(
     let mut out = String::new();
     let mut cur_w = 0.0_f32;
     let mut glyph_buf = [0u8; 4];
-    for segment in parse_label(label) {
+    for segment in parse_label_animated(label) {
         match segment {
-            LabelSegment::Icon { name, glyph } => {
+            AnimatedLabelSegment::Icon {
+                name,
+                glyph,
+                modifier,
+            } => {
                 let icon_str = glyph.encode_utf8(&mut glyph_buf);
                 let w = font.measure_styled_text(
                     icon_str,
@@ -891,6 +986,10 @@ pub fn truncate_label_to_width(
                 if cur_w + w <= budget {
                     out.push_str("$(");
                     out.push_str(name);
+                    if let Some(m) = modifier {
+                        out.push('~');
+                        out.push_str(m.as_str());
+                    }
                     out.push(')');
                     cur_w += w;
                 } else {
@@ -898,7 +997,7 @@ pub fn truncate_label_to_width(
                     return out;
                 }
             }
-            LabelSegment::Text(text) => {
+            AnimatedLabelSegment::Text(text) => {
                 for ch in text.chars() {
                     let mut ch_buf = [0u8; 4];
                     let s = ch.encode_utf8(&mut ch_buf);
@@ -918,11 +1017,11 @@ pub fn truncate_label_to_width(
     out
 }
 
-/// Split `label` with [`parse_label`] and emit [`crate::render::scene::GlyphRun`] nodes,
-/// rendering `$(name)` references using [`CODICON_FONT_FAMILY`] and text segments using
-/// `font`. Returns the total measured horizontal advance width emitted.
+/// Split `label` with [`parse_label_animated`] and emit [`crate::render::scene::GlyphRun`] nodes,
+/// wrapping `~spin` and `~pulse` Codicons in [`crate::render::scene::SceneNode::PushTransform`] /
+/// [`crate::render::scene::SceneNode::PopTransform`] around the icon center at `animation_time_secs`.
 #[allow(clippy::too_many_arguments)]
-pub fn push_label_glyph_runs(
+pub fn push_label_glyph_runs_animated(
     scene: &mut crate::render::scene::Scene,
     label: &str,
     origin: crate::render::geometry::Point,
@@ -933,6 +1032,7 @@ pub fn push_label_glyph_runs(
     bold: bool,
     italic: bool,
     underline: bool,
+    animation_time_secs: f32,
 ) -> f32 {
     if label.is_empty()
         || !font.is_finite()
@@ -946,9 +1046,9 @@ pub fn push_label_glyph_runs(
     }
     let mut cur_x = origin.x;
     let mut glyph_buf = [0u8; 4];
-    for segment in parse_label(label) {
+    for segment in parse_label_animated(label) {
         match segment {
-            LabelSegment::Text(text) => {
+            AnimatedLabelSegment::Text(text) => {
                 let w = font.measure_styled_text(text, &font.font_family, font_size, bold, italic);
                 let run = crate::render::scene::GlyphRun::new(
                     text.to_string(),
@@ -962,7 +1062,9 @@ pub fn push_label_glyph_runs(
                 scene.push_finite_text(run);
                 cur_x += w;
             }
-            LabelSegment::Icon { glyph, .. } => {
+            AnimatedLabelSegment::Icon {
+                glyph, modifier, ..
+            } => {
                 let icon_str = glyph.encode_utf8(&mut glyph_buf);
                 let w = font.measure_styled_text(
                     icon_str,
@@ -979,13 +1081,56 @@ pub fn push_label_glyph_runs(
                     font_size,
                 )
                 .with_font_family(CODICON_FONT_FAMILY)
+                .with_line_height(font.line_height)
                 .with_style(false, false, underline);
-                scene.push_finite_text(run);
+                if let Some(m) = modifier {
+                    let pivot = crate::render::geometry::Point::new(
+                        cur_x + w * 0.5,
+                        origin.y + font.line_height * 0.5,
+                    );
+                    let xform = codicon_modifier_transform(m, animation_time_secs, pivot);
+                    scene.push_finite_transform(xform);
+                    scene.push_finite_text(run);
+                    scene.pop_transform();
+                } else {
+                    scene.push_finite_text(run);
+                }
                 cur_x += w;
             }
         }
     }
     cur_x - origin.x
+}
+
+/// Split `label` with [`parse_label`] and emit [`crate::render::scene::GlyphRun`] nodes,
+/// rendering `$(name)` references using [`CODICON_FONT_FAMILY`] and text segments using
+/// `font`. Returns the total measured horizontal advance width emitted.
+#[allow(clippy::too_many_arguments)]
+pub fn push_label_glyph_runs(
+    scene: &mut crate::render::scene::Scene,
+    label: &str,
+    origin: crate::render::geometry::Point,
+    bounds: crate::render::geometry::Rect,
+    font: &crate::render::font::FontMetrics,
+    font_size: f32,
+    color: crate::render::color::Rgba,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+) -> f32 {
+    push_label_glyph_runs_animated(
+        scene,
+        label,
+        origin,
+        bounds,
+        font,
+        font_size,
+        color,
+        bold,
+        italic,
+        underline,
+        0.0,
+    )
 }
 
 #[cfg(test)]
@@ -1065,5 +1210,69 @@ mod tests {
             vec![LabelSegment::Text("$(unclosed")]
         );
         assert!(parse_label("").is_empty());
+    }
+
+    #[test]
+    fn test_codicon_spin_and_pulse_modifiers_emit_transforms() {
+        let sync_glyph = codicon("sync").unwrap();
+        let loading_glyph = codicon("loading").unwrap();
+        let parsed = parse_label_animated("$(sync~spin) $(loading~pulse) done");
+        assert_eq!(
+            parsed,
+            vec![
+                AnimatedLabelSegment::Icon {
+                    name: "sync",
+                    glyph: sync_glyph,
+                    modifier: Some(CodiconModifier::Spin),
+                },
+                AnimatedLabelSegment::Text(" "),
+                AnimatedLabelSegment::Icon {
+                    name: "loading",
+                    glyph: loading_glyph,
+                    modifier: Some(CodiconModifier::Pulse),
+                },
+                AnimatedLabelSegment::Text(" done"),
+            ]
+        );
+        assert!(label_has_animation("$(sync~spin)"));
+        assert!(label_has_animation("$(loading~pulse)"));
+        assert!(!label_has_animation("$(check) ok"));
+
+        let font = crate::render::font::FontMetrics::default_ui();
+        let mut scene = crate::render::scene::Scene::new();
+        let bounds = crate::render::geometry::Rect::from_xywh(0.0, 0.0, 200.0, 20.0);
+        push_label_glyph_runs_animated(
+            &mut scene,
+            "$(sync~spin) $(loading~pulse)",
+            crate::render::geometry::Point::new(10.0, 4.0),
+            bounds,
+            &font,
+            font.font_size,
+            crate::render::color::Rgba::white(),
+            false,
+            false,
+            false,
+            0.375, // quarter-turn for spin (0.375 / 1.5 = 0.25 -> 90°), step 3 for pulse (135°)
+        );
+        let push_count = scene
+            .nodes()
+            .iter()
+            .filter(|n| matches!(n, crate::render::scene::SceneNode::PushTransform(_)))
+            .count();
+        let pop_count = scene
+            .nodes()
+            .iter()
+            .filter(|n| matches!(n, crate::render::scene::SceneNode::PopTransform))
+            .count();
+        assert_eq!(push_count, 2);
+        assert_eq!(pop_count, 2);
+        // Verify spin at t=0.375s is non-identity 90-degree rotation
+        if let crate::render::scene::SceneNode::PushTransform(xform) = scene.nodes()[0] {
+            assert!(!xform.is_identity());
+            assert!(xform.m[0].abs() < 1e-4); // cos(pi/2) == 0
+            assert!((xform.m[1] - 1.0).abs() < 1e-4); // sin(pi/2) == 1
+        } else {
+            panic!("expected PushTransform before spinning icon");
+        }
     }
 }

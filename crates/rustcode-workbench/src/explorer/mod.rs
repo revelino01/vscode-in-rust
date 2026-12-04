@@ -142,6 +142,17 @@ fn nest_siblings<'a>(
         .collect()
 }
 
+/// `paths_equivalent`, rejecting different names first. The full comparison allocates and
+/// the tree is flattened on every pointer move.
+fn same_entry(a: &Path, b: &Path) -> bool {
+    if let (Some(x), Some(y)) = (a.file_name(), b.file_name()) {
+        if !x.eq_ignore_ascii_case(y) {
+            return false;
+        }
+    }
+    rustcode_platform::paths_equivalent(a, b)
+}
+
 /// Badge colour VS Code uses for a git status.
 fn git_color(status: GitStatusKind, fallback: Rgba) -> Rgba {
     let hex = match status {
@@ -1000,7 +1011,15 @@ struct ExplorerLayout {
     confirm_delete_btn_rect: Option<Rect>,
     confirm_cancel_btn_rect: Option<Rect>,
     file_tree_rect: Rect,
+    /// Visible rows with the part of each that can be clicked.
     file_rows: Vec<(ExplorerRow, Rect)>,
+    /// Where each of `file_rows` is drawn from; above its clickable part when cut off.
+    row_tops: Vec<f32>,
+    /// Leading rows of `file_rows` that stay at the top of the tree (the workspace folder).
+    pinned_rows: usize,
+    /// Area the other rows scroll in.
+    scroll_rect: Rect,
+    total_rows: usize,
     contrib_sections: Vec<ContributedSectionLayout>,
 }
 
@@ -1165,12 +1184,10 @@ impl FileExplorerView {
             }
         }
         let is_expanded = expanded_paths.contains(&node.path)
-            || expanded_paths
-                .iter()
-                .any(|p| rustcode_platform::paths_equivalent(p, &node.path));
+            || expanded_paths.iter().any(|p| same_entry(p, &node.path));
         let is_selected = selected_path
             .as_ref()
-            .is_some_and(|sel| sel == &node.path || rustcode_platform::paths_equivalent(sel, &node.path));
+            .is_some_and(|sel| sel == &node.path || same_entry(sel, &node.path));
 
         rows.push(ExplorerRow {
             path: node.path.clone(),
@@ -1511,6 +1528,20 @@ impl FileExplorerView {
         }
     }
 
+    /// A click on the row for `path`, `x` being its offset from the left of the tree.
+    fn click_row(&mut self, path: &Path, x: f32) {
+        let Some(row) = self.flattened_rows().into_iter().find(|row| row.path == path) else {
+            return;
+        };
+        let on_chevron = row.has_nested && x < row_indent(row.depth) + 18.0;
+        if row.is_dir || on_chevron {
+            self.model.toggle_expanded(&row.path);
+            self.last_action = Some(ExplorerAction::ToggleDir(row.path));
+        } else {
+            self.last_action = Some(ExplorerAction::OpenFile(row.path));
+        }
+    }
+
     pub fn clear_drag(&mut self) {
         self.drag_state = None;
         self.hovered_drop_dir = None;
@@ -1633,6 +1664,10 @@ impl FileExplorerView {
                 confirm_cancel_btn_rect: None,
                 file_tree_rect: Rect::zero(),
                 file_rows: Vec::new(),
+                row_tops: Vec::new(),
+                pinned_rows: 0,
+                scroll_rect: Rect::zero(),
+                total_rows: 0,
                 contrib_sections: Vec::new(),
             };
         };
@@ -1867,23 +1902,54 @@ impl FileExplorerView {
             (ft_rect, rects)
         };
 
+        let total_rows = all_file_rows.len();
+        // Folders can collapse under a scrolled view, so the offset is limited here too.
+        let max_scroll = (total_rows as f32 * row_h - file_tree_rect.height()).max(0.0);
+        let scroll = self.scroll_top.clamp(0.0, max_scroll);
+        // The workspace folder owning the top of the view stays there.
+        let top_index = ((scroll / row_h) as usize).min(total_rows.saturating_sub(1));
+        let pinned = all_file_rows
+            .get(..=top_index)
+            .and_then(|rows| rows.iter().rposition(|row| row.depth == 0));
+        let pinned_rows = usize::from(pinned.is_some());
+        let scroll_top_edge = (file_tree_rect.min_y() + pinned_rows as f32 * row_h)
+            .min(file_tree_rect.max_y());
+        let scroll_rect = Rect::from_xywh(
+            file_tree_rect.min_x(),
+            scroll_top_edge,
+            file_tree_rect.width(),
+            (file_tree_rect.max_y() - scroll_top_edge).max(0.0),
+        );
+
         let mut file_rows = Vec::new();
+        let mut row_tops = Vec::new();
+        if let Some(idx) = pinned {
+            let rect = Rect::from_xywh(
+                file_tree_rect.min_x(),
+                file_tree_rect.min_y(),
+                file_tree_rect.width(),
+                row_h.min(file_tree_rect.height()),
+            );
+            file_rows.push((all_file_rows[idx].clone(), rect));
+            row_tops.push(file_tree_rect.min_y());
+        }
         for (idx, row) in all_file_rows.into_iter().enumerate() {
-            let row_y = file_tree_rect.min_y() - self.scroll_top + idx as f32 * row_h;
-            if row_y + row_h <= file_tree_rect.min_y() {
+            let row_y = file_tree_rect.min_y() - scroll + idx as f32 * row_h;
+            if Some(idx) == pinned || row_y + row_h <= scroll_top_edge {
                 continue;
             }
             if row_y >= file_tree_rect.max_y() {
                 break;
             }
+            let visible_y = row_y.max(scroll_top_edge);
             let rr = Rect::from_xywh(
                 file_tree_rect.min_x(),
-                row_y,
+                visible_y,
                 file_tree_rect.width(),
-                row_h.min((file_tree_rect.max_y() - row_y).max(0.0)),
-            )
-            .clamp_to_bounds(file_tree_rect);
+                ((row_y + row_h).min(file_tree_rect.max_y()) - visible_y).max(0.0),
+            );
             file_rows.push((row, rr));
+            row_tops.push(row_y);
         }
 
         let mut contrib_sections = Vec::with_capacity(contrib_snapshots.len());
@@ -1970,6 +2036,10 @@ impl FileExplorerView {
             confirm_cancel_btn_rect,
             file_tree_rect,
             file_rows,
+            row_tops,
+            pinned_rows,
+            scroll_rect,
+            total_rows,
             contrib_sections,
         }
     }
@@ -2384,10 +2454,18 @@ impl View for FileExplorerView {
         }
 
         // Workspace file rows
-        for (row, row_rect) in layout.file_rows {
-            if row_rect.width() <= 0.0 || row_rect.height() <= 0.0 {
+        let rows = layout.file_rows.into_iter().zip(layout.row_tops);
+        let mut scrolling = false;
+        for (index, ((row, visible), top)) in rows.enumerate() {
+            // A cut off row keeps its own position and is clipped, never squeezed.
+            if index == layout.pinned_rows {
+                scene.push_clip(layout.scroll_rect);
+                scrolling = true;
+            }
+            if visible.width() <= 0.0 || visible.height() <= 0.0 {
                 continue;
             }
+            let row_rect = Rect::from_xywh(visible.min_x(), top, visible.width(), 22.0);
             if row.is_selected {
                 scene.push_finite_quad(
                     Quad::new(row_rect).with_background(theme.list_active_selection_bg),
@@ -2499,6 +2577,9 @@ impl View for FileExplorerView {
                 .with_style(row.depth == 0, false, false),
             );
         }
+        if scrolling {
+            scene.pop_clip();
+        }
         for (rect, name) in [
             (layout.new_file_rect, "new-file"),
             (layout.new_folder_rect, "new-folder"),
@@ -2509,7 +2590,7 @@ impl View for FileExplorerView {
         }
 
         // Overlay scrollbar thumb when the file tree overflows
-        let total_h = self.flattened_rows().len() as f32 * 22.0;
+        let total_h = layout.total_rows as f32 * 22.0;
         theme.push_scrollbar(scene, layout.file_tree_rect, total_h, self.scroll_top);
 
         // Contributed TreeView sections
@@ -2767,7 +2848,8 @@ impl View for FileExplorerView {
                     }
                 }
 
-                // Workspace file tree rows
+                // Workspace file tree rows. Pressing only selects: the row opens or toggles on
+                // release, so that dragging it does neither.
                 for (row, row_rect) in &layout.file_rows {
                     if row_rect.contains(mouse.position) {
                         *self.last_bounds.write() = bounds;
@@ -2780,15 +2862,6 @@ impl View for FileExplorerView {
                                 current_pos: mouse.position,
                                 active: false,
                             });
-                            let on_chevron = row.has_nested
-                                && mouse.position.x
-                                    < row_rect.min_x() + row_indent(row.depth) + 18.0;
-                            if row.is_dir || on_chevron {
-                                self.model.toggle_expanded(&row.path);
-                                self.last_action = Some(ExplorerAction::ToggleDir(row.path.clone()));
-                            } else {
-                                self.last_action = Some(ExplorerAction::OpenFile(row.path.clone()));
-                            }
                         }
                         return EventResult::Consumed;
                     }
@@ -2815,14 +2888,18 @@ impl View for FileExplorerView {
             InputEvent::MouseUp(mouse) => {
                 if let Some(drag) = self.drag_state.take() {
                     self.hovered_drop_dir = None;
-                    if drag.active && mouse.button == MouseButton::Left && bounds.contains(mouse.position)
-                    {
+                    if mouse.button != MouseButton::Left || !bounds.contains(mouse.position) {
+                        return EventResult::Ignored;
+                    }
+                    if drag.active {
                         let layout = self.compute_layout(bounds, &font);
                         if let Some(target_dir) = self.resolve_drop_dir_at(&layout, mouse.position) {
                             let _ = self.move_entry(&drag.source_path, &target_dir);
                         }
-                        return EventResult::Consumed;
+                    } else {
+                        self.click_row(&drag.source_path, drag.start_pos.x - bounds.min_x());
                     }
+                    return EventResult::Consumed;
                 }
                 EventResult::Ignored
             }
@@ -3091,9 +3168,10 @@ impl View for FileExplorerView {
                     return EventResult::Ignored;
                 }
                 let layout = self.compute_layout(bounds, &font);
-                let total_h = (self.flattened_rows().len() as f32) * 22.0;
+                let total_h = layout.total_rows as f32 * 22.0;
                 let max_scroll = (total_h - layout.file_tree_rect.height()).max(0.0);
-                self.scroll_top = (self.scroll_top - scroll.delta_y).clamp(0.0, max_scroll);
+                self.scroll_top =
+                    (self.scroll_top.min(max_scroll) - scroll.delta_y).clamp(0.0, max_scroll);
                 EventResult::Consumed
             }
             _ => EventResult::Ignored,
@@ -3226,6 +3304,12 @@ mod tests {
         ));
         let res = view.handle_event(&click_ev, bounds);
         assert_eq!(res, EventResult::Consumed);
+        assert_eq!(view.last_action, None, "pressing must not open the file");
+        let release_ev = InputEvent::MouseUp(MouseEvent::new(
+            Point::new(50.0, click_y),
+            MouseButton::Left,
+        ));
+        assert_eq!(view.handle_event(&release_ev, bounds), EventResult::Consumed);
         assert_eq!(
             view.last_action,
             Some(ExplorerAction::OpenFile(PathBuf::from(

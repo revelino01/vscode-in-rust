@@ -1518,7 +1518,8 @@ fn test_end_to_end_notebook_editor_kernel_and_save() {
     );
 
     let scene2 = window.render(&mut surface);
-    assert!(scene2.contains_text("e2e_notebook.ipynb \u{25cf}"));
+    assert!(scene2.contains_text("e2e_notebook.ipynb"));
+    assert!(scene2.contains_text("\u{ea71}"), "unsaved dot (codicon circle-filled)");
     assert!(scene2.contains_text("ok"));
     assert!(scene2.contains_text("42"));
 

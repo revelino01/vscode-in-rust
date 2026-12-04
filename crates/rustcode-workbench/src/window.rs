@@ -84,7 +84,7 @@ use rustcode_protocols::lsp::{
     LspDiagnostic, LspLocation, LspPosition, LspRange, LspTextEdit, ParameterLabel,
     PrepareRenameResult, SignatureHelp, TypeHierarchyItem, WorkspaceEdit,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -186,11 +186,13 @@ struct PendingDapSnapshot {
     stopped_thread_id: Option<i64>,
 }
 
+mod close_editors;
 mod commands;
 mod git_jobs;
 mod notebooks;
 mod remote_views;
 pub use notebooks::NotebookRun;
+use close_editors::{PendingCloses, SAVE_PROMPT_ID};
 use git_jobs::{disk_stamp, load_blame, take_finished, BlameKey, CachedFileBlame, GitJob, GitJobs};
 
 /// Print UI-thread steps long enough to be felt, so a stall can be traced from the console.
@@ -279,6 +281,10 @@ pub struct WorkbenchWindow {
     /// Run `git` queries off the UI thread. The desktop app sets this; without a tick loop
     /// to collect the answers they run inline.
     pub background_git: bool,
+    /// Ask before closing an editor with unsaved changes. The desktop app sets this;
+    /// headless runs have nobody to answer.
+    pub confirm_dirty_close: bool,
+    pending_closes: PendingCloses,
     last_git_head_oid: Option<String>,
     pub inline_blame_enabled: bool,
     inline_blame_override: Option<bool>,
@@ -534,6 +540,8 @@ impl WorkbenchWindow {
             last_timeline_file: None,
             git_jobs: GitJobs::default(),
             background_git: false,
+            confirm_dirty_close: false,
+            pending_closes: PendingCloses::default(),
             last_git_head_oid: None,
             inline_blame_enabled: false,
             inline_blame_override: None,
@@ -844,6 +852,17 @@ impl WorkbenchWindow {
                     self.pending_update_requests
                         .push("update.showReleaseNotes".to_string());
                 }
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == SAVE_PROMPT_ID => {
+                self.view.notifications.dismiss_local(id);
+                self.answer_save_prompt(Some(action_title));
+            }
+            NotificationUiAction::Dismiss { ref id } if id == SAVE_PROMPT_ID => {
+                self.view.notifications.dismiss_local(id);
+                self.answer_save_prompt(None);
             }
             NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
                 if id.starts_with("builtin:") =>
@@ -6227,7 +6246,8 @@ impl WorkbenchWindow {
             WorkbenchAction::OpenFile(path) => {
                 let keep_sidebar_focus = self.view.focused_region
                     == crate::workbench_view::FocusedRegion::Sidebar
-                    && matches!(event, InputEvent::MouseDown(_))
+                    // The explorer opens on release, other sidebar views on press.
+                    && matches!(event, InputEvent::MouseDown(_) | InputEvent::MouseUp(_))
                     && !matches!(
                         self.view.layout.active_sidebar_view.as_str(),
                         "search" | "workbench.view.search"
@@ -7159,21 +7179,17 @@ impl WorkbenchWindow {
                 self.sync_configuration();
             }
             "workbench.action.closeAllEditors" => {
-                // Close group by group with the same bookkeeping as "Close All Editors in Group".
-                let max_rounds = self.view.editor_area.group_count().max(1) * 2;
-                for _ in 0..max_rounds {
-                    let Some(idx) = self
-                        .view
-                        .editor_area
-                        .model
-                        .groups
-                        .iter()
-                        .position(|g| !g.tabs.is_empty())
-                    else {
-                        break;
-                    };
-                    self.view.editor_area.model.focus_group_index(idx);
-                    self.handle_builtin_command_effects("workbench.action.closeEditorsInGroup");
+                let tabs: Vec<(usize, String)> = self
+                    .view
+                    .editor_area
+                    .model
+                    .groups
+                    .iter()
+                    .flat_map(|g| g.tabs.iter().map(|t| (g.id, t.uri.clone())))
+                    .collect();
+                if !tabs.is_empty() {
+                    self.view.focused_region = FocusedRegion::Editor;
+                    self.close_editors(tabs, None);
                 }
             }
             "update.checkForUpdate" | "update.restartToUpdate" | "update.showReleaseNotes" => {
@@ -7198,22 +7214,10 @@ impl WorkbenchWindow {
                 self.view.editor_area.sync_dirty_states();
             }
             "workbench.action.closeActiveEditor" => {
-                let closing_uri = self
-                    .view
-                    .editor_area
-                    .model
-                    .current_group_ref()
-                    .active_tab()
-                    .map(|t| t.uri.clone());
-                if let Some(active_tab) = self.view.editor_area.model.current_group_ref().active_tab_index {
-                    self.view.editor_area.close_tab(active_tab);
-                    if let Some(uri) = closing_uri {
-                        if self.view.editor_area.any_editor_for_uri(&uri).is_none() {
-                            self.backup_service.remove_backup(&uri);
-                        }
-                    }
-                    self.sync_closed_webview_panels();
-                    self.sync_document_lifecycle();
+                let group = self.view.editor_area.model.current_group_ref();
+                if let Some(tab) = group.active_tab() {
+                    let target = (group.id, tab.uri.clone());
+                    self.close_editors(vec![target], None);
                 }
             }
             "workbench.action.splitEditor" => {
@@ -7265,27 +7269,18 @@ impl WorkbenchWindow {
                     .sync_breadcrumbs(Some(&self.view.workspace));
             }
             "workbench.action.closeEditorsInGroup" => {
-                let closing_uris: Vec<String> = self
-                    .view
-                    .editor_area
-                    .model
-                    .current_group_ref()
+                let group = self.view.editor_area.model.current_group_ref();
+                let tabs: Vec<(usize, String)> = group
                     .tabs
                     .iter()
-                    .map(|t| t.uri.clone())
+                    .map(|t| (group.id, t.uri.clone()))
                     .collect();
-                self.view.editor_area.close_editors_in_active_group();
-                for uri in closing_uris {
-                    if self.view.editor_area.any_editor_for_uri(&uri).is_none() {
-                        self.backup_service.remove_backup(&uri);
-                    }
+                if tabs.is_empty() {
+                    // An empty split group is removed.
+                    self.view.editor_area.close_editors_in_active_group();
                 }
-                self.sync_closed_webview_panels();
-                self.sync_document_lifecycle();
                 self.view.focused_region = FocusedRegion::Editor;
-                self.view
-                    .editor_area
-                    .sync_breadcrumbs(Some(&self.view.workspace));
+                self.close_editors(tabs, None);
             }
             "undo" => {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
@@ -7489,28 +7484,16 @@ impl WorkbenchWindow {
                 self.pending_new_window_request = true;
             }
             "workbench.action.closeOtherEditors" => {
-                if let Some(active_idx) = self
-                    .view
-                    .editor_area
-                    .model
-                    .current_group_ref()
-                    .active_tab_index
-                {
-                    let gid = self.view.editor_area.model.active_group_id();
-                    let len = self
-                        .view
-                        .editor_area
-                        .model
-                        .current_group_ref()
+                let group = self.view.editor_area.model.current_group_ref();
+                if let Some(active) = group.active_tab() {
+                    let keep = (group.id, active.uri.clone());
+                    let others: Vec<(usize, String)> = group
                         .tabs
-                        .len();
-                    for i in (0..len).rev() {
-                        if i != active_idx {
-                            self.view.editor_area.close_tab_in_group(gid, i);
-                        }
-                    }
-                    self.sync_closed_webview_panels();
-                    self.sync_document_lifecycle();
+                        .iter()
+                        .filter(|t| t.uri != keep.1)
+                        .map(|t| (group.id, t.uri.clone()))
+                        .collect();
+                    self.close_editors(others, Some(keep));
                 }
             }
             "explorer.view.toggleOpenEditors" => {

@@ -2861,7 +2861,10 @@ impl View for WorkbenchView {
         if self.layout.title_bar_visible {
             let pointer_in_title = match event {
                 InputEvent::MouseDown(m) => regions.title_bar.contains(m.position),
-                InputEvent::MouseMove(mm) => regions.title_bar.contains(mm.position),
+                // An explorer drag keeps following the pointer over the title bar.
+                InputEvent::MouseMove(mm) => {
+                    self.explorer.drag_state.is_none() && regions.title_bar.contains(mm.position)
+                }
                 _ => false,
             };
             if self.title_bar.is_dropdown_open() || pointer_in_title {

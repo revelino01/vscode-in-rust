@@ -1027,6 +1027,34 @@ impl EditorAreaView {
         self.clear_all_minimap_dragging();
     }
 
+    /// Whether the resource in `tab` has unsaved changes.
+    pub fn is_tab_dirty(&self, tab: &EditorTab) -> bool {
+        tab.is_dirty
+            || self
+                .any_editor_for_uri(&tab.uri)
+                .is_some_and(|e| e.is_dirty())
+            || self
+                .notebooks
+                .get(&tab.uri)
+                .is_some_and(|n| n.document.is_dirty)
+    }
+
+    /// Whether closing `uri` in `group_id` would drop unsaved changes: it is dirty and no
+    /// other group shows it.
+    pub fn close_loses_changes(&self, group_id: usize, uri: &str) -> bool {
+        let open_elsewhere = self
+            .model
+            .groups
+            .iter()
+            .any(|g| g.id != group_id && g.tabs.iter().any(|t| t.uri == uri));
+        !open_elsewhere
+            && self
+                .model
+                .group_by_id(group_id)
+                .and_then(|g| g.tabs.iter().find(|t| t.uri == uri))
+                .is_some_and(|tab| self.is_tab_dirty(tab))
+    }
+
     pub fn group_id_at_point(&self, bounds: Rect, pos: Point) -> Option<usize> {
         self.model
             .compute_group_rects(bounds)
@@ -2764,18 +2792,6 @@ impl EditorAreaView {
                     theme.tab_inactive_fg
                 };
 
-                let is_dirty = tab.is_dirty
-                    || self
-                        .any_editor_for_uri(&tab.uri)
-                        .is_some_and(|e| e.is_dirty())
-                    || self.notebooks.get(&tab.uri).is_some_and(|n| n.document.is_dirty);
-
-                let title_text = if is_dirty {
-                    format!("{} \u{25cf}", tab.title)
-                } else {
-                    tab.title.clone()
-                };
-
                 let title_y = group_rect.min_y() + (tab_bar_h - font.line_height) / 2.0;
                 let icon_x = cur_x + 10.0;
                 let icon_w = self.file_icons.push(
@@ -2789,7 +2805,7 @@ impl EditorAreaView {
                 let title_x = icon_x + icon_w;
                 let title_max_w = (tab_w - 30.0 - icon_w).max(16.0);
                 let display_title =
-                    truncate_label_to_width(&title_text, title_max_w, font, font.font_size);
+                    truncate_label_to_width(&tab.title, title_max_w, font, font.font_size);
                 let _ = push_label_glyph_runs(
                     scene,
                     &display_title,
@@ -2803,10 +2819,15 @@ impl EditorAreaView {
                     false,
                 );
 
+                // As in VS Code, unsaved changes show as a dot in place of the close button.
                 let close_x = cur_x + tab_w - 20.0;
                 let _ = push_label_glyph_runs(
                     scene,
-                    "$(close)",
+                    if self.is_tab_dirty(tab) {
+                        "$(circle-filled)"
+                    } else {
+                        "$(close)"
+                    },
                     Point::new(close_x, title_y),
                     Rect::from_xywh(close_x, title_y, 16.0, font.line_height),
                     font,
@@ -3047,7 +3068,24 @@ impl View for EditorAreaView {
                     for (idx, tab_rect, close_min_x) in tab_rects {
                         if tab_rect.contains(mouse.position) {
                             if mouse.position.x >= close_min_x && mouse.button == MouseButton::Left {
-                                self.close_tab_in_group(group_id, idx);
+                                let loses_changes = self
+                                    .model
+                                    .group_by_id(group_id)
+                                    .and_then(|g| g.tabs.get(idx))
+                                    .is_some_and(|t| self.close_loses_changes(group_id, &t.uri));
+                                if loses_changes {
+                                    // The window asks first; it closes the active tab.
+                                    if let Some(group) = self.model.group_by_id_mut(group_id) {
+                                        group.active_tab_index = Some(idx);
+                                    }
+                                    self.sync_editor_focus();
+                                    self.sync_breadcrumbs(None);
+                                    self.last_action = Some(EditorAreaAction::TitleCommand(
+                                        "workbench.action.closeActiveEditor".to_string(),
+                                    ));
+                                } else {
+                                    self.close_tab_in_group(group_id, idx);
+                                }
                             } else {
                                 if let Some(group) = self.model.group_by_id_mut(group_id) {
                                     group.active_tab_index = Some(idx);
@@ -3720,7 +3758,8 @@ mod tests {
 
         let mut dirty_scene = Scene::new();
         area_view.render(bounds, &theme, &font, &mut dirty_scene);
-        assert!(dirty_scene.contains_text("analysis.IPYNB \u{25cf}"));
+        assert!(dirty_scene.contains_text("analysis.IPYNB"));
+        assert!(dirty_scene.contains_text("\u{ea71}"), "codicon circle-filled");
         assert!(dirty_scene.contains_text("42"));
 
         // Save active file writes valid .ipynb JSON and clears dirty flag

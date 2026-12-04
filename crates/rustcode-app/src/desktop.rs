@@ -1060,6 +1060,7 @@ impl DesktopApp {
         mut wb_window: WorkbenchWindow,
     ) -> Result<WindowId, String> {
         wb_window.background_git = true;
+        wb_window.confirm_dirty_close = true;
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
         // The menus live in the application menu bar on macOS.
@@ -1258,6 +1259,7 @@ impl DesktopApp {
             .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
         self.runtime_loop.register_contributed_command_stubs(&mut wb_win);
         wb_win.background_git = true;
+        wb_win.confirm_dirty_close = true;
         if let Some(open_req) = req {
             apply_open_request(&mut wb_win, open_req);
         }
@@ -1695,7 +1697,16 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 });
                 win.window.dispatch_event(&move_ev, win.bounds);
                 update_window_cursor(win);
-                schedule_redraw_if_damaged(win);
+                // The drag label moves with every event. Building the scene here would keep
+                // the queue busy and starve painting, so leave it to the paint itself.
+                if win.window.view.explorer.drag_state.as_ref().is_some_and(|d| d.active) {
+                    win.pending_scene = None;
+                    if can_present_window(win) {
+                        win.request_redraw();
+                    }
+                } else {
+                    schedule_redraw_if_damaged(win);
+                }
             }
             WindowEvent::CursorLeft { .. } => {
                 if win.last_cursor != CursorIcon::Default {

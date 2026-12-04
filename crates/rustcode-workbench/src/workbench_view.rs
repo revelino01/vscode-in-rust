@@ -91,6 +91,7 @@ pub enum WorkbenchAction {
     DebugToolbar(DebugToolbarAction),
     DebugAction(DebugViewAction),
     ScmAction(ScmAction),
+    SearchAction(SearchAction),
     ExtensionsAction(ExtensionsViewAction),
     OutputAction(OutputAction),
     TerminalAction(TerminalAction),
@@ -154,6 +155,9 @@ pub struct WorkbenchView {
     pub terminal_font_metrics: Option<FontMetrics>,
     /// Number of OS files currently hovered over the window (for drag-and-drop highlight).
     pub os_drop_overlay: Option<usize>,
+    /// When `true`, `WorkbenchWindow` handles search execution asynchronously instead of
+    /// `WorkbenchView` running synchronous searches directly inside `handle_event`.
+    pub defer_search_execution: bool,
 }
 
 impl Default for WorkbenchView {
@@ -220,6 +224,7 @@ impl WorkbenchView {
             ui_font_metrics: None,
             terminal_font_metrics: None,
             os_drop_overlay: None,
+            defer_search_execution: false,
         }
     }
 
@@ -261,10 +266,10 @@ impl WorkbenchView {
                     && (self.explorer.is_input_active()
                         || self.scm_view.commit_input_focused
                         || self.extensions_view.search_focused
-                        || matches!(
+                        || (matches!(
                             self.layout.active_sidebar_view.as_str(),
                             "search" | "workbench.view.search"
-                        ))
+                        ) && self.search_view.is_text_input_focused()))
             }
             _ => false,
         }
@@ -299,6 +304,15 @@ impl WorkbenchView {
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 self.editor_area
                     .ime_cursor_area(eff_editor_rect, &eff_editor)
+            }
+            FocusedRegion::Sidebar
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "search" | "workbench.view.search"
+                    ) =>
+            {
+                self.search_view.ime_cursor_area(regions.sidebar, &eff_ui)
             }
             _ => None,
         }
@@ -474,16 +488,26 @@ impl WorkbenchView {
                         .active_terminal()
                         .is_some_and(|t| !t.exited)
             }
+            FocusedRegion::Sidebar
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "search" | "workbench.view.search"
+                    ) =>
+            {
+                self.search_view.is_text_input_focused()
+            }
             _ => false,
         }
     }
 
-    /// Updates caret visibility across all open text editors and the active terminal panel.
+    /// Updates caret visibility across all open text editors, search inputs, and the active terminal panel.
     pub fn set_caret_blink_visible(&mut self, visible: bool) {
         self.editor_area.for_each_editor_mut(|_, ed| {
             ed.cursor_blink_visible = visible;
         });
         self.terminal_panel.cursor_blink_visible = visible;
+        self.search_view.cursor_blink_visible = visible;
     }
 
     /// Determines the desired mouse cursor shape for `pos` within `bounds`.
@@ -759,6 +783,57 @@ impl WorkbenchView {
     fn process_extensions_action(&mut self) {
         if let Some(act) = self.extensions_view.last_action.take() {
             self.last_action = Some(WorkbenchAction::ExtensionsAction(act));
+        }
+    }
+
+    fn process_search_action(&mut self) {
+        let Some(act) = self.search_view.last_action.take() else {
+            return;
+        };
+        match act {
+            SearchAction::OpenMatch { path, line, col } => {
+                let target_uri = self
+                    .editor_area
+                    .find_open_tab_uri_for_path(&path)
+                    .unwrap_or_else(|| rustcode_platform::path_to_file_uri(&path));
+                let title = path
+                    .file_name()
+                    .map_or("untitled", |n| n.to_str().unwrap_or(""));
+                let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
+                    String::new()
+                } else {
+                    std::fs::read_to_string(&path).unwrap_or_default()
+                };
+                self.editor_area.open_file(&target_uri, title, &content, true);
+                if let Some(active_editor) = self.editor_area.active_editor_mut() {
+                    active_editor.jump_to_position_and_unfold(rustcode_editor::Position::new(
+                        line.saturating_sub(1),
+                        col,
+                    ));
+                }
+                self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+                self.last_action = Some(WorkbenchAction::OpenFile(path));
+            }
+            SearchAction::ExecuteSearch
+            | SearchAction::Refresh
+            | SearchAction::ToggleMatchCase
+            | SearchAction::ToggleWholeWord
+            | SearchAction::ToggleRegex => {
+                if self.defer_search_execution {
+                    self.last_action = Some(WorkbenchAction::SearchAction(act));
+                } else if !self.search_view.query.query.trim().is_empty()
+                    || matches!(act, SearchAction::ExecuteSearch | SearchAction::Refresh)
+                {
+                    self.search_view.execute_search(self.workspace.folders());
+                }
+            }
+            SearchAction::ClearSearch => {
+                self.search_view.clear();
+                self.last_action = Some(WorkbenchAction::SearchAction(SearchAction::ClearSearch));
+            }
+            other => {
+                self.last_action = Some(WorkbenchAction::SearchAction(other));
+            }
         }
     }
 
@@ -1700,36 +1775,49 @@ impl WorkbenchView {
                     );
                     ("Run and Debug", vec![tree], false)
                 } else if view_id == "search" || view_id == "workbench.view.search" {
+                    let eff_ui = self.effective_ui_font_metrics(font);
                     let input_focused =
                         sidebar_focused && self.search_view.focused_input == SearchInputFocus::Query;
-                    let input_rect = Rect::from_xywh(
-                        regions.sidebar.min_x() + 8.0,
-                        regions.sidebar.min_y() + 32.0,
-                        (regions.sidebar.width() - 16.0).max(0.0),
-                        26.0,
+                    let input_rect = self.search_view.query_input_bounds(regions.sidebar, &eff_ui);
+                    let mut children = Vec::new();
+                    children.push(
+                        AccessibleNode::new(
+                            "workbench.sidebar.search.query",
+                            AccessibleRole::TextInput,
+                            "Search",
+                            input_rect,
+                        )
+                        .with_value(self.search_view.query.query.clone())
+                        .with_focused(input_focused)
+                        .with_action("input"),
                     );
-                    let input_node = AccessibleNode::new(
-                        "workbench.sidebar.search.query",
-                        AccessibleRole::TextInput,
-                        "Search",
-                        input_rect,
-                    )
-                    .with_value(self.search_view.query.query.clone())
-                    .with_focused(input_focused)
-                    .with_action("input");
+                    let replace_focused = sidebar_focused
+                        && self.search_view.focused_input == SearchInputFocus::Replace;
+                    if let Some(rep_rect) =
+                        self.search_view.replace_input_bounds(regions.sidebar, &eff_ui)
+                    {
+                        children.push(
+                            AccessibleNode::new(
+                                "workbench.sidebar.search.replace",
+                                AccessibleRole::TextInput,
+                                "Replace",
+                                rep_rect,
+                            )
+                            .with_value(self.search_view.replace_text.clone())
+                            .with_focused(replace_focused)
+                            .with_action("input"),
+                        );
+                    }
+                    let results_rect = self.search_view.results_bounds(regions.sidebar, &eff_ui);
                     let mut results_tree = AccessibleNode::new(
                         "workbench.sidebar.search.results",
                         AccessibleRole::Tree,
                         "Search Results",
-                        Rect::from_xywh(
-                            regions.sidebar.min_x(),
-                            regions.sidebar.min_y() + 64.0,
-                            regions.sidebar.width(),
-                            (regions.sidebar.height() - 64.0).max(0.0),
-                        ),
+                        results_rect,
                     );
                     for (idx, row) in self.search_view.visible_rows().iter().enumerate() {
                         let label = match row {
+                            crate::search::SearchRow::FolderHeader { label, .. } => label.clone(),
                             crate::search::SearchRow::FileHeader { relative_path, .. } => {
                                 relative_path.to_string_lossy().to_string()
                             }
@@ -1742,14 +1830,17 @@ impl WorkbenchView {
                             AccessibleRole::TreeItem,
                             label,
                             Rect::from_xywh(
-                                regions.sidebar.min_x(),
-                                regions.sidebar.min_y() + 64.0 + idx as f32 * 22.0,
-                                regions.sidebar.width(),
+                                results_rect.min_x(),
+                                results_rect.min_y() + idx as f32 * 22.0,
+                                results_rect.width(),
                                 22.0,
                             ),
                         ));
                     }
-                    ("Search", vec![input_node, results_tree], input_focused)
+                    children.push(results_tree);
+                    let any_input_focused =
+                        sidebar_focused && self.search_view.is_text_input_focused();
+                    ("Search", children, any_input_focused)
                 } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
                     let input_focused = sidebar_focused && self.extensions_view.search_focused;
                     let ext_layout = self.extensions_view.compute_layout(regions.sidebar);
@@ -2978,7 +3069,14 @@ impl View for WorkbenchView {
                     if let Some(action) = self.activity_bar.last_action.clone() {
                         match action {
                             ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
-                            ActivityBarAction::SelectView(v) => self.layout.set_sidebar_view(&v),
+                            ActivityBarAction::SelectView(v) => {
+                                self.layout.set_sidebar_view(&v);
+                                if v == "search" || v == "workbench.view.search" {
+                                    self.focused_region = FocusedRegion::Sidebar;
+                                    self.search_view.focused_input = SearchInputFocus::Query;
+                                    self.search_view.select_all_in_focused_input();
+                                }
+                            }
                             ActivityBarAction::Manage => {
                                 self.last_action = Some(WorkbenchAction::ExecuteCommand(
                                     "workbench.action.openSettings".to_string(),
@@ -3063,28 +3161,7 @@ impl View for WorkbenchView {
                         res
                     } else if view_id == "search" || view_id == "workbench.view.search" {
                         let res = self.search_view.handle_event(event, regions.sidebar);
-                        if let Some(act) = self.search_view.last_action.take() {
-                            match act {
-                                SearchAction::OpenMatch { path, line, col } => {
-                                    let path_str = path.to_string_lossy().to_string();
-                                    let title = path.file_name().map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                    let content = std::fs::read_to_string(&path).unwrap_or_default();
-                                    self.editor_area.open_file(&path_str, title, &content, true);
-                                    if let Some(active_editor) = self.editor_area.active_editor_mut() {
-                                        active_editor.set_primary_position(rustcode_editor::Position::new(line.saturating_sub(1), col));
-                                    }
-                                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
-                                    self.last_action = Some(WorkbenchAction::OpenFile(path));
-                                }
-                                SearchAction::ExecuteSearch => {
-                                    self.search_view.execute_search(self.workspace.folders());
-                                }
-                                SearchAction::ClearSearch => {
-                                    self.search_view.clear();
-                                }
-                                _ => {}
-                            }
-                        }
+                        self.process_search_action();
                         res
                     } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
                         let res = self.extensions_view.handle_event(event, regions.sidebar);
@@ -3372,28 +3449,7 @@ impl View for WorkbenchView {
                             self.debug_sidebar.handle_event(event, regions.sidebar)
                         } else if view_id == "search" || view_id == "workbench.view.search" {
                             let res = self.search_view.handle_event(event, regions.sidebar);
-                            if let Some(act) = self.search_view.last_action.take() {
-                                match act {
-                                    SearchAction::OpenMatch { path, line, col } => {
-                                        let path_str = path.to_string_lossy().to_string();
-                                        let title = path.file_name().map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                        let content = std::fs::read_to_string(&path).unwrap_or_default();
-                                        self.editor_area.open_file(&path_str, title, &content, true);
-                                        if let Some(active_editor) = self.editor_area.active_editor_mut() {
-                                            active_editor.set_primary_position(rustcode_editor::Position::new(line.saturating_sub(1), col));
-                                        }
-                                        self.editor_area.sync_breadcrumbs(Some(&self.workspace));
-                                        self.last_action = Some(WorkbenchAction::OpenFile(path));
-                                    }
-                                    SearchAction::ExecuteSearch => {
-                                        self.search_view.execute_search(self.workspace.folders());
-                                    }
-                                    SearchAction::ClearSearch => {
-                                        self.search_view.clear();
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            self.process_search_action();
                             res
                         } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
                             let res = self.extensions_view.handle_event(event, regions.sidebar);
@@ -3457,6 +3513,8 @@ impl View for WorkbenchView {
                         self.scm_view.handle_event(event, regions.sidebar)
                     } else if view_id == "debug" || view_id == "workbench.view.debug" {
                         self.debug_sidebar.handle_event(event, regions.sidebar)
+                    } else if view_id == "search" || view_id == "workbench.view.search" {
+                        self.search_view.handle_event(event, regions.sidebar)
                     } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
                         self.extensions_view.handle_event(event, regions.sidebar)
                     } else if view_id == "testing" || view_id == "workbench.view.testing" {
@@ -3496,6 +3554,21 @@ impl View for WorkbenchView {
                     let _ = self.explorer.handle_event(event, regions.sidebar);
                     return EventResult::Consumed;
                 }
+                if self.search_view.is_dragging() {
+                    return self.search_view.handle_event(event, regions.sidebar);
+                }
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "search" | "workbench.view.search"
+                    )
+                    && (regions.sidebar.contains(mouse.position) || self.search_view.has_hover())
+                {
+                    let res = self.search_view.handle_event(event, regions.sidebar);
+                    if regions.sidebar.contains(mouse.position) {
+                        return res;
+                    }
+                }
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 let dragging = self.editor_area.is_minimap_or_sash_dragging();
                 if dragging || eff_editor_rect.contains(mouse.position) {
@@ -3507,6 +3580,9 @@ impl View for WorkbenchView {
             InputEvent::MouseUp(mouse) => {
                 if self.active_sash.take().is_some() {
                     return EventResult::Consumed;
+                }
+                if self.search_view.is_dragging() {
+                    return self.search_view.handle_event(event, regions.sidebar);
                 }
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 if self.explorer.drag_state.is_some() {
@@ -3568,6 +3644,15 @@ impl View for WorkbenchView {
                         let content_rect = Self::panel_content_rect(regions.panel);
                         self.terminal_panel.handle_event(event, content_rect)
                     }
+                    FocusedRegion::Sidebar
+                        if self.layout.sidebar_visible
+                            && matches!(
+                                self.layout.active_sidebar_view.as_str(),
+                                "search" | "workbench.view.search"
+                            ) =>
+                    {
+                        self.search_view.handle_event(event, regions.sidebar)
+                    }
                     _ => EventResult::Ignored,
                 }
             }
@@ -3585,6 +3670,15 @@ impl View for WorkbenchView {
                 {
                     let content_rect = Self::panel_content_rect(regions.panel);
                     self.terminal_panel.handle_event(event, content_rect)
+                }
+                FocusedRegion::Sidebar
+                    if self.layout.sidebar_visible
+                        && matches!(
+                            self.layout.active_sidebar_view.as_str(),
+                            "search" | "workbench.view.search"
+                        ) =>
+                {
+                    self.search_view.handle_event(event, regions.sidebar)
                 }
                 _ => EventResult::Ignored,
             },

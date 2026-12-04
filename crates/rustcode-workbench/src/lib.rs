@@ -34,6 +34,7 @@ pub mod statusbar;
 pub mod terminal_panel;
 pub mod tasks;
 pub mod testing;
+pub mod text_input;
 pub mod titlebar;
 pub mod trust_ui;
 pub mod webview;
@@ -101,6 +102,7 @@ pub use tasks::{
 };
 pub use terminal_panel::{TerminalAction, TerminalClickTarget, TerminalPanelView};
 pub use testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView, TestingTreeRow};
+pub use text_input::{TextInput, TextInputKeyOutcome, TextInputRenderStyle, TextInputState};
 pub use trust_ui::{TrustHitTarget, TrustManagerAction, TrustManagerView};
 pub use webview::{ParsedWebviewNode, WebviewEditorView, WebviewElementKind};
 pub use window::WorkbenchWindow;

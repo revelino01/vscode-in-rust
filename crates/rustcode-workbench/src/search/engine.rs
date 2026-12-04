@@ -10,9 +10,10 @@ use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, Wal
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher, Utf32Str};
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone)]
@@ -120,6 +121,16 @@ pub fn try_search_text(
     folders: &[WorkspaceFolder],
     query: &SearchQuery,
 ) -> Result<SearchResults, String> {
+    try_search_text_cancellable(folders, query, None)
+}
+
+/// Perform in-process text search across all workspace folders with optional cooperative
+/// cancellation (for responsive background debounced searches on large workspaces).
+pub fn try_search_text_cancellable(
+    folders: &[WorkspaceFolder],
+    query: &SearchQuery,
+    cancelled: Option<&AtomicBool>,
+) -> Result<SearchResults, String> {
     if query.query.trim().is_empty() || query.max_results == 0 {
         return Ok(SearchResults::default());
     }
@@ -128,13 +139,165 @@ pub fn try_search_text(
     let mut results = SearchResults::default();
 
     for folder in folders {
+        if cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            break;
+        }
         if results.total_matches >= query.max_results {
             break;
         }
-        walk_and_search_folder(folder, query, &matcher, &mut results)?;
+        walk_and_search_folder(folder, query, &matcher, cancelled, &mut results)?;
     }
 
     Ok(results)
+}
+
+/// Apply VS Code-style Preserve Case (`AB`) transformation to `replacement` using the
+/// capitalization pattern of `matched`.
+pub fn apply_preserve_case(matched: &str, replacement: &str) -> String {
+    if matched.is_empty() || replacement.is_empty() {
+        return replacement.to_string();
+    }
+
+    let mut has_alpha = false;
+    let mut all_upper = true;
+    let mut all_lower = true;
+    for ch in matched.chars() {
+        if ch.is_alphabetic() {
+            has_alpha = true;
+            if !ch.is_uppercase() {
+                all_upper = false;
+            }
+            if !ch.is_lowercase() {
+                all_lower = false;
+            }
+        }
+    }
+
+    if !has_alpha {
+        return replacement.to_string();
+    }
+    if all_upper {
+        return replacement.to_uppercase();
+    }
+    if all_lower {
+        return replacement.to_lowercase();
+    }
+
+    let mut matched_alpha = matched.chars().filter(|c| c.is_alphabetic());
+    let first_is_upper = matched_alpha.next().is_some_and(char::is_uppercase);
+    let rest_all_lower = matched_alpha.all(char::is_lowercase);
+
+    if first_is_upper && rest_all_lower {
+        // Title Case (e.g. "Hello" -> "World")
+        let mut out = String::with_capacity(replacement.len());
+        let mut applied_first = false;
+        for ch in replacement.chars() {
+            if !applied_first && ch.is_alphabetic() {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+                applied_first = true;
+            } else {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+        }
+        return out;
+    }
+
+    // Mixed case (camelCase vs PascalCase): match the case of the first alphabetic char.
+    let mut out = String::with_capacity(replacement.len());
+    let mut applied_first = false;
+    for ch in replacement.chars() {
+        if !applied_first && ch.is_alphabetic() {
+            if first_is_upper {
+                for up in ch.to_uppercase() {
+                    out.push(up);
+                }
+            } else {
+                for lo in ch.to_lowercase() {
+                    out.push(lo);
+                }
+            }
+            applied_first = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Split a VS Code comma-separated include/exclude glob list while respecting `{a,b}` braces.
+pub fn parse_glob_list(input: &str) -> Vec<String> {
+    let mut globs = Vec::new();
+    let mut current = String::new();
+    let mut brace_depth = 0usize;
+
+    for ch in input.chars() {
+        match ch {
+            '{' => {
+                brace_depth += 1;
+                current.push(ch);
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                current.push(ch);
+            }
+            ',' if brace_depth == 0 => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    globs.push(trimmed.to_string());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        globs.push(trimmed.to_string());
+    }
+    globs
+}
+
+/// Compute the replacement text preview for a single match on `line_content`.
+pub fn preview_replacement_for_match(
+    query: &SearchQuery,
+    line_content: &str,
+    start_col: usize,
+    end_col: usize,
+    replacement: &str,
+    preserve_case: bool,
+) -> String {
+    let start_byte = char_index_to_byte_offset(line_content, start_col);
+    let end_byte = char_index_to_byte_offset(line_content, end_col);
+    let matched = line_content.get(start_byte..end_byte).unwrap_or("");
+
+    let expanded = if query.is_regex {
+        if let Ok(re) = build_capture_regex(query) {
+            if let Some(caps) = re
+                .captures_iter(line_content)
+                .find(|c| c.get(0).is_some_and(|m| m.start() == start_byte && m.end() == end_byte))
+            {
+                let mut buf = String::new();
+                caps.expand(replacement, &mut buf);
+                buf
+            } else {
+                replacement.to_string()
+            }
+        } else {
+            replacement.to_string()
+        }
+    } else {
+        replacement.to_string()
+    };
+
+    if preserve_case {
+        apply_preserve_case(matched, &expanded)
+    } else {
+        expanded
+    }
 }
 
 /// Replace matches across in-memory text (supporting literal mode & regex `$1` capture groups).
@@ -142,6 +305,16 @@ pub fn replace_in_text(
     content: &str,
     query: &SearchQuery,
     replacement: &str,
+) -> Result<(String, usize), String> {
+    replace_in_text_with_options(content, query, replacement, false)
+}
+
+/// Replace matches across in-memory text with optional Preserve Case (`AB`).
+pub fn replace_in_text_with_options(
+    content: &str,
+    query: &SearchQuery,
+    replacement: &str,
+    preserve_case: bool,
 ) -> Result<(String, usize), String> {
     if query.query.trim().is_empty() {
         return Ok((content.to_string(), 0));
@@ -173,7 +346,13 @@ pub fn replace_in_text(
                 if let Some(whole) = caps.get(0) {
                     replaced_any = true;
                     out.push_str(&body[last_end..whole.start()]);
-                    caps.expand(replacement, &mut out);
+                    if preserve_case {
+                        let mut expanded = String::new();
+                        caps.expand(replacement, &mut expanded);
+                        out.push_str(&apply_preserve_case(whole.as_str(), &expanded));
+                    } else {
+                        caps.expand(replacement, &mut out);
+                    }
                     last_end = whole.end();
                     total_replacements += 1;
                 }
@@ -195,7 +374,11 @@ pub fn replace_in_text(
                 let mut last_end = 0usize;
                 for (start, end) in ranges {
                     out.push_str(&body[last_end..start]);
-                    out.push_str(replacement);
+                    if preserve_case {
+                        out.push_str(&apply_preserve_case(&body[start..end], replacement));
+                    } else {
+                        out.push_str(replacement);
+                    }
                     last_end = end;
                     total_replacements += 1;
                 }
@@ -209,11 +392,197 @@ pub fn replace_in_text(
     Ok((out, total_replacements))
 }
 
+/// Replace a single match at 1-based `line_number` and 0-based char columns `[start_col..end_col]`.
+/// Verifies that the span still matches `query` before modifying text so stale offsets never corrupt files.
+pub fn replace_single_match_in_text(
+    content: &str,
+    query: &SearchQuery,
+    line_number: usize,
+    start_col: usize,
+    end_col: usize,
+    replacement: &str,
+    preserve_case: bool,
+) -> Result<(String, bool), String> {
+    if query.query.trim().is_empty() || line_number == 0 {
+        return Ok((content.to_string(), false));
+    }
+
+    let matcher = build_grep_matcher(query)?;
+    let capture_regex = if query.is_regex {
+        Some(build_capture_regex(query)?)
+    } else {
+        None
+    };
+
+    let mut out = String::with_capacity(content.len());
+    let mut replaced = false;
+
+    for (idx, raw_line) in content.split_inclusive('\n').enumerate() {
+        let cur_line = idx + 1;
+        if cur_line != line_number || replaced {
+            out.push_str(raw_line);
+            continue;
+        }
+
+        let (body, ending) = if let Some(stripped) = raw_line.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = raw_line.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (raw_line, "")
+        };
+
+        let target_start = char_index_to_byte_offset(body, start_col);
+        let target_end = char_index_to_byte_offset(body, end_col);
+
+        if let Some(re) = &capture_regex {
+            if let Some(caps) = re.captures_iter(body).find(|c| {
+                c.get(0)
+                    .is_some_and(|m| m.start() == target_start && m.end() == target_end)
+            }) {
+                let whole = caps.get(0).unwrap();
+                out.push_str(&body[..whole.start()]);
+                if preserve_case {
+                    let mut expanded = String::new();
+                    caps.expand(replacement, &mut expanded);
+                    out.push_str(&apply_preserve_case(whole.as_str(), &expanded));
+                } else {
+                    caps.expand(replacement, &mut out);
+                }
+                out.push_str(&body[whole.end()..]);
+                replaced = true;
+            } else {
+                out.push_str(body);
+            }
+        } else {
+            let mut matched_span = None;
+            let _ = matcher.find_iter(body.as_bytes(), |m| {
+                if m.start() == target_start && m.end() == target_end {
+                    matched_span = Some((m.start(), m.end()));
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some((start, end)) = matched_span {
+                out.push_str(&body[..start]);
+                if preserve_case {
+                    out.push_str(&apply_preserve_case(&body[start..end], replacement));
+                } else {
+                    out.push_str(replacement);
+                }
+                out.push_str(&body[end..]);
+                replaced = true;
+            } else {
+                out.push_str(body);
+            }
+        }
+        out.push_str(ending);
+    }
+
+    Ok((out, replaced))
+}
+
+/// Replace all matches in a single file on disk.
+pub fn replace_in_file(
+    path: &Path,
+    query: &SearchQuery,
+    replacement: &str,
+    preserve_case: bool,
+) -> Result<Option<ReplaceFileOutcome>, String> {
+    if query.query.trim().is_empty() {
+        return Ok(None);
+    }
+    let bytes =
+        fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| format!("File '{}' is not valid UTF-8", path.display()))?;
+    let (updated_content, replacements) =
+        replace_in_text_with_options(&content, query, replacement, preserve_case)?;
+    if replacements == 0 {
+        return Ok(None);
+    }
+    fs::write(path, updated_content.as_bytes())
+        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    Ok(Some(ReplaceFileOutcome {
+        file_path: path.to_path_buf(),
+        replacements,
+        updated_content,
+    }))
+}
+
+/// Replace a single verified match in a file on disk.
+pub fn replace_single_match_in_file(
+    path: &Path,
+    query: &SearchQuery,
+    line_number: usize,
+    start_col: usize,
+    end_col: usize,
+    replacement: &str,
+    preserve_case: bool,
+) -> Result<Option<ReplaceFileOutcome>, String> {
+    if query.query.trim().is_empty() {
+        return Ok(None);
+    }
+    let bytes =
+        fs::read(path).map_err(|e| format!("Failed to read '{}': {e}", path.display()))?;
+    if bytes.contains(&0) {
+        return Ok(None);
+    }
+    let content = String::from_utf8(bytes)
+        .map_err(|_| format!("File '{}' is not valid UTF-8", path.display()))?;
+    let (updated_content, replaced) = replace_single_match_in_text(
+        &content,
+        query,
+        line_number,
+        start_col,
+        end_col,
+        replacement,
+        preserve_case,
+    )?;
+    if !replaced {
+        return Ok(None);
+    }
+    fs::write(path, updated_content.as_bytes())
+        .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
+    Ok(Some(ReplaceFileOutcome {
+        file_path: path.to_path_buf(),
+        replacements: 1,
+        updated_content,
+    }))
+}
+
 /// Replace matches across workspace files on disk (supporting literal & regex `$1` capture groups).
 pub fn replace_in_workspace(
     folders: &[WorkspaceFolder],
     query: &SearchQuery,
     replacement: &str,
+) -> Result<WorkspaceReplaceResult, String> {
+    replace_in_workspace_with_options(folders, query, replacement, false, &HashSet::new())
+}
+
+/// Collect all workspace files matching `query`'s include/exclude/gitignore/hidden filters.
+pub fn collect_workspace_search_files(
+    folders: &[WorkspaceFolder],
+    query: &SearchQuery,
+) -> Result<Vec<PathBuf>, String> {
+    let mut files = Vec::new();
+    for folder in folders {
+        files.extend(collect_matching_workspace_files(folder, query)?);
+    }
+    Ok(files)
+}
+
+/// Replace matches across workspace files on disk with optional Preserve Case (`AB`) and skipped paths.
+pub fn replace_in_workspace_with_options(
+    folders: &[WorkspaceFolder],
+    query: &SearchQuery,
+    replacement: &str,
+    preserve_case: bool,
+    skipped_files: &HashSet<PathBuf>,
 ) -> Result<WorkspaceReplaceResult, String> {
     if query.query.trim().is_empty() {
         return Ok(WorkspaceReplaceResult::default());
@@ -230,6 +599,12 @@ pub fn replace_in_workspace(
     for folder in folders {
         let files = collect_matching_workspace_files(folder, query)?;
         for path in files {
+            if skipped_files
+                .iter()
+                .any(|skipped| rustcode_platform::paths_equivalent(skipped, &path))
+            {
+                continue;
+            }
             let Ok(bytes) = fs::read(&path) else {
                 continue;
             };
@@ -241,7 +616,7 @@ pub fn replace_in_workspace(
             };
 
             let (updated_content, replacements) =
-                replace_in_text(&content, query, replacement)?;
+                replace_in_text_with_options(&content, query, replacement, preserve_case)?;
             if replacements > 0 {
                 fs::write(&path, updated_content.as_bytes())
                     .map_err(|e| format!("Failed to write '{}': {e}", path.display()))?;
@@ -570,7 +945,10 @@ fn build_include_overrides(root: &Path, includes: &[String]) -> Result<Option<Ov
         if trimmed == "*" || trimmed == "**" {
             return Ok(None);
         }
-        if let Some(norm) = normalize_override_glob(&trimmed) {
+        if let Some(mut norm) = normalize_override_glob(&trimmed) {
+            if norm.ends_with('/') {
+                norm.push_str("**");
+            }
             patterns.push((raw.as_str(), norm));
         }
     }
@@ -675,6 +1053,7 @@ struct FolderSearchVisitorBuilder<'s> {
     include_overrides: Option<&'s Override>,
     budget: usize,
     approx_matches: Arc<AtomicUsize>,
+    cancelled: Option<&'s AtomicBool>,
     collected: Arc<Mutex<Vec<FileSearchResult>>>,
 }
 
@@ -687,6 +1066,7 @@ impl<'s> ParallelVisitorBuilder<'s> for FolderSearchVisitorBuilder<'s> {
             include_overrides: self.include_overrides,
             budget: self.budget,
             approx_matches: Arc::clone(&self.approx_matches),
+            cancelled: self.cancelled,
             collected: Arc::clone(&self.collected),
             searcher: SearcherBuilder::new()
                 .binary_detection(BinaryDetection::quit(b'\x00'))
@@ -704,6 +1084,7 @@ struct FolderSearchVisitor<'s> {
     include_overrides: Option<&'s Override>,
     budget: usize,
     approx_matches: Arc<AtomicUsize>,
+    cancelled: Option<&'s AtomicBool>,
     collected: Arc<Mutex<Vec<FileSearchResult>>>,
     searcher: grep_searcher::Searcher,
     local_results: Vec<FileSearchResult>,
@@ -711,6 +1092,9 @@ struct FolderSearchVisitor<'s> {
 
 impl ParallelVisitor for FolderSearchVisitor<'_> {
     fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
+        if self.cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return WalkState::Quit;
+        }
         let current_total = self.approx_matches.load(Ordering::Relaxed);
         if current_total >= self.budget {
             return WalkState::Quit;
@@ -805,6 +1189,7 @@ fn walk_and_search_folder(
     folder: &WorkspaceFolder,
     query: &SearchQuery,
     matcher: &grep_regex::RegexMatcher,
+    cancelled: Option<&AtomicBool>,
     results: &mut SearchResults,
 ) -> Result<(), String> {
     let budget = query.max_results.saturating_sub(results.total_matches);
@@ -832,6 +1217,7 @@ fn walk_and_search_folder(
         include_overrides: include_overrides.as_ref(),
         budget,
         approx_matches: Arc::new(AtomicUsize::new(0)),
+        cancelled,
         collected: Arc::clone(&collected),
     };
     walk_parallel.visit(&mut builder);
@@ -1290,6 +1676,67 @@ mod tests {
         assert!(ranked[0].ends_with("search_files.rs"));
         assert!(ranked[1].ends_with("globalSearchEngine.rs"));
         assert!(ranked[2].ends_with("s_e_a_r_c_h.rs"));
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_preserve_case_and_single_match_replace() {
+        assert_eq!(apply_preserve_case("ESP32", "esp8266"), "ESP8266");
+        assert_eq!(apply_preserve_case("esp32", "ESP8266"), "esp8266");
+        assert_eq!(apply_preserve_case("Camera", "sensor"), "Sensor");
+        assert_eq!(apply_preserve_case("Camera", "SENSOR"), "Sensor");
+        assert_eq!(apply_preserve_case("camelCase", "NewName"), "newName");
+        assert_eq!(apply_preserve_case("PascalCase", "newName"), "NewName");
+
+        let q = SearchQuery {
+            query: "foo".to_string(),
+            match_case: false,
+            ..Default::default()
+        };
+        let (out, count) =
+            replace_in_text_with_options("FOO foo Foo\n", &q, "bar", true).unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(out, "BAR bar Bar\n");
+
+        // Replace only the second occurrence on line 1 (start_col=4, end_col=7)
+        let (single_out, replaced) =
+            replace_single_match_in_text("FOO foo Foo\n", &q, 1, 4, 7, "baz", true).unwrap();
+        assert!(replaced);
+        assert_eq!(single_out, "FOO baz Foo\n");
+
+        // Stale offsets do not corrupt text
+        let (stale_out, stale_replaced) =
+            replace_single_match_in_text("FOO baz Foo\n", &q, 1, 4, 7, "qux", true).unwrap();
+        assert!(!stale_replaced);
+        assert_eq!(stale_out, "FOO baz Foo\n");
+    }
+
+    #[test]
+    fn test_parse_glob_list_and_cancellable_search() {
+        assert_eq!(
+            parse_glob_list("src/**/*.rs, *.{ts,tsx},  dist/** "),
+            vec!["src/**/*.rs", "*.{ts,tsx}", "dist/**"]
+        );
+        assert!(parse_glob_list("  , , ").is_empty());
+
+        let temp_dir =
+            std::env::temp_dir().join(format!("rustcode_cancel_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).unwrap();
+        fs::write(temp_dir.join("a.rs"), "needle\n").unwrap();
+        let folders = vec![WorkspaceFolder::new(temp_dir.clone(), None, 0)];
+        let q = SearchQuery {
+            query: "needle".to_string(),
+            ..Default::default()
+        };
+
+        let cancelled = AtomicBool::new(true);
+        let res = try_search_text_cancellable(&folders, &q, Some(&cancelled)).unwrap();
+        assert_eq!(res.total_matches, 0);
+
+        let not_cancelled = AtomicBool::new(false);
+        let res2 = try_search_text_cancellable(&folders, &q, Some(&not_cancelled)).unwrap();
+        assert_eq!(res2.total_matches, 1);
 
         let _ = fs::remove_dir_all(&temp_dir);
     }

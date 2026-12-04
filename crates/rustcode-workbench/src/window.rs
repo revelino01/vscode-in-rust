@@ -18,7 +18,11 @@ use crate::output_panel::OutputAction;
 use crate::quickinput::{CommandPalette, CommandPaletteView, PaletteItem};
 use crate::refactor_preview::{RefactorPreviewAction, WorkspaceEditUndoStack};
 use crate::scm::ScmAction;
-use crate::search::{SearchAction, SearchInputFocus, WorkspaceReplaceResult};
+use crate::search::{
+    collect_workspace_search_files, replace_in_file, replace_in_text_with_options,
+    replace_in_workspace_with_options, replace_single_match_in_file, replace_single_match_in_text,
+    ReplaceFileOutcome, SearchAction, SearchInputFocus, SearchJob, WorkspaceReplaceResult,
+};
 use crate::statusbar::{StatusBarAlignment, StatusBarItem};
 use crate::tasks::{
     default_tasks_json_template, load_tasks_json, TaskOutputEvent, TaskRevealKind, TaskRunner,
@@ -285,6 +289,10 @@ pub struct WorkbenchWindow {
     /// Run `git` queries off the UI thread. The desktop app sets this; without a tick loop
     /// to collect the answers they run inline.
     pub background_git: bool,
+    /// Active background workspace search job (cancelled automatically when superseded).
+    search_job: Option<SearchJob>,
+    /// Optional override for running workspace search off the UI thread; defaults to `background_git`.
+    pub background_search: Option<bool>,
     /// Ask before closing an editor with unsaved changes. The desktop app sets this;
     /// headless runs have nobody to answer.
     pub confirm_dirty_close: bool,
@@ -550,6 +558,8 @@ impl WorkbenchWindow {
             last_timeline_file: None,
             git_jobs: GitJobs::default(),
             background_git: false,
+            search_job: None,
+            background_search: None,
             confirm_dirty_close: false,
             pending_closes: PendingCloses::default(),
             save_all_prompt: None,
@@ -579,6 +589,10 @@ impl WorkbenchWindow {
             backup_service: Arc::new(BackupService::in_memory()),
             last_crash_report_path: None,
         };
+        win.view.defer_search_execution = true;
+        win.view
+            .search_view
+            .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
         win.sync_configuration();
         win.sync_workspace_trust();
         win.sync_focus_context_keys();
@@ -1344,6 +1358,9 @@ impl WorkbenchWindow {
 
     pub fn set_clipboard_backend(&mut self, backend: Arc<dyn ClipboardBackend>) {
         self.clipboard_backend = backend;
+        self.view
+            .search_view
+            .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
         self.wire_clipboard_on_open_editors();
     }
 
@@ -1760,6 +1777,7 @@ impl WorkbenchWindow {
         let id = self.config.get::<String>("workbench.iconTheme");
         let icons = FileIcons::for_theme(id.as_deref(), self.theme.current().kind.is_light());
         self.view.explorer.file_icons = icons.clone();
+        self.view.search_view.file_icons = icons.clone();
         self.view.editor_area.file_icons = icons.clone();
         self.view.editor_area.breadcrumbs.file_icons = icons.clone();
         for bar in self.view.editor_area.group_breadcrumbs.values_mut() {
@@ -3599,6 +3617,7 @@ impl WorkbenchWindow {
         self.poll_terminal_ptys();
         self.poll_notebooks();
         self.poll_remote_views();
+        self.poll_search_jobs();
         self.sync_webview_outbound_messages();
         self.sync_all();
         report_slow("background poll", started);
@@ -4132,15 +4151,284 @@ impl WorkbenchWindow {
         refreshed
     }
 
-    pub fn execute_workspace_replace(&mut self) -> Result<WorkspaceReplaceResult, String> {
-        let outcome = self
+    /// Whether workspace search should execute on a background worker thread.
+    pub fn should_run_search_in_background(&self) -> bool {
+        self.background_search.unwrap_or(self.background_git)
+    }
+
+    /// Returns `true` when a debounced search timer or background search worker is pending.
+    pub fn has_pending_search_work(&self) -> bool {
+        self.view.search_view.has_pending_debounced_search() || self.search_job.is_some()
+    }
+
+    /// Next scheduled search debounce deadline, if any.
+    pub fn next_search_deadline(&self) -> Option<std::time::Instant> {
+        self.view.search_view.next_debounce_deadline()
+    }
+
+    /// Launch a workspace search (asynchronously on a cancellable worker thread when
+    /// background execution is enabled, or synchronously in headless mode).
+    pub fn start_workspace_search(&mut self) {
+        if let Some(prev) = self.search_job.take() {
+            prev.cancel();
+        }
+        if !self.should_run_search_in_background() {
+            self.view
+                .search_view
+                .execute_search(self.view.workspace.folders());
+            return;
+        }
+        let generation = self.view.search_view.begin_background_search();
+        if !self.view.search_view.is_searching {
+            return;
+        }
+        let folders = self.view.workspace.folders().to_vec();
+        let query = self.view.search_view.query.clone();
+        self.search_job = Some(SearchJob::spawn(generation, folders, query));
+    }
+
+    /// Advance debounced auto-search timers and collect finished background search results.
+    pub fn poll_search_jobs(&mut self) -> bool {
+        self.poll_search_jobs_at(std::time::Instant::now())
+    }
+
+    /// Deterministic clock variant of [`Self::poll_search_jobs`] for unit tests.
+    pub fn poll_search_jobs_at(&mut self, now: std::time::Instant) -> bool {
+        let mut updated = false;
+        if let Some(job) = &self.search_job {
+            if job.generation != self.view.search_view.search_generation() {
+                if let Some(stale) = self.search_job.take() {
+                    stale.cancel();
+                }
+            }
+        }
+        if self.view.search_view.take_due_debounced_search(now) {
+            self.start_workspace_search();
+            updated = true;
+        }
+        if let Some((generation, answer)) = SearchJob::try_take(&mut self.search_job) {
+            if let Some(outcome) = answer {
+                updated |= self
+                    .view
+                    .search_view
+                    .apply_search_result(generation, outcome);
+            } else if generation == self.view.search_view.search_generation() {
+                self.view.search_view.is_searching = false;
+            }
+        }
+        updated
+    }
+
+    /// Apply a replacement to an open dirty editor buffer in place without clobbering unsaved
+    /// user edits from disk. Returns `Ok(Some(outcome))` if handled via a dirty open buffer,
+    /// or `Ok(None)` when the file is clean or not open in an editor.
+    fn try_replace_in_dirty_open_editor(
+        &mut self,
+        path: &Path,
+        single_match: Option<(usize, usize, usize)>,
+    ) -> Result<Option<ReplaceFileOutcome>, String> {
+        let Some(uri) = self.view.editor_area.find_open_tab_uri_for_path(path) else {
+            return Ok(None);
+        };
+        let Some((is_dirty, current_text)) = self
             .view
-            .search_view
-            .execute_replace(self.view.workspace.folders())?;
+            .editor_area
+            .any_editor_for_uri(&uri)
+            .map(|ed| (ed.is_dirty(), ed.text()))
+        else {
+            return Ok(None);
+        };
+        if !is_dirty {
+            return Ok(None);
+        }
+
+        let query = self.view.search_view.query.clone();
+        let replacement = self.view.search_view.replace_text.clone();
+        let preserve_case = self.view.search_view.preserve_case;
+
+        let (updated_content, replacements) = match single_match {
+            Some((line, start_col, end_col)) => {
+                let (next, replaced) = replace_single_match_in_text(
+                    &current_text,
+                    &query,
+                    line,
+                    start_col,
+                    end_col,
+                    &replacement,
+                    preserve_case,
+                )?;
+                (next, usize::from(replaced))
+            }
+            None => replace_in_text_with_options(&current_text, &query, &replacement, preserve_case)?,
+        };
+
+        if replacements == 0 {
+            return Ok(Some(ReplaceFileOutcome {
+                file_path: path.to_path_buf(),
+                replacements: 0,
+                updated_content: current_text,
+            }));
+        }
+
+        self.view
+            .editor_area
+            .for_each_editor_for_uri_mut(&uri, |ed| {
+                *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&updated_content);
+                if let Some(doc) = &ed.document {
+                    doc.write().mark_edited();
+                }
+                let pos = ed.primary_position();
+                let line_count = ed.buffer.read().line_count().max(1);
+                let clamped_line = pos.line.min(line_count - 1);
+                let line_utf16_len = ed
+                    .buffer
+                    .read()
+                    .get_line_content(clamped_line)
+                    .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
+                ed.set_primary_position(Position::new(
+                    clamped_line,
+                    pos.column.min(line_utf16_len),
+                ));
+                ed.recompute_folding();
+            });
+        self.view.editor_area.sync_dirty_states();
+        self.sync_document_lifecycle();
+
+        Ok(Some(ReplaceFileOutcome {
+            file_path: path.to_path_buf(),
+            replacements,
+            updated_content,
+        }))
+    }
+
+    pub fn execute_workspace_replace(&mut self) -> Result<WorkspaceReplaceResult, String> {
+        if self.view.search_view.query.query.trim().is_empty() {
+            return Ok(WorkspaceReplaceResult::default());
+        }
+        let workspace_matching_files = collect_workspace_search_files(
+            self.view.workspace.folders(),
+            &self.view.search_view.query,
+        )?;
+        let dismissed = &self.view.search_view.dismissed_files;
+        let mut dirty_paths: Vec<PathBuf> = Vec::new();
+        let mut skipped = dismissed.clone();
+        for group in &self.view.editor_area.model.groups {
+            for tab in &group.tabs {
+                if self.view.editor_area.is_tab_dirty(tab) && rustcode_platform::is_file_uri(&tab.uri)
+                {
+                    let p = rustcode_platform::file_uri_to_path(&tab.uri);
+                    let matches_workspace_filter = workspace_matching_files
+                        .iter()
+                        .any(|wf| rustcode_platform::paths_equivalent(wf, &p));
+                    let already_skipped = skipped
+                        .iter()
+                        .any(|s| rustcode_platform::paths_equivalent(s, &p));
+                    if matches_workspace_filter && !already_skipped {
+                        skipped.insert(p.clone());
+                        dirty_paths.push(p);
+                    }
+                }
+            }
+        }
+
+        let mut outcome = replace_in_workspace_with_options(
+            self.view.workspace.folders(),
+            &self.view.search_view.query,
+            &self.view.search_view.replace_text,
+            self.view.search_view.preserve_case,
+            &skipped,
+        )?;
         for modified in &outcome.modified_files {
             self.refresh_open_file_from_disk(&modified.file_path);
         }
+
+        // Safely update open dirty editors in memory without losing unsaved edits on disk.
+        for dirty_path in dirty_paths {
+            if let Some(dirty_out) = self.try_replace_in_dirty_open_editor(&dirty_path, None)? {
+                if dirty_out.replacements > 0 {
+                    outcome.files_modified += 1;
+                    outcome.total_replacements += dirty_out.replacements;
+                    outcome.modified_files.push(dirty_out);
+                }
+            }
+        }
+
+        self.view.search_view.last_error = None;
+        self.view.search_view.last_replace_result = Some(outcome.clone());
+        self.start_workspace_search();
         self.request_scm_refresh();
+        Ok(outcome)
+    }
+
+    pub fn execute_replace_in_file(
+        &mut self,
+        path: &Path,
+    ) -> Result<Option<ReplaceFileOutcome>, String> {
+        let outcome = if let Some(dirty_out) = self.try_replace_in_dirty_open_editor(path, None)? {
+            (dirty_out.replacements > 0).then_some(dirty_out)
+        } else {
+            let disk_out = replace_in_file(
+                path,
+                &self.view.search_view.query,
+                &self.view.search_view.replace_text,
+                self.view.search_view.preserve_case,
+            )?;
+            if let Some(ref modified) = disk_out {
+                self.refresh_open_file_from_disk(&modified.file_path);
+            }
+            disk_out
+        };
+
+        if let Some(ref modified) = outcome {
+            self.view.search_view.last_error = None;
+            self.view.search_view.last_replace_result = Some(WorkspaceReplaceResult {
+                files_modified: 1,
+                total_replacements: modified.replacements,
+                modified_files: vec![modified.clone()],
+            });
+            self.request_scm_refresh();
+        }
+        self.start_workspace_search();
+        Ok(outcome)
+    }
+
+    pub fn execute_replace_match(
+        &mut self,
+        path: &Path,
+        line: usize,
+        start_col: usize,
+        end_col: usize,
+    ) -> Result<Option<ReplaceFileOutcome>, String> {
+        let outcome = if let Some(dirty_out) =
+            self.try_replace_in_dirty_open_editor(path, Some((line, start_col, end_col)))?
+        {
+            (dirty_out.replacements > 0).then_some(dirty_out)
+        } else {
+            let disk_out = replace_single_match_in_file(
+                path,
+                &self.view.search_view.query,
+                line,
+                start_col,
+                end_col,
+                &self.view.search_view.replace_text,
+                self.view.search_view.preserve_case,
+            )?;
+            if let Some(ref modified) = disk_out {
+                self.refresh_open_file_from_disk(&modified.file_path);
+            }
+            disk_out
+        };
+
+        if let Some(ref modified) = outcome {
+            self.view.search_view.last_error = None;
+            self.view.search_view.last_replace_result = Some(WorkspaceReplaceResult {
+                files_modified: 1,
+                total_replacements: modified.replacements,
+                modified_files: vec![modified.clone()],
+            });
+            self.request_scm_refresh();
+        }
+        self.start_workspace_search();
         Ok(outcome)
     }
 
@@ -4158,20 +4446,50 @@ impl WorkbenchWindow {
                     .editor_area
                     .sync_breadcrumbs(Some(&self.view.workspace));
             }
-            SearchAction::ExecuteSearch => {
-                self.view
-                    .search_view
-                    .execute_search(self.view.workspace.folders());
+            SearchAction::ExecuteSearch | SearchAction::Refresh => {
+                self.start_workspace_search();
             }
             SearchAction::ExecuteReplace => {
-                let _ = self.execute_workspace_replace();
+                if let Err(err) = self.execute_workspace_replace() {
+                    self.view.search_view.last_error = Some(err);
+                }
+            }
+            SearchAction::ReplaceInFile { path } => {
+                if let Err(err) = self.execute_replace_in_file(path) {
+                    self.view.search_view.last_error = Some(err);
+                }
+            }
+            SearchAction::ReplaceMatch {
+                path,
+                line,
+                start_col,
+                end_col,
+            } => {
+                if let Err(err) = self.execute_replace_match(path, *line, *start_col, *end_col) {
+                    self.view.search_view.last_error = Some(err);
+                }
             }
             SearchAction::ClearSearch => {
+                if let Some(prev) = self.search_job.take() {
+                    prev.cancel();
+                }
                 self.view.search_view.clear();
+            }
+            SearchAction::OpenInEditor => {
+                self.open_search_results_editor();
             }
             SearchAction::ToggleMatchCase
             | SearchAction::ToggleWholeWord
-            | SearchAction::ToggleRegex => {}
+            | SearchAction::ToggleRegex => {
+                if !self.view.search_view.query.query.trim().is_empty() {
+                    self.start_workspace_search();
+                }
+            }
+            SearchAction::TogglePreserveCase
+            | SearchAction::ToggleReplace
+            | SearchAction::ToggleViewMode
+            | SearchAction::CollapseAll
+            | SearchAction::ExpandAll => {}
         }
     }
 
@@ -6394,9 +6712,7 @@ impl WorkbenchWindow {
         }
 
         if let Some(search_act) = self.view.search_view.last_action.take() {
-            if matches!(search_act, SearchAction::ExecuteReplace) {
-                let _ = self.execute_workspace_replace();
-            }
+            self.handle_search_action(&search_act);
         }
 
         // 4. Process any actions emitted by views
@@ -6505,6 +6821,7 @@ impl WorkbenchWindow {
             WorkbenchAction::SidebarToggled(_) => {}
             WorkbenchAction::OpenRecentFolder(path) => self.request_open_folder(&path),
             WorkbenchAction::KeybindingsAction(act) => self.handle_keybindings_action(act),
+            WorkbenchAction::SearchAction(act) => self.handle_search_action(&act),
             WorkbenchAction::RemoteViewAction(act) => self.handle_remote_view_action(act),
             WorkbenchAction::SecondarySidebarToggled(_) => {}
             WorkbenchAction::PanelToggled(_) => {}
@@ -7238,6 +7555,7 @@ impl WorkbenchWindow {
                 self.view.activity_bar.set_active_index(1);
                 self.view.search_view.is_replace_expanded = false;
                 self.view.search_view.focused_input = SearchInputFocus::Query;
+                self.view.search_view.select_all_in_focused_input();
                 self.view.focused_region = crate::workbench_view::FocusedRegion::Sidebar;
             }
             "workbench.action.replaceInFiles" => {
@@ -7253,6 +7571,7 @@ impl WorkbenchWindow {
                 } else {
                     SearchInputFocus::Replace
                 };
+                self.view.search_view.select_all_in_focused_input();
                 self.view.focused_region = crate::workbench_view::FocusedRegion::Sidebar;
             }
             "workbench.view.explorer" => {
@@ -7268,6 +7587,8 @@ impl WorkbenchWindow {
                     l.active_sidebar_view = "search".to_string();
                     l.sidebar_visible = true;
                 });
+                self.view.search_view.focused_input = SearchInputFocus::Query;
+                self.view.search_view.select_all_in_focused_input();
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.activity_bar.set_active_index(1);
             }

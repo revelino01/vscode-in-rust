@@ -61,16 +61,26 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
 
 impl WorkbenchWindow {
     /// Put the current search results into a new editor, laid out like a search editor.
-    fn open_search_results_editor(&mut self) {
+    pub(super) fn open_search_results_editor(&mut self) {
         let search = &self.view.search_view;
         let results = &search.results;
+        let res_word = if results.total_matches == 1 {
+            "result"
+        } else {
+            "results"
+        };
+        let file_word = if results.file_results.len() == 1 {
+            "file"
+        } else {
+            "files"
+        };
         let mut text = format!(
-            "# Query: {}
-# {} results - {} files
-",
+            "# Query: {}\n# {} {} - {} {}\n",
             search.query.query,
             results.total_matches,
-            results.file_results.len()
+            res_word,
+            results.file_results.len(),
+            file_word
         );
         for file in &results.file_results {
             text.push_str(&format!("

@@ -30,20 +30,24 @@ pub use sticky_scroll::{
 
 use crate::completion::{AutocompleteWidget, CompletionItem, CompletionItemKind};
 use crate::cursor::{CursorState, Position, Range, RangeEdit, Selection};
-use crate::document::{EndOfLine, TextDocument};
+use crate::document::{EndOfLine, TextDocument, TextEncoding};
 use crate::find_replace::{FindReplaceClickTarget, FindReplaceFocus, FindReplaceWidget};
 use crate::folding::FoldingModel;
 use crate::language_config::{LanguageConfiguration, LanguageConfigurationRegistry};
-use crate::merge::{parse_merge_conflicts, ConflictRegion};
+use crate::merge::{parse_merge_conflicts, ConflictLineRange, ConflictRegion};
 use crate::model::piece_table::{
-    display_col_to_utf16_col, utf16_col_to_byte_offset, utf16_col_to_display_col, PieceTable,
+    byte_offset_to_utf16_col, display_col_to_utf16_col, utf16_col_to_byte_offset,
+    utf16_col_to_display_col, PieceTable,
 };
-use crate::model::undo_redo::{TextEdit, UndoRedoStack};
+use crate::model::undo_redo::{TextEdit, TypingEditKind, UndoRedoStack};
 use crate::snippets::{expand_snippet_with_context, SnippetContext, SnippetSession};
 use crate::syntax::{GrammarRegistry, SemanticTokenSpan, SyntaxHighlighter};
 #[cfg(all(test, feature = "desktop"))]
 use crate::syntax::SyntaxScope;
-use crate::viewmodel::{DiagnosticSeverity, EditorDiagnostic};
+use crate::viewmodel::{
+    DecorationKind, DecorationModel, DiagnosticSeverity, EditorDiagnostic, LineDecoration,
+    OverviewRulerMarker, TextEditorDecorationType,
+};
 use parking_lot::{Mutex, RwLock};
 use rustcode_platform::accessibility::{
     AccessibilitySupport, AccessibleLive, AccessibleNode, AccessibleRole, AccessibleState,
@@ -77,6 +81,15 @@ pub struct LspHoverInfo {
     pub position: Position,
 }
 
+/// Default VS Code `editor.maxTokenizationLineLength` (lines longer than this skip syntax tokenization).
+pub const DEFAULT_MAX_TOKENIZATION_LINE_LENGTH: usize = 20_000;
+/// VS Code / Monaco large-file optimization byte threshold (20 MiB).
+pub const LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD: usize = 20 * 1024 * 1024;
+/// VS Code / Monaco large-file optimization line-count threshold (300,000 lines).
+pub const LARGE_FILE_OPTIMIZATION_LINE_THRESHOLD: usize = 300_000;
+/// Default VS Code `editor.wordSeparators`.
+pub const DEFAULT_WORD_SEPARATORS: &str = "`~!@#$%^&*()-=+[{]}\\|;:'\",.<>/?";
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum EditorAction {
     GoToDefinition(Position),
@@ -109,6 +122,107 @@ pub enum EditorAction {
     ExecuteCommand(String),
 }
 
+/// VS Code `editor.renderWhitespace` modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum RenderWhitespace {
+    None,
+    Boundary,
+    #[default]
+    Selection,
+    Trailing,
+    All,
+}
+
+impl RenderWhitespace {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "none" => Self::None,
+            "boundary" => Self::Boundary,
+            "trailing" => Self::Trailing,
+            "all" => Self::All,
+            _ => Self::Selection,
+        }
+    }
+}
+
+/// VS Code `editor.lineNumbers` display modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LineNumbersMode {
+    #[default]
+    On,
+    Relative,
+    Interval,
+    Off,
+}
+
+impl LineNumbersMode {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "relative" => Self::Relative,
+            "interval" => Self::Interval,
+            "off" => Self::Off,
+            _ => Self::On,
+        }
+    }
+}
+
+/// VS Code `editor.cursorStyle` rendering modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum CursorStyle {
+    #[default]
+    Line,
+    Block,
+    Underline,
+    LineThin,
+    BlockOutline,
+    UnderlineThin,
+}
+
+impl CursorStyle {
+    pub fn from_config_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "block" => Self::Block,
+            "underline" => Self::Underline,
+            "line-thin" | "linethin" => Self::LineThin,
+            "block-outline" | "blockoutline" => Self::BlockOutline,
+            "underline-thin" | "underlinethin" => Self::UnderlineThin,
+            _ => Self::Line,
+        }
+    }
+}
+
+/// Gutter Git diff marker kind for a buffer line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum GitGutterChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Lightbulb Quick Fix indicator attached to a 0-based buffer line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorCodeActionIndicator {
+    pub line: usize,
+    pub title: String,
+    pub is_preferred: bool,
+}
+
+/// Case transformation targets for `TransformCase`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransformCaseKind {
+    Upper,
+    Lower,
+    Title,
+    Snake,
+    Camel,
+    Kebab,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingChord {
+    CtrlK,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollbarAxis {
     Vertical,
@@ -129,6 +243,12 @@ enum DragSelectionMode {
     Line(usize),
     /// Shift+Alt+drag rectangular selection from this corner.
     Column(Position),
+    /// Drag-and-drop selected text to a new drop target position.
+    DragText {
+        source: Selection,
+        drop_target: Position,
+        moved: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -180,9 +300,24 @@ pub(crate) struct VisualLayout {
 
 impl VisualLayout {
     pub fn build(buf: &PieceTable, folding: &FoldingModel, max_cols: Option<usize>) -> Self {
+        Self::build_with_thresholds(
+            buf,
+            folding,
+            max_cols,
+            LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD,
+            LARGE_FILE_OPTIMIZATION_LINE_THRESHOLD,
+        )
+    }
+
+    pub fn build_with_thresholds(
+        buf: &PieceTable,
+        folding: &FoldingModel,
+        max_cols: Option<usize>,
+        large_byte_threshold: usize,
+        large_line_threshold: usize,
+    ) -> Self {
         let line_count = buf.line_count();
-        let is_large = buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
-            || line_count >= crate::LARGE_FILE_LINE_THRESHOLD;
+        let is_large = buf.len() >= large_byte_threshold || line_count >= large_line_threshold;
         if (max_cols.is_none() && !folding.has_collapsed()) || is_large {
             return Self {
                 identity: true,
@@ -447,6 +582,8 @@ struct CursorUndoSnapshot {
     pre_sels: Vec<Selection>,
     post_sels: Vec<Selection>,
     fold_shifts: Vec<(usize, isize)>,
+    pre_eol: Option<EndOfLine>,
+    post_eol: Option<EndOfLine>,
 }
 
 pub struct EditorView {
@@ -504,6 +641,32 @@ pub struct EditorView {
     pub ime_composition: Option<ImeComposition>,
     pub ime_enabled: bool,
     pub accessibility_support: AccessibilitySupport,
+    pub max_tokenization_line_length: usize,
+    pub large_file_byte_threshold: usize,
+    pub large_file_line_threshold: usize,
+    pub is_read_only: bool,
+    pub word_separators: String,
+    pub overtype_mode: bool,
+    pub auto_indent_on_paste: bool,
+    pub format_on_type_enabled: bool,
+    pub format_on_type_trigger_chars: Vec<char>,
+    pub trim_trailing_whitespace_on_save: bool,
+    pub insert_final_newline_on_save: bool,
+    pub trim_final_newlines_on_save: bool,
+    pub linked_editing_enabled: bool,
+    pub linked_editing_ranges: Vec<Range>,
+    pub render_whitespace: RenderWhitespace,
+    pub render_control_characters: bool,
+    pub rulers: Vec<usize>,
+    pub line_numbers: LineNumbersMode,
+    pub cursor_style: CursorStyle,
+    pub render_indent_guides: bool,
+    pub highlight_active_indent_guide: bool,
+    pub occurrences_highlight: bool,
+    pub lightbulb_enabled: bool,
+    pub git_diff_lines: BTreeMap<usize, GitGutterChangeKind>,
+    pub quick_fix_actions: Vec<EditorCodeActionIndicator>,
+    pub decoration_model: DecorationModel,
     a11y_line_state: Arc<Mutex<Option<(usize, String)>>>,
     language_id: Option<String>,
     clipboard_buffer: Arc<Mutex<String>>,
@@ -522,13 +685,21 @@ pub struct EditorView {
     cursor_redo_snapshots: Vec<Option<CursorUndoSnapshot>>,
     /// Earlier selections for `cursorUndo`.
     selection_history: Vec<Vec<Selection>>,
+    /// Redo selections for `cursorRedo`.
+    selection_redo_history: Vec<Vec<Selection>>,
     /// `(before, after)` of each smart-select expansion, for shrinking.
     expand_history: Vec<(Vec<Selection>, Vec<Selection>)>,
     last_render_bounds: Mutex<Option<(Rect, FontMetrics)>>,
-    decoration_types: BTreeMap<String, DecorationTypeOptions>,
-    decorations: BTreeMap<String, Vec<EditorDecorationItem>>,
     comment_threads: Vec<EditorCommentThread>,
     eol: EndOfLine,
+    pending_chord: Option<PendingChord>,
+    pending_format_selection: Option<Range>,
+    pending_format_on_type: Option<(Position, char)>,
+    pending_quick_fix: Option<Position>,
+    column_select_anchor: Option<(usize, usize)>,
+    column_select_focus: Option<(usize, usize)>,
+    #[cfg(feature = "desktop")]
+    ts_text_cache: Mutex<Option<String>>,
 }
 
 impl EditorView {
@@ -536,7 +707,11 @@ impl EditorView {
         let mut folding_model = FoldingModel::new();
         {
             let buf = buffer.read();
-            folding_model.compute_from_buffer(&buf, None);
+            if buf.len() < LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD
+                && buf.line_count() < LARGE_FILE_OPTIMIZATION_LINE_THRESHOLD
+            {
+                folding_model.compute_from_buffer(&buf, None);
+            }
         }
         let mut view = Self {
             buffer,
@@ -590,6 +765,32 @@ impl EditorView {
             ime_composition: None,
             ime_enabled: false,
             accessibility_support: AccessibilitySupport::Auto,
+            max_tokenization_line_length: DEFAULT_MAX_TOKENIZATION_LINE_LENGTH,
+            large_file_byte_threshold: LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD,
+            large_file_line_threshold: LARGE_FILE_OPTIMIZATION_LINE_THRESHOLD,
+            is_read_only: false,
+            word_separators: DEFAULT_WORD_SEPARATORS.to_string(),
+            overtype_mode: false,
+            auto_indent_on_paste: true,
+            format_on_type_enabled: false,
+            format_on_type_trigger_chars: vec![';', '}', '\n'],
+            trim_trailing_whitespace_on_save: false,
+            insert_final_newline_on_save: false,
+            trim_final_newlines_on_save: false,
+            linked_editing_enabled: true,
+            linked_editing_ranges: Vec::new(),
+            render_whitespace: RenderWhitespace::Selection,
+            render_control_characters: true,
+            rulers: Vec::new(),
+            line_numbers: LineNumbersMode::On,
+            cursor_style: CursorStyle::Line,
+            render_indent_guides: true,
+            highlight_active_indent_guide: true,
+            occurrences_highlight: true,
+            lightbulb_enabled: true,
+            git_diff_lines: BTreeMap::new(),
+            quick_fix_actions: Vec::new(),
+            decoration_model: DecorationModel::new(),
             a11y_line_state: Arc::new(Mutex::new(None)),
             language_id: None,
             clipboard_buffer: Arc::new(Mutex::new(String::new())),
@@ -607,17 +808,156 @@ impl EditorView {
             preferred_visual_col: None,
             auto_closed_offsets: BTreeSet::new(),
             selection_history: Vec::new(),
+            selection_redo_history: Vec::new(),
             expand_history: Vec::new(),
             cursor_undo_snapshots: Vec::new(),
             cursor_redo_snapshots: Vec::new(),
             last_render_bounds: Mutex::new(None),
-            decoration_types: BTreeMap::new(),
-            decorations: BTreeMap::new(),
             comment_threads: Vec::new(),
             eol: EndOfLine::Lf,
+            pending_chord: None,
+            pending_format_selection: None,
+            pending_format_on_type: None,
+            pending_quick_fix: None,
+            column_select_anchor: None,
+            column_select_focus: None,
+            #[cfg(feature = "desktop")]
+            ts_text_cache: Mutex::new(None),
         };
         view.refresh_merge_conflicts();
         view
+    }
+
+    /// Construct a read-only binary/hex viewer `EditorView` from raw file bytes.
+    pub fn from_binary_bytes(bytes: Vec<u8>, path: Option<std::path::PathBuf>) -> Self {
+        let doc = Arc::new(RwLock::new(TextDocument::from_binary_bytes(bytes, path)));
+        Self::from_document(doc)
+    }
+
+    /// Returns `true` when displaying a read-only binary/hex viewer fallback document.
+    pub fn is_binary_viewer(&self) -> bool {
+        self.document.as_ref().is_some_and(|d| d.read().is_binary)
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.is_read_only = read_only;
+    }
+
+    pub fn set_max_tokenization_line_length(&mut self, limit: usize) {
+        self.max_tokenization_line_length = limit;
+    }
+
+    pub fn with_max_tokenization_line_length(mut self, limit: usize) -> Self {
+        self.max_tokenization_line_length = limit;
+        self
+    }
+
+    pub fn set_word_separators(&mut self, separators: impl Into<String>) {
+        self.word_separators = separators.into();
+    }
+
+    pub fn word_separators(&self) -> &str {
+        &self.word_separators
+    }
+
+    pub fn set_overtype_mode(&mut self, enabled: bool) {
+        self.overtype_mode = enabled;
+    }
+
+    pub fn toggle_overtype_mode(&mut self) -> bool {
+        self.overtype_mode = !self.overtype_mode;
+        self.overtype_mode
+    }
+
+    pub fn set_render_whitespace(&mut self, mode: RenderWhitespace) {
+        self.render_whitespace = mode;
+    }
+
+    pub fn set_render_control_characters(&mut self, enabled: bool) {
+        self.render_control_characters = enabled;
+    }
+
+    pub fn set_rulers(&mut self, rulers: Vec<usize>) {
+        self.rulers = rulers;
+    }
+
+    pub fn set_line_numbers(&mut self, mode: LineNumbersMode) {
+        self.line_numbers = mode;
+    }
+
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.cursor_style = style;
+    }
+
+    pub fn set_render_indent_guides(&mut self, enabled: bool) {
+        self.render_indent_guides = enabled;
+    }
+
+    pub fn set_occurrences_highlight(&mut self, enabled: bool) {
+        self.occurrences_highlight = enabled;
+    }
+
+    pub fn set_git_diff_lines(&mut self, lines: BTreeMap<usize, GitGutterChangeKind>) {
+        self.git_diff_lines = lines;
+    }
+
+    pub fn clear_git_diff_lines(&mut self) {
+        self.git_diff_lines.clear();
+    }
+
+    pub fn set_quick_fix_actions(&mut self, actions: Vec<EditorCodeActionIndicator>) {
+        self.quick_fix_actions = actions;
+    }
+
+    pub fn clear_quick_fix_actions(&mut self) {
+        self.quick_fix_actions.clear();
+    }
+
+    pub fn take_format_selection_request(&mut self) -> Option<Range> {
+        self.pending_format_selection.take()
+    }
+
+    pub fn take_format_on_type_request(&mut self) -> Option<(Position, char)> {
+        self.pending_format_on_type.take()
+    }
+
+    pub fn take_quick_fix_request(&mut self) -> Option<Position> {
+        self.pending_quick_fix.take()
+    }
+
+    pub fn trigger_quick_fix(&mut self, pos: Position) {
+        self.pending_quick_fix = Some(pos);
+        self.last_action = Some(EditorAction::ExecuteCommand(
+            "editor.action.quickFix".to_string(),
+        ));
+    }
+
+    pub fn has_quick_fix_on_line(&self, line: usize) -> bool {
+        self.quick_fix_actions.iter().any(|a| a.line == line)
+            || self
+                .decoration_model
+                .for_line(line)
+                .into_iter()
+                .any(|d| d.kind == DecorationKind::QuickFix)
+            || (self.lightbulb_enabled
+                && self.primary_position().line == line
+                && !self.diagnostics_for_line(line).is_empty())
+    }
+
+    pub fn set_linked_editing_ranges(&mut self, ranges: Vec<Range>) {
+        self.linked_editing_ranges = ranges;
+    }
+
+    pub fn clear_linked_editing_ranges(&mut self) {
+        self.linked_editing_ranges.clear();
+    }
+
+    pub fn add_line_decoration(&mut self, decoration: LineDecoration) {
+        self.decoration_model.add(decoration);
+    }
+
+    pub fn register_text_editor_decoration_type(&mut self, dec_type: TextEditorDecorationType) {
+        self.decoration_model.register_type(dec_type);
     }
 
     pub fn toggle_breakpoint(&mut self, line: usize) -> bool {
@@ -855,7 +1195,25 @@ impl EditorView {
                 pre_sels,
                 post_sels,
                 fold_shifts,
+                pre_eol: None,
+                post_eol: None,
             }));
+        } else if new_past_len > 0 && new_past_len == prev_past_len {
+            // Coalesced into the top undo element: keep original `pre_sels` and advance `post_sels`.
+            self.cursor_redo_snapshots.clear();
+            if self.cursor_undo_snapshots.len() == new_past_len {
+                if let Some(Some(snap)) = self.cursor_undo_snapshots.last_mut() {
+                    snap.post_sels = post_sels;
+                    snap.fold_shifts.extend(fold_shifts);
+                }
+            }
+        }
+    }
+
+    fn sync_document_dirty_state(&self) {
+        if let Some(doc) = &self.document {
+            doc.write()
+                .mark_state_id(self.undo_stack.current_state_id());
         }
     }
 
@@ -1012,7 +1370,7 @@ impl EditorView {
         let buf = self.buffer.read();
         let gutter_w = self.gutter_width(font);
         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
-        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
+        let visual = self.build_visual_layout(&buf, max_wrap_cols);
         let total_rows = visual.total_rows().max(1);
         let max_scroll_top = total_rows.saturating_sub(1) as f32;
         let scroll_top = if self.scroll_top.is_finite() {
@@ -1291,36 +1649,52 @@ impl EditorView {
     }
 
     pub fn set_document(&mut self, doc: Arc<RwLock<TextDocument>>) {
-        let (buf_arc, lang_id, doc_eol) = {
+        let (buf_arc, lang_id, doc_eol, doc_read_only, saved_alt) = {
             let d = doc.read();
-            (d.buffer.clone(), d.language_id.clone(), d.eol)
+            (
+                d.buffer.clone(),
+                d.language_id.clone(),
+                d.eol,
+                d.is_read_only,
+                d.saved_alternative_version_id,
+            )
         };
         self.buffer = buf_arc;
         self.document = Some(doc);
         self.language_id = Some(lang_id.clone());
         self.eol = doc_eol;
-        let buf = self.buffer.read();
-        self.folding_model.compute_from_buffer(&buf, Some(&lang_id));
-        drop(buf);
+        self.is_read_only = doc_read_only;
+        if saved_alt == 0 && self.undo_stack.current_state_id() == 0 {
+            self.undo_stack.mark_saved();
+        }
+        let is_large = self.is_large_file();
+        if !is_large {
+            let buf = self.buffer.read();
+            self.folding_model.compute_from_buffer(&buf, Some(&lang_id));
+        } else {
+            self.folding_model.collapsed.clear();
+        }
         #[cfg(feature = "desktop")]
         {
-            if let Some(sh) = self.syntax_highlighter.lock().as_mut() {
-                if sh.has_tree_sitter() {
-                    let text_snapshot = self
-                        .document
-                        .as_ref()
-                        .map(|d| d.read().text())
-                        .unwrap_or_default();
-                    sh.enable_tree_sitter(&lang_id, &text_snapshot);
+            *self.ts_text_cache.lock() = None;
+            if !is_large {
+                if let Some(sh) = self.syntax_highlighter.lock().as_mut() {
+                    if sh.has_tree_sitter() {
+                        let text_snapshot = self.buffer.read().to_string();
+                        if sh.enable_tree_sitter(&lang_id, &text_snapshot) {
+                            *self.ts_text_cache.lock() = Some(text_snapshot);
+                        }
+                    }
                 }
             }
         }
+        self.refresh_merge_conflicts();
     }
 
     pub fn is_large_file(&self) -> bool {
         let buf = self.buffer.read();
-        buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
-            || buf.line_count() >= crate::LARGE_FILE_LINE_THRESHOLD
+        buf.len() >= self.large_file_byte_threshold
+            || buf.line_count() >= self.large_file_line_threshold
     }
 
     pub fn set_language_config(&mut self, cfg: Option<LanguageConfiguration>) {
@@ -1352,29 +1726,35 @@ impl EditorView {
         #[allow(unused_mut)]
         let mut sh = SyntaxHighlighter::for_language(lang_id, theme, registry);
         let buf = self.buffer.read();
-        let is_large = buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
-            || buf.line_count() >= crate::LARGE_FILE_LINE_THRESHOLD;
+        let is_large = buf.len() >= self.large_file_byte_threshold
+            || buf.line_count() >= self.large_file_line_threshold;
         #[cfg(feature = "desktop")]
-        if !is_large {
-            let ts_lang = self
-                .document
-                .as_ref()
-                .and_then(|d| d.read().path.clone())
-                .and_then(|p| {
-                    p.extension()
-                        .and_then(|e| e.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("tsx"))
-                })
-                .filter(|&is_tsx| is_tsx)
-                .map(|_| "tsx")
-                .unwrap_or(lang_id);
-            sh.enable_tree_sitter(ts_lang, &buf.to_string());
+        {
+            *self.ts_text_cache.lock() = None;
+            if !is_large {
+                let ts_lang = self
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.read().path.clone())
+                    .and_then(|p| {
+                        p.extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| e.eq_ignore_ascii_case("tsx"))
+                    })
+                    .filter(|&is_tsx| is_tsx)
+                    .map(|_| "tsx")
+                    .unwrap_or(lang_id);
+                let initial_text = buf.to_string();
+                if sh.enable_tree_sitter(ts_lang, &initial_text) {
+                    *self.ts_text_cache.lock() = Some(initial_text);
+                }
+            }
         }
         *self.syntax_highlighter.lock() = Some(sh);
         if !is_large {
             self.folding_model.compute_from_buffer(&buf, Some(lang_id));
         } else {
-            self.folding_model.collapsed.clear();
+            self.folding_model = FoldingModel::new();
         }
     }
 
@@ -1477,33 +1857,27 @@ impl EditorView {
     }
 
     pub fn set_decoration_type(&mut self, key: impl Into<String>, options: DecorationTypeOptions) {
-        self.decoration_types.insert(key.into(), options);
+        self.decoration_model.register_type_options(key, options);
     }
 
     pub fn remove_decoration_type(&mut self, key: &str) {
-        self.decoration_types.remove(key);
-        self.decorations.remove(key);
+        self.decoration_model.remove_type(key);
     }
 
     pub fn set_decorations(&mut self, key: impl Into<String>, items: Vec<EditorDecorationItem>) {
-        let key = key.into();
-        if items.is_empty() {
-            self.decorations.remove(&key);
-        } else {
-            self.decorations.insert(key, items);
-        }
+        self.decoration_model.set_type_decorations(key, items);
     }
 
     pub fn clear_all_decorations(&mut self) {
-        self.decorations.clear();
+        self.decoration_model.clear_all();
     }
 
     pub fn decorations_for_type(&self, key: &str) -> &[EditorDecorationItem] {
-        self.decorations.get(key).map_or(&[], Vec::as_slice)
+        self.decoration_model.type_decorations(key)
     }
 
     pub fn active_decoration_count(&self) -> usize {
-        self.decorations.values().map(Vec::len).sum()
+        self.decoration_model.typed_decoration_count() + self.decoration_model.len()
     }
 
     pub fn set_comment_threads(&mut self, threads: Vec<EditorCommentThread>) {
@@ -1643,23 +2017,83 @@ impl EditorView {
             .map_or(self.eol, |doc| doc.read().eol)
     }
 
-    /// Update the editor's end-of-line sequence (updating and dirtying the attached
-    /// `TextDocument` when present). Returns `true` when the EOL changed.
+    /// Update the editor's end-of-line sequence, converting all line endings in the underlying
+    /// buffer through `UndoRedoStack` (so undo/redo and `is_dirty` remain completely consistent).
+    /// Returns `true` when the EOL mode or buffer line endings changed.
     pub fn set_end_of_line(&mut self, eol: EndOfLine) -> bool {
-        let changed = if let Some(doc_arc) = &self.document {
-            let mut doc = doc_arc.write();
-            if doc.eol == eol {
-                false
-            } else {
-                doc.set_eol(eol);
-                doc.mark_edited();
+        if self.is_read_only {
+            return false;
+        }
+        let before_eol = self.end_of_line();
+        let edits: Vec<(usize, usize, String)> = {
+            let buf = self.buffer.read();
+            let mut out = Vec::new();
+            let mut prev_cr_off: Option<usize> = None;
+            buf.visit_piece_bytes_in_range(0, buf.len(), |doc_off, bytes| {
+                for (i, &b) in bytes.iter().enumerate() {
+                    let abs = doc_off + i;
+                    if b == b'\n' {
+                        match (eol, prev_cr_off) {
+                            (EndOfLine::Crlf, None) => {
+                                out.push((abs, abs + 1, "\r\n".to_string()));
+                            }
+                            (EndOfLine::Lf, Some(cr_off)) if cr_off + 1 == abs => {
+                                out.push((cr_off, abs + 1, "\n".to_string()));
+                            }
+                            _ => {}
+                        }
+                        prev_cr_off = None;
+                    } else if b == b'\r' {
+                        prev_cr_off = Some(abs);
+                    } else {
+                        prev_cr_off = None;
+                    }
+                }
                 true
+            });
+            out
+        };
+
+        let mode_changed = before_eol != eol;
+        if !mode_changed && edits.is_empty() {
+            return false;
+        }
+
+        let pre_sels = self.cursor_state.selections.clone();
+        self.eol = eol;
+        if let Some(doc_arc) = &self.document {
+            doc_arc.write().eol = eol;
+        }
+
+        if !edits.is_empty() {
+            self.undo_stack.push_undo_stop();
+            let applied = self.apply_offset_edits(edits);
+            if applied {
+                // Restore all cursors (clamped to the converted buffer) and attach EOL metadata to the undo snapshot.
+                let restored: Vec<Selection> = {
+                    let buf = self.buffer.read();
+                    pre_sels
+                        .iter()
+                        .map(|sel| clamp_selection_to_buffer(&buf, sel))
+                        .collect()
+                };
+                if !restored.is_empty() {
+                    self.cursor_state.selections = restored.clone();
+                    self.cursor_state.normalize_and_merge();
+                }
+                if let Some(Some(snap)) = self.cursor_undo_snapshots.last_mut() {
+                    snap.pre_sels = pre_sels;
+                    snap.post_sels = self.cursor_state.selections.clone();
+                    snap.pre_eol = Some(before_eol);
+                    snap.post_eol = Some(eol);
+                }
             }
         } else {
-            self.eol != eol
-        };
-        self.eol = eol;
-        changed
+            // Buffer has no line endings to convert, but EOL mode changed: update dirty state accurately.
+            self.undo_stack.push_undo_stop();
+            self.sync_document_dirty_state();
+        }
+        true
     }
 
     /// Replace primary + secondary cursor selections, clamping each endpoint to buffer bounds.
@@ -1683,16 +2117,160 @@ impl EditorView {
         self.cursor_state.normalize_and_merge();
     }
 
+    /// Incrementally refresh merge conflicts only when an edit touched conflict markers
+    /// or active conflicts already exist. Strictly O(log n) when no conflict markers are present.
+    fn refresh_merge_conflicts_for_edit(&mut self, min_line: usize, max_line: usize) {
+        if self.merge_conflicts.is_empty() && self.merge_code_lenses.is_empty() {
+            let marker_touched = {
+                let buf = self.buffer.read();
+                let line_count = buf.line_count();
+                if line_count == 0 {
+                    false
+                } else {
+                    let scan_start = min_line.saturating_sub(1);
+                    let scan_end = max_line.saturating_add(1).min(line_count - 1);
+                    let mut hit = false;
+                    for l in scan_start..=scan_end {
+                        if buf.line_starts_with(l, "<<<<<<<")
+                            || buf.line_starts_with(l, "|||||||")
+                            || buf.line_starts_with(l, "=======")
+                            || buf.line_starts_with(l, ">>>>>>>")
+                        {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    hit
+                }
+            };
+            if !marker_touched {
+                return;
+            }
+        }
+        self.refresh_merge_conflicts();
+    }
+
+    /// Scan for Git merge conflict regions using zero-copy `PieceTable` scanning & bounded
+    /// line chunks — never materializing the full buffer via `to_string()`.
     pub fn refresh_merge_conflicts(&mut self) {
-        let should_parse = !self.merge_conflicts.is_empty()
-            || !self.merge_code_lenses.is_empty()
-            || self.buffer.read().to_string().contains("<<<<<<<");
-        if !should_parse {
+        const MAX_CONFLICT_CHUNK_LINES: usize = 2048;
+        const LARGE_FILE_CONFLICT_WINDOW_LINES: usize = 512;
+
+        let is_large = self.is_large_file();
+        let regions = {
+            let buf = self.buffer.read();
+            let total_len = buf.len();
+            let line_count = buf.line_count();
+            if total_len < 7 || line_count == 0 {
+                Vec::new()
+            } else {
+                // On large files, restrict search to a window around cursor & viewport to remain O(viewport).
+                let (scan_start_byte, scan_end_byte) = if is_large {
+                    let focus_line = self
+                        .primary_position()
+                        .line
+                        .min(line_count.saturating_sub(1));
+                    let view_line = if self.scroll_top.is_finite() && self.scroll_top >= 0.0 {
+                        (self.scroll_top.floor() as usize).min(line_count.saturating_sub(1))
+                    } else {
+                        focus_line
+                    };
+                    let min_l = focus_line
+                        .min(view_line)
+                        .saturating_sub(LARGE_FILE_CONFLICT_WINDOW_LINES);
+                    let max_l = (focus_line.max(view_line) + LARGE_FILE_CONFLICT_WINDOW_LINES)
+                        .min(line_count - 1);
+                    let s = buf.get_line_offsets(min_l).map_or(0, |(st, _)| st);
+                    let e = buf.get_line_offsets(max_l).map_or(total_len, |(_, en)| en);
+                    (s, e)
+                } else {
+                    (0, total_len)
+                };
+
+                let mut found_regions: Vec<ConflictRegion> = Vec::new();
+                let mut search_off = scan_start_byte;
+                let mut next_id = 0usize;
+
+                while search_off < scan_end_byte {
+                    let Some(hit_off) = buf.find_bytes_in_range(search_off, scan_end_byte, b"<<<<<<<")
+                    else {
+                        break;
+                    };
+                    let (start_line, _) = buf.offset_to_position(hit_off);
+                    let Some((ls, le)) = buf.get_line_offsets(start_line) else {
+                        break;
+                    };
+                    if hit_off != ls {
+                        search_off = le.max(hit_off + 7);
+                        continue;
+                    }
+
+                    // Scan forward from `start_line` to the matching closing `>>>>>>>` marker (bounded).
+                    let max_end_line =
+                        (start_line + MAX_CONFLICT_CHUNK_LINES).min(line_count.saturating_sub(1));
+                    let mut end_line = None;
+                    let mut nesting = 0usize;
+                    for l in start_line..=max_end_line {
+                        if buf.line_starts_with(l, "<<<<<<<") {
+                            nesting += 1;
+                        } else if buf.line_starts_with(l, ">>>>>>>") {
+                            nesting = nesting.saturating_sub(1);
+                            if nesting == 0 {
+                                end_line = Some(l);
+                                break;
+                            }
+                        }
+                    }
+
+                    let Some(close_line) = end_line else {
+                        // Unclosed marker; advance past this line so we can still find later conflicts.
+                        search_off = le.max(hit_off + 7);
+                        continue;
+                    };
+
+                    let chunk_end_off = buf
+                        .get_line_offsets(close_line)
+                        .map_or(total_len, |(_, end)| end);
+                    let chunk_text = buf.get_range(ls, chunk_end_off);
+                    let parsed = parse_merge_conflicts(&chunk_text);
+                    for mut reg in parsed.regions {
+                        reg.id = next_id;
+                        next_id += 1;
+                        reg.range = ConflictLineRange::new(
+                            reg.range.start_line + start_line,
+                            reg.range.end_line + start_line,
+                        );
+                        reg.header_line += start_line;
+                        reg.base_marker_line = reg.base_marker_line.map(|l| l + start_line);
+                        reg.separator_line += start_line;
+                        reg.end_marker_line += start_line;
+                        reg.current_range = ConflictLineRange::new(
+                            reg.current_range.start_line + start_line,
+                            reg.current_range.end_line + start_line,
+                        );
+                        reg.base_range = reg.base_range.map(|r| {
+                            ConflictLineRange::new(
+                                r.start_line + start_line,
+                                r.end_line + start_line,
+                            )
+                        });
+                        reg.incoming_range = ConflictLineRange::new(
+                            reg.incoming_range.start_line + start_line,
+                            reg.incoming_range.end_line + start_line,
+                        );
+                        found_regions.push(reg);
+                    }
+                    search_off = chunk_end_off.max(hit_off + 7);
+                }
+                found_regions
+            }
+        };
+
+        if regions.is_empty() && self.merge_conflicts.is_empty() && self.merge_code_lenses.is_empty()
+        {
             return;
         }
-        let text = self.buffer.read().to_string();
-        let parsed = parse_merge_conflicts(&text);
-        self.set_merge_conflicts(parsed.regions);
+        self.set_merge_conflicts(regions);
     }
 
     pub fn set_merge_conflicts(&mut self, conflicts: Vec<ConflictRegion>) {
@@ -1857,8 +2435,19 @@ impl EditorView {
         if let Some(sh) = guard.as_mut() {
             #[cfg(feature = "desktop")]
             if sh.has_tree_sitter() {
-                let full_text = self.buffer.read().to_string();
-                sh.sync_tree_sitter_text(&full_text);
+                if self.is_large_file() {
+                    *self.ts_text_cache.lock() = None;
+                    sh.invalidate_all();
+                    return;
+                }
+                let mut cache_guard = self.ts_text_cache.lock();
+                let scratch = cache_guard.get_or_insert_with(String::new);
+                scratch.clear();
+                {
+                    let buf = self.buffer.read();
+                    buf.copy_range_into(0, buf.len(), scratch);
+                }
+                sh.sync_tree_sitter_text(scratch);
                 return;
             }
             if let Some(line) = min_affected_line {
@@ -1869,35 +2458,141 @@ impl EditorView {
         }
     }
 
+    /// Incrementally update `tree-sitter` via `apply_tree_sitter_edit` using an in-place
+    /// cached text mirror, eliminating per-keystroke `PieceTable::to_string()` copies and
+    /// O(N) prefix/suffix scans.
+    fn sync_highlighter_on_byte_edits(
+        &self,
+        applied_edits: &[(usize, usize, String)],
+        min_affected_line: Option<usize>,
+    ) {
+        let mut guard = self.syntax_highlighter.lock();
+        let Some(sh) = guard.as_mut() else {
+            return;
+        };
+
+        #[cfg(feature = "desktop")]
+        if sh.has_tree_sitter() {
+            if self.is_large_file() {
+                *self.ts_text_cache.lock() = None;
+                sh.invalidate_all();
+                return;
+            }
+            let expected_len = self.buffer.read().len();
+            let mut cache_guard = self.ts_text_cache.lock();
+            if let Some(cached) = cache_guard.as_mut() {
+                let mut valid = true;
+                for (start, del_len, ins) in applied_edits {
+                    let end = start.saturating_add(*del_len);
+                    if end <= cached.len()
+                        && cached.is_char_boundary(*start)
+                        && cached.is_char_boundary(end)
+                    {
+                        cached.replace_range(*start..end, ins);
+                        sh.apply_tree_sitter_edit(*start, *del_len, ins, cached);
+                    } else {
+                        valid = false;
+                        break;
+                    }
+                }
+                if valid && cached.len() == expected_len {
+                    return;
+                }
+            }
+            // Fallback if cache was uninitialized or buffer was mutated externally.
+            let scratch = cache_guard.get_or_insert_with(String::new);
+            scratch.clear();
+            {
+                let buf = self.buffer.read();
+                buf.copy_range_into(0, buf.len(), scratch);
+            }
+            sh.sync_tree_sitter_text(scratch);
+            return;
+        }
+
+        let _ = applied_edits;
+        if let Some(line) = min_affected_line {
+            sh.invalidate_from(line);
+        } else {
+            sh.invalidate_all();
+        }
+    }
+
     pub fn is_dirty(&self) -> bool {
         self.document
             .as_ref()
             .is_some_and(|d| d.read().is_dirty)
     }
 
+    /// Apply configured save-time whitespace / newline hygiene hooks before saving.
+    pub fn apply_save_formatting(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        let mut changed = false;
+        if self.trim_trailing_whitespace_on_save {
+            changed |= self.trim_trailing_whitespace();
+        }
+        if self.trim_final_newlines_on_save {
+            changed |= self.trim_final_newlines();
+        }
+        if self.insert_final_newline_on_save {
+            changed |= self.insert_final_newline();
+        }
+        changed
+    }
+
     pub fn save_sync(&mut self, fs: &FileSystemService) -> Result<FileMetadata, FileSystemError> {
+        if self.is_read_only
+            || self.is_binary_viewer()
+            || self.document.as_ref().is_some_and(|d| {
+                let r = d.read();
+                r.is_read_only || r.is_binary
+            })
+        {
+            return Err(crate::document::read_only_save_error());
+        }
+        self.apply_save_formatting();
         if let Some(doc) = &self.document {
-            doc.write().save_sync(fs)
+            let meta = doc.write().save_sync(fs)?;
+            self.undo_stack.mark_saved();
+            Ok(meta)
         } else {
             Err(FileSystemError::NotFound(std::path::PathBuf::from("unnamed")))
         }
     }
 
     pub async fn save_async(&mut self, fs: &FileSystemService) -> Result<FileMetadata, FileSystemError> {
-        let (path, content) = if let Some(doc) = &self.document {
+        if self.is_read_only
+            || self.is_binary_viewer()
+            || self.document.as_ref().is_some_and(|d| {
+                let r = d.read();
+                r.is_read_only || r.is_binary
+            })
+        {
+            return Err(crate::document::read_only_save_error());
+        }
+        self.apply_save_formatting();
+        let (path, content, encoding) = if let Some(doc) = &self.document {
             let d = doc.read();
             let p = d.path.clone().ok_or_else(|| {
                 FileSystemError::NotFound(std::path::PathBuf::from("unnamed"))
             })?;
-            (p, d.text())
+            (p, d.text(), d.encoding)
         } else {
             return Err(FileSystemError::NotFound(std::path::PathBuf::from("unnamed")));
         };
 
-        let meta = fs.write_atomic(&path, &content).await?;
+        let meta = if encoding == TextEncoding::Utf8 {
+            fs.write_atomic(&path, &content).await?
+        } else {
+            let bytes = encoding.encode(&content);
+            crate::document::write_atomic_bytes_async(fs, &path, &bytes, &content).await?
+        };
         if let Some(doc) = &self.document {
             doc.write().mark_saved(meta.clone());
         }
+        self.undo_stack.mark_saved();
         Ok(meta)
     }
 
@@ -1929,6 +2624,9 @@ impl EditorView {
     }
 
     pub fn gutter_width(&self, font: &FontMetrics) -> f32 {
+        if self.line_numbers == LineNumbersMode::Off {
+            return 28.0;
+        }
         let line_count = self.buffer.read().line_count();
         let digits = line_count.to_string().len();
         let char_w = if font.char_width.is_finite() && font.char_width > 0.0 {
@@ -2013,7 +2711,7 @@ impl EditorView {
     }
 
     pub fn commit_autocomplete(&mut self) -> bool {
-        if !self.autocomplete.is_visible {
+        if self.is_read_only || !self.autocomplete.is_visible {
             return false;
         }
 
@@ -2035,24 +2733,25 @@ impl EditorView {
         if committed.is_some() {
             let post_sels = self.cursor_state.selections.clone();
             let lang = self.detected_language_id();
-            let fold_shifts = {
+            let (fold_shifts, max_line) = {
                 let buf = self.buffer.read();
                 let new_line_count = buf.line_count();
                 let delta = new_line_count as isize - old_line_count as isize;
                 self.folding_model
                     .adjust_for_edit(primary_before.line, delta, &buf, lang.as_deref());
+                let max_l = primary_before
+                    .line
+                    .saturating_add(delta.max(0) as usize);
                 if delta != 0 {
-                    vec![(primary_before.line, delta)]
+                    (vec![(primary_before.line, delta)], max_l)
                 } else {
-                    Vec::new()
+                    (Vec::new(), max_l)
                 }
             };
             self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts);
             self.sync_highlighter_on_edit(Some(primary_before.line));
-            self.refresh_merge_conflicts();
-            if let Some(doc) = &self.document {
-                doc.write().mark_edited();
-            }
+            self.refresh_merge_conflicts_for_edit(primary_before.line, max_line);
+            self.sync_document_dirty_state();
             true
         } else {
             false
@@ -2066,6 +2765,17 @@ impl EditorView {
     /// in descending order inside an `UndoRedoStack` group (when > 1 mutation), then
     /// converts final offsets to UTF-16 `Position`s and normalizes/merges cursors.
     fn apply_cursor_edits(&mut self, entries: Vec<(usize, usize, usize, String, bool)>) -> bool {
+        self.apply_cursor_edits_with_typing_kind(entries, None)
+    }
+
+    fn apply_cursor_edits_with_typing_kind(
+        &mut self,
+        entries: Vec<(usize, usize, usize, String, bool)>,
+        typing_kind: Option<TypingEditKind>,
+    ) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         let num_sels = self.cursor_state.selections.len();
         if num_sels == 0 || entries.is_empty() {
             return false;
@@ -2076,6 +2786,21 @@ impl EditorView {
 
         let mut sorted = entries;
         sorted.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)).then_with(|| a.0.cmp(&b.0)));
+
+        // Align offsets against UTF-8 and CRLF boundaries before computing cumulative shifts.
+        {
+            let buf = self.buffer.read();
+            for entry in &mut sorted {
+                let s = buf.align_crlf_start(entry.1);
+                let e = if entry.2 > entry.1 {
+                    buf.align_crlf_end(entry.2).max(s)
+                } else {
+                    s
+                };
+                entry.1 = s;
+                entry.2 = e;
+            }
+        }
 
         // Compute post-edit byte offsets in ascending order using cumulative byte shift.
         let mut shift: isize = 0;
@@ -2104,45 +2829,78 @@ impl EditorView {
             return false;
         }
 
+        // Linked editing hook: mirror single-cursor edits inside a linked range to sibling ranges.
+        let linked_applied = if self.linked_editing_enabled
+            && !self.linked_editing_ranges.is_empty()
+            && mutations.len() == 1
+        {
+            self.expand_linked_editing_mutations(&mut mutations, &mut final_offsets)
+        } else {
+            false
+        };
+
         let min_start_offset = mutations.iter().map(|m| m.0).min().unwrap_or(0);
+        let max_end_offset = mutations.iter().map(|m| m.1).max().unwrap_or(0);
         let min_affected_line;
+        let mut max_affected_line;
         let mut fold_shifts: Vec<(usize, isize)> = Vec::new();
+        let mut applied_byte_edits: Vec<(usize, usize, String)> =
+            Vec::with_capacity(mutations.len());
 
         {
             let mut buf = self.buffer.write();
             min_affected_line = buf.offset_to_position(min_start_offset).0;
+            max_affected_line = buf.offset_to_position(max_end_offset.min(buf.len())).0;
 
             let use_group = mutations.len() > 1;
+            let use_typing_coalesce = !use_group && !linked_applied && typing_kind.is_some();
             if use_group {
                 self.undo_stack.begin_group();
             }
 
             for (start_off, end_off, new_text) in mutations.into_iter().rev() {
-                let edit_start_line = buf.offset_to_position(start_off).0;
+                let edit_start_line = buf.offset_to_position(start_off.min(buf.len())).0;
                 let del_len = end_off.saturating_sub(start_off);
-                let deleted = if del_len > 0 {
-                    buf.delete(start_off, del_len)
+                let (actual_start, deleted) = if del_len > 0 {
+                    buf.delete_aligned(start_off, del_len)
                 } else {
-                    String::new()
+                    (buf.align_crlf_start(start_off), String::new())
                 };
-                if !new_text.is_empty() {
-                    buf.insert(start_off, &new_text);
-                }
+                let actual_start = if !new_text.is_empty() {
+                    buf.insert_aligned(actual_start, &new_text)
+                } else {
+                    actual_start
+                };
                 let deleted_lines = deleted.bytes().filter(|&b| b == b'\n').count() as isize;
                 let inserted_lines = new_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let mut_lines_delta = inserted_lines - deleted_lines;
                 if mut_lines_delta != 0 {
                     fold_shifts.push((edit_start_line, mut_lines_delta));
+                    if mut_lines_delta > 0 {
+                        max_affected_line =
+                            max_affected_line.saturating_add(mut_lines_delta as usize);
+                    }
                 }
-                if !deleted.is_empty() && !new_text.is_empty() {
-                    self.undo_stack
-                        .push_edit(TextEdit::replace(start_off, &deleted, &new_text));
+                applied_byte_edits.push((actual_start, deleted.len(), new_text.clone()));
+                let text_edit = if !deleted.is_empty() && !new_text.is_empty() {
+                    Some(TextEdit::replace(actual_start, &deleted, &new_text))
                 } else if !deleted.is_empty() {
-                    self.undo_stack
-                        .push_edit(TextEdit::delete(start_off, &deleted));
+                    Some(TextEdit::delete(actual_start, &deleted))
                 } else if !new_text.is_empty() {
-                    self.undo_stack
-                        .push_edit(TextEdit::insert(start_off, &new_text));
+                    Some(TextEdit::insert(actual_start, &new_text))
+                } else {
+                    None
+                };
+                if let Some(te) = text_edit {
+                    if use_typing_coalesce {
+                        if let Some(kind) = typing_kind {
+                            self.undo_stack.push_typing_edit(te, kind);
+                        } else {
+                            self.undo_stack.push_edit(te);
+                        }
+                    } else {
+                        self.undo_stack.push_edit(te);
+                    }
                 }
             }
 
@@ -2169,7 +2927,9 @@ impl EditorView {
             for (edit_line, delta) in fold_shifts {
                 self.folding_model.shift_lines_for_edit(edit_line, delta);
             }
-            self.folding_model.recompute(&buf, lang.as_deref());
+            if !self.is_large_file() {
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
         }
         let cursor_lines: Vec<usize> = self
             .cursor_state
@@ -2181,11 +2941,114 @@ impl EditorView {
             self.folding_model.unfold_containing(l);
         }
 
-        self.sync_highlighter_on_edit(Some(min_affected_line));
-        self.refresh_merge_conflicts();
-        if let Some(doc) = &self.document {
-            doc.write().mark_edited();
+        self.sync_highlighter_on_byte_edits(&applied_byte_edits, Some(min_affected_line));
+        self.refresh_merge_conflicts_for_edit(min_affected_line, max_affected_line);
+        self.sync_document_dirty_state();
+        true
+    }
+
+    /// Mirror a single-cursor edit inside one of `self.linked_editing_ranges` into all
+    /// sibling linked ranges, updating `self.linked_editing_ranges` and `final_offsets`.
+    fn expand_linked_editing_mutations(
+        &mut self,
+        mutations: &mut Vec<(usize, usize, String)>,
+        final_offsets: &mut [usize],
+    ) -> bool {
+        let Some((edit_start, edit_end, new_text)) = mutations.first().cloned() else {
+            return false;
+        };
+        let buf = self.buffer.read();
+        let mut range_offsets: Vec<(usize, usize)> = self
+            .linked_editing_ranges
+            .iter()
+            .map(|r| {
+                let s = buf.position_to_offset(r.start.line, r.start.column);
+                let e = buf.position_to_offset(r.end.line, r.end.column);
+                if s <= e { (s, e) } else { (e, s) }
+            })
+            .collect();
+        drop(buf);
+
+        let Some(active_idx) = range_offsets
+            .iter()
+            .position(|&(rs, re)| edit_start >= rs && edit_end <= re)
+        else {
+            return false;
+        };
+        if range_offsets.len() < 2 {
+            return false;
         }
+        let (active_rs, _) = range_offsets[active_idx];
+        let rel_start = edit_start - active_rs;
+        let del_len = edit_end - edit_start;
+
+        let mut expanded: Vec<(usize, usize, String)> = Vec::with_capacity(range_offsets.len());
+        let mut shift_before_primary: isize = 0;
+        let delta = new_text.len() as isize - del_len as isize;
+
+        for (idx, &(rs, re)) in range_offsets.iter().enumerate() {
+            if idx == active_idx {
+                expanded.push((edit_start, edit_end, new_text.clone()));
+            } else {
+                let m_start = (rs + rel_start).min(re);
+                let m_end = (m_start + del_len).min(re);
+                if m_start < edit_start {
+                    shift_before_primary += new_text.len() as isize - (m_end - m_start) as isize;
+                }
+                expanded.push((m_start, m_end, new_text.clone()));
+            }
+        }
+        expanded.sort_by_key(|m| m.0);
+
+        // Update tracked linked ranges for subsequent edits.
+        let mut running_shift: isize = 0;
+        let mut indexed: Vec<(usize, usize, usize)> = range_offsets
+            .iter()
+            .enumerate()
+            .map(|(i, &(rs, re))| (i, rs, re))
+            .collect();
+        indexed.sort_by_key(|t| t.1);
+        for (i, rs, re) in indexed {
+            let new_rs = (rs as isize + running_shift).max(0) as usize;
+            let new_re = (re as isize + running_shift + delta).max(new_rs as isize) as usize;
+            range_offsets[i] = (new_rs, new_re);
+            running_shift += delta;
+        }
+
+        // Convert updated byte ranges back after mutations will apply (stored temporarily as byte offsets
+        // via approximation; exact position recomputation runs right below once mutations apply).
+        // For single-line tag edits (the primary linked-editing use case), col delta equals UTF-16 delta.
+        let utf16_delta = new_text.chars().map(char::len_utf16).sum::<usize>() as isize
+            - self
+                .buffer
+                .read()
+                .get_range(edit_start, edit_end)
+                .chars()
+                .map(char::len_utf16)
+                .sum::<usize>() as isize;
+        let mut new_ranges = self.linked_editing_ranges.clone();
+        // Sort indices in document order to adjust same-line sibling offsets accurately
+        let mut order: Vec<usize> = (0..new_ranges.len()).collect();
+        order.sort_by_key(|&i| new_ranges[i].start);
+        let mut line_col_shifts: HashMap<usize, isize> = HashMap::new();
+        for i in order {
+            let r = &mut new_ranges[i];
+            let s_shift = *line_col_shifts.get(&r.start.line).unwrap_or(&0);
+            r.start.column = (r.start.column as isize + s_shift).max(0) as usize;
+            if r.end.line == r.start.line {
+                r.end.column = (r.end.column as isize + s_shift + utf16_delta)
+                    .max(r.start.column as isize) as usize;
+                *line_col_shifts.entry(r.start.line).or_insert(0) += utf16_delta;
+            } else {
+                r.end.column = (r.end.column as isize + utf16_delta).max(0) as usize;
+            }
+        }
+        self.linked_editing_ranges = new_ranges;
+
+        if let Some(first_off) = final_offsets.first_mut() {
+            *first_off = (*first_off as isize + shift_before_primary).max(0) as usize;
+        }
+        *mutations = expanded;
         true
     }
 
@@ -2264,6 +3127,9 @@ impl EditorView {
     }
 
     pub fn delete_backwards(&mut self) {
+        if self.is_read_only {
+            return;
+        }
         self.preferred_visual_col = None;
         if self.delete_selection() {
             return;
@@ -2306,10 +3172,13 @@ impl EditorView {
         };
 
         self.auto_closed_offsets.clear();
-        self.apply_cursor_edits(entries);
+        self.apply_cursor_edits_with_typing_kind(entries, Some(TypingEditKind::Backspace));
     }
 
     pub fn delete_forwards(&mut self) {
+        if self.is_read_only {
+            return;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
         if self.delete_selection() {
@@ -2336,15 +3205,24 @@ impl EditorView {
                 .collect()
         };
 
-        self.apply_cursor_edits(entries);
+        self.apply_cursor_edits_with_typing_kind(entries, Some(TypingEditKind::DeleteForward));
     }
 
     pub fn move_cursor_left(&mut self, select: bool) {
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
         {
             let buf = self.buffer.read();
             for sel in &mut self.cursor_state.selections {
+                // Arrow selection collapse: Left without Shift collapses a non-empty selection to its start.
+                if !select && !sel.is_empty() {
+                    let start = sel.start();
+                    *sel = Selection::cursor(start);
+                    continue;
+                }
                 let pos = sel.active;
                 let offset = buf.position_to_offset(pos.line, pos.column);
                 let target = if offset > 0 {
@@ -2367,10 +3245,19 @@ impl EditorView {
     pub fn move_cursor_right(&mut self, select: bool) {
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
         {
             let buf = self.buffer.read();
             let buf_len = buf.len();
             for sel in &mut self.cursor_state.selections {
+                // Arrow selection collapse: Right without Shift collapses a non-empty selection to its end.
+                if !select && !sel.is_empty() {
+                    let end = sel.end();
+                    *sel = Selection::cursor(end);
+                    continue;
+                }
                 let pos = sel.active;
                 let offset = buf.position_to_offset(pos.line, pos.column);
                 let target = if offset < buf_len {
@@ -2392,15 +3279,27 @@ impl EditorView {
 
     pub fn move_cursor_up(&mut self, select: bool) {
         self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
         {
             let buf = self.buffer.read();
-            let primary_pos = self.cursor_state.primary().active;
+            let primary_sel = self.cursor_state.primary();
+            let primary_pos = if !select && !primary_sel.is_empty() {
+                primary_sel.start()
+            } else {
+                primary_sel.active
+            };
             let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
                 let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
                 utf16_col_to_display_col(&line, primary_pos.column)
             });
             for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
-                let pos = sel.active;
+                let pos = if !select && !sel.is_empty() {
+                    sel.start()
+                } else {
+                    sel.active
+                };
                 if let Some(target_line) = self.folding_model.prev_visible_line(pos.line) {
                     let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
                     let vis_col = if idx == 0 {
@@ -2426,16 +3325,28 @@ impl EditorView {
 
     pub fn move_cursor_down(&mut self, select: bool) {
         self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
         {
             let buf = self.buffer.read();
             let line_count = buf.line_count();
-            let primary_pos = self.cursor_state.primary().active;
+            let primary_sel = self.cursor_state.primary();
+            let primary_pos = if !select && !primary_sel.is_empty() {
+                primary_sel.end()
+            } else {
+                primary_sel.active
+            };
             let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
                 let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
                 utf16_col_to_display_col(&line, primary_pos.column)
             });
             for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
-                let pos = sel.active;
+                let pos = if !select && !sel.is_empty() {
+                    sel.end()
+                } else {
+                    sel.active
+                };
                 if let Some(target_line) = self.folding_model.next_visible_line(pos.line, line_count) {
                     let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
                     let vis_col = if idx == 0 {
@@ -2459,15 +3370,32 @@ impl EditorView {
         self.cursor_state.normalize_and_merge();
     }
 
+    /// Smart `Home`: toggles between the first non-whitespace column on the line and column 0.
     pub fn move_cursor_home(&mut self, select: bool) {
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        for sel in &mut self.cursor_state.selections {
-            let target = Position::new(sel.active.line, 0);
-            if select {
-                sel.active = target;
-            } else {
-                *sel = Selection::cursor(target);
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
+        {
+            let buf = self.buffer.read();
+            for sel in &mut self.cursor_state.selections {
+                let line = buf.get_line_content(sel.active.line).unwrap_or_default();
+                let first_non_ws_col = line
+                    .char_indices()
+                    .find(|(_, c)| !c.is_whitespace())
+                    .map_or(0, |(b_idx, _)| byte_offset_to_utf16_col(&line, b_idx));
+                let target_col = if sel.active.column == first_non_ws_col {
+                    0
+                } else {
+                    first_non_ws_col
+                };
+                let target = Position::new(sel.active.line, target_col);
+                if select {
+                    sel.active = target;
+                } else {
+                    *sel = Selection::cursor(target);
+                }
             }
         }
         self.cursor_state.normalize_and_merge();
@@ -2476,6 +3404,9 @@ impl EditorView {
     pub fn move_cursor_end(&mut self, select: bool) {
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
+        self.column_select_anchor = None;
+        self.column_select_focus = None;
+        self.undo_stack.push_undo_stop();
         {
             let buf = self.buffer.read();
             for sel in &mut self.cursor_state.selections {
@@ -2548,7 +3479,7 @@ impl EditorView {
                 return false;
             };
             let byte_col = utf16_col_to_byte_offset(&line_content, pos.column);
-            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            let is_word = |c: char| self.classify_word_char(c) == 2;
 
             let on_word = line_content[byte_col..]
                 .chars()
@@ -2636,19 +3567,13 @@ impl EditorView {
         let search_from = existing_ranges
             .last()
             .map_or(p_end_off, |&(_, eo)| eo);
-        let full_text = buf.to_string();
+        let total_len = buf.len();
 
         let find_non_overlapping = |start_at: usize, limit_end: usize| -> Option<(usize, usize)> {
-            let mut cursor = start_at.min(full_text.len());
-            while !full_text.is_char_boundary(cursor) {
-                cursor += 1;
-            }
-            while cursor < limit_end.min(full_text.len()) {
-                let rel = full_text[cursor..].find(&needle)?;
-                let m_start = cursor + rel;
-                if m_start >= limit_end {
-                    return None;
-                }
+            let mut cursor = buf.floor_char_boundary(start_at.min(total_len));
+            let limit = limit_end.min(total_len);
+            while cursor < limit {
+                let m_start = buf.find_in_range(cursor, limit, &needle)?;
                 let m_end = m_start + needle.len();
                 let overlaps = existing_ranges
                     .iter()
@@ -2656,16 +3581,12 @@ impl EditorView {
                 if !overlaps {
                     return Some((m_start, m_end));
                 }
-                let step = full_text[m_start..]
-                    .chars()
-                    .next()
-                    .map_or(1, |c| c.len_utf8());
-                cursor = m_start + step;
+                cursor = buf.next_char_boundary(m_start).max(m_start + 1);
             }
             None
         };
 
-        let found = find_non_overlapping(search_from, full_text.len())
+        let found = find_non_overlapping(search_from, total_len)
             .or_else(|| find_non_overlapping(0, search_from));
 
         if let Some((m_start, m_end)) = found {
@@ -2752,6 +3673,9 @@ impl EditorView {
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         let past_before = self.undo_stack.past_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.undo_with_line_deltas(&mut buf) {
@@ -2764,7 +3688,8 @@ impl EditorView {
                 None
             };
 
-            if let Some(snap) = snapshot {
+            let restored_eol = if let Some(snap) = snapshot {
+                let pre_eol = snap.pre_eol;
                 let mut restored: Vec<Selection> = snap
                     .pre_sels
                     .iter()
@@ -2792,6 +3717,7 @@ impl EditorView {
                     }
                     self.cursor_redo_snapshots.push(Some(snap));
                 }
+                pre_eol
             } else {
                 let (line, col) = buf.offset_to_position(target_offset);
                 self.cursor_state.clear_secondary_cursors();
@@ -2812,11 +3738,32 @@ impl EditorView {
                     }
                     self.cursor_redo_snapshots.push(None);
                 }
-            }
+                let (crlf_n, lf_n) = buf.detect_eol_counts();
+                if crlf_n > 0 || lf_n > 0 {
+                    Some(if crlf_n > lf_n {
+                        EndOfLine::Crlf
+                    } else {
+                        EndOfLine::Lf
+                    })
+                } else {
+                    None
+                }
+            };
 
-            let lang = self.detected_language_id();
-            self.folding_model.recompute(&buf, lang.as_deref());
+            let is_large = buf.len() >= self.large_file_byte_threshold
+                || buf.line_count() >= self.large_file_line_threshold;
+            if !is_large {
+                let lang = self.detected_language_id();
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
             drop(buf);
+
+            if let Some(eol) = restored_eol {
+                self.eol = eol;
+                if let Some(doc) = &self.document {
+                    doc.write().eol = eol;
+                }
+            }
 
             let cursor_lines: Vec<usize> = self
                 .cursor_state
@@ -2831,9 +3778,7 @@ impl EditorView {
 
             self.sync_highlighter_on_edit(None);
             self.refresh_merge_conflicts();
-            if let Some(doc) = &self.document {
-                doc.write().mark_edited();
-            }
+            self.sync_document_dirty_state();
             true
         } else {
             false
@@ -2841,6 +3786,9 @@ impl EditorView {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         let future_before = self.undo_stack.future_len();
         let mut buf = self.buffer.write();
         if let Some((target_offset, fallback_shifts)) = self.undo_stack.redo_with_line_deltas(&mut buf) {
@@ -2853,7 +3801,8 @@ impl EditorView {
                 None
             };
 
-            if let Some(snap) = snapshot {
+            let restored_eol = if let Some(snap) = snapshot {
+                let post_eol = snap.post_eol;
                 let mut restored: Vec<Selection> = snap
                     .post_sels
                     .iter()
@@ -2881,6 +3830,7 @@ impl EditorView {
                     }
                     self.cursor_undo_snapshots.push(Some(snap));
                 }
+                post_eol
             } else {
                 let (line, col) = buf.offset_to_position(target_offset);
                 self.cursor_state.clear_secondary_cursors();
@@ -2901,11 +3851,32 @@ impl EditorView {
                     }
                     self.cursor_undo_snapshots.push(None);
                 }
-            }
+                let (crlf_n, lf_n) = buf.detect_eol_counts();
+                if crlf_n > 0 || lf_n > 0 {
+                    Some(if crlf_n > lf_n {
+                        EndOfLine::Crlf
+                    } else {
+                        EndOfLine::Lf
+                    })
+                } else {
+                    None
+                }
+            };
 
-            let lang = self.detected_language_id();
-            self.folding_model.recompute(&buf, lang.as_deref());
+            let is_large = buf.len() >= self.large_file_byte_threshold
+                || buf.line_count() >= self.large_file_line_threshold;
+            if !is_large {
+                let lang = self.detected_language_id();
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
             drop(buf);
+
+            if let Some(eol) = restored_eol {
+                self.eol = eol;
+                if let Some(doc) = &self.document {
+                    doc.write().eol = eol;
+                }
+            }
 
             let cursor_lines: Vec<usize> = self
                 .cursor_state
@@ -2920,9 +3891,7 @@ impl EditorView {
 
             self.sync_highlighter_on_edit(None);
             self.refresh_merge_conflicts();
-            if let Some(doc) = &self.document {
-                doc.write().mark_edited();
-            }
+            self.sync_document_dirty_state();
             true
         } else {
             false
@@ -2930,7 +3899,7 @@ impl EditorView {
     }
 
     pub fn apply_text_edits(&mut self, edits: &[RangeEdit]) -> bool {
-        if edits.is_empty() {
+        if self.is_read_only || edits.is_empty() {
             return false;
         }
 
@@ -2952,31 +3921,49 @@ impl EditorView {
         offset_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
         let mut fold_shifts: Vec<(usize, isize)> = Vec::new();
+        let mut applied_byte_edits: Vec<(usize, usize, String)> =
+            Vec::with_capacity(offset_edits.len());
+        let mut min_affected_line = usize::MAX;
+        let mut max_affected_line = 0usize;
         self.undo_stack.begin_group();
         {
             let mut buf = self.buffer.write();
             for (start_offset, end_offset, new_text) in offset_edits {
-                let edit_start_line = buf.offset_to_position(start_offset).0;
-                let del_len = end_offset.saturating_sub(start_offset);
-                let deleted_text = if del_len > 0 {
-                    buf.delete(start_offset, del_len)
+                let start = buf.align_crlf_start(start_offset.min(buf.len()));
+                let end = if end_offset > start_offset {
+                    buf.align_crlf_end(end_offset.min(buf.len())).max(start)
                 } else {
-                    String::new()
+                    start
+                };
+                let edit_start_line = buf.offset_to_position(start).0;
+                min_affected_line = min_affected_line.min(edit_start_line);
+                max_affected_line = max_affected_line.max(buf.offset_to_position(end).0);
+                let del_len = end.saturating_sub(start);
+                let (actual_start, deleted_text) = if del_len > 0 {
+                    buf.delete_aligned(start, del_len)
+                } else {
+                    (start, String::new())
                 };
 
-                if !new_text.is_empty() {
-                    buf.insert(start_offset, &new_text);
-                }
+                let actual_start = if !new_text.is_empty() {
+                    buf.insert_aligned(actual_start, &new_text)
+                } else {
+                    actual_start
+                };
 
                 let del_lines = deleted_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let ins_lines = new_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let delta = ins_lines - del_lines;
                 if delta != 0 {
                     fold_shifts.push((edit_start_line, delta));
+                    if delta > 0 {
+                        max_affected_line = max_affected_line.saturating_add(delta as usize);
+                    }
                 }
 
+                applied_byte_edits.push((actual_start, deleted_text.len(), new_text.clone()));
                 self.undo_stack.push_edit(TextEdit::replace(
-                    start_offset,
+                    actual_start,
                     &deleted_text,
                     &new_text,
                 ));
@@ -2993,7 +3980,9 @@ impl EditorView {
             for &(edit_line, delta) in &fold_shifts {
                 self.folding_model.shift_lines_for_edit(edit_line, delta);
             }
-            self.folding_model.recompute(&buf, lang.as_deref());
+            if !self.is_large_file() {
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
             pos
         };
         self.cursor_state.clear_secondary_cursors();
@@ -3002,11 +3991,10 @@ impl EditorView {
         self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts);
         self.folding_model.unfold_containing(new_line);
 
-        self.sync_highlighter_on_edit(None);
-        self.refresh_merge_conflicts();
-        if let Some(doc) = &self.document {
-            doc.write().mark_edited();
-        }
+        let min_line_opt = (min_affected_line != usize::MAX).then_some(min_affected_line);
+        self.sync_highlighter_on_byte_edits(&applied_byte_edits, min_line_opt);
+        self.refresh_merge_conflicts_for_edit(min_line_opt.unwrap_or(0), max_affected_line);
+        self.sync_document_dirty_state();
 
         true
     }
@@ -3196,7 +4184,7 @@ impl EditorView {
     }
 
     fn apply_offset_edits(&mut self, mut offset_edits: Vec<(usize, usize, String)>) -> bool {
-        if offset_edits.is_empty() {
+        if self.is_read_only || offset_edits.is_empty() {
             return false;
         }
         let pre_sels = self.cursor_state.selections.clone();
@@ -3205,35 +4193,51 @@ impl EditorView {
         offset_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
         let mut fold_shifts: Vec<(usize, isize)> = Vec::new();
+        let mut applied_byte_edits: Vec<(usize, usize, String)> =
+            Vec::with_capacity(offset_edits.len());
+        let mut min_affected_line = usize::MAX;
+        let mut max_affected_line = 0usize;
         let mut any_changed = false;
         self.undo_stack.begin_group();
         {
             let mut buf = self.buffer.write();
             for (start_offset, end_offset, new_text) in offset_edits {
-                let start = buf.floor_char_boundary(start_offset.min(buf.len()));
-                let end = buf.floor_char_boundary(end_offset.min(buf.len())).max(start);
+                let start = buf.align_crlf_start(start_offset.min(buf.len()));
+                let end = if end_offset > start_offset {
+                    buf.align_crlf_end(end_offset.min(buf.len())).max(start)
+                } else {
+                    start
+                };
                 let del_len = end.saturating_sub(start);
                 if del_len == 0 && new_text.is_empty() {
                     continue;
                 }
                 any_changed = true;
                 let edit_start_line = buf.offset_to_position(start).0;
-                let deleted_text = if del_len > 0 {
-                    buf.delete(start, del_len)
+                min_affected_line = min_affected_line.min(edit_start_line);
+                max_affected_line = max_affected_line.max(buf.offset_to_position(end).0);
+                let (actual_start, deleted_text) = if del_len > 0 {
+                    buf.delete_aligned(start, del_len)
                 } else {
-                    String::new()
+                    (start, String::new())
                 };
-                if !new_text.is_empty() {
-                    buf.insert(start, &new_text);
-                }
+                let actual_start = if !new_text.is_empty() {
+                    buf.insert_aligned(actual_start, &new_text)
+                } else {
+                    actual_start
+                };
                 let del_lines = deleted_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let ins_lines = new_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let delta = ins_lines - del_lines;
                 if delta != 0 {
                     fold_shifts.push((edit_start_line, delta));
+                    if delta > 0 {
+                        max_affected_line = max_affected_line.saturating_add(delta as usize);
+                    }
                 }
+                applied_byte_edits.push((actual_start, deleted_text.len(), new_text.clone()));
                 self.undo_stack.push_edit(TextEdit::replace(
-                    start,
+                    actual_start,
                     &deleted_text,
                     &new_text,
                 ));
@@ -3253,7 +4257,9 @@ impl EditorView {
             for &(edit_line, delta) in &fold_shifts {
                 self.folding_model.shift_lines_for_edit(edit_line, delta);
             }
-            self.folding_model.recompute(&buf, lang.as_deref());
+            if !self.is_large_file() {
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
             pos
         };
         self.cursor_state.clear_secondary_cursors();
@@ -3263,11 +4269,10 @@ impl EditorView {
         self.folding_model.unfold_containing(new_line);
         self.clamp_scroll_top();
 
-        self.sync_highlighter_on_edit(None);
-        self.refresh_merge_conflicts();
-        if let Some(doc) = &self.document {
-            doc.write().mark_edited();
-        }
+        let min_line_opt = (min_affected_line != usize::MAX).then_some(min_affected_line);
+        self.sync_highlighter_on_byte_edits(&applied_byte_edits, min_line_opt);
+        self.refresh_merge_conflicts_for_edit(min_line_opt.unwrap_or(0), max_affected_line);
+        self.sync_document_dirty_state();
         true
     }
 
@@ -3365,18 +4370,24 @@ impl EditorView {
     pub fn copy(&mut self) -> Option<String> {
         self.cursor_state.normalize_and_merge();
         let has_non_empty = self.cursor_state.selections.iter().any(|s| !s.is_empty());
+        let eol = self.end_of_line().as_str();
         let buf = self.buffer.read();
         if has_non_empty {
-            let mut parts = Vec::new();
-            for sel in &self.cursor_state.selections {
-                if !sel.is_empty() {
-                    let s = sel.start();
-                    let e = sel.end();
-                    let s_off = buf.position_to_offset(s.line, s.column);
-                    let e_off = buf.position_to_offset(e.line, e.column);
-                    let (so, eo) = if s_off <= e_off { (s_off, e_off) } else { (e_off, s_off) };
-                    parts.push(buf.get_range(so, eo));
-                }
+            let mut ordered: Vec<&Selection> = self
+                .cursor_state
+                .selections
+                .iter()
+                .filter(|s| !s.is_empty())
+                .collect();
+            ordered.sort_by_key(|s| s.start());
+            let mut parts = Vec::with_capacity(ordered.len());
+            for sel in ordered {
+                let s = sel.start();
+                let e = sel.end();
+                let s_off = buf.position_to_offset(s.line, s.column);
+                let e_off = buf.position_to_offset(e.line, e.column);
+                let (so, eo) = if s_off <= e_off { (s_off, e_off) } else { (e_off, s_off) };
+                parts.push(buf.get_range(so, eo));
             }
             let joined = parts.join("\n");
             drop(buf);
@@ -3384,23 +4395,43 @@ impl EditorView {
             self.set_clipboard_text(&joined);
             Some(joined)
         } else {
-            // VS Code parity: empty-selection Ctrl+C copies entire current line including trailing newline
-            let line = self.primary_position().line;
-            let (ls, le) = buf.get_line_offsets(line)?;
-            let mut line_text = buf.get_range(ls, le);
-            if !line_text.ends_with('\n') {
-                line_text.push('\n');
+            // VS Code parity: empty-selection Ctrl+C copies every distinct cursor line in document order
+            let mut lines: Vec<usize> = self
+                .cursor_state
+                .selections
+                .iter()
+                .map(|s| s.active.line)
+                .collect();
+            lines.sort_unstable();
+            lines.dedup();
+            let mut copied = String::new();
+            for line in lines {
+                let Some((ls, le)) = buf.get_line_offsets(line) else {
+                    continue;
+                };
+                let line_text = buf.get_range(ls, le);
+                copied.push_str(&line_text);
+                if !line_text.ends_with('\n') {
+                    copied.push_str(eol);
+                }
+            }
+            if copied.is_empty() {
+                return None;
             }
             drop(buf);
-            self.last_copied_line = Some(line_text.clone());
-            self.set_clipboard_text(&line_text);
-            Some(line_text)
+            self.last_copied_line = Some(copied.clone());
+            self.set_clipboard_text(&copied);
+            Some(copied)
         }
     }
 
     pub fn cut(&mut self) -> Option<String> {
+        if self.is_read_only {
+            return self.copy();
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
         self.cursor_state.normalize_and_merge();
         let has_non_empty = self.cursor_state.selections.iter().any(|s| !s.is_empty());
         if has_non_empty {
@@ -3409,53 +4440,24 @@ impl EditorView {
             return copied;
         }
 
-        // Empty-selection Ctrl+X: cut entire current line including newline atomically
-        let pos = self.primary_position();
-        let (copied, del_start, del_end, target_line) = {
-            let buf = self.buffer.read();
-            let (ls, le) = buf.get_line_offsets(pos.line)?;
-            let raw = buf.get_range(ls, le);
-            let mut line_copy = raw.clone();
-            if !line_copy.ends_with('\n') {
-                line_copy.push('\n');
-            }
-            if raw.ends_with('\n') {
-                (line_copy, ls, le, pos.line)
-            } else if pos.line > 0 {
-                let prev_le = ls;
-                let prev_nl = if prev_le >= 2 && buf.get_range(prev_le - 2, prev_le) == "\r\n" {
-                    prev_le - 2
-                } else {
-                    prev_le - 1
-                };
-                (line_copy, prev_nl, le, pos.line - 1)
-            } else {
-                (line_copy, ls, le, 0)
-            }
-        };
-
-        self.last_copied_line = Some(copied.clone());
-        self.set_clipboard_text(&copied);
-        if del_end > del_start {
-            self.apply_offset_edits(vec![(del_start, del_end, String::new())]);
-            let buf = self.buffer.read();
-            let clamped_line = target_line.min(buf.line_count().saturating_sub(1));
-            let line_str = buf.get_line_content(clamped_line).unwrap_or_default();
-            let target_col = clamp_utf16_col(&line_str, pos.column);
-            drop(buf);
-            self.cursor_state
-                .set_primary(Position::new(clamped_line, target_col));
-        }
+        // Multi-cursor empty-selection Ctrl+X: copy all distinct cursor lines and delete them atomically
+        let copied = self.copy()?;
+        let _ = self.delete_lines();
         Some(copied)
     }
 
     pub fn paste(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
         let text = self.clipboard_text();
         if text.is_empty() {
             return false;
         }
+
         let is_line_paste = self.cursor_state.selections.len() == 1
             && self.cursor_state.primary().is_empty()
             && self.last_copied_line.as_deref() == Some(text.as_str());
@@ -3466,14 +4468,16 @@ impl EditorView {
                 let buf = self.buffer.read();
                 buf.get_line_offsets(pos.line).map_or(0, |(s, _)| s)
             };
+            let eol = self.end_of_line().as_str();
             let to_insert = if text.ends_with('\n') {
                 text
             } else {
-                format!("{text}\n")
+                format!("{text}{eol}")
             };
+            let added_lines = to_insert.bytes().filter(|&b| b == b'\n').count();
             if self.apply_offset_edits(vec![(line_start, line_start, to_insert)]) {
                 let buf = self.buffer.read();
-                let new_line = (pos.line + 1).min(buf.line_count().saturating_sub(1));
+                let new_line = (pos.line + added_lines).min(buf.line_count().saturating_sub(1));
                 let line_str = buf.get_line_content(new_line).unwrap_or_default();
                 let col = clamp_utf16_col(&line_str, pos.column);
                 drop(buf);
@@ -3483,7 +4487,78 @@ impl EditorView {
             return false;
         }
 
-        self.insert_text(&text);
+        self.cursor_state.normalize_and_merge();
+        let num_sels = self.cursor_state.selections.len();
+
+        // Multi-cursor line distribution: when pasted line count matches cursor count,
+        // distribute line `i` to the `i`-th cursor in document order (VS Code parity).
+        if num_sels > 1 {
+            let mut raw_lines: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+            if raw_lines.len() == num_sels + 1 && raw_lines.last() == Some(&"") {
+                raw_lines.pop();
+            }
+            if raw_lines.len() == num_sels {
+                let mut order: Vec<usize> = (0..num_sels).collect();
+                order.sort_by_key(|&i| self.cursor_state.selections[i].start());
+                let entries: Vec<(usize, usize, usize, String, bool)> = {
+                    let buf = self.buffer.read();
+                    order
+                        .iter()
+                        .enumerate()
+                        .map(|(line_i, &sel_idx)| {
+                            let sel = &self.cursor_state.selections[sel_idx];
+                            let s = sel.start();
+                            let e = sel.end();
+                            let so = buf.position_to_offset(s.line, s.column);
+                            let eo = buf.position_to_offset(e.line, e.column);
+                            (
+                                sel_idx,
+                                so.min(eo),
+                                so.max(eo),
+                                raw_lines[line_i].to_string(),
+                                true,
+                            )
+                        })
+                        .collect()
+                };
+                return self.apply_cursor_edits(entries);
+            }
+        }
+
+        // Auto-indent on multiline paste when pasting into an indented line.
+        let eol = self.end_of_line().as_str();
+        if self.auto_indent_on_paste && (text.contains('\n') || text.contains('\r')) {
+            let entries: Vec<(usize, usize, usize, String, bool)> = {
+                let buf = self.buffer.read();
+                self.cursor_state
+                    .selections
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, sel)| {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let so = buf.position_to_offset(s.line, s.column);
+                        let eo = buf.position_to_offset(e.line, e.column);
+                        let line_content = buf.get_line_content(s.line).unwrap_or_default();
+                        let byte_col = utf16_col_to_byte_offset(&line_content, s.column)
+                            .min(line_content.len());
+                        let prefix = &line_content[..byte_col];
+                        let adjusted = if !prefix.is_empty()
+                            && prefix.chars().all(|c| c == ' ' || c == '\t')
+                        {
+                            reindent_pasted_multiline(&text, prefix, eol)
+                        } else {
+                            normalize_text_eol(&text, eol)
+                        };
+                        (idx, so.min(eo), so.max(eo), adjusted, true)
+                    })
+                    .collect()
+            };
+            return self.apply_cursor_edits(entries);
+        }
+
+        let normalized = normalize_text_eol(&text, eol);
+        self.insert_text(&normalized);
         true
     }
 
@@ -3631,68 +4706,131 @@ impl EditorView {
     }
 
     fn handle_enter_with_language_config(&mut self) {
+        if self.is_read_only {
+            return;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let eol = self.end_of_line().as_str();
         let Some(cfg) = self.language_config.clone() else {
-            self.insert_text("\n");
+            self.insert_text(eol);
+            self.maybe_trigger_format_on_type('\n');
             return;
         };
-        if self.cursor_state.selections.len() != 1 || !self.cursor_state.primary().is_empty() {
-            self.insert_text("\n");
-            return;
-        }
-        let pos = self.primary_position();
-        let (before, after) = {
-            let buf = self.buffer.read();
-            let line = buf.get_line_content(pos.line).unwrap_or_default();
-            let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
-            if line.is_char_boundary(byte_col) {
-                (line[..byte_col].to_string(), line[byte_col..].to_string())
-            } else {
-                (line, String::new())
-            }
-        };
+
         let indent_unit = self.indent_unit();
-        let (ins_text, back_bytes) = cfg.compute_enter_action(&before, &after, &indent_unit);
-        self.insert_text(&ins_text);
-        if back_bytes > 0 {
-            let cur_pos = self.primary_position();
-            let cur_off = self
-                .buffer
-                .read()
-                .position_to_offset(cur_pos.line, cur_pos.column);
-            let target_off = cur_off.saturating_sub(back_bytes);
-            let new_pos = self.buffer.read().offset_to_position(target_off);
+        let mut back_bytes_by_sel: Vec<usize> = Vec::with_capacity(self.cursor_state.selections.len());
+        let entries: Vec<(usize, usize, usize, String, bool)> = {
+            let buf = self.buffer.read();
             self.cursor_state
-                .set_primary(Position::new(new_pos.0, new_pos.1));
+                .selections
+                .iter()
+                .enumerate()
+                .map(|(idx, sel)| {
+                    let s = sel.start();
+                    let e = sel.end();
+                    let so = buf.position_to_offset(s.line, s.column);
+                    let eo = buf.position_to_offset(e.line, e.column);
+                    let line = buf.get_line_content(s.line).unwrap_or_default();
+                    let b_start = utf16_col_to_byte_offset(&line, s.column).min(line.len());
+                    let b_end = if s.line == e.line {
+                        utf16_col_to_byte_offset(&line, e.column).min(line.len())
+                    } else {
+                        line.len()
+                    };
+                    let before = if line.is_char_boundary(b_start) {
+                        &line[..b_start]
+                    } else {
+                        &line
+                    };
+                    let after = if s.line == e.line && line.is_char_boundary(b_end) {
+                        &line[b_end..]
+                    } else {
+                        ""
+                    };
+                    let (raw_ins, raw_back) = cfg.compute_enter_action(before, after, &indent_unit);
+                    let (ins_text, adj_back) = adapt_enter_action_eol(&raw_ins, raw_back, eol);
+                    back_bytes_by_sel.push(adj_back);
+                    (idx, so.min(eo), so.max(eo), ins_text, true)
+                })
+                .collect()
+        };
+
+        if self.apply_cursor_edits(entries) && back_bytes_by_sel.iter().any(|&b| b > 0) {
+            let buf = self.buffer.read();
+            for (sel, back_bytes) in self
+                .cursor_state
+                .selections
+                .iter_mut()
+                .zip(back_bytes_by_sel)
+            {
+                if back_bytes > 0 {
+                    let cur_off = buf.position_to_offset(sel.active.line, sel.active.column);
+                    let target_off = cur_off.saturating_sub(back_bytes);
+                    let (l, c) = buf.offset_to_position(target_off);
+                    *sel = Selection::cursor(Position::new(l, c));
+                }
+            }
+            drop(buf);
+            self.cursor_state.normalize_and_merge();
         }
+        self.maybe_trigger_format_on_type('\n');
     }
 
     pub fn toggle_line_comment(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        let (start_line, end_line) = self.selected_line_range();
+        self.undo_stack.push_undo_stop();
+        let orig_sels = self.cursor_state.selections.clone();
+        let blocks = self.selected_line_blocks();
+        if blocks.is_empty() {
+            return false;
+        }
         let cfg = self.effective_comment_config();
-        let edits = {
+        let (edits, line_shifts) = {
             let buf = self.buffer.read();
-            comments::compute_toggle_line_comment_edits(&buf, start_line, end_line, &cfg)
+            comments::compute_toggle_line_comment_edits_for_blocks(&buf, &blocks, &cfg)
         };
         if edits.is_empty() {
             return false;
         }
-        let had_selection = !self.cursor_state.primary().is_empty();
-        let saved_start_line = start_line;
-        let saved_end_line = end_line;
+        let single_had_selection =
+            orig_sels.len() == 1 && !orig_sels[0].is_empty();
+        let single_range = self.selected_line_range();
         if self.apply_offset_edits(edits) {
-            if had_selection {
-                let buf = self.buffer.read();
+            let buf = self.buffer.read();
+            if single_had_selection {
+                let (saved_start_line, saved_end_line) = single_range;
                 let end_len = buf
                     .get_line_content(saved_end_line)
                     .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
-                drop(buf);
                 *self.cursor_state.primary_mut() = Selection::new(
                     Position::new(saved_start_line, 0),
                     Position::new(saved_end_line, end_len),
                 );
+            } else {
+                let shift_pos = |p: Position| {
+                    let delta = line_shifts
+                        .iter()
+                        .find(|&&(l, _)| l == p.line)
+                        .map_or(0, |&(_, d)| d);
+                    let new_col = (p.column as isize + delta).max(0) as usize;
+                    let content = buf.get_line_content(p.line).unwrap_or_default();
+                    Position::new(p.line, clamp_utf16_col(&content, new_col))
+                };
+                self.cursor_state.selections = orig_sels
+                    .iter()
+                    .map(|sel| Selection::new(shift_pos(sel.anchor), shift_pos(sel.active)))
+                    .collect();
             }
+            drop(buf);
+            self.cursor_state.normalize_and_merge();
             true
         } else {
             false
@@ -3700,139 +4838,260 @@ impl EditorView {
     }
 
     pub fn toggle_block_comment(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         let cfg = self.effective_comment_config();
         let Some((open, close)) = cfg.block_comment else {
             return self.toggle_line_comment();
         };
-        let primary = self.cursor_state.primary().clone();
-        let (s_off, e_off) = {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        let targets: Vec<(usize, usize, String, bool)> = {
             let buf = self.buffer.read();
-            if primary.is_empty() {
-                let (ls, le) = buf.get_line_offsets(primary.active.line).unwrap_or((0, 0));
-                let content_len = buf
-                    .get_line_content(primary.active.line)
-                    .map_or(0, |s| s.len());
-                (ls, (ls + content_len).min(le))
-            } else {
-                let s = primary.start();
-                let e = primary.end();
-                let so = buf.position_to_offset(s.line, s.column);
-                let eo = buf.position_to_offset(e.line, e.column);
-                if so <= eo { (so, eo) } else { (eo, so) }
+            let mut raw: Vec<(usize, usize, bool)> = self
+                .cursor_state
+                .selections
+                .iter()
+                .map(|sel| {
+                    if sel.is_empty() {
+                        let (ls, le) = buf.get_line_offsets(sel.active.line).unwrap_or((0, 0));
+                        let content_len = buf
+                            .get_line_content(sel.active.line)
+                            .map_or(0, |s| s.len());
+                        (ls, (ls + content_len).min(le), false)
+                    } else {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let so = buf.position_to_offset(s.line, s.column);
+                        let eo = buf.position_to_offset(e.line, e.column);
+                        (so.min(eo), so.max(eo), true)
+                    }
+                })
+                .collect();
+            raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut disjoint: Vec<(usize, usize, bool)> = Vec::with_capacity(raw.len());
+            for (so, eo, had_sel) in raw {
+                if let Some(prev) = disjoint.last() {
+                    if (prev.0 == so && prev.1 == eo) || so < prev.1 {
+                        continue;
+                    }
+                }
+                disjoint.push((so, eo, had_sel));
             }
+            disjoint
+                .into_iter()
+                .map(|(so, eo, had_sel)| {
+                    let selected = buf.get_range(so, eo);
+                    let trimmed = selected.trim();
+                    let replacement = if trimmed.starts_with(open.as_str())
+                        && trimmed.ends_with(close.as_str())
+                        && trimmed.len() >= open.len() + close.len()
+                    {
+                        let inner = &trimmed[open.len()..trimmed.len() - close.len()];
+                        inner.trim().to_string()
+                    } else {
+                        format!("{open} {selected} {close}")
+                    };
+                    (so, eo, replacement, had_sel)
+                })
+                .collect()
         };
-        let selected = self.buffer.read().get_range(s_off, e_off);
-        let trimmed = selected.trim();
-        let replacement = if trimmed.starts_with(open.as_str())
-            && trimmed.ends_with(close.as_str())
-            && trimmed.len() >= open.len() + close.len()
-        {
-            let inner = &trimmed[open.len()..trimmed.len() - close.len()];
-            inner.trim().to_string()
-        } else {
-            format!("{open} {selected} {close}")
+        if targets.is_empty() {
+            return false;
+        }
+
+        let mut shift: isize = 0;
+        let mut post_spans: Vec<(usize, usize, bool)> = Vec::with_capacity(targets.len());
+        let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(targets.len());
+        for (so, eo, rep, had_sel) in targets {
+            let new_s = (so as isize + shift).max(0) as usize;
+            let new_e = new_s + rep.len();
+            post_spans.push((new_s, new_e, had_sel));
+            shift += rep.len() as isize - (eo - so) as isize;
+            edits.push((so, eo, rep));
+        }
+        if !self.apply_offset_edits(edits) {
+            return false;
+        }
+        let new_sels: Vec<Selection> = {
+            let buf = self.buffer.read();
+            post_spans
+                .into_iter()
+                .map(|(s, e, had_sel)| {
+                    let (sl, sc) = buf.offset_to_position(s.min(buf.len()));
+                    let (el, ec) = buf.offset_to_position(e.min(buf.len()));
+                    if had_sel {
+                        Selection::new(Position::new(sl, sc), Position::new(el, ec))
+                    } else {
+                        Selection::cursor(Position::new(el, ec))
+                    }
+                })
+                .collect()
         };
-        self.apply_offset_edits(vec![(s_off, e_off, replacement)])
+        self.cursor_state.selections = new_sels;
+        self.cursor_state.normalize_and_merge();
+        true
     }
 
     pub fn move_lines_up(&mut self) -> bool {
-        self.preferred_visual_col = None;
-        self.auto_closed_offsets.clear();
-        let primary = self.cursor_state.primary().clone();
-        let (start_line, end_line) = self.selected_line_range();
-        if start_line == 0 {
+        if self.is_read_only {
             return false;
         }
-        let (replace_start, replace_end, replacement) = {
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        let orig_sels = self.cursor_state.selections.clone();
+        let blocks = self.selected_line_blocks();
+        if blocks.is_empty() {
+            return false;
+        }
+
+        let (edits, moved_blocks) = {
             let buf = self.buffer.read();
             let line_count = buf.line_count();
-            if end_line >= line_count {
-                return false;
-            }
-            let Some((rs, prev_end)) = buf.get_line_offsets(start_line - 1) else {
-                return false;
-            };
-            let prev_raw = buf.get_range(rs, prev_end);
-            let eol = if prev_raw.ends_with("\r\n") { "\r\n" } else { "\n" };
-            let prev_content = buf.get_line_content(start_line - 1).unwrap_or_default();
-            let (_, end_raw_off) = buf.get_line_offsets(end_line).unwrap_or((rs, buf.len()));
-            let end_raw = buf.get_range(rs, end_raw_off);
-            let tail_eol_len = if end_line + 1 < line_count {
-                if end_raw.ends_with("\r\n") {
-                    2
-                } else if end_raw.ends_with('\n') {
-                    1
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            let mut moved: Vec<(usize, usize)> = Vec::new();
+            let mut prev_occupied_end: Option<usize> = None;
+
+            for &(start_line, end_line) in &blocks {
+                if start_line == 0 || end_line >= line_count {
+                    prev_occupied_end = Some(end_line);
+                    continue;
+                }
+                if prev_occupied_end.is_some_and(|pe| start_line - 1 <= pe) {
+                    prev_occupied_end = Some(end_line);
+                    continue;
+                }
+                let Some((rs, prev_end)) = buf.get_line_offsets(start_line - 1) else {
+                    continue;
+                };
+                let prev_raw = buf.get_range(rs, prev_end);
+                let eol = if prev_raw.ends_with("\r\n") { "\r\n" } else { "\n" };
+                let prev_content = buf.get_line_content(start_line - 1).unwrap_or_default();
+                let (_, end_raw_off) = buf.get_line_offsets(end_line).unwrap_or((rs, buf.len()));
+                let end_raw = buf.get_range(rs, end_raw_off);
+                let tail_eol_len = if end_line + 1 < line_count {
+                    if end_raw.ends_with("\r\n") {
+                        2
+                    } else if end_raw.ends_with('\n') {
+                        1
+                    } else {
+                        0
+                    }
                 } else {
                     0
-                }
-            } else {
-                0
-            };
-            let re = end_raw_off - tail_eol_len;
-            let mut moved_parts: Vec<String> = (start_line..=end_line)
-                .map(|l| buf.get_line_content(l).unwrap_or_default())
-                .collect();
-            moved_parts.push(prev_content);
-            (rs, re, moved_parts.join(eol))
+                };
+                let re = end_raw_off - tail_eol_len;
+                let mut moved_parts: Vec<String> = (start_line..=end_line)
+                    .map(|l| buf.get_line_content(l).unwrap_or_default())
+                    .collect();
+                moved_parts.push(prev_content);
+                edits.push((rs, re, moved_parts.join(eol)));
+                moved.push((start_line, end_line));
+                prev_occupied_end = Some(end_line);
+            }
+            (edits, moved)
         };
 
-        if self.apply_offset_edits(vec![(replace_start, replace_end, replacement)]) {
-            let new_anchor = Position::new(primary.anchor.line.saturating_sub(1), primary.anchor.column);
-            let new_active = Position::new(primary.active.line.saturating_sub(1), primary.active.column);
-            *self.cursor_state.primary_mut() = Selection::new(new_anchor, new_active);
-            true
-        } else {
-            false
+        if edits.is_empty() || !self.apply_offset_edits(edits) {
+            return false;
         }
+        let shift_pos = |p: Position| {
+            if moved_blocks.iter().any(|&(s, e)| p.line >= s && p.line <= e) {
+                Position::new(p.line.saturating_sub(1), p.column)
+            } else {
+                p
+            }
+        };
+        self.cursor_state.selections = orig_sels
+            .iter()
+            .map(|sel| Selection::new(shift_pos(sel.anchor), shift_pos(sel.active)))
+            .collect();
+        self.cursor_state.normalize_and_merge();
+        true
     }
 
     pub fn move_lines_down(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        let primary = self.cursor_state.primary().clone();
-        let (start_line, end_line) = self.selected_line_range();
-        let (replace_start, replace_end, replacement) = {
+        self.undo_stack.push_undo_stop();
+        let orig_sels = self.cursor_state.selections.clone();
+        let blocks = self.selected_line_blocks();
+        if blocks.is_empty() {
+            return false;
+        }
+
+        let (edits, moved_blocks) = {
             let buf = self.buffer.read();
             let line_count = buf.line_count();
-            if end_line + 1 >= line_count {
-                return false;
-            }
-            let Some((rs, first_end)) = buf.get_line_offsets(start_line) else {
-                return false;
-            };
-            let first_raw = buf.get_range(rs, first_end);
-            let eol = if first_raw.ends_with("\r\n") { "\r\n" } else { "\n" };
-            let next_line = end_line + 1;
-            let next_content = buf.get_line_content(next_line).unwrap_or_default();
-            let (_, next_end_off) = buf.get_line_offsets(next_line).unwrap_or((rs, buf.len()));
-            let next_raw = buf.get_range(rs, next_end_off);
-            let tail_eol_len = if next_line + 1 < line_count {
-                if next_raw.ends_with("\r\n") {
-                    2
-                } else if next_raw.ends_with('\n') {
-                    1
+            let mut edits: Vec<(usize, usize, String)> = Vec::new();
+            let mut moved: Vec<(usize, usize)> = Vec::new();
+            let mut next_occupied_start: Option<usize> = None;
+
+            for &(start_line, end_line) in blocks.iter().rev() {
+                if end_line + 1 >= line_count {
+                    next_occupied_start = Some(start_line);
+                    continue;
+                }
+                if next_occupied_start.is_some_and(|ns| end_line + 1 >= ns) {
+                    next_occupied_start = Some(start_line);
+                    continue;
+                }
+                let Some((rs, first_end)) = buf.get_line_offsets(start_line) else {
+                    continue;
+                };
+                let first_raw = buf.get_range(rs, first_end);
+                let eol = if first_raw.ends_with("\r\n") { "\r\n" } else { "\n" };
+                let next_line = end_line + 1;
+                let next_content = buf.get_line_content(next_line).unwrap_or_default();
+                let (_, next_end_off) = buf.get_line_offsets(next_line).unwrap_or((rs, buf.len()));
+                let next_raw = buf.get_range(rs, next_end_off);
+                let tail_eol_len = if next_line + 1 < line_count {
+                    if next_raw.ends_with("\r\n") {
+                        2
+                    } else if next_raw.ends_with('\n') {
+                        1
+                    } else {
+                        0
+                    }
                 } else {
                     0
+                };
+                let re = next_end_off - tail_eol_len;
+                let mut moved_parts = vec![next_content];
+                for l in start_line..=end_line {
+                    moved_parts.push(buf.get_line_content(l).unwrap_or_default());
                 }
-            } else {
-                0
-            };
-            let re = next_end_off - tail_eol_len;
-            let mut moved_parts = vec![next_content];
-            for l in start_line..=end_line {
-                moved_parts.push(buf.get_line_content(l).unwrap_or_default());
+                edits.push((rs, re, moved_parts.join(eol)));
+                moved.push((start_line, end_line));
+                next_occupied_start = Some(start_line);
             }
-            (rs, re, moved_parts.join(eol))
+            (edits, moved)
         };
 
-        if self.apply_offset_edits(vec![(replace_start, replace_end, replacement)]) {
-            let new_anchor = Position::new(primary.anchor.line + 1, primary.anchor.column);
-            let new_active = Position::new(primary.active.line + 1, primary.active.column);
-            *self.cursor_state.primary_mut() = Selection::new(new_anchor, new_active);
-            true
-        } else {
-            false
+        if edits.is_empty() || !self.apply_offset_edits(edits) {
+            return false;
         }
+        let shift_pos = |p: Position| {
+            if moved_blocks.iter().any(|&(s, e)| p.line >= s && p.line <= e) {
+                Position::new(p.line + 1, p.column)
+            } else {
+                p
+            }
+        };
+        self.cursor_state.selections = orig_sels
+            .iter()
+            .map(|sel| Selection::new(shift_pos(sel.anchor), shift_pos(sel.active)))
+            .collect();
+        self.cursor_state.normalize_and_merge();
+        true
     }
 
     pub fn duplicate_lines_up(&mut self) -> bool {
@@ -3844,83 +5103,140 @@ impl EditorView {
     }
 
     fn duplicate_lines_impl(&mut self, move_cursor_down: bool) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        let primary = self.cursor_state.primary().clone();
-        let (start_line, end_line) = self.selected_line_range();
-        let (replace_start, replace_end, replacement) = {
+        self.undo_stack.push_undo_stop();
+        let orig_sels = self.cursor_state.selections.clone();
+        let blocks = self.selected_line_blocks();
+        if blocks.is_empty() {
+            return false;
+        }
+        let default_eol = self.end_of_line().as_str();
+        let edits: Vec<(usize, usize, String)> = {
             let buf = self.buffer.read();
             let line_count = buf.line_count();
-            if end_line >= line_count {
-                return false;
-            }
-            let Some((rs, first_end)) = buf.get_line_offsets(start_line) else {
-                return false;
-            };
-            let first_raw = buf.get_range(rs, first_end);
-            let eol = if first_raw.ends_with("\r\n") { "\r\n" } else { "\n" };
-            let (_, end_raw_off) = buf.get_line_offsets(end_line).unwrap_or((rs, buf.len()));
-            let end_raw = buf.get_range(rs, end_raw_off);
-            let tail_eol_len = if end_line + 1 < line_count {
-                if end_raw.ends_with("\r\n") {
-                    2
-                } else if end_raw.ends_with('\n') {
-                    1
+            let mut out = Vec::with_capacity(blocks.len());
+            for &(start_line, end_line) in &blocks {
+                if end_line >= line_count {
+                    continue;
+                }
+                let Some((rs, first_end)) = buf.get_line_offsets(start_line) else {
+                    continue;
+                };
+                let first_raw = buf.get_range(rs, first_end);
+                let eol = if first_raw.ends_with("\r\n") {
+                    "\r\n"
+                } else if first_raw.ends_with('\n') {
+                    "\n"
+                } else {
+                    default_eol
+                };
+                let (_, end_raw_off) = buf.get_line_offsets(end_line).unwrap_or((rs, buf.len()));
+                let end_raw = buf.get_range(rs, end_raw_off);
+                let tail_eol_len = if end_line + 1 < line_count {
+                    if end_raw.ends_with("\r\n") {
+                        2
+                    } else if end_raw.ends_with('\n') {
+                        1
+                    } else {
+                        0
+                    }
                 } else {
                     0
-                }
-            } else {
-                0
-            };
-            let re = end_raw_off - tail_eol_len;
-            let block: Vec<String> = (start_line..=end_line)
-                .map(|l| buf.get_line_content(l).unwrap_or_default())
-                .collect();
-            let joined = block.join(eol);
-            (rs, re, format!("{joined}{eol}{joined}"))
+                };
+                let re = end_raw_off - tail_eol_len;
+                let block: Vec<String> = (start_line..=end_line)
+                    .map(|l| buf.get_line_content(l).unwrap_or_default())
+                    .collect();
+                let joined = block.join(eol);
+                out.push((rs, re, format!("{joined}{eol}{joined}")));
+            }
+            out
         };
 
-        let line_delta = end_line - start_line + 1;
-        if self.apply_offset_edits(vec![(replace_start, replace_end, replacement)]) {
-            let shift = if move_cursor_down { line_delta } else { 0 };
-            *self.cursor_state.primary_mut() = Selection::new(
-                Position::new(primary.anchor.line + shift, primary.anchor.column),
-                Position::new(primary.active.line + shift, primary.active.column),
-            );
-            true
-        } else {
-            false
+        if edits.is_empty() || !self.apply_offset_edits(edits) {
+            return false;
         }
+        let shift_pos = |p: Position| {
+            let mut added_above = 0usize;
+            for &(s, e) in &blocks {
+                let block_len = e - s + 1;
+                if e < p.line {
+                    added_above += block_len;
+                } else if s <= p.line && p.line <= e {
+                    if move_cursor_down {
+                        added_above += block_len;
+                    }
+                    break;
+                }
+            }
+            Position::new(p.line + added_above, p.column)
+        };
+        self.cursor_state.selections = orig_sels
+            .iter()
+            .map(|sel| Selection::new(shift_pos(sel.anchor), shift_pos(sel.active)))
+            .collect();
+        self.cursor_state.normalize_and_merge();
+        true
     }
 
     pub fn indent_selection(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        let primary = self.cursor_state.primary().clone();
-        let is_multiline = primary.start().line != primary.end().line;
-        if !is_multiline {
+        self.undo_stack.push_undo_stop();
+        let any_multiline = self
+            .cursor_state
+            .selections
+            .iter()
+            .any(|s| s.start().line != s.end().line);
+        if !any_multiline {
             let unit = self.indent_unit();
             self.insert_text(&unit);
             return true;
         }
-        let (start_line, end_line) = self.selected_line_range();
+        let orig_sels = self.cursor_state.selections.clone();
+        let blocks = self.selected_line_blocks();
         let unit = self.indent_unit();
         let unit_utf16_len: usize = unit.chars().map(|c| c.len_utf16()).sum();
+        let mut indented_lines: BTreeSet<usize> = BTreeSet::new();
         let edits: Vec<(usize, usize, String)> = {
             let buf = self.buffer.read();
-            (start_line..=end_line)
-                .filter_map(|l| buf.get_line_offsets(l).map(|(ls, _)| (ls, ls, unit.clone())))
-                .collect()
+            let mut out = Vec::new();
+            for &(start_line, end_line) in &blocks {
+                for l in start_line..=end_line {
+                    if let Some((ls, _)) = buf.get_line_offsets(l) {
+                        indented_lines.insert(l);
+                        out.push((ls, ls, unit.clone()));
+                    }
+                }
+            }
+            out
         };
         if self.apply_offset_edits(edits) {
-            let adj = |p: Position| {
-                if p.line >= start_line && p.line <= end_line && (p.column > 0 || p.line == start_line) {
+            let adj = |p: Position, is_block_start: bool| {
+                if indented_lines.contains(&p.line) && (p.column > 0 || is_block_start) {
                     Position::new(p.line, p.column + unit_utf16_len)
                 } else {
                     p
                 }
             };
-            *self.cursor_state.primary_mut() = Selection::new(adj(primary.anchor), adj(primary.active));
+            self.cursor_state.selections = orig_sels
+                .iter()
+                .map(|sel| {
+                    let s_line = sel.start().line;
+                    Selection::new(
+                        adj(sel.anchor, sel.anchor.line == s_line),
+                        adj(sel.active, sel.active.line == s_line),
+                    )
+                })
+                .collect();
+            self.cursor_state.normalize_and_merge();
             true
         } else {
             false
@@ -3928,31 +5244,37 @@ impl EditorView {
     }
 
     pub fn outdent_selection(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
-        let primary = self.cursor_state.primary().clone();
-        let (start_line, end_line) = self.selected_line_range();
+        self.undo_stack.push_undo_stop();
+        let orig_sels = self.cursor_state.selections.clone();
+        let blocks = self.selected_line_blocks();
         let mut edits = Vec::new();
         let mut removed_per_line: Vec<(usize, usize)> = Vec::new();
         {
             let buf = self.buffer.read();
-            for l in start_line..=end_line {
-                let Some((ls, _)) = buf.get_line_offsets(l) else {
-                    continue;
-                };
-                let content = buf.get_line_content(l).unwrap_or_default();
-                let remove_bytes = if content.starts_with('\t') {
-                    1
-                } else {
-                    content
-                        .bytes()
-                        .take(self.tab_size.max(1))
-                        .take_while(|&b| b == b' ')
-                        .count()
-                };
-                if remove_bytes > 0 {
-                    edits.push((ls, ls + remove_bytes, String::new()));
-                    removed_per_line.push((l, remove_bytes));
+            for &(start_line, end_line) in &blocks {
+                for l in start_line..=end_line {
+                    let Some((ls, _)) = buf.get_line_offsets(l) else {
+                        continue;
+                    };
+                    let content = buf.get_line_content(l).unwrap_or_default();
+                    let remove_bytes = if content.starts_with('\t') {
+                        1
+                    } else {
+                        content
+                            .bytes()
+                            .take(self.tab_size.max(1))
+                            .take_while(|&b| b == b' ')
+                            .count()
+                    };
+                    if remove_bytes > 0 {
+                        edits.push((ls, ls + remove_bytes, String::new()));
+                        removed_per_line.push((l, remove_bytes));
+                    }
                 }
             }
         }
@@ -3967,135 +5289,291 @@ impl EditorView {
                     .map_or(0, |&(_, r)| r);
                 Position::new(p.line, p.column.saturating_sub(removed))
             };
-            *self.cursor_state.primary_mut() = Selection::new(adj(primary.anchor), adj(primary.active));
+            self.cursor_state.selections = orig_sels
+                .iter()
+                .map(|sel| Selection::new(adj(sel.anchor), adj(sel.active)))
+                .collect();
+            self.cursor_state.normalize_and_merge();
             true
         } else {
             false
         }
     }
 
-    // --- Bracket Auto-Close, Overtype & Matching Highlight ---
+    // --- Bracket Auto-Close, Overtype, Outdent on `}`, & Matching Highlight ---
 
     fn handle_char_input_with_brackets(&mut self, s: &str) {
-        if !self.auto_closing_brackets || s.chars().count() != 1 {
+        if self.is_read_only {
+            return;
+        }
+        if s.chars().count() != 1 {
             self.insert_text(s);
             return;
         }
         let ch = s.chars().next().unwrap();
 
-        // Overtype: if cursor is empty & right before an auto-closed closing char, skip over it
-        if matches!(ch, ')' | ']' | '}' | '"' | '\'')
-            && self.cursor_state.selections.len() == 1
-            && self.cursor_state.primary().is_empty()
-        {
-            let pos = self.primary_position();
-            let off = {
+        // 1. Outdent on `}` when cursor(s) sit on a whitespace-only prefix line with indentation.
+        if ch == '}' && self.cursor_state.selections.iter().all(|sel| sel.is_empty()) {
+            let outdent_entries: Vec<(usize, usize, usize, String, bool)> = {
                 let buf = self.buffer.read();
-                buf.position_to_offset(pos.line, pos.column)
+                let mut out = Vec::new();
+                let mut any_outdented = false;
+                for (idx, sel) in self.cursor_state.selections.iter().enumerate() {
+                    let line = buf.get_line_content(sel.active.line).unwrap_or_default();
+                    let byte_col =
+                        utf16_col_to_byte_offset(&line, sel.active.column).min(line.len());
+                    let prefix = &line[..byte_col];
+                    let off = buf.position_to_offset(sel.active.line, sel.active.column);
+                    let next_is_brace = self.auto_closing_brackets && buf.get_byte(off) == Some(b'}');
+                    if !next_is_brace
+                        && !prefix.is_empty()
+                        && prefix.chars().all(|c| c == ' ' || c == '\t')
+                    {
+                        let remove = if prefix.ends_with('\t') {
+                            1
+                        } else {
+                            let trailing_spaces =
+                                prefix.bytes().rev().take_while(|&b| b == b' ').count();
+                            trailing_spaces.min(self.tab_size.max(1))
+                        };
+                        if remove > 0 {
+                            any_outdented = true;
+                            out.push((idx, off - remove, off, "}".to_string(), true));
+                            continue;
+                        }
+                    }
+                    out.push((idx, off, off, "}".to_string(), true));
+                }
+                if any_outdented {
+                    out
+                } else {
+                    Vec::new()
+                }
             };
-            let next_byte = self.buffer.read().get_byte(off);
-            let is_auto_closed = self.auto_closed_offsets.contains(&off);
-            let should_overtype = next_byte == Some(ch as u8)
-                && (is_auto_closed || matches!(ch, ')' | ']' | '}'));
-            if should_overtype {
-                self.auto_closed_offsets.remove(&off);
-                let next_pos = {
-                    let buf = self.buffer.read();
-                    buf.offset_to_position(off + 1)
-                };
-                self.cursor_state
-                    .set_primary(Position::new(next_pos.0, next_pos.1));
+            if !outdent_entries.is_empty() {
+                self.undo_stack.push_undo_stop();
+                self.apply_cursor_edits(outdent_entries);
+                self.maybe_trigger_format_on_type(ch);
                 return;
             }
         }
 
-        // Surrounding pair wrap when a non-empty single selection exists under a language configuration
-        if self.cursor_state.selections.len() == 1 && !self.cursor_state.primary().is_empty() {
+        // 2. Multi-cursor closing-bracket overtype: skip over auto-closed closer if every cursor sits before it.
+        if self.auto_closing_brackets
+            && matches!(ch, ')' | ']' | '}' | '"' | '\'')
+            && self.cursor_state.selections.iter().all(|sel| sel.is_empty())
+        {
+            let can_overtype_all = {
+                let buf = self.buffer.read();
+                self.cursor_state.selections.iter().all(|sel| {
+                    let off = buf.position_to_offset(sel.active.line, sel.active.column);
+                    let next_byte = buf.get_byte(off);
+                    let is_auto_closed = self.auto_closed_offsets.contains(&off);
+                    next_byte == Some(ch as u8)
+                        && (is_auto_closed || matches!(ch, ')' | ']' | '}'))
+                })
+            };
+            if can_overtype_all {
+                let next_sels: Vec<Selection> = {
+                    let buf = self.buffer.read();
+                    self.cursor_state
+                        .selections
+                        .iter()
+                        .map(|sel| {
+                            let off = buf.position_to_offset(sel.active.line, sel.active.column);
+                            self.auto_closed_offsets.remove(&off);
+                            let (l, c) = buf.offset_to_position(off + 1);
+                            Selection::cursor(Position::new(l, c))
+                        })
+                        .collect()
+                };
+                self.cursor_state.selections = next_sels;
+                self.cursor_state.normalize_and_merge();
+                self.maybe_trigger_format_on_type(ch);
+                return;
+            }
+        }
+
+        // 3. Multi-cursor surrounding pair wrap when selections are non-empty under a language configuration.
+        if self.auto_closing_brackets
+            && self.cursor_state.selections.iter().any(|sel| !sel.is_empty())
+        {
             if let Some(close_str) = self
                 .language_config
                 .as_ref()
                 .and_then(|c| c.matching_surrounding_pair(ch))
                 .map(ToString::to_string)
             {
-                let primary = self.cursor_state.primary().clone();
-                let s_pos = primary.start();
-                let e_pos = primary.end();
-                let (s_off, e_off, wrapped) = {
+                let open_len = ch.len_utf8();
+                let mut raw: Vec<(usize, usize, usize, String)> = {
                     let buf = self.buffer.read();
-                    let s_off = buf.position_to_offset(s_pos.line, s_pos.column);
-                    let e_off = buf.position_to_offset(e_pos.line, e_pos.column);
-                    let inner = buf.get_range(s_off, e_off);
-                    (s_off, e_off, format!("{}{}{}", ch, inner, close_str))
+                    self.cursor_state
+                        .selections
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, sel)| {
+                            let sp = sel.start();
+                            let ep = sel.end();
+                            let so = buf.position_to_offset(sp.line, sp.column);
+                            let eo = buf.position_to_offset(ep.line, ep.column);
+                            let (a, b) = (so.min(eo), so.max(eo));
+                            let inner = buf.get_range(a, b);
+                            let wrapped = if b > a {
+                                format!("{ch}{inner}{close_str}")
+                            } else {
+                                format!("{ch}{close_str}")
+                            };
+                            (idx, a, b, wrapped)
+                        })
+                        .collect()
                 };
-                if self.apply_offset_edits(vec![(s_off, e_off, wrapped)]) {
-                    let buf = self.buffer.read();
-                    let inner_start = buf.offset_to_position(s_off + ch.len_utf8());
-                    let inner_end = buf.offset_to_position(e_off + ch.len_utf8());
-                    *self.cursor_state.primary_mut() = Selection::new(
-                        Position::new(inner_start.0, inner_start.1),
-                        Position::new(inner_end.0, inner_end.1),
-                    );
+                raw.sort_by_key(|t| t.1);
+                let mut shift: isize = 0;
+                let mut inner_spans: Vec<(usize, usize, usize)> = Vec::with_capacity(raw.len());
+                let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(raw.len());
+                for (idx, a, b, wrapped) in raw {
+                    let new_inner_start = (a as isize + shift) as usize + open_len;
+                    let new_inner_end = new_inner_start + (b - a);
+                    inner_spans.push((idx, new_inner_start, new_inner_end));
+                    shift += wrapped.len() as isize - (b - a) as isize;
+                    edits.push((a, b, wrapped));
+                }
+                if self.apply_offset_edits(edits) {
+                    inner_spans.sort_by_key(|t| t.0);
+                    let new_sels: Vec<Selection> = {
+                        let buf = self.buffer.read();
+                        inner_spans
+                            .into_iter()
+                            .map(|(_, s, e)| {
+                                let (sl, sc) = buf.offset_to_position(s.min(buf.len()));
+                                let (el, ec) = buf.offset_to_position(e.min(buf.len()));
+                                Selection::new(Position::new(sl, sc), Position::new(el, ec))
+                            })
+                            .collect()
+                    };
+                    self.cursor_state.selections = new_sels;
+                    self.cursor_state.normalize_and_merge();
+                    self.maybe_trigger_format_on_type(ch);
                     return;
                 }
             }
         }
 
-        // Auto-close pairs
-        let custom_close = self
-            .language_config
-            .as_ref()
-            .and_then(|c| c.matching_auto_closing_pair(ch))
-            .and_then(|cl| (cl.chars().count() == 1).then(|| cl.chars().next().unwrap()));
-        let pair_close = custom_close.or(match ch {
-            '(' => Some(')'),
-            '[' => Some(']'),
-            '{' => Some('}'),
-            '"' => Some('"'),
-            '\'' => Some('\''),
-            _ => None,
-        });
-
-        if let Some(close_ch) = pair_close {
-            if self.cursor_state.selections.len() == 1 && self.cursor_state.primary().is_empty() {
-                let pos = self.primary_position();
-                let off = {
-                    let buf = self.buffer.read();
-                    buf.position_to_offset(pos.line, pos.column)
-                };
+        // 4. Multi-cursor auto-close pairs for empty cursors.
+        if self.auto_closing_brackets
+            && self.cursor_state.selections.iter().all(|sel| sel.is_empty())
+        {
+            let custom_close = self
+                .language_config
+                .as_ref()
+                .and_then(|c| c.matching_auto_closing_pair(ch))
+                .and_then(|cl| {
+                    let mut chars = cl.chars();
+                    let first = chars.next()?;
+                    chars.next().is_none().then_some(first)
+                });
+            let pair_close = custom_close.or(match ch {
+                '(' => Some(')'),
+                '[' => Some(']'),
+                '{' => Some('}'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                _ => None,
+            });
+            if let Some(close_ch) = pair_close {
+                let open_len = ch.len_utf8();
+                let close_len = close_ch.len_utf8();
                 let pair_str = format!("{ch}{close_ch}");
-                // Shift tracked auto-closed offsets after `off` by +2 and insert new closer at `off + 1`
-                let shifted: BTreeSet<usize> = self
-                    .auto_closed_offsets
-                    .iter()
-                    .map(|&o| if o >= off { o + 2 } else { o })
-                    .collect();
-                self.insert_text(&pair_str);
-                self.auto_closed_offsets = shifted;
-                self.auto_closed_offsets.insert(off + 1);
-                let inside_pos = {
+                let mut cursor_offs: Vec<(usize, usize)> = {
                     let buf = self.buffer.read();
-                    buf.offset_to_position(off + 1)
+                    self.cursor_state
+                        .selections
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, sel)| (idx, buf.position_to_offset(sel.active.line, sel.active.column)))
+                        .collect()
                 };
-                self.cursor_state
-                    .set_primary(Position::new(inside_pos.0, inside_pos.1));
-                return;
+                cursor_offs.sort_by_key(|&(_, o)| o);
+                let old_auto = self.auto_closed_offsets.clone();
+                let entries: Vec<(usize, usize, usize, String, bool)> = cursor_offs
+                    .iter()
+                    .map(|&(idx, off)| (idx, off, off, pair_str.clone(), true))
+                    .collect();
+                if self.apply_cursor_edits(entries) {
+                    // Position every cursor between its opener & closer, and track auto-closed offsets.
+                    let mut new_auto = BTreeSet::new();
+                    for &old_o in &old_auto {
+                        let before_cnt = cursor_offs.iter().filter(|&&(_, o)| o <= old_o).count();
+                        new_auto.insert(old_o + before_cnt * pair_str.len());
+                    }
+                    let new_sels: Vec<Selection> = {
+                        let buf = self.buffer.read();
+                        let mut by_idx: Vec<(usize, Selection)> = Vec::with_capacity(cursor_offs.len());
+                        for (rank, &(idx, off)) in cursor_offs.iter().enumerate() {
+                            let closer_off = off + rank * pair_str.len() + open_len;
+                            new_auto.insert(closer_off);
+                            let (l, c) = buf.offset_to_position(closer_off.min(buf.len()));
+                            by_idx.push((idx, Selection::cursor(Position::new(l, c))));
+                        }
+                        by_idx.sort_by_key(|(idx, _)| *idx);
+                        by_idx.into_iter().map(|(_, s)| s).collect()
+                    };
+                    let _ = close_len;
+                    self.auto_closed_offsets = new_auto;
+                    self.cursor_state.selections = new_sels;
+                    self.cursor_state.normalize_and_merge();
+                    self.maybe_trigger_format_on_type(ch);
+                    return;
+                }
             }
         }
 
-        // Regular single-char insertion: preserve & shift any active auto_closed_offsets
-        if self.cursor_state.selections.len() == 1 && self.cursor_state.primary().is_empty() {
+        // 5. Regular single-char insertion (with Overtype mode & typing undo coalescing).
+        let is_single_empty =
+            self.cursor_state.selections.len() == 1 && self.cursor_state.primary().is_empty();
+        if is_single_empty {
             let pos = self.primary_position();
-            let off = self.buffer.read().position_to_offset(pos.line, pos.column);
-            let delta = s.len();
+            let (off, replace_end) = {
+                let buf = self.buffer.read();
+                let o = buf.position_to_offset(pos.line, pos.column);
+                let end = if self.overtype_mode && o < buf.len() {
+                    let b = buf.get_byte(o);
+                    if matches!(b, Some(b'\n' | b'\r')) {
+                        o
+                    } else {
+                        buf.next_grapheme_boundary(o)
+                    }
+                } else {
+                    o
+                };
+                (o, end)
+            };
+            let delta = s.len() as isize - (replace_end - off) as isize;
             let shifted: BTreeSet<usize> = self
                 .auto_closed_offsets
                 .iter()
-                .map(|&o| if o >= off { o + delta } else { o })
+                .filter_map(|&o| {
+                    if o >= off {
+                        usize::try_from(o as isize + delta).ok()
+                    } else {
+                        Some(o)
+                    }
+                })
                 .collect();
-            self.insert_text(s);
+            self.preferred_visual_col = None;
+            self.auto_closed_offsets.clear();
+            let typing_kind = if replace_end == off {
+                Some(TypingEditKind::Insert)
+            } else {
+                None
+            };
+            self.apply_cursor_edits_with_typing_kind(
+                vec![(0, off, replace_end, s.to_string(), true)],
+                typing_kind,
+            );
             self.auto_closed_offsets = shifted;
             if self.snippet_session.is_some() {
-                self.sync_snippet_mirrors_for_delta(off + delta, delta as isize);
+                self.sync_snippet_mirrors_for_delta(off + s.len(), delta);
             }
         } else {
             let s_off = {
@@ -4110,45 +5588,181 @@ impl EditorView {
                 buf.position_to_offset(en.line, en.column)
                     .saturating_sub(buf.position_to_offset(st.line, st.column))
             };
-            self.insert_text(s);
+            if self.overtype_mode {
+                let entries: Vec<(usize, usize, usize, String, bool)> = {
+                    let buf = self.buffer.read();
+                    self.cursor_state
+                        .selections
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, sel)| {
+                            let sp = sel.start();
+                            let ep = sel.end();
+                            let so = buf.position_to_offset(sp.line, sp.column);
+                            let mut eo = buf.position_to_offset(ep.line, ep.column);
+                            if eo == so
+                                && so < buf.len()
+                                && !matches!(buf.get_byte(so), Some(b'\n' | b'\r'))
+                            {
+                                eo = buf.next_grapheme_boundary(so);
+                            }
+                            (idx, so.min(eo), so.max(eo), s.to_string(), true)
+                        })
+                        .collect()
+                };
+                self.apply_cursor_edits(entries);
+            } else {
+                self.insert_text(s);
+            }
             if self.snippet_session.is_some() && self.cursor_state.selections.len() == 1 {
                 let delta = s.len() as isize - sel_len as isize;
                 self.sync_snippet_mirrors_for_delta(s_off + s.len(), delta);
             }
         }
+        self.maybe_trigger_format_on_type(ch);
     }
 
     /// Find matching bracket pair `(cursor_bracket_pos, partner_pos)` when cursor is adjacent
     /// to `(`, `)`, `[`, `]`, `{`, `}`, skipping brackets inside strings and comments.
+    ///
+    /// Uses direct O(log n) `PieceTable` byte queries and bounded line-by-line scanning
+    /// (zero full-buffer `to_string()` materialization on every frame).
     pub fn matching_bracket_pair(&self) -> Option<(Position, Position)> {
+        const MAX_SCAN_LINES: usize = 5_000;
+        const MAX_SCAN_BYTES: usize = 512 * 1024;
+        const CONTEXT_PREFIX_LINES: usize = 128;
+
         let buf = self.buffer.read();
-        if buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
-            || buf.line_count() >= crate::LARGE_FILE_LINE_THRESHOLD
-        {
-            return None;
-        }
-        let text = buf.to_string();
-        if text.is_empty() {
+        let total_len = buf.len();
+        if total_len == 0 {
             return None;
         }
         let pos = self.primary_position();
-        let off = buf.position_to_offset(pos.line, pos.column).min(text.len());
+        let off = buf.position_to_offset(pos.line, pos.column).min(total_len);
+        let is_bracket = |b: u8| matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}');
+
+        // O(log n) fast exit when cursor is not adjacent to any bracket byte.
+        let byte_at = if off < total_len { buf.get_byte(off) } else { None };
+        let byte_before = if off > 0 { buf.get_byte(off - 1) } else { None };
+        let (bracket_off, ch) = match (byte_at, byte_before) {
+            (Some(b), _) if is_bracket(b) => (off, b),
+            (_, Some(b)) if is_bracket(b) => (off - 1, b),
+            _ => return None,
+        };
+
+        // Respect `editor.maxTokenizationLineLength` on overlong lines.
+        let (bracket_line, _) = buf.offset_to_position(bracket_off);
+        if buf
+            .line_len_bytes(bracket_line)
+            .is_some_and(|len| len > self.max_tokenization_line_length)
+        {
+            return None;
+        }
+
+        if !matches!(ch, b'(' | b'[' | b'{' | b')' | b']' | b'}') {
+            return None;
+        }
+
         let lang = self
             .detected_language_id()
             .unwrap_or_else(|| "rust".to_string());
-        let masked = compute_code_only_bracket_mask(&text, &lang);
+        let line_count = buf.line_count();
+        let is_large = total_len >= self.large_file_byte_threshold
+            || line_count >= self.large_file_line_threshold;
+        let max_lines = if is_large { 512 } else { MAX_SCAN_LINES };
 
-        let is_bracket = |b: u8| matches!(b, b'(' | b')' | b'[' | b']' | b'{' | b'}');
-        let bytes = text.as_bytes();
-        let bracket_off = if off < bytes.len() && is_bracket(bytes[off]) && masked[off] {
-            Some(off)
-        } else if off > 0 && is_bracket(bytes[off - 1]) && masked[off - 1] {
-            Some(off - 1)
-        } else {
-            None
-        }?;
+        let (line_start_off, _) = buf.get_line_offsets(bracket_line)?;
+        let bracket_rel = bracket_off.saturating_sub(line_start_off);
 
-        let ch = bytes[bracket_off];
+        // Compute initial multi-line comment/raw-string state by scanning a bounded prefix window.
+        let prefix_start = bracket_line.saturating_sub(CONTEXT_PREFIX_LINES);
+        let mut state = BracketScanState::default();
+        for l in prefix_start..bracket_line {
+            if buf
+                .line_len_bytes(l)
+                .is_some_and(|len| len > self.max_tokenization_line_length)
+            {
+                state.reset_on_long_line();
+                continue;
+            }
+            if let Some(line_str) = buf.get_line_content(l) {
+                scan_line_code_brackets(&line_str, &lang, &mut state, None);
+            }
+        }
+
+        // Verify the bracket at cursor is actually in code (not string/comment).
+        let cur_line_str = buf.get_line_content(bracket_line)?;
+        let mut cur_line_brackets = Vec::new();
+        let mut state_after_cur = state;
+        scan_line_code_brackets(
+            &cur_line_str,
+            &lang,
+            &mut state_after_cur,
+            Some(&mut cur_line_brackets),
+        );
+
+        let cur_is_code = cur_line_brackets
+            .iter()
+            .any(|&(rel, b)| rel == bracket_rel && b == ch);
+        if !cur_is_code {
+            // If byte_at was inside a string/comment, fall back to checking byte_before.
+            if bracket_off == off {
+                if let Some(b_prev) = byte_before.filter(|&b| is_bracket(b)) {
+                    let prev_off = off - 1;
+                    let (prev_line, _) = buf.offset_to_position(prev_off);
+                    if prev_line == bracket_line {
+                        let prev_rel = prev_off.saturating_sub(line_start_off);
+                        if cur_line_brackets
+                            .iter()
+                            .any(|&(rel, b)| rel == prev_rel && b == b_prev)
+                        {
+                            return self.find_matching_bracket_from(
+                                &buf,
+                                prev_line,
+                                prev_rel,
+                                b_prev,
+                                &lang,
+                                max_lines,
+                                MAX_SCAN_BYTES,
+                                state,
+                                &cur_line_brackets,
+                                state_after_cur,
+                            );
+                        }
+                    }
+                }
+            }
+            return None;
+        }
+
+        self.find_matching_bracket_from(
+            &buf,
+            bracket_line,
+            bracket_rel,
+            ch,
+            &lang,
+            max_lines,
+            MAX_SCAN_BYTES,
+            state,
+            &cur_line_brackets,
+            state_after_cur,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn find_matching_bracket_from(
+        &self,
+        buf: &PieceTable,
+        bracket_line: usize,
+        bracket_rel: usize,
+        ch: u8,
+        lang: &str,
+        max_lines: usize,
+        max_bytes: usize,
+        _state_before_cur: BracketScanState,
+        cur_line_brackets: &[(usize, u8)],
+        state_after_cur: BracketScanState,
+    ) -> Option<(Position, Position)> {
         let (partner, forward) = match ch {
             b'(' => (b')', true),
             b'[' => (b']', true),
@@ -4159,80 +5773,160 @@ impl EditorView {
             _ => return None,
         };
 
-        let mut depth = 0usize;
-        let match_off = if forward {
-            let mut found = None;
-            for (i, &b) in bytes.iter().enumerate().skip(bracket_off) {
-                if !masked[i] {
-                    continue;
-                }
-                if b == ch {
-                    depth += 1;
-                } else if b == partner {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
-            found
-        } else {
-            let mut found = None;
-            for i in (0..=bracket_off).rev() {
-                if !masked[i] {
-                    continue;
-                }
-                let b = bytes[i];
-                if b == ch {
-                    depth += 1;
-                } else if b == partner {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
-            found
-        }?;
+        let cur_line_content = buf.get_line_content(bracket_line)?;
+        let start_col = byte_offset_to_utf16_col(&cur_line_content, bracket_rel);
+        let start_pos = Position::new(bracket_line, start_col);
+        let line_count = buf.line_count();
 
-        let (l1, c1) = buf.offset_to_position(bracket_off);
-        let (l2, c2) = buf.offset_to_position(match_off);
-        Some((Position::new(l1, c1), Position::new(l2, c2)))
+        if forward {
+            let mut depth = 0usize;
+            for &(rel, b) in cur_line_brackets {
+                if rel < bracket_rel {
+                    continue;
+                }
+                if b == ch {
+                    depth += 1;
+                } else if b == partner {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let col = byte_offset_to_utf16_col(&cur_line_content, rel);
+                        return Some((start_pos, Position::new(bracket_line, col)));
+                    }
+                }
+            }
+
+            let mut state = state_after_cur;
+            let mut scanned_bytes = cur_line_content.len();
+            let last_line = bracket_line
+                .saturating_add(max_lines)
+                .min(line_count.saturating_sub(1));
+            let mut line_brackets = Vec::new();
+            for l in (bracket_line + 1)..=last_line {
+                if scanned_bytes >= max_bytes {
+                    break;
+                }
+                let Some(line_len) = buf.line_len_bytes(l) else {
+                    break;
+                };
+                if line_len > self.max_tokenization_line_length {
+                    state.reset_on_long_line();
+                    continue;
+                }
+                let Some(line_str) = buf.get_line_content(l) else {
+                    break;
+                };
+                scanned_bytes += line_str.len() + 1;
+                line_brackets.clear();
+                scan_line_code_brackets(&line_str, lang, &mut state, Some(&mut line_brackets));
+                for &(rel, b) in &line_brackets {
+                    if b == ch {
+                        depth += 1;
+                    } else if b == partner {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            let col = byte_offset_to_utf16_col(&line_str, rel);
+                            return Some((start_pos, Position::new(l, col)));
+                        }
+                    }
+                }
+            }
+            None
+        } else {
+            let mut depth = 0usize;
+            for &(rel, b) in cur_line_brackets.iter().rev() {
+                if rel > bracket_rel {
+                    continue;
+                }
+                if b == ch {
+                    depth += 1;
+                } else if b == partner {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let col = byte_offset_to_utf16_col(&cur_line_content, rel);
+                        return Some((start_pos, Position::new(bracket_line, col)));
+                    }
+                }
+            }
+
+            // Scan backward in bounded top-to-bottom chunks so multi-line comment state stays accurate.
+            const BACKWARD_CHUNK: usize = 256;
+            let min_line = bracket_line.saturating_sub(max_lines);
+            let mut chunk_hi = bracket_line; // exclusive upper bound
+            let mut scanned_bytes = cur_line_content.len();
+
+            while chunk_hi > min_line && scanned_bytes < max_bytes {
+                let chunk_lo = chunk_hi.saturating_sub(BACKWARD_CHUNK).max(min_line);
+                let prefix_lo = chunk_lo.saturating_sub(64);
+                let mut state = BracketScanState::default();
+                for l in prefix_lo..chunk_lo {
+                    if buf
+                        .line_len_bytes(l)
+                        .is_some_and(|len| len > self.max_tokenization_line_length)
+                    {
+                        state.reset_on_long_line();
+                        continue;
+                    }
+                    if let Some(line_str) = buf.get_line_content(l) {
+                        scan_line_code_brackets(&line_str, lang, &mut state, None);
+                    }
+                }
+
+                type BracketLineChunk = (usize, String, Vec<(usize, u8)>);
+                let mut chunk_lines: Vec<BracketLineChunk> =
+                    Vec::with_capacity(chunk_hi - chunk_lo);
+                for l in chunk_lo..chunk_hi {
+                    if buf
+                        .line_len_bytes(l)
+                        .is_some_and(|len| len > self.max_tokenization_line_length)
+                    {
+                        state.reset_on_long_line();
+                        continue;
+                    }
+                    if let Some(line_str) = buf.get_line_content(l) {
+                        scanned_bytes += line_str.len() + 1;
+                        let mut br = Vec::new();
+                        scan_line_code_brackets(&line_str, lang, &mut state, Some(&mut br));
+                        if !br.is_empty() {
+                            chunk_lines.push((l, line_str, br));
+                        }
+                    }
+                }
+
+                for (l, line_str, br) in chunk_lines.into_iter().rev() {
+                    for &(rel, b) in br.iter().rev() {
+                        if b == ch {
+                            depth += 1;
+                        } else if b == partner {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                let col = byte_offset_to_utf16_col(&line_str, rel);
+                                return Some((start_pos, Position::new(l, col)));
+                            }
+                        }
+                    }
+                }
+
+                chunk_hi = chunk_lo;
+            }
+            None
+        }
     }
 
     // --- Word, Line, Hit-Test & Scrollbar Helpers ---
 
-    fn word_range_at(&self, pos: Position) -> (Position, Position) {
-        let buf = self.buffer.read();
-        let Some(line) = buf.get_line_content(pos.line) else {
-            return (pos, pos);
-        };
+    fn word_range_in_line(&self, line: &str, column: usize) -> (usize, usize) {
         if line.is_empty() {
-            return (Position::new(pos.line, 0), Position::new(pos.line, 0));
+            return (0, 0);
         }
-        let byte_col = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
+        let byte_col = utf16_col_to_byte_offset(line, column).min(line.len());
         let probe_byte = if byte_col < line.len() {
             byte_col
         } else {
             line.grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
         };
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum CharKind {
-            Ident,
-            Space,
-            Punct,
-        }
-        let classify = |s: &str| -> CharKind {
+        let classify = |s: &str| -> u8 {
             let c = s.chars().next().unwrap_or(' ');
-            if c.is_alphanumeric() || c == '_' {
-                CharKind::Ident
-            } else if c.is_whitespace() {
-                CharKind::Space
-            } else {
-                CharKind::Punct
-            }
+            self.classify_word_char(c)
         };
 
         let graphemes: Vec<(usize, &str)> = line.grapheme_indices(true).collect();
@@ -4240,7 +5934,7 @@ impl EditorView {
             .iter()
             .position(|&(s, g)| probe_byte >= s && probe_byte < s + g.len())
         else {
-            return (pos, pos);
+            return (column, column);
         };
         let target_kind = classify(graphemes[idx].1);
         let mut start_idx = idx;
@@ -4253,8 +5947,17 @@ impl EditorView {
         }
         let start_byte = graphemes[start_idx].0;
         let end_byte = graphemes[end_idx].0 + graphemes[end_idx].1.len();
-        let start_col = crate::model::byte_offset_to_utf16_col(&line, start_byte);
-        let end_col = crate::model::byte_offset_to_utf16_col(&line, end_byte);
+        let start_col = crate::model::byte_offset_to_utf16_col(line, start_byte);
+        let end_col = crate::model::byte_offset_to_utf16_col(line, end_byte);
+        (start_col, end_col)
+    }
+
+    fn word_range_at(&self, pos: Position) -> (Position, Position) {
+        let buf = self.buffer.read();
+        let Some(line) = buf.get_line_content(pos.line) else {
+            return (pos, pos);
+        };
+        let (start_col, end_col) = self.word_range_in_line(&line, pos.column);
         (
             Position::new(pos.line, start_col),
             Position::new(pos.line, end_col),
@@ -4508,7 +6211,7 @@ impl View for EditorView {
         let line_count = buf.line_count();
         let gutter_w = self.gutter_width(font);
         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
-        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
+        let visual = self.build_visual_layout(&buf, max_wrap_cols);
         let total_rows = visual.total_rows().max(1);
         let max_scroll_top = total_rows.saturating_sub(1) as f32;
 
@@ -4584,9 +6287,11 @@ impl View for EditorView {
         let primary_pos = self.primary_position();
         let text_area_x = bounds.min_x() + gutter_w + 8.0;
 
-        // Warm up tokenizer cache safely: bounded to local window on large files to stay O(viewport).
-        let is_large_doc = buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
-            || line_count >= crate::LARGE_FILE_LINE_THRESHOLD;
+        // Warm up tokenizer cache safely: bounded to local window on large files to stay O(viewport),
+        // skipping lines exceeding `editor.maxTokenizationLineLength`.
+        let is_large_doc = buf.len() >= self.large_file_byte_threshold
+            || line_count >= self.large_file_line_threshold;
+        let max_tok_len = self.max_tokenization_line_length;
         let max_warmup_line = segments
             .last()
             .map_or(0, |s| (s.buffer_line + 1).min(line_count));
@@ -4597,16 +6302,20 @@ impl View for EditorView {
                     let last_cached = highlighter.cache_len();
                     if last_cached < max_warmup_line {
                         for l in last_cached..max_warmup_line {
-                            if let Some(content) = buf.get_line_content(l) {
-                                highlighter.get_line_tokens(l, &content);
+                            if buf.line_len_bytes(l).is_some_and(|len| len <= max_tok_len) {
+                                if let Some(content) = buf.get_line_content(l) {
+                                    highlighter.get_line_tokens(l, &content);
+                                }
                             }
                         }
                     }
                 } else if !segments.is_empty() {
                     let win_start = segments[0].buffer_line.saturating_sub(64);
                     for l in win_start..max_warmup_line {
-                        if let Some(content) = buf.get_line_content(l) {
-                            highlighter.get_line_tokens(l, &content);
+                        if buf.line_len_bytes(l).is_some_and(|len| len <= max_tok_len) {
+                            if let Some(content) = buf.get_line_content(l) {
+                                highlighter.get_line_tokens(l, &content);
+                            }
                         }
                     }
                 }
@@ -4693,26 +6402,69 @@ impl View for EditorView {
                 }
             }
 
-            // Gutter line number (positioned left of the 16px fold indicator column)
-            let line_num_str = line_1based.to_string();
-            let num_w = font.text_width(&line_num_str);
-            let num_x = bounds.min_x() + gutter_w - 16.0 - num_w - 2.0;
-            let num_color = if line_idx == primary_pos.line {
-                theme.editor_line_number_active
-            } else {
-                theme.editor_line_number
+            // Gutter line number (`editor.lineNumbers`: on / relative / interval / off)
+            let line_num_opt = match self.line_numbers {
+                LineNumbersMode::Off => None,
+                LineNumbersMode::On => Some(line_1based.to_string()),
+                LineNumbersMode::Relative => {
+                    if line_idx == primary_pos.line {
+                        Some(line_1based.to_string())
+                    } else {
+                        Some(line_idx.abs_diff(primary_pos.line).to_string())
+                    }
+                }
+                LineNumbersMode::Interval => {
+                    if line_idx == primary_pos.line || line_1based % 10 == 0 {
+                        Some(line_1based.to_string())
+                    } else {
+                        None
+                    }
+                }
             };
+            if let Some(line_num_str) = line_num_opt {
+                let num_w = font.text_width(&line_num_str);
+                let num_x = bounds.min_x() + gutter_w - 16.0 - num_w - 2.0;
+                let num_color = if line_idx == primary_pos.line {
+                    theme.editor_line_number_active
+                } else {
+                    theme.editor_line_number
+                };
 
-            scene.push_finite_text(
-                GlyphRun::new(
-                    line_num_str,
-                    Point::new(num_x, line_y),
-                    Rect::from_xywh(num_x, line_y, num_w, font.line_height),
-                    num_color,
-                    font.font_size,
-                )
-                .with_font_metrics(font),
-            );
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        line_num_str,
+                        Point::new(num_x, line_y),
+                        Rect::from_xywh(num_x, line_y, num_w, font.line_height),
+                        num_color,
+                        font.font_size,
+                    )
+                    .with_font_metrics(font),
+                );
+            }
+
+            // Quick Fix lightbulb indicator in gutter
+            if self.has_quick_fix_on_line(line_idx) {
+                let is_preferred = self
+                    .quick_fix_actions
+                    .iter()
+                    .any(|a| a.line == line_idx && a.is_preferred);
+                let bulb_color = if is_preferred {
+                    theme.editor_extra.lightbulb_autofix_fg
+                } else {
+                    theme.editor_extra.lightbulb_fg
+                };
+                let bulb_x = self.lightbulb_x(bounds, gutter_w, line_idx);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        "💡".to_string(),
+                        Point::new(bulb_x, line_y),
+                        Rect::from_xywh(bulb_x, line_y, 14.0, font.line_height),
+                        bulb_color,
+                        (font.font_size * 0.85).max(8.0),
+                    )
+                    .with_font_metrics(font),
+                );
+            }
 
             // Gutter fold chevron indicator in [min_x + gutter_w - 16.0, min_x + gutter_w)
             if self.folding_model.is_foldable(line_idx) {
@@ -4733,10 +6485,187 @@ impl View for EditorView {
                     .with_font_metrics(font),
                 );
             }
+
+            // Git gutter diff bar (Added / Modified / Deleted) from `git_diff_lines` or `DecorationModel`
+            let git_change = self.git_diff_lines.get(&line_idx).copied().or_else(|| {
+                self.decoration_model
+                    .for_line(line_idx)
+                    .into_iter()
+                    .find_map(|d| match d.kind {
+                        DecorationKind::GitAdded => Some(GitGutterChangeKind::Added),
+                        DecorationKind::GitModified => Some(GitGutterChangeKind::Modified),
+                        DecorationKind::GitDeleted => Some(GitGutterChangeKind::Deleted),
+                        _ => None,
+                    })
+            });
+            if let Some(kind) = git_change {
+                let bar_x = bounds.min_x() + gutter_w - 3.5;
+                match kind {
+                    GitGutterChangeKind::Added => {
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(bar_x, line_y, 3.0, font.line_height))
+                                .with_background(theme.editor_extra.gutter_added_bg),
+                        );
+                    }
+                    GitGutterChangeKind::Modified => {
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(bar_x, line_y, 3.0, font.line_height))
+                                .with_background(theme.editor_extra.gutter_modified_bg),
+                        );
+                    }
+                    GitGutterChangeKind::Deleted => {
+                        let notch_y = (line_y + font.line_height - 4.0).max(line_y);
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(bar_x - 1.0, notch_y, 4.0, 4.0))
+                                .with_background(theme.editor_extra.gutter_deleted_bg),
+                        );
+                    }
+                }
+            }
         }
 
-        // 5. Clipped code area pass (current line highlight, execution highlight, selections, text, squigglies, cursors)
+        // 5. Clipped code area pass (rulers, current line highlight, indent guides, occurrences,
+        // execution highlight, selections, text, whitespace/control chars, squigglies, cursors)
         scene.push_clip(code_clip_rect);
+
+        // 5a0. Vertical column rulers (`editor.rulers`)
+        if !self.rulers.is_empty() && font.char_width.is_finite() && font.char_width > 0.0 {
+            for &col in self.rulers.iter().take(16) {
+                if col == 0 {
+                    continue;
+                }
+                let rx = text_area_x + (col as f32 - scroll_left) * font.char_width;
+                if rx.is_finite() && rx >= code_clip_rect.min_x() && rx <= code_clip_rect.max_x() {
+                    scene.push_finite_quad(
+                        Quad::new(Rect::from_xywh(rx, bounds.min_y(), 1.0, bounds.height()))
+                            .with_background(theme.editor_extra.ruler_fg),
+                    );
+                }
+            }
+        }
+
+        // Precompute visible indentation levels & active indent guide scope (O(viewport)).
+        let tab_sz = self.tab_size.max(1);
+        let mut visible_indent_cols: HashMap<usize, usize> = HashMap::new();
+        let mut active_indent_scope: Option<(usize, usize, usize)> = None;
+        if self.render_indent_guides && !segments.is_empty() {
+            let line_indent = |l: usize| -> Option<usize> {
+                buf.get_line_content(l)
+                    .and_then(|s| line_visual_indent_cols(&s, tab_sz))
+            };
+            let resolved_indent = |l: usize| -> usize {
+                if let Some(cols) = line_indent(l) {
+                    return cols;
+                }
+                let mut above = 0usize;
+                for back in 1..=32 {
+                    if let Some(prev) = l.checked_sub(back) {
+                        if let Some(cols) = line_indent(prev) {
+                            above = cols;
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                let mut below = 0usize;
+                for fwd in 1..=32 {
+                    let next = l + fwd;
+                    if next >= line_count {
+                        break;
+                    }
+                    if let Some(cols) = line_indent(next) {
+                        below = cols;
+                        break;
+                    }
+                }
+                above.min(below)
+            };
+            for seg in &segments {
+                if seg.is_first_segment {
+                    visible_indent_cols
+                        .entry(seg.buffer_line)
+                        .or_insert_with(|| resolved_indent(seg.buffer_line));
+                }
+            }
+            if self.highlight_active_indent_guide && primary_pos.line < line_count {
+                let cur_cols = *visible_indent_cols
+                    .get(&primary_pos.line)
+                    .unwrap_or(&resolved_indent(primary_pos.line));
+                if cur_cols >= tab_sz {
+                    let active_level = (cur_cols / tab_sz).saturating_sub(1);
+                    let threshold = (active_level + 1) * tab_sz;
+                    let mut scope_start = primary_pos.line;
+                    let min_scan = primary_pos.line.saturating_sub(128);
+                    while scope_start > min_scan && resolved_indent(scope_start - 1) >= threshold {
+                        scope_start -= 1;
+                    }
+                    let mut scope_end = primary_pos.line;
+                    let max_scan = (primary_pos.line + 128).min(line_count.saturating_sub(1));
+                    while scope_end < max_scan && resolved_indent(scope_end + 1) >= threshold {
+                        scope_end += 1;
+                    }
+                    active_indent_scope = Some((active_level, scope_start, scope_end));
+                }
+            }
+        }
+
+        // Precompute occurrence highlight target (selection or word under cursor, O(1) setup).
+        let occurrence_target: Option<(String, bool, bool, Option<Selection>)> =
+            if self.occurrences_highlight && !is_large_doc {
+                let primary_sel = self.cursor_state.primary();
+                if !primary_sel.is_empty() {
+                    let s = primary_sel.start();
+                    let e = primary_sel.end();
+                    if s.line == e.line {
+                        buf.get_line_content(s.line).and_then(|lc| {
+                            let bs = utf16_col_to_byte_offset(&lc, s.column).min(lc.len());
+                            let be = utf16_col_to_byte_offset(&lc, e.column).min(lc.len());
+                            let slice = if bs < be && lc.is_char_boundary(bs) && lc.is_char_boundary(be) {
+                                &lc[bs..be]
+                            } else {
+                                ""
+                            };
+                            if !slice.is_empty()
+                                && slice.len() <= 128
+                                && !slice.trim().is_empty()
+                            {
+                                Some((slice.to_string(), true, false, Some(primary_sel.clone())))
+                            } else {
+                                None
+                            }
+                        })
+                    } else {
+                        None
+                    }
+                } else if self.cursor_state.selections.len() == 1 {
+                    let line_c = buf.get_line_content(primary_pos.line).unwrap_or_default();
+                    let (ws, we) = self.word_range_in_line(&line_c, primary_pos.column);
+                    if ws < we {
+                        let bs = utf16_col_to_byte_offset(&line_c, ws).min(line_c.len());
+                        let be = utf16_col_to_byte_offset(&line_c, we).min(line_c.len());
+                        if bs < be && line_c.is_char_boundary(bs) && line_c.is_char_boundary(be) {
+                            let word = &line_c[bs..be];
+                            if word.len() <= 128
+                                && word.chars().any(|c| c.is_alphanumeric() || c == '_')
+                            {
+                                Some((word.to_string(), false, true, None))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+        let mut occurrence_ruler_lines: Vec<usize> = Vec::new();
 
         // 5a. Current line highlight
         if self.is_focused {
@@ -4810,20 +6739,53 @@ impl View for EditorView {
                 }
             }
 
-            // Bracket & indent guides for this line
-            if seg.is_first_segment && self.bracket_color_config.guides_enabled {
-                for (g_idx, g) in bracket_guides.iter().filter(|g| g.line == line_idx).enumerate() {
-                    let gx = text_area_x + (g.column as f32 - scroll_left) * font.char_width;
-                    if gx >= code_clip_rect.min_x()
-                        && gx <= code_clip_rect.max_x()
-                        && gx.is_finite()
+            // Bracket & indentation guides for this line
+            if seg.is_first_segment {
+                let mut drawn_guide_cols: Vec<usize> = Vec::new();
+                if self.bracket_color_config.guides_enabled {
+                    for (g_idx, g) in bracket_guides.iter().filter(|g| g.line == line_idx).enumerate()
                     {
-                        let guide_color =
-                            theme.editor_extra.indent_guide_color(g_idx, line_idx == primary_pos.line);
-                        scene.push_finite_quad(
-                            Quad::new(Rect::from_xywh(gx, line_y, 1.0, font.line_height))
-                                .with_background(guide_color),
-                        );
+                        drawn_guide_cols.push(g.column);
+                        let gx = text_area_x + (g.column as f32 - scroll_left) * font.char_width;
+                        if gx >= code_clip_rect.min_x()
+                            && gx <= code_clip_rect.max_x()
+                            && gx.is_finite()
+                        {
+                            let guide_color = theme
+                                .editor_extra
+                                .indent_guide_color(g_idx, line_idx == primary_pos.line);
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(gx, line_y, 1.0, font.line_height))
+                                    .with_background(guide_color),
+                            );
+                        }
+                    }
+                }
+                if self.render_indent_guides {
+                    let indent_cols = visible_indent_cols.get(&line_idx).copied().unwrap_or(0);
+                    let num_guides = (indent_cols / tab_sz).min(64);
+                    for level in 0..num_guides {
+                        let col = level * tab_sz;
+                        if drawn_guide_cols.contains(&col) {
+                            continue;
+                        }
+                        let gx = text_area_x + (col as f32 - scroll_left) * font.char_width;
+                        if gx >= code_clip_rect.min_x()
+                            && gx <= code_clip_rect.max_x()
+                            && gx.is_finite()
+                        {
+                            let is_active = active_indent_scope.is_some_and(
+                                |(act_lvl, s_start, s_end)| {
+                                    level == act_lvl && line_idx >= s_start && line_idx <= s_end
+                                },
+                            );
+                            let guide_color =
+                                theme.editor_extra.indent_guide_color(level, is_active);
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(gx, line_y, 1.0, font.line_height))
+                                    .with_background(guide_color),
+                            );
+                        }
                     }
                 }
             }
@@ -4832,6 +6794,109 @@ impl View for EditorView {
             let seg_text = &line_content[seg.byte_start..seg.byte_end];
             let line_utf16_len: usize = line_content.chars().map(|c| c.len_utf16()).sum();
             let seg_origin_x = text_area_x - scroll_left * font.char_width;
+
+            // 5b0. Occurrence & selection highlights (visible lines only, zero full-buffer copy)
+            if let Some((ref target, is_sel_match, whole_word, ref skip_sel)) = occurrence_target {
+                if !target.is_empty() && line_content.len() <= max_tok_len {
+                    let mut search_from = 0usize;
+                    let mut line_had_occ = false;
+                    while search_from < line_content.len() {
+                        let Some(rel) = line_content[search_from..].find(target.as_str()) else {
+                            break;
+                        };
+                        let m_start = search_from + rel;
+                        let m_end = m_start + target.len();
+                        search_from = m_end;
+                        if whole_word {
+                            let prev_word = line_content[..m_start]
+                                .chars()
+                                .next_back()
+                                .is_some_and(|c| is_word_boundary_char(c, &self.word_separators));
+                            let next_word = line_content[m_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(|c| is_word_boundary_char(c, &self.word_separators));
+                            if prev_word || next_word {
+                                continue;
+                            }
+                        }
+                        let u16_s = byte_offset_to_utf16_col(&line_content, m_start);
+                        let u16_e = byte_offset_to_utf16_col(&line_content, m_end);
+                        if let Some(sk) = skip_sel {
+                            if sk.start().line == line_idx
+                                && sk.end().line == line_idx
+                                && sk.start().column == u16_s
+                                && sk.end().column == u16_e
+                            {
+                                continue;
+                            }
+                        }
+                        line_had_occ = true;
+                        let seg_os = u16_s.clamp(seg.utf16_start, seg.utf16_end);
+                        let seg_oe = u16_e.clamp(seg.utf16_start, seg.utf16_end);
+                        if seg_oe > seg_os {
+                            let sx = font.line_utf16_col_x(
+                                seg_text,
+                                seg_os - seg.utf16_start,
+                                self.tab_size,
+                            );
+                            let ex = font.line_utf16_col_x(
+                                seg_text,
+                                seg_oe - seg.utf16_start,
+                                self.tab_size,
+                            );
+                            let ox = seg_origin_x + sx;
+                            let ow = (ex - sx).max(4.0);
+                            let occ_bg = if is_sel_match {
+                                theme.editor_extra.selection_highlight_bg
+                            } else {
+                                theme.editor_extra.word_highlight_bg
+                            };
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(ox, line_y, ow, font.line_height))
+                                    .with_background(occ_bg),
+                            );
+                        }
+                    }
+                    if line_had_occ && occurrence_ruler_lines.last() != Some(&line_idx) {
+                        occurrence_ruler_lines.push(line_idx);
+                    }
+                }
+            }
+
+            // 5b0b. Linked editing range highlights
+            if self.linked_editing_enabled && !self.linked_editing_ranges.is_empty() {
+                for lr in &self.linked_editing_ranges {
+                    if line_idx >= lr.start.line && line_idx <= lr.end.line {
+                        let ls = if line_idx == lr.start.line { lr.start.column } else { 0 };
+                        let le = if line_idx == lr.end.line { lr.end.column } else { line_utf16_len };
+                        let seg_ls = ls.clamp(seg.utf16_start, seg.utf16_end);
+                        let seg_le = le.clamp(seg.utf16_start, seg.utf16_end);
+                        if seg_le > seg_ls {
+                            let sx = font.line_utf16_col_x(
+                                seg_text,
+                                seg_ls - seg.utf16_start,
+                                self.tab_size,
+                            );
+                            let ex = font.line_utf16_col_x(
+                                seg_text,
+                                seg_le - seg.utf16_start,
+                                self.tab_size,
+                            );
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(
+                                    seg_origin_x + sx,
+                                    line_y,
+                                    (ex - sx).max(4.0),
+                                    font.line_height,
+                                ))
+                                .with_background(theme.editor_extra.linked_editing_bg)
+                                .with_border(theme.editor_extra.bracket_match_border, 1.0),
+                            );
+                        }
+                    }
+                }
+            }
 
             // 5b. Selections intersecting this visual segment
             for sel in &self.cursor_state.selections {
@@ -4957,143 +7022,246 @@ impl View for EditorView {
                 }
             }
 
-            // 5b3. Extension / Editor Decoration backgrounds, borders, and text-style overrides
+            // 5b3. Extension / Editor Decoration (`DecorationModel` / `TextEditorDecorationType`)
+            // backgrounds, borders, and text-style overrides
             let mut line_decorations: Vec<(&EditorDecorationItem, DecorationTypeOptions)> =
                 Vec::new();
             let mut dec_text_overrides: Vec<(usize, usize, Option<Rgba>, bool, bool)> = Vec::new();
-            if !self.decorations.is_empty() {
-                for (dec_key, items) in &self.decorations {
-                    let base_opts = self
-                        .decoration_types
-                        .get(dec_key)
-                        .cloned()
-                        .unwrap_or_default();
-                    for item in items {
-                        if line_idx < item.range.start.line || line_idx > item.range.end.line {
-                            continue;
-                        }
-                        let eff = match &item.render_options_override {
-                            Some(ovr) => base_opts.merge_override(ovr),
-                            None => base_opts.clone(),
+            if self.decoration_model.has_typed_decorations() {
+                for (item, eff) in self.decoration_model.typed_for_line(line_idx) {
+                    if eff.background_color.is_some() || eff.border_color.is_some() {
+                        let maybe_span = if eff.is_whole_line {
+                            Some((bounds.min_x() + gutter_w, code_area_w))
+                        } else {
+                            let line_start_col = if line_idx == item.range.start.line {
+                                item.range.start.column
+                            } else {
+                                0
+                            };
+                            let line_end_col = if line_idx == item.range.end.line {
+                                item.range.end.column
+                            } else {
+                                line_utf16_len
+                            };
+                            let seg_d_start =
+                                line_start_col.clamp(seg.utf16_start, seg.utf16_end);
+                            let seg_d_end = line_end_col.clamp(seg.utf16_start, seg.utf16_end);
+                            if seg_d_end > seg_d_start
+                                || (seg_d_start == seg_d_end
+                                    && item.range.start == item.range.end
+                                    && line_idx == item.range.start.line
+                                    && seg_d_start >= seg.utf16_start
+                                    && (seg.is_last_segment || seg_d_start < seg.utf16_end))
+                            {
+                                let start_x = font.line_utf16_col_x(
+                                    seg_text,
+                                    seg_d_start - seg.utf16_start,
+                                    self.tab_size,
+                                );
+                                let end_x = font.line_utf16_col_x(
+                                    seg_text,
+                                    seg_d_end - seg.utf16_start,
+                                    self.tab_size,
+                                );
+                                let w = if seg_d_end > seg_d_start {
+                                    (end_x - start_x).max(4.0)
+                                } else {
+                                    font.char_width.max(4.0)
+                                };
+                                Some((seg_origin_x + start_x, w))
+                            } else {
+                                None
+                            }
                         };
 
-                        if eff.background_color.is_some() || eff.border_color.is_some() {
-                            let maybe_span = if eff.is_whole_line {
-                                Some((bounds.min_x() + gutter_w, code_area_w))
-                            } else {
-                                let line_start_col = if line_idx == item.range.start.line {
-                                    item.range.start.column
-                                } else {
-                                    0
-                                };
-                                let line_end_col = if line_idx == item.range.end.line {
-                                    item.range.end.column
-                                } else {
-                                    line_utf16_len
-                                };
-                                let seg_d_start =
-                                    line_start_col.clamp(seg.utf16_start, seg.utf16_end);
-                                let seg_d_end = line_end_col.clamp(seg.utf16_start, seg.utf16_end);
-                                if seg_d_end > seg_d_start
-                                    || (seg_d_start == seg_d_end
-                                        && item.range.start == item.range.end
-                                        && line_idx == item.range.start.line
-                                        && seg_d_start >= seg.utf16_start
-                                        && (seg.is_last_segment || seg_d_start < seg.utf16_end))
-                                {
-                                    let start_x = font.line_utf16_col_x(
-                                        seg_text,
-                                        seg_d_start - seg.utf16_start,
-                                        self.tab_size,
-                                    );
-                                    let end_x = font.line_utf16_col_x(
-                                        seg_text,
-                                        seg_d_end - seg.utf16_start,
-                                        self.tab_size,
-                                    );
-                                    let w = if seg_d_end > seg_d_start {
-                                        (end_x - start_x).max(4.0)
-                                    } else {
-                                        font.char_width.max(4.0)
-                                    };
-                                    Some((seg_origin_x + start_x, w))
-                                } else {
-                                    None
-                                }
-                            };
-
-                            if let Some((dx, dw)) = maybe_span {
-                                if dx.is_finite()
-                                    && dw.is_finite()
-                                    && dw > 0.0
-                                    && dx + dw >= code_clip_rect.min_x()
-                                    && dx <= code_clip_rect.max_x()
-                                {
-                                    let mut quad = Quad::new(Rect::from_xywh(
-                                        dx,
-                                        line_y,
-                                        dw,
-                                        font.line_height,
+                        if let Some((dx, dw)) = maybe_span {
+                            if dx.is_finite()
+                                && dw.is_finite()
+                                && dw > 0.0
+                                && dx + dw >= code_clip_rect.min_x()
+                                && dx <= code_clip_rect.max_x()
+                            {
+                                let mut quad = Quad::new(Rect::from_xywh(
+                                    dx,
+                                    line_y,
+                                    dw,
+                                    font.line_height,
+                                ));
+                                if let Some(bg) = eff.background_color {
+                                    quad = quad.with_background(decorations::apply_opacity(
+                                        bg,
+                                        eff.opacity,
                                     ));
-                                    if let Some(bg) = eff.background_color {
-                                        quad = quad.with_background(decorations::apply_opacity(
-                                            bg,
-                                            eff.opacity,
-                                        ));
-                                    }
-                                    if let Some(bc) = eff.border_color {
-                                        quad = quad.with_border(
-                                            decorations::apply_opacity(bc, eff.opacity),
-                                            eff.border_width.max(1.0),
-                                        );
-                                    }
-                                    scene.push_finite_quad(quad);
                                 }
+                                if let Some(bc) = eff.border_color {
+                                    quad = quad.with_border(
+                                        decorations::apply_opacity(bc, eff.opacity),
+                                        eff.border_width.max(1.0),
+                                    );
+                                }
+                                scene.push_finite_quad(quad);
                             }
                         }
+                    }
 
-                        if eff.color.is_some() || eff.text_decoration.is_some() {
-                            let (b_start, b_end) = if eff.is_whole_line {
-                                (seg.byte_start, seg.byte_end)
+                    if eff.color.is_some() || eff.text_decoration.is_some() {
+                        let (b_start, b_end) = if eff.is_whole_line {
+                            (seg.byte_start, seg.byte_end)
+                        } else {
+                            let line_start_col = if line_idx == item.range.start.line {
+                                item.range.start.column
                             } else {
-                                let line_start_col = if line_idx == item.range.start.line {
-                                    item.range.start.column
-                                } else {
-                                    0
-                                };
-                                let line_end_col = if line_idx == item.range.end.line {
-                                    item.range.end.column
-                                } else {
-                                    line_utf16_len
-                                };
-                                (
-                                    utf16_col_to_byte_offset(&line_content, line_start_col)
-                                        .clamp(seg.byte_start, seg.byte_end),
-                                    utf16_col_to_byte_offset(&line_content, line_end_col)
-                                        .clamp(seg.byte_start, seg.byte_end),
-                                )
+                                0
                             };
-                            if b_end > b_start {
-                                let td_lower = eff
-                                    .text_decoration
-                                    .as_deref()
-                                    .map(str::to_ascii_lowercase);
-                                let dec_u = td_lower
-                                    .as_deref()
-                                    .is_some_and(|t| t.contains("underline"));
-                                let dec_s = td_lower
-                                    .as_deref()
-                                    .is_some_and(|t| t.contains("line-through"));
-                                let dec_col = eff
-                                    .color
-                                    .map(|c| decorations::apply_opacity(c, eff.opacity));
-                                dec_text_overrides.push((b_start, b_end, dec_col, dec_u, dec_s));
-                            }
+                            let line_end_col = if line_idx == item.range.end.line {
+                                item.range.end.column
+                            } else {
+                                line_utf16_len
+                            };
+                            (
+                                utf16_col_to_byte_offset(&line_content, line_start_col)
+                                    .clamp(seg.byte_start, seg.byte_end),
+                                utf16_col_to_byte_offset(&line_content, line_end_col)
+                                    .clamp(seg.byte_start, seg.byte_end),
+                            )
+                        };
+                        if b_end > b_start {
+                            let td_lower = eff
+                                .text_decoration
+                                .as_deref()
+                                .map(str::to_ascii_lowercase);
+                            let dec_u = td_lower
+                                .as_deref()
+                                .is_some_and(|t| t.contains("underline"));
+                            let dec_s = td_lower
+                                .as_deref()
+                                .is_some_and(|t| t.contains("line-through"));
+                            let dec_col = eff
+                                .color
+                                .map(|c| decorations::apply_opacity(c, eff.opacity));
+                            dec_text_overrides.push((b_start, b_end, dec_col, dec_u, dec_s));
                         }
+                    }
 
-                        if eff.before.is_some() || eff.after.is_some() {
-                            line_decorations.push((item, eff));
+                    if eff.before.is_some() || eff.after.is_some() {
+                        line_decorations.push((item, eff));
+                    }
+                }
+            }
+
+            // 5b3b. Simple `LineDecoration` items from `DecorationModel`
+            if !self.decoration_model.is_empty() {
+                for dec in self.decoration_model.for_line(line_idx) {
+                    let line_start_col = if line_idx == dec.range.start.line {
+                        dec.range.start.column
+                    } else {
+                        0
+                    };
+                    let line_end_col = if line_idx == dec.range.end.line {
+                        dec.range.end.column
+                    } else {
+                        line_utf16_len
+                    };
+                    let dec_s = line_start_col.clamp(seg.utf16_start, seg.utf16_end);
+                    let dec_e = line_end_col
+                        .min(line_utf16_len)
+                        .clamp(seg.utf16_start, seg.utf16_end);
+                    let (dx, dw) = if dec.kind == DecorationKind::CurrentLine
+                        || (line_start_col == 0 && line_end_col == usize::MAX)
+                    {
+                        (bounds.min_x() + gutter_w, code_area_w)
+                    } else if dec_e > dec_s {
+                        let sx =
+                            font.line_utf16_col_x(seg_text, dec_s - seg.utf16_start, self.tab_size);
+                        let ex =
+                            font.line_utf16_col_x(seg_text, dec_e - seg.utf16_start, self.tab_size);
+                        (seg_origin_x + sx, (ex - sx).max(4.0))
+                    } else {
+                        continue;
+                    };
+                    if !dx.is_finite() || !dw.is_finite() || dw <= 0.0 {
+                        continue;
+                    }
+                    match dec.kind {
+                        DecorationKind::SelectionHighlight => {
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(dx, line_y, dw, font.line_height))
+                                    .with_background(theme.editor_extra.selection_highlight_bg),
+                            );
                         }
+                        DecorationKind::WordHighlight => {
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(dx, line_y, dw, font.line_height))
+                                    .with_background(theme.editor_extra.word_highlight_bg),
+                            );
+                        }
+                        DecorationKind::LinkedEditing => {
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(dx, line_y, dw, font.line_height))
+                                    .with_background(theme.editor_extra.linked_editing_bg),
+                            );
+                        }
+                        DecorationKind::CurrentLine => {
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(dx, line_y, dw, font.line_height))
+                                    .with_background(theme.editor_current_line),
+                            );
+                        }
+                        DecorationKind::ErrorSquiggle => {
+                            let cs = dx.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            let ce = (dx + dw).clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            render_squiggly_wave(
+                                scene,
+                                cs,
+                                ce,
+                                line_y + font.line_height - 2.5,
+                                theme.editor_error_foreground,
+                            );
+                        }
+                        DecorationKind::WarningSquiggle => {
+                            let cs = dx.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            let ce = (dx + dw).clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            render_squiggly_wave(
+                                scene,
+                                cs,
+                                ce,
+                                line_y + font.line_height - 2.5,
+                                theme.editor_warning_foreground,
+                            );
+                        }
+                        DecorationKind::InfoSquiggle => {
+                            let cs = dx.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            let ce = (dx + dw).clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            render_squiggly_wave(
+                                scene,
+                                cs,
+                                ce,
+                                line_y + font.line_height - 2.5,
+                                theme.editor_info_foreground,
+                            );
+                        }
+                        DecorationKind::HintSquiggle => {
+                            let cs = dx.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            let ce = (dx + dw).clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            render_squiggly_wave(
+                                scene,
+                                cs,
+                                ce,
+                                line_y + font.line_height - 2.5,
+                                theme.editor_hint_foreground,
+                            );
+                        }
+                        DecorationKind::Custom(_) => {
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(dx, line_y, dw, font.line_height))
+                                    .with_border(theme.editor_info_foreground, 1.0),
+                            );
+                        }
+                        DecorationKind::GitAdded
+                        | DecorationKind::GitModified
+                        | DecorationKind::GitDeleted
+                        | DecorationKind::QuickFix
+                        | DecorationKind::Breakpoint => {}
                     }
                 }
             }
@@ -5292,30 +7460,70 @@ impl View for EditorView {
                 };
 
                 let mut rendered_tokens = false;
-                let mut highlighter_guard = self.syntax_highlighter.lock();
-                if let Some(highlighter) = highlighter_guard.as_mut() {
-                    let tokens = highlighter.get_line_tokens(line_idx, &line_content);
-                    if !tokens.is_empty() {
-                        rendered_tokens = true;
-                        let mut last_byte = seg.byte_start;
-                        for span in tokens {
-                            let span_start = span
-                                .start
-                                .min(line_content.len())
-                                .clamp(seg.byte_start, seg.byte_end);
-                            let span_end = span
-                                .end
-                                .min(line_content.len())
-                                .clamp(seg.byte_start, seg.byte_end);
+                if line_content.len() <= max_tok_len {
+                    let mut highlighter_guard = self.syntax_highlighter.lock();
+                    if let Some(highlighter) = highlighter_guard.as_mut() {
+                        let tokens = highlighter.get_line_tokens(line_idx, &line_content);
+                        if !tokens.is_empty() {
+                            rendered_tokens = true;
+                            let mut last_byte = seg.byte_start;
+                            for span in tokens {
+                                let span_start = span
+                                    .start
+                                    .min(line_content.len())
+                                    .clamp(seg.byte_start, seg.byte_end);
+                                let span_end = span
+                                    .end
+                                    .min(line_content.len())
+                                    .clamp(seg.byte_start, seg.byte_end);
 
-                            if span_start > last_byte
-                                && line_content.is_char_boundary(last_byte)
-                                && line_content.is_char_boundary(span_start)
+                                if span_start > last_byte
+                                    && line_content.is_char_boundary(last_byte)
+                                    && line_content.is_char_boundary(span_start)
+                                {
+                                    push_slice(
+                                        scene,
+                                        last_byte,
+                                        span_start,
+                                        theme.editor_foreground,
+                                        None,
+                                        false,
+                                        false,
+                                        false,
+                                        false,
+                                    );
+                                    last_byte = span_start;
+                                }
+
+                                if span_end > last_byte
+                                    && span_start >= last_byte
+                                    && line_content.is_char_boundary(span_start)
+                                    && line_content.is_char_boundary(span_end)
+                                {
+                                    let span_color = span.color.unwrap_or(theme.editor_foreground);
+                                    push_slice(
+                                        scene,
+                                        span_start,
+                                        span_end,
+                                        span_color,
+                                        span.background,
+                                        span.metadata.is_bold(),
+                                        span.metadata.is_italic(),
+                                        span.metadata.is_underline(),
+                                        span.metadata.is_strikethrough(),
+                                    );
+                                    last_byte = span_end;
+                                } else {
+                                    last_byte = last_byte.max(span_end);
+                                }
+                            }
+
+                            if last_byte < seg.byte_end && line_content.is_char_boundary(last_byte)
                             {
                                 push_slice(
                                     scene,
                                     last_byte,
-                                    span_start,
+                                    seg.byte_end,
                                     theme.editor_foreground,
                                     None,
                                     false,
@@ -5323,48 +7531,10 @@ impl View for EditorView {
                                     false,
                                     false,
                                 );
-                                last_byte = span_start;
                             }
-
-                            if span_end > last_byte
-                                && span_start >= last_byte
-                                && line_content.is_char_boundary(span_start)
-                                && line_content.is_char_boundary(span_end)
-                            {
-                                let span_color = span.color.unwrap_or(theme.editor_foreground);
-                                push_slice(
-                                    scene,
-                                    span_start,
-                                    span_end,
-                                    span_color,
-                                    span.background,
-                                    span.metadata.is_bold(),
-                                    span.metadata.is_italic(),
-                                    span.metadata.is_underline(),
-                                    span.metadata.is_strikethrough(),
-                                );
-                                last_byte = span_end;
-                            } else {
-                                last_byte = last_byte.max(span_end);
-                            }
-                        }
-
-                        if last_byte < seg.byte_end && line_content.is_char_boundary(last_byte) {
-                            push_slice(
-                                scene,
-                                last_byte,
-                                seg.byte_end,
-                                theme.editor_foreground,
-                                None,
-                                false,
-                                false,
-                                false,
-                                false,
-                            );
                         }
                     }
                 }
-                drop(highlighter_guard);
 
                 if !rendered_tokens {
                     push_slice(
@@ -5419,6 +7589,111 @@ impl View for EditorView {
                                 code_clip_rect,
                                 self.tab_size,
                             );
+                        }
+                    }
+                }
+
+                // 5c2b. `editor.renderWhitespace` (none / boundary / selection / trailing / all)
+                if self.render_whitespace != RenderWhitespace::None {
+                    let bytes = line_content.as_bytes();
+                    let first_non_ws = bytes
+                        .iter()
+                        .position(|&b| b != b' ' && b != b'\t')
+                        .unwrap_or(bytes.len());
+                    let last_non_ws = bytes
+                        .iter()
+                        .rposition(|&b| b != b' ' && b != b'\t')
+                        .map_or(0, |p| p + 1);
+                    let has_any_sel = self.cursor_state.selections.iter().any(|s| !s.is_empty());
+                    if self.render_whitespace != RenderWhitespace::Selection || has_any_sel {
+                        let mut u16_col = seg.utf16_start;
+                        for (rel_b, ch) in seg_text.char_indices() {
+                            let ch_u16 = ch.len_utf16();
+                            if ch == ' ' || ch == '\t' {
+                                let abs_b = seg.byte_start + rel_b;
+                                let show = match self.render_whitespace {
+                                    RenderWhitespace::None => false,
+                                    RenderWhitespace::All => true,
+                                    RenderWhitespace::Trailing => abs_b >= last_non_ws,
+                                    RenderWhitespace::Boundary => {
+                                        ch == '\t'
+                                            || abs_b < first_non_ws
+                                            || abs_b >= last_non_ws
+                                            || (abs_b > 0 && bytes.get(abs_b - 1) == Some(&b' '))
+                                            || bytes.get(abs_b + 1) == Some(&b' ')
+                                    }
+                                    RenderWhitespace::Selection => {
+                                        let pos = Position::new(line_idx, u16_col);
+                                        self.cursor_state.selections.iter().any(|sel| {
+                                            !sel.is_empty() && pos >= sel.start() && pos < sel.end()
+                                        })
+                                    }
+                                };
+                                if show {
+                                    let wx = seg_origin_x
+                                        + font.line_prefix_width(seg_text, rel_b, self.tab_size);
+                                    if wx.is_finite()
+                                        && wx + font.char_width >= code_clip_rect.min_x()
+                                        && wx <= code_clip_rect.max_x()
+                                    {
+                                        let glyph = if ch == '\t' { "→" } else { "·" };
+                                        scene.push_finite_text(
+                                            GlyphRun::new(
+                                                glyph.to_string(),
+                                                Point::new(wx, line_y),
+                                                Rect::from_xywh(
+                                                    wx,
+                                                    line_y,
+                                                    font.char_width.max(4.0),
+                                                    font.line_height,
+                                                ),
+                                                theme.editor_extra.whitespace_fg,
+                                                font.font_size,
+                                            )
+                                            .with_font_metrics(font),
+                                        );
+                                    }
+                                }
+                            }
+                            u16_col += ch_u16;
+                        }
+                    }
+                }
+
+                // 5c2c. `editor.renderControlCharacters`
+                if self.render_control_characters {
+                    for (rel_b, ch) in seg_text.char_indices() {
+                        if let Some(label) = control_char_display(ch) {
+                            let cx = seg_origin_x
+                                + font.line_prefix_width(seg_text, rel_b, self.tab_size);
+                            let badge_size = (font.font_size * 0.82).max(8.0);
+                            let bw = font.text_width_sized(&label, badge_size).max(font.char_width);
+                            if cx.is_finite()
+                                && cx + bw >= code_clip_rect.min_x()
+                                && cx <= code_clip_rect.max_x()
+                            {
+                                let badge_rect = Rect::from_xywh(
+                                    cx,
+                                    line_y + 1.0,
+                                    bw + 2.0,
+                                    (font.line_height - 2.0).max(4.0),
+                                );
+                                scene.push_finite_quad(
+                                    Quad::new(badge_rect)
+                                        .with_border(theme.editor_extra.unicode_highlight_border, 1.0)
+                                        .with_corner_radius(2.0),
+                                );
+                                scene.push_finite_text(
+                                    GlyphRun::new(
+                                        label,
+                                        Point::new(cx + 1.0, line_y + 1.0),
+                                        badge_rect,
+                                        theme.editor_extra.unicode_highlight_border,
+                                        badge_size,
+                                    )
+                                    .with_font_metrics(font),
+                                );
+                            }
                         }
                     }
                 }
@@ -5748,8 +8023,13 @@ impl View for EditorView {
                 }
             }
 
-            // 5e. Cursors on this visual segment
+            // 5e. Cursors on this visual segment (`editor.cursorStyle` + overtype + drag-drop caret)
             if self.is_focused && self.cursor_blink_visible {
+                let eff_style = if self.overtype_mode && self.cursor_style == CursorStyle::Line {
+                    CursorStyle::Block
+                } else {
+                    self.cursor_style
+                };
                 for sel in &self.cursor_state.selections {
                     if sel.active.line == line_idx {
                         let on_seg = if seg.is_last_segment {
@@ -5769,18 +8049,117 @@ impl View for EditorView {
                             } else {
                                 0.0
                             };
-                            let rel_x = font.line_utf16_col_x(
-                                seg_text,
-                                sel.active.column.saturating_sub(seg.utf16_start),
-                                self.tab_size,
-                            );
+                            let rel_u16 = sel.active.column.saturating_sub(seg.utf16_start);
+                            let rel_x = font.line_utf16_col_x(seg_text, rel_u16, self.tab_size);
                             let cursor_x = seg_origin_x + rel_x + extra_shift;
-                            let cursor_rect =
-                                Rect::from_xywh(cursor_x, line_y, 2.0, font.line_height);
-                            scene.push_finite_quad(
-                                Quad::new(cursor_rect).with_background(theme.editor_cursor),
-                            );
+                            let next_x =
+                                font.line_utf16_col_x(seg_text, rel_u16.saturating_add(1), self.tab_size);
+                            let cell_w = if next_x > rel_x {
+                                (next_x - rel_x).max(font.char_width.max(4.0))
+                            } else {
+                                font.char_width.max(4.0)
+                            };
+                            match eff_style {
+                                CursorStyle::Line => {
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            cursor_x,
+                                            line_y,
+                                            2.0,
+                                            font.line_height,
+                                        ))
+                                        .with_background(theme.editor_cursor),
+                                    );
+                                }
+                                CursorStyle::LineThin => {
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            cursor_x,
+                                            line_y,
+                                            1.0,
+                                            font.line_height,
+                                        ))
+                                        .with_background(theme.editor_cursor),
+                                    );
+                                }
+                                CursorStyle::Block => {
+                                    let c = theme.editor_cursor;
+                                    let block_bg = Rgba::new(c.r, c.g, c.b, (c.a * 0.55).max(0.35));
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            cursor_x,
+                                            line_y,
+                                            cell_w,
+                                            font.line_height,
+                                        ))
+                                        .with_background(block_bg),
+                                    );
+                                }
+                                CursorStyle::BlockOutline => {
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            cursor_x,
+                                            line_y,
+                                            cell_w,
+                                            font.line_height,
+                                        ))
+                                        .with_border(theme.editor_cursor, 1.0),
+                                    );
+                                }
+                                CursorStyle::Underline => {
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            cursor_x,
+                                            line_y + font.line_height - 2.0,
+                                            cell_w,
+                                            2.0,
+                                        ))
+                                        .with_background(theme.editor_cursor),
+                                    );
+                                }
+                                CursorStyle::UnderlineThin => {
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            cursor_x,
+                                            line_y + font.line_height - 1.0,
+                                            cell_w,
+                                            1.0,
+                                        ))
+                                        .with_background(theme.editor_cursor),
+                                    );
+                                }
+                            }
                         }
+                    }
+                }
+            }
+            if let DragSelectionMode::DragText {
+                moved: true,
+                drop_target,
+                ..
+            } = self.drag_mode
+            {
+                if drop_target.line == line_idx {
+                    let on_seg = if seg.is_last_segment {
+                        drop_target.column >= seg.utf16_start
+                    } else {
+                        drop_target.column >= seg.utf16_start && drop_target.column < seg.utf16_end
+                    };
+                    if on_seg {
+                        let rel_x = font.line_utf16_col_x(
+                            seg_text,
+                            drop_target.column.saturating_sub(seg.utf16_start),
+                            self.tab_size,
+                        );
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(
+                                seg_origin_x + rel_x,
+                                line_y,
+                                2.0,
+                                font.line_height,
+                            ))
+                            .with_background(theme.editor_cursor),
+                        );
                     }
                 }
             }
@@ -6019,7 +8398,7 @@ impl View for EditorView {
             );
         }
 
-        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler ticks
+        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler markers
         if let Some(vtrack) = self.vertical_scrollbar_rect(bounds, gutter_w) {
             if total_rows > 1 {
                 let thumb_bg = if self
@@ -6044,68 +8423,203 @@ impl View for EditorView {
                         .with_background(thumb_bg)
                         .with_corner_radius(3.0),
                 );
-                let denom = line_count.max(1) as f32;
-                for diag in &self.diagnostics {
-                    let frac = (diag.range.start.line as f32 / denom).clamp(0.0, 1.0);
-                    let tick_y = vtrack.min_y() + frac * (vtrack.height() - 3.0).max(0.0);
-                    let tick_color = match diag.severity {
-                        DiagnosticSeverity::Error => theme.editor_extra.overview_ruler_error,
-                        DiagnosticSeverity::Warning => theme.editor_extra.overview_ruler_warning,
-                        DiagnosticSeverity::Information | DiagnosticSeverity::Hint => {
-                            theme.editor_extra.overview_ruler_info
-                        }
-                    };
-                    scene.push_finite_quad(
-                        Quad::new(Rect::from_xywh(
-                            vtrack.min_x() + 2.0,
-                            tick_y,
-                            (vtrack.width() - 4.0).max(2.0),
-                            3.0,
-                        ))
-                        .with_background(tick_color),
+            }
+
+            let denom = line_count.max(1) as f32;
+            let inner_x = vtrack.min_x() + 1.0;
+            let inner_w = (vtrack.width() - 2.0).max(2.0);
+            let lane_w = (inner_w / 3.0).max(2.0);
+            let right_lane_x = inner_x + lane_w * 2.0;
+            let right_lane_w = (inner_w - lane_w * 2.0).max(2.0);
+            let push_ruler_tick = |scene: &mut Scene, line: usize, x: f32, w: f32, h: f32, color: Rgba| {
+                let frac = (line as f32 / denom).clamp(0.0, 1.0);
+                let tick_y = vtrack.min_y() + frac * (vtrack.height() - h).max(0.0);
+                scene.push_finite_quad(
+                    Quad::new(Rect::from_xywh(x, tick_y, w, h)).with_background(color),
+                );
+            };
+
+            // Left lane: Git diff markers (`git_diff_lines`)
+            for (&line, &kind) in self.git_diff_lines.iter().take(512) {
+                let color = match kind {
+                    GitGutterChangeKind::Added => theme.editor_extra.overview_ruler_added,
+                    GitGutterChangeKind::Modified => theme.editor_extra.overview_ruler_modified,
+                    GitGutterChangeKind::Deleted => theme.editor_extra.overview_ruler_deleted,
+                };
+                push_ruler_tick(scene, line, inner_x, lane_w, 3.0, color);
+            }
+
+            // Center lane: Find matches, occurrence highlights, matching brackets, and selections
+            if self.find_replace.is_visible {
+                for m in self.find_replace.matches.iter().take(512) {
+                    push_ruler_tick(
+                        scene,
+                        m.range.start.line,
+                        inner_x + lane_w,
+                        lane_w,
+                        3.0,
+                        theme.editor_extra.overview_ruler_find_match,
                     );
                 }
             }
-            // Overview ruler markers from active editor decorations
-            if !self.decorations.is_empty() {
-                let denom = line_count.max(1) as f32;
-                let inner_x = vtrack.min_x() + 1.0;
-                let inner_w = (vtrack.width() - 2.0).max(2.0);
-                let lane_w = (inner_w / 3.0).max(2.0);
-                for (dec_key, items) in &self.decorations {
-                    let base_opts = self.decoration_types.get(dec_key);
-                    for item in items {
-                        let ruler_color = item
-                            .render_options_override
-                            .as_ref()
-                            .and_then(|o| o.overview_ruler_color)
-                            .or_else(|| base_opts.and_then(|b| b.overview_ruler_color));
-                        let Some(color) = ruler_color else {
-                            continue;
-                        };
-                        let lane = item
-                            .render_options_override
-                            .as_ref()
-                            .and_then(|o| o.overview_ruler_lane)
-                            .or_else(|| base_opts.and_then(|b| b.overview_ruler_lane));
-                        let opacity = item
-                            .render_options_override
-                            .as_ref()
-                            .and_then(|o| o.opacity)
-                            .or_else(|| base_opts.and_then(|b| b.opacity));
-                        let (tick_x, tick_w) = match lane {
-                            Some(1) => (inner_x, lane_w),
-                            Some(2) => (inner_x + lane_w, lane_w),
-                            Some(4) => (inner_x + lane_w * 2.0, (inner_w - lane_w * 2.0).max(2.0)),
-                            _ => (inner_x, inner_w),
-                        };
-                        let frac = (item.range.start.line as f32 / denom).clamp(0.0, 1.0);
-                        let tick_y = vtrack.min_y() + frac * (vtrack.height() - 3.0).max(0.0);
-                        scene.push_finite_quad(
-                            Quad::new(Rect::from_xywh(tick_x, tick_y, tick_w, 3.0))
-                                .with_background(decorations::apply_opacity(color, opacity)),
-                        );
+            for &occ_line in occurrence_ruler_lines.iter().take(256) {
+                push_ruler_tick(
+                    scene,
+                    occ_line,
+                    inner_x + lane_w,
+                    lane_w,
+                    2.0,
+                    theme.editor_extra.overview_ruler_word_highlight,
+                );
+            }
+            if let Some((b1, b2)) = matching_brackets {
+                push_ruler_tick(
+                    scene,
+                    b1.line,
+                    inner_x + lane_w,
+                    lane_w,
+                    2.0,
+                    theme.editor_extra.overview_ruler_bracket_match,
+                );
+                if b2.line != b1.line {
+                    push_ruler_tick(
+                        scene,
+                        b2.line,
+                        inner_x + lane_w,
+                        lane_w,
+                        2.0,
+                        theme.editor_extra.overview_ruler_bracket_match,
+                    );
+                }
+            }
+            if self.is_focused && total_rows > 1 {
+                for sel in self.cursor_state.selections.iter().take(32) {
+                    push_ruler_tick(
+                        scene,
+                        sel.active.line,
+                        inner_x + lane_w,
+                        lane_w,
+                        2.0,
+                        theme.editor_extra.overview_ruler_selection_highlight,
+                    );
+                }
+            }
+
+            // Right lane: Diagnostics markers
+            for diag in self.diagnostics.iter().take(512) {
+                let tick_color = match diag.severity {
+                    DiagnosticSeverity::Error => theme.editor_extra.overview_ruler_error,
+                    DiagnosticSeverity::Warning => theme.editor_extra.overview_ruler_warning,
+                    DiagnosticSeverity::Information | DiagnosticSeverity::Hint => {
+                        theme.editor_extra.overview_ruler_info
                     }
+                };
+                push_ruler_tick(
+                    scene,
+                    diag.range.start.line,
+                    right_lane_x,
+                    right_lane_w,
+                    3.0,
+                    tick_color,
+                );
+            }
+
+            // Simple `LineDecoration` markers from `DecorationModel`
+            if !self.decoration_model.is_empty() {
+                for dec in self.decoration_model.all().iter().take(512) {
+                    let dec_line = dec.range.start.line;
+                    match dec.kind {
+                        DecorationKind::GitAdded => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            inner_x,
+                            lane_w,
+                            3.0,
+                            theme.editor_extra.overview_ruler_added,
+                        ),
+                        DecorationKind::GitModified => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            inner_x,
+                            lane_w,
+                            3.0,
+                            theme.editor_extra.overview_ruler_modified,
+                        ),
+                        DecorationKind::GitDeleted => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            inner_x,
+                            lane_w,
+                            3.0,
+                            theme.editor_extra.overview_ruler_deleted,
+                        ),
+                        DecorationKind::ErrorSquiggle => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            right_lane_x,
+                            right_lane_w,
+                            3.0,
+                            theme.editor_extra.overview_ruler_error,
+                        ),
+                        DecorationKind::WarningSquiggle => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            right_lane_x,
+                            right_lane_w,
+                            3.0,
+                            theme.editor_extra.overview_ruler_warning,
+                        ),
+                        DecorationKind::InfoSquiggle | DecorationKind::HintSquiggle => {
+                            push_ruler_tick(
+                                scene,
+                                dec_line,
+                                right_lane_x,
+                                right_lane_w,
+                                3.0,
+                                theme.editor_extra.overview_ruler_info,
+                            )
+                        }
+                        DecorationKind::SelectionHighlight => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            inner_x + lane_w,
+                            lane_w,
+                            2.0,
+                            theme.editor_extra.overview_ruler_selection_highlight,
+                        ),
+                        DecorationKind::WordHighlight => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            inner_x + lane_w,
+                            lane_w,
+                            2.0,
+                            theme.editor_extra.overview_ruler_word_highlight,
+                        ),
+                        DecorationKind::Custom(_) => push_ruler_tick(
+                            scene,
+                            dec_line,
+                            inner_x,
+                            inner_w,
+                            3.0,
+                            theme.editor_info_foreground,
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+
+            // Overview ruler markers from `DecorationModel` / `TextEditorDecorationType`
+            if self.decoration_model.has_typed_decorations() {
+                for OverviewRulerMarker { line, color, lane } in
+                    self.decoration_model.overview_ruler_markers().into_iter().take(512)
+                {
+                    let (tick_x, tick_w) = match lane {
+                        1 => (inner_x, lane_w),
+                        2 => (inner_x + lane_w, lane_w),
+                        4 => (right_lane_x, right_lane_w),
+                        _ => (inner_x, inner_w),
+                    };
+                    push_ruler_tick(scene, line, tick_x, tick_w, 3.0, color);
                 }
             }
         }
@@ -6289,8 +8803,12 @@ impl View for EditorView {
         // Selection changes that do not edit text feed `cursorUndo`.
         let selections_before = self.cursor_state.selections.clone();
         let edits_before = self.undo_stack.past_len();
+        let hist_before = self.selection_history.len();
+        let redo_before = self.selection_redo_history.len();
         let result = self.handle_editor_event(event, bounds);
         if self.undo_stack.past_len() == edits_before
+            && self.selection_history.len() == hist_before
+            && self.selection_redo_history.len() == redo_before
             && self.cursor_state.selections != selections_before
             && !matches!(event, InputEvent::MouseMove(_))
         {
@@ -6301,6 +8819,28 @@ impl View for EditorView {
 }
 
 impl EditorView {
+    pub(crate) fn build_visual_layout(
+        &self,
+        buf: &PieceTable,
+        max_cols: Option<usize>,
+    ) -> VisualLayout {
+        VisualLayout::build_with_thresholds(
+            buf,
+            &self.folding_model,
+            max_cols,
+            self.large_file_byte_threshold,
+            self.large_file_line_threshold,
+        )
+    }
+
+    fn lightbulb_x(&self, bounds: Rect, gutter_w: f32, line_idx: usize) -> f32 {
+        if self.folding_model.is_foldable(line_idx) {
+            bounds.min_x() + 16.0
+        } else {
+            bounds.min_x() + gutter_w - 16.0
+        }
+    }
+
     fn handle_editor_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
         let font = {
             let mut guard = self.last_render_bounds.lock();
@@ -6327,6 +8867,7 @@ impl EditorView {
             InputEvent::MouseDown(mouse) => {
                 self.hovered_diagnostic = None;
                 self.hover_position = None;
+                self.pending_chord = None;
                 if !bounds.is_finite_positive()
                     || !mouse.position.x.is_finite()
                     || !mouse.position.y.is_finite()
@@ -6719,6 +9260,33 @@ impl EditorView {
                         return EventResult::Consumed;
                     }
 
+                    // Alt+Click adds or removes an independent cursor at the clicked position.
+                    if mouse.modifiers.alt
+                        && !mouse.modifiers.ctrl
+                        && !mouse.modifiers.shift
+                        && !mouse.modifiers.meta
+                    {
+                        self.preferred_visual_col = None;
+                        self.column_select_anchor = None;
+                        self.column_select_focus = None;
+                        if let Some(existing_idx) = self
+                            .cursor_state
+                            .selections
+                            .iter()
+                            .position(|s| s.is_empty() && s.active == target)
+                        {
+                            if self.cursor_state.selections.len() > 1 {
+                                self.cursor_state.selections.remove(existing_idx);
+                            }
+                        } else {
+                            self.cursor_state.add_selection(Selection::cursor(target));
+                            self.cursor_state.normalize_and_merge();
+                        }
+                        self.is_selecting = false;
+                        self.drag_mode = DragSelectionMode::None;
+                        return EventResult::Consumed;
+                    }
+
                     // Determine single/double/triple click via click_count or rapid click proximity
                     let now = Instant::now();
                     let clicks = if mouse.click_count >= 2 {
@@ -6742,6 +9310,8 @@ impl EditorView {
                     self.last_click_pos = Some(mouse.position);
                     self.consecutive_clicks = clicks;
                     self.preferred_visual_col = None;
+                    self.column_select_anchor = None;
+                    self.column_select_focus = None;
 
                     if clicks >= 3 {
                         let line_sel = self.whole_line_selection(target.line);
@@ -6760,6 +9330,24 @@ impl EditorView {
                         self.cursor_state.set_primary(target);
                         self.is_selecting = true;
                         self.drag_mode = DragSelectionMode::Column(target);
+                    } else if !mouse.modifiers.shift
+                        && !mouse.modifiers.ctrl
+                        && !mouse.modifiers.alt
+                        && !mouse.modifiers.meta
+                        && mouse.button == MouseButton::Left
+                        && !self.is_read_only
+                        && self.cursor_state.selections.len() == 1
+                        && !self.cursor_state.primary().is_empty()
+                        && target >= self.cursor_state.primary().start()
+                        && target <= self.cursor_state.primary().end()
+                    {
+                        let source = self.cursor_state.primary().clone();
+                        self.is_selecting = true;
+                        self.drag_mode = DragSelectionMode::DragText {
+                            source,
+                            drop_target: target,
+                            moved: false,
+                        };
                     } else {
                         if mouse.modifiers.shift {
                             self.cursor_state.primary_mut().active = target;
@@ -6809,8 +9397,7 @@ impl EditorView {
                                 self.clamp_cursors_to_visible();
                             }
                             let buf = self.buffer.read();
-                            let visual =
-                                VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
+                            let visual = self.build_visual_layout(&buf, max_wrap_cols);
                             let max_st = visual.total_rows().saturating_sub(1) as f32;
                             self.scroll_top = if self.scroll_top.is_finite() {
                                 self.scroll_top.clamp(0.0, max_st)
@@ -6819,6 +9406,15 @@ impl EditorView {
                             };
                         }
                         return EventResult::Consumed;
+                    }
+
+                    // Quick Fix lightbulb click in gutter triggers QuickFix action.
+                    if self.has_quick_fix_on_line(line_idx) {
+                        let bulb_x = self.lightbulb_x(bounds, gutter_w, line_idx);
+                        if mouse.position.x >= bulb_x - 2.0 && mouse.position.x <= bulb_x + 14.0 {
+                            self.trigger_quick_fix(Position::new(line_idx, 0));
+                            return EventResult::Consumed;
+                        }
                     }
 
                     let line_1based = line_idx + 1;
@@ -7024,6 +9620,28 @@ impl EditorView {
                     return EventResult::Consumed;
                 }
 
+                // Handle pending chords (`Ctrl+K Ctrl+D`, `Ctrl+K Ctrl+F`) before single-key shortcuts like `Ctrl+F`.
+                if let Some(chord) = self.pending_chord.take() {
+                    match chord {
+                        PendingChord::CtrlK => {
+                            if !key.modifiers.alt && !key.modifiers.meta {
+                                match key.key {
+                                    KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => {
+                                        self.move_selection_to_next_find_match();
+                                        return EventResult::Consumed;
+                                    }
+                                    KeyCode::Char(c) if c.eq_ignore_ascii_case(&'f') => {
+                                        self.request_format_selection();
+                                        return EventResult::Consumed;
+                                    }
+                                    KeyCode::Escape => return EventResult::Consumed,
+                                    _ => {}
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // Direct Find/Replace shortcuts (when not intercepted by WorkbenchWindow keybindings)
                 if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta && !key.modifiers.shift {
                     if key.key == KeyCode::Char('f') {
@@ -7131,15 +9749,117 @@ impl EditorView {
                     }
                 }
 
-                // Multi-cursor & folding direct keybindings
+                // Multi-cursor, navigation & folding direct keybindings
                 if key.modifiers.ctrl
                     && !key.modifiers.alt
                     && !key.modifiers.meta
                     && !key.modifiers.shift
-                    && key.key == KeyCode::Char('d')
                 {
-                    self.add_selection_to_next_find_match();
-                    return EventResult::Consumed;
+                    match key.key {
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'k') => {
+                            self.pending_chord = Some(PendingChord::CtrlK);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'d') => {
+                            self.add_selection_to_next_find_match();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l') => {
+                            self.select_line();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
+                            self.cursor_undo();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'j') => {
+                            self.join_lines();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'t') => {
+                            self.transpose_characters();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('.') => {
+                            let pos = self.primary_position();
+                            self.trigger_quick_fix(pos);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Enter => {
+                            self.insert_line_below();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Backspace => {
+                            self.delete_word_left();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Delete => {
+                            self.delete_word_right();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowUp => {
+                            self.scroll_viewport_lines(-1.0);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown => {
+                            self.scroll_viewport_lines(1.0);
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
+                // Ctrl+ArrowLeft/Right (word motion) and Ctrl+Home/End (document bounds)
+                if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
+                    match key.key {
+                        KeyCode::ArrowLeft => {
+                            self.move_cursor_word_left(key.modifiers.shift);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowRight => {
+                            self.move_cursor_word_right(key.modifiers.shift);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Home => {
+                            self.move_cursor_document_start(key.modifiers.shift);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::End => {
+                            self.move_cursor_document_end(key.modifiers.shift);
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
+                // Ctrl+Shift+Alt+Arrows/PageUp/PageDown: visual-column box selection
+                if key.modifiers.ctrl && key.modifiers.shift && key.modifiers.alt && !key.modifiers.meta
+                {
+                    match key.key {
+                        KeyCode::ArrowUp => {
+                            self.column_select_up();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown => {
+                            self.column_select_down();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowLeft => {
+                            self.column_select_left();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowRight => {
+                            self.column_select_right();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::PageUp => {
+                            self.column_select_page_up();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::PageDown => {
+                            self.column_select_page_down();
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
+                    }
                 }
                 if key.modifiers.ctrl && key.modifiers.alt && !key.modifiers.meta && !key.modifiers.shift {
                     if key.key == KeyCode::ArrowUp {
@@ -7151,15 +9871,54 @@ impl EditorView {
                     }
                 }
                 if key.modifiers.ctrl && key.modifiers.shift && !key.modifiers.alt && !key.modifiers.meta {
-                    if matches!(key.key, KeyCode::Char('[') | KeyCode::Char('{')) {
-                        self.fold_at_cursor();
-                        return EventResult::Consumed;
-                    } else if matches!(key.key, KeyCode::Char(']') | KeyCode::Char('}')) {
-                        self.unfold_at_cursor();
-                        return EventResult::Consumed;
-                    } else if key.key == KeyCode::Char('/') {
-                        self.toggle_block_comment();
-                        return EventResult::Consumed;
+                    match key.key {
+                        KeyCode::Char('[') | KeyCode::Char('{') => {
+                            self.fold_at_cursor();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(']') | KeyCode::Char('}') => {
+                            self.unfold_at_cursor();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('/') => {
+                            self.toggle_block_comment();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('\\') | KeyCode::Char('|') => {
+                            self.jump_to_matching_bracket();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'k') => {
+                            self.delete_lines();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'l') => {
+                            self.select_highlights();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'u') => {
+                            self.cursor_redo();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Enter => {
+                            self.insert_line_above();
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
+                // Shift+Alt+A block comment; Shift+Alt+I add cursors to line ends
+                if key.modifiers.shift && key.modifiers.alt && !key.modifiers.ctrl && !key.modifiers.meta {
+                    match key.key {
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'a') => {
+                            self.toggle_block_comment();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char(c) if c.eq_ignore_ascii_case(&'i') => {
+                            self.add_cursors_to_line_ends();
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
                     }
                 }
 
@@ -7344,6 +10103,14 @@ impl EditorView {
                         self.move_cursor_end(key.modifiers.shift);
                         EventResult::Consumed
                     }
+                    KeyCode::PageUp => {
+                        self.move_cursor_page_up(key.modifiers.shift);
+                        EventResult::Consumed
+                    }
+                    KeyCode::PageDown => {
+                        self.move_cursor_page_down(key.modifiers.shift);
+                        EventResult::Consumed
+                    }
                     KeyCode::Backspace => {
                         let before_off = if self.snippet_session.is_some()
                             && self.cursor_state.selections.len() == 1
@@ -7394,7 +10161,7 @@ impl EditorView {
                         EventResult::Consumed
                     }
                     KeyCode::Space if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                        self.insert_text(" ");
+                        self.handle_char_input_with_brackets(" ");
                         EventResult::Consumed
                     }
                     KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
@@ -7610,6 +10377,18 @@ impl EditorView {
                                     Selection::new(anchor_sel.active, target_sel.anchor);
                             }
                         }
+                        DragSelectionMode::DragText {
+                            source,
+                            drop_target,
+                            moved,
+                        } => {
+                            let now_moved = moved || target != drop_target;
+                            self.drag_mode = DragSelectionMode::DragText {
+                                source,
+                                drop_target: target,
+                                moved: now_moved,
+                            };
+                        }
                     }
                     self.preferred_visual_col = None;
                     return EventResult::Consumed;
@@ -7677,14 +10456,29 @@ impl EditorView {
                     EventResult::Ignored
                 }
             }
-            InputEvent::MouseUp(_) => {
+            InputEvent::MouseUp(mouse) => {
                 let was_active = self.minimap_dragging
                     || self.scrollbar_dragging.is_some()
                     || self.is_selecting;
+                let prev_drag_mode =
+                    std::mem::replace(&mut self.drag_mode, DragSelectionMode::None);
                 self.minimap_dragging = false;
                 self.scrollbar_dragging = None;
                 self.is_selecting = false;
-                self.drag_mode = DragSelectionMode::None;
+                if let DragSelectionMode::DragText {
+                    source,
+                    drop_target,
+                    moved,
+                } = prev_drag_mode
+                {
+                    if moved && (drop_target < source.start() || drop_target > source.end()) {
+                        self.drag_drop_selection(drop_target, mouse.modifiers.ctrl);
+                    } else {
+                        self.cursor_state.clear_secondary_cursors();
+                        self.cursor_state.set_primary(drop_target);
+                    }
+                    return EventResult::Consumed;
+                }
                 if was_active {
                     EventResult::Consumed
                 } else {
@@ -7748,6 +10542,121 @@ impl EditorView {
             _ => EventResult::Ignored,
         }
     }
+}
+
+fn line_visual_indent_cols(line: &str, tab_size: usize) -> Option<usize> {
+    let ts = tab_size.max(1);
+    let mut cols = 0usize;
+    for ch in line.chars() {
+        match ch {
+            ' ' => cols += 1,
+            '\t' => cols += ts - (cols % ts),
+            _ => return Some(cols),
+        }
+    }
+    None
+}
+
+fn is_word_boundary_char(ch: char, separators: &str) -> bool {
+    !ch.is_whitespace() && !separators.contains(ch)
+}
+
+fn control_char_display(ch: char) -> Option<String> {
+    match ch {
+        '\t' | '\n' | '\r' => None,
+        '\x00'..='\x1f' => Some(format!("^{}", (ch as u8 + b'@') as char)),
+        '\x7f' => Some("^?".to_string()),
+        '\u{200B}'
+        | '\u{200C}'
+        | '\u{200D}'
+        | '\u{200E}'
+        | '\u{200F}'
+        | '\u{202A}'..='\u{202E}'
+        | '\u{2066}'..='\u{2069}'
+        | '\u{FEFF}' => Some(format!("U+{:04X}", ch as u32)),
+        _ => None,
+    }
+}
+
+fn normalize_text_eol(text: &str, eol: &str) -> String {
+    let want_crlf = eol == "\r\n";
+    let mut out = String::with_capacity(text.len() + if want_crlf { 8 } else { 0 });
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(if want_crlf { "\r\n" } else { "\n" });
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+        } else if bytes[i] == b'\n' {
+            out.push_str(if want_crlf { "\r\n" } else { "\n" });
+            i += 1;
+        } else if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn reindent_pasted_multiline(text: &str, target_indent: &str, eol: &str) -> String {
+    let lf = normalize_text_eol(text, "\n");
+    let lines: Vec<&str> = lf.split('\n').collect();
+    if lines.len() <= 1 {
+        return normalize_text_eol(text, eol);
+    }
+    let min_indent = lines
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            l.bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count()
+        })
+        .min()
+        .unwrap_or(0);
+
+    let mut out = String::with_capacity(lf.len() + lines.len() * (target_indent.len() + 2));
+    for (idx, line) in lines.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(eol);
+        }
+        let leading = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let strip = min_indent.min(leading);
+        let stripped = &line[strip..];
+        if idx == 0 {
+            // Cursor is already positioned after `target_indent` on line 0.
+            out.push_str(stripped);
+        } else if line.trim().is_empty() {
+            // Do not inject trailing spaces onto blank intermediate/final lines.
+        } else {
+            out.push_str(target_indent);
+            out.push_str(stripped);
+        }
+    }
+    out
+}
+
+fn adapt_enter_action_eol(raw_ins: &str, raw_back: usize, eol: &str) -> (String, usize) {
+    if eol != "\r\n" {
+        return (raw_ins.to_string(), raw_back);
+    }
+    let mut split = raw_ins.len().saturating_sub(raw_back);
+    while split > 0 && !raw_ins.is_char_boundary(split) {
+        split -= 1;
+    }
+    let head = normalize_text_eol(&raw_ins[..split], eol);
+    let tail = normalize_text_eol(&raw_ins[split..], eol);
+    let back = tail.len();
+    (format!("{head}{tail}"), back)
 }
 
 fn clamp_utf16_col(s: &str, desired_col: usize) -> usize {
@@ -7877,9 +10786,30 @@ fn push_clipped_code_glyph_run(
     scene.push_text(run);
 }
 
-fn compute_code_only_bracket_mask(text: &str, lang: &str) -> Vec<bool> {
-    let bytes = text.as_bytes();
-    let mut mask = vec![true; bytes.len()];
+#[derive(Debug, Clone, Copy, Default)]
+struct BracketScanState {
+    block_comment_depth: usize,
+    in_html_comment: bool,
+    rust_raw_hashes: Option<usize>,
+}
+
+impl BracketScanState {
+    fn reset_on_long_line(&mut self) {
+        self.block_comment_depth = 0;
+        self.in_html_comment = false;
+        self.rust_raw_hashes = None;
+    }
+}
+
+/// Scan a single line for code-only bracket positions `(byte_offset_in_line, byte)` while
+/// updating cross-line comment/raw-string state. Never allocates a full-buffer string or mask.
+fn scan_line_code_brackets(
+    line: &str,
+    lang: &str,
+    state: &mut BracketScanState,
+    mut out: Option<&mut Vec<(usize, u8)>>,
+) {
+    let bytes = line.as_bytes();
     let hash_comments = matches!(
         lang,
         "python"
@@ -7900,52 +10830,85 @@ fn compute_code_only_bracket_mask(text: &str, lang: &str) -> Vec<bool> {
 
     let mut i = 0usize;
     while i < bytes.len() {
-        if hash_comments && bytes[i] == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                mask[i] = false;
-                i += 1;
+        if state.in_html_comment {
+            if let Some(pos) = bytes[i..].windows(3).position(|w| w == b"-->") {
+                i += pos + 3;
+                state.in_html_comment = false;
+                continue;
+            } else {
+                return;
             }
+        }
+        if state.block_comment_depth > 0 {
+            if rust_like && bytes[i..].starts_with(b"/*") {
+                state.block_comment_depth += 1;
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(b"*/") {
+                state.block_comment_depth -= 1;
+                i += 2;
+                continue;
+            }
+            i += 1;
             continue;
         }
-        if html_comments && bytes[i..].starts_with(b"<!--") {
-            let end = bytes[i + 4..]
-                .windows(3)
-                .position(|w| w == b"-->")
-                .map_or(bytes.len(), |p| i + 4 + p + 3);
-            for m in &mut mask[i..end] {
-                *m = false;
+        if let Some(hashes) = state.rust_raw_hashes {
+            if bytes[i] == b'"' {
+                let end = i + 1 + hashes;
+                if end <= bytes.len() && bytes[i + 1..end].iter().all(|&b| b == b'#') {
+                    state.rust_raw_hashes = None;
+                    i = end;
+                    continue;
+                }
             }
-            i = end;
+            i += 1;
+            continue;
+        }
+
+        if hash_comments && bytes[i] == b'#' {
+            return;
+        }
+        if html_comments && bytes[i..].starts_with(b"<!--") {
+            state.in_html_comment = true;
+            i += 4;
             continue;
         }
         if !hash_comments && !html_comments && bytes[i..].starts_with(b"//") {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                mask[i] = false;
-                i += 1;
-            }
-            continue;
+            return;
         }
         if !hash_comments && !html_comments && bytes[i..].starts_with(b"/*") {
-            let end = bytes[i + 2..]
-                .windows(2)
-                .position(|w| w == b"*/")
-                .map_or(bytes.len(), |p| i + 2 + p + 2);
-            for m in &mut mask[i..end] {
-                *m = false;
-            }
-            i = end;
+            state.block_comment_depth = 1;
+            i += 2;
             continue;
         }
+
+        // Rust raw strings: `r"..."`, `r#"..."#`, `br#"..."#`
+        if rust_like
+            && bytes[i] == b'r'
+            && (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_')
+                || (bytes[i - 1] == b'b'
+                    && (i == 1
+                        || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'))))
+        {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] == b'#' {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'"' {
+                state.rust_raw_hashes = Some(j - (i + 1));
+                i = j + 1;
+                continue;
+            }
+        }
+
         if bytes[i] == b'"' {
-            mask[i] = false;
             i += 1;
             while i < bytes.len() {
                 let b = bytes[i];
-                mask[i] = false;
                 if b == b'\\' && i + 1 < bytes.len() {
-                    i += 1;
-                    mask[i] = false;
-                    i += 1;
+                    i += 2;
                     continue;
                 }
                 i += 1;
@@ -7957,33 +10920,22 @@ fn compute_code_only_bracket_mask(text: &str, lang: &str) -> Vec<bool> {
         }
         if bytes[i] == b'\'' {
             if rust_like {
-                // Only treat `'...'` as char literal if closed quickly on same line
-                let rest = &text[i + 1..];
+                let rest = &line[i + 1..];
                 let mut chars = rest.char_indices();
                 let mut char_lit_end = None;
-                if let Some((idx1, c1)) = chars.next() {
+                if let Some((_, c1)) = chars.next() {
                     if c1 == '\\' {
-                        // Escape sequence up to 12 bytes before closing `'`
                         for (idxk, ck) in chars.by_ref().take(12) {
-                            if ck == '\n' {
-                                break;
-                            }
                             if ck == '\'' {
                                 char_lit_end = Some(i + 1 + idxk + 1);
                                 break;
                             }
                         }
-                    } else if c1 != '\n' {
-                        let _ = idx1;
-                        if let Some((idx2, '\'')) = chars.next() {
-                            char_lit_end = Some(i + 1 + idx2 + 1);
-                        }
+                    } else if let Some((idx2, '\'')) = chars.next() {
+                        char_lit_end = Some(i + 1 + idx2 + 1);
                     }
                 }
                 if let Some(end) = char_lit_end {
-                    for m in &mut mask[i..end] {
-                        *m = false;
-                    }
                     i = end;
                     continue;
                 }
@@ -7991,28 +10943,29 @@ fn compute_code_only_bracket_mask(text: &str, lang: &str) -> Vec<bool> {
                 i += 1;
                 continue;
             } else {
-                mask[i] = false;
                 i += 1;
                 while i < bytes.len() {
                     let b = bytes[i];
-                    mask[i] = false;
                     if b == b'\\' && i + 1 < bytes.len() {
-                        i += 1;
-                        mask[i] = false;
-                        i += 1;
+                        i += 2;
                         continue;
                     }
                     i += 1;
-                    if b == b'\'' || b == b'\n' {
+                    if b == b'\'' {
                         break;
                     }
                 }
                 continue;
             }
         }
+
+        if matches!(bytes[i], b'(' | b')' | b'[' | b']' | b'{' | b'}') {
+            if let Some(vec) = out.as_deref_mut() {
+                vec.push((i, bytes[i]));
+            }
+        }
         i += 1;
     }
-    mask
 }
 
 fn render_squiggly_wave(scene: &mut Scene, start_x: f32, end_x: f32, y: f32, color: Rgba) {
@@ -11925,9 +14878,12 @@ mod tests {
         );
         assert_eq!(ui_view.primary_position().line, 0);
 
-        // 4. Large file (>4 MB) virtualization: O(1) layout, skipped folding, fast render
-        let line = "pub fn big_file_line_content_padding_0123456789abcdef() -> usize { 42 }\n";
-        let big = line.repeat(70_000); // ~4.9 MB & 70,000 lines
+        // 4. Large file (>= 20 MB or >= 300,000 lines) virtualization: O(1) layout, skipped folding, fast render
+        let medium = "pub fn f() -> usize { 42 }\n".repeat(10_000); // ~270 KB, 10k lines (below 20 MB / 300k threshold)
+        assert!(!EditorView::from_str(&medium).is_large_file());
+
+        let line = "pub fn f() -> usize { 42 }\n";
+        let big = line.repeat(300_000); // >= 300,000 lines
         let mut big_view = EditorView::from_str(&big);
         assert!(big_view.is_large_file());
         big_view.set_language(
@@ -11936,7 +14892,7 @@ mod tests {
             &reg,
         );
         assert!(big_view.folding_model.ranges().is_empty());
-        big_view.scroll_top = 60_000.0;
+        big_view.scroll_top = 250_000.0;
         let mut big_scene = Scene::new();
         big_view.render(bounds, &theme, &font, &mut big_scene);
         // Virtualization is asserted structurally (only the viewport's lines are emitted);
@@ -11946,7 +14902,7 @@ mod tests {
         assert!(!big_runs.is_empty());
         assert!(
             big_runs.len() < 2_000,
-            "large-file render must be virtualized, emitted {} glyph runs for 70,000 lines",
+            "large-file render must be virtualized, emitted {} glyph runs for 300,000 lines",
             big_runs.len()
         );
     }
@@ -12470,6 +15426,992 @@ mod tests {
             sel_view.cursor_state.selections[1],
             Selection::new(Position::new(1, 5), Position::new(1, 2))
         );
+    }
+
+    #[test]
+    fn test_m4_1_buffer_perf_crlf_undo_dirty_encoding_save_and_binary_viewer() {
+        // 1. Thresholds & maxTokenizationLineLength defaults
+        let mut view = EditorView::from_str("fn foo<'a>(s: &'a str) {\n    let raw = r#\"{\"#;\n}\n");
+        assert_eq!(view.max_tokenization_line_length, DEFAULT_MAX_TOKENIZATION_LINE_LENGTH);
+        assert_eq!(view.large_file_byte_threshold, 20 * 1024 * 1024);
+        assert_eq!(view.large_file_line_threshold, 300_000);
+
+        // 2. Zero-to_string matching_bracket_pair handling Rust lifetimes & raw strings
+        view.set_primary_position(Position::new(0, 23)); // '{'
+        let pair = view.matching_bracket_pair().expect("matching brace pair");
+        assert_eq!(pair.0, Position::new(0, 23));
+        assert_eq!(pair.1, Position::new(2, 0));
+        // Backward scan from '}' skips raw string r#"{"#
+        view.set_primary_position(Position::new(2, 0));
+        let back_pair = view.matching_bracket_pair().expect("backward brace match");
+        assert_eq!(back_pair.0, Position::new(2, 0));
+        assert_eq!(back_pair.1, Position::new(0, 23));
+
+        // 3. Oversized line > max_tokenization_line_length skips tokenization cleanly
+        let long_line = "let x = 1; ".repeat(2_000); // 22,000 bytes > 20,000
+        let mut long_view = EditorView::from_str(&long_line);
+        let reg = GrammarRegistry::new();
+        long_view.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        let mut long_scene = Scene::new();
+        long_view.render(
+            Rect::from_xywh(0.0, 0.0, 800.0, 200.0),
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_monospace(),
+            &mut long_scene,
+        );
+        assert!(!long_scene.glyph_runs().is_empty());
+
+        // 4. Incremental merge-conflict detection without full-buffer copy
+        let mut mc_view = EditorView::from_str("fn main() {\n}\n");
+        assert!(mc_view.merge_conflicts.is_empty());
+        mc_view.set_primary_position(Position::new(1, 0));
+        mc_view.insert_text("<<<<<<< HEAD\nlet a = 1;\n=======\nlet a = 2;\n>>>>>>> feat\n");
+        assert_eq!(mc_view.merge_conflicts.len(), 1);
+        assert!(mc_view.undo());
+        assert!(mc_view.merge_conflicts.is_empty());
+
+        // 5. CRLF-preserving Enter + saved-version is_dirty clearing on undo/redo
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_m4_1_save_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let sjis_path = tmp_dir.join("japanese.rs");
+        let doc = Arc::new(RwLock::new(TextDocument::new(
+            "fn main() {\r\n    let s = \"日本語\";   \r\n}\r\n\r\n",
+            Some(sjis_path.clone()),
+            Some("rust"),
+        )));
+        doc.write().encoding = crate::document::TextEncoding::ShiftJis;
+        let mut doc_view = EditorView::from_document(Arc::clone(&doc));
+        assert_eq!(doc_view.end_of_line(), EndOfLine::Crlf);
+        assert!(!doc_view.is_dirty());
+
+        // Enter inside CRLF document inserts CRLF and never splits CRLF
+        doc_view.set_primary_position(Position::new(0, 11));
+        doc_view.handle_enter_with_language_config();
+        assert!(!doc_view.buffer.read().has_split_crlf());
+        assert_eq!(doc_view.buffer.read().detect_eol_counts().1, 0);
+        assert!(doc_view.is_dirty());
+
+        // Undo back to saved state clears `is_dirty`, redo restores dirty
+        assert!(doc_view.undo());
+        assert!(!doc_view.is_dirty());
+        assert!(doc_view.redo());
+        assert!(doc_view.is_dirty());
+        assert!(doc_view.undo());
+        assert!(!doc_view.is_dirty());
+
+        // save_async honors TextDocument.encoding (Shift-JIS) & save formatting hooks
+        doc_view.trim_trailing_whitespace_on_save = true;
+        doc_view.trim_final_newlines_on_save = true;
+        doc_view.insert_final_newline_on_save = true;
+        let fs = FileSystemService::new();
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(doc_view.save_async(&fs));
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(res) => {
+                    res.unwrap();
+                }
+                std::task::Poll::Pending => panic!("save_async unexpectedly returned Pending"),
+            }
+        }
+        assert!(!doc_view.is_dirty());
+        let saved_bytes = std::fs::read(&sjis_path).unwrap();
+        let (decoded, used_enc) = crate::document::TextEncoding::decode(
+            &saved_bytes,
+            Some(crate::document::TextEncoding::ShiftJis),
+        )
+        .unwrap();
+        assert_eq!(used_enc, crate::document::TextEncoding::ShiftJis);
+        assert_eq!(decoded, "fn main() {\r\n    let s = \"日本語\";\r\n}\r\n");
+
+        // 6. Read-only binary / hex viewer fallback blocks mutations cleanly
+        let mut bin_view =
+            EditorView::from_binary_bytes(b"\x7FELF\x00\x01\x02\x00BIN!".to_vec(), None);
+        assert!(bin_view.is_binary_viewer());
+        assert!(bin_view.is_read_only);
+        let before_dump = bin_view.text();
+        assert!(before_dump.contains("00000000  "));
+        assert!(before_dump.contains("7f 45 4c 46"));
+        bin_view.insert_text("SHOULD_NOT_EDIT");
+        bin_view.delete_backwards();
+        bin_view.delete_lines();
+        assert_eq!(bin_view.text(), before_dump);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_m4_1_treesitter_incremental_no_double_copy() {
+        let mut view = EditorView::from_str("fn alpha() -> i32 {\n    let x = 1;\n    x\n}\n");
+        let reg = GrammarRegistry::new();
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        view.set_language("rust", theme, &reg);
+
+        // Render/tokenize initial state
+        let mut scene = Scene::new();
+        view.render(
+            Rect::from_xywh(0.0, 0.0, 800.0, 200.0),
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_monospace(),
+            &mut scene,
+        );
+
+        // Apply incremental edits: insert, delete, multiline insert, undo, redo
+        view.set_primary_position(Position::new(1, 13));
+        view.insert_text(" + 41");
+        assert_eq!(
+            view.ts_text_cache.lock().as_deref(),
+            Some("fn alpha() -> i32 {\n    let x = 1 + 41;\n    x\n}\n")
+        );
+
+        view.delete_backwards();
+        view.delete_backwards();
+        view.insert_text("99\n    let y = x;");
+        assert_eq!(view.ts_text_cache.lock().as_deref(), Some(view.text().as_str()));
+
+        assert!(view.undo());
+        assert_eq!(view.ts_text_cache.lock().as_deref(), Some(view.text().as_str()));
+        assert!(view.redo());
+        assert_eq!(view.ts_text_cache.lock().as_deref(), Some(view.text().as_str()));
+
+        // Verify syntax tokens on modified line reflect valid Rust highlighting
+        let line1 = view.buffer.read().get_line_content(1).unwrap();
+        let mut hl = view.syntax_highlighter.lock();
+        let tokens = hl.as_mut().unwrap().get_line_tokens(1, &line1);
+        assert!(!tokens.is_empty());
+    }
+
+    #[test]
+    fn test_m4_2_navigation_word_subword_scroll_smart_home_brackets_drag_and_chords() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 200.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // 1. Word nav & deletion + custom wordSeparators
+        let mut view = EditorView::from_str("    foo-bar baz_qux");
+        view.is_focused = true;
+        view.set_primary_position(Position::new(0, 0));
+        // Smart Home toggles between col 0 and first non-whitespace (col 4)
+        view.move_cursor_home(false);
+        assert_eq!(view.primary_position(), Position::new(0, 4));
+        view.move_cursor_home(false);
+        assert_eq!(view.primary_position(), Position::new(0, 0));
+
+        // Ctrl+Right / Ctrl+Left word motions (default separators treat '-' as separator)
+        view.move_cursor_word_right(false);
+        assert_eq!(view.primary_position(), Position::new(0, 7)); // end of "foo"
+        view.move_cursor_word_right(false);
+        assert_eq!(view.primary_position(), Position::new(0, 8)); // after "-"
+        view.move_cursor_word_right(true);
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 8));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 11)); // selected "bar"
+
+        // Arrow selection collapse (Left collapses to start, Right collapses to end)
+        view.move_cursor_left(false);
+        assert_eq!(view.primary_position(), Position::new(0, 8));
+        *view.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 8), Position::new(0, 11));
+        view.move_cursor_right(false);
+        assert_eq!(view.primary_position(), Position::new(0, 11));
+
+        // Custom wordSeparators removing '-' makes "foo-bar" a single word
+        view.set_word_separators("`~!@#$%^&*()=+[{]}\\|;:'\",.<>/?");
+        view.set_primary_position(Position::new(0, 4));
+        view.move_cursor_word_right(false);
+        assert_eq!(view.primary_position(), Position::new(0, 11));
+
+        // Ctrl+Backspace / Ctrl+Delete
+        view.set_word_separators(DEFAULT_WORD_SEPARATORS);
+        view.set_primary_position(Position::new(0, 11));
+        assert!(view.delete_word_left()); // deletes "bar"
+        assert_eq!(view.text(), "    foo- baz_qux");
+        assert!(view.delete_word_right()); // deletes " baz_qux" or whitespace+word
+        assert_eq!(view.text(), "    foo-");
+
+        // 2. CamelCase / snake_case subword navigation & deletion
+        let mut sub = EditorView::from_str("parseHTTPResponse_v2");
+        sub.set_primary_position(Position::new(0, 0));
+        sub.move_cursor_word_part_right(false);
+        assert_eq!(sub.primary_position(), Position::new(0, 5)); // after "parse"
+        sub.move_cursor_word_part_right(false);
+        assert_eq!(sub.primary_position(), Position::new(0, 9)); // after "HTTP"
+        sub.move_cursor_word_part_right(false);
+        assert_eq!(sub.primary_position(), Position::new(0, 17)); // after "Response"
+        sub.move_cursor_word_part_left(false);
+        assert_eq!(sub.primary_position(), Position::new(0, 9));
+        assert!(sub.delete_word_part_left()); // deletes "HTTP"
+        assert_eq!(sub.text(), "parseResponse_v2");
+        assert!(sub.delete_word_part_right()); // deletes "Response"
+        assert_eq!(sub.text(), "parse_v2");
+
+        // 3. PageUp/Down, Ctrl+Home/End, Ctrl+Up/Down viewport scroll, Ctrl+L, Ctrl+Enter, Ctrl+Shift+Enter
+        let many: String = (0..60).map(|i| format!("line {i}\n")).collect();
+        let mut nav = EditorView::from_str(&many);
+        nav.is_focused = true;
+        let mut scene = Scene::new();
+        nav.render(bounds, &theme, &font, &mut scene);
+        nav.set_primary_position(Position::new(0, 0));
+        nav.move_cursor_page_down(false);
+        let after_pgdn = nav.primary_position().line;
+        assert!(after_pgdn >= 5, "expected PageDown to advance lines, got {after_pgdn}");
+        nav.move_cursor_page_up(false);
+        assert_eq!(nav.primary_position().line, 0);
+
+        nav.move_cursor_document_end(false);
+        assert_eq!(nav.primary_position().line, 60);
+        nav.move_cursor_document_start(true);
+        assert_eq!(nav.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(nav.cursor_state.primary().end().line, 60);
+
+        nav.scroll_top = 5.0;
+        nav.scroll_viewport_lines(2.0);
+        assert!((nav.scroll_top - 7.0).abs() < 1e-3);
+        nav.scroll_viewport_lines(-3.0);
+        assert!((nav.scroll_top - 4.0).abs() < 1e-3);
+
+        // Ctrl+L select line (repeated calls expand line by line)
+        let mut line_v = EditorView::from_str("first\nsecond\nthird");
+        line_v.set_primary_position(Position::new(0, 2));
+        line_v.select_line();
+        assert_eq!(line_v.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(line_v.cursor_state.primary().end(), Position::new(1, 0));
+        line_v.select_line();
+        assert_eq!(line_v.cursor_state.primary().end(), Position::new(2, 0));
+
+        // Ctrl+Enter (insert line below) & Ctrl+Shift+Enter (insert line above)
+        let mut ins_v = EditorView::from_str("    alpha\n    beta");
+        ins_v.set_primary_position(Position::new(0, 6));
+        assert!(ins_v.insert_line_below());
+        assert_eq!(ins_v.text(), "    alpha\n    \n    beta");
+        assert_eq!(ins_v.primary_position(), Position::new(1, 4));
+        assert!(ins_v.insert_line_above());
+        assert_eq!(ins_v.text(), "    alpha\n    \n    \n    beta");
+        assert_eq!(ins_v.primary_position(), Position::new(1, 4));
+
+        // 4. Ctrl+Shift+\ jump to matching bracket
+        let mut br = EditorView::from_str("fn f() {\n    call(1);\n}");
+        br.set_primary_position(Position::new(0, 7)); // '{'
+        assert!(br.jump_to_matching_bracket());
+        assert_eq!(br.primary_position(), Position::new(2, 0));
+        assert!(br.jump_to_matching_bracket());
+        assert_eq!(br.primary_position(), Position::new(0, 7));
+
+        // 5. Drag-and-drop selected text (move & Ctrl-copy)
+        let mut dnd = EditorView::from_str("hello world!");
+        *dnd.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(0, 5)); // "hello"
+        assert!(dnd.drag_drop_selection(Position::new(0, 11), false));
+        assert_eq!(dnd.text(), " worldhello!");
+        assert!(dnd.drag_drop_selection(Position::new(0, 0), true)); // copy "hello" to start
+        assert_eq!(dnd.text(), "hello worldhello!");
+
+        // 6. cursorUndo (Ctrl+U) & cursorRedo (Ctrl+Shift+U) via handle_event
+        let ctrl_mod = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let ctrl_shift_mod = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+        let shift_alt_mod = Modifiers {
+            shift: true,
+            alt: true,
+            ..Modifiers::none()
+        };
+        let mut cu = EditorView::from_str("abcdef");
+        cu.is_focused = true;
+        cu.set_primary_position(Position::new(0, 0));
+        let key_right = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::ArrowRight,
+            Modifiers::none(),
+        ));
+        cu.handle_event(&key_right, bounds);
+        cu.handle_event(&key_right, bounds);
+        assert_eq!(cu.primary_position(), Position::new(0, 2));
+        let ctrl_u = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Char('u'),
+            ctrl_mod,
+        ));
+        cu.handle_event(&ctrl_u, bounds);
+        assert_eq!(cu.primary_position(), Position::new(0, 1));
+        let ctrl_shift_u = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Char('u'),
+            ctrl_shift_mod,
+        ));
+        cu.handle_event(&ctrl_shift_u, bounds);
+        assert_eq!(cu.primary_position(), Position::new(0, 2));
+
+        // 7. Shift+Alt+A block comment, Ctrl+K Ctrl+F format selection, format-on-type, linked editing
+        let mut adv = EditorView::from_str("let x = 1;\n<div>hello</div>");
+        adv.custom_comment_config = Some(CommentConfig::line_and_block("//", "/*", "*/"));
+        adv.is_focused = true;
+        *adv.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 4), Position::new(0, 9));
+        let shift_alt_a = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Char('a'),
+            shift_alt_mod,
+        ));
+        adv.handle_event(&shift_alt_a, bounds);
+        assert_eq!(adv.buffer.read().get_line_content(0).as_deref(), Some("let /* x = 1 */;"));
+
+        // Ctrl+K Ctrl+F chord emits format selection request + command
+        let ctrl_k = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Char('k'),
+            ctrl_mod,
+        ));
+        let ctrl_f = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Char('f'),
+            ctrl_mod,
+        ));
+        adv.handle_event(&ctrl_k, bounds);
+        adv.handle_event(&ctrl_f, bounds);
+        assert!(adv.take_format_selection_request().is_some());
+        assert_eq!(
+            adv.take_last_action(),
+            Some(EditorAction::ExecuteCommand(
+                "editor.action.formatSelection".to_string()
+            ))
+        );
+
+        // Format-on-type hook
+        adv.format_on_type_enabled = true;
+        adv.set_primary_position(Position::new(0, 16));
+        adv.handle_char_input_with_brackets(";");
+        assert!(matches!(adv.take_format_on_type_request(), Some((_, ';'))));
+        assert_eq!(
+            adv.take_last_action(),
+            Some(EditorAction::ExecuteCommand(
+                "editor.action.formatOnType".to_string()
+            ))
+        );
+
+        // Linked editing mirrors edits across sibling tag ranges
+        let mut linked = EditorView::from_str("<div>hello</div>");
+        linked.set_linked_editing_ranges(vec![
+            Range::new(Position::new(0, 1), Position::new(0, 4)),
+            Range::new(Position::new(0, 12), Position::new(0, 15)),
+        ]);
+        *linked.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 1), Position::new(0, 4));
+        linked.insert_text("section");
+        assert_eq!(linked.text(), "<section>hello</section>");
+    }
+
+    #[test]
+    fn test_m4_2_editing_commands_transform_sort_dedupe_join_transpose_overtype_autoindent() {
+        // 1. Join lines
+        let mut v = EditorView::from_str("hello\n    world\n  again");
+        *v.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(2, 5));
+        assert!(v.join_lines());
+        assert_eq!(v.text(), "hello world again");
+
+        // 2. Sort lines asc / desc & delete duplicate lines
+        let mut s = EditorView::from_str("cherry\napple\nbanana\napple\ncherry");
+        *s.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(4, 6));
+        assert!(s.sort_lines_ascending());
+        assert_eq!(s.text(), "apple\napple\nbanana\ncherry\ncherry");
+        *s.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(4, 6));
+        assert!(s.delete_duplicate_lines());
+        assert_eq!(s.text(), "apple\nbanana\ncherry");
+        *s.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(2, 6));
+        assert!(s.sort_lines_descending());
+        assert_eq!(s.text(), "cherry\nbanana\napple");
+
+        // 3. Transform case (upper, lower, title, snake, camel, kebab)
+        let cases = [
+            (TransformCaseKind::Upper, "helloWorld", "HELLOWORLD"),
+            (TransformCaseKind::Lower, "HelloWorld", "helloworld"),
+            (TransformCaseKind::Title, "hello world", "Hello World"),
+            (TransformCaseKind::Snake, "parseHTTPResponse", "parse_http_response"),
+            (TransformCaseKind::Camel, "parse_http_response", "parseHttpResponse"),
+            (TransformCaseKind::Kebab, "parseHTTPResponse", "parse-http-response"),
+        ];
+        for (kind, input, expected) in cases {
+            let mut tv = EditorView::from_str(input);
+            *tv.cursor_state.primary_mut() =
+                Selection::new(Position::new(0, 0), Position::new(0, input.len()));
+            assert!(tv.transform_case(kind));
+            assert_eq!(tv.text(), expected, "transform_case({:?}) failed", kind);
+        }
+
+        // 4. Transpose characters
+        let mut tr = EditorView::from_str("ab");
+        tr.set_primary_position(Position::new(0, 1));
+        assert!(tr.transpose_characters());
+        assert_eq!(tr.text(), "ba");
+        assert_eq!(tr.primary_position(), Position::new(0, 2));
+
+        // 5. Overtype mode
+        let mut ov = EditorView::from_str("hello");
+        ov.set_overtype_mode(true);
+        ov.set_primary_position(Position::new(0, 1));
+        ov.handle_char_input_with_brackets("a");
+        ov.handle_char_input_with_brackets("p");
+        assert_eq!(ov.text(), "haplo");
+
+        // 6. Auto-indent on multiline paste & auto-outdent on '}'
+        let mut ai = EditorView::from_str("fn main() {\n    \n}");
+        ai.set_primary_position(Position::new(1, 4));
+        let clip = "  let a = 1;\n    let b = 2;";
+        ai.clipboard_write = None;
+        *ai.clipboard_buffer.lock() = clip.to_string();
+        assert!(ai.paste());
+        assert_eq!(ai.text(), "fn main() {\n    let a = 1;\n      let b = 2;\n}");
+
+        let mut od = EditorView::from_str("fn f() {\n    ");
+        od.set_primary_position(Position::new(1, 4));
+        od.handle_char_input_with_brackets("}");
+        assert_eq!(od.text(), "fn f() {\n}");
+
+        // 7. trimTrailingWhitespace / insertFinalNewline / trimFinalNewlines
+        let mut ws = EditorView::from_str("a   \nb\t \n\n\n");
+        assert!(ws.trim_trailing_whitespace());
+        assert_eq!(ws.text(), "a\nb\n\n\n");
+        assert!(ws.trim_final_newlines());
+        assert_eq!(ws.text(), "a\nb\n");
+        let mut no_nl = EditorView::from_str("hello");
+        assert!(no_nl.insert_final_newline());
+        assert_eq!(no_nl.text(), "hello\n");
+        assert!(!no_nl.insert_final_newline());
+    }
+
+    #[test]
+    fn test_m4_2_true_multicursor_all_operations_and_box_selection() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 300.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // 1. Multi-cursor comments, indent/outdent, move_lines, duplicate_lines, delete_lines
+        let mut v = EditorView::from_str("alpha\nbeta\ngamma\ndelta");
+        v.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 2)),
+            Selection::cursor(Position::new(2, 2)),
+        ];
+        assert!(v.toggle_line_comment());
+        assert_eq!(v.text(), "// alpha\nbeta\n// gamma\ndelta");
+        assert!(v.toggle_line_comment());
+        assert_eq!(v.text(), "alpha\nbeta\ngamma\ndelta");
+
+        // indent_lines indents line starts for all cursors; outdent_selection outdents all cursors
+        assert!(v.indent_lines());
+        assert_eq!(v.text(), "    alpha\nbeta\n    gamma\ndelta");
+        v.outdent_selection();
+        assert_eq!(v.text(), "alpha\nbeta\ngamma\ndelta");
+        // indent_selection with collapsed cursors inserts indent at each cursor
+        v.indent_selection();
+        assert_eq!(v.text(), "al    pha\nbeta\nga    mma\ndelta");
+        assert!(v.undo());
+        assert_eq!(v.text(), "alpha\nbeta\ngamma\ndelta");
+
+        assert!(v.duplicate_lines_down());
+        assert_eq!(v.text(), "alpha\nalpha\nbeta\ngamma\ngamma\ndelta");
+        assert!(v.delete_lines());
+        assert_eq!(v.text(), "alpha\nbeta\ngamma\ndelta");
+
+        // Multi-cursor move_lines_down (disjoint blocks move together)
+        v.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 0)),
+            Selection::cursor(Position::new(2, 0)),
+        ];
+        assert!(v.move_lines_down());
+        assert_eq!(v.text(), "beta\nalpha\ndelta\ngamma");
+
+        // 2. Multi-cursor copy, cut, and distributed multi-line paste
+        let mut cp = EditorView::from_str("one\ntwo\nthree");
+        cp.cursor_state.selections = vec![
+            Selection::new(Position::new(0, 0), Position::new(0, 3)),
+            Selection::new(Position::new(2, 0), Position::new(2, 5)),
+        ];
+        assert_eq!(cp.copy().as_deref(), Some("one\nthree"));
+        assert_eq!(*cp.clipboard_buffer.lock(), "one\nthree");
+        assert_eq!(cp.cut().as_deref(), Some("one\nthree"));
+        assert_eq!(cp.text(), "\ntwo\n");
+        // Distribute 2 lines across 2 cursors
+        *cp.clipboard_buffer.lock() = "FIRST\nSECOND".to_string();
+        assert!(cp.paste());
+        assert_eq!(cp.text(), "FIRST\ntwo\nSECOND");
+
+        // 3. Multi-cursor Enter & bracket auto-close + closing overtype
+        let mut br = EditorView::from_str("a\nb");
+        br.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 1)),
+            Selection::cursor(Position::new(1, 1)),
+        ];
+        br.handle_char_input_with_brackets("(");
+        assert_eq!(br.text(), "a()\nb()");
+        br.handle_char_input_with_brackets("x");
+        assert_eq!(br.text(), "a(x)\nb(x)");
+        br.handle_char_input_with_brackets(")"); // overtype auto-closed ')'
+        assert_eq!(br.text(), "a(x)\nb(x)");
+        br.handle_enter_with_language_config();
+        assert_eq!(br.text(), "a(x)\n\nb(x)\n");
+
+        // 4. Ctrl+K Ctrl+D (skip & add next occurrence) + Shift+Alt+I (cursors at line ends)
+        let mut occ = EditorView::from_str("foo bar foo baz foo");
+        occ.is_focused = true;
+        occ.set_primary_position(Position::new(0, 1));
+        occ.add_selection_to_next_find_match(); // selects first "foo"
+        occ.add_selection_to_next_find_match(); // adds second "foo"
+        assert_eq!(occ.cursor_state.selections.len(), 2);
+        // Ctrl+K Ctrl+D replaces the latest selection (second "foo") with third "foo"
+        occ.move_selection_to_next_find_match();
+        assert_eq!(occ.cursor_state.selections.len(), 2);
+        assert_eq!(occ.cursor_state.selections[0].start(), Position::new(0, 0));
+        assert_eq!(occ.cursor_state.selections[1].start(), Position::new(0, 16));
+
+        let mut ends = EditorView::from_str("aa\nbbbb\nc");
+        *ends.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(2, 1));
+        assert!(ends.add_cursors_to_line_ends());
+        assert_eq!(
+            ends.cursor_state.selections,
+            vec![
+                Selection::cursor(Position::new(0, 2)),
+                Selection::cursor(Position::new(1, 4)),
+                Selection::cursor(Position::new(2, 1)),
+            ]
+        );
+
+        // 5. Alt+Click adds cursor and Alt+Click on existing cursor removes it
+        let mut ac = EditorView::from_str("line one\nline two\nline three");
+        ac.is_focused = true;
+        let mut scene = Scene::new();
+        ac.render(bounds, &theme, &font, &mut scene);
+        let gw = ac.gutter_width(&font);
+        ac.set_primary_position(Position::new(0, 0));
+        let alt_click_line2 = InputEvent::MouseDown(MouseEvent {
+            position: Point::new(gw + 16.0, font.line_height * 1.5),
+            button: MouseButton::Left,
+            modifiers: Modifiers {
+                alt: true,
+                ..Modifiers::none()
+            },
+            click_count: 1,
+        });
+        ac.handle_event(&alt_click_line2, bounds);
+        assert_eq!(ac.cursor_state.selections.len(), 2);
+        assert_eq!(ac.cursor_state.selections[1].active.line, 1);
+        // Alt+Click exact same spot removes the added cursor
+        ac.handle_event(&alt_click_line2, bounds);
+        assert_eq!(ac.cursor_state.selections.len(), 1);
+
+        // 6. Visual-column box selection (Ctrl+Shift+Alt+Arrows)
+        let mut bx = EditorView::from_str("abcdef\n123456\nABCDEF");
+        bx.set_primary_position(Position::new(0, 1));
+        bx.column_select_down();
+        bx.column_select_down();
+        bx.column_select_right();
+        bx.column_select_right();
+        // Focus row (line 2) is primary cursor; lines 0..=2 all selected across columns 1..3
+        assert_eq!(bx.cursor_state.selections.len(), 3);
+        assert_eq!(
+            bx.cursor_state.primary(),
+            &Selection::new(Position::new(2, 1), Position::new(2, 3))
+        );
+        let mut sorted_box = bx.cursor_state.selections.clone();
+        sorted_box.sort_by_key(|s| s.start().line);
+        assert_eq!(
+            sorted_box,
+            vec![
+                Selection::new(Position::new(0, 1), Position::new(0, 3)),
+                Selection::new(Position::new(1, 1), Position::new(1, 3)),
+                Selection::new(Position::new(2, 1), Position::new(2, 3)),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_m4_2_visual_decorations_and_render_modes() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 320.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // Buffer with indent, blank line, tabs, spaces, control char (\x07 + ZWSP), repeated word "alpha"
+        let src = "fn demo() {\n    let alpha = 1;  \n\n    \tlet y = alpha;\x07\u{200B}\n}\nline6\nline7\nline8\nline9\nline10\n";
+        let mut view = EditorView::from_str(src);
+        view.is_focused = true;
+        view.set_primary_position(Position::new(1, 10)); // inside "alpha"
+
+        // Configure Git gutter diff bars, Quick Fix lightbulb, rulers, DecorationModel, renderControlCharacters
+        let mut git_lines = BTreeMap::new();
+        git_lines.insert(0, GitGutterChangeKind::Added);
+        git_lines.insert(1, GitGutterChangeKind::Modified);
+        git_lines.insert(2, GitGutterChangeKind::Deleted);
+        view.set_git_diff_lines(git_lines);
+        view.set_quick_fix_actions(vec![EditorCodeActionIndicator {
+            line: 1,
+            title: "Extract constant".to_string(),
+            is_preferred: true,
+        }]);
+        view.set_rulers(vec![40, 80]);
+        view.set_render_control_characters(true);
+        view.set_render_whitespace(RenderWhitespace::All);
+        view.register_text_editor_decoration_type(TextEditorDecorationType::from_vscode_json(
+            "m4_dec",
+            &serde_json::json!({
+                "backgroundColor": "#22884466",
+                "overviewRulerColor": "#22cc66",
+                "overviewRulerLane": 4
+            }),
+        ));
+        view.decoration_model.set_type_decorations(
+            "m4_dec",
+            vec![EditorDecorationItem {
+                range: Range::new(Position::new(0, 0), Position::new(0, 2)),
+                hover_message: None,
+                render_options_override: None,
+            }],
+        );
+        view.add_line_decoration(LineDecoration {
+            range: Range::new(Position::new(4, 0), Position::new(4, 1)),
+            kind: DecorationKind::WarningSquiggle,
+            message: Some("warn".to_string()),
+        });
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // Git gutter diff bars rendered with theme gutter diff colors
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.gutter_added_bg)));
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.gutter_modified_bg)));
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.gutter_deleted_bg)));
+
+        // Overview ruler markers rendered for git diffs & typed DecorationModel
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.overview_ruler_added)));
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.overview_ruler_modified)));
+
+        // Quick Fix lightbulb rendered & clickable in gutter
+        assert!(scene.glyph_runs().iter().any(|r| r.text == "💡"));
+        let gw = view.gutter_width(&font);
+        let bulb_x = view.lightbulb_x(bounds, gw, 1);
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(bulb_x + 4.0, font.line_height * 1.5),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(view.take_quick_fix_request(), Some(Position::new(1, 0)));
+        assert_eq!(
+            view.take_last_action(),
+            Some(EditorAction::ExecuteCommand(
+                "editor.action.quickFix".to_string()
+            ))
+        );
+
+        // Vertical rulers rendered
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.ruler_fg)
+                && (q.bounds.width() - 1.0).abs() < 0.01));
+
+        // Occurrence highlights for "alpha" rendered
+        assert!(scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.editor_extra.word_highlight_bg)));
+
+        // Whitespace glyphs ('·' and '→') and control char badges ('^G', 'U+200B') rendered
+        assert!(scene.glyph_runs().iter().any(|r| r.text == "·"));
+        assert!(scene.glyph_runs().iter().any(|r| r.text == "→"));
+        assert!(scene.glyph_runs().iter().any(|r| r.text == "^G"));
+        assert!(scene.glyph_runs().iter().any(|r| r.text == "U+200B"));
+
+        // Verify all 5 renderWhitespace modes produce strictly expected dot counts
+        let count_ws = |v: &mut EditorView, mode: RenderWhitespace| -> usize {
+            v.set_render_whitespace(mode);
+            let mut sc = Scene::new();
+            v.render(bounds, &theme, &font, &mut sc);
+            sc.glyph_runs()
+                .iter()
+                .filter(|r| r.text == "·" || r.text == "→")
+                .count()
+        };
+        let mut ws_v = EditorView::from_str("  a b  c  "); // 2 lead + 1 single + 2 double + 2 trail = 7
+        ws_v.set_primary_position(Position::new(0, 0));
+        assert_eq!(count_ws(&mut ws_v, RenderWhitespace::None), 0);
+        assert_eq!(count_ws(&mut ws_v, RenderWhitespace::Trailing), 2);
+        assert_eq!(count_ws(&mut ws_v, RenderWhitespace::Boundary), 6); // skips single space between a & b
+        assert_eq!(count_ws(&mut ws_v, RenderWhitespace::All), 7);
+        *ws_v.cursor_state.primary_mut() =
+            Selection::new(Position::new(0, 0), Position::new(0, 4)); // "  a " -> 3 spaces
+        assert_eq!(count_ws(&mut ws_v, RenderWhitespace::Selection), 3);
+
+        // Verify all 4 lineNumbers modes (On, Relative, Interval, Off)
+        let mut ln_v = EditorView::from_str(src);
+        ln_v.set_primary_position(Position::new(2, 0)); // line 3 (1-based)
+        let gw_on = ln_v.gutter_width(&font);
+        ln_v.set_line_numbers(LineNumbersMode::Relative);
+        let mut sc_rel = Scene::new();
+        ln_v.render(bounds, &theme, &font, &mut sc_rel);
+        // Line 3 shows "3", line 1 shows distance "2", line 2 shows distance "1"
+        assert!(sc_rel.glyph_runs().iter().any(|r| r.text == "3" && r.bounds.min_x() < gw_on));
+        assert!(sc_rel.glyph_runs().iter().any(|r| r.text == "2" && r.bounds.min_x() < gw_on));
+
+        ln_v.set_line_numbers(LineNumbersMode::Interval);
+        let mut sc_int = Scene::new();
+        ln_v.render(bounds, &theme, &font, &mut sc_int);
+        let int_nums: Vec<&str> = sc_int
+            .glyph_runs()
+            .iter()
+            .filter(|r| r.bounds.min_x() < gw_on && r.text.chars().all(|c| c.is_ascii_digit()))
+            .map(|r| r.text.as_str())
+            .collect();
+        assert!(int_nums.contains(&"3")); // active line
+        assert!(int_nums.contains(&"10")); // multiple of 10
+        assert!(!int_nums.contains(&"5"));
+
+        ln_v.set_line_numbers(LineNumbersMode::Off);
+        assert!(ln_v.gutter_width(&font) < gw_on);
+        let mut sc_off = Scene::new();
+        ln_v.render(bounds, &theme, &font, &mut sc_off);
+        assert!(!sc_off
+            .glyph_runs()
+            .iter()
+            .any(|r| r.bounds.min_x() < ln_v.gutter_width(&font)
+                && r.text.chars().all(|c| c.is_ascii_digit())));
+
+        // Verify CursorStyle (Block, Underline, LineThin, BlockOutline, UnderlineThin)
+        let mut cur_v = EditorView::from_str("hello");
+        cur_v.is_focused = true;
+        cur_v.set_cursor_style(CursorStyle::Block);
+        let mut sc_blk = Scene::new();
+        cur_v.render(bounds, &theme, &font, &mut sc_blk);
+        assert!(sc_blk
+            .quads()
+            .iter()
+            .any(|q| q.bounds.width() >= font.char_width - 0.5
+                && (q.bounds.height() - font.line_height).abs() < 0.1
+                && q.background.is_some_and(|c| (c.r - theme.editor_cursor.r).abs() < 0.01)));
+
+        cur_v.set_cursor_style(CursorStyle::Underline);
+        let mut sc_ul = Scene::new();
+        cur_v.render(bounds, &theme, &font, &mut sc_ul);
+        assert!(sc_ul
+            .quads()
+            .iter()
+            .any(|q| (q.bounds.height() - 2.0).abs() < 0.01
+                && q.bounds.width() >= font.char_width - 0.5
+                && q.background == Some(theme.editor_cursor)));
+    }
+
+    #[test]
+    fn test_m4_review_regressions_binary_save_eol_undo_overlap_large_undo_and_space() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 240.0);
+
+        // 1. Binary / read-only EditorView rejects save_sync & save_async without touching disk
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_m4_reg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let bin_path = tmp_dir.join("payload.bin");
+        let raw_bin = b"\x7FELF\x00\x01\x02\x00RAW_BYTES".to_vec();
+        std::fs::write(&bin_path, &raw_bin).unwrap();
+        let fs = FileSystemService::new();
+
+        let mut bin_view = EditorView::from_binary_bytes(raw_bin.clone(), Some(bin_path.clone()));
+        assert!(matches!(
+            bin_view.save_sync(&fs),
+            Err(FileSystemError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(bin_view.save_async(&fs));
+            assert!(matches!(
+                std::future::Future::poll(fut.as_mut(), &mut cx),
+                std::task::Poll::Ready(Err(FileSystemError::Io(ref e)))
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
+        assert_eq!(std::fs::read(&bin_path).unwrap(), raw_bin);
+
+        // Read-only text EditorView also rejects save_sync & save_async
+        let ro_path = tmp_dir.join("readonly.txt");
+        std::fs::write(&ro_path, "untouched").unwrap();
+        let ro_doc = Arc::new(RwLock::new(TextDocument::new(
+            "untouched",
+            Some(ro_path.clone()),
+            Some("plaintext"),
+        )));
+        let mut ro_view = EditorView::from_document(ro_doc);
+        ro_view.set_read_only(true);
+        assert!(matches!(
+            ro_view.save_sync(&fs),
+            Err(FileSystemError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::read_to_string(&ro_path).unwrap(), "untouched");
+
+        // 2. set_end_of_line goes through UndoRedoStack: no undo corruption & accurate is_dirty
+        // Repro A: edit then convert LF->CRLF then undo twice -> restores exact original text
+        let mut eol_v = EditorView::from_str("line1\nline2\nline3");
+        eol_v.set_primary_position(Position::new(2, 0));
+        eol_v.insert_text("XYZ");
+        assert_eq!(eol_v.text(), "line1\nline2\nXYZline3");
+        assert!(eol_v.set_end_of_line(EndOfLine::Crlf));
+        assert_eq!(eol_v.text(), "line1\r\nline2\r\nXYZline3");
+        assert_eq!(eol_v.end_of_line(), EndOfLine::Crlf);
+        assert!(eol_v.undo());
+        assert_eq!(eol_v.text(), "line1\nline2\nXYZline3");
+        assert_eq!(eol_v.end_of_line(), EndOfLine::Lf);
+        assert!(eol_v.undo());
+        assert_eq!(eol_v.text(), "line1\nline2\nline3");
+        assert!(eol_v.redo());
+        assert_eq!(eol_v.text(), "line1\nline2\nXYZline3");
+        assert!(eol_v.redo());
+        assert_eq!(eol_v.text(), "line1\r\nline2\r\nXYZline3");
+        assert_eq!(eol_v.end_of_line(), EndOfLine::Crlf);
+
+        // Repro B: clean LF TextDocument -> set_end_of_line(Crlf) -> type "a" -> undo keeps is_dirty = true;
+        // second undo reverts LF->CRLF conversion and clears is_dirty = false.
+        let doc = Arc::new(RwLock::new(TextDocument::new(
+            "line1\nline2\n",
+            None,
+            Some("plaintext"),
+        )));
+        let mut doc_v = EditorView::from_document(Arc::clone(&doc));
+        assert!(!doc_v.is_dirty());
+        assert!(doc_v.set_end_of_line(EndOfLine::Crlf));
+        assert!(doc_v.is_dirty());
+        doc_v.insert_text("a");
+        assert!(doc_v.is_dirty());
+        assert!(doc_v.undo()); // undoes "a", CRLF conversion still unsaved
+        assert!(doc_v.is_dirty());
+        assert_eq!(doc_v.end_of_line(), EndOfLine::Crlf);
+        assert!(doc_v.undo()); // undoes LF->CRLF conversion, back to exact saved LF state
+        assert!(!doc_v.is_dirty());
+        assert_eq!(doc_v.end_of_line(), EndOfLine::Lf);
+        assert_eq!(doc_v.text(), "line1\nline2\n");
+
+        // Single-line (no newlines) clean LF doc -> set_end_of_line(Crlf) -> edit -> undo keeps is_dirty = true
+        let sl_doc = Arc::new(RwLock::new(TextDocument::new(
+            "hello",
+            None,
+            Some("plaintext"),
+        )));
+        let mut sl_v = EditorView::from_document(Arc::clone(&sl_doc));
+        assert!(sl_v.set_end_of_line(EndOfLine::Crlf));
+        assert!(sl_v.is_dirty());
+        sl_v.insert_text("!");
+        assert!(sl_v.undo());
+        assert!(sl_v.is_dirty());
+
+        // 3. Overlapping multi-cursor transform_case & toggle_block_comment never corrupt text
+        let mut tc_v = EditorView::from_str("helloWorld");
+        tc_v.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 1)),
+            Selection::cursor(Position::new(0, 4)),
+        ];
+        assert!(tc_v.transform_case(TransformCaseKind::Snake));
+        assert_eq!(tc_v.text(), "hello_world");
+
+        let mut bc_v = EditorView::from_str("let x = 1;");
+        bc_v.custom_comment_config = Some(CommentConfig::line_and_block("//", "/*", "*/"));
+        bc_v.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 0)), // resolves to whole line 0..10
+            Selection::new(Position::new(0, 4), Position::new(0, 9)), // overlapping 4..9
+        ];
+        assert!(bc_v.toggle_block_comment());
+        assert_eq!(bc_v.text(), "/* let x = 1; */");
+
+        // 4. Large-file undo/redo skips fold recompute cleanly without deadlock
+        let big_src = "fn f() {\n    let x = 1;\n}\n".repeat(100_000); // 300,000+ lines
+        let mut big_v = EditorView::from_str(&big_src);
+        assert!(big_v.is_large_file());
+        assert!(big_v.folding_model.ranges().is_empty());
+        big_v.set_primary_position(Position::new(0, 0));
+        big_v.insert_text("// ");
+        assert!(big_v.undo());
+        assert!(big_v.folding_model.ranges().is_empty());
+        assert!(big_v.redo());
+        assert!(big_v.folding_model.ranges().is_empty());
+
+        // 5. KeyCode::Space routes through handle_char_input_with_brackets: overtype, coalescing & snippets
+        let mut sp_ov = EditorView::from_str("abcd");
+        sp_ov.is_focused = true;
+        sp_ov.set_overtype_mode(true);
+        sp_ov.set_primary_position(Position::new(0, 1));
+        let space_ev = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Space,
+            Modifiers::none(),
+        ));
+        sp_ov.handle_event(&space_ev, bounds);
+        assert_eq!(sp_ov.text(), "a cd");
+
+        // Space coalescing creates clean word/whitespace undo boundaries
+        let mut sp_coal = EditorView::from_str("");
+        sp_coal.is_focused = true;
+        for ch in ['h', 'i'] {
+            sp_coal.handle_event(
+                &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    Modifiers::none(),
+                )),
+                bounds,
+            );
+        }
+        sp_coal.handle_event(&space_ev, bounds);
+        sp_coal.handle_event(&space_ev, bounds);
+        for ch in ['o', 'k'] {
+            sp_coal.handle_event(
+                &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    Modifiers::none(),
+                )),
+                bounds,
+            );
+        }
+        assert_eq!(sp_coal.text(), "hi  ok");
+        assert!(sp_coal.undo());
+        assert_eq!(sp_coal.text(), "hi  ");
+        assert!(sp_coal.undo());
+        assert_eq!(sp_coal.text(), "hi");
+        assert!(sp_coal.undo());
+        assert_eq!(sp_coal.text(), "");
+
+        // Space inside active snippet tabstop mirrors across linked placeholders
+        let mut sp_snip = EditorView::from_str("");
+        sp_snip.is_focused = true;
+        assert!(sp_snip.insert_snippet("${1:ab} = ${1:ab}", None));
+        assert_eq!(sp_snip.text(), "ab = ab");
+        // Move to end of active tabstop and press Space
+        sp_snip.set_primary_position(Position::new(0, 2));
+        sp_snip.handle_event(&space_ev, bounds);
+        assert_eq!(sp_snip.text(), "ab  = ab ");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

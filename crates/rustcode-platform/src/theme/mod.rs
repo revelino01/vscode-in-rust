@@ -712,6 +712,23 @@ impl ThemeService {
         Ok(theme)
     }
 
+    /// Load `file` from `dir` when it exists there, else register the embedded copy.
+    fn load_or_embed(
+        &mut self,
+        dir: Option<&Path>,
+        file: &str,
+        embedded: &str,
+    ) -> Result<ColorTheme, String> {
+        match dir.map(|d| d.join(file)) {
+            Some(path) if path.is_file() => self.load_theme_from_disk(&path),
+            _ => {
+                let parsed = Self::parse_theme_json(embedded)?;
+                self.register_theme(parsed.clone());
+                Ok(parsed)
+            }
+        }
+    }
+
     /// Register built-in Dark+, Light+, High Contrast, and High Contrast Light themes
     /// from `themes_dir` (if provided and files exist), falling back to `resources/default-themes`,
     /// `resources/themes`, or embedded theme definitions.
@@ -722,21 +739,10 @@ impl ThemeService {
         let hc_dir_opt =
             themes_dir.or_else(|| hc_fallback_dir.is_dir().then_some(hc_fallback_dir.as_path()));
 
-        let mut load_or_embed = |dir: Option<&Path>, file: &str, embedded: &str| -> Result<ColorTheme, String> {
-            match dir.map(|d| d.join(file)) {
-                Some(path) if path.is_file() => self.load_theme_from_disk(&path),
-                _ => {
-                    let parsed = Self::parse_theme_json(embedded)?;
-                    self.register_theme(parsed.clone());
-                    Ok(parsed)
-                }
-            }
-        };
-
-        let dark_theme = load_or_embed(dir_opt, "dark_plus.json", EMBEDDED_DARK_PLUS_JSON)?;
-        let light_theme = load_or_embed(dir_opt, "light_plus.json", EMBEDDED_LIGHT_PLUS_JSON)?;
-        let hc_black_theme = load_or_embed(hc_dir_opt, "hc_black.json", EMBEDDED_HC_BLACK_JSON)?;
-        let hc_light_theme = load_or_embed(hc_dir_opt, "hc_light.json", EMBEDDED_HC_LIGHT_JSON)?;
+        let dark_theme = self.load_or_embed(dir_opt, "dark_plus.json", EMBEDDED_DARK_PLUS_JSON)?;
+        let light_theme = self.load_or_embed(dir_opt, "light_plus.json", EMBEDDED_LIGHT_PLUS_JSON)?;
+        let hc_black_theme = self.load_or_embed(hc_dir_opt, "hc_black.json", EMBEDDED_HC_BLACK_JSON)?;
+        let hc_light_theme = self.load_or_embed(hc_dir_opt, "hc_light.json", EMBEDDED_HC_LIGHT_JSON)?;
 
         for alias in ["Default Dark+", "Dark+", "dark_plus"] {
             self.register_alias(alias, &dark_theme.name);
@@ -745,9 +751,9 @@ impl ThemeService {
             self.register_alias(alias, &light_theme.name);
         }
         let dark_modern =
-            load_or_embed(dir_opt, "dark_modern.json", EMBEDDED_DARK_MODERN_JSON)?;
+            self.load_or_embed(dir_opt, "dark_modern.json", EMBEDDED_DARK_MODERN_JSON)?;
         let light_modern =
-            load_or_embed(dir_opt, "light_modern.json", EMBEDDED_LIGHT_MODERN_JSON)?;
+            self.load_or_embed(dir_opt, "light_modern.json", EMBEDDED_LIGHT_MODERN_JSON)?;
         for alias in ["Default Dark Modern", "Dark Modern", "dark_modern"] {
             self.register_alias(alias, &dark_modern.name);
         }

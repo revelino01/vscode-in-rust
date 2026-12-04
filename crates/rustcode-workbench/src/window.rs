@@ -453,6 +453,9 @@ impl WorkbenchWindow {
             config.get::<bool>("window.autoDetectHighContrast"),
             config.get::<String>("workbench.preferredHighContrastColorTheme"),
             config.get::<String>("workbench.preferredHighContrastLightColorTheme"),
+            config.get::<bool>("window.autoDetectColorScheme"),
+            config.get::<String>("workbench.preferredDarkColorTheme"),
+            config.get::<String>("workbench.preferredLightColorTheme"),
         ));
 
         let mut win = Self {

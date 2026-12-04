@@ -310,6 +310,14 @@ impl SharedTextMeasurer {
     }
 }
 
+impl std::ops::Deref for SharedTextMeasurer {
+    type Target = dyn TextMeasurer;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref()
+    }
+}
+
 impl PartialEq for SharedTextMeasurer {
     fn eq(&self, _other: &Self) -> bool {
         true

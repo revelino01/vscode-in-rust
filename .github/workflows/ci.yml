@@ -282,6 +282,51 @@ jobs:
         shell: bash
         run: bash scripts/check-build-size.sh "${CARGO_TARGET_DIR}"
 
+  # A downloadable Windows desktop build that does not wait for tests or clippy.
+  windows-build:
+    name: Windows desktop build
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package the desktop app
+        shell: pwsh
+        run: pwsh -File scripts/package.ps1 -Build -Desktop -Jobs 4
+
+      - name: Upload Windows build
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustcode-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Launch the packaged app and capture a screenshot
+        shell: pwsh
+        run: |
+          $bundle = Get-ChildItem -Path dist -Directory -Filter "rustcode-*-windows-*" | Select-Object -First 1
+          & "$($bundle.FullName)\bin\rustcode.exe" --gui --disable-extensions `
+            --user-data-dir "$env:RUNNER_TEMP\rustcode-data" `
+            --extensions-dir "$env:RUNNER_TEMP\rustcode-extensions" `
+            --smoke-screenshot "dist\smoke\windows.png" .
+          if ($LASTEXITCODE -ne 0) { throw "rustcode.exe exited with code $LASTEXITCODE" }
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: windows-build-screenshot
+          path: dist/smoke/
+          if-no-files-found: warn
+
   gui-smoke:
     name: GUI smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

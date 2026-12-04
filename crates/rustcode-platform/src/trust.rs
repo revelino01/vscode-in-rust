@@ -376,6 +376,22 @@ impl WorkspaceTrustService {
         }
     }
 
+    /// A service for another window: the same trusted folders, its own open workspace.
+    pub fn for_new_window(&self) -> Self {
+        let settings = self.settings();
+        let empty_trusted = !settings.enabled || settings.empty_window;
+        Self {
+            store_file: self.store_file.clone(),
+            trusted_folders: Arc::clone(&self.trusted_folders),
+            prompted_workspaces: Arc::clone(&self.prompted_workspaces),
+            active_folders: Arc::new(RwLock::new(Vec::new())),
+            settings: Arc::new(RwLock::new(settings)),
+            current_trusted: Arc::new(AtomicBool::new(empty_trusted || self.assume_trusted)),
+            assume_trusted: self.assume_trusted,
+            on_did_change_trust: Emitter::new(),
+        }
+    }
+
     /// A non-enforcing service: every workspace is trusted. This is the default for windows
     /// built directly (headless tools, embedders, tests); the desktop app installs an enforcing
     /// service from [`WorkspaceTrustService::from_app_paths`] at startup.

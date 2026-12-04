@@ -616,7 +616,7 @@ impl WorkbenchWindow {
             }
             OPEN_RECENT_PICK => {
                 if let Some(path) = text("path") {
-                    self.open_workspace_restoring(std::path::Path::new(&path));
+                    self.request_open_folder(std::path::Path::new(&path));
                 }
             }
             COLOR_THEME_PICK => {

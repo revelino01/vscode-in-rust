@@ -292,6 +292,9 @@ pub struct WorkbenchWindow {
     save_all_prompt: Option<SaveAllPrompt>,
     /// Quit was confirmed in a prompt and has to be carried out again.
     pub pending_quit_request: bool,
+    pub pending_open_folder_request: Option<PathBuf>,
+    /// When each dirty notebook was last backed up.
+    notebook_backed_up_at: Mutex<HashMap<String, std::time::Instant>>,
     last_git_head_oid: Option<String>,
     pub inline_blame_enabled: bool,
     inline_blame_override: Option<bool>,
@@ -551,6 +554,8 @@ impl WorkbenchWindow {
             pending_closes: PendingCloses::default(),
             save_all_prompt: None,
             pending_quit_request: false,
+            pending_open_folder_request: None,
+            notebook_backed_up_at: Mutex::new(HashMap::new()),
             last_git_head_oid: None,
             inline_blame_enabled: false,
             inline_blame_override: None,
@@ -799,16 +804,24 @@ impl WorkbenchWindow {
                 self.backup_service.remove_backup(uri);
             }
         }
+        self.stage_notebook_backups(false);
     }
 
-    /// Notebooks are written out only on close: serialising them, outputs and all, is too
-    /// slow for every tick.
-    fn stage_notebook_backups(&self) {
+    /// Serialising a notebook, outputs and all, is too slow for every tick, so each is
+    /// staged at most every few seconds. `now` stages them all, for a closing window.
+    fn stage_notebook_backups(&self, now: bool) {
+        const INTERVAL: std::time::Duration = std::time::Duration::from_secs(3);
         let area = &self.view.editor_area;
+        let mut staged_at = self.notebook_backed_up_at.lock();
         for (uri, notebook) in &area.notebooks {
             if !notebook.document.is_dirty {
+                staged_at.remove(uri);
                 continue;
             }
+            if !now && staged_at.get(uri).is_some_and(|at| at.elapsed() < INTERVAL) {
+                continue;
+            }
+            staged_at.insert(uri.clone(), std::time::Instant::now());
             let Ok(content) = notebook.document.to_ipynb_json() else {
                 continue;
             };
@@ -840,7 +853,7 @@ impl WorkbenchWindow {
 
     pub fn flush_backups(&self) -> usize {
         self.sync_backups();
-        self.stage_notebook_backups();
+        self.stage_notebook_backups(true);
         self.backup_service.flush_all()
     }
 
@@ -871,7 +884,19 @@ impl WorkbenchWindow {
                 ref action_title,
             } if id == "builtin:workspaceTrustPrompt" || id == "builtin:trustRequired" => {
                 self.view.notifications.dismiss_local(id);
-                if action_title == TRUST_YES
+                let parent = (action_title == TRUST_YES
+                    && self.view.notifications.checkbox_checked(id))
+                .then(|| self.trust_parent_folder())
+                .flatten();
+                if let Some(parent) = parent {
+                    if self
+                        .trust_service
+                        .trust_folder(&parent.to_string_lossy())
+                        .is_ok()
+                    {
+                        let _ = self.finish_trust_grant();
+                    }
+                } else if action_title == TRUST_YES
                     || action_title.eq_ignore_ascii_case("Trust Folder")
                     || action_title.eq_ignore_ascii_case("Trust")
                 {
@@ -1084,8 +1109,20 @@ impl WorkbenchWindow {
         Ok(removed)
     }
 
+    /// The parent of a single open folder, which the trust prompt offers to trust.
+    fn trust_parent_folder(&self) -> Option<PathBuf> {
+        match self.view.workspace.folders() {
+            [folder] => folder.path.parent().map(Path::to_path_buf),
+            _ => None,
+        }
+    }
+
     pub fn grant_workspace_trust(&mut self) -> Result<(), String> {
         let _ = self.trust_service.grant_active_workspace_trust()?;
+        self.finish_trust_grant()
+    }
+
+    fn finish_trust_grant(&mut self) -> Result<(), String> {
         self.view.notifications.dismiss_local("builtin:workspaceTrustPrompt");
         self.view.notifications.dismiss_local("builtin:trustRequired");
         self.sync_workspace_trust();
@@ -1136,6 +1173,19 @@ impl WorkbenchWindow {
             &format!("Do you trust the authors of the files in this {kind}?"),
             Some(&detail),
             &[TRUST_YES, "No, I don't trust the authors"],
+        );
+        let parent = self.trust_parent_folder().and_then(|parent| {
+            let name = parent.file_name()?.to_string_lossy().into_owned();
+            Some(format!(
+                "Trust the authors of all files in the parent folder '{name}'"
+            ))
+        });
+        let subject = format!("Trust {kind} and enable all features");
+        let restricted = format!("Open {kind} in restricted mode");
+        self.view.notifications.set_dialog_extras(
+            TRUST_PROMPT_ID,
+            &[&subject, &restricted],
+            parent,
         );
         self.trust_service.mark_startup_prompt_shown();
         true
@@ -3758,11 +3808,13 @@ impl WorkbenchWindow {
         }
     }
 
-    /// Open a folder the user picked. As in VS Code, unsaved files backed up for it come back.
-    pub fn open_workspace_restoring(&mut self, root: &Path) {
-        self.open_workspace(root);
+    /// Open a folder the user picked. The desktop app does it through
+    /// `pending_open_folder_request`: another window may have the folder open already.
+    pub fn request_open_folder(&mut self, root: &Path) {
         if self.confirm_dirty_close {
-            self.restore_workspace_backups();
+            self.pending_open_folder_request = Some(root.to_path_buf());
+        } else {
+            self.open_workspace(root);
         }
     }
 
@@ -3888,7 +3940,7 @@ impl WorkbenchWindow {
             ..Default::default()
         };
         if let Some(path) = self.file_dialog_backend.pick_open_folder(&opts) {
-            self.open_workspace_restoring(&path);
+            self.request_open_folder(&path);
             true
         } else {
             false
@@ -6436,7 +6488,7 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
             WorkbenchAction::SidebarToggled(_) => {}
-            WorkbenchAction::OpenRecentFolder(path) => self.open_workspace_restoring(&path),
+            WorkbenchAction::OpenRecentFolder(path) => self.request_open_folder(&path),
             WorkbenchAction::KeybindingsAction(act) => self.handle_keybindings_action(act),
             WorkbenchAction::RemoteViewAction(act) => self.handle_remote_view_action(act),
             WorkbenchAction::SecondarySidebarToggled(_) => {}

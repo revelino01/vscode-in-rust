@@ -25,6 +25,7 @@ use rustcode_platform::render::{
     MouseEvent, MouseMoveEvent, Point, Rect, RenderSurface, Scene, ScrollEvent, Size,
     WgpuRenderSurface,
 };
+use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::storage::{
     load_window_state, sanitize_window_state, save_window_state, PersistedWindowState,
     StorageBackend, WindowRestoreMode,
@@ -773,7 +774,7 @@ fn apply_dropped_path(win: &mut ManagedDesktopWindow, path: &Path) -> bool {
     let mut roots_changed = false;
     if path.is_dir() {
         if win.window.view.workspace.folders().is_empty() {
-            win.window.open_workspace_restoring(path);
+            win.window.request_open_folder(path);
         } else {
             let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
             win.window.view.workspace.add_folder(cleaned, None);
@@ -995,6 +996,8 @@ struct DesktopApp {
     storage_backend: Arc<dyn StorageBackend>,
     clipboard_backend: Arc<dyn ClipboardBackend>,
     file_dialog_backend: Arc<dyn FileDialogBackend>,
+    /// Trusted folders as the first window knows them, to share with the others.
+    trust_service: WorkspaceTrustService,
     initial_window: Option<WorkbenchWindow>,
     windows: HashMap<WindowId, ManagedDesktopWindow>,
     logical_to_winit: HashMap<u64, WindowId>,
@@ -1021,7 +1024,9 @@ impl DesktopApp {
         let storage_backend = Arc::clone(&bootstrapped.window.storage_backend);
         let clipboard_backend = Arc::clone(&bootstrapped.window.clipboard_backend);
         let file_dialog_backend = Arc::clone(&bootstrapped.window.file_dialog_backend);
+        let trust_service = bootstrapped.window.trust_service.for_new_window();
         Self {
+            trust_service,
             context: bootstrapped.context,
             runtime_loop: bootstrapped.runtime_loop,
             storage_backend,
@@ -1266,6 +1271,8 @@ impl DesktopApp {
             .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
             .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
         self.runtime_loop.register_contributed_command_stubs(&mut window);
+        // Before any folder opens: without it every folder counts as trusted.
+        window.set_trust_service(self.trust_service.for_new_window());
         window.background_git = true;
         window.confirm_dirty_close = true;
         window
@@ -1305,6 +1312,7 @@ impl DesktopApp {
             apply_open_request(&mut wb_win, open_req);
             if !wb_win.view.workspace.folders().is_empty() {
                 wb_win.restore_workspace_backups();
+                let _ = wb_win.maybe_show_startup_trust_prompt();
             }
         }
         if let Err(err) = self.spawn_os_window(event_loop, wb_win) {
@@ -1334,6 +1342,7 @@ impl DesktopApp {
             if window.restore_workspace_backups() == 0 {
                 continue;
             }
+            let _ = window.maybe_show_startup_trust_prompt();
             if let Err(err) = self.spawn_os_window(event_loop, window) {
                 eprintln!("Failed reopening a window with unsaved files: {err}");
             }
@@ -1504,6 +1513,51 @@ impl DesktopApp {
         }
         if quit {
             self.request_quit(event_loop);
+        }
+        self.open_requested_folders();
+    }
+
+    /// Open the folders picked in a window. One that another window has open is focused
+    /// there instead, as VS Code does.
+    fn open_requested_folders(&mut self) {
+        let requests: Vec<(WindowId, PathBuf)> = self
+            .windows
+            .iter_mut()
+            .filter_map(|(&id, win)| Some((id, win.window.pending_open_folder_request.take()?)))
+            .collect();
+        for (id, path) in requests {
+            let owner = self.windows.iter().find(|(&other, win)| {
+                other != id
+                    && win
+                        .window
+                        .view
+                        .workspace
+                        .folders()
+                        .iter()
+                        .any(|f| rustcode_platform::paths_equivalent(&f.path, &path))
+            });
+            if let Some((_, win)) = owner {
+                win.os_window.set_minimized(false);
+                win.os_window.focus_window();
+                continue;
+            }
+            let Some(win) = self.windows.get_mut(&id) else {
+                continue;
+            };
+            win.window.open_workspace(&path);
+            win.window.restore_workspace_backups();
+            let _ = win.window.maybe_show_startup_trust_prompt();
+            let roots = win
+                .window
+                .view
+                .workspace
+                .folders()
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+            self.window_manager
+                .update_workspace_roots(win.logical_id, roots);
+            after_user_action(win);
         }
     }
 

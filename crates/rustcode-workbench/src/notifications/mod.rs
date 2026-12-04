@@ -11,7 +11,7 @@ use rustcode_platform::render::{
     WorkbenchThemeStyles,
 };
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
@@ -32,6 +32,15 @@ pub const CONFIRM_DIALOG_PREFIX: &str = "builtin:confirm:";
 /// The startup question about trusting a folder. As in VS Code it has to be answered:
 /// it has no close button and Escape leaves it open.
 pub const TRUST_PROMPT_ID: &str = "builtin:workspaceTrustPrompt";
+
+/// What a dialog carries beyond message and buttons.
+#[derive(Debug, Clone, Default)]
+struct DialogExtras {
+    /// A second line in each button, in button order.
+    sublabels: Vec<String>,
+    /// Checkbox label and whether it is ticked.
+    checkbox: Option<(String, bool)>,
+}
 
 /// VS Code's Alt shortcuts for the buttons of its save dialogs.
 fn button_mnemonic(title: &str) -> Option<char> {
@@ -85,6 +94,7 @@ pub enum NotificationUiAction {
 enum NotificationHitTarget {
     Action { id: String, title: String },
     Dismiss { id: String },
+    Checkbox { id: String },
     Backdrop,
 }
 
@@ -100,6 +110,9 @@ struct NotificationCardLayout {
     detail_rect: Option<Rect>,
     dismiss_rect: Rect,
     action_buttons: Vec<(String, Rect)>,
+    sublabels: Vec<String>,
+    /// Row, label and state of the dialog's checkbox.
+    checkbox: Option<(Rect, String, bool)>,
 }
 
 /// Renders non-blocking notification toast stack and modal notification dialogs.
@@ -109,6 +122,8 @@ pub struct NotificationsOverlay {
     last_font: RwLock<FontMetrics>,
     /// Dialog id and the button the keyboard is on; other dialogs start at the first.
     focused_button: RwLock<(String, usize)>,
+    /// Kept after a dialog closes, so that its checkbox can still be read.
+    dialog_extras: RwLock<HashMap<String, DialogExtras>>,
 }
 
 impl Default for NotificationsOverlay {
@@ -124,6 +139,7 @@ impl NotificationsOverlay {
             last_action: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
             focused_button: RwLock::new((String::new(), 0)),
+            dialog_extras: RwLock::new(HashMap::new()),
         }
     }
 
@@ -173,6 +189,37 @@ impl NotificationsOverlay {
         actions: &[&str],
     ) {
         self.push_builtin_notification(id, severity, message, detail, true, actions);
+    }
+
+    /// Give a dialog button sublabels and an unticked checkbox.
+    pub fn set_dialog_extras(&self, id: &str, sublabels: &[&str], checkbox: Option<String>) {
+        self.dialog_extras.write().insert(
+            id.to_string(),
+            DialogExtras {
+                sublabels: sublabels.iter().map(|s| (*s).to_string()).collect(),
+                checkbox: checkbox.map(|label| (label, false)),
+            },
+        );
+    }
+
+    /// Whether the checkbox of dialog `id` is ticked, or was when it closed.
+    pub fn checkbox_checked(&self, id: &str) -> bool {
+        self.dialog_extras
+            .read()
+            .get(id)
+            .and_then(|extras| extras.checkbox.as_ref())
+            .is_some_and(|(_, checked)| *checked)
+    }
+
+    fn toggle_checkbox(&self, id: &str) {
+        if let Some((_, checked)) = self
+            .dialog_extras
+            .write()
+            .get_mut(id)
+            .and_then(|extras| extras.checkbox.as_mut())
+        {
+            *checked = !*checked;
+        }
     }
 
     fn push_builtin_notification(
@@ -256,15 +303,26 @@ impl NotificationsOverlay {
         if titles.is_empty() || key.modifiers.ctrl || key.modifiers.meta {
             return;
         }
-        let count = titles.len();
+        let has_checkbox = self
+            .dialog_extras
+            .read()
+            .get(&id)
+            .is_some_and(|extras| extras.checkbox.is_some());
+        let count = titles.len() + usize::from(has_checkbox);
         let current = self.focused_button(&id).min(count - 1);
+        if current == titles.len() && !key.modifiers.alt && key.key == KeyCode::Space {
+            self.toggle_checkbox(&id);
+            return;
+        }
         // Alt is only for the shortcuts: a bare letter must never discard changes.
         let pressed = match key.key {
             KeyCode::Char(c) if key.modifiers.alt && id.starts_with(CONFIRM_DIALOG_PREFIX) => {
                 let c = c.to_ascii_lowercase();
                 titles.iter().position(|t| button_mnemonic(t) == Some(c))
             }
-            KeyCode::Enter | KeyCode::Space if !key.modifiers.alt => Some(current),
+            KeyCode::Enter | KeyCode::Space if !key.modifiers.alt => {
+                (current < titles.len()).then_some(current)
+            }
             _ => None,
         };
         if let Some(index) = pressed {
@@ -364,6 +422,8 @@ impl NotificationsOverlay {
             }
 
             layouts.push(NotificationCardLayout {
+                sublabels: Vec::new(),
+                checkbox: None,
                 id: notif.id.clone(),
                 severity: notif.severity,
                 message: truncate_utf8_chars(&notif.message, 200),
@@ -381,10 +441,34 @@ impl NotificationsOverlay {
 
         // Modal dialog (latest modal notification rendered centered on top)
         if let Some(modal) = list.iter().rev().find(|n| n.modal) {
-            let button_width = |title: &str| {
-                (measure_label_width(title, font, font.font_size * 0.9) + 18.0).max(44.0)
+            let extras = self
+                .dialog_extras
+                .read()
+                .get(&modal.id)
+                .cloned()
+                .unwrap_or_default();
+            let sublabel = |index: usize| extras.sublabels.get(index).map_or("", String::as_str);
+            let button_width = |index: usize, title: &str| {
+                let title_w = measure_label_width(title, font, font.font_size * 0.9);
+                let sub_w = measure_label_width(sublabel(index), font, font.font_size * 0.8);
+                (title_w.max(sub_w) + 18.0).max(44.0)
             };
-            let buttons_w: f32 = modal.items.iter().map(|i| button_width(&i.title) + 8.0).sum();
+            let buttons_w: f32 = modal
+                .items
+                .iter()
+                .enumerate()
+                .map(|(index, i)| button_width(index, &i.title) + 8.0)
+                .sum();
+            let btn_h = if extras.sublabels.is_empty() {
+                btn_h
+            } else {
+                btn_h + line_h
+            };
+            let checkbox_h = if extras.checkbox.is_some() {
+                line_h + 8.0
+            } else {
+                0.0
+            };
             let modal_w = (440.0f32)
                 .max(buttons_w + pad * 2.0)
                 .min((bounds.width() - 24.0).max(bounds.width().min(160.0)));
@@ -404,6 +488,7 @@ impl NotificationsOverlay {
             let raw_modal_h = pad
                 + message_h
                 + if has_detail { detail_h + 8.0 } else { 0.0 }
+                + checkbox_h
                 + 14.0
                 + btn_h
                 + pad;
@@ -452,8 +537,8 @@ impl NotificationsOverlay {
             let actual_btn_h = btn_h.min((card_rect.max_y() - btn_y).max(0.0));
             if actual_btn_h > 0.0 {
                 let mut cur_bx = card_rect.min_x() + pad;
-                for item in &modal.items {
-                    let bw = button_width(&item.title)
+                for (index, item) in modal.items.iter().enumerate() {
+                    let bw = button_width(index, &item.title)
                         .min((card_rect.max_x() - cur_bx - 4.0).max(0.0));
                     if bw <= 4.0 {
                         break;
@@ -470,7 +555,20 @@ impl NotificationsOverlay {
                 dismiss_rect = Rect::zero();
             }
 
+            let checkbox = extras.checkbox.clone().map(|(label, checked)| {
+                let row = Rect::from_xywh(
+                    msg_x,
+                    btn_y - checkbox_h,
+                    (card_rect.max_x() - msg_x - pad).max(0.0),
+                    line_h,
+                )
+                .clamp_to_bounds(card_rect);
+                (row, label, checked)
+            });
+
             layouts.push(NotificationCardLayout {
+                sublabels: extras.sublabels.clone(),
+                checkbox,
                 id: modal.id.clone(),
                 severity: modal.severity,
                 message,
@@ -503,6 +601,11 @@ impl NotificationsOverlay {
                         title: title.clone(),
                     });
                 }
+            }
+            if card.checkbox.as_ref().is_some_and(|(row, ..)| row.contains(pos)) {
+                return Some(NotificationHitTarget::Checkbox {
+                    id: card.id.clone(),
+                });
             }
             if card.dismiss_rect.width() > 0.0 && card.dismiss_rect.contains(pos) {
                 return Some(NotificationHitTarget::Dismiss {
@@ -734,6 +837,47 @@ impl View for NotificationsOverlay {
                 );
             }
 
+            if let Some((row, label, checked)) = &card.checkbox {
+                let focused = self.focused_button(&card.id) == card.action_buttons.len();
+                let side = 12.0f32.min(row.height());
+                let square = Rect::from_xywh(
+                    row.min_x(),
+                    row.min_y() + (row.height() - side) * 0.5,
+                    side,
+                    side,
+                );
+                let border = if focused {
+                    theme.activity_bar_active_border
+                } else {
+                    theme.widgets.widget_border
+                };
+                scene.push_finite_quad(Quad::new(square).with_border(border, 1.0));
+                if *checked {
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        "$(check)",
+                        Point::new(square.min_x(), square.min_y() - 2.0),
+                        *row,
+                        font,
+                        side,
+                        theme.widgets.notification_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        label.clone(),
+                        Point::new(square.max_x() + 6.0, row.min_y()),
+                        *row,
+                        theme.widgets.notification_fg,
+                        font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
+            }
+
             // Action buttons
             let focused = card.modal.then(|| self.focused_button(&card.id));
             for (index, (title, btn_rect)) in card.action_buttons.iter().enumerate() {
@@ -751,8 +895,24 @@ impl View for NotificationsOverlay {
                         .with_border(border, border_w)
                         .with_corner_radius(3.0),
                 );
+                let sublabel = card.sublabels.get(index);
+                let lines = if sublabel.is_some() { 2.0 } else { 1.0 };
                 let tx = (btn_rect.min_x() + 7.0).min(btn_rect.max_x());
-                let ty = btn_rect.min_y() + ((btn_rect.height() - font.line_height) * 0.5).max(0.0);
+                let ty = btn_rect.min_y()
+                    + ((btn_rect.height() - font.line_height * lines) * 0.5).max(0.0);
+                if let Some(sublabel) = sublabel {
+                    let origin = Point::new(tx, ty + font.line_height);
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            sublabel.clone(),
+                            origin,
+                            *btn_rect,
+                            theme.chrome.button_fg,
+                            font.font_size * 0.8,
+                        )
+                        .with_font_metrics(font),
+                    );
+                }
                 let text_rect = Rect::from_xywh(
                     tx,
                     ty,
@@ -794,6 +954,10 @@ impl View for NotificationsOverlay {
                     NotificationHitTarget::Dismiss { id } => {
                         self.remove_local(&id);
                         self.last_action = Some(NotificationUiAction::Dismiss { id });
+                        EventResult::Consumed
+                    }
+                    NotificationHitTarget::Checkbox { id } => {
+                        self.toggle_checkbox(&id);
                         EventResult::Consumed
                     }
                     NotificationHitTarget::Backdrop => EventResult::Consumed,

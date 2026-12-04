@@ -309,9 +309,33 @@ pub struct ExtStatusBarItem {
     pub visible: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtStatusBarItemMeta {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub color: Option<Value>,
+    #[serde(default)]
+    pub background_color: Option<Value>,
+    #[serde(default)]
+    pub accessibility_information: Option<Value>,
+    #[serde(default)]
+    pub command_object: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtStatusBarMessage {
+    pub id: String,
+    pub text: String,
+}
+
 #[derive(Default)]
 pub struct ExtStatusBarManager {
     items: RwLock<HashMap<String, ExtStatusBarItem>>,
+    extra_meta: RwLock<HashMap<String, ExtStatusBarItemMeta>>,
+    status_messages: RwLock<Vec<ExtStatusBarMessage>>,
     revision: AtomicU64,
 }
 
@@ -319,6 +343,8 @@ impl ExtStatusBarManager {
     pub fn new() -> Self {
         Self {
             items: RwLock::new(HashMap::new()),
+            extra_meta: RwLock::new(HashMap::new()),
+            status_messages: RwLock::new(Vec::new()),
             revision: AtomicU64::new(0),
         }
     }
@@ -340,7 +366,37 @@ impl ExtStatusBarManager {
     }
 
     pub fn remove_item(&self, id: &str) {
+        self.extra_meta.write().remove(id);
         if self.items.write().remove(id).is_some() {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn item_meta(&self, id: &str) -> Option<ExtStatusBarItemMeta> {
+        self.extra_meta.read().get(id).cloned()
+    }
+
+    pub fn status_messages(&self) -> Vec<ExtStatusBarMessage> {
+        self.status_messages.read().clone()
+    }
+
+    pub fn set_status_message(&self, id: impl Into<String>, text: impl Into<String>) {
+        let id = id.into();
+        let text = text.into();
+        let mut msgs = self.status_messages.write();
+        if let Some(existing) = msgs.iter_mut().find(|m| m.id == id) {
+            existing.text = text;
+        } else {
+            msgs.push(ExtStatusBarMessage { id, text });
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn clear_status_message(&self, id: &str) {
+        let mut msgs = self.status_messages.write();
+        let before = msgs.len();
+        msgs.retain(|m| m.id != id);
+        if msgs.len() != before {
             self.revision.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -376,14 +432,19 @@ impl ExtStatusBarManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                let tooltip = params
-                    .get("tooltip")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
-                let command = params
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string());
+                let tooltip = params.get("tooltip").and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("value").and_then(Value::as_str))
+                        .map(str::to_string)
+                });
+                let (command, command_object) = match params.get("command") {
+                    Some(Value::String(s)) => (Some(s.clone()), None),
+                    Some(obj @ Value::Object(_)) => (
+                        obj.get("command").and_then(Value::as_str).map(str::to_string),
+                        Some(obj.clone()),
+                    ),
+                    _ => (None, None),
+                };
                 let alignment = params
                     .get("alignment")
                     .and_then(|v| v.as_i64())
@@ -392,6 +453,20 @@ impl ExtStatusBarManager {
                     .get("priority")
                     .and_then(|v| v.as_i64())
                     .unwrap_or(0) as i32;
+                let meta = ExtStatusBarItemMeta {
+                    name: params.get("name").and_then(Value::as_str).map(str::to_string),
+                    color: params.get("color").cloned().filter(|v| !v.is_null()),
+                    background_color: params
+                        .get("backgroundColor")
+                        .cloned()
+                        .filter(|v| !v.is_null()),
+                    accessibility_information: params
+                        .get("accessibilityInformation")
+                        .cloned()
+                        .filter(|v| !v.is_null()),
+                    command_object,
+                };
+                self.extra_meta.write().insert(id.to_string(), meta);
                 self.set_item(ExtStatusBarItem {
                     id: id.to_string(),
                     text,
@@ -409,6 +484,28 @@ impl ExtStatusBarManager {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| RpcError::invalid_params("Missing string 'id' parameter"))?;
                 self.hide_item(id);
+                Ok(json!({ "success": true }))
+            }
+            "window.setStatusBarMessage" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status_msg")
+                    .to_string();
+                let text = params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                self.set_status_message(id, text);
+                Ok(json!({ "success": true }))
+            }
+            "window.clearStatusBarMessage" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'id' parameter"))?;
+                self.clear_status_message(id);
                 Ok(json!({ "success": true }))
             }
             _ => Err(RpcError::method_not_found(method)),
@@ -505,6 +602,73 @@ impl ExtWorkspaceFolder {
     }
 }
 
+/// Recorded extension deactivation telemetry (`extHost.recordDeactivation`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtDeactivationRecord {
+    pub extension_id: String,
+    pub reason: String,
+    pub timed_out: bool,
+    pub error: Option<String>,
+}
+
+/// Registered dynamic language configuration (`languages.setLanguageConfiguration`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtLanguageConfigurationEntry {
+    pub id: String,
+    pub language: String,
+    pub configuration: Value,
+}
+
+/// Registered LanguageStatusItem (`languages.setLanguageStatusItem`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtLanguageStatusItem {
+    pub handle: String,
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub selector: Value,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub busy: bool,
+    #[serde(default)]
+    pub command: Option<Value>,
+    #[serde(default)]
+    pub severity: u8,
+    #[serde(default)]
+    pub accessibility_information: Option<Value>,
+}
+
+/// Runtime metadata updated via `treeView.updateMeta`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeViewRuntimeMeta {
+    pub view_id: String,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub badge: Option<Value>,
+}
+
+/// Pending `treeView.reveal` request from an extension.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeViewRevealRequest {
+    pub view_id: String,
+    pub element_id: String,
+    pub options: Value,
+}
+
 pub struct LanguageFeatureBridge {
     pub provider_registry: Arc<ProviderRegistry>,
     pub rpc_bridge: Arc<RpcBridge>,
@@ -524,6 +688,9 @@ pub struct LanguageFeatureBridge {
     pub webview_view_manager: Arc<crate::webview::ExtHostWebviewViewManager>,
     pub vfs_manager: Arc<crate::vfs::ExtHostVfsManager>,
     pub secret_manager: Arc<crate::secrets::ExtHostSecretManager>,
+    pub storage_manager: Arc<crate::storage::ExtHostStorageManager>,
+    pub comments_manager: Arc<crate::comments::ExtHostCommentsManager>,
+    pub file_watcher_manager: Arc<crate::watcher::ExtHostFileWatcherManager>,
     pub profiler: Arc<crate::profiler::ExtHostProfiler>,
     pub window_manager: Arc<crate::window::ExtHostWindowManager>,
     pub env_manager: Arc<crate::env::ExtHostEnvManager>,
@@ -532,8 +699,16 @@ pub struct LanguageFeatureBridge {
     pub file_system_service: Arc<FileSystemService>,
     fs_root: Option<PathBuf>,
     workspace_folders: Arc<RwLock<Vec<ExtWorkspaceFolder>>>,
+    workspace_file: Arc<RwLock<Option<String>>>,
     open_documents: Arc<RwLock<HashMap<String, OpenDocumentSnapshot>>>,
     tree_view_options: Arc<RwLock<HashMap<String, super::TreeViewOptionsMeta>>>,
+    tree_view_meta: Arc<RwLock<HashMap<String, TreeViewRuntimeMeta>>>,
+    pending_tree_reveals: Arc<Mutex<Vec<TreeViewRevealRequest>>>,
+    language_configurations: Arc<RwLock<HashMap<String, ExtLanguageConfigurationEntry>>>,
+    language_status_items: Arc<RwLock<HashMap<String, ExtLanguageStatusItem>>>,
+    deactivation_records: Arc<RwLock<Vec<ExtDeactivationRecord>>>,
+    extension_loader: Arc<RwLock<Option<Arc<RwLock<crate::manifest::ExtensionLoader>>>>>,
+    activating_extensions: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
     pending_workspace_edits: Arc<Mutex<Vec<Value>>>,
     command_disposables: Arc<Mutex<HashMap<String, Box<dyn Disposable>>>>,
     js_commands: Arc<RwLock<HashSet<String>>>,
@@ -584,6 +759,9 @@ impl LanguageFeatureBridge {
             webview_view_manager: Arc::new(crate::webview::ExtHostWebviewViewManager::new()),
             vfs_manager: Arc::new(crate::vfs::ExtHostVfsManager::new()),
             secret_manager: Arc::new(crate::secrets::ExtHostSecretManager::new()),
+            storage_manager: Arc::new(crate::storage::ExtHostStorageManager::new()),
+            comments_manager: Arc::new(crate::comments::ExtHostCommentsManager::new()),
+            file_watcher_manager: Arc::new(crate::watcher::ExtHostFileWatcherManager::new()),
             profiler: Arc::new(crate::profiler::ExtHostProfiler::new()),
             window_manager: Arc::new(crate::window::ExtHostWindowManager::new()),
             env_manager: Arc::new(crate::env::ExtHostEnvManager::new()),
@@ -592,8 +770,16 @@ impl LanguageFeatureBridge {
             file_system_service: Arc::new(FileSystemService::new()),
             fs_root: None,
             workspace_folders: Arc::new(RwLock::new(Vec::new())),
+            workspace_file: Arc::new(RwLock::new(None)),
             open_documents: Arc::new(RwLock::new(HashMap::new())),
             tree_view_options: Arc::new(RwLock::new(HashMap::new())),
+            tree_view_meta: Arc::new(RwLock::new(HashMap::new())),
+            pending_tree_reveals: Arc::new(Mutex::new(Vec::new())),
+            language_configurations: Arc::new(RwLock::new(HashMap::new())),
+            language_status_items: Arc::new(RwLock::new(HashMap::new())),
+            deactivation_records: Arc::new(RwLock::new(Vec::new())),
+            extension_loader: Arc::new(RwLock::new(None)),
+            activating_extensions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_workspace_edits: Arc::new(Mutex::new(Vec::new())),
             command_disposables: Arc::new(Mutex::new(HashMap::new())),
             js_commands: Arc::new(RwLock::new(HashSet::new())),
@@ -731,9 +917,291 @@ impl LanguageFeatureBridge {
         self
     }
 
+    pub fn with_storage_manager(mut self, sm: Arc<crate::storage::ExtHostStorageManager>) -> Self {
+        self.storage_manager = sm;
+        self
+    }
+
+    pub fn with_comments_manager(
+        mut self,
+        cm: Arc<crate::comments::ExtHostCommentsManager>,
+    ) -> Self {
+        self.comments_manager = cm;
+        self
+    }
+
+    pub fn with_file_watcher_manager(
+        mut self,
+        fwm: Arc<crate::watcher::ExtHostFileWatcherManager>,
+    ) -> Self {
+        self.file_watcher_manager = fwm;
+        self
+    }
+
     pub fn with_profiler(mut self, profiler: Arc<crate::profiler::ExtHostProfiler>) -> Self {
         self.profiler = profiler;
         self
+    }
+
+    pub fn storage_manager(&self) -> &Arc<crate::storage::ExtHostStorageManager> {
+        &self.storage_manager
+    }
+
+    pub fn comments_manager(&self) -> &Arc<crate::comments::ExtHostCommentsManager> {
+        &self.comments_manager
+    }
+
+    pub fn file_watcher_manager(&self) -> &Arc<crate::watcher::ExtHostFileWatcherManager> {
+        &self.file_watcher_manager
+    }
+
+    pub fn env_var_manager(&self) -> &crate::env::ExtHostEnvVarManager {
+        self.env_manager.env_var_manager()
+    }
+
+    pub fn storage_roots(&self) -> crate::storage::ExtStorageRoots {
+        self.storage_manager.storage_roots()
+    }
+
+    pub fn tree_view_meta(&self, view_id: &str) -> Option<TreeViewRuntimeMeta> {
+        self.tree_view_meta.read().get(view_id).cloned()
+    }
+
+    pub fn take_pending_tree_reveals(&self) -> Vec<TreeViewRevealRequest> {
+        std::mem::take(&mut *self.pending_tree_reveals.lock())
+    }
+
+    pub fn language_configurations(&self) -> Vec<ExtLanguageConfigurationEntry> {
+        self.language_configurations
+            .read()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    pub fn language_status_items(&self) -> Vec<ExtLanguageStatusItem> {
+        let mut out: Vec<_> = self
+            .language_status_items
+            .read()
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    pub fn deactivation_records(&self) -> Vec<ExtDeactivationRecord> {
+        self.deactivation_records.read().clone()
+    }
+
+    pub fn set_workspace_file(&self, uri: Option<String>) {
+        *self.workspace_file.write() = uri;
+    }
+
+    pub fn workspace_file(&self) -> Option<String> {
+        self.workspace_file.read().clone()
+    }
+
+    /// Build a full `ExtensionContributionRegistry` from the attached shared `ExtensionLoader`.
+    pub fn contribution_registry(&self) -> crate::manifest::ExtensionContributionRegistry {
+        if let Some(loader) = self.extension_loader.read().as_ref() {
+            loader.read().contribution_registry()
+        } else {
+            crate::manifest::ExtensionContributionRegistry::new()
+        }
+    }
+
+    /// Return the IDs of all currently activated extensions.
+    pub fn active_extension_ids(&self) -> Vec<String> {
+        self.env_manager
+            .list_extensions()
+            .into_iter()
+            .filter(|e| e.is_active)
+            .map(|e| e.id)
+            .collect()
+    }
+
+    /// Mark every extension inactive in Rust state (e.g., after extension host exit/shutdown).
+    pub fn mark_all_extensions_inactive(&self) {
+        let ids: Vec<String> = self
+            .env_manager
+            .list_extensions()
+            .into_iter()
+            .filter(|e| e.is_active)
+            .map(|e| e.id)
+            .collect();
+        for id in ids {
+            self.env_manager.deactivate_extension(&id);
+        }
+    }
+
+    /// Clear transient JS-side provider/command registrations and active flags prior to
+    /// spawning a fresh extension host process after a crash or watchdog restart.
+    pub fn reset_for_host_restart(&self) {
+        self.mark_all_extensions_inactive();
+        self.provider_registry.clear();
+        self.file_watcher_manager.clear();
+        self.comments_manager.clear();
+        {
+            let _mutation_guard = self.command_mutation_lock.lock();
+            self.js_commands.write().clear();
+            let drained: Vec<Box<dyn Disposable>> = self
+                .command_disposables
+                .lock()
+                .drain()
+                .map(|(_, d)| d)
+                .collect();
+            for mut d in drained {
+                d.dispose();
+            }
+        }
+    }
+
+    pub fn notify_tree_selection_changed(&self, view_id: &str, element_ids: &[String]) {
+        self.rpc_bridge.notify(
+            &format!("treeView.onDidChangeSelection.{view_id}"),
+            json!({ "selection": element_ids }),
+        );
+    }
+
+    pub fn notify_tree_visibility_changed(&self, view_id: &str, visible: bool) {
+        self.rpc_bridge.notify(
+            &format!("treeView.onDidChangeVisibility.{view_id}"),
+            json!({ "visible": visible }),
+        );
+    }
+
+    pub fn notify_tree_checkbox_changed(&self, view_id: &str, items: Value) {
+        self.rpc_bridge.notify(
+            &format!("treeView.onDidChangeCheckboxState.{view_id}"),
+            json!({ "items": items }),
+        );
+    }
+
+    pub async fn request_tree_get_parent(
+        &self,
+        provider_id: &str,
+        element_id: &str,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request(
+                "treeView.getParent",
+                json!({ "providerId": provider_id, "element": element_id }),
+                Duration::from_millis(800),
+            )
+            .await
+    }
+
+    pub async fn request_tree_resolve_item(
+        &self,
+        provider_id: &str,
+        element_id: &str,
+        item: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "treeView.resolveTreeItem",
+                json!({ "providerId": provider_id, "element": element_id, "item": item }),
+                Duration::from_millis(800),
+                None,
+            )
+            .await
+    }
+
+    pub fn notify_diagnostics_changed(&self, uri: &str) {
+        let diags = self.get_diagnostics(uri);
+        self.rpc_bridge.notify(
+            "languages.onDidChangeDiagnostics",
+            json!({ "uri": uri, "diagnostics": diags }),
+        );
+    }
+
+    pub fn notify_did_create_files(&self, uris: &[String]) {
+        self.rpc_bridge
+            .notify("workspace.onDidCreateFiles", json!({ "files": uris }));
+    }
+
+    pub fn notify_did_delete_files(&self, uris: &[String]) {
+        self.rpc_bridge
+            .notify("workspace.onDidDeleteFiles", json!({ "files": uris }));
+    }
+
+    pub fn notify_did_rename_files(&self, pairs: &[(String, String)]) {
+        let files: Vec<Value> = pairs
+            .iter()
+            .map(|(old_u, new_u)| json!({ "oldUri": old_u, "newUri": new_u }))
+            .collect();
+        self.rpc_bridge
+            .notify("workspace.onDidRenameFiles", json!({ "files": files }));
+    }
+
+    /// Invoke JS `workspace.willSaveTextDocument` and return collected `TextEdit[]` (if any).
+    pub async fn request_will_save_text_document(
+        &self,
+        uri: &str,
+        reason: u8,
+        timeout: Duration,
+    ) -> Result<Vec<LspTextEdit>, String> {
+        let doc_json = self.open_document_json_for_uri(uri, "plaintext");
+        let val = self
+            .rpc_bridge
+            .request(
+                "workspace.willSaveTextDocument",
+                json!({ "uri": uri, "document": doc_json, "reason": reason }),
+                timeout,
+            )
+            .await?;
+        let raw_edits = val.get("edits").unwrap_or(&val);
+        Ok(serde_json::from_value::<Vec<LspTextEdit>>(raw_edits.clone()).unwrap_or_default())
+    }
+
+    /// Invoke JS `workspace.willCreateFiles` and return collected WorkspaceEdit payloads.
+    pub async fn request_will_create_files(
+        &self,
+        uris: &[String],
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request(
+                "workspace.willCreateFiles",
+                json!({ "files": uris }),
+                timeout,
+            )
+            .await
+    }
+
+    /// Invoke JS `workspace.willDeleteFiles` and return collected WorkspaceEdit payloads.
+    pub async fn request_will_delete_files(
+        &self,
+        uris: &[String],
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request(
+                "workspace.willDeleteFiles",
+                json!({ "files": uris }),
+                timeout,
+            )
+            .await
+    }
+
+    /// Invoke JS `workspace.willRenameFiles` and return collected WorkspaceEdit payloads.
+    pub async fn request_will_rename_files(
+        &self,
+        pairs: &[(String, String)],
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let files: Vec<Value> = pairs
+            .iter()
+            .map(|(old_u, new_u)| json!({ "oldUri": old_u, "newUri": new_u }))
+            .collect();
+        self.rpc_bridge
+            .request(
+                "workspace.willRenameFiles",
+                json!({ "files": files }),
+                timeout,
+            )
+            .await
     }
 
     pub fn vfs_manager(&self) -> &Arc<crate::vfs::ExtHostVfsManager> {
@@ -859,11 +1327,12 @@ impl LanguageFeatureBridge {
         self,
         loader: Arc<RwLock<crate::manifest::ExtensionLoader>>,
     ) -> Self {
-        self.env_manager.set_extension_loader(loader);
+        self.set_extension_loader(loader);
         self
     }
 
     pub fn set_extension_loader(&self, loader: Arc<RwLock<crate::manifest::ExtensionLoader>>) {
+        *self.extension_loader.write() = Some(Arc::clone(&loader));
         self.env_manager.set_extension_loader(loader);
     }
 
@@ -1149,25 +1618,22 @@ impl LanguageFeatureBridge {
     }
 
     pub fn push_initial_state(&self) {
+        self.env_manager
+            .set_storage_roots(&self.storage_manager.storage_roots());
+        self.rpc_bridge.notify(
+            "env.onDidChangeEnvironment",
+            serde_json::to_value(self.env_manager.environment()).unwrap_or_else(|_| json!({})),
+        );
         let folders = self.workspace_folders();
         self.rpc_bridge.notify(
             "workspace.onDidChangeWorkspaceFolders",
             json!({ "folders": folders, "added": folders, "removed": [] }),
         );
-        let folder_configs: serde_json::Map<String, Value> = self
-            .configuration_service
-            .folder_settings_snapshot()
-            .into_iter()
-            .map(|(p, v)| (rustcode_platform::path_to_file_uri(&p), v))
-            .collect();
-        self.rpc_bridge.notify(
-            "workspace.onDidChangeConfiguration",
-            json!({
-                "affectedKeys": ["*"],
-                "config": self.configuration_service.get_all(),
-                "folderConfigs": folder_configs,
-            }),
-        );
+        let snap = self.build_configuration_snapshot();
+        let mut cfg_notif = snap.as_object().cloned().unwrap_or_default();
+        cfg_notif.insert("affectedKeys".to_string(), json!(["*"]));
+        self.rpc_bridge
+            .notify("workspace.onDidChangeConfiguration", Value::Object(cfg_notif));
         for doc in self.open_documents.read().values() {
             self.rpc_bridge
                 .notify("workspace.onDidOpenTextDocument", doc.to_json());
@@ -1183,6 +1649,25 @@ impl LanguageFeatureBridge {
             .unwrap_or_else(|_| json!([]));
         self.rpc_bridge
             .notify("window.onDidChangeVisibleTextEditors", visible);
+        let theme = self.window_manager.active_color_theme();
+        self.rpc_bridge.notify(
+            "window.onDidChangeActiveColorTheme",
+            json!({ "kind": theme.kind }),
+        );
+        let win_state = self.window_manager.window_focus_state();
+        self.rpc_bridge.notify(
+            "window.onDidChangeWindowState",
+            json!({ "focused": win_state.focused, "active": win_state.active }),
+        );
+        self.rpc_bridge.notify(
+            "window.onDidChangeTabGroups",
+            json!({
+                "all": self.window_manager.tab_groups(),
+                "opened": [],
+                "closed": [],
+                "changed": [],
+            }),
+        );
         self.rpc_bridge.notify(
             "extensions.onDidChange",
             json!(self.env_manager.list_extensions()),
@@ -1191,6 +1676,45 @@ impl LanguageFeatureBridge {
             "workspace.onDidChangeTrust",
             json!({ "isTrusted": self.is_workspace_trusted() }),
         );
+    }
+
+    fn build_configuration_snapshot(&self) -> Value {
+        let config = self.configuration_service.get_all();
+        let global_config = self.configuration_service.user_layer();
+        let folder_configs: serde_json::Map<String, Value> = self
+            .configuration_service
+            .folder_settings_snapshot()
+            .into_iter()
+            .map(|(p, v)| (rustcode_platform::path_to_file_uri(&p), v))
+            .collect();
+
+        // Build defaults from platform defaults + contributed extension defaults
+        let mut defaults_map = ConfigurationService::new()
+            .get_all()
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
+        let reg = self.contribution_registry();
+        for (k, v) in reg.configuration_property_defaults() {
+            defaults_map.insert(k.clone(), v.clone());
+        }
+        for (k, v) in reg.merged_configuration_defaults() {
+            defaults_map.insert(k, v);
+        }
+
+        // Extract workspace-layer overrides via ConfigurationService::inspect
+        let mut workspace_config = serde_json::Map::new();
+        if let Some(obj) = config.as_object() {
+            collect_workspace_layer_keys(&self.configuration_service, "", obj, &mut workspace_config);
+        }
+
+        json!({
+            "config": config,
+            "defaults": Value::Object(defaults_map),
+            "globalConfig": global_config,
+            "workspaceConfig": Value::Object(workspace_config),
+            "folderConfigs": folder_configs,
+        })
     }
 
     /// Return whether the current workspace is trusted for extension execution and settings.
@@ -1222,6 +1746,16 @@ impl LanguageFeatureBridge {
         &self,
         id: &str,
     ) -> Result<crate::manifest::ExtensionSnapshot, RpcError> {
+        self.activate_extension_for_event(id, None).await
+    }
+
+    /// Activate an extension for an optional `activation_event` (deduplicating concurrent
+    /// activations and hydrating isolated storage directories + persistent Memento state).
+    pub async fn activate_extension_for_event(
+        &self,
+        id: &str,
+        activation_event: Option<&str>,
+    ) -> Result<crate::manifest::ExtensionSnapshot, RpcError> {
         if !self.env_manager.is_extension_supported_in_current_workspace(id) {
             return Err(RpcError::new(
                 "WORKSPACE_UNTRUSTED",
@@ -1235,30 +1769,291 @@ impl LanguageFeatureBridge {
             .env_manager
             .get_extension(id)
             .ok_or_else(|| RpcError::new("NOT_FOUND", format!("Extension '{}' not found", id)))?;
-        if self.rpc_bridge.has_active_transport() {
-            self.rpc_bridge
+        if initial_snap.is_active {
+            return Ok(initial_snap);
+        }
+
+        let canonical_key = initial_snap.id.to_ascii_lowercase();
+        let existing_notify = {
+            let mut in_flight = self.activating_extensions.lock().await;
+            if let Some(n) = in_flight.get(&canonical_key) {
+                Some(Arc::clone(n))
+            } else {
+                in_flight.insert(canonical_key.clone(), Arc::new(tokio::sync::Notify::new()));
+                None
+            }
+        };
+
+        if let Some(notify) = existing_notify {
+            notify.notified().await;
+            return self
+                .env_manager
+                .get_extension(&initial_snap.id)
+                .ok_or_else(|| {
+                    RpcError::new("NOT_FOUND", format!("Extension '{}' not found", id))
+                });
+        }
+
+        let result = async {
+            if self.rpc_bridge.has_active_transport() {
+                let mut payload = serde_json::Map::new();
+                payload.insert("id".to_string(), json!(initial_snap.id));
+                payload.insert(
+                    "extensionPath".to_string(),
+                    json!(initial_snap.extension_path),
+                );
+                payload.insert(
+                    "extensionUri".to_string(),
+                    json!(crate::storage::path_to_file_uri(Path::new(
+                        &initial_snap.extension_path
+                    ))),
+                );
+                payload.insert("packageJSON".to_string(), initial_snap.package_json.clone());
+                payload.insert("extensionKind".to_string(), json!(initial_snap.extension_kind));
+                payload.insert("extensionMode".to_string(), json!(1));
+                if let Some(ev) = activation_event {
+                    payload.insert("activationEvent".to_string(), json!(ev));
+                }
+                for (k, v) in self
+                    .storage_manager
+                    .activation_storage_payload(&initial_snap.id)
+                {
+                    payload.insert(k, v);
+                }
+
+                self.rpc_bridge
+                    .request(
+                        "extensions.activate",
+                        Value::Object(payload),
+                        Duration::from_secs(10),
+                    )
+                    .await
+                    .map_err(|e| RpcError::new("EXTENSION_ACTIVATION_FAILED", e))?;
+                self.rpc_bridge.sync_incoming_notifications().await;
+            }
+            let snap = self
+                .env_manager
+                .activate_extension(&initial_snap.id)
+                .ok_or_else(|| {
+                    RpcError::new("NOT_FOUND", format!("Extension '{}' not found", id))
+                })?;
+            self.rpc_bridge.notify(
+                "extensions.onDidChange",
+                json!(self.env_manager.list_extensions()),
+            );
+            Ok(snap)
+        }
+        .await;
+
+        let notify = self.activating_extensions.lock().await.remove(&canonical_key);
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+        result
+    }
+
+    /// Find and activate every unactivated extension matching `event` (including explicit
+    /// activation events, `*`, and VS Code 1.74+ implicit activation events, respecting trust).
+    pub async fn activate_for_event(
+        &self,
+        event: &str,
+    ) -> Vec<Result<crate::manifest::ExtensionSnapshot, RpcError>> {
+        let trusted = self.is_workspace_trusted();
+        let candidate_ids: Vec<String> = if let Some(loader_arc) = self.extension_loader.read().clone() {
+            let loader = loader_arc.read();
+            loader
+                .extensions_for_event_with_trust(event, trusted)
+                .into_iter()
+                .filter(|ext| !ext.is_activated)
+                .map(crate::manifest::LoadedExtension::id)
+                .collect()
+        } else {
+            self.env_manager
+                .list_extensions()
+                .into_iter()
+                .filter(|snap| !snap.is_active)
+                .filter(|snap| {
+                    serde_json::from_value::<crate::manifest::ExtensionManifest>(
+                        snap.package_json.clone(),
+                    )
+                    .is_ok_and(|m| {
+                        m.matches_activation_event(event)
+                            && (trusted || m.is_supported_in_untrusted_workspace())
+                    })
+                })
+                .map(|s| s.id)
+                .collect()
+        };
+
+        let mut outcomes = Vec::with_capacity(candidate_ids.len());
+        for ext_id in candidate_ids {
+            outcomes.push(self.activate_extension_for_event(&ext_id, Some(event)).await);
+        }
+        outcomes
+    }
+
+    /// Find and activate extensions whose `workspaceContains:<glob>` matches `workspace_roots`.
+    pub async fn activate_for_workspace(
+        &self,
+        workspace_roots: &[PathBuf],
+    ) -> Vec<Result<crate::manifest::ExtensionSnapshot, RpcError>> {
+        let trusted = self.is_workspace_trusted();
+        let candidate_ids: Vec<String> = if let Some(loader_arc) = self.extension_loader.read().clone() {
+            let loader = loader_arc.read();
+            loader
+                .extensions_for_workspace_with_trust(workspace_roots, trusted)
+                .into_iter()
+                .filter(|ext| !ext.is_activated)
+                .map(crate::manifest::LoadedExtension::id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut outcomes = Vec::with_capacity(candidate_ids.len());
+        for ext_id in candidate_ids {
+            outcomes.push(
+                self.activate_extension_for_event(&ext_id, Some("workspaceContains"))
+                    .await,
+            );
+        }
+        outcomes
+    }
+
+    /// Invoke `extensions.deactivate` in the JS host (`reason`: `"disable"`, `"uninstall"`,
+    /// `"reload"`, `"shutdown"`), clean up environment collections, and mark inactive.
+    pub async fn deactivate_extension(&self, id: &str, reason: &str) -> Result<Value, RpcError> {
+        let resolved_id = self
+            .env_manager
+            .get_extension(id)
+            .map(|s| s.id)
+            .unwrap_or_else(|| id.to_string());
+        let res = if self.rpc_bridge.has_active_transport() {
+            let val = self
+                .rpc_bridge
                 .request(
-                    "extensions.activate",
+                    "extensions.deactivate",
                     json!({
-                        "id": initial_snap.id,
-                        "extensionPath": initial_snap.extension_path,
-                        "packageJSON": initial_snap.package_json,
+                        "id": resolved_id,
+                        "reason": reason,
+                        "timeoutMs": 5000,
                     }),
-                    Duration::from_secs(5),
+                    Duration::from_secs(6),
                 )
                 .await
-                .map_err(|e| RpcError::new("EXTENSION_ACTIVATION_FAILED", e))?;
+                .map_err(|e| RpcError::new("EXTENSION_DEACTIVATION_FAILED", e))?;
             self.rpc_bridge.sync_incoming_notifications().await;
+            val
+        } else {
+            json!({ "deactivated": true, "id": resolved_id, "hadDeactivate": false })
+        };
+
+        self.env_manager.deactivate_extension(&resolved_id);
+        if reason.eq_ignore_ascii_case("disable") || reason.eq_ignore_ascii_case("uninstall") {
+            self.env_manager
+                .env_var_manager()
+                .clear_extension(&resolved_id);
         }
-        let snap = self
-            .env_manager
-            .activate_extension(id)
-            .ok_or_else(|| RpcError::new("NOT_FOUND", format!("Extension '{}' not found", id)))?;
         self.rpc_bridge.notify(
             "extensions.onDidChange",
             json!(self.env_manager.list_extensions()),
         );
-        Ok(snap)
+        Ok(res)
+    }
+
+    /// Invoke `extensions.deactivateAll` in the JS host and mark all extensions inactive.
+    pub async fn deactivate_all_extensions(&self, reason: &str) -> Result<Value, RpcError> {
+        let res = if self.rpc_bridge.has_active_transport() {
+            let val = self
+                .rpc_bridge
+                .request(
+                    "extensions.deactivateAll",
+                    json!({ "reason": reason, "timeoutMs": 5000 }),
+                    Duration::from_secs(6),
+                )
+                .await
+                .map_err(|e| RpcError::new("EXTENSION_DEACTIVATION_FAILED", e))?;
+            self.rpc_bridge.sync_incoming_notifications().await;
+            val
+        } else {
+            json!({ "deactivated": [], "count": 0 })
+        };
+        self.mark_all_extensions_inactive();
+        self.rpc_bridge.notify(
+            "extensions.onDidChange",
+            json!(self.env_manager.list_extensions()),
+        );
+        Ok(res)
+    }
+
+    /// Gracefully invoke `extHost.shutdown` (which runs all extension `deactivate()` hooks).
+    pub async fn shutdown_ext_host(&self, timeout: Duration) -> Result<Value, RpcError> {
+        let res = if self.rpc_bridge.has_active_transport() {
+            let timeout_ms = timeout.as_millis().min(u64::MAX as u128) as u64;
+            let val = self
+                .rpc_bridge
+                .request(
+                    "extHost.shutdown",
+                    json!({ "timeoutMs": timeout_ms }),
+                    timeout.saturating_add(Duration::from_millis(500)),
+                )
+                .await
+                .map_err(|e| RpcError::new("EXT_HOST_SHUTDOWN_FAILED", e))?;
+            self.rpc_bridge.sync_incoming_notifications().await;
+            val
+        } else {
+            json!({ "deactivated": [], "count": 0 })
+        };
+        self.mark_all_extensions_inactive();
+        Ok(res)
+    }
+
+    fn open_document_json_for_uri(&self, uri: &str, fallback_lang: &str) -> Value {
+        let existing = {
+            let docs = self.open_documents.read();
+            find_open_document_key(&docs, uri).and_then(|k| docs.get(&k).cloned())
+        };
+        if let Some(snap) = existing {
+            return snap.to_json();
+        }
+        let is_untitled = uri.starts_with("untitled:");
+        let file_name = if is_untitled {
+            strip_untitled_prefix(uri)
+                .unwrap_or("Untitled-1")
+                .to_string()
+        } else {
+            decode_file_uri(uri).to_string_lossy().into_owned()
+        };
+        OpenDocumentSnapshot::from_parts(
+            uri.to_string(),
+            file_name,
+            fallback_lang.to_string(),
+            1,
+            String::new(),
+            false,
+            is_untitled,
+        )
+        .to_json()
+    }
+
+    fn build_provider_params(
+        &self,
+        provider_id: &str,
+        uri: &str,
+        language_id: &str,
+        extra: Value,
+    ) -> Value {
+        let mut obj = match extra {
+            Value::Object(m) => m,
+            _ => serde_json::Map::new(),
+        };
+        obj.insert("providerId".to_string(), json!(provider_id));
+        obj.insert("uri".to_string(), json!(uri));
+        obj.insert(
+            "document".to_string(),
+            self.open_document_json_for_uri(uri, language_id),
+        );
+        Value::Object(obj)
     }
 
     pub fn get_diagnostics(&self, uri: &str) -> Vec<LspDiagnostic> {
@@ -1306,26 +2101,34 @@ impl LanguageFeatureBridge {
         }
 
         // 2. Query registered JS extension providers
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::Completion, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Completion,
+            language_id,
+            uri,
+            None,
+        );
 
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideCompletionItems",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                        "triggerCharacter": trigger_char.map(|c| c.to_string()),
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({
+                            "position": position,
+                            "triggerCharacter": trigger_char.map(|c| c.to_string()),
+                        }),
+                    ),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
-                if let Ok(items) = serde_json::from_value::<Vec<LspCompletionItem>>(val) {
+                let items_val = val.get("items").cloned().unwrap_or(val);
+                if let Ok(items) = serde_json::from_value::<Vec<LspCompletionItem>>(items_val) {
                     for item in items {
                         if seen_labels.insert(item.label.clone()) {
                             results.push(item);
@@ -1351,21 +2154,26 @@ impl LanguageFeatureBridge {
         }
 
         // 2. Query JS extension providers
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::Hover, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Hover,
+            language_id,
+            uri,
+            None,
+        );
 
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideHover",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1398,21 +2206,26 @@ impl LanguageFeatureBridge {
         }
 
         // 2. Query JS extension providers
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::Definition, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Definition,
+            language_id,
+            uri,
+            None,
+        );
 
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideDefinition",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1446,21 +2259,26 @@ impl LanguageFeatureBridge {
         }
 
         // 2. Query registered JS extension providers
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::DocumentFormatting, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentFormatting,
+            language_id,
+            uri,
+            None,
+        );
 
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideDocumentFormattingEdits",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "options": options,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "options": options }),
+                    ),
                     std::time::Duration::from_millis(500),
+                    None,
                 )
                 .await
             {
@@ -1495,22 +2313,29 @@ impl LanguageFeatureBridge {
         }
 
         // 2. Query registered JS extension providers
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::CodeAction, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::CodeAction,
+            language_id,
+            uri,
+            None,
+        );
 
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideCodeActions",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "range": range,
-                        "context": context,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({
+                            "range": range,
+                            "context": context,
+                        }),
+                    ),
                     std::time::Duration::from_millis(500),
+                    None,
                 )
                 .await
             {
@@ -1549,20 +2374,25 @@ impl LanguageFeatureBridge {
             }
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::SignatureHelp, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::SignatureHelp,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideSignatureHelp",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1593,21 +2423,28 @@ impl LanguageFeatureBridge {
             results.extend(locs);
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::References, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::References,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideReferences",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                        "context": { "includeDeclaration": include_declaration },
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({
+                            "position": position,
+                            "context": { "includeDeclaration": include_declaration },
+                        }),
+                    ),
                     std::time::Duration::from_millis(350),
+                    None,
                 )
                 .await
             {
@@ -1627,20 +2464,25 @@ impl LanguageFeatureBridge {
         language_id: &str,
         position: LspPosition,
     ) -> Vec<LspLocation> {
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(provider_type, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            provider_type,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     rpc_method,
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(350),
+                    None,
                 )
                 .await
             {
@@ -1723,20 +2565,25 @@ impl LanguageFeatureBridge {
             return Some(res);
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::Rename, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Rename,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.prepareRename",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1764,21 +2611,28 @@ impl LanguageFeatureBridge {
             return Some(edit);
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::Rename, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Rename,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideRenameEdits",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                        "newName": new_name,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({
+                            "position": position,
+                            "newName": new_name,
+                        }),
+                    ),
                     std::time::Duration::from_millis(500),
+                    None,
                 )
                 .await
             {
@@ -1808,19 +2662,20 @@ impl LanguageFeatureBridge {
             }
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::SemanticTokens, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::SemanticTokens,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideDocumentSemanticTokens",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                    }),
+                    self.build_provider_params(&provider.id, uri, language_id, json!({})),
                     std::time::Duration::from_millis(500),
+                    None,
                 )
                 .await
             {
@@ -1857,20 +2712,25 @@ impl LanguageFeatureBridge {
             results.extend(hints);
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::InlayHints, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::InlayHints,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideInlayHints",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "range": range,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "range": range }),
+                    ),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1889,19 +2749,20 @@ impl LanguageFeatureBridge {
             results.extend(lenses);
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::CodeLens, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::CodeLens,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideCodeLenses",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                    }),
+                    self.build_provider_params(&provider.id, uri, language_id, json!({})),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1928,19 +2789,20 @@ impl LanguageFeatureBridge {
             results.extend(links);
         }
 
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::DocumentLink, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentLink,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.provideDocumentLinks",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                    }),
+                    self.build_provider_params(&provider.id, uri, language_id, json!({})),
                     std::time::Duration::from_millis(250),
+                    None,
                 )
                 .await
             {
@@ -1967,20 +2829,25 @@ impl LanguageFeatureBridge {
                 return items;
             }
         }
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::CallHierarchy, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::CallHierarchy,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.prepareCallHierarchy",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(350),
+                    None,
                 )
                 .await
             {
@@ -2085,20 +2952,25 @@ impl LanguageFeatureBridge {
                 return items;
             }
         }
-        let js_providers = self
-            .provider_registry
-            .get_providers_for_language(ProviderType::TypeHierarchy, language_id);
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::TypeHierarchy,
+            language_id,
+            uri,
+            None,
+        );
         for provider in js_providers {
             if let Ok(val) = self
                 .rpc_bridge
-                .request(
+                .request_cancellable(
                     "languages.prepareTypeHierarchy",
-                    json!({
-                        "providerId": provider.id,
-                        "uri": uri,
-                        "position": position,
-                    }),
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
                     std::time::Duration::from_millis(350),
+                    None,
                 )
                 .await
             {
@@ -2187,6 +3059,724 @@ impl LanguageFeatureBridge {
         }
         Vec::new()
     }
+
+    // -------------------------------------------------------------------------
+    // M2.3 Additional Language Feature Providers & Resolvers (with DocumentSnapshot + Cancellation)
+    // -------------------------------------------------------------------------
+
+    pub async fn request_declaration(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Vec<LspLocation> {
+        self.request_js_locations(
+            ProviderType::Declaration,
+            "languages.provideDeclaration",
+            uri,
+            language_id,
+            position,
+        )
+        .await
+    }
+
+    pub async fn request_range_formatting(
+        &self,
+        uri: &str,
+        language_id: &str,
+        range: LspRange,
+        options: FormattingOptions,
+    ) -> Vec<LspTextEdit> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentRangeFormatting,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentRangeFormattingEdits",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "range": range, "options": options }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Ok(edits) = serde_json::from_value::<Vec<LspTextEdit>>(val) {
+                    if !edits.is_empty() {
+                        return edits;
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub async fn request_on_type_formatting(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+        ch: &str,
+        options: FormattingOptions,
+    ) -> Vec<LspTextEdit> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::OnTypeFormatting,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideOnTypeFormattingEdits",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position, "ch": ch, "options": options }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Ok(edits) = serde_json::from_value::<Vec<LspTextEdit>>(val) {
+                    if !edits.is_empty() {
+                        return edits;
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub async fn request_resolve_completion_item(
+        &self,
+        provider_id: &str,
+        item: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "languages.resolveCompletionItem",
+                json!({ "providerId": provider_id, "item": item }),
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_resolve_code_action(
+        &self,
+        provider_id: &str,
+        code_action: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "languages.resolveCodeAction",
+                json!({ "providerId": provider_id, "codeAction": code_action }),
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_semantic_tokens_edits(
+        &self,
+        uri: &str,
+        language_id: &str,
+        previous_result_id: &str,
+    ) -> Option<Value> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::SemanticTokens,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentSemanticTokensEdits",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "previousResultId": previous_result_id }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if !val.is_null() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn request_range_semantic_tokens(
+        &self,
+        uri: &str,
+        language_id: &str,
+        range: LspRange,
+    ) -> Option<Value> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentRangeSemanticTokens,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentRangeSemanticTokens",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "range": range }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if !val.is_null() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn request_resolve_inlay_hint(
+        &self,
+        provider_id: &str,
+        hint: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "languages.resolveInlayHint",
+                json!({ "providerId": provider_id, "hint": hint }),
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_resolve_code_lens(
+        &self,
+        provider_id: &str,
+        code_lens: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "languages.resolveCodeLens",
+                json!({ "providerId": provider_id, "codeLens": code_lens }),
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_resolve_document_link(
+        &self,
+        provider_id: &str,
+        link: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "languages.resolveDocumentLink",
+                json!({ "providerId": provider_id, "link": link }),
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_document_symbols(&self, uri: &str, language_id: &str) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentSymbol,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentSymbols",
+                    self.build_provider_params(&provider.id, uri, language_id, json!({})),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_workspace_symbols(&self, query: &str) -> Vec<Value> {
+        let mut results = Vec::new();
+        for provider in self
+            .provider_registry
+            .get_providers(ProviderType::WorkspaceSymbol)
+        {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideWorkspaceSymbols",
+                    json!({ "providerId": provider.id, "query": query }),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_resolve_workspace_symbol(
+        &self,
+        provider_id: &str,
+        symbol: Value,
+    ) -> Result<Value, String> {
+        self.rpc_bridge
+            .request_cancellable(
+                "languages.resolveWorkspaceSymbol",
+                json!({ "providerId": provider_id, "symbol": symbol }),
+                Duration::from_millis(500),
+                None,
+            )
+            .await
+    }
+
+    pub async fn request_document_highlights(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentHighlight,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentHighlights",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
+                    Duration::from_millis(350),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_folding_ranges(
+        &self,
+        uri: &str,
+        language_id: &str,
+        context: Value,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::FoldingRange,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideFoldingRanges",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "context": context }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_selection_ranges(
+        &self,
+        uri: &str,
+        language_id: &str,
+        positions: Vec<LspPosition>,
+    ) -> Vec<Value> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::SelectionRange,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideSelectionRanges",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "positions": positions }),
+                    ),
+                    Duration::from_millis(350),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    if !arr.is_empty() {
+                        return arr.clone();
+                    }
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    pub async fn request_linked_editing_ranges(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Option<Value> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::LinkedEditingRange,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideLinkedEditingRanges",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
+                    Duration::from_millis(350),
+                    None,
+                )
+                .await
+            {
+                if !val.is_null() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn request_document_colors(&self, uri: &str, language_id: &str) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Color,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentColors",
+                    self.build_provider_params(&provider.id, uri, language_id, json!({})),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_color_presentations(
+        &self,
+        uri: &str,
+        language_id: &str,
+        color: Value,
+        range: LspRange,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::Color,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideColorPresentations",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "color": color, "range": range }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_evaluatable_expression(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Option<Value> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::EvaluatableExpression,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideEvaluatableExpression",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position }),
+                    ),
+                    Duration::from_millis(350),
+                    None,
+                )
+                .await
+            {
+                if !val.is_null() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn request_inline_values(
+        &self,
+        uri: &str,
+        language_id: &str,
+        view_port: LspRange,
+        context: Value,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::InlineValues,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideInlineValues",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "viewPort": view_port, "context": context }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_document_drop_edits(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+        data_transfer: Value,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentDropEdit,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentDropEdits",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "position": position, "dataTransfer": data_transfer }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                } else if !val.is_null() {
+                    results.push(val);
+                }
+            }
+        }
+        results
+    }
+
+    pub async fn request_prepare_document_paste(
+        &self,
+        uri: &str,
+        language_id: &str,
+        ranges: Vec<LspRange>,
+        data_transfer: Value,
+    ) -> Option<Value> {
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentPasteEdit,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.prepareDocumentPaste",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "ranges": ranges, "dataTransfer": data_transfer }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if !val.is_null() {
+                    return Some(val);
+                }
+            }
+        }
+        None
+    }
+
+    pub async fn request_document_paste_edits(
+        &self,
+        uri: &str,
+        language_id: &str,
+        ranges: Vec<LspRange>,
+        data_transfer: Value,
+        context: Value,
+    ) -> Vec<Value> {
+        let mut results = Vec::new();
+        let js_providers = self.provider_registry.get_providers_for_document(
+            ProviderType::DocumentPasteEdit,
+            language_id,
+            uri,
+            None,
+        );
+        for provider in js_providers {
+            if let Ok(val) = self
+                .rpc_bridge
+                .request_cancellable(
+                    "languages.provideDocumentPasteEdits",
+                    self.build_provider_params(
+                        &provider.id,
+                        uri,
+                        language_id,
+                        json!({ "ranges": ranges, "dataTransfer": data_transfer, "context": context }),
+                    ),
+                    Duration::from_millis(500),
+                    None,
+                )
+                .await
+            {
+                if let Some(arr) = val.as_array() {
+                    results.extend(arr.clone());
+                } else if !val.is_null() {
+                    results.push(val);
+                }
+            }
+        }
+        results
+    }
+
     pub async fn request_tree_children_result(
         &self,
         provider_id: &str,
@@ -2514,7 +4104,9 @@ impl LanguageFeatureBridge {
             .await
     }
 
-    /// Execute a command with an explicit JS RPC timeout and cross-IPC recursion depth guard.
+    /// Execute a command with an explicit JS RPC timeout, first-run `onCommand:<cmd>`
+    /// auto-activation (awaiting extension activation then re-executing with real JSON arguments
+    /// and returning the real result), and cross-IPC recursion depth guard.
     pub async fn request_execute_command_with_timeout(
         &self,
         command: &str,
@@ -2524,10 +4116,24 @@ impl LanguageFeatureBridge {
         if command.trim().is_empty() {
             return Err("INVALID_PARAMS: Command name must not be empty".to_string());
         }
-        let is_js = {
+        let mut is_js = {
             let _mutation_guard = self.command_mutation_lock.lock();
             self.js_commands.read().contains(command)
         };
+        // First-run `onCommand:<cmd>`: if not yet registered as a JS or Rust command, activate
+        // any matching extension (explicit or VS Code 1.74+ implicit) and sync incoming
+        // `commands.registerCommand` notifications before dispatching.
+        if !is_js && !self.command_registry.has_command(command) {
+            let event = format!("onCommand:{command}");
+            let outcomes = self.activate_for_event(&event).await;
+            if !outcomes.is_empty() {
+                if self.rpc_bridge.has_active_transport() {
+                    self.rpc_bridge.sync_incoming_notifications().await;
+                }
+                let _mutation_guard = self.command_mutation_lock.lock();
+                is_js = self.js_commands.read().contains(command);
+            }
+        }
         if is_js {
             const MAX_JS_COMMAND_DEPTH: usize = 8;
             struct ActiveCommandGuard<'a> {
@@ -2652,6 +4258,51 @@ impl LanguageFeatureBridge {
             return Ok(json!({ "recorded": true, "extensionId": ext_id }));
         }
 
+        if method == "extHost.recordDeactivation" {
+            let ext_id = params
+                .get("extensionId")
+                .or_else(|| params.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let reason = params
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .unwrap_or("shutdown")
+                .to_string();
+            let timed_out = params
+                .get("timedOut")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let error = params
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            self.deactivation_records
+                .write()
+                .push(ExtDeactivationRecord {
+                    extension_id: ext_id.clone(),
+                    reason,
+                    timed_out,
+                    error,
+                });
+            return Ok(json!({ "recorded": true, "extensionId": ext_id }));
+        }
+
+        if method.starts_with("storage.") {
+            return self
+                .storage_manager
+                .handle_rpc_call(method, params)
+                .map_err(|e| map_manager_error(method, e));
+        }
+
+        if method.starts_with("comments.") {
+            return self
+                .comments_manager
+                .handle_rpc_call(method, params)
+                .map_err(|e| map_manager_error(method, e));
+        }
+
         if method.starts_with("secrets.") {
             return self
                 .secret_manager
@@ -2670,7 +4321,10 @@ impl LanguageFeatureBridge {
 
         if matches!(
             method,
-            "window.setStatusBarItem" | "window.hideStatusBarItem"
+            "window.setStatusBarItem"
+                | "window.hideStatusBarItem"
+                | "window.setStatusBarMessage"
+                | "window.clearStatusBarMessage"
         ) {
             return self.status_bar_manager.handle_rpc_call(method, params);
         }
@@ -2697,10 +4351,31 @@ impl LanguageFeatureBridge {
         }
 
         if method.starts_with("tasks.") {
-            return self
+            if method == "tasks.fetchTasks" {
+                let type_filter = params
+                    .get("filter")
+                    .and_then(|f| f.get("type"))
+                    .and_then(|v| v.as_str());
+                let tasks = self
+                    .task_manager
+                    .fetch_tasks_with_rpc(&self.rpc_bridge, type_filter)
+                    .await
+                    .map_err(|e| map_manager_error(method, e))?;
+                return Ok(json!(tasks));
+            }
+            let res = self
                 .task_manager
                 .handle_rpc_call(method, params)
-                .map_err(|e| map_manager_error(method, e));
+                .map_err(|e| map_manager_error(method, e))?;
+            if method == "tasks.executeTask" {
+                if let Some(id) = res.get("id").and_then(Value::as_str) {
+                    if let Some(exec) = self.task_manager.get_execution(id) {
+                        self.task_manager
+                            .notify_task_started(&self.rpc_bridge, &exec);
+                    }
+                }
+            }
+            return Ok(res);
         }
 
         if method.starts_with("tests.") {
@@ -2711,10 +4386,37 @@ impl LanguageFeatureBridge {
         }
 
         if method.starts_with("authentication.") {
-            return self
+            if method == "authentication.getSession" {
+                let provider_id = params
+                    .get("providerId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("Missing providerId"))?;
+                let scopes: Vec<String> = match params.get("scopes") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| RpcError::invalid_params(format!("Invalid scopes: {}", e)))?,
+                    _ => Vec::new(),
+                };
+                let options = params.get("options").cloned().unwrap_or_else(|| json!({}));
+                let session = self
+                    .auth_manager
+                    .get_session_with_rpc(&self.rpc_bridge, provider_id, &scopes, &options)
+                    .await
+                    .map_err(|e| map_manager_error(method, e))?;
+                return Ok(session
+                    .and_then(|s| serde_json::to_value(s).ok())
+                    .unwrap_or(Value::Null));
+            }
+            let res = self
                 .auth_manager
                 .handle_rpc_call(method, params)
-                .map_err(|e| map_manager_error(method, e));
+                .map_err(|e| map_manager_error(method, e))?;
+            if method == "authentication.didChangeSessions" {
+                if let Some(pid) = params.get("providerId").and_then(Value::as_str) {
+                    self.auth_manager
+                        .notify_sessions_changed(&self.rpc_bridge, pid);
+                }
+            }
+            return Ok(res);
         }
 
         if method.starts_with("env.") || method.starts_with("extensions.") {
@@ -2738,7 +4440,7 @@ impl LanguageFeatureBridge {
         }
 
         if method.starts_with("commands.") {
-            return self.handle_commands_rpc(method, params);
+            return self.handle_commands_rpc(method, params).await;
         }
 
         if method.starts_with("fs.") {
@@ -2759,7 +4461,57 @@ impl LanguageFeatureBridge {
             | "window.showErrorMessage"
             | "window.showQuickPick"
             | "window.showInputBox"
-            | "window.cancelPrompt" => {
+            | "window.cancelPrompt"
+            | "window.showOpenDialog"
+            | "window.showSaveDialog"
+            | "window.showWorkspaceFolderPick"
+            | "window.startProgress"
+            | "window.reportProgress"
+            | "window.endProgress"
+            | "window.createQuickInput"
+            | "window.updateQuickInput"
+            | "window.showQuickInput"
+            | "window.hideQuickInput"
+            | "window.disposeQuickInput"
+            | "window.createTextEditorDecorationType"
+            | "window.disposeTextEditorDecorationType"
+            | "window.setTextEditorDecorations"
+            | "window.revealTextEditorRange"
+            | "window.insertSnippet"
+            | "window.setTextEditorEol"
+            | "window.showTextEditor"
+            | "window.hideTextEditor"
+            | "window.setTextEditorSelections"
+            | "window.setTextEditorOptions"
+            | "window.registerUriHandler"
+            | "window.unregisterUriHandler"
+            | "window.registerTerminalLinkProvider"
+            | "window.unregisterTerminalLinkProvider"
+            | "window.registerTerminalProfileProvider"
+            | "window.unregisterTerminalProfileProvider"
+            | "window.registerFileDecorationProvider"
+            | "window.unregisterFileDecorationProvider"
+            | "window.onDidChangeFileDecorations"
+            | "window.registerWebviewPanelSerializer"
+            | "window.unregisterWebviewPanelSerializer"
+            | "window.getActiveColorTheme"
+            | "window.getWindowState"
+            | "window.getTabGroups"
+            | "window.closeTabs" => {
+                if method == "window.setTextEditorEol" {
+                    if let (Some(uri), Some(eol)) = (
+                        params.get("uri").and_then(Value::as_str),
+                        params.get("eol").and_then(Value::as_i64),
+                    ) {
+                        let mut docs = self.open_documents.write();
+                        if let Some(key) = find_open_document_key(&docs, uri) {
+                            if let Some(doc) = docs.get_mut(&key) {
+                                doc.eol = eol as i32;
+                                doc.is_dirty = true;
+                            }
+                        }
+                    }
+                }
                 return self
                     .window_manager
                     .handle_rpc_call(method, params)
@@ -2820,12 +4572,18 @@ impl LanguageFeatureBridge {
             }
             "window.createTerminal"
             | "window.showTerminal"
+            | "window.hideTerminal"
+            | "window.getTerminalProcessId"
             | "window.sendTerminalText"
             | "window.resizeTerminal"
             | "window.exitTerminal"
             | "window.disposeTerminal"
             | "window.reportTerminalShellIntegration"
-            | "window.executeTerminalCommand" => {
+            | "window.executeTerminalCommand"
+            | "window.writeTerminalPty"
+            | "window.closeTerminalPty"
+            | "window.overrideTerminalPtyDimensions"
+            | "window.changeTerminalPtyName" => {
                 return self
                     .terminal_manager
                     .handle_rpc_call(method, params)
@@ -2833,6 +4591,7 @@ impl LanguageFeatureBridge {
             }
             "window.createWebviewPanel"
             | "window.setWebviewHtml"
+            | "window.setWebviewTitle"
             | "window.postMessageToWebview"
             | "window.disposeWebviewPanel"
             | "window.revealWebviewPanel"
@@ -2892,6 +4651,57 @@ impl LanguageFeatureBridge {
                 self.tree_view_options.write().insert(view_id.clone(), meta);
                 return Ok(json!({ "recorded": true, "viewId": view_id }));
             }
+            "treeView.updateMeta" => {
+                let view_id = params
+                    .get("viewId")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'viewId' parameter"))?
+                    .to_string();
+                let mut guard = self.tree_view_meta.write();
+                let entry = guard
+                    .entry(view_id.clone())
+                    .or_insert_with(|| TreeViewRuntimeMeta {
+                        view_id: view_id.clone(),
+                        ..Default::default()
+                    });
+                if let Some(t) = params.get("title") {
+                    entry.title = t.as_str().map(str::to_string);
+                }
+                if let Some(d) = params.get("description") {
+                    entry.description = d.as_str().map(str::to_string);
+                }
+                if let Some(m) = params.get("message") {
+                    entry.message = m.as_str().map(str::to_string);
+                }
+                if let Some(b) = params.get("badge") {
+                    entry.badge = if b.is_null() { None } else { Some(b.clone()) };
+                }
+                return Ok(json!({ "updated": true, "viewId": view_id }));
+            }
+            "treeView.reveal" => {
+                let view_id = params
+                    .get("viewId")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'viewId' parameter"))?
+                    .to_string();
+                let element_id = params
+                    .get("elementId")
+                    .or_else(|| params.get("element"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let options = params.get("options").cloned().unwrap_or_else(|| json!({}));
+                self.pending_tree_reveals
+                    .lock()
+                    .push(TreeViewRevealRequest {
+                        view_id: view_id.clone(),
+                        element_id,
+                        options,
+                    });
+                return Ok(json!({ "revealed": true, "viewId": view_id }));
+            }
             "treeView.onDidChangeCheckboxState" => {
                 return Ok(json!({ "recorded": true }));
             }
@@ -2912,13 +4722,32 @@ impl LanguageFeatureBridge {
                     .get("selector")
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string());
+                let filters = params
+                    .get("documentSelector")
+                    .map(super::DocumentFilter::parse_selector)
+                    .unwrap_or_default();
+                let trigger_chars: Vec<String> = params
+                    .get("triggerCharacters")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let metadata = params.get("metadata").cloned();
 
                 if let Some(provider_type) = ProviderType::from_str_name(type_str) {
-                    self.provider_registry.register(super::ProviderRegistration {
-                        id: id.to_string(),
-                        provider_type,
-                        language_selector: selector,
-                    });
+                    self.provider_registry.register_with_filters(
+                        super::ProviderRegistration {
+                            id: id.to_string(),
+                            provider_type,
+                            language_selector: selector,
+                        },
+                        filters,
+                        trigger_chars,
+                        metadata,
+                    );
                     Ok(json!({ "registered": true, "id": id }))
                 } else {
                     Err(RpcError::invalid_params(format!(
@@ -2934,6 +4763,173 @@ impl LanguageFeatureBridge {
                     .ok_or_else(|| RpcError::invalid_params("Missing string 'id' parameter"))?;
                 self.provider_registry.unregister(id);
                 Ok(json!({ "unregistered": true, "id": id }))
+            }
+            "languages.getLanguages" => {
+                let mut langs: Vec<String> = vec![
+                    "plaintext",
+                    "rust",
+                    "javascript",
+                    "typescript",
+                    "typescriptreact",
+                    "javascriptreact",
+                    "json",
+                    "jsonc",
+                    "toml",
+                    "yaml",
+                    "markdown",
+                    "html",
+                    "css",
+                    "scss",
+                    "python",
+                    "go",
+                    "c",
+                    "cpp",
+                    "java",
+                    "csharp",
+                    "shellscript",
+                    "sql",
+                    "xml",
+                    "dockerfile",
+                ]
+                .into_iter()
+                .map(str::to_string)
+                .collect();
+                for contributed in self.contribution_registry().all_language_ids() {
+                    if !langs.iter().any(|l| l.eq_ignore_ascii_case(&contributed)) {
+                        langs.push(contributed);
+                    }
+                }
+                langs.sort();
+                Ok(json!(langs))
+            }
+            "languages.setTextDocumentLanguage" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'uri' parameter"))?;
+                let language_id = params
+                    .get("languageId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        RpcError::invalid_params("Missing string 'languageId' parameter")
+                    })?;
+                let updated = {
+                    let mut docs = self.open_documents.write();
+                    let key = find_open_document_key(&docs, uri).unwrap_or_else(|| uri.to_string());
+                    if let Some(doc) = docs.get_mut(&key) {
+                        doc.language_id = language_id.to_string();
+                        doc.version += 1;
+                        doc.clone()
+                    } else {
+                        let path = decode_file_uri(uri);
+                        let snap = OpenDocumentSnapshot::from_parts(
+                            uri.to_string(),
+                            path.to_string_lossy().into_owned(),
+                            language_id.to_string(),
+                            1,
+                            String::new(),
+                            false,
+                            uri.starts_with("untitled:"),
+                        );
+                        docs.insert(key, snap.clone());
+                        snap
+                    }
+                };
+                self.refresh_editor_snapshots(&updated);
+                self.rpc_bridge.notify(
+                    "workspace.onDidOpenTextDocument",
+                    updated.to_json(),
+                );
+                Ok(updated.to_json())
+            }
+            "languages.setLanguageConfiguration" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("lang_cfg")
+                    .to_string();
+                let language = params
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'language' parameter"))?
+                    .to_string();
+                let configuration = params
+                    .get("configuration")
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                self.language_configurations.write().insert(
+                    id.clone(),
+                    ExtLanguageConfigurationEntry {
+                        id: id.clone(),
+                        language,
+                        configuration,
+                    },
+                );
+                Ok(json!({ "recorded": true, "id": id }))
+            }
+            "languages.clearLanguageConfiguration" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'id' parameter"))?;
+                let removed = self.language_configurations.write().remove(id).is_some();
+                Ok(json!({ "cleared": removed, "id": id }))
+            }
+            "languages.setLanguageStatusItem" => {
+                let handle = params
+                    .get("handle")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing 'handle' or 'id' parameter"))?
+                    .to_string();
+                let item = ExtLanguageStatusItem {
+                    handle: handle.clone(),
+                    id: params
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&handle)
+                        .to_string(),
+                    name: params.get("name").and_then(Value::as_str).map(str::to_string),
+                    selector: params.get("selector").cloned().unwrap_or(Value::Null),
+                    text: params
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    detail: params
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    busy: params.get("busy").and_then(Value::as_bool).unwrap_or(false),
+                    command: params.get("command").cloned().filter(|v| !v.is_null()),
+                    severity: params.get("severity").and_then(Value::as_u64).unwrap_or(0) as u8,
+                    accessibility_information: params
+                        .get("accessibilityInformation")
+                        .cloned()
+                        .filter(|v| !v.is_null()),
+                };
+                self.language_status_items
+                    .write()
+                    .insert(handle.clone(), item);
+                Ok(json!({ "updated": true, "handle": handle }))
+            }
+            "languages.disposeLanguageStatusItem" => {
+                let handle = params
+                    .get("handle")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing 'handle' parameter"))?;
+                let removed = self.language_status_items.write().remove(handle).is_some();
+                Ok(json!({ "disposed": removed, "handle": handle }))
+            }
+            "languages.getDiagnostics" => {
+                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                    let diags = self.get_diagnostics(uri);
+                    Ok(serde_json::to_value(diags).unwrap_or_else(|_| json!([])))
+                } else {
+                    let all = self.get_all_diagnostics();
+                    Ok(serde_json::to_value(all).unwrap_or_else(|_| json!({})))
+                }
             }
             "languages.format" => {
                 let uri = params.get("uri").and_then(|u| u.as_str()).unwrap_or("");
@@ -3357,6 +5353,28 @@ impl LanguageFeatureBridge {
                     return Err(RpcError::invalid_params("Configuration 'key' must not be empty"));
                 }
                 let scope_path = extract_scope_path(params);
+                let language_id = params
+                    .get("languageId")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        params
+                            .get("scope")
+                            .and_then(|s| s.get("languageId"))
+                            .and_then(Value::as_str)
+                    });
+                let override_in_language = params
+                    .get("overrideInLanguage")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let effective_key = if override_in_language {
+                    if let Some(lang) = language_id.map(str::trim).filter(|s| !s.is_empty()) {
+                        format!("[{lang}].{key}")
+                    } else {
+                        key.to_string()
+                    }
+                } else {
+                    key.to_string()
+                };
                 let target = match params.get("target") {
                     None | Some(Value::Null) => ConfigurationTarget::User,
                     Some(Value::Number(n)) => match n.as_i64() {
@@ -3401,16 +5419,119 @@ impl LanguageFeatureBridge {
 
                 match params.get("value") {
                     None => {
-                        self.configuration_service.reset(key, target);
-                        Ok(json!({ "updated": true, "reset": true, "key": key }))
+                        self.configuration_service.reset(&effective_key, target);
+                        Ok(json!({ "updated": true, "reset": true, "key": effective_key }))
                     }
                     Some(val) => {
                         self.configuration_service
-                            .update(key, val.clone(), target)
+                            .update(&effective_key, val.clone(), target)
                             .map_err(RpcError::invalid_params)?;
-                        Ok(json!({ "updated": true, "key": key }))
+                        Ok(json!({ "updated": true, "key": effective_key }))
                     }
                 }
+            }
+            "workspace.getConfigurationSnapshot" => Ok(self.build_configuration_snapshot()),
+            "workspace.getWorkspaceFile" => Ok(self
+                .workspace_file()
+                .map(Value::String)
+                .unwrap_or(Value::Null)),
+            "workspace.updateWorkspaceFolders" => {
+                let start = params
+                    .get("start")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let delete_count = params
+                    .get("deleteCount")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0) as usize;
+                let added_raw = params
+                    .get("foldersToAdd")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut current = self.workspace_folders();
+                let clamped_start = start.min(current.len());
+                let clamped_end = clamped_start.saturating_add(delete_count).min(current.len());
+                let new_folders: Vec<ExtWorkspaceFolder> = added_raw
+                    .iter()
+                    .filter_map(|item| {
+                        let uri = item.get("uri").and_then(Value::as_str)?;
+                        let path = decode_file_uri(uri);
+                        let mut folder = ExtWorkspaceFolder::from_path(0, &path);
+                        if let Some(name) = item.get("name").and_then(Value::as_str) {
+                            if !name.trim().is_empty() {
+                                folder.name = name.to_string();
+                            }
+                        }
+                        Some(folder)
+                    })
+                    .collect();
+                current.splice(clamped_start..clamped_end, new_folders);
+                self.set_workspace_folders(current);
+                Ok(json!(true))
+            }
+            "workspace.createFileSystemWatcher" | "workspace.disposeFileSystemWatcher" => self
+                .file_watcher_manager
+                .handle_rpc_call(method, params)
+                .map_err(|e| map_manager_error(method, e)),
+            "workspace.openNotebookDocument" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let n = self.next_untitled_id.fetch_add(1, Ordering::SeqCst);
+                        format!("untitled:Notebook-{n}.ipynb")
+                    });
+                let notebook_type = params
+                    .get("notebookType")
+                    .and_then(Value::as_str)
+                    .unwrap_or("jupyter-notebook")
+                    .to_string();
+                let cells = params
+                    .get("content")
+                    .and_then(|c| c.get("cells"))
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let metadata = params
+                    .get("content")
+                    .and_then(|c| c.get("metadata"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                Ok(json!({
+                    "uri": uri,
+                    "notebookType": notebook_type,
+                    "version": 1,
+                    "isDirty": false,
+                    "isUntitled": uri.starts_with("untitled:"),
+                    "isClosed": false,
+                    "cells": cells,
+                    "metadata": metadata,
+                }))
+            }
+            "workspace.save" => {
+                let raw_uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'uri' parameter"))?;
+                let saved = self.save_open_document_by_uri(raw_uri).await?;
+                if saved {
+                    Ok(Value::String(raw_uri.to_string()))
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "workspace.saveAs" => {
+                let raw_uri = params
+                    .get("uri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'uri' parameter"))?;
+                let target_uri = params
+                    .get("targetUri")
+                    .and_then(Value::as_str)
+                    .unwrap_or(raw_uri);
+                let _ = self.save_open_document_by_uri(raw_uri).await?;
+                Ok(Value::String(target_uri.to_string()))
             }
             "workspace.getWorkspaceFolders" => {
                 Ok(serde_json::to_value(&*self.workspace_folders.read())
@@ -3642,8 +5763,178 @@ impl LanguageFeatureBridge {
                         .map_err(RpcError::from_prefixed_string)
                 }
             }
+            "workspace.fs.createDirectory" => {
+                let uri = params
+                    .get("uri")
+                    .or_else(|| params.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'uri' parameter"))?;
+                if self.vfs_manager.has_file_system_scheme(uri) {
+                    self.vfs_manager
+                        .request_create_directory(&self.rpc_bridge, uri)
+                        .await
+                        .map_err(|e| RpcError::new("VFS_ERROR", e))
+                } else {
+                    let path_str = decode_file_uri(uri).to_string_lossy().into_owned();
+                    self.handle_fs_rpc(
+                        "fs.mkdir",
+                        &json!({ "path": path_str, "options": { "recursive": true } }),
+                    )
+                    .await
+                    .map_err(RpcError::from_prefixed_string)
+                }
+            }
+            "workspace.fs.delete" => {
+                let uri = params
+                    .get("uri")
+                    .or_else(|| params.get("path"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'uri' parameter"))?;
+                let recursive = params
+                    .get("options")
+                    .and_then(|o| o.get("recursive"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if self.vfs_manager.has_file_system_scheme(uri) {
+                    self.vfs_manager
+                        .request_delete(&self.rpc_bridge, uri, recursive)
+                        .await
+                        .map_err(|e| RpcError::new("VFS_ERROR", e))
+                } else {
+                    let path_str = decode_file_uri(uri).to_string_lossy().into_owned();
+                    self.handle_fs_rpc(
+                        "fs.rm",
+                        &json!({ "path": path_str, "options": { "recursive": recursive, "force": false } }),
+                    )
+                    .await
+                    .map_err(RpcError::from_prefixed_string)
+                }
+            }
+            "workspace.fs.rename" => {
+                let src = params
+                    .get("source")
+                    .or_else(|| params.get("oldUri"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'source' parameter"))?;
+                let dst = params
+                    .get("target")
+                    .or_else(|| params.get("newUri"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'target' parameter"))?;
+                let overwrite = params
+                    .get("options")
+                    .and_then(|o| o.get("overwrite"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if self.vfs_manager.has_file_system_scheme(src)
+                    || self.vfs_manager.has_file_system_scheme(dst)
+                {
+                    self.vfs_manager
+                        .request_rename(&self.rpc_bridge, src, dst, overwrite)
+                        .await
+                        .map_err(|e| RpcError::new("VFS_ERROR", e))
+                } else {
+                    let old_path = decode_file_uri(src).to_string_lossy().into_owned();
+                    let new_path = decode_file_uri(dst).to_string_lossy().into_owned();
+                    self.handle_fs_rpc(
+                        "fs.rename",
+                        &json!({ "oldPath": old_path, "newPath": new_path }),
+                    )
+                    .await
+                    .map_err(RpcError::from_prefixed_string)
+                }
+            }
+            "workspace.fs.copy" => {
+                let src = params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'source' parameter"))?;
+                let dst = params
+                    .get("target")
+                    .or_else(|| params.get("destination"))
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| RpcError::invalid_params("Missing string 'target' parameter"))?;
+                let overwrite = params
+                    .get("options")
+                    .and_then(|o| o.get("overwrite"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let src_vfs = self.vfs_manager.has_file_system_scheme(src);
+                let dst_vfs = self.vfs_manager.has_file_system_scheme(dst);
+                if src_vfs && dst_vfs
+                    && crate::vfs::extract_uri_scheme(src) == crate::vfs::extract_uri_scheme(dst)
+                {
+                    self.vfs_manager
+                        .request_copy(&self.rpc_bridge, src, dst, overwrite)
+                        .await
+                        .map_err(|e| RpcError::new("VFS_ERROR", e))
+                } else if src_vfs || dst_vfs {
+                    // Cross-scheme copy: read bytes from source, write bytes to destination
+                    let bytes: Vec<u8> = if src_vfs {
+                        self.vfs_manager
+                            .request_read_file(&self.rpc_bridge, src)
+                            .await
+                            .map_err(|e| RpcError::new("VFS_ERROR", e))?
+                    } else {
+                        let p = decode_file_uri(src);
+                        std::fs::read(&p).map_err(|e| RpcError::internal(e.to_string()))?
+                    };
+                    if dst_vfs {
+                        self.vfs_manager
+                            .request_write_file(&self.rpc_bridge, dst, &bytes, true, overwrite)
+                            .await
+                            .map_err(|e| RpcError::new("VFS_ERROR", e))
+                    } else {
+                        let p = decode_file_uri(dst).to_string_lossy().into_owned();
+                        self.handle_fs_rpc("fs.writeFile", &json!({ "path": p, "data": bytes }))
+                            .await
+                            .map_err(RpcError::from_prefixed_string)
+                    }
+                } else {
+                    let src_path = decode_file_uri(src).to_string_lossy().into_owned();
+                    let dst_path = decode_file_uri(dst).to_string_lossy().into_owned();
+                    let mode = if overwrite { 0 } else { 1 };
+                    self.handle_fs_rpc(
+                        "fs.copyFile",
+                        &json!({ "src": src_path, "dest": dst_path, "mode": mode }),
+                    )
+                    .await
+                    .map_err(RpcError::from_prefixed_string)
+                }
+            }
             _ => Err(RpcError::method_not_found(method)),
         }
+    }
+
+    async fn save_open_document_by_uri(&self, raw_uri: &str) -> Result<bool, RpcError> {
+        let saved_snap = {
+            let docs = self.open_documents.read();
+            find_open_document_key(&docs, raw_uri)
+                .and_then(|k| docs.get(&k).cloned().map(|s| (k, s)))
+        };
+        let Some((key, mut snap)) = saved_snap else {
+            return Ok(false);
+        };
+        if snap.is_untitled {
+            return Ok(false);
+        }
+        let target_path = if self.fs_root.is_some() {
+            self.resolve_fs_path(&snap.file_name)
+                .map_err(RpcError::from_prefixed_string)?
+        } else {
+            PathBuf::from(&snap.file_name)
+        };
+        self.file_system_service
+            .write_atomic(&target_path, &snap.text)
+            .await
+            .map_err(|e| RpcError::from_prefixed_string(map_fs_error(e)))?;
+        snap.is_dirty = false;
+        if let Some(entry) = self.open_documents.write().get_mut(&key) {
+            entry.is_dirty = false;
+        }
+        self.rpc_bridge
+            .notify("workspace.onDidSaveTextDocument", snap.to_json());
+        Ok(true)
     }
 
     async fn open_or_resolve_text_document(&self, params: &Value) -> Result<Value, RpcError> {
@@ -3811,28 +6102,169 @@ impl LanguageFeatureBridge {
 
     async fn handle_apply_edit_rpc(&self, params: &Value) -> Result<Value, RpcError> {
         let edit_val = params.get("edit").unwrap_or(params);
-        let changes_obj = edit_val
-            .get("changes")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| RpcError::invalid_params("Missing 'edit.changes' object"))?;
+        let changes_obj = edit_val.get("changes").and_then(|v| v.as_object());
+        let file_ops = edit_val
+            .get("fileOperations")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let doc_changes = edit_val
+            .get("documentChanges")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
 
-        for (uri_str, edits_val) in changes_obj {
-            let edits: Vec<LspTextEdit> = serde_json::from_value(edits_val.clone())
-                .map_err(|e| RpcError::invalid_params(format!("Invalid text edits: {}", e)))?;
+        if changes_obj.is_none() && file_ops.is_empty() && doc_changes.is_empty() {
+            return Err(RpcError::invalid_params("Missing 'edit.changes' object"));
+        }
+
+        // 1. Apply file operations (`create`, `delete`, `rename`) from `fileOperations` or `documentChanges`
+        let mut all_file_ops = file_ops;
+        let mut extra_text_changes: Vec<(String, Vec<LspTextEdit>)> = Vec::new();
+        for item in doc_changes {
+            if item.get("kind").is_some() {
+                all_file_ops.push(item);
+            } else if let (Some(uri), Some(edits_val)) = (
+                item.get("textDocument")
+                    .and_then(|td| td.get("uri"))
+                    .and_then(Value::as_str),
+                item.get("edits"),
+            ) {
+                if let Ok(edits) = serde_json::from_value::<Vec<LspTextEdit>>(edits_val.clone()) {
+                    extra_text_changes.push((uri.to_string(), edits));
+                }
+            }
+        }
+
+        for op in &all_file_ops {
+            let kind = op.get("kind").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "create" => {
+                    if let Some(uri) = op.get("uri").and_then(Value::as_str) {
+                        let path = decode_file_uri(uri);
+                        let overwrite = op
+                            .get("options")
+                            .and_then(|o| o.get("overwrite"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let ignore_if_exists = op
+                            .get("options")
+                            .and_then(|o| o.get("ignoreIfExists"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if path.exists() && !overwrite {
+                            if ignore_if_exists {
+                                continue;
+                            }
+                            return Err(RpcError::new(
+                                "EEXIST",
+                                format!("File already exists: {}", path.display()),
+                            ));
+                        }
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Some(contents) = op.get("contents").and_then(Value::as_array) {
+                            let bytes: Vec<u8> = contents
+                                .iter()
+                                .filter_map(|v| v.as_u64().and_then(|n| u8::try_from(n).ok()))
+                                .collect();
+                            std::fs::write(&path, bytes)
+                                .map_err(|e| RpcError::internal(e.to_string()))?;
+                        } else {
+                            let text = op
+                                .get("contents")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            std::fs::write(&path, text)
+                                .map_err(|e| RpcError::internal(e.to_string()))?;
+                        }
+                        self.notify_did_create_files(&[uri.to_string()]);
+                    }
+                }
+                "delete" => {
+                    if let Some(uri) = op.get("uri").and_then(Value::as_str) {
+                        let path = decode_file_uri(uri);
+                        let recursive = op
+                            .get("options")
+                            .and_then(|o| o.get("recursive"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let ignore_if_not_exists = op
+                            .get("options")
+                            .and_then(|o| o.get("ignoreIfNotExists"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !path.exists() {
+                            if ignore_if_not_exists {
+                                continue;
+                            }
+                            return Err(RpcError::new(
+                                "ENOENT",
+                                format!("File does not exist: {}", path.display()),
+                            ));
+                        }
+                        if path.is_dir() && recursive {
+                            std::fs::remove_dir_all(&path)
+                                .map_err(|e| RpcError::internal(e.to_string()))?;
+                        } else if path.is_dir() {
+                            std::fs::remove_dir(&path)
+                                .map_err(|e| RpcError::internal(e.to_string()))?;
+                        } else {
+                            std::fs::remove_file(&path)
+                                .map_err(|e| RpcError::internal(e.to_string()))?;
+                        }
+                        self.notify_did_delete_files(&[uri.to_string()]);
+                    }
+                }
+                "rename" => {
+                    if let (Some(old_uri), Some(new_uri)) = (
+                        op.get("oldUri").and_then(Value::as_str),
+                        op.get("newUri").and_then(Value::as_str),
+                    ) {
+                        let old_path = decode_file_uri(old_uri);
+                        let new_path = decode_file_uri(new_uri);
+                        if let Some(parent) = new_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::rename(&old_path, &new_path)
+                            .map_err(|e| RpcError::internal(e.to_string()))?;
+                        self.notify_did_rename_files(&[(
+                            old_uri.to_string(),
+                            new_uri.to_string(),
+                        )]);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Collect text edits from `changes` + `documentChanges`
+        let mut all_text_edits: Vec<(String, Vec<LspTextEdit>)> = Vec::new();
+        if let Some(changes) = changes_obj {
+            for (uri_str, edits_val) in changes {
+                let edits: Vec<LspTextEdit> = serde_json::from_value(edits_val.clone())
+                    .map_err(|e| RpcError::invalid_params(format!("Invalid text edits: {}", e)))?;
+                all_text_edits.push((uri_str.clone(), edits));
+            }
+        }
+        all_text_edits.extend(extra_text_changes);
+
+        for (uri_str, edits) in all_text_edits {
             if edits.is_empty() {
                 continue;
             }
 
             let existing_opt = {
                 let docs = self.open_documents.read();
-                find_open_document_key(&docs, uri_str)
+                find_open_document_key(&docs, &uri_str)
                     .and_then(|k| docs.get(&k).cloned().map(|s| (k, s)))
             };
 
             let (doc_key, mut snap) = if let Some((k, s)) = existing_opt {
                 (k, s)
             } else if uri_str.starts_with("untitled:") {
-                let name = strip_untitled_prefix(uri_str)
+                let name = strip_untitled_prefix(&uri_str)
                     .unwrap_or("Untitled-1")
                     .to_string();
                 let s = OpenDocumentSnapshot::from_parts(
@@ -3846,7 +6278,7 @@ impl LanguageFeatureBridge {
                 );
                 (uri_str.clone(), s)
             } else {
-                let path = decode_file_uri(uri_str);
+                let path = decode_file_uri(&uri_str);
                 let text = FileSystemService::read_to_string(&path)
                     .await
                     .map_err(|e| RpcError::from_prefixed_string(map_fs_error(e)))?;
@@ -3997,7 +6429,7 @@ impl LanguageFeatureBridge {
         Ok(json!(results))
     }
 
-    fn handle_commands_rpc(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
+    async fn handle_commands_rpc(&self, method: &str, params: &Value) -> Result<Value, RpcError> {
         match method {
             "commands.registerCommand" => {
                 let command = params
@@ -4092,6 +6524,30 @@ impl LanguageFeatureBridge {
                     Some(Value::Array(arr)) if arr.is_empty() => None,
                     Some(other) => Some(other.clone()),
                 };
+                if !self.command_registry.has_command(command) {
+                    let event = format!("onCommand:{command}");
+                    let outcomes = self.activate_for_event(&event).await;
+                    if !outcomes.is_empty() {
+                        if self.rpc_bridge.has_active_transport() {
+                            self.rpc_bridge.sync_incoming_notifications().await;
+                        }
+                        let is_now_js = {
+                            let _mutation_guard = self.command_mutation_lock.lock();
+                            self.js_commands.read().contains(command)
+                        };
+                        if is_now_js {
+                            let args_vec = match params.get("args") {
+                                Some(Value::Array(arr)) => arr.clone(),
+                                Some(Value::Null) | None => Vec::new(),
+                                Some(other) => vec![other.clone()],
+                            };
+                            return self
+                                .request_execute_command(command, args_vec)
+                                .await
+                                .map_err(|e| RpcError::new("COMMAND_EXECUTION_FAILED", e));
+                        }
+                    }
+                }
                 self.command_registry.execute(command, arg_val).map_err(|e| {
                     if e.contains("not found") {
                         RpcError::new("COMMAND_NOT_FOUND", e)
@@ -5268,6 +7724,26 @@ fn map_fs_error(err: FileSystemError) -> String {
         FileSystemError::NotFound(p) => format!("ENOENT: no such file or directory: {}", p.display()),
         FileSystemError::Io(io_err) => map_io_error(io_err),
         other => format!("EIO: {}", other),
+    }
+}
+
+fn collect_workspace_layer_keys(
+    cs: &ConfigurationService,
+    prefix: &str,
+    obj: &serde_json::Map<String, Value>,
+    out: &mut serde_json::Map<String, Value>,
+) {
+    for (k, v) in obj {
+        let full_key = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        if let Some(ws_val) = cs.inspect(&full_key, None).workspace_value {
+            out.insert(full_key, ws_val);
+        } else if let Value::Object(nested) = v {
+            collect_workspace_layer_keys(cs, &full_key, nested, out);
+        }
     }
 }
 

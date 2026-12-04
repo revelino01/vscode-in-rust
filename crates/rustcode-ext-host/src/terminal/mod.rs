@@ -1,11 +1,13 @@
 //! Extension Host Terminal Management (`vscode.window.createTerminal`).
 
+use crate::rpc::RpcBridge;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -29,6 +31,12 @@ pub struct ExtTerminalState {
     pub has_exited: bool,
     #[serde(default)]
     pub shell_integration: Option<ExtTerminalShellIntegrationInfo>,
+    #[serde(default)]
+    pub is_extension_terminal: bool,
+    #[serde(default)]
+    pub process_id: Option<u32>,
+    #[serde(default)]
+    pub pty_output: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -105,8 +113,36 @@ pub enum ExtTerminalEvent {
     },
 }
 
+/// Extension Pseudoterminal and visibility/rename events (`M2.3`), separated from
+/// `ExtTerminalEvent` to preserve exhaustive-match backwards compatibility for downstream callers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ExtTerminalPtyEvent {
+    Hidden {
+        id: String,
+    },
+    PtyOutput {
+        id: String,
+        data: String,
+    },
+    PtyClosed {
+        id: String,
+        exit_code: Option<i32>,
+    },
+    PtyDimensionsOverridden {
+        id: String,
+        rows: u16,
+        cols: u16,
+    },
+    Renamed {
+        id: String,
+        name: String,
+    },
+}
+
 pub type TerminalEventListener = Arc<dyn Fn(&ExtTerminalEvent) + Send + Sync>;
 pub type TerminalLifecycleListener = Arc<dyn Fn(&ExtTerminalLifecycleEvent) + Send + Sync>;
+pub type TerminalPtyEventListener = Arc<dyn Fn(&ExtTerminalPtyEvent) + Send + Sync>;
 
 #[derive(Clone, Default)]
 pub struct ExtHostTerminalManager {
@@ -116,6 +152,8 @@ pub struct ExtHostTerminalManager {
     pending_events: Arc<RwLock<Vec<ExtTerminalEvent>>>,
     lifecycle_listeners: Arc<RwLock<Vec<TerminalLifecycleListener>>>,
     pending_lifecycle_events: Arc<RwLock<Vec<ExtTerminalLifecycleEvent>>>,
+    pty_listeners: Arc<RwLock<Vec<TerminalPtyEventListener>>>,
+    pending_pty_events: Arc<RwLock<Vec<ExtTerminalPtyEvent>>>,
     revision: Arc<AtomicU64>,
 }
 
@@ -134,6 +172,26 @@ impl ExtHostTerminalManager {
 
     pub fn take_pending_lifecycle_events(&self) -> Vec<ExtTerminalLifecycleEvent> {
         std::mem::take(&mut *self.pending_lifecycle_events.write())
+    }
+
+    pub fn take_pending_pty_events(&self) -> Vec<ExtTerminalPtyEvent> {
+        std::mem::take(&mut *self.pending_pty_events.write())
+    }
+
+    pub fn on_pty_event<F>(&self, listener: F)
+    where
+        F: Fn(&ExtTerminalPtyEvent) + Send + Sync + 'static,
+    {
+        self.pty_listeners.write().push(Arc::new(listener));
+    }
+
+    fn emit_pty(&self, event: ExtTerminalPtyEvent) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.pending_pty_events.write().push(event.clone());
+        let listeners = self.pty_listeners.read().clone();
+        for listener in listeners {
+            listener(&event);
+        }
     }
 
     pub fn on_terminal_event<F>(&self, listener: F)
@@ -193,6 +251,9 @@ impl ExtHostTerminalManager {
             exit_code: None,
             has_exited: false,
             shell_integration: None,
+            is_extension_terminal: false,
+            process_id: None,
+            pty_output: Vec::new(),
         };
 
         {
@@ -233,6 +294,180 @@ impl ExtHostTerminalManager {
             preserve_focus,
         });
         Ok(())
+    }
+
+    pub fn hide_terminal(&self, id: &str) -> Result<(), String> {
+        {
+            let mut terminals = self.terminals.write();
+            let term = terminals
+                .get_mut(id)
+                .ok_or_else(|| format!("Terminal '{}' not found", id))?;
+            if term.is_disposed {
+                return Err(format!("Terminal '{}' is disposed", id));
+            }
+            term.is_visible = false;
+        }
+        self.emit_pty(ExtTerminalPtyEvent::Hidden { id: id.to_string() });
+        Ok(())
+    }
+
+    pub fn set_terminal_process_id(&self, id: &str, pid: Option<u32>) -> bool {
+        if let Some(term) = self.terminals.write().get_mut(id) {
+            term.process_id = pid;
+            self.revision.fetch_add(1, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn get_terminal_process_id(&self, id: &str) -> Option<u32> {
+        self.terminals.read().get(id).and_then(|t| t.process_id)
+    }
+
+    pub fn write_pty_output(&self, id: &str, data: &str) -> Result<(), String> {
+        {
+            let mut terminals = self.terminals.write();
+            let term = terminals
+                .get_mut(id)
+                .ok_or_else(|| format!("Terminal '{}' not found", id))?;
+            term.pty_output.push(data.to_string());
+        }
+        self.emit_pty(ExtTerminalPtyEvent::PtyOutput {
+            id: id.to_string(),
+            data: data.to_string(),
+        });
+        Ok(())
+    }
+
+    pub fn rename_terminal(&self, id: &str, name: &str) -> Result<(), String> {
+        {
+            let mut terminals = self.terminals.write();
+            let term = terminals
+                .get_mut(id)
+                .ok_or_else(|| format!("Terminal '{}' not found", id))?;
+            term.name = name.to_string();
+        }
+        self.emit_pty(ExtTerminalPtyEvent::Renamed {
+            id: id.to_string(),
+            name: name.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Invoke JS `window.ptyOpen` on an extension Pseudoterminal.
+    pub async fn request_pty_open(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        rows: u16,
+        cols: u16,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "window.ptyOpen",
+            json!({
+                "id": id,
+                "initialDimensions": { "rows": rows, "columns": cols },
+            }),
+            timeout,
+        )
+        .await
+    }
+
+    /// Invoke JS `window.ptyClose` on an extension Pseudoterminal.
+    pub async fn request_pty_close(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request("window.ptyClose", json!({ "id": id }), timeout)
+            .await
+    }
+
+    /// Forward user input to a JS Pseudoterminal via `window.ptyHandleInput`.
+    pub async fn request_pty_handle_input(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        data: &str,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "window.ptyHandleInput",
+            json!({ "id": id, "data": data }),
+            timeout,
+        )
+        .await
+    }
+
+    /// Notify a JS Pseudoterminal of terminal dimension changes via `window.ptySetDimensions`.
+    pub async fn request_pty_set_dimensions(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        rows: u16,
+        cols: u16,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        rpc.request(
+            "window.ptySetDimensions",
+            json!({
+                "id": id,
+                "dimensions": { "rows": rows, "columns": cols },
+            }),
+            timeout,
+        )
+        .await
+    }
+
+    pub fn notify_did_open_terminal(&self, rpc: &RpcBridge, id: &str, name: &str) {
+        rpc.notify(
+            "window.onDidOpenTerminal",
+            json!({ "id": id, "name": name }),
+        );
+    }
+
+    pub fn notify_did_close_terminal(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        exit_code: Option<i32>,
+    ) {
+        rpc.notify(
+            "window.onDidCloseTerminal",
+            json!({
+                "id": id,
+                "exitStatus": exit_code.map(|code| json!({ "code": code, "reason": 0 })),
+            }),
+        );
+    }
+
+    pub fn notify_did_change_active_terminal(&self, rpc: &RpcBridge, id: Option<&str>) {
+        rpc.notify(
+            "window.onDidChangeActiveTerminal",
+            json!({ "id": id }),
+        );
+    }
+
+    pub fn notify_did_change_terminal_state(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        is_interacted_with: bool,
+    ) {
+        rpc.notify(
+            "window.onDidChangeTerminalState",
+            json!({ "id": id, "state": { "isInteractedWith": is_interacted_with } }),
+        );
+    }
+
+    pub fn notify_did_write_terminal_data(&self, rpc: &RpcBridge, id: &str, data: &str) {
+        rpc.notify(
+            "window.onDidWriteTerminalData",
+            json!({ "id": id, "data": data }),
+        );
     }
 
     pub fn send_text(&self, id: &str, text: &str, add_new_line: bool) -> Result<(), String> {
@@ -365,7 +600,16 @@ impl ExtHostTerminalManager {
                     .get("cwd")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
-                let state = self.create_terminal(id, name, shell_path, shell_args, cwd);
+                let state = self.create_terminal(id.clone(), name, shell_path, shell_args, cwd);
+                if params
+                    .get("isExtensionTerminal")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    if let Some(term) = self.terminals.write().get_mut(&id) {
+                        term.is_extension_terminal = true;
+                    }
+                }
                 Ok(json!({ "created": true, "id": state.id, "name": state.name }))
             }
             "window.showTerminal" => {
@@ -379,6 +623,85 @@ impl ExtHostTerminalManager {
                     .unwrap_or(false);
                 self.show_terminal(id, preserve_focus)?;
                 Ok(json!({ "shown": true, "id": id, "preserveFocus": preserve_focus }))
+            }
+            "window.hideTerminal" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                self.hide_terminal(id)?;
+                Ok(json!({ "hidden": true, "id": id }))
+            }
+            "window.getTerminalProcessId" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                let pid = self.get_terminal_process_id(id);
+                Ok(pid.map(|p| json!(p)).unwrap_or(Value::Null))
+            }
+            "window.writeTerminalPty" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                let data = params.get("data").and_then(|v| v.as_str()).unwrap_or("");
+                self.write_pty_output(id, data)?;
+                Ok(json!({ "written": true, "id": id }))
+            }
+            "window.closeTerminalPty" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                let exit_code = params
+                    .get("exitCode")
+                    .and_then(|v| v.as_i64())
+                    .map(|c| c as i32);
+                self.notify_terminal_exit(id, exit_code)?;
+                self.emit_pty(ExtTerminalPtyEvent::PtyClosed {
+                    id: id.to_string(),
+                    exit_code,
+                });
+                Ok(json!({ "closed": true, "id": id, "exitCode": exit_code }))
+            }
+            "window.overrideTerminalPtyDimensions" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                let rows = params
+                    .get("rows")
+                    .or_else(|| params.get("dimensions").and_then(|d| d.get("rows")))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(24)
+                    .clamp(1, u16::MAX as u64) as u16;
+                let cols = params
+                    .get("cols")
+                    .or_else(|| params.get("columns"))
+                    .or_else(|| params.get("dimensions").and_then(|d| d.get("columns")))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(80)
+                    .clamp(1, u16::MAX as u64) as u16;
+                self.resize_terminal(id, rows, cols)?;
+                self.emit_pty(ExtTerminalPtyEvent::PtyDimensionsOverridden {
+                    id: id.to_string(),
+                    rows,
+                    cols,
+                });
+                Ok(json!({ "overridden": true, "id": id, "rows": rows, "cols": cols }))
+            }
+            "window.changeTerminalPtyName" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Terminal");
+                self.rename_terminal(id, name)?;
+                Ok(json!({ "renamed": true, "id": id, "name": name }))
             }
             "window.sendTerminalText" => {
                 let id = params

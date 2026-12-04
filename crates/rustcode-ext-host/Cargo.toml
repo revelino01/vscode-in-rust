@@ -3,6 +3,10 @@ name = "rustcode-ext-host"
 version = "1.0.0"
 edition = "2021"
 
+[features]
+default = []
+desktop = ["rustcode-platform/desktop"]
+
 [dependencies]
 rustcode-base = { path = "../rustcode-base" }
 rustcode-platform = { path = "../rustcode-platform" }

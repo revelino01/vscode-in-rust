@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtTestItemState {
     pub id: String,
@@ -25,6 +25,33 @@ pub struct ExtTestItemState {
     pub busy: bool,
     #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
+    pub sort_text: Option<String>,
+    #[serde(default)]
+    pub range: Option<Value>,
+    #[serde(default)]
+    pub error: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTestCoverageCount {
+    pub covered: u32,
+    pub total: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTestFileCoverage {
+    pub uri: String,
+    #[serde(default)]
+    pub statement_coverage: Option<ExtTestCoverageCount>,
+    #[serde(default)]
+    pub branch_coverage: Option<ExtTestCoverageCount>,
+    #[serde(default)]
+    pub declaration_coverage: Option<ExtTestCoverageCount>,
+    #[serde(default)]
+    pub raw: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -68,6 +95,8 @@ pub struct ExtTestRunState {
     pub results: HashMap<String, ExtTestResultRecord>,
     #[serde(default)]
     pub output: String,
+    #[serde(default)]
+    pub coverage: Vec<ExtTestFileCoverage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -125,6 +154,14 @@ pub enum ExtTestEvent {
     ResultsInvalidated {
         controller_id: String,
     },
+    ItemPatched {
+        controller_id: String,
+        item_id: String,
+    },
+    CoverageAdded {
+        run_id: String,
+        uri: String,
+    },
 }
 
 pub type TestEventListener = Arc<dyn Fn(&ExtTestEvent) + Send + Sync>;
@@ -153,6 +190,68 @@ fn update_children_recursive(
         }
     }
     false
+}
+
+fn patch_test_item_recursive(
+    items: &mut [ExtTestItemState],
+    target_id: &str,
+    patch: &Value,
+) -> bool {
+    for item in items.iter_mut() {
+        if item.id == target_id {
+            if let Some(label) = patch.get("label").and_then(Value::as_str) {
+                item.label = label.to_string();
+            }
+            if let Some(desc) = patch.get("description") {
+                item.description = desc.as_str().map(str::to_string);
+            }
+            if let Some(st) = patch.get("sortText") {
+                item.sort_text = st.as_str().map(str::to_string);
+            }
+            if let Some(busy) = patch.get("busy").and_then(Value::as_bool) {
+                item.busy = busy;
+            }
+            if let Some(can_res) = patch.get("canResolveChildren").and_then(Value::as_bool) {
+                item.can_resolve_children = can_res;
+            }
+            if let Some(tags) = patch.get("tags").and_then(Value::as_array) {
+                item.tags = tags
+                    .iter()
+                    .filter_map(|t| {
+                        t.as_str()
+                            .or_else(|| t.get("id").and_then(Value::as_str))
+                            .map(str::to_string)
+                    })
+                    .collect();
+            }
+            if let Some(range) = patch.get("range") {
+                item.range = if range.is_null() {
+                    None
+                } else {
+                    Some(range.clone())
+                };
+            }
+            if let Some(err) = patch.get("error") {
+                item.error = if err.is_null() {
+                    None
+                } else {
+                    Some(err.clone())
+                };
+            }
+            return true;
+        }
+        if patch_test_item_recursive(&mut item.children, target_id, patch) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_coverage_count(v: Option<&Value>) -> Option<ExtTestCoverageCount> {
+    let obj = v?.as_object()?;
+    let covered = obj.get("covered").and_then(Value::as_u64)? as u32;
+    let total = obj.get("total").and_then(Value::as_u64)? as u32;
+    Some(ExtTestCoverageCount { covered, total })
 }
 
 impl ExtHostTestManager {
@@ -199,6 +298,32 @@ impl ExtHostTestManager {
 
     pub fn get_run(&self, run_id: &str) -> Option<ExtTestRunState> {
         self.runs.read().get(run_id).cloned()
+    }
+
+    pub fn list_runs(&self) -> Vec<ExtTestRunState> {
+        self.runs.read().values().cloned().collect()
+    }
+
+    pub async fn request_load_detailed_coverage(
+        &self,
+        rpc_bridge: &RpcBridge,
+        controller_id: &str,
+        run_id: &str,
+        uri: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request_cancellable(
+                "tests.loadDetailedCoverage",
+                json!({
+                    "controllerId": controller_id,
+                    "runId": run_id,
+                    "uri": uri,
+                }),
+                timeout,
+                None,
+            )
+            .await
     }
 
     pub fn handle_rpc_call(&self, method: &str, params: &Value) -> Result<Value, String> {
@@ -409,6 +534,7 @@ impl ExtHostTestManager {
                     is_ended: false,
                     results: HashMap::new(),
                     output: String::new(),
+                    coverage: Vec::new(),
                 };
                 self.runs.write().insert(run_id.clone(), run);
                 self.emit(ExtTestEvent::RunCreated {
@@ -550,6 +676,73 @@ impl ExtHostTestManager {
                     controller_id: controller_id.to_string(),
                 });
                 Ok(json!({ "invalidated": true }))
+            }
+            "tests.updateTestItem" => {
+                let controller_id = params
+                    .get("controllerId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing controllerId".to_string())?;
+                let item_id = params
+                    .get("id")
+                    .or_else(|| params.get("itemId"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing test item id".to_string())?;
+                let patch = params.get("patch").unwrap_or(params);
+                let patched = {
+                    let mut guard = self.controllers.write();
+                    let ctrl = guard
+                        .get_mut(controller_id)
+                        .ok_or_else(|| format!("TestController '{}' not found", controller_id))?;
+                    if ctrl.is_disposed {
+                        return Err(format!("TestController '{}' is disposed", controller_id));
+                    }
+                    patch_test_item_recursive(&mut ctrl.items, item_id, patch)
+                };
+                if patched {
+                    self.emit(ExtTestEvent::ItemPatched {
+                        controller_id: controller_id.to_string(),
+                        item_id: item_id.to_string(),
+                    });
+                }
+                Ok(json!({ "updated": patched, "id": item_id }))
+            }
+            "tests.addCoverage" => {
+                let run_id = params
+                    .get("runId")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing runId".to_string())?;
+                let cov_val = params.get("coverage").unwrap_or(params);
+                let uri = cov_val
+                    .get("uri")
+                    .and_then(|v| {
+                        v.as_str()
+                            .or_else(|| v.get("path").and_then(Value::as_str))
+                    })
+                    .unwrap_or("")
+                    .to_string();
+                let entry = ExtTestFileCoverage {
+                    uri: uri.clone(),
+                    statement_coverage: parse_coverage_count(cov_val.get("statementCoverage")),
+                    branch_coverage: parse_coverage_count(cov_val.get("branchCoverage")),
+                    declaration_coverage: parse_coverage_count(cov_val.get("declarationCoverage")),
+                    raw: cov_val.clone(),
+                };
+                {
+                    let mut runs = self.runs.write();
+                    let run = runs
+                        .get_mut(run_id)
+                        .ok_or_else(|| format!("TestRun '{}' not found", run_id))?;
+                    if run.is_ended {
+                        return Err(format!("TestRun '{}' has already ended", run_id));
+                    }
+                    run.coverage.retain(|c| c.uri != uri);
+                    run.coverage.push(entry);
+                }
+                self.emit(ExtTestEvent::CoverageAdded {
+                    run_id: run_id.to_string(),
+                    uri: uri.clone(),
+                });
+                Ok(json!({ "added": true, "runId": run_id, "uri": uri }))
             }
             _ => Err(format!("Unsupported test RPC method: {}", method)),
         }

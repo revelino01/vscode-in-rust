@@ -149,6 +149,168 @@ impl ExtHostTaskManager {
             .collect()
     }
 
+    pub fn list_all_executions(&self) -> Vec<ExtTaskExecutionState> {
+        let map = self.executions.read();
+        let order = self.execution_order.read();
+        order
+            .iter()
+            .filter_map(|id| map.get(id))
+            .cloned()
+            .collect()
+    }
+
+    /// Fetch tasks across all registered providers matching `type_filter` by invoking JS
+    /// `tasks.provideTasks` when a live RPC transport is active (falling back to provider metadata otherwise).
+    pub async fn fetch_tasks_with_rpc(
+        &self,
+        rpc_bridge: &RpcBridge,
+        type_filter: Option<&str>,
+    ) -> Result<Vec<Value>, String> {
+        let providers: Vec<ExtTaskProviderInfo> = self
+            .providers
+            .read()
+            .values()
+            .filter(|p| type_filter.is_none_or(|tf| tf == p.task_type))
+            .cloned()
+            .collect();
+
+        if !rpc_bridge.has_active_transport() {
+            return Ok(providers
+                .into_iter()
+                .map(|p| json!({ "providerId": p.id, "type": p.task_type }))
+                .collect());
+        }
+
+        let mut all_tasks = Vec::new();
+        for provider in providers {
+            if let Ok(tasks) = self
+                .request_provide_tasks_by_id(rpc_bridge, &provider.id, &provider.task_type)
+                .await
+            {
+                all_tasks.extend(tasks);
+            }
+        }
+        Ok(all_tasks)
+    }
+
+    pub async fn request_provide_tasks_by_id(
+        &self,
+        rpc_bridge: &RpcBridge,
+        provider_id: &str,
+        task_type: &str,
+    ) -> Result<Vec<Value>, String> {
+        let val = rpc_bridge
+            .request_cancellable(
+                "tasks.provideTasks",
+                json!({
+                    "providerId": provider_id,
+                    "taskType": task_type,
+                }),
+                std::time::Duration::from_millis(1500),
+                None,
+            )
+            .await?;
+        Ok(val.as_array().cloned().unwrap_or_default())
+    }
+
+    pub async fn request_custom_execution_input(
+        &self,
+        rpc_bridge: &RpcBridge,
+        execution_id: &str,
+        data: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "tasks.customExecutionInput",
+                json!({ "id": execution_id, "data": data }),
+                timeout,
+            )
+            .await
+    }
+
+    pub async fn request_custom_execution_set_dimensions(
+        &self,
+        rpc_bridge: &RpcBridge,
+        execution_id: &str,
+        rows: u16,
+        cols: u16,
+        timeout: std::time::Duration,
+    ) -> Result<Value, String> {
+        rpc_bridge
+            .request(
+                "tasks.customExecutionSetDimensions",
+                json!({
+                    "id": execution_id,
+                    "dimensions": { "rows": rows, "columns": cols },
+                }),
+                timeout,
+            )
+            .await
+    }
+
+    pub fn notify_task_started(&self, rpc_bridge: &RpcBridge, exec: &ExtTaskExecutionState) {
+        rpc_bridge.notify(
+            "tasks.onDidStartTask",
+            json!({
+                "execution": {
+                    "id": exec.id,
+                    "task": {
+                        "name": exec.name,
+                        "source": exec.source,
+                        "definition": exec.definition,
+                    }
+                }
+            }),
+        );
+    }
+
+    pub fn notify_task_ended(&self, rpc_bridge: &RpcBridge, exec: &ExtTaskExecutionState) {
+        rpc_bridge.notify(
+            "tasks.onDidEndTask",
+            json!({
+                "execution": {
+                    "id": exec.id,
+                    "task": {
+                        "name": exec.name,
+                        "source": exec.source,
+                        "definition": exec.definition,
+                    }
+                }
+            }),
+        );
+    }
+
+    pub fn notify_task_process_started(
+        &self,
+        rpc_bridge: &RpcBridge,
+        exec: &ExtTaskExecutionState,
+        process_id: u32,
+    ) {
+        rpc_bridge.notify(
+            "tasks.onDidStartTaskProcess",
+            json!({
+                "execution": { "id": exec.id },
+                "processId": process_id,
+            }),
+        );
+    }
+
+    pub fn notify_task_process_ended(
+        &self,
+        rpc_bridge: &RpcBridge,
+        exec: &ExtTaskExecutionState,
+        exit_code: Option<i32>,
+    ) {
+        rpc_bridge.notify(
+            "tasks.onDidEndTaskProcess",
+            json!({
+                "execution": { "id": exec.id },
+                "exitCode": exit_code,
+            }),
+        );
+    }
+
     pub fn handle_rpc_call(&self, method: &str, params: &Value) -> Result<Value, String> {
         match method {
             "tasks.registerProvider" => {

@@ -4,6 +4,7 @@ use crate::manifest::{ExtensionLoader, ExtensionSnapshot};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,372 @@ pub enum ExtEnvEvent {
     ClipboardWritten { text: String },
     ExternalUriOpened { uri: String },
     ExtensionsUpdated { count: usize },
+    EnvironmentVariablesUpdated { extension_id: String, scope: Option<String> },
+    LogLevelChanged { log_level: u8 },
+    ShellChanged { shell: String },
+}
+
+pub type ExternalUriMapper = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+/// VS Code `EnvironmentVariableMutatorType` wire codes (`1=Replace, 2=Append, 3=Prepend`).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum EnvVarMutatorType {
+    Replace = 1,
+    Append = 2,
+    Prepend = 3,
+}
+
+impl EnvVarMutatorType {
+    pub fn from_wire(val: &Value) -> Option<Self> {
+        if let Some(n) = val.as_u64() {
+            return match n {
+                1 => Some(Self::Replace),
+                2 => Some(Self::Append),
+                3 => Some(Self::Prepend),
+                _ => None,
+            };
+        }
+        if let Some(s) = val.as_str() {
+            return match s.trim().to_ascii_lowercase().as_str() {
+                "replace" => Some(Self::Replace),
+                "append" => Some(Self::Append),
+                "prepend" => Some(Self::Prepend),
+                _ => None,
+            };
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVarMutatorOptions {
+    #[serde(default = "default_true")]
+    pub apply_at_process_creation: bool,
+    #[serde(default)]
+    pub apply_at_shell_integration: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+impl Default for EnvVarMutatorOptions {
+    fn default() -> Self {
+        Self {
+            apply_at_process_creation: true,
+            apply_at_shell_integration: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct EnvVarMutator {
+    pub variable: String,
+    pub mutator_type: EnvVarMutatorType,
+    pub value: String,
+    #[serde(default)]
+    pub options: EnvVarMutatorOptions,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtEnvVarCollectionEntry {
+    pub extension_id: String,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default = "default_true")]
+    pub persistent: bool,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub mutators: Vec<EnvVarMutator>,
+}
+
+/// Manages extension `EnvironmentVariableCollection` mutations (`env.updateEnvironmentVariables`)
+/// and applies them deterministically to spawned PTY/subprocess environments.
+#[derive(Clone, Default)]
+pub struct ExtHostEnvVarManager {
+    /// Ordered list of `(extension_id, scope)` collections preserving registration order.
+    collections: Arc<RwLock<Vec<ExtEnvVarCollectionEntry>>>,
+    revision: Arc<AtomicU64>,
+}
+
+impl ExtHostEnvVarManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision.load(Ordering::SeqCst)
+    }
+
+    /// Replace or remove the collection snapshot for `(entry.extension_id, entry.scope)`.
+    pub fn update_collection(&self, entry: ExtEnvVarCollectionEntry) {
+        let mut guard = self.collections.write();
+        if let Some(pos) = guard.iter().position(|c| {
+            c.extension_id.eq_ignore_ascii_case(&entry.extension_id) && c.scope == entry.scope
+        }) {
+            if entry.mutators.is_empty() {
+                guard.remove(pos);
+            } else {
+                guard[pos] = entry;
+            }
+        } else if !entry.mutators.is_empty() {
+            guard.push(entry);
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn upsert_mutator(
+        &self,
+        extension_id: &str,
+        scope: Option<String>,
+        persistent: bool,
+        mutator: EnvVarMutator,
+    ) {
+        let mut guard = self.collections.write();
+        if let Some(coll) = guard.iter_mut().find(|c| {
+            c.extension_id.eq_ignore_ascii_case(extension_id) && c.scope == scope
+        }) {
+            coll.persistent = persistent;
+            if let Some(existing) = coll
+                .mutators
+                .iter_mut()
+                .find(|m| env_var_key_eq(&m.variable, &mutator.variable))
+            {
+                *existing = mutator;
+            } else {
+                coll.mutators.push(mutator);
+            }
+        } else {
+            guard.push(ExtEnvVarCollectionEntry {
+                extension_id: extension_id.to_string(),
+                scope,
+                persistent,
+                description: None,
+                mutators: vec![mutator],
+            });
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub fn delete_variable(&self, extension_id: &str, scope: Option<&str>, variable: &str) {
+        let mut guard = self.collections.write();
+        if let Some(pos) = guard.iter().position(|c| {
+            c.extension_id.eq_ignore_ascii_case(extension_id) && c.scope.as_deref() == scope
+        }) {
+            guard[pos]
+                .mutators
+                .retain(|m| !env_var_key_eq(&m.variable, variable));
+            if guard[pos].mutators.is_empty() {
+                guard.remove(pos);
+            }
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn clear_scope(&self, extension_id: &str, scope: Option<&str>) {
+        let mut guard = self.collections.write();
+        let before = guard.len();
+        guard.retain(|c| {
+            !(c.extension_id.eq_ignore_ascii_case(extension_id) && c.scope.as_deref() == scope)
+        });
+        if guard.len() != before {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn clear_extension(&self, extension_id: &str) {
+        let mut guard = self.collections.write();
+        let before = guard.len();
+        guard.retain(|c| !c.extension_id.eq_ignore_ascii_case(extension_id));
+        if guard.len() != before {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn clear_non_persistent(&self) {
+        let mut guard = self.collections.write();
+        let before = guard.len();
+        guard.retain(|c| c.persistent);
+        if guard.len() != before {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    pub fn collections(&self) -> Vec<ExtEnvVarCollectionEntry> {
+        self.collections.read().clone()
+    }
+
+    pub fn collections_for_extension(&self, extension_id: &str) -> Vec<ExtEnvVarCollectionEntry> {
+        self.collections
+            .read()
+            .iter()
+            .filter(|c| c.extension_id.eq_ignore_ascii_case(extension_id))
+            .cloned()
+            .collect()
+    }
+
+    /// Apply all unscoped extension environment variable mutators to `env` (for PTY/process spawn).
+    pub fn apply_to_env(&self, env: &mut HashMap<String, String>) {
+        self.apply_to_env_for_scope(None, env);
+    }
+
+    /// Apply unscoped mutators followed by mutators matching `scope` (e.g. workspace folder URI)
+    /// to `env`. Respects `options.apply_at_process_creation` and case-insensitive key lookup on Windows.
+    pub fn apply_to_env_for_scope(&self, scope: Option<&str>, env: &mut HashMap<String, String>) {
+        let guard = self.collections.read();
+        // Pass 1: global (unscoped) collections
+        for coll in guard.iter().filter(|c| c.scope.is_none()) {
+            apply_mutators_to_map(&coll.mutators, env);
+        }
+        // Pass 2: scoped collections matching `scope`
+        if let Some(target_scope) = scope.map(str::trim).filter(|s| !s.is_empty()) {
+            for coll in guard
+                .iter()
+                .filter(|c| c.scope.as_deref().is_some_and(|s| s == target_scope))
+            {
+                apply_mutators_to_map(&coll.mutators, env);
+            }
+        }
+    }
+
+    pub fn handle_rpc_call(&self, method: &str, params: &Value) -> Result<Value, String> {
+        match method {
+            "env.updateEnvironmentVariables" => {
+                let extension_id = params
+                    .get("extensionId")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "Missing 'extensionId' parameter".to_string())?
+                    .to_string();
+                let scope = params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let persistent = params
+                    .get("persistent")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let description = params
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if params.get("clear").and_then(Value::as_bool) == Some(true) {
+                    self.clear_scope(&extension_id, scope.as_deref());
+                    return Ok(json!({ "updated": true, "count": 0 }));
+                }
+                if let Some(del_var) = params.get("deleteVariable").and_then(Value::as_str) {
+                    self.delete_variable(&extension_id, scope.as_deref(), del_var);
+                    return Ok(json!({ "updated": true }));
+                }
+                let mut mutators = Vec::new();
+                if let Some(arr) = params.get("mutators").and_then(Value::as_array) {
+                    for item in arr {
+                        let Some(variable) = item
+                            .get("variable")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            continue;
+                        };
+                        let Some(mutator_type) = item
+                            .get("type")
+                            .or_else(|| item.get("mutatorType"))
+                            .and_then(EnvVarMutatorType::from_wire)
+                        else {
+                            continue;
+                        };
+                        let value = item
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let opts_val = item.get("options");
+                        let options = EnvVarMutatorOptions {
+                            apply_at_process_creation: opts_val
+                                .and_then(|o| o.get("applyAtProcessCreation"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(true),
+                            apply_at_shell_integration: opts_val
+                                .and_then(|o| o.get("applyAtShellIntegration"))
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false),
+                        };
+                        mutators.push(EnvVarMutator {
+                            variable: variable.to_string(),
+                            mutator_type,
+                            value,
+                            options,
+                        });
+                    }
+                }
+                let count = mutators.len();
+                self.update_collection(ExtEnvVarCollectionEntry {
+                    extension_id,
+                    scope,
+                    persistent,
+                    description,
+                    mutators,
+                });
+                Ok(json!({ "updated": true, "count": count }))
+            }
+            _ => Err(format!("Unsupported envVar RPC method: {method}")),
+        }
+    }
+}
+
+fn env_var_key_eq(a: &str, b: &str) -> bool {
+    if cfg!(windows) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+fn find_env_key(env: &HashMap<String, String>, variable: &str) -> Option<String> {
+    if env.contains_key(variable) {
+        return Some(variable.to_string());
+    }
+    if cfg!(windows) {
+        env.keys()
+            .find(|k| k.eq_ignore_ascii_case(variable))
+            .cloned()
+    } else {
+        None
+    }
+}
+
+fn apply_mutators_to_map(mutators: &[EnvVarMutator], env: &mut HashMap<String, String>) {
+    for m in mutators {
+        if !m.options.apply_at_process_creation {
+            continue;
+        }
+        let existing_key = find_env_key(env, &m.variable);
+        match m.mutator_type {
+            EnvVarMutatorType::Replace => {
+                let key = existing_key.unwrap_or_else(|| m.variable.clone());
+                env.insert(key, m.value.clone());
+            }
+            EnvVarMutatorType::Append => {
+                let key = existing_key.unwrap_or_else(|| m.variable.clone());
+                let cur = env.get(&key).cloned().unwrap_or_default();
+                env.insert(key, format!("{cur}{}", m.value));
+            }
+            EnvVarMutatorType::Prepend => {
+                let key = existing_key.unwrap_or_else(|| m.variable.clone());
+                let cur = env.get(&key).cloned().unwrap_or_default();
+                env.insert(key, format!("{}{cur}", m.value));
+            }
+        }
+    }
 }
 
 pub type EnvEventListener = Arc<dyn Fn(&ExtEnvEvent) + Send + Sync>;
@@ -312,6 +679,22 @@ pub struct ExtEnvironmentInfo {
     pub shell: String,
     pub uri_scheme: String,
     pub ui_kind: u8,
+    #[serde(default = "default_env_log_level")]
+    pub log_level: u8,
+    #[serde(default)]
+    pub is_new_app_install: bool,
+    #[serde(default)]
+    pub is_telemetry_enabled: bool,
+    #[serde(default)]
+    pub global_storage_root: Option<String>,
+    #[serde(default)]
+    pub workspace_storage_root: Option<String>,
+    #[serde(default)]
+    pub logs_root: Option<String>,
+}
+
+fn default_env_log_level() -> u8 {
+    3
 }
 
 impl Default for ExtEnvironmentInfo {
@@ -350,6 +733,12 @@ impl Default for ExtEnvironmentInfo {
             shell,
             uri_scheme: "rustcode".to_string(),
             ui_kind: 1,
+            log_level: default_env_log_level(),
+            is_new_app_install: false,
+            is_telemetry_enabled: false,
+            global_storage_root: None,
+            workspace_storage_root: None,
+            logs_root: None,
         }
     }
 }
@@ -536,10 +925,12 @@ fn detect_username() -> String {
 pub struct ExtHostEnvManager {
     clipboard_backend: Arc<RwLock<Arc<dyn ClipboardBackend>>>,
     external_uri_opener: Arc<RwLock<Arc<dyn ExternalUriOpener>>>,
+    external_uri_mapper: Arc<RwLock<Option<ExternalUriMapper>>>,
     opened_external_uris: Arc<RwLock<Vec<String>>>,
     extensions: Arc<RwLock<Vec<ExtensionSnapshot>>>,
     extension_loader: Arc<RwLock<Option<Arc<RwLock<ExtensionLoader>>>>>,
     environment: Arc<RwLock<ExtEnvironmentInfo>>,
+    env_var_manager: ExtHostEnvVarManager,
     pending_events: Arc<RwLock<Vec<ExtEnvEvent>>>,
     listeners: Arc<RwLock<Vec<EnvEventListener>>>,
     workspace_trusted: Arc<std::sync::atomic::AtomicBool>,
@@ -559,15 +950,63 @@ impl ExtHostEnvManager {
             external_uri_opener: Arc::new(RwLock::new(Arc::new(
                 RecordingExternalUriOpener::new(),
             ))),
+            external_uri_mapper: Arc::new(RwLock::new(None)),
             opened_external_uris: Arc::new(RwLock::new(Vec::new())),
             extensions: Arc::new(RwLock::new(Vec::new())),
             extension_loader: Arc::new(RwLock::new(None)),
             environment: Arc::new(RwLock::new(ExtEnvironmentInfo::default())),
+            env_var_manager: ExtHostEnvVarManager::new(),
             pending_events: Arc::new(RwLock::new(Vec::new())),
             listeners: Arc::new(RwLock::new(Vec::new())),
             workspace_trusted: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             revision: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn env_var_manager(&self) -> &ExtHostEnvVarManager {
+        &self.env_var_manager
+    }
+
+    pub fn set_external_uri_mapper(&self, mapper: Option<ExternalUriMapper>) {
+        *self.external_uri_mapper.write() = mapper;
+    }
+
+    pub fn set_log_level(&self, log_level: u8) {
+        self.environment.write().log_level = log_level;
+        self.emit(ExtEnvEvent::LogLevelChanged { log_level });
+    }
+
+    pub fn set_shell(&self, shell: impl Into<String>) {
+        let s = shell.into();
+        self.environment.write().shell = s.clone();
+        self.emit(ExtEnvEvent::ShellChanged { shell: s });
+    }
+
+    pub fn set_storage_roots(&self, roots: &crate::storage::ExtStorageRoots) {
+        let mut env = self.environment.write();
+        env.global_storage_root = roots
+            .global_storage_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        env.workspace_storage_root = roots
+            .workspace_storage_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+        env.logs_root = roots
+            .logs_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
+    }
+
+    pub fn as_external_uri(&self, raw_uri: &str) -> Result<String, String> {
+        let trimmed = raw_uri.trim();
+        if trimmed.is_empty() {
+            return Err("INVALID_PARAMS: uri cannot be empty".to_string());
+        }
+        if let Some(mapper) = self.external_uri_mapper.read().clone() {
+            return mapper(trimmed);
+        }
+        Ok(trimmed.to_string())
     }
 
     pub fn with_os_backends() -> Self {
@@ -897,6 +1336,32 @@ impl ExtHostEnvManager {
                     .ok_or_else(|| "Missing string 'uri' parameter".to_string())?;
                 let ok = self.open_external(uri);
                 Ok(json!(ok))
+            }
+            "env.asExternalUri" => {
+                let uri = params
+                    .get("uri")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing string 'uri' parameter".to_string())?;
+                let mapped = self.as_external_uri(uri)?;
+                Ok(json!({ "uri": mapped }))
+            }
+            "env.updateEnvironmentVariables" => {
+                let res = self.env_var_manager.handle_rpc_call(method, params)?;
+                let ext_id = params
+                    .get("extensionId")
+                    .or_else(|| params.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let scope = params
+                    .get("scope")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                self.emit(ExtEnvEvent::EnvironmentVariablesUpdated {
+                    extension_id: ext_id,
+                    scope,
+                });
+                Ok(res)
             }
             "extensions.getAll" => {
                 Ok(serde_json::to_value(self.list_extensions()).unwrap_or_else(|_| json!([])))

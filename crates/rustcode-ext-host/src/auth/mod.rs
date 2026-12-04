@@ -99,6 +99,131 @@ impl ExtHostAuthManager {
         self.providers.read().values().cloned().collect()
     }
 
+    pub fn get_provider(&self, id: &str) -> Option<ExtAuthProviderInfo> {
+        self.providers.read().get(id).cloned()
+    }
+
+    pub fn remove_session(&self, provider_id: &str, session_id: &str) -> bool {
+        let mut guard = self.sessions.write();
+        if let Some(list) = guard.get_mut(provider_id) {
+            let before = list.len();
+            list.retain(|s| s.id != session_id);
+            return list.len() < before;
+        }
+        false
+    }
+
+    pub fn notify_sessions_changed(&self, rpc_bridge: &RpcBridge, provider_id: &str) {
+        let label = self
+            .get_provider(provider_id)
+            .map(|p| p.label)
+            .unwrap_or_else(|| provider_id.to_string());
+        rpc_bridge.notify(
+            "authentication.onDidChangeSessions",
+            json!({
+                "provider": {
+                    "id": provider_id,
+                    "label": label,
+                }
+            }),
+        );
+    }
+
+    /// Full `vscode.authentication.getSession(providerId, scopes, options)` resolution:
+    /// honors `createIfNone`, `forceNewSession`, `silent`, `clearSessionPreference`, and `account`,
+    /// invoking JS provider `authentication.getSessions` / `authentication.createSession` when active.
+    pub async fn get_session_with_rpc(
+        &self,
+        rpc_bridge: &RpcBridge,
+        provider_id: &str,
+        scopes: &[String],
+        options: &Value,
+    ) -> Result<Option<ExtAuthSessionInfo>, String> {
+        let create_if_none = options.get("createIfNone").is_some_and(|v| {
+            v.as_bool().unwrap_or(false) || v.is_object()
+        });
+        let force_new = options.get("forceNewSession").is_some_and(|v| {
+            v.as_bool().unwrap_or(false) || v.is_object()
+        });
+        let silent = options
+            .get("silent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let clear_pref = options
+            .get("clearSessionPreference")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let account_id = options
+            .get("account")
+            .and_then(|a| a.get("id"))
+            .and_then(Value::as_str);
+
+        let matches_session = |s: &ExtAuthSessionInfo| {
+            let scopes_ok = scopes.iter().all(|req| s.scopes.contains(req));
+            let account_ok = account_id.is_none_or(|aid| s.account.id == aid);
+            scopes_ok && account_ok
+        };
+
+        let provider_registered = self.providers.read().contains_key(provider_id);
+
+        if force_new && !silent && provider_registered && rpc_bridge.has_active_transport() {
+            let mut session = self
+                .request_create_session(rpc_bridge, provider_id, scopes)
+                .await?;
+            if session.provider_id.is_empty() {
+                session.provider_id = provider_id.to_string();
+            }
+            self.store_session(session.clone());
+            self.notify_sessions_changed(rpc_bridge, provider_id);
+            return Ok(Some(session));
+        }
+
+        if !clear_pref {
+            if let Some(cached) = self
+                .list_sessions(provider_id)
+                .into_iter()
+                .find(&matches_session)
+            {
+                return Ok(Some(cached));
+            }
+        }
+
+        if provider_registered && rpc_bridge.has_active_transport() {
+            if let Ok(live_sessions) = self
+                .request_get_sessions(rpc_bridge, provider_id, scopes)
+                .await
+            {
+                for mut s in live_sessions {
+                    if s.provider_id.is_empty() {
+                        s.provider_id = provider_id.to_string();
+                    }
+                    self.store_session(s);
+                }
+                if let Some(matched) = self
+                    .list_sessions(provider_id)
+                    .into_iter()
+                    .find(&matches_session)
+                {
+                    return Ok(Some(matched));
+                }
+            }
+
+            if create_if_none && !silent {
+                let mut session = self
+                    .request_create_session(rpc_bridge, provider_id, scopes)
+                    .await?;
+                if session.provider_id.is_empty() {
+                    session.provider_id = provider_id.to_string();
+                }
+                self.store_session(session.clone());
+                self.notify_sessions_changed(rpc_bridge, provider_id);
+                return Ok(Some(session));
+            }
+        }
+
+        Ok(None)
+    }
+
     pub fn store_session(&self, mut session: ExtAuthSessionInfo) {
         if session.provider_id.is_empty() {
             session.provider_id = "default".to_string();

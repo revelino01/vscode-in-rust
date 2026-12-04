@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use rustcode_protocols::git::{
-    format_relative_time_now, BlameLine, CommitInfo, GitBackend, ScmRepository,
+    format_relative_time_now, BlameLine, CommitInfo, GitBackend, GitCliBackend, GitError,
+    ScmRepository,
 };
 
 /// One query running on its own thread. `key` records what was asked.
@@ -57,13 +59,52 @@ pub(super) struct CachedFileBlame {
     pub formatted: HashMap<usize, String>,
 }
 
+/// Result of a background Git status refresh or repository discovery probe.
+pub(super) enum GitStatusRefreshOutcome {
+    /// Existing repository refreshed cleanly.
+    Loaded(ScmRepository),
+    /// A previously non-git workspace now contains a Git repository (e.g. external `git init`).
+    Discovered {
+        backend: Arc<dyn GitBackend>,
+        repo: ScmRepository,
+    },
+    /// The repository is no longer valid (e.g. `.git` directory was deleted).
+    NotAGitRepository,
+    /// No change or transient failure.
+    Unchanged,
+}
+
 #[derive(Default)]
 pub(super) struct GitJobs {
     pub history: Option<GitJob<PathBuf, Vec<CommitInfo>>>,
     pub blame: Option<GitJob<BlameKey, CachedFileBlame>>,
-    pub status: Option<GitJob<(), Option<ScmRepository>>>,
+    pub status: Option<GitJob<PathBuf, GitStatusRefreshOutcome>>,
     /// A refresh was asked for while one was already running.
     pub status_dirty: bool,
+}
+
+/// Runs a repository status refresh on a background thread.
+pub(super) fn refresh_repo_status(backend: &dyn GitBackend) -> GitStatusRefreshOutcome {
+    match ScmRepository::from_backend(backend) {
+        Ok(repo) => GitStatusRefreshOutcome::Loaded(repo),
+        Err(GitError::NotAGitRepository(_)) => GitStatusRefreshOutcome::NotAGitRepository,
+        Err(_) => GitStatusRefreshOutcome::Unchanged,
+    }
+}
+
+/// Probes whether a previously non-git workspace folder has become a Git repository.
+pub(super) fn probe_workspace_git(workspace_root: &Path) -> GitStatusRefreshOutcome {
+    let Ok(Some(backend)) = GitCliBackend::discover(workspace_root) else {
+        return GitStatusRefreshOutcome::Unchanged;
+    };
+    let backend_arc: Arc<dyn GitBackend> = Arc::new(backend);
+    match ScmRepository::from_backend(backend_arc.as_ref()) {
+        Ok(repo) => GitStatusRefreshOutcome::Discovered {
+            backend: backend_arc,
+            repo,
+        },
+        Err(_) => GitStatusRefreshOutcome::Unchanged,
+    }
 }
 
 /// Changes when the file on disk changes. `git blame` reads that file, not the buffer.

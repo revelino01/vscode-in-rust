@@ -198,7 +198,10 @@ mod remote_views;
 pub use notebooks::NotebookRun;
 use crate::notifications::{CONFIRM_DIALOG_PREFIX, TRUST_PROMPT_ID};
 use close_editors::{PendingCloses, SaveAllPrompt};
-use git_jobs::{disk_stamp, load_blame, take_finished, BlameKey, CachedFileBlame, GitJob, GitJobs};
+use git_jobs::{
+    disk_stamp, load_blame, probe_workspace_git, refresh_repo_status, take_finished, BlameKey,
+    CachedFileBlame, GitJob, GitJobs, GitStatusRefreshOutcome,
+};
 
 /// The button of the startup trust prompt that grants trust.
 const TRUST_YES: &str = "Yes, I trust the authors";
@@ -592,6 +595,9 @@ impl WorkbenchWindow {
         win.view.defer_search_execution = true;
         win.view
             .search_view
+            .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
+        win.view
+            .scm_view
             .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
         win.sync_configuration();
         win.sync_workspace_trust();
@@ -1360,6 +1366,9 @@ impl WorkbenchWindow {
         self.clipboard_backend = backend;
         self.view
             .search_view
+            .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
+        self.view
+            .scm_view
             .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
         self.wire_clipboard_on_open_editors();
     }
@@ -3577,7 +3586,7 @@ impl WorkbenchWindow {
         self.sync_window_title();
     }
 
-    /// Reload the branch and change lists.
+    /// Reload the branch and change lists (or detect external `git init` / `.git` removal).
     pub fn request_scm_refresh(&mut self) {
         if !self.background_git {
             let _ = self.view.refresh_scm();
@@ -3587,25 +3596,55 @@ impl WorkbenchWindow {
             self.git_jobs.status_dirty = true;
             return;
         }
-        let Some(backend) = self.view.scm_view.git_backend.clone() else {
-            return;
-        };
-        self.git_jobs.status = Some(GitJob::spawn((), move || {
-            rustcode_protocols::git::ScmRepository::from_backend(backend.as_ref()).ok()
-        }));
+        if let Some(backend) = self.view.scm_view.git_backend.clone() {
+            let key = backend.root().to_path_buf();
+            self.git_jobs.status = Some(GitJob::spawn(key, move || {
+                refresh_repo_status(backend.as_ref())
+            }));
+        } else if let Some(ws_root) = self.view.scm_view.workspace_root().map(Path::to_path_buf) {
+            let key = ws_root.clone();
+            self.git_jobs.status = Some(GitJob::spawn(key, move || probe_workspace_git(&ws_root)));
+        }
     }
 
     fn collect_scm_refresh(&mut self) {
-        let Some((_, answer)) = take_finished(&mut self.git_jobs.status) else {
+        let Some((key, answer)) = take_finished(&mut self.git_jobs.status) else {
             return;
         };
-        if let Some(repo) = answer.flatten() {
-            // The workspace may have changed while the query ran.
-            let current = self.view.scm_view.git_backend.as_ref();
-            if current.is_some_and(|backend| backend.root() == repo.root) {
-                self.view.scm_view.repo = repo;
-                self.view.sync_scm_status_bar();
+        match answer {
+            Some(GitStatusRefreshOutcome::Loaded(repo)) => {
+                // The workspace may have changed while the query ran.
+                let current = self.view.scm_view.git_backend.as_ref();
+                if current.is_some_and(|backend| backend.root() == repo.root) {
+                    self.view.scm_view.repo = repo;
+                    self.view.sync_scm_status_bar();
+                }
             }
+            Some(GitStatusRefreshOutcome::Discovered { backend, repo }) => {
+                if self.view.scm_view.git_backend.is_none()
+                    && self
+                        .view
+                        .scm_view
+                        .workspace_root()
+                        .is_some_and(|ws| ws == key)
+                {
+                    self.view.scm_view.set_git_backend(backend);
+                    self.view.scm_view.repo = repo;
+                    self.view.sync_scm_status_bar();
+                    self.invalidate_git_caches();
+                    self.sync_git_blame_and_timeline();
+                }
+            }
+            Some(GitStatusRefreshOutcome::NotAGitRepository) => {
+                let current = self.view.scm_view.git_backend.as_ref();
+                if current.is_some_and(|backend| backend.root() == key) {
+                    self.view.scm_view.mark_not_a_git_repo(None);
+                    self.view.sync_scm_status_bar();
+                    self.invalidate_git_caches();
+                    self.sync_git_blame_and_timeline();
+                }
+            }
+            Some(GitStatusRefreshOutcome::Unchanged) | None => {}
         }
         if std::mem::take(&mut self.git_jobs.status_dirty) {
             self.request_scm_refresh();
@@ -4493,27 +4532,38 @@ impl WorkbenchWindow {
         }
     }
 
-    pub fn open_scm_diff(&mut self, path: &Path, staged: bool) -> Result<(), String> {
-        let full_path = if path.is_absolute() {
+    fn resolve_scm_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
             path.to_path_buf()
         } else if let Some(backend) = &self.view.scm_view.git_backend {
             backend.root().join(path)
         } else {
             self.view.scm_view.repo.root.join(path)
-        };
+        }
+    }
+
+    pub fn open_scm_diff(&mut self, path: &Path, staged: bool) -> Result<(), String> {
+        let full_path = self.resolve_scm_path(path);
         let (original, modified) = if let Some(backend) = &self.view.scm_view.git_backend {
-            let orig = backend.show_head(path).ok().flatten().unwrap_or_default();
-            let modif = if staged {
-                backend
-                    .diff(path, true)
+            if staged {
+                let orig = backend.show_head(path).ok().flatten().unwrap_or_default();
+                let modif = backend
+                    .show_stage(path, 0)
                     .ok()
-                    .filter(|d| !d.is_empty())
+                    .flatten()
                     .or_else(|| std::fs::read_to_string(&full_path).ok())
-                    .unwrap_or_default()
+                    .unwrap_or_default();
+                (orig, modif)
             } else {
-                std::fs::read_to_string(&full_path).unwrap_or_default()
-            };
-            (orig, modif)
+                let orig = backend
+                    .show_stage(path, 0)
+                    .ok()
+                    .flatten()
+                    .or_else(|| backend.show_head(path).ok().flatten())
+                    .unwrap_or_default();
+                let modif = std::fs::read_to_string(&full_path).unwrap_or_default();
+                (orig, modif)
+            }
         } else if let Some((orig, modif)) = self.view.scm_view.repo.get_file_diff(path) {
             (orig.to_string(), modif.to_string())
         } else {
@@ -4578,7 +4628,8 @@ impl WorkbenchWindow {
                     .scm_view
                     .discard_file(path)
                     .map_err(|e| e.to_string())?;
-                self.refresh_open_file_from_disk(path);
+                let abs_path = self.resolve_scm_path(path);
+                self.refresh_open_file_from_disk(&abs_path);
             }
             ScmAction::Commit { message } => {
                 self.view.scm_view.commit_with_message(message)?;
@@ -4592,7 +4643,12 @@ impl WorkbenchWindow {
                 original,
                 modified,
             } => {
-                let path_str = format!("diff://{}", path.to_string_lossy().replace('\\', "/"));
+                let norm = path.to_string_lossy().replace('\\', "/");
+                let path_str = if title.ends_with("(Index)") {
+                    format!("diff://staged/{norm}")
+                } else {
+                    format!("diff://{norm}")
+                };
                 self.view
                     .editor_area
                     .open_diff(&path_str, title, original, modified);
@@ -4602,12 +4658,70 @@ impl WorkbenchWindow {
                 self.view.focused_region = FocusedRegion::Editor;
                 self.sync_focus_context_keys();
             }
+            ScmAction::InitializeRepository => {
+                if !self.view.scm_view.is_repo_active() {
+                    if let Err(err) = self.view.scm_view.initialize_repository() {
+                        let msg = err.to_string();
+                        self.view.notifications.push_builtin_toast(
+                            "builtin:scm.error",
+                            rustcode_ext_host::window::NotificationSeverity::Error,
+                            &msg,
+                            None,
+                            &[],
+                        );
+                        return Err(msg);
+                    }
+                }
+                self.view.notifications.dismiss_local("builtin:scm.error");
+            }
+            ScmAction::Refresh => {
+                self.view
+                    .scm_view
+                    .refresh_from_git()
+                    .map_err(|e| e.to_string())?;
+            }
+            ScmAction::OpenFolder => {
+                self.open_folder_dialog();
+            }
+            ScmAction::OpenDocs(url) => {
+                self.open_scm_external_docs(url);
+            }
+            ScmAction::PublishToGitHub => {
+                self.view.notifications.push_builtin_info(
+                    "builtin:scm.publishToGitHub",
+                    "To publish to GitHub, initialize a Git repository and add a remote (e.g. `git remote add origin <url>`), or install a GitHub authentication extension.",
+                    &[],
+                );
+            }
+            ScmAction::OperationError { message } => {
+                self.view.notifications.push_builtin_toast(
+                    "builtin:scm.error",
+                    rustcode_ext_host::window::NotificationSeverity::Error,
+                    message,
+                    None,
+                    &[],
+                );
+                return Err(message.clone());
+            }
         }
         self.view.scm_view.last_action = None;
         self.view.sync_scm_status_bar();
         self.invalidate_git_caches();
         self.sync_git_blame_and_timeline();
         Ok(())
+    }
+
+    fn open_scm_external_docs(&self, url: &str) {
+        if let Some(bridge) = &self.language_bridge {
+            if bridge.env_manager.open_external(url) {
+                return;
+            }
+        }
+        self.view.notifications.push_builtin_info(
+            "builtin:scm.docs",
+            &format!("Git documentation is available at {url}"),
+            &[],
+        );
     }
 
     pub fn handle_terminal_action(&mut self, action: &TerminalAction) -> bool {
@@ -6864,7 +6978,12 @@ impl WorkbenchWindow {
                 original,
                 modified,
             } => {
-                let path_str = format!("diff://{}", path.to_string_lossy().replace('\\', "/"));
+                let norm = path.to_string_lossy().replace('\\', "/");
+                let path_str = if title.ends_with("(Index)") {
+                    format!("diff://staged/{norm}")
+                } else {
+                    format!("diff://{norm}")
+                };
                 if !self.view.editor_area.diff_editors.contains_key(&path_str) {
                     self.view
                         .editor_area
@@ -6884,8 +7003,53 @@ impl WorkbenchWindow {
                 self.handle_debug_view_action(&act);
             }
             WorkbenchAction::ScmAction(act) => {
-                if let ScmAction::DiscardChanges(ref p) = act {
-                    self.refresh_open_file_from_disk(p);
+                match &act {
+                    ScmAction::DiscardChanges(p) => {
+                        let abs_path = self.resolve_scm_path(p);
+                        self.refresh_open_file_from_disk(&abs_path);
+                        self.invalidate_git_caches();
+                        self.sync_git_blame_and_timeline();
+                    }
+                    ScmAction::OpenMergeEditor(p) => {
+                        self.open_merge_editor_for_path(p);
+                    }
+                    ScmAction::InitializeRepository => {
+                        self.view.notifications.dismiss_local("builtin:scm.error");
+                        self.invalidate_git_caches();
+                        self.sync_git_blame_and_timeline();
+                    }
+                    ScmAction::Commit { .. }
+                    | ScmAction::StageFile(_)
+                    | ScmAction::UnstageFile(_)
+                    | ScmAction::StageAll
+                    | ScmAction::UnstageAll
+                    | ScmAction::Refresh => {
+                        self.invalidate_git_caches();
+                        self.sync_git_blame_and_timeline();
+                    }
+                    ScmAction::OpenFolder => {
+                        self.open_folder_dialog();
+                    }
+                    ScmAction::OpenDocs(url) => {
+                        self.open_scm_external_docs(url);
+                    }
+                    ScmAction::PublishToGitHub => {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:scm.publishToGitHub",
+                            "To publish to GitHub, initialize a Git repository and add a remote (e.g. `git remote add origin <url>`), or install a GitHub authentication extension.",
+                            &[],
+                        );
+                    }
+                    ScmAction::OperationError { message } => {
+                        self.view.notifications.push_builtin_toast(
+                            "builtin:scm.error",
+                            rustcode_ext_host::window::NotificationSeverity::Error,
+                            message,
+                            None,
+                            &[],
+                        );
+                    }
+                    ScmAction::OpenDiff { .. } => {}
                 }
                 self.view.sync_scm_status_bar();
             }
@@ -7599,6 +7763,7 @@ impl WorkbenchWindow {
                 });
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.activity_bar.set_active_index(2);
+                self.request_scm_refresh();
             }
             "workbench.view.debug" => {
                 self.view.layout.mutate(|l| {
@@ -8145,7 +8310,9 @@ impl WorkbenchWindow {
             | "workbench.action.tasks.configureDefaultBuildTask" => {
                 self.handle_task_command(command_id);
             }
-            "git.checkout"
+            "git.init"
+            | "git.refresh"
+            | "git.checkout"
             | "git.branch"
             | "git.deleteBranch"
             | "git.createTag"
@@ -8250,6 +8417,8 @@ impl WorkbenchWindow {
             "workbench.action.tasks.configureDefaultBuildTask" => {
                 "Tasks: Configure Default Build Task".to_string()
             }
+            "git.init" => "Git: Initialize Repository".to_string(),
+            "git.refresh" => "Git: Refresh".to_string(),
             "git.checkout" => "Git: Checkout to...".to_string(),
             "git.branch" => "Git: Create Branch...".to_string(),
             "git.deleteBranch" => "Git: Delete Branch...".to_string(),
@@ -9487,6 +9656,40 @@ impl WorkbenchWindow {
             self.inline_blame_override = Some(!self.effective_inline_blame_enabled());
             self.sync_configuration();
             self.sync_git_blame_and_timeline();
+            return;
+        }
+        if command_id == "git.init" {
+            if self.view.scm_view.is_repo_active() {
+                self.view.notifications.push_builtin_info(
+                    "builtin:scm.initAlready",
+                    "The open folder already contains a Git repository.",
+                    &[],
+                );
+                return;
+            }
+            match self.view.scm_view.initialize_repository() {
+                Ok(_) => {
+                    self.view.scm_view.last_action = None;
+                    self.view.notifications.dismiss_local("builtin:scm.error");
+                    self.view.sync_scm_status_bar();
+                    self.invalidate_git_caches();
+                    self.sync_git_blame_and_timeline();
+                }
+                Err(err) => {
+                    self.view.scm_view.last_action = None;
+                    self.view.notifications.push_builtin_toast(
+                        "builtin:scm.error",
+                        rustcode_ext_host::window::NotificationSeverity::Error,
+                        &format!("Failed to initialize Git repository: {err}"),
+                        None,
+                        &[],
+                    );
+                }
+            }
+            return;
+        }
+        if command_id == "git.refresh" {
+            self.request_scm_refresh();
             return;
         }
         let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
@@ -12543,6 +12746,255 @@ mod tests {
             })
             .unwrap();
         assert!(window.view.scm_view.repo.staged.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_window_scm_uninitialized_init_badge_clipboard_and_commit_flow() {
+        use crate::scm::{ScmAction, ScmRepoState};
+        use crate::statusbar::STATUS_GIT_BRANCH_ID;
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::os_ux::InMemoryClipboardBackend;
+        use rustcode_platform::render::{KeyCode, KeyEvent};
+
+        let clipboard = Arc::new(InMemoryClipboardBackend::new());
+        let mut window = WorkbenchWindow::default().with_clipboard_backend(clipboard.clone());
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        // 1. No folder open -> NoFolder state, no branch in status bar, no SCM badge
+        window.view.layout.set_sidebar_view("scm");
+        assert_eq!(window.view.scm_view.repo_state(), &ScmRepoState::NoFolder);
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .is_none());
+        assert_eq!(window.view.activity_bar.model.items[2].badge, None);
+
+        let no_folder_scene = window.build_scene(bounds.size);
+        assert!(no_folder_scene.contains_text("Open Folder"));
+        assert!(!no_folder_scene.contains_text("Message (Ctrl+Enter to commit)"));
+        assert!(!no_folder_scene.contains_text("STAGED CHANGES"));
+        let a11y_no_folder = window.view.accessibility_tree(bounds, &window.font_metrics);
+        assert!(a11y_no_folder.find_by_id("workbench.sidebar.scm.openFolderButton").is_some());
+        assert!(a11y_no_folder.find_by_id("workbench.sidebar.scm.commitInput").is_none());
+
+        // 2. Open a non-git folder -> NotAGitRepository view matching VS Code empty state
+        let tmp = make_temp_test_dir("scm_issue3_window");
+        std::fs::create_dir_all(tmp.join("src")).unwrap();
+        std::fs::write(tmp.join("README.md"), "# Project\n").unwrap();
+        std::fs::write(tmp.join("src").join("app.rs"), "fn main() {}\n").unwrap();
+
+        window.open_workspace(&tmp);
+        assert_eq!(
+            window.view.scm_view.repo_state(),
+            &ScmRepoState::NotAGitRepository(tmp.clone())
+        );
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .is_none());
+        assert_eq!(window.view.activity_bar.model.items[2].badge, None);
+
+        let non_git_scene = window.build_scene(bounds.size);
+        assert!(non_git_scene.contains_text("Initialize Repository"));
+        assert!(non_git_scene.contains_text("Publish to GitHub"));
+        assert!(!non_git_scene.contains_text("Message (Ctrl+Enter to commit)"));
+        assert!(!non_git_scene.contains_text("STAGED CHANGES"));
+        let a11y_non_git = window.view.accessibility_tree(bounds, &window.font_metrics);
+        assert!(a11y_non_git.find_by_id("workbench.sidebar.scm.initializeButton").is_some());
+        assert!(a11y_non_git.find_by_id("workbench.sidebar.scm.commitInput").is_none());
+
+        // 3. Initialize repository via built-in command (`git.init`) -> immediate transition
+        window.handle_builtin_command_effects("git.init");
+        assert!(window.view.scm_view.is_repo_active());
+        assert!(tmp.join(".git").exists());
+        assert_eq!(window.view.scm_view.repo.untracked.len(), 2);
+        assert_eq!(window.view.activity_bar.model.items[2].badge, Some(2));
+        let branch_item = window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .expect("git branch status bar item should appear after git init");
+        assert!(branch_item.text.starts_with("$(git-branch) "));
+        assert!(branch_item.text.ends_with('*'));
+
+        let active_scene = window.build_scene(bounds.size);
+        assert!(active_scene.contains_text("Message (Ctrl+Enter to commit)"));
+        assert!(active_scene.contains_text("UNTRACKED (2)"));
+        assert!(!active_scene.contains_text("Initialize Repository"));
+
+        // 4. Stage all, paste commit message via Ctrl+V through WorkbenchWindow, test missing identity error toast
+        window.handle_scm_action(&ScmAction::StageAll).unwrap();
+        assert_eq!(window.view.scm_view.repo.staged.len(), 2);
+        assert_eq!(window.view.activity_bar.model.items[2].badge, Some(2));
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&tmp)
+                .args(args)
+                .output()
+                .expect("git should run");
+            assert!(out.status.success());
+        };
+        run_git(&["config", "user.name", ""]);
+        run_git(&["config", "user.email", ""]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        clipboard.write_text("feat: initial repository setup\n").unwrap();
+        window.view.focused_region = FocusedRegion::Sidebar;
+        window.view.scm_view.commit_input_focused = true;
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('v'), ctrl)),
+            bounds,
+        );
+        assert_eq!(
+            window.view.scm_view.commit_message,
+            "feat: initial repository setup"
+        );
+
+        // Ctrl+Enter with missing author identity preserves message and emits error notification toast
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, ctrl)),
+            bounds,
+        );
+        assert_eq!(
+            window.view.scm_view.commit_message,
+            "feat: initial repository setup"
+        );
+        assert!(window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == "builtin:scm.error" && n.message.contains("user.name")));
+
+        // 5. Configure valid git identity and press Ctrl+Enter -> commits cleanly, clears badge and `*`
+        run_git(&["config", "user.name", "RustCode Tester"]);
+        run_git(&["config", "user.email", "tester@rustcode.local"]);
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, ctrl)),
+            bounds,
+        );
+        assert!(window.view.scm_view.commit_message.is_empty());
+        assert_eq!(window.view.scm_view.repo.commits.len(), 1);
+        assert_eq!(window.view.activity_bar.model.items[2].badge, None);
+        let clean_branch = window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .expect("branch item should stay after commit");
+        assert!(!clean_branch.text.ends_with('*'));
+
+        // 5b. Modify a tracked file, open it in the editor, and verify Discard reloads the open tab
+        let readme_path = tmp.join("README.md");
+        run_git(&["config", "core.autocrlf", "false"]);
+        std::fs::write(&readme_path, "# Modified Content\n").unwrap();
+        window.open_path(&readme_path, false);
+        assert_eq!(
+            window
+                .view
+                .editor_area
+                .active_editor()
+                .expect("README.md tab should be open")
+                .text(),
+            "# Modified Content\n"
+        );
+        window.request_scm_refresh();
+        assert_eq!(window.view.scm_view.repo.changes.len(), 1);
+        assert_eq!(window.view.activity_bar.model.items[2].badge, Some(1));
+
+        // Discard via repo-relative path (same path emitted by ScmView click) reloads the open tab
+        window
+            .handle_scm_action(&ScmAction::DiscardChanges(PathBuf::from("README.md")))
+            .unwrap();
+        assert_eq!(
+            window
+                .view
+                .editor_area
+                .active_editor()
+                .expect("README.md tab should stay open after discard")
+                .text()
+                .replace("\r\n", "\n"),
+            "# Project\n"
+        );
+        assert_eq!(window.view.activity_bar.model.items[2].badge, None);
+
+        // 5c. Switching away from SCM sidebar disables IME editable focus even if commit_input_focused was true
+        window.handle_builtin_command_effects("workbench.view.scm");
+        window.view.scm_view.commit_input_focused = true;
+        assert!(window.view.is_editable_focused());
+        window.handle_builtin_command_effects("workbench.view.explorer");
+        assert!(!window.view.is_editable_focused());
+        window.handle_builtin_command_effects("workbench.view.scm");
+
+        // 5d. Opening a folder when git binary is missing clears any prior repo's branch & badge
+        std::fs::write(&readme_path, "# Dirty Again\n").unwrap();
+        window.request_scm_refresh();
+        assert_eq!(window.view.activity_bar.model.items[2].badge, Some(1));
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .is_some());
+        window
+            .view
+            .scm_view
+            .set_git_binary("definitely-missing-git-binary-xyz");
+        let missing_git_res = window.view.open_workspace_git(&tmp);
+        assert!(missing_git_res.is_err());
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .is_none());
+        assert_eq!(window.view.activity_bar.model.items[2].badge, None);
+
+        // Restore real git binary for steps 6 & 7
+        window.view.scm_view.set_git_binary("git");
+        assert!(window.view.open_workspace_git(&tmp).unwrap());
+
+        // 6. Removing `.git` + refresh transitions back to NotAGitRepository cleanly
+        std::fs::remove_dir_all(tmp.join(".git")).unwrap();
+        window.request_scm_refresh();
+        assert_eq!(
+            window.view.scm_view.repo_state(),
+            &ScmRepoState::NotAGitRepository(tmp.clone())
+        );
+        assert!(window
+            .view
+            .status_bar
+            .model
+            .item(STATUS_GIT_BRANCH_ID)
+            .is_none());
+        assert_eq!(window.view.activity_bar.model.items[2].badge, None);
+
+        // 7. Missing git binary on `git.init` reports error notification toast cleanly
+        window
+            .view
+            .scm_view
+            .set_git_binary("definitely-missing-git-binary-xyz");
+        window.handle_builtin_command_effects("git.init");
+        assert!(!window.view.scm_view.is_repo_active());
+        assert!(window
+            .view
+            .notifications
+            .notifications()
+            .iter()
+            .any(|n| n.id == "builtin:scm.error" && n.message.contains("git executable not found")));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

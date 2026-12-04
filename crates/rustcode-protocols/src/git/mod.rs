@@ -167,6 +167,8 @@ pub enum GitError {
     EmptyCommitMessage,
     #[error("no changes staged to commit")]
     NothingToCommit,
+    #[error("Git user.name and user.email are not configured. Run `git config --global user.name \"Your Name\"` and `git config --global user.email \"you@example.com\"`.")]
+    MissingAuthorIdentity,
     #[error("git command `{command}` failed (exit {code:?}): {stderr}")]
     CommandFailed {
         command: String,
@@ -929,12 +931,27 @@ impl GitBackend for InMemoryGitBackend {
     }
 
     fn show_stage(&self, path: &Path, stage: u8) -> Result<Option<String>, GitError> {
-        Ok(self
+        if let Some(content) = self
             .extras
             .read()
             .stages_by_path
             .get(&(path.to_path_buf(), stage))
-            .cloned())
+            .cloned()
+        {
+            return Ok(Some(content));
+        }
+        if stage == 0 {
+            let repo = self.repo.read();
+            let is_staged = repo.staged.iter().any(|e| e.path == path);
+            if let Some((orig, modif)) = repo.get_file_diff(path) {
+                return Ok(Some(if is_staged {
+                    modif.to_string()
+                } else {
+                    orig.to_string()
+                }));
+            }
+        }
+        Ok(None)
     }
 
     fn show_at_revision(&self, rev: &str, path: &Path) -> Result<Option<String>, GitError> {
@@ -971,6 +988,86 @@ impl GitCliBackend {
             repo_root: repo_root.into(),
             git_binary: git_binary.into(),
         }
+    }
+
+    /// Discovers whether `start_dir` is inside a Git working tree and, if so,
+    /// returns a `GitCliBackend` rooted at the repository's top-level directory.
+    ///
+    /// Returns `Ok(None)` if `start_dir` does not exist, is not a directory, is a bare
+    /// repository / `.git` internals directory, or is not inside any Git repository.
+    /// Returns `Err(GitError::GitNotFound)` if `git` is not installed in `PATH`.
+    pub fn discover(start_dir: impl AsRef<Path>) -> Result<Option<Self>, GitError> {
+        Self::discover_with_git_binary(start_dir, "git")
+    }
+
+    /// Same as [`Self::discover`], using a custom `git` executable path.
+    pub fn discover_with_git_binary(
+        start_dir: impl AsRef<Path>,
+        git_binary: impl Into<String>,
+    ) -> Result<Option<Self>, GitError> {
+        let start = start_dir.as_ref();
+        let git_bin = git_binary.into();
+        if !start.is_dir() {
+            return Ok(None);
+        }
+        let probe = Self::with_git_binary(start.to_path_buf(), git_bin.clone());
+        let inside_out = probe.run_git(&["rev-parse", "--is-inside-work-tree"])?;
+        if !inside_out.status.success() {
+            return Ok(None);
+        }
+        if String::from_utf8_lossy(&inside_out.stdout).trim() != "true" {
+            return Ok(None);
+        }
+
+        let resolved_root = match probe.run_git(&["rev-parse", "--show-toplevel"]) {
+            Ok(out) if out.status.success() => {
+                let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if raw.is_empty() {
+                    start.to_path_buf()
+                } else {
+                    let normalized = normalize_git_toplevel_path(&raw);
+                    if normalized.is_dir() {
+                        // Preserve `start`'s exact casing/format when `start` IS the repo root.
+                        match (std::fs::canonicalize(start), std::fs::canonicalize(&normalized)) {
+                            (Ok(a), Ok(b)) if a == b => start.to_path_buf(),
+                            _ => normalized,
+                        }
+                    } else {
+                        start.to_path_buf()
+                    }
+                }
+            }
+            _ => start.to_path_buf(),
+        };
+
+        Ok(Some(Self::with_git_binary(resolved_root, git_bin)))
+    }
+
+    /// Initializes a new Git repository at `self.repo_root` by executing `git init`.
+    pub fn init(&self) -> Result<(), GitError> {
+        if !self.repo_root.is_dir() {
+            return Err(GitError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                format!("directory does not exist: {}", self.repo_root.display()),
+            )));
+        }
+        self.run_git_checked(&["init"])?;
+        Ok(())
+    }
+
+    /// Runs `git init` in `dir` and returns a `GitCliBackend` for the newly initialized repository.
+    pub fn init_repo(dir: impl AsRef<Path>) -> Result<Self, GitError> {
+        Self::init_repo_with_git_binary(dir, "git")
+    }
+
+    /// Same as [`Self::init_repo`], using a custom `git` executable path.
+    pub fn init_repo_with_git_binary(
+        dir: impl AsRef<Path>,
+        git_binary: impl Into<String>,
+    ) -> Result<Self, GitError> {
+        let backend = Self::with_git_binary(dir.as_ref().to_path_buf(), git_binary);
+        backend.init()?;
+        Ok(backend)
     }
 
     fn build_command(&self, args: &[&str]) -> Command {
@@ -1068,7 +1165,7 @@ impl GitBackend for GitCliBackend {
     }
 
     fn is_git_repo(&self) -> bool {
-        if !self.repo_root.exists() {
+        if !self.repo_root.is_dir() {
             return false;
         }
         match self.run_git(&["rev-parse", "--is-inside-work-tree"]) {
@@ -1080,7 +1177,7 @@ impl GitBackend for GitCliBackend {
     }
 
     fn status(&self) -> Result<GitStatusSnapshot, GitError> {
-        let stdout = self.run_git_checked(&["status", "--porcelain=v2", "-b", "-z"])?;
+        let stdout = self.run_git_checked(&["status", "--porcelain=v2", "-b", "-z", "-uall"])?;
         parse_porcelain_v2_z(&stdout)
     }
 
@@ -1140,7 +1237,7 @@ impl GitBackend for GitCliBackend {
         if self.has_head_commit()? {
             self.run_git_checked(&["reset", "HEAD", "--", &rel])?;
         } else {
-            self.run_git_checked(&["rm", "--cached", "--", &rel])?;
+            self.run_git_checked(&["rm", "--cached", "-f", "--", &rel])?;
         }
         Ok(())
     }
@@ -1198,9 +1295,17 @@ impl GitBackend for GitCliBackend {
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            let combined = if stderr.is_empty() { stdout } else { stderr };
+            let combined = match (stderr.is_empty(), stdout.is_empty()) {
+                (false, false) => format!("{}\n{}", stderr, stdout),
+                (false, true) => stderr,
+                (true, false) => stdout,
+                (true, true) => String::new(),
+            };
             if is_not_a_git_repo_stderr(&combined) {
                 return Err(GitError::NotAGitRepository(self.repo_root.clone()));
+            }
+            if is_missing_author_identity_error(&combined) {
+                return Err(GitError::MissingAuthorIdentity);
             }
             let lower = combined.to_ascii_lowercase();
             if lower.contains("nothing to commit")
@@ -1463,11 +1568,11 @@ impl GitBackend for GitCliBackend {
     }
 
     fn show_stage(&self, path: &Path, stage: u8) -> Result<Option<String>, GitError> {
-        if !(1..=3).contains(&stage) {
+        if stage > 3 {
             return Err(GitError::CommandFailed {
                 command: format!("git show :{}:...", stage),
                 code: Some(1),
-                stderr: format!("invalid git index stage {} (expected 1..=3)", stage),
+                stderr: format!("invalid git index stage {} (expected 0..=3)", stage),
             });
         }
         let rel = self.to_repo_relative_path(path);
@@ -1525,9 +1630,28 @@ impl GitBackend for GitCliBackend {
     }
 }
 
+fn normalize_git_toplevel_path(raw: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(raw.replace('/', "\\"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(raw)
+    }
+}
+
 fn is_not_a_git_repo_stderr(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("not a git repository") || lower.contains("cannot change to")
+}
+
+fn is_missing_author_identity_error(output: &str) -> bool {
+    let lower = output.to_ascii_lowercase();
+    lower.contains("please tell me who you are")
+        || lower.contains("author identity unknown")
+        || lower.contains("unable to auto-detect email address")
+        || lower.contains("empty ident name")
 }
 
 fn is_missing_head_object_stderr(stderr: &str) -> bool {
@@ -2508,5 +2632,110 @@ mod tests {
         assert!(base_s.contains("let a = 1;"));
         assert!(ours_s.contains("\"ours\""));
         assert!(theirs_s.contains("\"theirs\""));
+    }
+
+    #[test]
+    fn test_git_cli_discover_init_unborn_head_subdir_and_missing_identity() {
+        if !git_on_path() {
+            return;
+        }
+        let temp = TempDirGuard::new("rustcode_git_issue3");
+        let dir = &temp.0;
+        let sub = dir.join("packages").join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+        let nested_file = sub.join("lib.rs");
+        std::fs::write(&nested_file, "pub fn one() {}\n").unwrap();
+
+        // 1. Non-git dir, non-existent path, and file path must NOT report as a git repo
+        assert!(GitCliBackend::discover(dir).unwrap().is_none());
+        assert!(GitCliBackend::discover(&sub).unwrap().is_none());
+        assert!(GitCliBackend::discover(&nested_file).unwrap().is_none());
+        assert!(GitCliBackend::discover(dir.join("does_not_exist")).unwrap().is_none());
+        assert!(matches!(
+            GitCliBackend::discover_with_git_binary(dir, "definitely-missing-git-binary-xyz"),
+            Err(GitError::GitNotFound)
+        ));
+        assert!(matches!(
+            GitCliBackend::init_repo_with_git_binary(dir, "definitely-missing-git-binary-xyz"),
+            Err(GitError::GitNotFound)
+        ));
+
+        // 2. Bare repository must NOT be detected as a working tree
+        let bare = TempDirGuard::new("rustcode_git_bare");
+        run_git_helper(&bare.0, &["init", "--bare"]);
+        assert!(GitCliBackend::discover(&bare.0).unwrap().is_none());
+        assert!(!GitCliBackend::new(&bare.0).is_git_repo());
+
+        // 3. Initialize repository via GitCliBackend::init_repo
+        let backend = GitCliBackend::init_repo(dir).unwrap();
+        assert!(backend.is_git_repo());
+        assert!(dir.join(".git").exists());
+
+        // Inside `.git` itself must NOT report as a working tree
+        assert!(GitCliBackend::discover(dir.join(".git")).unwrap().is_none());
+
+        // Subdirectory discovery must resolve to the repository toplevel
+        let discovered_from_sub = GitCliBackend::discover(&sub).unwrap().unwrap();
+        assert_eq!(
+            std::fs::canonicalize(discovered_from_sub.root()).unwrap(),
+            std::fs::canonicalize(dir).unwrap()
+        );
+
+        // 4. Unborn HEAD must list individual untracked files inside subdirectories (-uall)
+        let snap0 = backend.status().unwrap();
+        assert!(snap0.head_oid.is_none());
+        assert!(!snap0.branch.name.is_empty());
+        assert_eq!(snap0.untracked.len(), 1);
+        assert_eq!(snap0.untracked[0].path, PathBuf::from("packages/app/lib.rs"));
+
+        // 5. Commit with nothing staged on unborn HEAD -> NothingToCommit
+        run_git_helper(dir, &["config", "user.name", "RustCode Test"]);
+        run_git_helper(dir, &["config", "user.email", "test@rustcode.local"]);
+        run_git_helper(dir, &["config", "commit.gpgsign", "false"]);
+        assert!(matches!(
+            backend.commit("initial"),
+            Err(GitError::NothingToCommit)
+        ));
+
+        // 6. Stage file on unborn HEAD, modify on disk, verify show_stage(0) and unstage(-f)
+        let rel = Path::new("packages/app/lib.rs");
+        backend.stage(rel).unwrap();
+        std::fs::write(&nested_file, "pub fn two() {}\n").unwrap();
+        assert_eq!(
+            backend.show_stage(rel, 0).unwrap().as_deref(),
+            Some("pub fn one() {}\n")
+        );
+        // Unstage must succeed even when index != worktree on unborn HEAD, without losing disk edit
+        backend.unstage(rel).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&nested_file).unwrap(),
+            "pub fn two() {}\n"
+        );
+        let snap_after_unstage = backend.status().unwrap();
+        assert!(snap_after_unstage.staged.is_empty());
+        assert_eq!(snap_after_unstage.untracked.len(), 1);
+
+        // 7. Missing author identity returns clear MissingAuthorIdentity error
+        backend.stage(rel).unwrap();
+        run_git_helper(dir, &["config", "user.name", ""]);
+        run_git_helper(dir, &["config", "user.email", ""]);
+        assert!(matches!(
+            backend.commit("should fail without author"),
+            Err(GitError::MissingAuthorIdentity)
+        ));
+        assert!(is_missing_author_identity_error(
+            "Author identity unknown\n*** Please tell me who you are."
+        ));
+
+        // 8. Restore valid identity and commit cleanly on unborn HEAD
+        run_git_helper(dir, &["config", "user.name", "RustCode Test"]);
+        run_git_helper(dir, &["config", "user.email", "test@rustcode.local"]);
+        let c = backend.commit("initial commit").unwrap();
+        assert_eq!(c.message, "initial commit");
+        let snap_clean = backend.status().unwrap();
+        assert!(snap_clean.head_oid.is_some());
+        assert!(snap_clean.staged.is_empty());
+        assert!(snap_clean.changes.is_empty());
+        assert!(snap_clean.untracked.is_empty());
     }
 }

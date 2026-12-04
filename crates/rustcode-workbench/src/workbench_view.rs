@@ -20,7 +20,7 @@ use crate::output_panel::{OutputAction, OutputPanelView};
 use crate::problems::{ProblemsAction, ProblemsPanel};
 use crate::quickinput::{CommandPaletteView, PaletteAction, QuickInputMode};
 use crate::refactor_preview::{RefactorPreviewAction, RefactorPreviewOverlay};
-use crate::scm::{ScmAction, ScmView};
+use crate::scm::{ScmAction, ScmRepoState, ScmView};
 use crate::search::symbols::search_document_symbols;
 use crate::search::{SearchAction, SearchInputFocus, SearchView};
 use crate::settings_ui::{SettingsFocus, SettingsUiView};
@@ -264,7 +264,11 @@ impl WorkbenchView {
             FocusedRegion::Sidebar => {
                 self.layout.sidebar_visible
                     && (self.explorer.is_input_active()
-                        || self.scm_view.commit_input_focused
+                        || (matches!(
+                            self.layout.active_sidebar_view.as_str(),
+                            "scm" | "workbench.view.scm"
+                        ) && self.scm_view.is_repo_active()
+                            && self.scm_view.commit_input_focused)
                         || self.extensions_view.search_focused
                         || (matches!(
                             self.layout.active_sidebar_view.as_str(),
@@ -313,6 +317,15 @@ impl WorkbenchView {
                     ) =>
             {
                 self.search_view.ime_cursor_area(regions.sidebar, &eff_ui)
+            }
+            FocusedRegion::Sidebar
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "scm" | "workbench.view.scm"
+                    ) =>
+            {
+                self.scm_view.ime_cursor_area(regions.sidebar, &eff_ui)
             }
             _ => None,
         }
@@ -370,6 +383,12 @@ impl WorkbenchView {
     }
 
     pub fn sync_scm_status_bar(&mut self) {
+        if !self.scm_view.is_repo_active() {
+            self.explorer.git_decorations.clear();
+            self.status_bar.model.set_git_branch(None, false);
+            self.activity_bar.set_badge("workbench.view.scm", None);
+            return;
+        }
         let repo = &self.scm_view.repo;
         self.explorer.git_decorations = repo
             .staged
@@ -383,15 +402,18 @@ impl WorkbenchView {
             || !self.scm_view.repo.changes.is_empty()
             || !self.scm_view.repo.untracked.is_empty();
         self.status_bar.model.set_git_branch(branch.as_deref(), dirty);
+        let change_count = self.scm_view.change_count();
+        let badge = (change_count > 0).then_some(change_count as u32);
+        self.activity_bar.set_badge("workbench.view.scm", badge);
     }
 
     pub fn open_workspace_git(
         &mut self,
         workspace_root: &std::path::Path,
     ) -> Result<bool, rustcode_protocols::git::GitError> {
-        let opened = self.scm_view.open_workspace_git(workspace_root)?;
+        let result = self.scm_view.open_workspace_git(workspace_root);
         self.sync_scm_status_bar();
-        Ok(opened)
+        result
     }
 
     pub fn set_git_backend(&mut self, backend: Arc<dyn rustcode_protocols::git::GitBackend>) {
@@ -1701,70 +1723,111 @@ impl WorkbenchView {
             let view_id = self.layout.active_sidebar_view.as_str();
             let (sidebar_title, children, child_has_focus) =
                 if view_id == "scm" || view_id == "workbench.view.scm" {
-                    let input_focused = sidebar_focused && self.scm_view.commit_input_focused;
                     let mut list = Vec::new();
-                    let input_rect = Rect::from_xywh(
-                        regions.sidebar.min_x() + 8.0,
-                        regions.sidebar.min_y() + 32.0,
-                        (regions.sidebar.width() - 16.0).max(0.0),
-                        24.0,
-                    );
-                    list.push(
-                        AccessibleNode::new(
-                            "workbench.sidebar.scm.commitInput",
-                            AccessibleRole::TextInput,
-                            "Commit Message",
-                            input_rect,
-                        )
-                        .with_value(self.scm_view.commit_message.clone())
-                        .with_focused(input_focused)
-                        .with_action("input"),
-                    );
-                    let btn_rect = Rect::from_xywh(
-                        regions.sidebar.min_x() + 8.0,
-                        regions.sidebar.min_y() + 62.0,
-                        (regions.sidebar.width() - 16.0).max(0.0),
-                        24.0,
-                    );
-                    list.push(
-                        AccessibleNode::new(
-                            "workbench.sidebar.scm.commitButton",
-                            AccessibleRole::Button,
-                            "Commit",
-                            btn_rect,
-                        )
-                        .with_action("press"),
-                    );
-                    let mut tree = AccessibleNode::new(
-                        "workbench.sidebar.scm.changes",
-                        AccessibleRole::Tree,
-                        "Source Control Changes",
-                        Rect::from_xywh(
-                            regions.sidebar.min_x(),
-                            regions.sidebar.min_y() + 92.0,
-                            regions.sidebar.width(),
-                            (regions.sidebar.height() - 92.0).max(0.0),
-                        ),
-                    );
-                    for (idx, entry) in self.scm_view.repo.changes.iter().enumerate() {
-                        let label = entry
-                            .path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("change");
-                        tree.add_child(AccessibleNode::new(
-                            format!("scm.change.{}", idx),
-                            AccessibleRole::TreeItem,
-                            label,
-                            Rect::from_xywh(
-                                regions.sidebar.min_x(),
-                                regions.sidebar.min_y() + 92.0 + idx as f32 * 22.0,
-                                regions.sidebar.width(),
-                                22.0,
-                            ),
-                        ));
-                    }
-                    list.push(tree);
+                    let input_focused = match self.scm_view.repo_state() {
+                        ScmRepoState::Repository => {
+                            let focused = sidebar_focused && self.scm_view.commit_input_focused;
+                            let input_rect = Rect::from_xywh(
+                                regions.sidebar.min_x() + 10.0,
+                                regions.sidebar.min_y() + 44.0,
+                                (regions.sidebar.width() - 20.0).max(0.0),
+                                32.0,
+                            );
+                            list.push(
+                                AccessibleNode::new(
+                                    "workbench.sidebar.scm.commitInput",
+                                    AccessibleRole::TextInput,
+                                    "Commit Message",
+                                    input_rect,
+                                )
+                                .with_value(self.scm_view.commit_message.clone())
+                                .with_focused(focused)
+                                .with_action("input"),
+                            );
+                            let btn_rect = Rect::from_xywh(
+                                regions.sidebar.min_x() + 10.0,
+                                regions.sidebar.min_y() + 84.0,
+                                (regions.sidebar.width() - 20.0).max(0.0),
+                                28.0,
+                            );
+                            list.push(
+                                AccessibleNode::new(
+                                    "workbench.sidebar.scm.commitButton",
+                                    AccessibleRole::Button,
+                                    "Commit",
+                                    btn_rect,
+                                )
+                                .with_action("press"),
+                            );
+                            let mut tree = AccessibleNode::new(
+                                "workbench.sidebar.scm.changes",
+                                AccessibleRole::Tree,
+                                "Source Control Changes",
+                                Rect::from_xywh(
+                                    regions.sidebar.min_x(),
+                                    regions.sidebar.min_y() + 120.0,
+                                    regions.sidebar.width(),
+                                    (regions.sidebar.height() - 120.0).max(0.0),
+                                ),
+                            );
+                            for (idx, entry) in self.scm_view.repo.changes.iter().enumerate() {
+                                let label = entry
+                                    .path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("change");
+                                tree.add_child(AccessibleNode::new(
+                                    format!("scm.change.{}", idx),
+                                    AccessibleRole::TreeItem,
+                                    label,
+                                    Rect::from_xywh(
+                                        regions.sidebar.min_x(),
+                                        regions.sidebar.min_y() + 120.0 + idx as f32 * 22.0,
+                                        regions.sidebar.width(),
+                                        22.0,
+                                    ),
+                                ));
+                            }
+                            list.push(tree);
+                            focused
+                        }
+                        ScmRepoState::NotAGitRepository(_) => {
+                            let btn_rect = Rect::from_xywh(
+                                regions.sidebar.min_x() + 16.0,
+                                regions.sidebar.min_y() + 120.0,
+                                (regions.sidebar.width() - 32.0).max(0.0),
+                                30.0,
+                            );
+                            list.push(
+                                AccessibleNode::new(
+                                    "workbench.sidebar.scm.initializeButton",
+                                    AccessibleRole::Button,
+                                    "Initialize Repository",
+                                    btn_rect,
+                                )
+                                .with_action("press"),
+                            );
+                            false
+                        }
+                        ScmRepoState::NoFolder => {
+                            let btn_rect = Rect::from_xywh(
+                                regions.sidebar.min_x() + 16.0,
+                                regions.sidebar.min_y() + 100.0,
+                                (regions.sidebar.width() - 32.0).max(0.0),
+                                30.0,
+                            );
+                            list.push(
+                                AccessibleNode::new(
+                                    "workbench.sidebar.scm.openFolderButton",
+                                    AccessibleRole::Button,
+                                    "Open Folder",
+                                    btn_rect,
+                                )
+                                .with_action("press"),
+                            );
+                            false
+                        }
+                    };
                     ("Source Control", list, input_focused)
                 } else if view_id == "debug" || view_id == "workbench.view.debug" {
                     let tree = AccessibleNode::new(
@@ -3063,6 +3126,10 @@ impl View for WorkbenchView {
                     }
                 }
 
+                if !self.layout.sidebar_visible || !regions.sidebar.contains(mouse.position) {
+                    self.scm_view.commit_input_focused = false;
+                }
+
                 if self.layout.activity_bar_visible && regions.activity_bar.contains(mouse.position) {
                     self.activity_bar.last_action = None;
                     let res = self.activity_bar.handle_event(event, regions.activity_bar);
@@ -3100,7 +3167,12 @@ impl View for WorkbenchView {
                         self.sync_scm_status_bar();
                         if let Some(scm_act) = self.scm_view.last_action.take() {
                             if let ScmAction::OpenDiff { path, title, original, modified } = &scm_act {
-                                let path_str = format!("diff://{}", path.to_string_lossy().replace('\\', "/"));
+                                let norm = path.to_string_lossy().replace('\\', "/");
+                                let path_str = if title.ends_with("(Index)") {
+                                    format!("diff://staged/{norm}")
+                                } else {
+                                    format!("diff://{norm}")
+                                };
                                 self.editor_area.open_diff(&path_str, title, original, modified);
                                 self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                                 self.last_action = Some(WorkbenchAction::OpenDiff {
@@ -3557,6 +3629,10 @@ impl View for WorkbenchView {
                 if self.search_view.is_dragging() {
                     return self.search_view.handle_event(event, regions.sidebar);
                 }
+                if self.scm_view.is_dragging_input() {
+                    let _ = self.scm_view.handle_event(event, regions.sidebar);
+                    return EventResult::Consumed;
+                }
                 if self.layout.sidebar_visible
                     && matches!(
                         self.layout.active_sidebar_view.as_str(),
@@ -3583,6 +3659,10 @@ impl View for WorkbenchView {
                 }
                 if self.search_view.is_dragging() {
                     return self.search_view.handle_event(event, regions.sidebar);
+                }
+                if self.scm_view.is_dragging_input() {
+                    let _ = self.scm_view.handle_event(event, regions.sidebar);
+                    return EventResult::Consumed;
                 }
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 if self.explorer.drag_state.is_some() {
@@ -3638,6 +3718,15 @@ impl View for WorkbenchView {
                         let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                         self.editor_area.handle_event(event, eff_editor_rect)
                     }
+                    FocusedRegion::Sidebar
+                        if self.layout.sidebar_visible
+                            && matches!(
+                                self.layout.active_sidebar_view.as_str(),
+                                "scm" | "workbench.view.scm"
+                            ) =>
+                    {
+                        self.scm_view.handle_event(event, regions.sidebar)
+                    }
                     FocusedRegion::Panel
                         if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
                     {
@@ -3664,6 +3753,15 @@ impl View for WorkbenchView {
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                     }
                     res
+                }
+                FocusedRegion::Sidebar
+                    if self.layout.sidebar_visible
+                        && matches!(
+                            self.layout.active_sidebar_view.as_str(),
+                            "scm" | "workbench.view.scm"
+                        ) =>
+                {
+                    self.scm_view.handle_event(event, regions.sidebar)
                 }
                 FocusedRegion::Panel
                     if self.layout.panel_visible && self.layout.active_panel_tab == "terminal" =>
@@ -3859,6 +3957,7 @@ mod tests {
 
         // 3. SCM Status Message rendering on failed commit
         wb.layout.set_sidebar_view("scm");
+        wb.scm_view = ScmView::new(rustcode_protocols::git::ScmRepository::sample_repository());
         wb.scm_view.commit_message.clear();
         let _ = wb.scm_view.execute_commit();
         assert!(wb.scm_view.status_message.is_some());

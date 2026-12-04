@@ -754,6 +754,8 @@ impl RustCodeContext {
             ("workbench.action.tasks.reRunTask", "reRunTask"),
             ("workbench.action.tasks.configureTaskRunner", "configureTaskRunner"),
             ("workbench.action.tasks.configureDefaultBuildTask", "configureDefaultBuildTask"),
+            ("git.init", "gitInit"),
+            ("git.refresh", "gitRefresh"),
             ("git.checkout", "gitCheckout"),
             ("git.branch", "gitBranch"),
             ("git.deleteBranch", "gitDeleteBranch"),

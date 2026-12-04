@@ -83,7 +83,7 @@ pub use output_panel::{
 };
 pub use problems::{ProblemEntry, ProblemsAction, ProblemsPanel};
 pub use quickinput::{CommandPalette, CommandPaletteView, PaletteAction, PaletteItem};
-pub use scm::{ScmAction, ScmView};
+pub use scm::{ScmAction, ScmRepoState, ScmView};
 pub use search::{SearchAction, SearchQuery, SearchResults, SearchView};
 pub use settings_ui::{
     SettingsCategory, SettingsFocus, SettingsHitTarget, SettingsItem, SettingsUiAction,

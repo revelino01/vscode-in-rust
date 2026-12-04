@@ -836,7 +836,7 @@ fn affects_source_control(relative: &Path) -> bool {
             ".git" => {
                 return matches!(
                     parts.next().as_deref(),
-                    Some("HEAD" | "index" | "refs" | "MERGE_HEAD" | "packed-refs")
+                    None | Some("HEAD" | "index" | "refs" | "MERGE_HEAD" | "packed-refs")
                 );
             }
             _ => {}

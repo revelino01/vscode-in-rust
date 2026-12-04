@@ -537,6 +537,13 @@ CancellationToken.Cancelled = Object.freeze({
   },
 });
 
+class CancellationError extends Error {
+  constructor() {
+    super('Canceled');
+    this.name = 'Canceled';
+  }
+}
+
 class CancellationTokenSource {
   constructor() {
     this.token = new CancellationToken();
@@ -669,17 +676,19 @@ const StatusBarAlignment = {
   Right: 2,
 };
 
-class ThemeColor {
-  constructor(id) {
-    this.id = id;
+function ThemeColor(id) {
+  if (!(this instanceof ThemeColor)) {
+    return new ThemeColor(id);
   }
+  this.id = id;
 }
 
-class ThemeIcon {
-  constructor(id, color) {
-    this.id = id;
-    this.color = color;
+function ThemeIcon(id, color) {
+  if (!(this instanceof ThemeIcon)) {
+    return new ThemeIcon(id, color);
   }
+  this.id = id;
+  this.color = color;
 }
 
 ThemeIcon.File = new ThemeIcon('file');
@@ -899,19 +908,57 @@ class WorkspaceEdit {
   }
 }
 
-const CodeActionKind = {
-  Empty: '',
-  QuickFix: 'quickfix',
-  Refactor: 'refactor',
-  RefactorExtract: 'refactor.extract',
-  RefactorInline: 'refactor.inline',
-  RefactorMove: 'refactor.move',
-  RefactorRewrite: 'refactor.rewrite',
-  Source: 'source',
-  SourceOrganizeImports: 'source.organizeImports',
-  SourceFixAll: 'source.fixAll',
-  Notebook: 'notebook',
-};
+class CodeActionKind {
+  constructor(value) {
+    this.value = String(value ?? '');
+  }
+
+  append(parts) {
+    const suffix = String(parts ?? '');
+    if (!suffix) {
+      return this;
+    }
+    return new CodeActionKind(this.value ? `${this.value}.${suffix}` : suffix);
+  }
+
+  intersects(other) {
+    if (!other) return false;
+    const otherKind = other instanceof CodeActionKind ? other : new CodeActionKind(other);
+    return this.contains(otherKind) || otherKind.contains(this);
+  }
+
+  contains(other) {
+    if (!other) return false;
+    const otherVal = other instanceof CodeActionKind ? other.value : String(other);
+    if (this.value === otherVal) return true;
+    if (this.value === '') return true;
+    return otherVal.startsWith(`${this.value}.`);
+  }
+
+  toString() {
+    return this.value;
+  }
+
+  valueOf() {
+    return this.value;
+  }
+
+  toJSON() {
+    return this.value;
+  }
+}
+
+CodeActionKind.Empty = new CodeActionKind('');
+CodeActionKind.QuickFix = new CodeActionKind('quickfix');
+CodeActionKind.Refactor = new CodeActionKind('refactor');
+CodeActionKind.RefactorExtract = CodeActionKind.Refactor.append('extract');
+CodeActionKind.RefactorInline = CodeActionKind.Refactor.append('inline');
+CodeActionKind.RefactorMove = CodeActionKind.Refactor.append('move');
+CodeActionKind.RefactorRewrite = CodeActionKind.Refactor.append('rewrite');
+CodeActionKind.Source = new CodeActionKind('source');
+CodeActionKind.SourceOrganizeImports = CodeActionKind.Source.append('organizeImports');
+CodeActionKind.SourceFixAll = CodeActionKind.Source.append('fixAll');
+CodeActionKind.Notebook = new CodeActionKind('notebook');
 
 const CodeActionTriggerKind = {
   Invoke: 1,
@@ -1138,6 +1185,12 @@ const ProgressLocation = {
 const QuickPickItemKind = {
   Separator: -1,
   Default: 0,
+};
+
+const QuickInputButtonLocation = {
+  Title: 1,
+  Inline: 2,
+  Input: 3,
 };
 
 const QuickInputButtons = {
@@ -1908,6 +1961,7 @@ module.exports = {
   Selection,
   Uri,
   Disposable,
+  CancellationError,
   CancellationTokenSource,
   CancellationToken,
   EventEmitter,
@@ -1947,6 +2001,7 @@ module.exports = {
   OverviewRulerLane,
   ProgressLocation,
   QuickPickItemKind,
+  QuickInputButtonLocation,
   QuickInputButtons,
   InputBoxValidationSeverity,
   ColorThemeKind,

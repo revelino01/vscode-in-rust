@@ -859,6 +859,18 @@ function resolveExtensionKind(raw) {
   return ExtensionKind.UI;
 }
 
+function registerPackageConfigDefaults(pkg) {
+  if (!pkg || typeof pkg !== 'object') {
+    return;
+  }
+  try {
+    const ws = require('./workspace');
+    if (typeof ws._registerExtensionConfigDefaults === 'function') {
+      ws._registerExtensionConfigDefaults(pkg);
+    }
+  } catch (_) {}
+}
+
 function normalizeExtension(raw) {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -869,12 +881,14 @@ function normalizeExtension(raw) {
     : Uri.file(extensionPath);
   const id = raw.id || '';
   const cached = id ? sharedState.activatedExtensions.get(id.toLowerCase()) : null;
+  const packageJSON = raw.packageJSON || {};
+  registerPackageConfigDefaults(packageJSON);
   const ext = {
     id,
     extensionUri,
     extensionPath,
     isActive: Boolean(raw.isActive || (cached && cached.isActive)),
-    packageJSON: raw.packageJSON || {},
+    packageJSON,
     extensionKind: resolveExtensionKind(raw),
     exports: cached && cached.isActive ? cached.exports : raw.exports,
     async activate() {
@@ -970,6 +984,9 @@ async function _activateExtensionFromHost(params) {
     if (params.packageJSON && Object.keys(ext.packageJSON || {}).length === 0) {
       ext.packageJSON = params.packageJSON;
     }
+  }
+  if (ext && ext.packageJSON) {
+    registerPackageConfigDefaults(ext.packageJSON);
   }
   if (!ext) {
     const err = new Error(`Extension not found: ${targetId}`);

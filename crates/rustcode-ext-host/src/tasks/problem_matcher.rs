@@ -16,7 +16,14 @@ const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProblemPattern {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
     pub regexp: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub patterns: Vec<ProblemPattern>,
     #[serde(default)]
     pub file: Option<usize>,
     #[serde(default)]
@@ -41,6 +48,7 @@ pub struct ProblemPattern {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
+#[allow(clippy::large_enum_variant)]
 pub enum ProblemPatternSpec {
     Name(String),
     Single(ProblemPattern),
@@ -380,8 +388,17 @@ impl ProblemMatcherRegistry {
             }
         };
 
-        let mut compiled = Vec::with_capacity(raw_patterns.len());
+        let mut flattened_patterns = Vec::new();
         for pat in raw_patterns {
+            if pat.regexp.is_empty() && !pat.patterns.is_empty() {
+                flattened_patterns.extend(pat.patterns);
+            } else if !pat.regexp.is_empty() {
+                flattened_patterns.push(pat);
+            }
+        }
+
+        let mut compiled = Vec::with_capacity(flattened_patterns.len());
+        for pat in flattened_patterns {
             let re = RegexBuilder::new(&pat.regexp)
                 .size_limit(REGEX_SIZE_LIMIT_BYTES)
                 .build()

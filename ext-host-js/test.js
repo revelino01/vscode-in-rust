@@ -62,7 +62,8 @@ assert(wsEdit.get(uri).length === 1, 'WorkspaceEdit get(uri) length mismatch');
 
 const action = new vscode.CodeAction('Fix issue', vscode.CodeActionKind.QuickFix);
 assert(action.title === 'Fix issue', 'CodeAction title mismatch');
-assert(action.kind === 'quickfix', 'CodeAction kind mismatch');
+assert(action.kind === vscode.CodeActionKind.QuickFix, 'CodeAction kind instance mismatch');
+assert(action.kind.value === 'quickfix', 'CodeAction kind value mismatch');
 action.edit = wsEdit;
 
 console.log('[Test] Testing vscode.window OutputChannel and Terminal...');
@@ -3219,6 +3220,71 @@ exec.end(true, 200);
       cmdDisp.dispose();
       rpc.stopStdioTransport();
     }
+  }
+
+  console.log('[Test] Testing Phase 2 M2.4 real-VSIX compat fixes (CodeActionKind, CancellationError, QuickInputButtonLocation, WorkspaceConfiguration proxy + defaults)...');
+  {
+    // 1. CodeActionKind class (Prettier: CodeActionKind.SourceFixAll.append('prettier'))
+    const prettierKind = vscode.CodeActionKind.SourceFixAll.append('prettier');
+    assert(prettierKind instanceof vscode.CodeActionKind, 'append() should return CodeActionKind instance');
+    assert(prettierKind.value === 'source.fixAll.prettier', 'append() value mismatch: ' + prettierKind.value);
+    assert(vscode.CodeActionKind.Source.contains(prettierKind), 'Source should contain source.fixAll.prettier');
+    assert(vscode.CodeActionKind.SourceFixAll.intersects(prettierKind), 'SourceFixAll should intersect source.fixAll.prettier');
+    assert(!vscode.CodeActionKind.QuickFix.contains(prettierKind), 'QuickFix must not contain source.fixAll.prettier');
+    assert(JSON.stringify(prettierKind) === '"source.fixAll.prettier"', 'CodeActionKind.toJSON must serialize to string');
+
+    // 2. CancellationError class (vscode-languageclient: class LSPCancellationError extends vscode.CancellationError)
+    class SubCancellationError extends vscode.CancellationError {
+      constructor(data) {
+        super();
+        this.data = data;
+      }
+    }
+    const cancelErr = new SubCancellationError({ retry: true });
+    assert(cancelErr instanceof Error && cancelErr instanceof vscode.CancellationError, 'CancellationError inheritance failed');
+    assert(cancelErr.name === 'Canceled' && cancelErr.data.retry === true, 'CancellationError fields mismatch');
+
+    // 3. QuickInputButtonLocation enum (GitLens)
+    assert(
+      vscode.QuickInputButtonLocation.Title === 1 &&
+      vscode.QuickInputButtonLocation.Inline === 2 &&
+      vscode.QuickInputButtonLocation.Input === 3,
+      'QuickInputButtonLocation enum values mismatch'
+    );
+
+    // 4. WorkspaceConfiguration direct property access + contributed dotted defaults (Error Lens, Todo Tree, Markdown All in One)
+    vscode.workspace._registerExtensionConfigDefaults({
+      contributes: {
+        configuration: {
+          properties: {
+            'realVsixTest.enabled': { type: 'boolean', default: true },
+            'realVsixTest.nested.tagGroups': { type: 'object', default: { fix: ['FIXME'] } },
+            'realVsixTest.nested.maxCount': { type: 'number', default: 42 },
+          },
+        },
+      },
+    });
+    const cfgRoot = vscode.workspace.getConfiguration('realVsixTest');
+    assert(cfgRoot.enabled === true, 'Direct property access cfg.enabled failed');
+    assert(cfgRoot.get('enabled') === true, 'cfg.get("enabled") failed');
+    assert('enabled' in cfgRoot, '"enabled" in cfg failed');
+    assert(Object.keys(cfgRoot).includes('enabled'), 'Object.keys(cfg) should include enabled');
+    const cfgNested = vscode.workspace.getConfiguration('realVsixTest.nested');
+    assert(
+      cfgNested.tagGroups && Array.isArray(cfgNested.tagGroups.fix) && cfgNested.tagGroups.fix[0] === 'FIXME',
+      'Direct property access cfg.tagGroups failed'
+    );
+    assert(cfgNested.maxCount === 42, 'Direct property access cfg.maxCount failed');
+    const insp = cfgRoot.inspect('enabled');
+    assert(insp && insp.defaultValue === true, 'inspect() should surface contributed defaultValue');
+
+    // 5. Callable ThemeColor / ThemeIcon (Todo Tree invokes vscode.ThemeColor(...) without `new`)
+    const tcNoNew = vscode.ThemeColor('editor.foreground');
+    const tcWithNew = new vscode.ThemeColor('editor.background');
+    assert(tcNoNew instanceof vscode.ThemeColor && tcNoNew.id === 'editor.foreground', 'ThemeColor without new failed');
+    assert(tcWithNew instanceof vscode.ThemeColor && tcWithNew.id === 'editor.background', 'ThemeColor with new failed');
+    const tiNoNew = vscode.ThemeIcon('bug');
+    assert(tiNoNew instanceof vscode.ThemeIcon && tiNoNew.id === 'bug', 'ThemeIcon without new failed');
   }
 
   console.log('All JavaScript extension host tests passed successfully!');

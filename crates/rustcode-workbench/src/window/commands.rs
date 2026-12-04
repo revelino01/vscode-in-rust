@@ -836,7 +836,7 @@ fn add_line_comment_to_editor(editor: &mut EditorView) -> bool {
             } else {
                 let common_indent_bytes = non_empty
                     .iter()
-                    .map(|(_, s)| s.len() - s.trim_start().len())
+                    .map(|(_, s)| s.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
                     .min()
                     .unwrap_or(0);
                 non_empty
@@ -863,7 +863,7 @@ fn add_line_comment_to_editor(editor: &mut EditorView) -> bool {
             } else {
                 let common_indent_bytes = non_empty
                     .iter()
-                    .map(|(_, s)| s.len() - s.trim_start().len())
+                    .map(|(_, s)| s.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
                     .min()
                     .unwrap_or(0);
                 let mut out = Vec::with_capacity(non_empty.len() * 2);
@@ -1243,5 +1243,39 @@ mod tests {
         assert!(kb_text.contains("ctrl+k ctrl+x"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_add_comment_line_unicode_whitespace_does_not_panic() {
+        let mut window = WorkbenchWindow::default();
+
+        // Line-comment language (Rust): ASCII spaces on line 0 + U+3000 (3-byte ideographic space) on line 1
+        window.open_file("file:///ws/unicode.rs", "unicode.rs", "  a\n\u{3000}b", false);
+        if let Some(ed) = window.view.editor_area.active_editor_mut() {
+            *ed.cursor_state.primary_mut() =
+                rustcode_editor::Selection::new(Position::new(0, 0), Position::new(1, 2));
+        }
+        window.handle_builtin_command_effects("editor.action.addCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "//   a\n// \u{3000}b"
+        );
+
+        // Block-comment-only language (HTML): same multi-byte Unicode whitespace selection
+        window.open_file(
+            "file:///ws/unicode.html",
+            "unicode.html",
+            "  a\n\u{3000}b",
+            false,
+        );
+        if let Some(ed) = window.view.editor_area.active_editor_mut() {
+            *ed.cursor_state.primary_mut() =
+                rustcode_editor::Selection::new(Position::new(0, 0), Position::new(1, 2));
+        }
+        window.handle_builtin_command_effects("editor.action.addCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "<!--   a -->\n<!-- \u{3000}b -->"
+        );
     }
 }

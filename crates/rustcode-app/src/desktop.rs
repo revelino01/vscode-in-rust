@@ -20,10 +20,9 @@ use rustcode_platform::backups::BackupService;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
-    sanitize_scale_factor, ClickTracker, CursorShape, GlyphRun, InputEvent, KeyCode, KeyEvent,
-    MouseButton, Rgba,
-    MouseEvent, MouseMoveEvent, Point, Rect, RenderSurface, Scene, ScrollEvent, Size,
-    WgpuRenderSurface,
+    sanitize_scale_factor, ClickTracker, CursorShape, EventResult, GlyphRun, InputEvent, KeyCode,
+    KeyEvent, MouseButton, MouseEvent, MouseMoveEvent, Point, Rect, RenderSurface, Rgba,
+    ScrollEvent, WgpuRenderSurface,
 };
 use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::storage::{
@@ -52,7 +51,7 @@ use winit::window::{
 
 #[derive(Debug)]
 pub enum DesktopWakeEvent {
-    RuntimeTick,
+    RuntimeWake,
     IpcOpenRequest,
     AccessKit(accesskit_winit::Event),
     /// A command chosen in the native application menu.
@@ -77,7 +76,195 @@ pub fn translate_winit_modifiers(state: ModifiersState) -> Modifiers {
 
 /// Logical border hit-test width (px) for frameless (`titleBarStyle = "custom"`) window resizing.
 pub const RESIZE_BORDER_PX: f32 = 6.0;
-const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+pub const CARET_BLINK_INTERVAL: Duration = Duration::from_millis(530);
+const RUNTIME_COALESCE_DELAY: Duration = Duration::from_millis(50);
+
+/// Returns `true` only when a window should actively blink its text caret.
+/// Unfocused, minimized/occluded, non-editable, and `solid`-cursor windows never wake for blink.
+pub const fn should_blink_caret(
+    window_focused: bool,
+    can_present: bool,
+    has_blinking_caret: bool,
+    solid_cursor: bool,
+) -> bool {
+    window_focused && can_present && has_blinking_caret && !solid_cursor
+}
+
+/// Computes the next caret-blink wakeup deadline, or `None` when blinking is inactive.
+pub fn next_caret_blink_deadline(
+    window_focused: bool,
+    can_present: bool,
+    has_blinking_caret: bool,
+    solid_cursor: bool,
+    last_blink: Instant,
+) -> Option<Instant> {
+    if should_blink_caret(window_focused, can_present, has_blinking_caret, solid_cursor) {
+        Some(last_blink + CARET_BLINK_INTERVAL)
+    } else {
+        None
+    }
+}
+
+/// Selects the event-loop `ControlFlow` for the next wait phase.
+/// Never uses `ControlFlow::Poll`: sleeps indefinitely (`Wait`) when completely idle or awaiting
+/// an OS paint, and wakes at the earliest genuine timer (`WaitUntil`) otherwise.
+pub fn compute_idle_control_flow(
+    any_redraw_pending: bool,
+    next_caret_blink: Option<Instant>,
+    next_runtime_tick: Option<Instant>,
+    driver_deadline: Option<Instant>,
+) -> ControlFlow {
+    let mut earliest: Option<Instant> = None;
+    for candidate in [next_caret_blink, next_runtime_tick, driver_deadline]
+        .into_iter()
+        .flatten()
+    {
+        earliest = Some(match earliest {
+            Some(cur) => cur.min(candidate),
+            None => candidate,
+        });
+    }
+    if any_redraw_pending && earliest.is_none() {
+        return ControlFlow::Wait;
+    }
+    match earliest {
+        Some(deadline) => ControlFlow::WaitUntil(deadline),
+        None => ControlFlow::Wait,
+    }
+}
+
+/// Accumulated high-frequency scroll input coalesced within a single VSync frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoalescedScroll {
+    pub position: Point,
+    pub delta_x: f32,
+    pub delta_y: f32,
+    pub modifiers: Modifiers,
+}
+
+/// Coalesces high-frequency OS events (`CursorMoved`, `MouseWheel`, `Resized`) to at most
+/// one dispatch per frame while preserving ordering before discrete events.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct InputCoalescer {
+    pending_resize: Option<(u32, u32)>,
+    pending_cursor_move: Option<Point>,
+    pending_scroll: Option<CoalescedScroll>,
+}
+
+impl InputCoalescer {
+    pub fn push_resize(&mut self, width: u32, height: u32) {
+        self.pending_resize = Some((width, height));
+    }
+
+    pub fn push_cursor_move(&mut self, pos: Point) {
+        self.pending_cursor_move = Some(pos);
+    }
+
+    /// Accumulates a scroll delta into the current frame. If `modifiers` changed from a queued
+    /// scroll, returns the previous scroll so the caller can dispatch it immediately in order.
+    pub fn push_scroll(
+        &mut self,
+        position: Point,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    ) -> Option<CoalescedScroll> {
+        if let Some(existing) = &mut self.pending_scroll {
+            if existing.modifiers == modifiers {
+                existing.position = position;
+                existing.delta_x += delta_x;
+                existing.delta_y += delta_y;
+                return None;
+            }
+            let prev = *existing;
+            *existing = CoalescedScroll {
+                position,
+                delta_x,
+                delta_y,
+                modifiers,
+            };
+            return Some(prev);
+        }
+        self.pending_scroll = Some(CoalescedScroll {
+            position,
+            delta_x,
+            delta_y,
+            modifiers,
+        });
+        None
+    }
+
+    pub fn take_resize(&mut self) -> Option<(u32, u32)> {
+        self.pending_resize.take()
+    }
+
+    pub fn take_cursor_move(&mut self) -> Option<Point> {
+        self.pending_cursor_move.take()
+    }
+
+    pub fn take_scroll(&mut self) -> Option<CoalescedScroll> {
+        self.pending_scroll.take()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.pending_resize.is_none()
+            && self.pending_cursor_move.is_none()
+            && self.pending_scroll.is_none()
+    }
+}
+
+/// Tracks window damage so `build_scene()` / GPU presentation only run when damaged,
+/// never unconditionally re-dirtying on paint and issuing at most one redraw in flight.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct DamageTracker {
+    damaged: bool,
+    redraw_requested: bool,
+}
+
+impl DamageTracker {
+    pub const fn new() -> Self {
+        Self {
+            damaged: false,
+            redraw_requested: false,
+        }
+    }
+
+    pub fn mark_damaged(&mut self) {
+        self.damaged = true;
+    }
+
+    pub const fn is_damaged(&self) -> bool {
+        self.damaged
+    }
+
+    pub const fn is_redraw_requested(&self) -> bool {
+        self.redraw_requested
+    }
+
+    /// Clears any stale in-flight redraw flag (e.g. when a window becomes occluded or minimized).
+    pub fn reset_redraw_pending(&mut self) {
+        self.redraw_requested = false;
+    }
+
+    /// Returns `true` when the caller should call `os_window.request_redraw()`.
+    pub fn take_redraw_request(&mut self, can_present: bool) -> bool {
+        if !can_present {
+            self.redraw_requested = false;
+            return false;
+        }
+        if !self.damaged || self.redraw_requested {
+            return false;
+        }
+        self.redraw_requested = true;
+        true
+    }
+
+    /// Called at the start of `WindowEvent::RedrawRequested`; clears damage without re-dirtying.
+    pub fn begin_paint(&mut self) {
+        self.damaged = false;
+        self.redraw_requested = false;
+    }
+}
 
 /// Hit-tests `pos` against the outer resize borders of a frameless window.
 pub fn hit_test_resize_border(
@@ -370,6 +557,15 @@ fn attach_webviews_to_window<W>(
 ) where
     W: HasWindowHandle + HasDisplayHandle,
 {
+    if window.view.editor_area.webviews.is_empty()
+        && window.view.editor_area.split_webviews.is_empty()
+        && window.view.sidebar_webview_editors.is_empty()
+    {
+        if !attached.is_empty() {
+            attached.clear();
+        }
+        return;
+    }
     let mut live_ids = HashSet::new();
     for (id, wv) in &mut window.view.editor_area.webviews {
         live_ids.insert(id.clone());
@@ -423,6 +619,7 @@ struct ManagedDesktopWindow {
     shutdown_done: bool,
     occluded: bool,
     minimized: bool,
+    focused: bool,
     last_cursor: CursorIcon,
     applied_title_bar_style: TitleBarStyle,
     last_os_title: String,
@@ -431,8 +628,10 @@ struct ManagedDesktopWindow {
     hovered_drop_files: Vec<PathBuf>,
     caret_blink_on: bool,
     last_caret_blink: Instant,
-    last_presented_scene: Option<Scene>,
-    pending_scene: Option<Scene>,
+    cached_solid_cursor: (u64, bool),
+    damage: DamageTracker,
+    coalescer: InputCoalescer,
+    last_animation_frame: Option<Instant>,
 }
 
 fn sync_ime_state(win: &mut ManagedDesktopWindow) {
@@ -468,24 +667,121 @@ fn can_present_window(win: &ManagedDesktopWindow) -> bool {
         && win.bounds.is_finite_positive()
 }
 
+fn solid_cursor_for_window(win: &mut ManagedDesktopWindow) -> bool {
+    let rev = win.window.config.revision();
+    if win.cached_solid_cursor.0 != rev {
+        let solid = win
+            .window
+            .config
+            .get::<String>("editor.cursorBlinking")
+            .is_some_and(|s| s.eq_ignore_ascii_case("solid"));
+        win.cached_solid_cursor = (rev, solid);
+    }
+    win.cached_solid_cursor.1
+}
+
 fn reset_caret_blink(win: &mut ManagedDesktopWindow) {
     win.caret_blink_on = true;
     win.last_caret_blink = Instant::now();
     win.window.view.set_caret_blink_visible(true);
 }
 
-fn schedule_redraw_if_damaged(win: &mut ManagedDesktopWindow) {
-    if !can_present_window(win) {
+fn flush_coalesced_resize(win: &mut ManagedDesktopWindow) {
+    let Some((width, height)) = win.coalescer.take_resize() else {
         return;
+    };
+    win.minimized = width == 0 || height == 0;
+    if let Some(surface) = &mut win.surface {
+        surface.resize(width, height, win.scale_factor);
     }
-    let size = Size::new(win.bounds.width(), win.bounds.height());
-    let started = Instant::now();
-    let scene = win.window.build_scene(size);
-    rustcode_workbench::window::report_slow("layout", started);
-    if win.last_presented_scene.as_ref() != Some(&scene) {
-        win.pending_scene = Some(scene);
-        win.request_redraw();
+    win.bounds = safe_logical_bounds(width, height, win.scale_factor);
+    win.window
+        .sync_webview_presentation(win.bounds, can_present_window(win), false);
+    sync_native_window_state(win);
+    update_normal_window_bounds(win);
+    if can_present_window(win) {
+        win.damage.mark_damaged();
+    } else {
+        win.damage.reset_redraw_pending();
     }
+}
+
+fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
+    let tb_before = (
+        win.window.view.title_bar.hovered_menu_index,
+        win.window.view.title_bar.hovered_dropdown_index,
+        win.window.view.title_bar.open_menu_index,
+    );
+    let move_ev = InputEvent::MouseMove(MouseMoveEvent { position: pos });
+    let res = win.window.dispatch_event(&move_ev, win.bounds);
+    let tb_after = (
+        win.window.view.title_bar.hovered_menu_index,
+        win.window.view.title_bar.hovered_dropdown_index,
+        win.window.view.title_bar.open_menu_index,
+    );
+    update_window_cursor(win);
+
+    let tb_changed = tb_before != tb_after;
+    let dragging = win.window.view.active_sash.is_some()
+        || win
+            .window
+            .view
+            .explorer
+            .drag_state
+            .as_ref()
+            .is_some_and(|d| d.active)
+        || win
+            .window
+            .view
+            .editor_area
+            .active_tab_drag
+            .as_ref()
+            .is_some_and(|d| d.active)
+        || win.window.view.editor_area.active_sash_drag.is_some()
+        || win.window.view.editor_area.is_minimap_or_sash_dragging();
+    let tb_intercepted = win.window.view.layout.title_bar_visible
+        && !dragging
+        && (win.window.view.title_bar.is_dropdown_open()
+            || (win.bounds.is_finite_positive()
+                && win
+                    .window
+                    .view
+                    .compute_regions(win.bounds)
+                    .title_bar
+                    .contains(pos)));
+
+    if tb_changed || dragging || (res == EventResult::Consumed && !tb_intercepted) {
+        win.damage.mark_damaged();
+    }
+
+    win.window.has_active_background_work()
+}
+
+fn dispatch_scroll(win: &mut ManagedDesktopWindow, scroll: CoalescedScroll) -> bool {
+    let scroll_ev = InputEvent::ScrollWheel(ScrollEvent {
+        position: scroll.position,
+        delta_x: scroll.delta_x,
+        delta_y: scroll.delta_y,
+        modifiers: scroll.modifiers,
+    });
+    let res = win.window.dispatch_event(&scroll_ev, win.bounds);
+    update_window_cursor(win);
+    if res == EventResult::Consumed || win.window.has_active_animations() {
+        win.damage.mark_damaged();
+    }
+    win.window.has_active_background_work()
+}
+
+fn flush_coalesced_input(win: &mut ManagedDesktopWindow) -> bool {
+    flush_coalesced_resize(win);
+    let mut bg_active = false;
+    if let Some(pos) = win.coalescer.take_cursor_move() {
+        bg_active |= dispatch_cursor_move(win, pos);
+    }
+    if let Some(scroll) = win.coalescer.take_scroll() {
+        bg_active |= dispatch_scroll(win, scroll);
+    }
+    bg_active
 }
 
 fn update_normal_window_bounds(win: &mut ManagedDesktopWindow) {
@@ -654,7 +950,6 @@ fn recreate_window_surface(win: &mut ManagedDesktopWindow) {
             }
         }
     };
-    win.last_presented_scene = None;
 }
 
 impl ManagedDesktopWindow {
@@ -671,8 +966,8 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Runtime ticks handled during a smoke run: tells a stuck event loop from missing frames.
 static SMOKE_TICKS: AtomicU32 = AtomicU32::new(0);
 
-/// Set while a runtime tick is queued or being handled.
-static TICK_PENDING: AtomicBool = AtomicBool::new(false);
+/// Coalesces background-thread `DesktopWakeEvent::RuntimeWake` notifications.
+static RUNTIME_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 /// Longest tick of a smoke run, for its timeout report.
 static SMOKE_SLOWEST_TICK_MS: AtomicU32 = AtomicU32::new(0);
 
@@ -761,7 +1056,7 @@ fn after_user_action(win: &mut ManagedDesktopWindow) {
         .sync_webview_presentation(win.bounds, can_present_window(win), false);
     sync_native_window_state(win);
     sync_ime_state(win);
-    schedule_redraw_if_damaged(win);
+    win.damage.mark_damaged();
 }
 
 /// Open a dropped file or add a dropped folder. Returns `true` when workspace roots changed.
@@ -873,23 +1168,19 @@ fn run_driver_step(
         }
         DriverStep::Move { x, y } => {
             win.cursor_pos = Point::new(*x, *y);
-            let event = InputEvent::MouseMove(MouseMoveEvent {
-                position: win.cursor_pos,
-            });
-            win.window.dispatch_event(&event, win.bounds);
-            update_window_cursor(win);
-            schedule_redraw_if_damaged(win);
+            let _ = dispatch_cursor_move(win, win.cursor_pos);
             done
         }
         DriverStep::Scroll { x, y, dy } => {
-            let event = InputEvent::ScrollWheel(ScrollEvent {
-                position: Point::new(*x, *y),
-                delta_x: 0.0,
-                delta_y: *dy,
-                modifiers: Modifiers::none(),
-            });
-            win.window.dispatch_event(&event, win.bounds);
-            schedule_redraw_if_damaged(win);
+            let _ = dispatch_scroll(
+                win,
+                CoalescedScroll {
+                    position: Point::new(*x, *y),
+                    delta_x: 0.0,
+                    delta_y: *dy,
+                    modifiers: Modifiers::none(),
+                },
+            );
             done
         }
         DriverStep::Command(command) => {
@@ -1004,7 +1295,10 @@ struct DesktopApp {
     window_manager: WindowManager,
     ipc_server: Option<SingleInstanceIpcServer>,
     proxy: EventLoopProxy<DesktopWakeEvent>,
-    ticker_started: bool,
+    wake_installed: bool,
+    runtime_tick_requested: bool,
+    schedule_dirty: bool,
+    next_runtime_tick: Option<Instant>,
     runtime_shutdown_done: bool,
     smoke: Option<SmokeCapture>,
     smoke_result: Option<Result<(), String>>,
@@ -1038,7 +1332,10 @@ impl DesktopApp {
             window_manager: WindowManager::new(),
             ipc_server,
             proxy,
-            ticker_started: false,
+            wake_installed: false,
+            runtime_tick_requested: true,
+            schedule_dirty: false,
+            next_runtime_tick: None,
             runtime_shutdown_done: false,
             smoke: None,
             smoke_result: None,
@@ -1199,7 +1496,6 @@ impl DesktopApp {
         let mut attached_webviews = HashSet::new();
         attach_webviews_to_window(&mut wb_window, &created, &mut attached_webviews);
         wb_window.sync_webview_presentation(bounds, true, true);
-        created.request_redraw();
 
         let roots = wb_window
             .view
@@ -1226,6 +1522,9 @@ impl DesktopApp {
                     None
                 }
             });
+        let initial_focused = created.has_focus();
+        let mut initial_damage = DamageTracker::new();
+        initial_damage.mark_damaged();
         let mut managed = ManagedDesktopWindow {
             logical_id,
             window: wb_window,
@@ -1246,6 +1545,7 @@ impl DesktopApp {
             shutdown_done: false,
             occluded: false,
             minimized: phys.width == 0 || phys.height == 0,
+            focused: initial_focused,
             last_cursor: CursorIcon::Default,
             applied_title_bar_style: title_bar_style,
             last_os_title: synced_title,
@@ -1254,11 +1554,14 @@ impl DesktopApp {
             hovered_drop_files: Vec::new(),
             caret_blink_on: true,
             last_caret_blink: Instant::now(),
-            last_presented_scene: None,
-            pending_scene: None,
+            cached_solid_cursor: (u64::MAX, false),
+            damage: initial_damage,
+            coalescer: InputCoalescer::default(),
+            last_animation_frame: None,
         };
         sync_ime_state(&mut managed);
         self.windows.insert(winit_id, managed);
+        self.schedule_dirty = true;
         Ok(winit_id)
     }
 
@@ -1500,7 +1803,8 @@ impl DesktopApp {
                             self.window_manager.set_focused(window_id);
                             win.os_window.focus_window();
                             sync_native_window_state(win);
-                            schedule_redraw_if_damaged(win);
+                            win.damage.mark_damaged();
+                            self.schedule_dirty = true;
                             continue;
                         }
                     }
@@ -1584,6 +1888,7 @@ impl DesktopApp {
             self.window_manager
                 .update_workspace_roots(win.logical_id, roots);
             after_user_action(win);
+            self.schedule_dirty = true;
         }
     }
 
@@ -1610,10 +1915,90 @@ impl DesktopApp {
         self.perform_global_shutdown();
         event_loop.exit();
     }
+
+    fn has_immediate_runtime_request(&self) -> bool {
+        self.windows.values().any(|win| {
+            win.window.pending_debug_start
+                || win.window.pending_ext_host_restart_request
+                || !win.window.pending_update_requests.is_empty()
+                || !win.window.pending_migration_requests.is_empty()
+                || !win.window.command_sink.pending_commands.lock().is_empty()
+        })
+    }
+
+    /// Execute one runtime tick across all windows, syncing native/IME/webview state and marking
+    /// damage ONLY when runtime state actually changed (or during smoke runs), then recompute the
+    /// next wake deadline (`None` when completely idle -> `ControlFlow::Wait`).
+    fn run_runtime_tick(&mut self, event_loop: &ActiveEventLoop) {
+        let tick_started = Instant::now();
+        self.runtime_tick_requested = false;
+        RUNTIME_WAKE_PENDING.store(false, Ordering::Release);
+
+        let is_smoke = self.smoke.is_some();
+        for win in self.windows.values_mut() {
+            let changed = self.runtime_loop.tick_reporting_change(&mut win.window);
+            if is_smoke {
+                SMOKE_TICKS.fetch_add(1, Ordering::Relaxed);
+                win.damage.mark_damaged();
+            }
+            if changed || is_smoke {
+                attach_webviews_to_window(
+                    &mut win.window,
+                    &win.os_window,
+                    &mut win.attached_webviews,
+                );
+                win.minimized = win.os_window.is_minimized().unwrap_or(false)
+                    || !win.bounds.is_finite_positive();
+                win.window.sync_webview_presentation(
+                    win.bounds,
+                    can_present_window(win),
+                    false,
+                );
+                sync_native_window_state(win);
+                sync_ime_state(win);
+                win.damage.mark_damaged();
+            }
+        }
+        self.process_ipc_requests(event_loop);
+        self.drain_window_spawn_or_close(event_loop);
+        self.drive_test(event_loop);
+
+        let now = Instant::now();
+        let mut next_tick: Option<Instant> = None;
+        if self.smoke.is_some()
+            || self.driver.as_ref().is_some_and(|d| d.idle.is_none())
+        {
+            next_tick = Some(now + RUNTIME_COALESCE_DELAY);
+        }
+        for win in self.windows.values() {
+            if let Some(due) = self.runtime_loop.next_wake_deadline(&win.window, now) {
+                next_tick = Some(match next_tick {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
+            }
+        }
+        self.next_runtime_tick = next_tick;
+
+        if self.smoke.is_some() {
+            let ms = u32::try_from(tick_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            SMOKE_SLOWEST_TICK_MS.fetch_max(ms, Ordering::Relaxed);
+        }
+    }
 }
 
 impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.wake_installed {
+            self.wake_installed = true;
+            let proxy = self.proxy.clone();
+            self.runtime_loop.set_wake_callback(Arc::new(move || {
+                if !RUNTIME_WAKE_PENDING.swap(true, Ordering::AcqRel) {
+                    let _ = proxy.send_event(DesktopWakeEvent::RuntimeWake);
+                }
+            }));
+        }
+
         if let Some(mut initial) = self.initial_window.take() {
             // Automated runs open exactly what they asked for.
             if self.smoke.is_none() && self.driver.is_none() {
@@ -1634,90 +2019,17 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             if self.smoke.is_none() && self.driver.is_none() {
                 self.reopen_backed_up_windows(event_loop, restored);
             }
+            self.runtime_tick_requested = true;
         }
 
         #[cfg(target_os = "macos")]
         self.install_native_menu();
-
-        if !self.ticker_started {
-            self.ticker_started = true;
-            let proxy = self.proxy.clone();
-            self.runtime_loop.tokio_handle().spawn(async move {
-                let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
-                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                loop {
-                    interval.tick().await;
-                    // One tick at a time: ticks slower than the interval would otherwise
-                    // keep the event queue busy, and Windows only delivers paint messages
-                    // to an empty queue.
-                    if TICK_PENDING.swap(true, Ordering::AcqRel) {
-                        continue;
-                    }
-                    if proxy.send_event(DesktopWakeEvent::RuntimeTick).is_err() {
-                        break;
-                    }
-                }
-            });
-        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopWakeEvent) {
         match event {
-            DesktopWakeEvent::RuntimeTick => {
-                let tick_started = Instant::now();
-                for win in self.windows.values_mut() {
-                    self.runtime_loop.tick(&mut win.window);
-                    // A smoke run asks for frames from the tick as well as from painting.
-                    if self.smoke.is_some() {
-                        SMOKE_TICKS.fetch_add(1, Ordering::Relaxed);
-                        win.request_redraw();
-                    }
-                    attach_webviews_to_window(
-                        &mut win.window,
-                        &win.os_window,
-                        &mut win.attached_webviews,
-                    );
-                    win.minimized = win.os_window.is_minimized().unwrap_or(false)
-                        || !win.bounds.is_finite_positive();
-                    win.window.sync_webview_presentation(
-                        win.bounds,
-                        can_present_window(win),
-                        false,
-                    );
-                    sync_native_window_state(win);
-                    sync_ime_state(win);
-
-                    let solid_cursor = win
-                        .window
-                        .config
-                        .get::<String>("editor.cursorBlinking")
-                        .is_some_and(|s| s.eq_ignore_ascii_case("solid"));
-                    if solid_cursor {
-                        if !win.caret_blink_on {
-                            win.caret_blink_on = true;
-                            win.window.view.set_caret_blink_visible(true);
-                        }
-                    } else if can_present_window(win) && win.window.view.has_blinking_caret() {
-                        if win.last_caret_blink.elapsed() >= CARET_BLINK_INTERVAL {
-                            win.last_caret_blink = Instant::now();
-                            win.caret_blink_on = !win.caret_blink_on;
-                            win.window.view.set_caret_blink_visible(win.caret_blink_on);
-                        }
-                    } else if !win.caret_blink_on {
-                        win.caret_blink_on = true;
-                        win.window.view.set_caret_blink_visible(true);
-                    }
-
-                    schedule_redraw_if_damaged(win);
-                }
-                self.process_ipc_requests(event_loop);
-                self.drain_window_spawn_or_close(event_loop);
-                self.drive_test(event_loop);
-                if self.smoke.is_some() {
-                    let ms = u32::try_from(tick_started.elapsed().as_millis()).unwrap_or(u32::MAX);
-                    SMOKE_SLOWEST_TICK_MS.fetch_max(ms, Ordering::Relaxed);
-                }
-                TICK_PENDING.store(false, Ordering::Release);
+            DesktopWakeEvent::RuntimeWake => {
+                self.runtime_tick_requested = true;
             }
             DesktopWakeEvent::MenuCommand(command) => {
                 if command == crate::native_menu::QUIT_COMMAND {
@@ -1731,13 +2043,16 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     .or_else(|| self.windows.iter().next())
                     .map(|(id, _)| *id);
                 if let Some(win) = target.and_then(|id| self.windows.get_mut(&id)) {
+                    let _ = flush_coalesced_input(win);
                     win.window.run_menu_command(&command);
                     after_user_action(win);
+                    self.schedule_dirty = true;
                 }
             }
             DesktopWakeEvent::IpcOpenRequest => {
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
+                self.schedule_dirty = true;
             }
             DesktopWakeEvent::AccessKit(ak_event) => {
                 if let Some(win) = self.windows.get_mut(&ak_event.window_id) {
@@ -1758,7 +2073,8 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                                 if win.window.dispatch_accessibility_action(action) {
                                     sync_ime_state(win);
                                     sync_native_window_state(win);
-                                    schedule_redraw_if_damaged(win);
+                                    win.damage.mark_damaged();
+                                    self.schedule_dirty = true;
                                 }
                             }
                         }
@@ -1790,22 +2106,20 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         let mut focus_gained = false;
         let mut smoke_finished = false;
         let mut workspace_roots_changed = false;
+        let mut mark_schedule_dirty = false;
 
         match event {
             WindowEvent::Resized(new_size) => {
                 win.minimized = new_size.width == 0 || new_size.height == 0;
-                if let Some(surface) = &mut win.surface {
-                    surface.resize(new_size.width, new_size.height, win.scale_factor);
-                }
                 win.bounds =
                     safe_logical_bounds(new_size.width, new_size.height, win.scale_factor);
-                win.window
-                    .sync_webview_presentation(win.bounds, can_present_window(win), false);
-                sync_native_window_state(win);
-                update_normal_window_bounds(win);
-                win.pending_scene = None;
-                if can_present_window(win) {
-                    win.request_redraw();
+                win.coalescer.push_resize(new_size.width, new_size.height);
+                if win.minimized {
+                    win.damage.reset_redraw_pending();
+                    win.window
+                        .sync_webview_presentation(win.bounds, false, false);
+                } else {
+                    win.damage.mark_damaged();
                 }
             }
             WindowEvent::Moved(_) => {
@@ -1813,6 +2127,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 win.scale_factor = sanitize_scale_factor(scale_factor as f32);
+                let _ = win.coalescer.take_resize();
                 let phys = win.os_window.inner_size();
                 win.minimized = phys.width == 0 || phys.height == 0;
                 if let Some(surface) = &mut win.surface {
@@ -1823,23 +2138,26 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     .sync_webview_presentation(win.bounds, can_present_window(win), true);
                 sync_native_window_state(win);
                 update_normal_window_bounds(win);
-                win.pending_scene = None;
                 if can_present_window(win) {
-                    win.request_redraw();
+                    win.damage.mark_damaged();
+                } else {
+                    win.damage.reset_redraw_pending();
                 }
             }
             WindowEvent::Occluded(occluded) => {
                 win.occluded = occluded;
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
-                if can_present_window(win) {
-                    win.request_redraw();
+                if occluded {
+                    win.damage.reset_redraw_pending();
+                } else {
+                    win.damage.mark_damaged();
                 }
             }
             WindowEvent::ThemeChanged(theme) => {
                 let is_dark = matches!(theme, Theme::Dark);
                 if win.window.apply_os_theme_changed(is_dark) {
-                    schedule_redraw_if_damaged(win);
+                    win.damage.mark_damaged();
                 }
             }
             WindowEvent::HoveredFile(path) => {
@@ -1847,22 +2165,25 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.hovered_drop_files.push(path);
                 }
                 win.window.view.os_drop_overlay = Some(win.hovered_drop_files.len());
-                schedule_redraw_if_damaged(win);
+                win.damage.mark_damaged();
             }
             WindowEvent::HoveredFileCancelled => {
                 win.hovered_drop_files.clear();
                 win.window.view.os_drop_overlay = None;
-                schedule_redraw_if_damaged(win);
+                win.damage.mark_damaged();
             }
             WindowEvent::DroppedFile(path) => {
+                let _ = flush_coalesced_input(win);
                 win.hovered_drop_files.clear();
                 win.window.view.os_drop_overlay = None;
                 workspace_roots_changed = apply_dropped_path(win, &path);
+                mark_schedule_dirty = true;
             }
             WindowEvent::ModifiersChanged(mods) => {
                 win.modifiers = translate_winit_modifiers(mods.state());
             }
             WindowEvent::KeyboardInput { event, .. } => {
+                let _ = flush_coalesced_input(win);
                 if let Some(input_ev) = translate_winit_key_event(
                     &event.logical_key,
                     Some(event.physical_key),
@@ -1871,40 +2192,36 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.modifiers,
                 ) {
                     deliver_input(win, &input_ev);
+                    mark_schedule_dirty = true;
                 }
             }
             WindowEvent::Ime(ime) => {
+                let _ = flush_coalesced_input(win);
                 if let Some(input_ev) = translate_winit_ime(&ime) {
                     reset_caret_blink(win);
                     win.window.dispatch_event(&input_ev, win.bounds);
                     sync_native_window_state(win);
                     sync_ime_state(win);
-                    schedule_redraw_if_damaged(win);
+                    win.damage.mark_damaged();
+                    mark_schedule_dirty = true;
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let scale = win.scale_factor as f64;
-                win.cursor_pos = Point::new(
+                let logical = Point::new(
                     (position.x / scale) as f32,
                     (position.y / scale) as f32,
                 );
-                let move_ev = InputEvent::MouseMove(MouseMoveEvent {
-                    position: win.cursor_pos,
-                });
-                win.window.dispatch_event(&move_ev, win.bounds);
-                update_window_cursor(win);
-                // The drag label moves with every event. Building the scene here would keep
-                // the queue busy and starve painting, so leave it to the paint itself.
-                if win.window.view.explorer.drag_state.as_ref().is_some_and(|d| d.active) {
-                    win.pending_scene = None;
-                    if can_present_window(win) {
-                        win.request_redraw();
-                    }
-                } else {
-                    schedule_redraw_if_damaged(win);
-                }
+                win.cursor_pos = logical;
+                win.coalescer.push_cursor_move(logical);
             }
             WindowEvent::CursorLeft { .. } => {
+                if flush_coalesced_input(win) {
+                    mark_schedule_dirty = true;
+                }
+                if win.window.view.title_bar.hovered_menu_index.take().is_some() {
+                    win.damage.mark_damaged();
+                }
                 if win.last_cursor != CursorIcon::Default {
                     win.last_cursor = CursorIcon::Default;
                     win.os_window.set_cursor(CursorIcon::Default);
@@ -1915,6 +2232,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 button: button @ (WinitMouseButton::Back | WinitMouseButton::Forward),
                 ..
             } => {
+                let _ = flush_coalesced_input(win);
                 let command = if button == WinitMouseButton::Back {
                     "workbench.action.navigateBack"
                 } else {
@@ -1922,9 +2240,11 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 };
                 win.window.handle_builtin_command_effects(command);
                 sync_native_window_state(win);
-                schedule_redraw_if_damaged(win);
+                win.damage.mark_damaged();
+                mark_schedule_dirty = true;
             }
             WindowEvent::MouseInput { state, button, .. } => {
+                let _ = flush_coalesced_input(win);
                 if let Some(btn) = translate_winit_mouse_button(button) {
                     let started_border_resize = state == ElementState::Pressed
                         && btn == MouseButton::Left
@@ -1970,39 +2290,66 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         sync_native_window_state(win);
                         sync_ime_state(win);
                         update_window_cursor(win);
-                        schedule_redraw_if_damaged(win);
+                        win.damage.mark_damaged();
+                        mark_schedule_dirty = true;
                     }
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
                 let line_h = win.window.font_metrics.line_height;
-                let scroll_ev = translate_winit_mouse_wheel(
+                if let InputEvent::ScrollWheel(scroll) = translate_winit_mouse_wheel(
                     delta,
                     win.cursor_pos,
                     win.modifiers,
                     line_h,
                     win.scale_factor,
-                );
-                win.window.dispatch_event(&scroll_ev, win.bounds);
-                update_window_cursor(win);
-                schedule_redraw_if_damaged(win);
+                ) {
+                    if let Some(prev) = win.coalescer.push_scroll(
+                        scroll.position,
+                        scroll.delta_x,
+                        scroll.delta_y,
+                        scroll.modifiers,
+                    ) {
+                        if dispatch_scroll(win, prev) {
+                            mark_schedule_dirty = true;
+                        }
+                    }
+                }
             }
             WindowEvent::Focused(true) => {
+                let _ = flush_coalesced_input(win);
+                win.focused = true;
                 focus_gained = true;
                 win.window.view.title_bar.inactive = false;
                 reset_caret_blink(win);
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
                 sync_ime_state(win);
-                schedule_redraw_if_damaged(win);
+                win.damage.mark_damaged();
             }
             WindowEvent::Focused(false) => {
+                let _ = flush_coalesced_input(win);
+                win.focused = false;
                 win.window.view.title_bar.inactive = true;
+                if !win.caret_blink_on {
+                    win.caret_blink_on = true;
+                    win.window.view.set_caret_blink_visible(true);
+                }
                 self.runtime_loop.on_window_blur(&mut win.window);
-                schedule_redraw_if_damaged(win);
+                win.damage.mark_damaged();
+                mark_schedule_dirty = true;
             }
             WindowEvent::RedrawRequested => {
                 let frame_start = Instant::now();
+                win.damage.begin_paint();
+                if flush_coalesced_input(win) {
+                    mark_schedule_dirty = true;
+                }
+                // `flush_coalesced_input` may mark damage for newly flushed resize/scroll/move
+                // that we are about to paint in this exact frame; clear it so paint never
+                // unconditionally re-dirties itself.
+                win.damage.begin_paint();
+
                 attach_webviews_to_window(
                     &mut win.window,
                     &win.os_window,
@@ -2012,6 +2359,19 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
 
                 if can_present_window(win) {
+                    // Advance frame-rate-independent animations BEFORE building the scene so
+                    // smooth scrolling has zero extra frame lag and cleanly stops when settled.
+                    if win.window.has_active_animations() {
+                        let now = Instant::now();
+                        let dt = win.last_animation_frame.map_or(1.0 / 60.0, |prev| {
+                            now.saturating_duration_since(prev).as_secs_f32()
+                        });
+                        win.last_animation_frame = Some(now);
+                        let _ = win.window.advance_animations_dt(dt);
+                    } else {
+                        win.last_animation_frame = None;
+                    }
+
                     if win.surface.is_none()
                         || win
                             .surface
@@ -2023,13 +2383,12 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     if let Some(surface) = &mut win.surface {
                         let sz = surface.size();
                         if sz.width > 0.0 && sz.height > 0.0 {
-                            let scene = win
-                                .pending_scene
-                                .take()
-                                .unwrap_or_else(|| win.window.build_scene(sz));
-                            let started = Instant::now();
+                            let layout_started = Instant::now();
+                            let scene = win.window.build_scene(sz);
+                            rustcode_workbench::window::report_slow("layout", layout_started);
+                            let draw_started = Instant::now();
                             surface.render_scene(&scene);
-                            rustcode_workbench::window::report_slow("drawing", started);
+                            rustcode_workbench::window::report_slow("drawing", draw_started);
                             if surface.take_needs_recreate() {
                                 recreate_window_surface(win);
                                 if let Some(recovered) = &mut win.surface {
@@ -2037,20 +2396,23 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                                     if r_sz.width > 0.0 && r_sz.height > 0.0 {
                                         let retry_scene = win.window.build_scene(r_sz);
                                         recovered.render_scene(&retry_scene);
-                                        win.last_presented_scene = Some(retry_scene);
                                     }
                                 }
-                            } else {
-                                win.last_presented_scene = Some(scene);
                             }
                         }
                     }
                 }
-                // Smooth scrolling: keep drawing until the view settles.
-                if can_present_window(win) && win.window.advance_animations() {
-                    win.pending_scene = None;
-                    win.request_redraw();
+
+                // Request next VSync frame ONLY while an animation is still moving.
+                if can_present_window(win)
+                    && win.surface.is_some()
+                    && win.window.has_active_animations()
+                {
+                    win.damage.mark_damaged();
+                } else {
+                    win.last_animation_frame = None;
                 }
+
                 if let Some(driver) = &mut self.driver {
                     driver.report.redraws += 1;
                     driver.max_frame = driver.max_frame.max(frame_start.elapsed());
@@ -2064,11 +2426,15 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         self.smoke_result = Some(result);
                         smoke_finished = true;
                     } else {
-                        win.request_redraw();
+                        win.damage.mark_damaged();
                     }
                 }
             }
             _ => {}
+        }
+
+        if mark_schedule_dirty {
+            self.schedule_dirty = true;
         }
 
         if workspace_roots_changed {
@@ -2098,6 +2464,106 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             self.window_manager.set_focused(logical_id);
         }
         self.drain_window_spawn_or_close(event_loop);
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.windows.is_empty() {
+            event_loop.set_control_flow(ControlFlow::Wait);
+            return;
+        }
+
+        // 1. Flush high-frequency coalesced input (resize / cursor move / scroll) once per frame.
+        for win in self.windows.values_mut() {
+            if flush_coalesced_input(win) {
+                self.schedule_dirty = true;
+            }
+        }
+
+        let now = Instant::now();
+
+        // 2. Coalesce user-triggered runtime housekeeping into a single near-term tick (or run
+        // immediately for explicit commands like debug start / ext-host restart / updates).
+        if self.schedule_dirty {
+            self.schedule_dirty = false;
+            if self.has_immediate_runtime_request() {
+                self.runtime_tick_requested = true;
+            } else {
+                let due = now + RUNTIME_COALESCE_DELAY;
+                self.next_runtime_tick = Some(match self.next_runtime_tick {
+                    Some(cur) => cur.min(due),
+                    None => due,
+                });
+            }
+        }
+
+        // 3. Run runtime tick ONLY when woken by background work, driver deadline, or a due timer.
+        let driver_idle_due = self
+            .driver
+            .as_ref()
+            .and_then(|d| d.idle)
+            .is_some_and(|(deadline, _, _)| now >= deadline);
+        let timer_due = self.next_runtime_tick.is_some_and(|due| now >= due);
+        if self.runtime_tick_requested || timer_due || driver_idle_due {
+            self.run_runtime_tick(event_loop);
+            if self.windows.is_empty() {
+                return;
+            }
+        }
+
+        // 4. Advance caret blink ONLY for focused, presentable, editable, non-solid windows.
+        let now = Instant::now();
+        let mut earliest_caret_blink: Option<Instant> = None;
+        for win in self.windows.values_mut() {
+            let solid_cursor = solid_cursor_for_window(win);
+            let can_present = can_present_window(win);
+            let has_caret = win.window.view.has_blinking_caret();
+            if should_blink_caret(win.focused, can_present, has_caret, solid_cursor) {
+                if now.saturating_duration_since(win.last_caret_blink) >= CARET_BLINK_INTERVAL {
+                    win.last_caret_blink = now;
+                    win.caret_blink_on = !win.caret_blink_on;
+                    win.window.view.set_caret_blink_visible(win.caret_blink_on);
+                    win.damage.mark_damaged();
+                }
+                if let Some(due) = next_caret_blink_deadline(
+                    win.focused,
+                    can_present,
+                    has_caret,
+                    solid_cursor,
+                    win.last_caret_blink,
+                ) {
+                    earliest_caret_blink = Some(match earliest_caret_blink {
+                        Some(cur) => cur.min(due),
+                        None => due,
+                    });
+                }
+            } else if !win.caret_blink_on {
+                win.caret_blink_on = true;
+                win.window.view.set_caret_blink_visible(true);
+                if can_present {
+                    win.damage.mark_damaged();
+                }
+            }
+        }
+
+        // 5. Issue at most one OS redraw request per damaged, presentable window.
+        let mut any_redraw_pending = false;
+        for win in self.windows.values_mut() {
+            let can_present = can_present_window(win);
+            if win.damage.take_redraw_request(can_present) {
+                win.request_redraw();
+            }
+            any_redraw_pending |= win.damage.is_redraw_requested();
+        }
+
+        // 6. Sleep cleanly until the next genuine event or timer (NEVER ControlFlow::Poll).
+        let driver_deadline = self.driver.as_ref().and_then(|d| d.idle).map(|(t, _, _)| t);
+        let control_flow = compute_idle_control_flow(
+            any_redraw_pending,
+            earliest_caret_blink,
+            self.next_runtime_tick,
+            driver_deadline,
+        );
+        event_loop.set_control_flow(control_flow);
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -2434,5 +2900,141 @@ mod tests {
         assert_eq!(cursor_shape_to_winit(CursorShape::ColResize), CursorIcon::ColResize);
         assert_eq!(cursor_shape_to_winit(CursorShape::RowResize), CursorIcon::RowResize);
         assert_eq!(cursor_shape_to_winit(CursorShape::Grab), CursorIcon::Grab);
+    }
+
+    #[test]
+    fn test_idle_control_flow_waits_without_polling() {
+        let now = Instant::now();
+        // Completely idle -> indefinite Wait (never Poll)
+        assert_eq!(
+            compute_idle_control_flow(false, None, None, None),
+            ControlFlow::Wait
+        );
+        // Redraw pending with no timer -> Wait (OS paint wakes immediately)
+        assert_eq!(
+            compute_idle_control_flow(true, None, None, None),
+            ControlFlow::Wait
+        );
+
+        // Multiple deadlines -> WaitUntil with the earliest deadline
+        let t_blink = now + Duration::from_millis(530);
+        let t_runtime = now + Duration::from_millis(120);
+        let t_driver = now + Duration::from_secs(2);
+        assert_eq!(
+            compute_idle_control_flow(false, Some(t_blink), Some(t_runtime), Some(t_driver)),
+            ControlFlow::WaitUntil(t_runtime)
+        );
+        assert_eq!(
+            compute_idle_control_flow(false, Some(t_blink), None, Some(t_driver)),
+            ControlFlow::WaitUntil(t_blink)
+        );
+        assert_ne!(
+            compute_idle_control_flow(true, Some(t_blink), Some(t_runtime), None),
+            ControlFlow::Poll
+        );
+    }
+
+    #[test]
+    fn test_damage_tracker_gates_spurious_redraws() {
+        let mut tracker = DamageTracker::new();
+        // Clean window never requests a redraw
+        assert!(!tracker.is_damaged());
+        assert!(!tracker.take_redraw_request(true));
+        assert!(!tracker.is_redraw_requested());
+
+        // Multiple mark_damaged calls coalesce into at most one redraw request in flight
+        tracker.mark_damaged();
+        tracker.mark_damaged();
+        assert!(tracker.take_redraw_request(true));
+        assert!(tracker.is_redraw_requested());
+        assert!(!tracker.take_redraw_request(true));
+
+        // begin_paint clears both flags and does NOT unconditionally re-dirty
+        tracker.begin_paint();
+        assert!(!tracker.is_damaged());
+        assert!(!tracker.is_redraw_requested());
+        assert!(!tracker.take_redraw_request(true));
+
+        // Minimized/occluded window never requests a redraw, retains damage until visible
+        tracker.mark_damaged();
+        assert!(!tracker.take_redraw_request(false));
+        assert!(tracker.is_damaged());
+        assert!(!tracker.is_redraw_requested());
+        assert!(tracker.take_redraw_request(true));
+    }
+
+    #[test]
+    fn test_caret_blink_only_when_focused_presentable_editable() {
+        let now = Instant::now();
+        // Focused + visible + editable + blinking -> schedules exact 530ms deadline
+        assert!(should_blink_caret(true, true, true, false));
+        assert_eq!(
+            next_caret_blink_deadline(true, true, true, false, now),
+            Some(now + CARET_BLINK_INTERVAL)
+        );
+
+        // Unfocused window -> zero wakeups
+        assert!(!should_blink_caret(false, true, true, false));
+        assert_eq!(next_caret_blink_deadline(false, true, true, false, now), None);
+
+        // Minimized or occluded -> zero wakeups
+        assert!(!should_blink_caret(true, false, true, false));
+        assert_eq!(next_caret_blink_deadline(true, false, true, false, now), None);
+
+        // Non-editable view (Welcome/Explorer/Settings) -> zero wakeups
+        assert!(!should_blink_caret(true, true, false, false));
+        assert_eq!(next_caret_blink_deadline(true, true, false, false, now), None);
+
+        // Solid cursor setting -> zero wakeups
+        assert!(!should_blink_caret(true, true, true, true));
+        assert_eq!(next_caret_blink_deadline(true, true, true, true, now), None);
+    }
+
+    #[test]
+    fn test_input_coalescer_collapses_cursor_scroll_and_resize() {
+        let mut coalescer = InputCoalescer::default();
+        assert!(coalescer.is_empty());
+
+        // Rapid cursor moves collapse to latest position
+        coalescer.push_cursor_move(Point::new(10.0, 20.0));
+        coalescer.push_cursor_move(Point::new(30.0, 40.0));
+        coalescer.push_cursor_move(Point::new(55.0, 65.0));
+        assert_eq!(coalescer.take_cursor_move(), Some(Point::new(55.0, 65.0)));
+        assert_eq!(coalescer.take_cursor_move(), None);
+
+        // Rapid resizes collapse to latest physical dimensions
+        coalescer.push_resize(1000, 700);
+        coalescer.push_resize(1280, 800);
+        assert_eq!(coalescer.take_resize(), Some((1280, 800)));
+        assert_eq!(coalescer.take_resize(), None);
+
+        // Same-modifier scroll burst accumulates deltas
+        let no_mods = Modifiers::none();
+        assert_eq!(
+            coalescer.push_scroll(Point::new(100.0, 100.0), 0.0, -30.0, no_mods),
+            None
+        );
+        assert_eq!(
+            coalescer.push_scroll(Point::new(105.0, 110.0), 5.0, -45.0, no_mods),
+            None
+        );
+
+        // Modifier change flushes previous scroll immediately so ordering is preserved
+        let ctrl_mods = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let flushed = coalescer
+            .push_scroll(Point::new(105.0, 110.0), 0.0, 60.0, ctrl_mods)
+            .expect("modifier change must flush prior coalesced scroll");
+        assert_eq!(flushed.position, Point::new(105.0, 110.0));
+        assert!((flushed.delta_x - 5.0).abs() < 1e-4);
+        assert!((flushed.delta_y - (-75.0)).abs() < 1e-4);
+        assert_eq!(flushed.modifiers, no_mods);
+
+        let remaining = coalescer.take_scroll().expect("new scroll must remain queued");
+        assert!((remaining.delta_y - 60.0).abs() < 1e-4);
+        assert_eq!(remaining.modifiers, ctrl_mods);
+        assert!(coalescer.is_empty());
     }
 }

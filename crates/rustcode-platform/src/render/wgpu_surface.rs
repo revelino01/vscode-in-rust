@@ -1127,7 +1127,8 @@ mod desktop_impl {
         }
     }
 
-    /// Request an adapter, retrying with the software fallback (WARP / llvmpipe).
+    /// Choose the best compatible GPU adapter, strongly preferring hardware GPUs over
+    /// software fallback adapters (WARP / llvmpipe) unless `force_software` is requested.
     fn request_adapter_with_fallback(
         instance: &wgpu::Instance,
         power_preference: wgpu::PowerPreference,
@@ -1136,12 +1137,47 @@ mod desktop_impl {
         request_adapter_with_options(instance, power_preference, compatible_surface, false)
     }
 
+    fn adapter_rank(info: &wgpu::AdapterInfo, power_preference: wgpu::PowerPreference) -> i32 {
+        let device_score = match info.device_type {
+            wgpu::DeviceType::IntegratedGpu => match power_preference {
+                wgpu::PowerPreference::HighPerformance => 300,
+                _ => 400,
+            },
+            wgpu::DeviceType::DiscreteGpu => match power_preference {
+                wgpu::PowerPreference::LowPower => 300,
+                wgpu::PowerPreference::HighPerformance => 400,
+                wgpu::PowerPreference::None => 380,
+            },
+            wgpu::DeviceType::VirtualGpu => 200,
+            wgpu::DeviceType::Other => 100,
+            wgpu::DeviceType::Cpu => 10,
+        };
+        let backend_bonus = match info.backend {
+            wgpu::Backend::Dx12 | wgpu::Backend::Metal | wgpu::Backend::Vulkan => 20,
+            _ => 0,
+        };
+        device_score + backend_bonus
+    }
+
     fn request_adapter_with_options(
         instance: &wgpu::Instance,
         power_preference: wgpu::PowerPreference,
         compatible_surface: Option<&wgpu::Surface<'_>>,
         force_software: bool,
     ) -> Result<wgpu::Adapter, String> {
+        if !force_software {
+            let best_hw = instance
+                .enumerate_adapters(wgpu::Backends::PRIMARY)
+                .into_iter()
+                .filter(|adapter| {
+                    compatible_surface.is_none_or(|surf| adapter.is_surface_supported(surf))
+                })
+                .filter(|adapter| adapter.get_info().device_type != wgpu::DeviceType::Cpu)
+                .max_by_key(|adapter| adapter_rank(&adapter.get_info(), power_preference));
+            if let Some(adapter) = best_hw {
+                return Ok(adapter);
+            }
+        }
         let mut options = wgpu::RequestAdapterOptions {
             power_preference,
             compatible_surface,
@@ -1155,6 +1191,306 @@ mod desktop_impl {
             return block_on(instance.request_adapter(&options)).map_err(|e| e.to_string());
         }
         Err("Failed to request fallback software wgpu adapter".to_string())
+    }
+
+    /// Borrowed view over a text shaping / measurement cache key for zero-allocation lookups.
+    trait TextShapeKeyRef {
+        #[allow(clippy::type_complexity)]
+        fn key_parts(
+            &self,
+        ) -> (
+            &str,
+            &str,
+            u32,
+            u16,
+            u32,
+            &FontLigatures,
+            bool,
+            bool,
+            u16,
+        );
+    }
+
+    impl PartialEq for dyn TextShapeKeyRef + '_ {
+        fn eq(&self, other: &Self) -> bool {
+            self.key_parts() == other.key_parts()
+        }
+    }
+
+    impl Eq for dyn TextShapeKeyRef + '_ {}
+
+    impl std::hash::Hash for dyn TextShapeKeyRef + '_ {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.key_parts().hash(state);
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct TextShapeKey {
+        text: String,
+        font_family: String,
+        font_size_bits: u32,
+        font_weight: u16,
+        letter_spacing_bits: u32,
+        ligatures: FontLigatures,
+        bold: bool,
+        italic: bool,
+        tab_size: u16,
+    }
+
+    impl TextShapeKeyRef for TextShapeKey {
+        fn key_parts(
+            &self,
+        ) -> (
+            &str,
+            &str,
+            u32,
+            u16,
+            u32,
+            &FontLigatures,
+            bool,
+            bool,
+            u16,
+        ) {
+            (
+                &self.text,
+                &self.font_family,
+                self.font_size_bits,
+                self.font_weight,
+                self.letter_spacing_bits,
+                &self.ligatures,
+                self.bold,
+                self.italic,
+                self.tab_size,
+            )
+        }
+    }
+
+    impl PartialEq for TextShapeKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.key_parts() == other.key_parts()
+        }
+    }
+
+    impl Eq for TextShapeKey {}
+
+    impl std::hash::Hash for TextShapeKey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.key_parts().hash(state);
+        }
+    }
+
+    impl<'a> std::borrow::Borrow<dyn TextShapeKeyRef + 'a> for TextShapeKey {
+        fn borrow(&self) -> &(dyn TextShapeKeyRef + 'a) {
+            self
+        }
+    }
+
+    struct TextShapeKeyLookup<'a> {
+        text: &'a str,
+        font_family: &'a str,
+        font_size_bits: u32,
+        font_weight: u16,
+        letter_spacing_bits: u32,
+        ligatures: &'a FontLigatures,
+        bold: bool,
+        italic: bool,
+        tab_size: u16,
+    }
+
+    impl TextShapeKeyLookup<'_> {
+        fn to_owned_key(&self) -> TextShapeKey {
+            TextShapeKey {
+                text: self.text.to_string(),
+                font_family: self.font_family.to_string(),
+                font_size_bits: self.font_size_bits,
+                font_weight: self.font_weight,
+                letter_spacing_bits: self.letter_spacing_bits,
+                ligatures: self.ligatures.clone(),
+                bold: self.bold,
+                italic: self.italic,
+                tab_size: self.tab_size,
+            }
+        }
+    }
+
+    impl TextShapeKeyRef for TextShapeKeyLookup<'_> {
+        fn key_parts(
+            &self,
+        ) -> (
+            &str,
+            &str,
+            u32,
+            u16,
+            u32,
+            &FontLigatures,
+            bool,
+            bool,
+            u16,
+        ) {
+            (
+                self.text,
+                self.font_family,
+                self.font_size_bits,
+                self.font_weight,
+                self.letter_spacing_bits,
+                self.ligatures,
+                self.bold,
+                self.italic,
+                self.tab_size,
+            )
+        }
+    }
+
+    struct CacheEntry<V> {
+        last_used: u64,
+        value: V,
+    }
+
+    /// Strictly bounded LRU-evicting text cache with zero-allocation lookups.
+    struct BoundedTextCache<V> {
+        max_entries: usize,
+        clock: u64,
+        hits: u64,
+        misses: u64,
+        evictions: u64,
+        entries: HashMap<TextShapeKey, CacheEntry<V>>,
+    }
+
+    impl<V> BoundedTextCache<V> {
+        fn new(max_entries: usize) -> Self {
+            Self {
+                max_entries: max_entries.max(16),
+                clock: 0,
+                hits: 0,
+                misses: 0,
+                evictions: 0,
+                entries: HashMap::new(),
+            }
+        }
+
+        fn get(&mut self, lookup: &TextShapeKeyLookup<'_>) -> Option<&V> {
+            let query: &dyn TextShapeKeyRef = lookup;
+            if let Some(entry) = self.entries.get_mut(query) {
+                self.clock = self.clock.saturating_add(1);
+                entry.last_used = self.clock;
+                self.hits = self.hits.saturating_add(1);
+                Some(&entry.value)
+            } else {
+                self.misses = self.misses.saturating_add(1);
+                None
+            }
+        }
+
+        fn insert(&mut self, key: TextShapeKey, value: V) {
+            if self.entries.len() >= self.max_entries && !self.entries.contains_key(&key) {
+                self.evict_oldest_quarter();
+            }
+            self.clock = self.clock.saturating_add(1);
+            self.entries.insert(
+                key,
+                CacheEntry {
+                    last_used: self.clock,
+                    value,
+                },
+            );
+        }
+
+        fn evict_oldest_quarter(&mut self) {
+            let len = self.entries.len();
+            if len == 0 {
+                return;
+            }
+            let drop_count = (len / 4).max(1);
+            let mut stamps: Vec<u64> = self.entries.values().map(|e| e.last_used).collect();
+            let nth = drop_count.min(stamps.len().saturating_sub(1));
+            let (_, threshold_ref, _) = stamps.select_nth_unstable(nth);
+            let threshold = *threshold_ref;
+            let before = self.entries.len();
+            let mut remaining = drop_count;
+            self.entries.retain(|_, entry| {
+                if remaining > 0 && entry.last_used <= threshold {
+                    remaining -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            self.evictions = self
+                .evictions
+                .saturating_add(before.saturating_sub(self.entries.len()) as u64);
+        }
+
+        fn clear(&mut self) {
+            self.entries.clear();
+        }
+
+        fn len(&self) -> usize {
+            self.entries.len()
+        }
+
+        fn stats(&self) -> (usize, u64, u64, u64) {
+            (self.entries.len(), self.hits, self.misses, self.evictions)
+        }
+    }
+
+    #[derive(Debug, Clone, Copy)]
+    struct CachedLayoutGlyph {
+        font_id: cosmic_text::fontdb::ID,
+        glyph_id: u16,
+        font_size: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        x_offset: f32,
+        y_offset: f32,
+        cache_key_flags: cosmic_text::CacheKeyFlags,
+    }
+
+    impl CachedLayoutGlyph {
+        fn from_layout_glyph(g: &cosmic_text::LayoutGlyph) -> Self {
+            Self {
+                font_id: g.font_id,
+                glyph_id: g.glyph_id,
+                font_size: g.font_size,
+                x: g.x,
+                y: g.y,
+                w: g.w,
+                x_offset: g.x_offset,
+                y_offset: g.y_offset,
+                cache_key_flags: g.cache_key_flags,
+            }
+        }
+
+        fn physical(&self, offset: (f32, f32), scale: f32) -> cosmic_text::PhysicalGlyph {
+            let x_offset = self.font_size * self.x_offset;
+            let y_offset = self.font_size * self.y_offset;
+            let (cache_key, x, y) = cosmic_text::CacheKey::new(
+                self.font_id,
+                self.glyph_id,
+                self.font_size * scale,
+                (
+                    (self.x + x_offset) * scale + offset.0,
+                    ((self.y - y_offset) * scale + offset.1).trunc(),
+                ),
+                self.cache_key_flags,
+            );
+            cosmic_text::PhysicalGlyph { cache_key, x, y }
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CachedLayoutRun {
+        line_w: f32,
+        line_y: f32,
+        glyphs: Vec<CachedLayoutGlyph>,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CachedShapedRun {
+        runs: Vec<CachedLayoutRun>,
+        max_line_w: f32,
+        last_line_y: f32,
     }
 
     /// Inspectable shaped glyph metadata produced by `TextShaper`.
@@ -1178,12 +1514,14 @@ mod desktop_impl {
         pub baseline_y: f32,
     }
 
-    /// Wrapper around `cosmic_text::FontSystem` and `SwashCache`.
+    /// Wrapper around `cosmic_text::FontSystem`, `SwashCache`, and bounded shaped-run LRU cache.
     pub struct TextShaper {
         pub font_system: FontSystem,
         pub swash_cache: SwashCache,
         scratch_buffer: Buffer,
         family_cache: HashMap<String, ResolvedFamily>,
+        shaped_run_cache: BoundedTextCache<Arc<CachedShapedRun>>,
+        swash_raster_count: usize,
     }
 
     impl Default for TextShaper {
@@ -1193,6 +1531,13 @@ mod desktop_impl {
     }
 
     impl TextShaper {
+        /// Maximum cached shaped glyph runs kept in memory (preserves low RAM).
+        pub const MAX_SHAPED_RUN_CACHE_ENTRIES: usize = 1024;
+        /// Skip caching unusually long single runs to prevent RAM spikes on minified lines.
+        const MAX_CACHED_RUN_BYTES: usize = 512;
+        /// Reset CPU-side `SwashCache` after this many GPU atlas uploads so CPU RAM stays bounded.
+        const MAX_SWASH_RASTER_BEFORE_RESET: usize = 512;
+
         pub fn new() -> Self {
             let mut font_system = create_configured_font_system();
             let swash_cache = SwashCache::new();
@@ -1202,12 +1547,36 @@ mod desktop_impl {
                 swash_cache,
                 scratch_buffer,
                 family_cache: HashMap::new(),
+                shaped_run_cache: BoundedTextCache::new(Self::MAX_SHAPED_RUN_CACHE_ENTRIES),
+                swash_raster_count: 0,
             }
         }
 
         pub fn load_font_bytes(&mut self, data: Vec<u8>) {
             self.font_system.db_mut().load_font_data(data);
             self.family_cache.clear();
+            self.shaped_run_cache.clear();
+            self.reset_swash_cache();
+        }
+
+        pub fn shaping_cache_stats(&self) -> (usize, u64, u64, u64) {
+            self.shaped_run_cache.stats()
+        }
+
+        pub fn shaped_run_cache_len(&self) -> usize {
+            self.shaped_run_cache.len()
+        }
+
+        fn reset_swash_cache(&mut self) {
+            self.swash_cache = SwashCache::new();
+            self.swash_raster_count = 0;
+        }
+
+        fn note_swash_raster(&mut self) {
+            self.swash_raster_count += 1;
+            if self.swash_raster_count >= Self::MAX_SWASH_RASTER_BEFORE_RESET {
+                self.reset_swash_cache();
+            }
         }
 
         fn prepare_scratch_buffer_for_run(&mut self, run: &GlyphRun, capped_text: &str) {
@@ -1228,6 +1597,60 @@ mod desktop_impl {
                 run.italic,
                 4,
             );
+        }
+
+        /// Return cached origin-independent shaped layout for `run`, shaping on cache miss.
+        fn get_or_shape_cached(&mut self, run: &GlyphRun, capped_text: &str) -> Arc<CachedShapedRun> {
+            let safe_ls = if run.letter_spacing.is_finite() {
+                run.letter_spacing
+            } else {
+                0.0
+            };
+            let lookup = TextShapeKeyLookup {
+                text: capped_text,
+                font_family: &run.font_family,
+                font_size_bits: run.font_size.max(1.0).to_bits(),
+                font_weight: run.font_weight,
+                letter_spacing_bits: safe_ls.to_bits(),
+                ligatures: &run.font_ligatures,
+                bold: run.bold,
+                italic: run.italic,
+                tab_size: 4,
+            };
+            if capped_text.len() <= Self::MAX_CACHED_RUN_BYTES {
+                if let Some(hit) = self.shaped_run_cache.get(&lookup) {
+                    return Arc::clone(hit);
+                }
+            }
+
+            self.prepare_scratch_buffer_for_run(run, capped_text);
+            let mut runs = Vec::new();
+            let mut max_line_w = 0.0_f32;
+            let mut last_line_y = run.font_size * 0.8;
+            for layout_run in self.scratch_buffer.layout_runs() {
+                max_line_w = max_line_w.max(layout_run.line_w);
+                last_line_y = layout_run.line_y;
+                let glyphs = layout_run
+                    .glyphs
+                    .iter()
+                    .map(CachedLayoutGlyph::from_layout_glyph)
+                    .collect();
+                runs.push(CachedLayoutRun {
+                    line_w: layout_run.line_w,
+                    line_y: layout_run.line_y,
+                    glyphs,
+                });
+            }
+            let shaped = Arc::new(CachedShapedRun {
+                runs,
+                max_line_w,
+                last_line_y,
+            });
+            if capped_text.len() <= Self::MAX_CACHED_RUN_BYTES {
+                self.shaped_run_cache
+                    .insert(lookup.to_owned_key(), Arc::clone(&shaped));
+            }
+            shaped
         }
 
         const MAX_SHAPED_RUN_CHARS: usize = 16_384;
@@ -1273,20 +1696,20 @@ mod desktop_impl {
                 };
             }
             let capped_text = Self::truncate_run_text(&run.text);
-            self.prepare_scratch_buffer_for_run(run, capped_text);
+            let cached = self.get_or_shape_cached(run, capped_text);
 
             let mut glyphs = Vec::new();
             let mut total_advance_width = 0.0_f32;
             let mut baseline_y = 0.0_f32;
 
-            for layout_run in self.scratch_buffer.layout_runs() {
+            for layout_run in &cached.runs {
                 baseline_y = layout_run.line_y;
                 total_advance_width = total_advance_width.max(layout_run.line_w);
                 let run_y = run.origin.y + layout_run.line_y;
                 if !run_y.is_finite() || (run_y * scale).abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX {
                     continue;
                 }
-                for g in layout_run.glyphs.iter() {
+                for g in &layout_run.glyphs {
                     let gx = (run.origin.x + g.x) * scale;
                     let gy = (run_y + g.y) * scale;
                     if !gx.is_finite()
@@ -1347,26 +1770,134 @@ mod desktop_impl {
         }
     }
 
-    fn convert_swash_image_to_rgba8(content: SwashContent, data: &[u8]) -> (Vec<u8>, bool) {
+    fn convert_swash_image_to_rgba8_into(
+        out: &mut Vec<u8>,
+        content: SwashContent,
+        data: &[u8],
+    ) -> bool {
+        out.clear();
         match content {
-            SwashContent::Color => (data.to_vec(), true),
+            SwashContent::Color => {
+                out.extend_from_slice(data);
+                true
+            }
             SwashContent::Mask => {
-                let mut out = Vec::with_capacity(data.len() * 4);
+                out.reserve(data.len() * 4);
                 for &alpha in data {
                     out.extend_from_slice(&[255, 255, 255, alpha]);
                 }
-                (out, false)
+                false
             }
             SwashContent::SubpixelMask => {
                 let (chunks, _) = data.as_chunks::<3>();
-                let mut out = Vec::with_capacity(chunks.len() * 4);
+                out.reserve(chunks.len() * 4);
                 for rgb in chunks {
                     let avg = ((rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3) as u8;
                     out.extend_from_slice(&[255, 255, 255, avg]);
                 }
-                (out, false)
+                false
             }
         }
+    }
+
+    /// Reusable growable GPU vertex buffer + CPU staging `Vec`, avoiding per-frame allocations.
+    struct ReusableInstanceBuffer<T: bytemuck::Pod> {
+        label: &'static str,
+        staging: Vec<T>,
+        buffer: Option<wgpu::Buffer>,
+        capacity_elems: usize,
+        max_retained_elems: usize,
+        shrink_idle_frames: u32,
+        alloc_count: u64,
+    }
+
+    impl<T: bytemuck::Pod> ReusableInstanceBuffer<T> {
+        fn new(label: &'static str, max_retained_elems: usize) -> Self {
+            Self {
+                label,
+                staging: Vec::new(),
+                buffer: None,
+                capacity_elems: 0,
+                max_retained_elems: max_retained_elems.max(256),
+                shrink_idle_frames: 0,
+                alloc_count: 0,
+            }
+        }
+
+        fn begin_frame(&mut self) {
+            self.staging.clear();
+            if self.staging.capacity() > self.max_retained_elems * 2 {
+                self.staging.shrink_to(self.max_retained_elems);
+            }
+        }
+
+        #[inline]
+        fn push(&mut self, inst: T) -> u32 {
+            let idx = self.staging.len() as u32;
+            self.staging.push(inst);
+            idx
+        }
+
+        fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+            let count = self.staging.len();
+            if count == 0 {
+                return;
+            }
+            let need_grow = self.buffer.is_none() || count > self.capacity_elems;
+            let need_shrink = if !need_grow
+                && self.capacity_elems > self.max_retained_elems
+                && count * 4 < self.capacity_elems
+            {
+                self.shrink_idle_frames = self.shrink_idle_frames.saturating_add(1);
+                self.shrink_idle_frames >= 120
+            } else {
+                self.shrink_idle_frames = 0;
+                false
+            };
+
+            if need_grow || need_shrink {
+                let target_elems = if need_grow {
+                    count.max(256).next_power_of_two()
+                } else {
+                    count.max(self.max_retained_elems).next_power_of_two()
+                };
+                let byte_size = (target_elems * std::mem::size_of::<T>()) as u64;
+                self.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some(self.label),
+                    size: byte_size,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }));
+                self.capacity_elems = target_elems;
+                self.shrink_idle_frames = 0;
+                self.alloc_count = self.alloc_count.saturating_add(1);
+            }
+            if let Some(buf) = &self.buffer {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&self.staging));
+            }
+        }
+
+        fn buffer(&self) -> Option<&wgpu::Buffer> {
+            self.buffer.as_ref()
+        }
+
+        fn alloc_count(&self) -> u64 {
+            self.alloc_count
+        }
+    }
+
+    enum FrameDrawOp {
+        SetScissor([u32; 4]),
+        Quads(std::ops::Range<u32>),
+        Shadows(std::ops::Range<u32>),
+        Glyphs(std::ops::Range<u32>),
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActivePipeline {
+        Quad,
+        Shadow,
+        Glyph,
     }
 
     enum RenderTarget {
@@ -1393,9 +1924,15 @@ mod desktop_impl {
         is_minimized: bool,
         globals_buffer: wgpu::Buffer,
         globals_bind_group: wgpu::BindGroup,
+        last_uploaded_globals: Option<GlobalsUniform>,
         quad_pipeline: wgpu::RenderPipeline,
         shadow_pipeline: wgpu::RenderPipeline,
         glyph_pipeline: wgpu::RenderPipeline,
+        quad_instances: ReusableInstanceBuffer<QuadInstance>,
+        shadow_instances: ReusableInstanceBuffer<ShadowInstance>,
+        glyph_instances: ReusableInstanceBuffer<GlyphInstance>,
+        frame_ops: Vec<FrameDrawOp>,
+        rgba_scratch: Vec<u8>,
         atlas_texture: wgpu::Texture,
         atlas_bind_group: wgpu::BindGroup,
         atlas_allocator: GlyphAtlasAllocator,
@@ -1523,7 +2060,7 @@ mod desktop_impl {
         ) -> Result<Self, String> {
             let adapter = request_adapter_with_options(
                 &instance,
-                wgpu::PowerPreference::HighPerformance,
+                wgpu::PowerPreference::None,
                 Some(&surface),
                 force_software,
             )
@@ -1557,7 +2094,7 @@ mod desktop_impl {
                 format,
                 width: safe_w,
                 height: safe_h,
-                present_mode: wgpu::PresentMode::Fifo,
+                present_mode: wgpu::PresentMode::AutoVsync,
                 desired_maximum_frame_latency: 2,
                 alpha_mode,
                 view_formats: if view_format == format {
@@ -1715,9 +2252,15 @@ mod desktop_impl {
                 is_minimized,
                 globals_buffer,
                 globals_bind_group,
+                last_uploaded_globals: Some(globals),
                 quad_pipeline,
                 shadow_pipeline,
                 glyph_pipeline,
+                quad_instances: ReusableInstanceBuffer::new("rustcode_quad_instances", 4096),
+                shadow_instances: ReusableInstanceBuffer::new("rustcode_shadow_instances", 256),
+                glyph_instances: ReusableInstanceBuffer::new("rustcode_glyph_instances", 8192),
+                frame_ops: Vec::new(),
+                rgba_scratch: Vec::new(),
                 atlas_texture,
                 atlas_bind_group,
                 atlas_allocator: GlyphAtlasAllocator::new(atlas_size, atlas_size),
@@ -2000,6 +2543,20 @@ mod desktop_impl {
             )
         }
 
+        /// Returns `(quad_allocs, shadow_allocs, glyph_allocs)` for reusable GPU vertex buffers.
+        pub fn instance_buffer_alloc_counts(&self) -> (u64, u64, u64) {
+            (
+                self.quad_instances.alloc_count(),
+                self.shadow_instances.alloc_count(),
+                self.glyph_instances.alloc_count(),
+            )
+        }
+
+        /// Returns `(entries, hits, misses, evictions)` for the bounded text-shaping cache.
+        pub fn shaping_cache_stats(&self) -> (usize, u64, u64, u64) {
+            self.shaper.shaping_cache_stats()
+        }
+
         /// Returns `true` when the underlying GPU device and swapchain surface are healthy.
         pub fn is_healthy(&self) -> bool {
             !self.needs_recreate && !self.device_lost.load(Ordering::Acquire)
@@ -2031,8 +2588,11 @@ mod desktop_impl {
                     0.0,
                 ],
             };
-            self.queue
-                .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+            if self.last_uploaded_globals != Some(globals) {
+                self.queue
+                    .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+                self.last_uploaded_globals = Some(globals);
+            }
 
             match &mut self.target {
                 RenderTarget::WindowSurface { surface, config } => {
@@ -2104,72 +2664,99 @@ mod desktop_impl {
             );
         }
 
-        fn build_scene_batches(&mut self, scene: &Scene) -> SceneBatchBuilder {
+        fn record_scene_into_frame_buffers(&mut self, scene: &Scene) -> RenderFrameStats {
             let logical_size = self.size();
             let viewport = Rect::from_xywh(0.0, 0.0, logical_size.width, logical_size.height);
-            let mut builder = SceneBatchBuilder::new();
             let mut clips = ClipStack::new(viewport);
+            let mut stats = RenderFrameStats::default();
+            let mut active_scissor: Option<[u32; 4]> = None;
+
+            self.quad_instances.begin_frame();
+            self.shadow_instances.begin_frame();
+            self.glyph_instances.begin_frame();
+            self.frame_ops.clear();
+            if self.frame_ops.capacity() > 4096 {
+                self.frame_ops.shrink_to(1024);
+            }
             self.atlas_allocator.begin_frame();
+
             let scale = self.scale_factor;
             let fb_w = self.physical_width;
             let fb_h = self.physical_height;
             let (atlas_w, atlas_h) = self.atlas_allocator.dimensions();
+
+            macro_rules! ensure_scissor {
+                ($sc:expr) => {{
+                    if active_scissor != Some($sc) {
+                        active_scissor = Some($sc);
+                        self.frame_ops.push(FrameDrawOp::SetScissor($sc));
+                        stats.scissor_changes += 1;
+                    }
+                }};
+            }
 
             for node in scene.nodes() {
                 match node {
                     SceneNode::PushClip(rect) => clips.push(*rect),
                     SceneNode::PopClip => clips.pop(),
                     SceneNode::Quad(quad) => {
-                        let scissor = clips.scissor_rect(scale, fb_w, fb_h);
-                        if scissor.is_none() {
-                            builder.stats.skipped_clipped += 1;
+                        let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
+                            stats.skipped_clipped += 1;
                             continue;
-                        }
+                        };
                         if let Some(inst) = QuadInstance::from_quad(quad, scale) {
                             if inst.is_visible() {
-                                builder.push_quad(inst, scissor);
+                                ensure_scissor!(scissor);
+                                let idx = self.quad_instances.push(inst);
+                                stats.quad_count += 1;
+                                if let Some(FrameDrawOp::Quads(range)) = self.frame_ops.last_mut() {
+                                    range.end = idx + 1;
+                                } else {
+                                    self.frame_ops.push(FrameDrawOp::Quads(idx..idx + 1));
+                                    stats.draw_calls += 1;
+                                }
                             }
                         }
                     }
                     SceneNode::Shadow(shadow) => {
-                        let scissor = clips.scissor_rect(scale, fb_w, fb_h);
-                        if scissor.is_none() {
-                            builder.stats.skipped_clipped += 1;
+                        let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
+                            stats.skipped_clipped += 1;
                             continue;
-                        }
+                        };
                         if let Some(inst) = ShadowInstance::from_shadow(shadow, scale) {
-                            builder.push_shadow(inst, scissor);
+                            ensure_scissor!(scissor);
+                            let idx = self.shadow_instances.push(inst);
+                            stats.shadow_count += 1;
+                            if let Some(FrameDrawOp::Shadows(range)) = self.frame_ops.last_mut() {
+                                range.end = idx + 1;
+                            } else {
+                                self.frame_ops.push(FrameDrawOp::Shadows(idx..idx + 1));
+                                stats.draw_calls += 1;
+                            }
                         }
                     }
                     SceneNode::GlyphRun(run) => {
-                        let scissor = clips.scissor_rect(scale, fb_w, fb_h);
-                        if scissor.is_none() {
-                            builder.stats.skipped_clipped += 1;
+                        let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
+                            stats.skipped_clipped += 1;
                             continue;
-                        }
+                        };
                         if !TextShaper::is_valid_glyph_run(run, scale) {
                             continue;
                         }
 
-                        let font_size = run.font_size;
                         let capped_text = TextShaper::truncate_run_text(&run.text);
-                        self.shaper.prepare_scratch_buffer_for_run(run, capped_text);
-
-                        let mut max_line_w = 0.0_f32;
-                        let mut last_line_y = font_size * 0.8;
-                        let mut pending_glyphs: Vec<GlyphInstance> = Vec::new();
+                        let shaped = self.shaper.get_or_shape_cached(run, capped_text);
+                        let glyph_start_idx = self.glyph_instances.staging.len() as u32;
                         let mut reset_occurred = false;
 
-                        for layout_run in self.shaper.scratch_buffer.layout_runs() {
-                            max_line_w = max_line_w.max(layout_run.line_w);
-                            last_line_y = layout_run.line_y;
+                        for layout_run in &shaped.runs {
                             let run_y = run.origin.y + layout_run.line_y;
                             if !run_y.is_finite()
                                 || (run_y * scale).abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
                             {
                                 continue;
                             }
-                            for g in layout_run.glyphs.iter() {
+                            for g in &layout_run.glyphs {
                                 let g_px = (run.origin.x + g.x) * scale;
                                 let g_py = (run_y + g.y) * scale;
                                 if !g_px.is_finite()
@@ -2184,36 +2771,44 @@ mod desktop_impl {
                                 let rect_opt = if let Some(hit) = self.atlas_allocator.get(&key) {
                                     Some(hit)
                                 } else {
-                                    let img_opt = self
-                                        .shaper
-                                        .swash_cache
-                                        .get_image(&mut self.shaper.font_system, phys.cache_key)
-                                        .as_ref()
-                                        .cloned();
-                                    let Some(img) = img_opt else {
+                                    let raster = {
+                                        let img_opt = self
+                                            .shaper
+                                            .swash_cache
+                                            .get_image(&mut self.shaper.font_system, phys.cache_key)
+                                            .as_ref();
+                                        img_opt.map(|img| {
+                                            let is_color = convert_swash_image_to_rgba8_into(
+                                                &mut self.rgba_scratch,
+                                                img.content,
+                                                &img.data,
+                                            );
+                                            (
+                                                img.placement.width,
+                                                img.placement.height,
+                                                img.placement.left,
+                                                img.placement.top,
+                                                is_color,
+                                            )
+                                        })
+                                    };
+                                    let Some((gw, gh, left, top, is_color)) = raster else {
                                         continue;
                                     };
-                                    let gw = img.placement.width;
-                                    let gh = img.placement.height;
-                                    let (rgba, is_color) =
-                                        convert_swash_image_to_rgba8(img.content, &img.data);
+                                    self.shaper.note_swash_raster();
                                     match self.atlas_allocator.insert(
-                                        key,
-                                        gw,
-                                        gh,
-                                        img.placement.left,
-                                        img.placement.top,
-                                        is_color,
+                                        key, gw, gh, left, top, is_color,
                                     ) {
                                         AtlasInsertResult::Hit(r)
                                         | AtlasInsertResult::Allocated(r) => {
-                                            self.upload_glyph_to_atlas(r, &rgba);
+                                            self.upload_glyph_to_atlas(r, &self.rgba_scratch);
                                             Some(r)
                                         }
                                         AtlasInsertResult::AllocatedAfterReset(r) => {
                                             reset_occurred = true;
+                                            self.shaper.reset_swash_cache();
                                             self.clear_atlas_texture();
-                                            self.upload_glyph_to_atlas(r, &rgba);
+                                            self.upload_glyph_to_atlas(r, &self.rgba_scratch);
                                             Some(r)
                                         }
                                         AtlasInsertResult::TooLarge => None,
@@ -2224,7 +2819,7 @@ mod desktop_impl {
                                     if rect.width > 0 && rect.height > 0 {
                                         let gx = phys.x as f32 + rect.left as f32;
                                         let gy = phys.y as f32 - rect.top as f32;
-                                        pending_glyphs.push(GlyphInstance {
+                                        self.glyph_instances.push(GlyphInstance {
                                             pos_size: [
                                                 gx,
                                                 gy,
@@ -2232,26 +2827,53 @@ mod desktop_impl {
                                                 rect.height as f32,
                                             ],
                                             uv_rect: rect.uv_rect(atlas_w, atlas_h),
-                                            color: [run.color.r, run.color.g, run.color.b, run.color.a],
-                                            mode: [if rect.is_color { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
+                                            color: [
+                                                run.color.r,
+                                                run.color.g,
+                                                run.color.b,
+                                                run.color.a,
+                                            ],
+                                            mode: [
+                                                if rect.is_color { 1.0 } else { 0.0 },
+                                                0.0,
+                                                0.0,
+                                                0.0,
+                                            ],
                                         });
                                     }
                                 }
                             }
                         }
 
-                        if reset_occurred {
-                            builder.split_glyph_batch();
-                        }
-                        for inst in pending_glyphs {
-                            builder.push_glyph(inst, scissor);
+                        let glyph_end_idx = self.glyph_instances.staging.len() as u32;
+                        if glyph_end_idx > glyph_start_idx {
+                            let added = (glyph_end_idx - glyph_start_idx) as usize;
+                            stats.glyph_count += added;
+                            if reset_occurred {
+                                active_scissor = None;
+                            }
+                            ensure_scissor!(scissor);
+                            if !reset_occurred {
+                                if let Some(FrameDrawOp::Glyphs(range)) = self.frame_ops.last_mut()
+                                {
+                                    range.end = glyph_end_idx;
+                                } else {
+                                    self.frame_ops
+                                        .push(FrameDrawOp::Glyphs(glyph_start_idx..glyph_end_idx));
+                                    stats.draw_calls += 1;
+                                }
+                            } else {
+                                self.frame_ops
+                                    .push(FrameDrawOp::Glyphs(glyph_start_idx..glyph_end_idx));
+                                stats.draw_calls += 1;
+                            }
                         }
 
-                        if run.underline && max_line_w > 0.0 {
-                            let uw = max_line_w * scale;
+                        if run.underline && shaped.max_line_w > 0.0 {
+                            let uw = shaped.max_line_w * scale;
                             let uh = (1.0 * scale).max(1.0);
                             let ux = run.origin.x * scale;
-                            let uy = (run.origin.y + last_line_y + 2.0) * scale;
+                            let uy = (run.origin.y + shaped.last_line_y + 2.0) * scale;
                             if ux.is_finite()
                                 && uy.is_finite()
                                 && uw.is_finite()
@@ -2259,24 +2881,32 @@ mod desktop_impl {
                                 && uw > 0.0
                                 && uh > 0.0
                             {
-                                builder.push_quad(
-                                    QuadInstance {
-                                        bounds: [ux, uy, uw, uh],
-                                        bg_color: [run.color.r, run.color.g, run.color.b, run.color.a],
-                                        border_color: [0.0; 4],
-                                        border_widths: [0.0; 4],
-                                        corner_radii: [0.0; 4],
-                                    },
-                                    scissor,
-                                );
+                                ensure_scissor!(scissor);
+                                let idx = self.quad_instances.push(QuadInstance {
+                                    bounds: [ux, uy, uw, uh],
+                                    bg_color: [run.color.r, run.color.g, run.color.b, run.color.a],
+                                    border_color: [0.0; 4],
+                                    border_widths: [0.0; 4],
+                                    corner_radii: [0.0; 4],
+                                });
+                                stats.quad_count += 1;
+                                if let Some(FrameDrawOp::Quads(range)) = self.frame_ops.last_mut() {
+                                    range.end = idx + 1;
+                                } else {
+                                    self.frame_ops.push(FrameDrawOp::Quads(idx..idx + 1));
+                                    stats.draw_calls += 1;
+                                }
                             }
                         }
                     }
                 }
             }
 
-            builder.stats.atlas_resets = self.atlas_allocator.reset_count();
-            builder
+            if self.rgba_scratch.capacity() > 65_536 {
+                self.rgba_scratch.shrink_to(16_384);
+            }
+            stats.atlas_resets = self.atlas_allocator.reset_count();
+            stats
         }
     }
 
@@ -2298,72 +2928,19 @@ mod desktop_impl {
                     0.0,
                 ],
             };
-            self.queue
-                .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
-
-            let mut batches = self.build_scene_batches(scene);
-
-            // Upload all instance buffers up front so their lifetimes outlive the RenderPass.
-            enum UploadedBatch {
-                Scissor([u32; 4]),
-                Quads { buf: wgpu::Buffer, count: u32 },
-                Shadows { buf: wgpu::Buffer, count: u32 },
-                Glyphs { buf: wgpu::Buffer, count: u32 },
+            if self.last_uploaded_globals != Some(globals) {
+                self.queue
+                    .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+                self.last_uploaded_globals = Some(globals);
             }
+
+            let stats = self.record_scene_into_frame_buffers(scene);
+            self.quad_instances.upload(&self.device, &self.queue);
+            self.shadow_instances.upload(&self.device, &self.queue);
+            self.glyph_instances.upload(&self.device, &self.queue);
 
             let fb_w = self.physical_width;
             let fb_h = self.physical_height;
-            let mut uploaded = Vec::with_capacity(batches.commands.len());
-            for cmd in batches.commands.drain(..) {
-                match cmd {
-                    DrawCommand::SetScissor(Some(s)) => {
-                        uploaded.push(UploadedBatch::Scissor(s));
-                    }
-                    DrawCommand::SetScissor(None) => {
-                        uploaded.push(UploadedBatch::Scissor([0, 0, fb_w, fb_h]));
-                    }
-                    DrawCommand::DrawQuads(instances) if !instances.is_empty() => {
-                        let buf =
-                            self.device
-                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                    label: Some("rustcode_quad_instances"),
-                                    contents: bytemuck::cast_slice(&instances),
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                });
-                        uploaded.push(UploadedBatch::Quads {
-                            buf,
-                            count: instances.len() as u32,
-                        });
-                    }
-                    DrawCommand::DrawShadows(instances) if !instances.is_empty() => {
-                        let buf =
-                            self.device
-                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                    label: Some("rustcode_shadow_instances"),
-                                    contents: bytemuck::cast_slice(&instances),
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                });
-                        uploaded.push(UploadedBatch::Shadows {
-                            buf,
-                            count: instances.len() as u32,
-                        });
-                    }
-                    DrawCommand::DrawGlyphs(instances) if !instances.is_empty() => {
-                        let buf =
-                            self.device
-                                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                                    label: Some("rustcode_glyph_instances"),
-                                    contents: bytemuck::cast_slice(&instances),
-                                    usage: wgpu::BufferUsages::VERTEX,
-                                });
-                        uploaded.push(UploadedBatch::Glyphs {
-                            buf,
-                            count: instances.len() as u32,
-                        });
-                    }
-                    _ => {}
-                }
-            }
 
             let surface_frame = match &self.target {
                 RenderTarget::WindowSurface { surface, config } => {
@@ -2458,32 +3035,47 @@ mod desktop_impl {
                 });
 
                 pass.set_scissor_rect(0, 0, fb_w, fb_h);
-                for item in &uploaded {
-                    match item {
-                        UploadedBatch::Scissor([x, y, w, h]) => {
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                let mut active_pipeline: Option<ActivePipeline> = None;
+                for op in &self.frame_ops {
+                    match op {
+                        FrameDrawOp::SetScissor([x, y, w, h]) => {
                             if *w > 0 && *h > 0 && x + w <= fb_w && y + h <= fb_h {
                                 pass.set_scissor_rect(*x, *y, *w, *h);
                             }
                         }
-                        UploadedBatch::Quads { buf, count } => {
-                            pass.set_pipeline(&self.quad_pipeline);
-                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                            pass.set_vertex_buffer(0, buf.slice(..));
-                            pass.draw(0..6, 0..*count);
+                        FrameDrawOp::Quads(range) if !range.is_empty() => {
+                            if let Some(buf) = self.quad_instances.buffer() {
+                                if active_pipeline != Some(ActivePipeline::Quad) {
+                                    pass.set_pipeline(&self.quad_pipeline);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(ActivePipeline::Quad);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
                         }
-                        UploadedBatch::Shadows { buf, count } => {
-                            pass.set_pipeline(&self.shadow_pipeline);
-                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                            pass.set_vertex_buffer(0, buf.slice(..));
-                            pass.draw(0..6, 0..*count);
+                        FrameDrawOp::Shadows(range) if !range.is_empty() => {
+                            if let Some(buf) = self.shadow_instances.buffer() {
+                                if active_pipeline != Some(ActivePipeline::Shadow) {
+                                    pass.set_pipeline(&self.shadow_pipeline);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(ActivePipeline::Shadow);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
                         }
-                        UploadedBatch::Glyphs { buf, count } => {
-                            pass.set_pipeline(&self.glyph_pipeline);
-                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                            pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                            pass.set_vertex_buffer(0, buf.slice(..));
-                            pass.draw(0..6, 0..*count);
+                        FrameDrawOp::Glyphs(range) if !range.is_empty() => {
+                            if let Some(buf) = self.glyph_instances.buffer() {
+                                if active_pipeline != Some(ActivePipeline::Glyph) {
+                                    pass.set_pipeline(&self.glyph_pipeline);
+                                    pass.set_bind_group(1, &self.atlas_bind_group, &[]);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(ActivePipeline::Glyph);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
@@ -2499,7 +3091,7 @@ mod desktop_impl {
                     surface.configure(&self.device, config);
                 }
             }
-            self.last_stats = batches.stats;
+            self.last_stats = stats;
         }
 
         fn size(&self) -> Size {
@@ -2512,19 +3104,6 @@ mod desktop_impl {
         fn resize(&mut self, width: u32, height: u32, scale_factor: f32) {
             self.resize_surface(width, height, scale_factor);
         }
-    }
-
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    struct MeasureCacheKey {
-        text: String,
-        font_family: String,
-        font_size_bits: u32,
-        font_weight: u16,
-        letter_spacing_bits: u32,
-        ligatures: FontLigatures,
-        bold: bool,
-        italic: bool,
-        tab_size: u16,
     }
 
     #[derive(Clone, Debug)]
@@ -2545,11 +3124,12 @@ mod desktop_impl {
         font_system: FontSystem,
         scratch_buffer: Buffer,
         family_cache: HashMap<String, ResolvedFamily>,
-        line_cache: HashMap<MeasureCacheKey, CachedShapedLine>,
+        line_cache: BoundedTextCache<Arc<CachedShapedLine>>,
     }
 
     impl CosmicMeasurerState {
-        const MAX_CACHE_ENTRIES: usize = 4096;
+        const MAX_CACHE_ENTRIES: usize = 2048;
+        const MAX_CACHED_LINE_BYTES: usize = 2048;
 
         fn new() -> Self {
             let mut font_system = create_configured_font_system();
@@ -2558,7 +3138,7 @@ mod desktop_impl {
                 font_system,
                 scratch_buffer,
                 family_cache: HashMap::new(),
-                line_cache: HashMap::new(),
+                line_cache: BoundedTextCache::new(Self::MAX_CACHE_ENTRIES),
             }
         }
 
@@ -2575,12 +3155,12 @@ mod desktop_impl {
             bold: bool,
             italic: bool,
             tab_size: usize,
-        ) -> CachedShapedLine {
+        ) -> Arc<CachedShapedLine> {
             let capped = TextShaper::truncate_run_text(text);
             let safe_size = font_size.max(1.0);
-            let key = MeasureCacheKey {
-                text: capped.to_string(),
-                font_family: font_family.to_string(),
+            let lookup = TextShapeKeyLookup {
+                text: capped,
+                font_family,
                 font_size_bits: safe_size.to_bits(),
                 font_weight,
                 letter_spacing_bits: if letter_spacing.is_finite() {
@@ -2588,13 +3168,15 @@ mod desktop_impl {
                 } else {
                     0.0_f32.to_bits()
                 },
-                ligatures: ligatures.clone(),
+                ligatures,
                 bold,
                 italic,
                 tab_size: tab_size.clamp(1, 64) as u16,
             };
-            if let Some(hit) = self.line_cache.get(&key) {
-                return hit.clone();
+            if capped.len() <= Self::MAX_CACHED_LINE_BYTES {
+                if let Some(hit) = self.line_cache.get(&lookup) {
+                    return Arc::clone(hit);
+                }
             }
 
             let safe_lh = if line_height.is_finite() && line_height > 0.0 {
@@ -2644,14 +3226,14 @@ mod desktop_impl {
                     }
                 }
             }
-            let shaped = CachedShapedLine {
+            let shaped = Arc::new(CachedShapedLine {
                 total_width,
                 clusters,
-            };
-            if self.line_cache.len() >= Self::MAX_CACHE_ENTRIES {
-                self.line_cache.clear();
+            });
+            if capped.len() <= Self::MAX_CACHED_LINE_BYTES {
+                self.line_cache
+                    .insert(lookup.to_owned_key(), Arc::clone(&shaped));
             }
-            self.line_cache.insert(key, shaped.clone());
             shaped
         }
     }
@@ -2699,6 +3281,11 @@ mod desktop_impl {
             Self {
                 state: Mutex::new(CosmicMeasurerState::new()),
             }
+        }
+
+        /// Returns `(entries, hits, misses, evictions)` for the bounded line-measurement cache.
+        pub fn cache_stats(&self) -> (usize, u64, u64, u64) {
+            self.state.lock().line_cache.stats()
         }
     }
 
@@ -3302,10 +3889,81 @@ mod tests {
                 surface.resize(1280, 720, 1.25);
                 assert!(!surface.is_minimized());
                 assert_eq!(surface.size(), Size::new(1024.0, 576.0));
+
+                // Re-rendering the same/similar scene reuses GPU instance buffers and hits shaping cache.
+                let allocs_before = surface.instance_buffer_alloc_counts();
+                let (_, hits_before, _, _) = surface.shaping_cache_stats();
+                surface.render_scene(&scene);
+                surface.render_scene(&scene);
+                let allocs_after = surface.instance_buffer_alloc_counts();
+                let (_, hits_after, _, _) = surface.shaping_cache_stats();
+                assert_eq!(
+                    allocs_before, allocs_after,
+                    "steady-state frames must reuse GPU vertex buffers instead of reallocating"
+                );
+                assert!(
+                    hits_after > hits_before,
+                    "repeated frames must hit the text-shaping cache"
+                );
             }
             Err(_) => {
                 // Gracefully skip when running in a headless CI environment without any GPU/WARP adapter.
             }
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_bounded_text_shaping_and_measurer_caches() {
+        use crate::render::font::{FontMetrics, TextMeasurer};
+
+        let mut shaper = TextShaper::new();
+        let make_run = |text: String, y: f32| {
+            GlyphRun::new(
+                text,
+                Point::new(10.0, y),
+                Rect::from_xywh(10.0, y, 400.0, 20.0),
+                Rgba::white(),
+                14.0,
+            )
+            .with_font_family("monospace")
+        };
+
+        // 1. Origin-independent cache hits (scrolling changes y every frame, must hit cache).
+        let r1 = shaper.shape_run(&make_run("let smooth = true;".to_string(), 10.0), 1.0);
+        let (_, hits1, misses1, _) = shaper.shaping_cache_stats();
+        assert_eq!(hits1, 0);
+        assert_eq!(misses1, 1);
+
+        let r2 = shaper.shape_run(&make_run("let smooth = true;".to_string(), 42.5), 1.0);
+        let (_, hits2, misses2, _) = shaper.shaping_cache_stats();
+        assert_eq!(hits2, 1);
+        assert_eq!(misses2, 1);
+        assert_eq!(r1.glyphs.len(), r2.glyphs.len());
+        assert!((r1.total_advance_width - r2.total_advance_width).abs() < 1e-4);
+
+        // 2. Bounded capacity under churn (RAM cap).
+        for i in 0..(TextShaper::MAX_SHAPED_RUN_CACHE_ENTRIES + 300) {
+            let run = make_run(format!("tok_{i}"), 0.0);
+            let _ = shaper.shape_run(&run, 1.0);
+        }
+        let (len, _, _, evictions) = shaper.shaping_cache_stats();
+        assert!(
+            len <= TextShaper::MAX_SHAPED_RUN_CACHE_ENTRIES,
+            "shaping cache exceeded cap: {len}"
+        );
+        assert!(evictions > 0, "expected LRU evictions under churn");
+
+        // 3. CosmicTextMeasurer cache hits and strict cap.
+        let measurer = CosmicTextMeasurer::new();
+        let font = FontMetrics::new("monospace", 14.0)
+            .with_measurer(crate::render::font::SharedTextMeasurer::new(CosmicTextMeasurer::new()));
+        let spec = font.as_measure_spec(4);
+        let w1 = measurer.measure_text("cached_line_sample", &font, &spec);
+        let w2 = measurer.measure_text("cached_line_sample", &font, &spec);
+        assert!((w1 - w2).abs() < 1e-5);
+        let (_, m_hits, m_misses, _) = measurer.cache_stats();
+        assert_eq!(m_hits, 1);
+        assert_eq!(m_misses, 1);
     }
 }

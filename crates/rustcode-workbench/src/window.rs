@@ -289,6 +289,7 @@ pub struct WorkbenchWindow {
     blame_cache: HashMap<PathBuf, CachedFileBlame>,
     last_blame_cursor_line: Option<(String, usize)>,
     last_timeline_file: Option<PathBuf>,
+    last_blame_disk_check: Option<(PathBuf, std::time::Instant, u64)>,
     git_jobs: GitJobs,
     /// Run `git` queries off the UI thread. The desktop app sets this; without a tick loop
     /// to collect the answers they run inline.
@@ -336,7 +337,13 @@ pub struct WorkbenchWindow {
     pending_trust_action: Option<PendingTrustAction>,
     pub backup_service: Arc<BackupService>,
     pub last_crash_report_path: Option<PathBuf>,
+    cached_theme_styles: Mutex<Option<(String, rustcode_platform::ThemeKind, u64, WorkbenchThemeStyles)>>,
+    last_config_sync_fingerprint: Option<ConfigSyncFingerprint>,
+    last_focus_context_key: Option<(FocusedRegion, bool, String, bool, bool)>,
+    clipboard_wired_keys: HashSet<(usize, String)>,
 }
+
+type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
 
 #[derive(Debug, Clone)]
 enum PendingTrustAction {
@@ -564,6 +571,7 @@ impl WorkbenchWindow {
             blame_cache: HashMap::new(),
             last_blame_cursor_line: None,
             last_timeline_file: None,
+            last_blame_disk_check: None,
             git_jobs: GitJobs::default(),
             background_git: false,
             search_job: None,
@@ -599,6 +607,10 @@ impl WorkbenchWindow {
             pending_trust_action: None,
             backup_service: Arc::new(BackupService::in_memory()),
             last_crash_report_path: None,
+            cached_theme_styles: Mutex::new(None),
+            last_config_sync_fingerprint: None,
+            last_focus_context_key: None,
+            clipboard_wired_keys: HashSet::new(),
         };
         win.view.defer_search_execution = true;
         win.view
@@ -607,6 +619,7 @@ impl WorkbenchWindow {
         win.view
             .scm_view
             .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
+        win.wire_extensions_clipboard();
         win.sync_configuration();
         win.sync_workspace_trust();
         win.sync_focus_context_keys();
@@ -757,6 +770,18 @@ impl WorkbenchWindow {
     }
 
     pub fn sync_backups(&self) {
+        let any_dirty_editor = self.view.editor_area.editors.iter().any(|(uri, ed)| {
+            !uri.starts_with("settings://") && !uri.starts_with("rustcode://") && ed.is_dirty()
+        });
+        let any_dirty_notebook = self
+            .view
+            .editor_area
+            .notebooks
+            .values()
+            .any(|nb| nb.document.is_dirty);
+        if !any_dirty_editor && !any_dirty_notebook && !self.backup_service.has_tracked_backups() {
+            return;
+        }
         let mut tab_titles: HashMap<String, String> = HashMap::new();
         for group in &self.view.editor_area.model.groups {
             for tab in &group.tabs {
@@ -1378,6 +1403,8 @@ impl WorkbenchWindow {
         self.view
             .scm_view
             .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
+        self.wire_extensions_clipboard();
+        self.clipboard_wired_keys.clear();
         self.wire_clipboard_on_open_editors();
     }
 
@@ -1746,19 +1773,40 @@ impl WorkbenchWindow {
 
     /// Synchronizes `self.view.title_bar.title` with the current `window.title` result.
     pub fn sync_window_title(&mut self) {
-        self.view.title_bar.title = self.formatted_window_title();
+        let _ = self.sync_window_title_changed();
+    }
+
+    fn sync_window_title_changed(&mut self) -> bool {
+        let next = self.formatted_window_title();
+        if self.view.title_bar.title != next {
+            self.view.title_bar.title = next;
+            true
+        } else {
+            false
+        }
     }
 
     /// Colours of the active theme with `workbench.colorCustomizations` applied.
     pub fn theme_styles(&self) -> WorkbenchThemeStyles {
-        match self.config.get_value("workbench.colorCustomizations") {
-            Some(custom) if custom.as_object().is_some_and(|map| !map.is_empty()) => {
-                WorkbenchThemeStyles::from_theme(
-                    &self.theme.current().with_customizations(&custom),
-                )
+        let current = self.theme.current();
+        let cfg_rev = self.config.revision();
+        {
+            let cache = self.cached_theme_styles.lock();
+            if let Some((name, kind, rev, styles)) = cache.as_ref() {
+                if *rev == cfg_rev && *kind == current.kind && name == &current.name {
+                    return styles.clone();
+                }
             }
-            _ => WorkbenchThemeStyles::from_theme(self.theme.current()),
         }
+        let styles = match self.config.get_value("workbench.colorCustomizations") {
+            Some(custom) if custom.as_object().is_some_and(|map| !map.is_empty()) => {
+                WorkbenchThemeStyles::from_theme(&current.with_customizations(&custom))
+            }
+            _ => WorkbenchThemeStyles::from_theme(current),
+        };
+        *self.cached_theme_styles.lock() =
+            Some((current.name.clone(), current.kind, cfg_rev, styles.clone()));
+        styles
     }
 
     /// `explorer.fileNesting.patterns` when nesting is enabled.
@@ -1998,12 +2046,50 @@ impl WorkbenchWindow {
             .get_for_resource::<bool>("git.blame.statusBarItem.enabled", active_path.as_deref())
             .unwrap_or(true);
         let inline_enabled = self.inline_blame_enabled;
+        let smooth_scrolling = self
+            .config
+            .get::<bool>("editor.smoothScrolling")
+            .unwrap_or(false);
         self.view.editor_area.for_each_editor_mut(|_, ed| {
             ed.set_inline_blame_enabled(inline_enabled);
+            ed.smooth_scrolling = smooth_scrolling;
         });
         self.sync_font_and_zoom_config();
         self.sync_window_title();
         self.synced_config_revision = self.config.revision();
+        self.last_config_sync_fingerprint = Some(self.current_config_sync_fingerprint());
+    }
+
+    fn current_config_sync_fingerprint(
+        &self,
+    ) -> (u64, usize, Option<String>, Option<bool>, bool, bool, String) {
+        let active_uri = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone());
+        let editor_count = self.view.editor_area.editors.len()
+            + self.view.editor_area.split_editors.len();
+        (
+            self.config.revision(),
+            editor_count,
+            active_uri,
+            self.os_is_dark,
+            self.is_workspace_trusted(),
+            self.manage_title_bar_from_config,
+            self.theme.current().name.clone(),
+        )
+    }
+
+    fn sync_configuration_if_needed(&mut self) -> bool {
+        let fp = self.current_config_sync_fingerprint();
+        if self.last_config_sync_fingerprint.as_ref() == Some(&fp) {
+            return false;
+        }
+        self.sync_configuration();
+        true
     }
 
     fn sync_font_and_zoom_config(&mut self) {
@@ -2133,6 +2219,20 @@ impl WorkbenchWindow {
 
     fn sync_focus_context_keys(&mut self) {
         let panel_open = self.view.layout.panel_visible;
+        let trusted = self.trust_service.is_workspace_trusted();
+        let notebook_active = self.view.focused_region == FocusedRegion::Editor
+            && self.view.editor_area.active_notebook().is_some();
+        let key = (
+            self.view.focused_region,
+            panel_open,
+            self.view.layout.active_panel_tab.clone(),
+            notebook_active,
+            trusted,
+        );
+        if self.last_focus_context_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.last_focus_context_key = Some(key);
         match self.view.focused_region {
             FocusedRegion::Editor => {
                 self.context_keys.set_bool("editorTextFocus", true);
@@ -2140,10 +2240,8 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("panelFocus", false);
                 self.context_keys.set_bool("terminalFocus", false);
                 self.context_keys.set_bool("inCommandPalette", false);
-                self.context_keys.set_bool(
-                    "notebookEditorFocused",
-                    self.view.editor_area.active_notebook().is_some(),
-                );
+                self.context_keys
+                    .set_bool("notebookEditorFocused", notebook_active);
             }
             FocusedRegion::Sidebar => {
                 self.context_keys.set_bool("editorTextFocus", false);
@@ -2171,10 +2269,7 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("notebookEditorFocused", false);
             }
         }
-        self.context_keys.set_bool(
-            "isWorkspaceTrusted",
-            self.trust_service.is_workspace_trusted(),
-        );
+        self.context_keys.set_bool("isWorkspaceTrusted", trusted);
         self.view.cached_context_keys = Some(self.context_keys.clone());
     }
 
@@ -2934,6 +3029,12 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
         }
+        let cur_rev = bridge.window_manager.revision();
+        if cur_rev == self.synced_window_revision.load(Ordering::SeqCst)
+            && cur_rev == self.render_window_revision.load(Ordering::SeqCst)
+        {
+            return;
+        }
         let rev = self.sync_window_overlays(&bridge);
         self.synced_window_revision.store(rev, Ordering::SeqCst);
         self.render_window_revision.store(rev, Ordering::SeqCst);
@@ -2943,6 +3044,12 @@ impl WorkbenchWindow {
         let Some(bridge) = self.language_bridge.clone() else {
             return;
         };
+        let cur_rev = bridge.test_manager.revision();
+        if cur_rev == self.synced_test_revision.load(Ordering::SeqCst)
+            && cur_rev == self.render_test_revision.load(Ordering::SeqCst)
+        {
+            return;
+        }
         let (rev, failed) = self.sync_testing_view_from_bridge(&bridge);
         let badge = if failed > 0 {
             Some(failed as u32)
@@ -2952,9 +3059,6 @@ impl WorkbenchWindow {
         self.view
             .activity_bar
             .set_badge("workbench.view.testing", badge);
-        if rev == self.synced_test_revision.load(Ordering::SeqCst) {
-            return;
-        }
         self.synced_test_revision.store(rev, Ordering::SeqCst);
         self.render_test_revision.store(rev, Ordering::SeqCst);
     }
@@ -3329,6 +3433,10 @@ impl WorkbenchWindow {
     }
 
     fn sync_bridge_state(&mut self) {
+        let _ = self.sync_bridge_state_reporting_change();
+    }
+
+    fn sync_bridge_state_reporting_change(&mut self) -> bool {
         self.sync_output_channels();
         self.sync_ext_terminals();
         self.sync_custom_editors();
@@ -3340,7 +3448,7 @@ impl WorkbenchWindow {
         self.sync_test_manager();
         self.sync_tree_views();
         self.sync_document_lifecycle();
-        self.sync_diagnostics();
+        self.sync_diagnostics_reporting_change()
     }
 
     pub fn sync_webview_views(&mut self) {
@@ -3470,18 +3578,79 @@ impl WorkbenchWindow {
         }
     }
 
+    fn bridge_revisions_snapshot(&self) -> (u64, u64, u64, u64, u64, u64, u64, u64, u64) {
+        (
+            self.synced_output_revision,
+            self.synced_terminal_revision,
+            self.synced_webview_revision,
+            self.synced_webview_view_revision,
+            self.synced_custom_editor_revision,
+            self.synced_status_bar_revision.load(Ordering::SeqCst),
+            self.synced_window_revision.load(Ordering::SeqCst),
+            self.synced_test_revision.load(Ordering::SeqCst),
+            self.synced_tree_refresh_revision.load(Ordering::SeqCst),
+        )
+    }
+
     pub fn sync_all(&mut self) {
+        let _ = self.sync_all_reporting_change();
+    }
+
+    fn sync_all_reporting_change(&mut self) -> bool {
+        let mut changed = false;
+        let had_task_events = self.task_runner.running_task_count() > 0;
+        let out_before = self.view.output_panel.channels.iter().map(|c| c.lines.len()).sum::<usize>();
         self.poll_tasks();
-        self.drain_pending_command_effects();
-        self.drain_pending_lsp_results();
-        self.drain_pending_dap_events();
-        self.sync_bridge_state();
+        if had_task_events
+            || self.view.output_panel.channels.iter().map(|c| c.lines.len()).sum::<usize>()
+                != out_before
+        {
+            changed = true;
+        }
+
+        let drained_cmds = self.drain_pending_command_effects_returning();
+        if !drained_cmds.is_empty() {
+            changed = true;
+        }
+
+        if !self.pending_lsp_results.lock().is_empty() {
+            self.drain_pending_lsp_results();
+            changed = true;
+        }
+        if !self.pending_dap_events.lock().is_empty()
+            || !self.pending_dap_snapshots.lock().is_empty()
+        {
+            self.drain_pending_dap_events();
+            changed = true;
+        }
+
+        let bridge_before = self.bridge_revisions_snapshot();
+        let tracked_before_len = self.tracked_documents.len();
+        let active_before = self.tracked_active_uri.clone();
+        let diags_changed = self.sync_bridge_state_reporting_change();
+        if diags_changed
+            || self.bridge_revisions_snapshot() != bridge_before
+            || self.tracked_documents.len() != tracked_before_len
+            || self.tracked_active_uri != active_before
+        {
+            changed = true;
+        }
+
         self.sync_focus_context_keys();
-        self.sync_configuration();
+        if self.sync_configuration_if_needed() {
+            changed = true;
+        }
         self.wire_clipboard_on_open_editors();
-        self.collect_scm_refresh();
-        self.sync_git_blame_and_timeline();
-        self.sync_window_title();
+        if self.collect_scm_refresh() {
+            changed = true;
+        }
+        if self.sync_git_blame_and_timeline_reporting_change() {
+            changed = true;
+        }
+        if self.sync_window_title_changed() {
+            changed = true;
+        }
+        changed
     }
 
     /// Reload the branch and change lists (or detect external `git init` / `.git` removal).
@@ -3505,10 +3674,11 @@ impl WorkbenchWindow {
         }
     }
 
-    fn collect_scm_refresh(&mut self) {
+    fn collect_scm_refresh(&mut self) -> bool {
         let Some((key, answer)) = take_finished(&mut self.git_jobs.status) else {
-            return;
+            return false;
         };
+        let mut updated = false;
         match answer {
             Some(GitStatusRefreshOutcome::Loaded(repo)) => {
                 // The workspace may have changed while the query ran.
@@ -3516,6 +3686,7 @@ impl WorkbenchWindow {
                 if current.is_some_and(|backend| backend.root() == repo.root) {
                     self.view.scm_view.repo = repo;
                     self.view.sync_scm_status_bar();
+                    updated = true;
                 }
             }
             Some(GitStatusRefreshOutcome::Discovered { backend, repo }) => {
@@ -3531,6 +3702,7 @@ impl WorkbenchWindow {
                     self.view.sync_scm_status_bar();
                     self.invalidate_git_caches();
                     self.sync_git_blame_and_timeline();
+                    updated = true;
                 }
             }
             Some(GitStatusRefreshOutcome::NotAGitRepository) => {
@@ -3540,6 +3712,7 @@ impl WorkbenchWindow {
                     self.view.sync_scm_status_bar();
                     self.invalidate_git_caches();
                     self.sync_git_blame_and_timeline();
+                    updated = true;
                 }
             }
             Some(GitStatusRefreshOutcome::Unchanged) | None => {}
@@ -3547,18 +3720,120 @@ impl WorkbenchWindow {
         if std::mem::take(&mut self.git_jobs.status_dirty) {
             self.request_scm_refresh();
         }
+        updated
     }
 
     pub fn poll_runtime_events(&mut self) {
+        let _ = self.poll_runtime_events_reporting_change();
+    }
+
+    /// Poll all window-level runtime sources (PTYs, notebooks, remote views, tasks, LSP/DAP,
+    /// extension bridge, background git). Returns `true` only when visible state may have changed.
+    pub fn poll_runtime_events_reporting_change(&mut self) -> bool {
         let started = std::time::Instant::now();
-        self.poll_terminal_ptys();
-        self.poll_notebooks();
+        let mut changed = !self.poll_terminal_ptys().is_empty();
+        let nb_active_before = self.notebook_runs.is_active();
+        if !self.view.editor_area.notebooks.is_empty() || nb_active_before {
+            self.poll_notebooks();
+            if nb_active_before || self.notebook_runs.is_active() {
+                changed = true;
+            }
+        }
+        let containers_before = self.remote_views.is_listing_containers();
+        let remote_before = self.view.remote_explorer.current.clone();
         self.poll_remote_views();
-        self.poll_search_jobs();
+        if containers_before != self.remote_views.is_listing_containers()
+            || remote_before != self.view.remote_explorer.current
+        {
+            changed = true;
+        }
+        if self.poll_search_jobs() {
+            changed = true;
+        }
         self.poll_marketplace_jobs();
-        self.sync_webview_outbound_messages();
-        self.sync_all();
+        if !self.view.editor_area.webviews.is_empty()
+            || !self.view.editor_area.split_webviews.is_empty()
+        {
+            self.sync_webview_outbound_messages();
+        }
+        if self.sync_all_reporting_change() {
+            changed = true;
+        }
         report_slow("background poll", started);
+        changed
+    }
+
+    /// Returns `true` when any live background producer on this window needs active periodic polling.
+    pub fn has_active_background_work(&self) -> bool {
+        if self
+            .view
+            .terminal_panel
+            .manager
+            .terminals()
+            .iter()
+            .any(|t| !t.exited && t.has_pty())
+        {
+            return true;
+        }
+        if self.task_runner.running_task_count() > 0 {
+            return true;
+        }
+        if self.git_jobs.status.is_some()
+            || self.git_jobs.history.is_some()
+            || self.git_jobs.blame.is_some()
+        {
+            return true;
+        }
+        if !self.pending_lsp_results.lock().is_empty()
+            || !self.pending_dap_events.lock().is_empty()
+            || !self.pending_dap_snapshots.lock().is_empty()
+            || self.dap_client.is_some()
+            || !self.command_sink.pending_commands.lock().is_empty()
+            || self.notebook_runs.is_active()
+            || self.remote_views.is_listing_containers()
+            || !self.remote_requests.is_empty()
+            || self.pending_debug_start
+            || self.pending_ext_host_restart_request
+            || !self.pending_update_requests.is_empty()
+            || !self.pending_migration_requests.is_empty()
+        {
+            return true;
+        }
+        if !self.view.editor_area.webviews.is_empty()
+            || !self.view.editor_area.split_webviews.is_empty()
+            || !self.view.sidebar_webview_editors.is_empty()
+        {
+            return true;
+        }
+        if let Some(bridge) = &self.language_bridge {
+            if bridge.status_bar_manager.revision()
+                != self.synced_status_bar_revision.load(Ordering::SeqCst)
+                || bridge.window_manager.revision()
+                    != self.synced_window_revision.load(Ordering::SeqCst)
+                || bridge.test_manager.revision()
+                    != self.synced_test_revision.load(Ordering::SeqCst)
+                || bridge.provider_registry.tree_refresh_revision()
+                    != self.synced_tree_refresh_revision.load(Ordering::SeqCst)
+                || bridge.output_manager.revision() != self.synced_output_revision
+                || bridge.terminal_manager.revision() != self.synced_terminal_revision
+                || bridge.webview_manager.revision() != self.synced_webview_revision
+                || bridge.webview_view_manager.revision() != self.synced_webview_view_revision
+                || bridge.custom_editor_manager.revision() != self.synced_custom_editor_revision
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns `true` when any LSP client for an open document is running and may push async diagnostics.
+    pub fn has_active_lsp_clients(&self) -> bool {
+        let Some(bridge) = &self.language_bridge else {
+            return false;
+        };
+        self.tracked_documents
+            .values()
+            .any(|(lang, _)| bridge.lsp_manager.get_client(lang).is_some_and(|c| c.is_running()))
     }
 
     pub fn poll_terminal_ptys(&mut self) -> Vec<String> {
@@ -3627,6 +3902,10 @@ impl WorkbenchWindow {
     }
 
     pub fn sync_diagnostics(&mut self) {
+        let _ = self.sync_diagnostics_reporting_change();
+    }
+
+    fn sync_diagnostics_reporting_change(&mut self) -> bool {
         let mut all_diags: HashMap<String, Vec<LspDiagnostic>> = self
             .language_bridge
             .as_ref()
@@ -3635,21 +3914,43 @@ impl WorkbenchWindow {
         for (uri, task_diags) in self.task_runner.diagnostics.get_all_diagnostics_with_owners() {
             all_diags.entry(uri).or_default().extend(task_diags);
         }
+        let mut changed = false;
         let prev_uris: Vec<String> = self.synced_diagnostics.keys().cloned().collect();
         for uri in prev_uris {
             if !all_diags.contains_key(&uri) {
                 self.view.update_lsp_problems(&uri, &[]);
+                changed = true;
             }
         }
         for (uri, diags) in &all_diags {
             if self.synced_diagnostics.get(uri) != Some(diags) {
                 self.view.update_lsp_problems(uri, diags);
+                changed = true;
             }
         }
         self.synced_diagnostics = all_diags;
+        changed
     }
 
     fn wire_clipboard_on_open_editors(&mut self) {
+        let mut all_wired = true;
+        for uri in self.view.editor_area.editors.keys() {
+            if !self.clipboard_wired_keys.contains(&(0, uri.clone())) {
+                all_wired = false;
+                break;
+            }
+        }
+        if all_wired {
+            for (gid, uri) in self.view.editor_area.split_editors.keys() {
+                if !self.clipboard_wired_keys.contains(&(*gid, uri.clone())) {
+                    all_wired = false;
+                    break;
+                }
+            }
+        }
+        if all_wired {
+            return;
+        }
         let read_cb = Arc::clone(&self.clipboard_backend);
         let write_cb = Arc::clone(&self.clipboard_backend);
         let read_fn: rustcode_editor::ClipboardReadFn =
@@ -3657,8 +3958,24 @@ impl WorkbenchWindow {
         let write_fn: rustcode_editor::ClipboardWriteFn = Arc::new(move |text: &str| {
             let _ = write_cb.write_text(text);
         });
-        self.view.editor_area.for_each_editor_mut(|_, editor| {
+        self.clipboard_wired_keys.clear();
+        for (uri, editor) in &mut self.view.editor_area.editors {
             editor.set_clipboard_callbacks(Arc::clone(&read_fn), Arc::clone(&write_fn));
+            self.clipboard_wired_keys.insert((0, uri.clone()));
+        }
+        for ((gid, uri), editor) in &mut self.view.editor_area.split_editors {
+            editor.set_clipboard_callbacks(Arc::clone(&read_fn), Arc::clone(&write_fn));
+            self.clipboard_wired_keys.insert((*gid, uri.clone()));
+        }
+    }
+
+    fn wire_extensions_clipboard(&mut self) {
+        let read_cb = Arc::clone(&self.clipboard_backend);
+        let write_cb = Arc::clone(&self.clipboard_backend);
+        let read_fn: rustcode_editor::ClipboardReadFn =
+            Arc::new(move || read_cb.read_text().ok());
+        let write_fn: rustcode_editor::ClipboardWriteFn = Arc::new(move |text: &str| {
+            let _ = write_cb.write_text(text);
         });
         self.view
             .extensions_view
@@ -4082,6 +4399,7 @@ impl WorkbenchWindow {
                     }
                     ed.recompute_folding();
                 });
+            self.last_blame_disk_check = None;
             self.backup_service.remove_backup(&uri);
             self.view.editor_area.sync_dirty_states();
             self.view
@@ -6480,12 +6798,38 @@ impl WorkbenchWindow {
         result
     }
 
-    /// Step running animations (smooth scrolling). Returns `true` while another frame is
-    /// needed.
+    /// Returns `true` when any editor or view currently has an active animation in progress.
+    pub fn has_active_animations(&self) -> bool {
+        let mut active = false;
+        for ed in self.view.editor_area.editors.values() {
+            if ed.has_active_smooth_scroll() {
+                active = true;
+                break;
+            }
+        }
+        if !active {
+            for ed in self.view.editor_area.split_editors.values() {
+                if ed.has_active_smooth_scroll() {
+                    active = true;
+                    break;
+                }
+            }
+        }
+        active
+    }
+
+    /// Step running animations (smooth scrolling) for one 60 Hz frame. Returns `true` while
+    /// another frame is needed.
     pub fn advance_animations(&mut self) -> bool {
+        self.advance_animations_dt(1.0 / 60.0)
+    }
+
+    /// Frame-rate-independent animation step for elapsed duration `dt_secs`. Returns `true`
+    /// while another frame is needed, and `false` once all animations have cleanly settled.
+    pub fn advance_animations_dt(&mut self, dt_secs: f32) -> bool {
         let mut moving = false;
         self.view.editor_area.for_each_editor_mut(|_, editor| {
-            moving |= editor.advance_smooth_scroll();
+            moving |= editor.advance_smooth_scroll_dt(dt_secs);
         });
         moving
     }
@@ -6569,7 +6913,7 @@ impl WorkbenchWindow {
         }
 
         // 2. Route event to workbench view hierarchy
-        let res = self.view.handle_event(event, bounds);
+        let mut res = self.view.handle_event(event, bounds);
 
         // Preserve sidebar visibility if a sidebar view command was just drained on the same click
         if just_activated_sidebar_cmd
@@ -6710,7 +7054,11 @@ impl WorkbenchWindow {
                     if self.last_hover_request.is_some() {
                         self.last_hover_request = None;
                         if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                            let had_hover = ed.lsp_hover.is_some();
                             ed.clear_lsp_hover();
+                            if had_hover {
+                                res = EventResult::Consumed;
+                            }
                         }
                     }
                 }
@@ -6769,11 +7117,16 @@ impl WorkbenchWindow {
         }
 
         // 4. Process any actions emitted by views
-        if let Some(action) = self.view.last_action.take() {
+        let had_view_action = if let Some(action) = self.view.last_action.take() {
             self.handle_workbench_action(action, event, bounds);
-        }
+            true
+        } else {
+            false
+        };
 
-        if !matches!(event, InputEvent::MouseMove(_)) {
+        let is_high_freq_nav = matches!(event, InputEvent::MouseMove(_))
+            || (matches!(event, InputEvent::ScrollWheel(_)) && !had_view_action);
+        if !is_high_freq_nav {
             if bounds.is_finite_positive() {
                 let regions = self.view.compute_regions(bounds);
                 if self.view.layout.panel_visible && self.view.layout.active_panel_tab == "terminal"
@@ -6788,7 +7141,9 @@ impl WorkbenchWindow {
         if self.config.revision() != self.synced_config_revision {
             self.sync_configuration();
         }
-        self.sync_window_title();
+        if !is_high_freq_nav {
+            self.sync_window_title();
+        }
 
         res
     }
@@ -8743,6 +9098,7 @@ impl WorkbenchWindow {
                 }
             }
         }
+        self.last_blame_disk_check = None;
         self.save_active_file_without_format()
     }
 
@@ -8770,6 +9126,7 @@ impl WorkbenchWindow {
         if format_on_save && self.language_bridge.is_some() {
             let _ = self.format_active_document().await;
         }
+        self.last_blame_disk_check = None;
         self.save_active_file_without_format()
     }
 
@@ -9425,15 +9782,21 @@ impl WorkbenchWindow {
         self.blame_cache.clear();
         self.last_blame_cursor_line = None;
         self.last_timeline_file = None;
+        self.last_blame_disk_check = None;
     }
 
     pub fn sync_git_blame_and_timeline(&mut self) {
+        let _ = self.sync_git_blame_and_timeline_reporting_change();
+    }
+
+    fn sync_git_blame_and_timeline_reporting_change(&mut self) -> bool {
         let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
             self.view.status_bar.model.set_git_blame(None, None);
             self.view.explorer.set_timeline(None, Vec::new());
-            return;
+            return false;
         };
 
+        let mut changed = false;
         let head_oid = format!(
             "{}@{}",
             self.view.scm_view.repo.current_branch.name,
@@ -9448,6 +9811,7 @@ impl WorkbenchWindow {
         if self.last_git_head_oid.as_deref() != Some(head_oid.as_str()) {
             self.last_git_head_oid = Some(head_oid.clone());
             self.invalidate_git_caches();
+            changed = true;
         }
 
         let active_uri = self
@@ -9463,8 +9827,9 @@ impl WorkbenchWindow {
             self.view.status_bar.model.set_git_blame(None, None);
             if self.last_timeline_file.take().is_some() {
                 self.view.explorer.set_timeline(None, Vec::new());
+                changed = true;
             }
-            return;
+            return changed;
         };
 
         let file_path = rustcode_platform::file_uri_to_path(&uri);
@@ -9477,6 +9842,7 @@ impl WorkbenchWindow {
                 self.view
                     .explorer
                     .set_timeline(Some(path), commits.unwrap_or_default());
+                changed = true;
             }
         }
         if self.last_timeline_file.as_ref() != Some(&file_path) {
@@ -9493,6 +9859,7 @@ impl WorkbenchWindow {
             self.view
                 .explorer
                 .set_timeline(Some(file_path.clone()), commits);
+            changed = true;
         }
 
         let (cursor_line, doc_version) = if let Some(ed) = self.view.editor_area.active_editor() {
@@ -9508,8 +9875,26 @@ impl WorkbenchWindow {
         };
 
         // The buffer changes on every keystroke but the blamed file only on save.
+        // Throttle `fs::metadata` checks on Windows when the file already has a cached blame.
         let file_version = if self.background_git {
-            disk_stamp(&file_path)
+            const BLAME_DISK_POLL_MIN: std::time::Duration = std::time::Duration::from_secs(2);
+            let now = std::time::Instant::now();
+            if let Some((cached_path, checked_at, stamp)) = &self.last_blame_disk_check {
+                if cached_path == &file_path
+                    && now.duration_since(*checked_at) < BLAME_DISK_POLL_MIN
+                    && self.blame_cache.contains_key(&file_path)
+                {
+                    *stamp
+                } else {
+                    let s = disk_stamp(&file_path);
+                    self.last_blame_disk_check = Some((file_path.clone(), now, s));
+                    s
+                }
+            } else {
+                let s = disk_stamp(&file_path);
+                self.last_blame_disk_check = Some((file_path.clone(), now, s));
+                s
+            }
         } else {
             doc_version
         };
@@ -9554,6 +9939,9 @@ impl WorkbenchWindow {
         }
 
         let updated = !arrived.is_empty();
+        if updated {
+            changed = true;
+        }
         for (blamed_uri, path, blame) in arrived {
             let annotations = blame.formatted.clone();
             self.view
@@ -9572,6 +9960,7 @@ impl WorkbenchWindow {
 
         if self.last_blame_cursor_line.as_ref() != Some(&(uri.clone(), cursor_line)) || updated {
             self.last_blame_cursor_line = Some((uri, cursor_line));
+            changed = true;
             if self.blame_statusbar_enabled {
                 if let Some(cached) = self.blame_cache.get(&file_path) {
                     if let Some(summary) = cached.formatted.get(&cursor_line) {
@@ -9601,6 +9990,7 @@ impl WorkbenchWindow {
                 self.view.status_bar.model.set_git_blame(None, None);
             }
         }
+        changed
     }
 
     fn open_timeline_commit_diff(

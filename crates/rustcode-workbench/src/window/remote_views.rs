@@ -11,6 +11,12 @@ pub(super) struct RemoteViewState {
     containers: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
 }
 
+impl RemoteViewState {
+    pub(super) fn is_listing_containers(&self) -> bool {
+        self.containers.is_some()
+    }
+}
+
 impl WorkbenchWindow {
     /// Refresh the Remote Explorer when it is opened, and keep it and Ports in step with
     /// the connection.

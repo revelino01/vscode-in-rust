@@ -2771,18 +2771,53 @@ impl EditorView {
         true
     }
 
-    /// Move one frame towards the smooth-scroll target. Returns `true` while still moving.
+    /// Returns `true` while a smooth-scroll animation is still settling toward its target.
+    pub fn has_active_smooth_scroll(&self) -> bool {
+        self.scroll_target.is_some()
+    }
+
+    /// Move one 60 Hz frame towards the smooth-scroll target. Returns `true` while still moving.
     pub fn advance_smooth_scroll(&mut self) -> bool {
+        self.advance_smooth_scroll_dt(1.0 / 60.0)
+    }
+
+    /// Frame-rate-independent smooth-scroll step for elapsed duration `dt_secs`.
+    /// Uses exponential decay so 60 Hz, 120 Hz, and 144 Hz displays feel identical and
+    /// stops cleanly (`scroll_target = None`) once settled so idle wakeups drop to zero.
+    pub fn advance_smooth_scroll_dt(&mut self, dt_secs: f32) -> bool {
+        const SMOOTH_SCROLL_DECAY_RATE: f32 = 22.0;
+        const SETTLE_THRESHOLD_LINES: f32 = 0.005;
+
         let Some(target) = self.scroll_target else {
             return false;
         };
-        let remaining = target - self.scroll_top;
-        if !remaining.is_finite() || remaining.abs() < 0.05 {
+        if !target.is_finite() {
+            self.scroll_target = None;
+            return false;
+        }
+        if !self.scroll_top.is_finite() {
             self.scroll_top = target;
             self.scroll_target = None;
             return false;
         }
-        self.scroll_top += remaining * 0.35;
+        let remaining = target - self.scroll_top;
+        if !remaining.is_finite() || remaining.abs() < SETTLE_THRESHOLD_LINES {
+            self.scroll_top = target;
+            self.scroll_target = None;
+            return false;
+        }
+        let dt = if dt_secs.is_finite() && dt_secs > 0.0 {
+            dt_secs.clamp(0.001, 0.05)
+        } else {
+            1.0 / 60.0
+        };
+        let alpha = 1.0 - (-SMOOTH_SCROLL_DECAY_RATE * dt).exp();
+        self.scroll_top += remaining * alpha;
+        if (target - self.scroll_top).abs() < SETTLE_THRESHOLD_LINES {
+            self.scroll_top = target;
+            self.scroll_target = None;
+            return false;
+        }
         true
     }
 
@@ -5559,6 +5594,7 @@ impl EditorView {
                             bounds.height(),
                             font.line_height,
                         );
+                        self.scroll_target = None;
                         self.scroll_top = visual
                             .buffer_scroll_to_visual_scroll(layout.scroll_top_for_y(mouse.position.y))
                             .clamp(0.0, max_st);
@@ -6485,6 +6521,7 @@ impl EditorView {
                                     ((mouse.position.y - vtrack.min_y()) / vtrack.height().max(1.0))
                                         .clamp(0.0, 1.0)
                                 };
+                                self.scroll_target = None;
                                 self.scroll_top = (ratio * max_st).clamp(0.0, max_st);
                                 return EventResult::Consumed;
                             } else {
@@ -6547,6 +6584,7 @@ impl EditorView {
                             bounds.height(),
                             font.line_height,
                         );
+                        self.scroll_target = None;
                         self.scroll_top = visual
                             .buffer_scroll_to_visual_scroll(layout.scroll_top_for_y(mouse.position.y))
                             .clamp(0.0, max_st);

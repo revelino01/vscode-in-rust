@@ -788,6 +788,25 @@ impl UpdateController {
         }
     }
 
+    /// Next instant at which an automatic update check becomes due, or `None` when none is scheduled.
+    pub fn next_auto_check_at(&self, mode: UpdateMode, now: std::time::Instant) -> Option<std::time::Instant> {
+        if !self.auto_checks_enabled
+            || self.in_flight.is_some()
+            || self.staged.is_some()
+            || self.updates_dir.is_none()
+        {
+            return None;
+        }
+        match mode {
+            UpdateMode::None | UpdateMode::Manual => None,
+            UpdateMode::Start => self.last_check.is_none().then_some(now),
+            UpdateMode::Default => Some(match self.last_check {
+                None => now,
+                Some(last) => last + AUTO_CHECK_INTERVAL,
+            }),
+        }
+    }
+
     /// Build the config for the running executable from settings values.
     pub fn config_for(&self, mode: UpdateMode, channel: UpdateChannel, feed_url: &str) -> Option<UpdateConfig> {
         let updates_dir = self.updates_dir.clone()?;

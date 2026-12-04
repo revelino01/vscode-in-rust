@@ -1041,6 +1041,7 @@ pub fn bootstrap_app(
 }
 
 type PendingHeartbeatSlot = Arc<Mutex<Option<(Instant, Result<u64, String>)>>>;
+type WakeCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// How often the remote is asked which ports are listening.
 const PORT_POLL: Duration = Duration::from_secs(3);
@@ -1100,6 +1101,11 @@ pub struct RuntimeLoop {
     pub app_paths: Option<AppPaths>,
     /// Background Open VSX installs started by the VS Code import.
     migration_installs: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<(String, String)>)>>,
+    /// Optional event-loop wake callback notified when OS file changes or async work completes.
+    wake_callback: WakeCallbackSlot,
+    last_auto_save_config_rev: u64,
+    last_hot_exit_config_rev: u64,
+    last_update_settings: Option<(u64, crate::updater::UpdateMode, crate::updater::UpdateChannel, String)>,
 }
 
 /// A remote connect running in the background.
@@ -1120,11 +1126,23 @@ impl RuntimeLoop {
     ) -> Result<Self, String> {
         let runtime = RuntimeHandle::acquire()?;
         let fs_events: Arc<Mutex<Vec<FileChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let wake_callback: WakeCallbackSlot = Arc::new(Mutex::new(None));
         let (watcher, fs_sub) = match FileSystemWatcher::new() {
             Ok(w) => {
                 let q = Arc::clone(&fs_events);
+                let wake = Arc::clone(&wake_callback);
                 let sub = w.on_any_event.event().attach(move |ev| {
-                    q.lock().push(ev.clone());
+                    let was_empty = {
+                        let mut guard = q.lock();
+                        let empty = guard.is_empty();
+                        guard.push(ev.clone());
+                        empty
+                    };
+                    if was_empty {
+                        if let Some(cb) = wake.lock().as_ref().cloned() {
+                            cb();
+                        }
+                    }
                 });
                 (Some(w), Some(sub))
             }
@@ -1172,7 +1190,17 @@ impl RuntimeLoop {
             updater: crate::updater::UpdateController::new(),
             app_paths: None,
             migration_installs: None,
+            wake_callback,
+            last_auto_save_config_rev: u64::MAX,
+            last_hot_exit_config_rev: u64::MAX,
+            last_update_settings: None,
         })
+    }
+
+    /// Install a callback invoked from background threads (e.g. `FileSystemWatcher` or async tasks)
+    /// to wake a sleeping desktop event loop without polling.
+    pub fn set_wake_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        *self.wake_callback.lock() = Some(cb);
     }
 
     /// Connect this window to a remote host (SSH, Dev Container, TCP, local server),
@@ -1316,9 +1344,13 @@ impl RuntimeLoop {
         self.port_detection.last_poll = Some(Instant::now());
         let client = Arc::clone(&session.connection.client);
         let (tx, rx) = std::sync::mpsc::channel();
+        let wake = Arc::clone(&self.wake_callback);
         self.runtime.handle().spawn(async move {
             if let Ok(ports) = client.listening_ports().await {
                 let _ = tx.send(ports);
+                if let Some(cb) = wake.lock().as_ref().cloned() {
+                    cb();
+                }
             }
         });
         self.port_detection.pending = Some(rx);
@@ -1415,11 +1447,15 @@ impl RuntimeLoop {
         let settings = crate::remote::remote_settings(&window.config);
         let (tx, rx) = std::sync::mpsc::channel();
         let target = authority.clone();
+        let wake = Arc::clone(&self.wake_callback);
         self.runtime.handle().spawn(async move {
             let result = rustcode_remote::connect(&target, &settings)
                 .await
                 .map_err(|e| format!("Could not connect to {}: {e}", target.label()));
             let _ = tx.send(result);
+            if let Some(cb) = wake.lock().as_ref().cloned() {
+                cb();
+            }
         });
         self.pending_remote_connect = Some(PendingRemoteConnect {
             authority,
@@ -1682,9 +1718,13 @@ impl RuntimeLoop {
                 continue;
             }
             let queue = Arc::clone(&self.pending_command_activations);
+            let wake = Arc::clone(&self.wake_callback);
             let cmd_clone = cmd_id.clone();
             let disp = window.commands.register(&cmd_id, move |_| {
                 queue.lock().push(cmd_clone.clone());
+                if let Some(cb) = wake.lock().as_ref().cloned() {
+                    cb();
+                }
                 Ok(serde_json::json!({ "activating": cmd_clone }))
             });
             window
@@ -1714,62 +1754,97 @@ impl RuntimeLoop {
 
     /// Perform one non-blocking tick of all runtime subsystems.
     pub fn tick(&mut self, window: &mut WorkbenchWindow) {
-        use rustcode_workbench::window::report_slow;
+        let _ = self.tick_reporting_change(window);
+    }
 
-        // 1. Ensure workspace folders are watched
+    /// Perform one non-blocking tick of all runtime subsystems and return `true` only when
+    /// visible workbench state may have changed (so idle ticks never force redraws).
+    pub fn tick_reporting_change(&mut self, window: &mut WorkbenchWindow) -> bool {
+        use rustcode_workbench::window::report_slow;
+        let mut changed = false;
+
+        // 1. Ensure workspace folders are watched (avoid Vec alloc when already watched)
         let started = Instant::now();
-        let ws_folders: Vec<PathBuf> = window
-            .view
-            .workspace
-            .folders()
-            .iter()
-            .map(|f| f.path.clone())
-            .collect();
-        for folder in ws_folders {
-            let _ = self.watch_directory(&folder);
+        let needs_watch = window.view.workspace.folders().iter().any(|f| {
+            let cleaned = strip_windows_verbatim_prefix(f.path.clone());
+            cleaned.is_dir() && !self.watched_roots.contains(&cleaned)
+        });
+        if needs_watch {
+            let ws_folders: Vec<PathBuf> = window
+                .view
+                .workspace
+                .folders()
+                .iter()
+                .map(|f| f.path.clone())
+                .collect();
+            for folder in ws_folders {
+                let _ = self.watch_directory(&folder);
+            }
         }
         report_slow("watching folders", started);
 
         // 2. Drain FileSystemWatcher events -> Explorer refresh + clean reload / dirty conflict
         let started = Instant::now();
-        self.process_fs_events(window);
+        if self.process_fs_events(window) {
+            changed = true;
+        }
         report_slow("file changes", started);
 
         // 3. Sync AutoSaveService config, document edits, focus change, and timer ticks
         let started = Instant::now();
-        self.process_auto_save(window);
+        if self.process_auto_save(window) {
+            changed = true;
+        }
 
-        // 3b. Sync hotExit setting, stage dirty buffers, and flush debounced backups
-        window.sync_hot_exit_config();
+        // 3b. Sync hotExit setting (only on config change), stage dirty buffers, flush debounced backups
+        let cfg_rev = window.config.revision();
+        if cfg_rev != self.last_hot_exit_config_rev {
+            window.sync_hot_exit_config();
+            self.last_hot_exit_config_rev = cfg_rev;
+        }
         window.sync_backups();
         window.backup_service.flush_due();
         report_slow("auto save and backups", started);
 
         // 4. Poll WorkbenchWindow runtime events (PTY, LSP, DAP, Webview IPC, commands)
-        window.poll_runtime_events();
+        if window.poll_runtime_events_reporting_change() {
+            changed = true;
+        }
         self.start_notebook_runs(window);
 
         // 5. Drive NodeExtHostProcess auto-activation & bounded crash recovery
         let started = Instant::now();
-        self.process_ext_host(window);
+        if self.process_ext_host(window) {
+            changed = true;
+        }
         report_slow("extension host", started);
         let started = Instant::now();
 
         // 6. Remote requests from the UI, background connects, and tunnel health
+        let remote_before = self.remote_was_connected;
+        let ports_before = self.port_forwards.len();
         self.process_remote_requests(window);
         self.process_remote(window);
         self.detect_remote_ports(window);
+        if self.remote_was_connected != remote_before || self.port_forwards.len() != ports_before {
+            changed = true;
+        }
 
         // 7. Auto-updater: commands, timed checks, finished checks
-        self.process_updates(window);
+        if self.process_updates(window) {
+            changed = true;
+        }
 
         // 8. VS Code import requests and background extension installs
-        self.process_migration(window);
+        if self.process_migration(window) {
+            changed = true;
+        }
         report_slow("remote, updates and import", started);
 
         // F5: start the debug session outside any async context.
         if window.pending_debug_start && tokio::runtime::Handle::try_current().is_err() {
             window.pending_debug_start = false;
+            changed = true;
             if let Err(err) = self
                 .runtime
                 .handle()
@@ -1781,6 +1856,86 @@ impl RuntimeLoop {
                     .push_builtin_info("builtin:debugStart", &err, &[]);
             }
         }
+        changed
+    }
+
+    /// Compute the earliest instant at which the event loop must wake up to service pending
+    /// runtime timers or active background producers, or `None` when completely idle
+    /// (`ControlFlow::Wait` — zero idle CPU wakeups).
+    pub fn next_wake_deadline(&self, window: &WorkbenchWindow, now: Instant) -> Option<Instant> {
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |candidate: Instant| {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        };
+
+        let active_fast = !self.fs_events.lock().is_empty()
+            || !self.pending_command_activations.lock().is_empty()
+            || !self.activating_extension_ids.lock().is_empty()
+            || self.pending_heartbeat_result.lock().is_some()
+            || self.pending_remote_connect.is_some()
+            || self.port_detection.pending.is_some()
+            || self.updater.is_checking()
+            || self.migration_installs.is_some()
+            || window.has_active_background_work();
+
+        if active_fast {
+            return Some(now + self.config.tick_interval);
+        }
+
+        if let Some(due) = self.auto_save.next_deadline() {
+            consider(due);
+        }
+        if let Some(due) = window.backup_service.next_flush_deadline() {
+            consider(due);
+        }
+        if let Some(restart_at) = self.ext_host_next_restart_at {
+            consider(restart_at);
+        }
+        if window
+            .view
+            .editor_area
+            .notebooks
+            .values()
+            .any(|nb| nb.document.is_dirty)
+        {
+            consider(now + Duration::from_secs(3));
+        }
+        if self
+            .ext_host_process
+            .as_ref()
+            .is_some_and(NodeExtHostProcess::is_running)
+        {
+            let hb = self
+                .watchdog
+                .heartbeat_interval()
+                .clamp(Duration::from_secs(1), Duration::from_secs(5));
+            consider(now + hb);
+        }
+        if self.remote_session.is_some() {
+            let next_port_poll = self
+                .port_detection
+                .last_poll
+                .map_or(now, |last| last + PORT_POLL);
+            consider(next_port_poll);
+        }
+        if window.has_active_lsp_clients() {
+            consider(now + Duration::from_millis(500));
+        }
+
+        let update_mode = self
+            .last_update_settings
+            .as_ref()
+            .filter(|(rev, _, _, _)| *rev == window.config.revision())
+            .map(|(_, mode, _, _)| *mode)
+            .unwrap_or_else(|| Self::update_settings(window).0);
+        if let Some(next_update) = self.updater.next_auto_check_at(update_mode, now) {
+            consider(next_update);
+        }
+
+        earliest
     }
 
     /// Send queued cells to their extension notebook controllers.
@@ -1819,11 +1974,12 @@ impl RuntimeLoop {
     }
 
     /// Handle `workbench.action.importVSCodeSettings` and the steps chosen in its prompt.
-    fn process_migration(&mut self, window: &mut WorkbenchWindow) {
+    fn process_migration(&mut self, window: &mut WorkbenchWindow) -> bool {
         use crate::migration::{
             discover_installs, flatten_setting_keys, import_from, HostEnv, ImportOptions,
             ImportTarget,
         };
+        let mut changed = false;
 
         if let Some(rx) = &self.migration_installs {
             match rx.try_recv() {
@@ -1841,6 +1997,7 @@ impl RuntimeLoop {
                         .view
                         .notifications
                         .push_builtin_info("builtin:importVSCodeExtensions", &message, &[]);
+                    changed = true;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.migration_installs = None,
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -1849,15 +2006,16 @@ impl RuntimeLoop {
 
         let requests = std::mem::take(&mut window.pending_migration_requests);
         if requests.is_empty() {
-            return;
+            return changed;
         }
+        changed = true;
         let Some(app_paths) = self.app_paths.clone() else {
             window.view.notifications.push_builtin_info(
                 "builtin:importVSCode",
                 "Importing from VS Code is not available in this session.",
                 &[],
             );
-            return;
+            return changed;
         };
         let installs = discover_installs(&HostEnv::from_process());
         let Some(install) = installs.first().cloned() else {
@@ -1866,7 +2024,7 @@ impl RuntimeLoop {
                 "No VS Code, VS Code Insiders or VSCodium settings were found on this machine.",
                 &[],
             );
-            return;
+            return changed;
         };
         for request in requests {
             let options = match request.as_str() {
@@ -1917,6 +2075,7 @@ impl RuntimeLoop {
                 let extensions = report.extensions.clone();
                 let extensions_dir = app_paths.extensions_dir.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
+                let wake = Arc::clone(&self.wake_callback);
                 std::thread::spawn(move || {
                     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                         return;
@@ -1929,10 +2088,14 @@ impl RuntimeLoop {
                         rustcode_ext_host::marketplace::ExtensionInstaller::new(client, &extensions_dir);
                     let result = runtime.block_on(crate::migration::install_extensions(&installer, &extensions));
                     let _ = tx.send(result);
+                    if let Some(cb) = wake.lock().as_ref().cloned() {
+                        cb();
+                    }
                 });
                 self.migration_installs = Some(rx);
             }
         }
+        changed
     }
 
     fn update_settings(
@@ -1976,14 +2139,28 @@ impl RuntimeLoop {
     }
 
     /// Handle `update.*` commands, run timed checks per `update.mode`, and surface results.
-    fn process_updates(&mut self, window: &mut WorkbenchWindow) {
+    fn process_updates(&mut self, window: &mut WorkbenchWindow) -> bool {
         use crate::updater::{UpdateMode, UpdateOutcome};
+        let mut changed = false;
+
+        let cfg_rev = window.config.revision();
+        let (mode, _, _) = match &self.last_update_settings {
+            Some((rev, m, c, f)) if *rev == cfg_rev => (*m, *c, f.clone()),
+            _ => {
+                let (m, c, f) = Self::update_settings(window);
+                self.last_update_settings = Some((cfg_rev, m, c, f.clone()));
+                (m, c, f)
+            }
+        };
 
         let requests = std::mem::take(&mut window.pending_update_requests);
+        if !requests.is_empty() {
+            changed = true;
+        }
         for request in requests {
             match request.as_str() {
                 "update.checkForUpdate" => {
-                    if Self::update_settings(window).0 == UpdateMode::None {
+                    if mode == UpdateMode::None {
                         window.view.notifications.push_builtin_info(
                             "builtin:update",
                             "Updates are disabled (update.mode is \"none\").",
@@ -2027,16 +2204,16 @@ impl RuntimeLoop {
             }
         }
 
-        let (mode, _, _) = Self::update_settings(window);
         if self.updater.wants_auto_check(mode, Instant::now()) {
             self.start_update_check(window, false);
         }
 
         let Some(result) = self.updater.poll() else {
-            return;
+            return changed;
         };
         match result.outcome {
             Ok(UpdateOutcome::Ready(staged)) => {
+                changed = true;
                 window.view.notifications.push_builtin_info(
                     "builtin:updateReady",
                     &format!(
@@ -2059,6 +2236,7 @@ impl RuntimeLoop {
                     });
             }
             Ok(UpdateOutcome::AvailableNotifyOnly { version, reason, .. }) => {
+                changed = true;
                 window.view.notifications.push_builtin_info(
                     "builtin:updateAvailable",
                     &format!(
@@ -2069,6 +2247,7 @@ impl RuntimeLoop {
             }
             Ok(UpdateOutcome::UpToDate { latest }) => {
                 if result.manual {
+                    changed = true;
                     window.view.notifications.push_builtin_info(
                         "builtin:update",
                         &format!("RustCode is up to date (latest release: {latest})."),
@@ -2078,6 +2257,7 @@ impl RuntimeLoop {
             }
             Err(err) => {
                 if result.manual {
+                    changed = true;
                     window.view.notifications.push_builtin_info(
                         "builtin:update",
                         &format!("Checking for updates failed: {err}"),
@@ -2086,6 +2266,7 @@ impl RuntimeLoop {
                 }
             }
         }
+        changed
     }
 
     /// Hand the staged update to its own binary (which swaps the install after we exit), flush
@@ -2122,11 +2303,11 @@ impl RuntimeLoop {
         std::process::exit(0);
     }
 
-    fn process_fs_events(&mut self, window: &mut WorkbenchWindow) {
+    fn process_fs_events(&mut self, window: &mut WorkbenchWindow) -> bool {
         let raw_events = {
             let mut guard = self.fs_events.lock();
             if guard.is_empty() {
-                return;
+                return false;
             }
             std::mem::take(&mut *guard)
         };
@@ -2198,9 +2379,15 @@ impl RuntimeLoop {
                 }
             }
         }
+        true
     }
 
     fn sync_auto_save_config(&mut self, window: &WorkbenchWindow) {
+        let cfg_rev = window.config.revision();
+        if cfg_rev == self.last_auto_save_config_rev {
+            return;
+        }
+        self.last_auto_save_config_rev = cfg_rev;
         let mode_str = window
             .config
             .get::<String>("files.autoSave")
@@ -2270,7 +2457,7 @@ impl RuntimeLoop {
         &mut self,
         window: &mut WorkbenchWindow,
         results: Vec<Result<rustcode_platform::fs::FileMetadata, rustcode_platform::fs::FileSystemError>>,
-    ) {
+    ) -> bool {
         let mut any_saved = false;
         let mut saved_paths = Vec::new();
         for meta in results.into_iter().flatten() {
@@ -2292,9 +2479,11 @@ impl RuntimeLoop {
                 }
             }
         }
+        any_saved
     }
 
-    fn process_auto_save(&mut self, window: &mut WorkbenchWindow) {
+    fn process_auto_save(&mut self, window: &mut WorkbenchWindow) -> bool {
+        let mut changed = false;
         self.sync_auto_save_config(window);
         self.register_open_documents(window);
 
@@ -2316,7 +2505,7 @@ impl RuntimeLoop {
         if lost_editor_focus {
             if let Some(prev) = self.last_focused_doc_path.clone() {
                 if let Some(res) = self.auto_save.on_focus_lost(&prev, &window.file_system) {
-                    self.handle_auto_save_results(window, vec![res]);
+                    changed |= self.handle_auto_save_results(window, vec![res]);
                 }
             }
         }
@@ -2326,15 +2515,18 @@ impl RuntimeLoop {
 
         let tick_results = self.auto_save.tick(&window.file_system);
         if !tick_results.is_empty() {
-            self.handle_auto_save_results(window, tick_results);
+            changed |= self.handle_auto_save_results(window, tick_results);
         }
+        changed
     }
 
-    fn process_ext_host(&mut self, window: &mut WorkbenchWindow) {
+    fn process_ext_host(&mut self, window: &mut WorkbenchWindow) -> bool {
+        let mut changed = false;
         let is_trusted = window.is_workspace_trusted();
         let became_trusted = self.last_known_trusted == Some(false) && is_trusted;
         self.last_known_trusted = Some(is_trusted);
         if became_trusted {
+            changed = true;
             let loader = self.ext_loader.read();
             window.sync_extension_trust_state(&loader);
             drop(loader);
@@ -2348,10 +2540,10 @@ impl RuntimeLoop {
         if window.pending_ext_host_restart_request {
             window.pending_ext_host_restart_request = false;
             let _ = self.restart_ext_host(window);
-            return;
+            return true;
         }
         if self.config.disable_extensions {
-            return;
+            return changed;
         }
 
         // Load newly installed extensions into the live extension loader and trigger activation.
@@ -2399,6 +2591,7 @@ impl RuntimeLoop {
         // Check if running ext host exited unexpectedly (crash detection)
         if let Some(proc) = &self.ext_host_process {
             if !proc.is_running() && !self.ext_host_shutting_down {
+                changed = true;
                 self.ext_host_process = None;
                 self.ext_host_last_healthy_at = None;
                 {
@@ -2430,9 +2623,13 @@ impl RuntimeLoop {
                     if let Some(bridge) = window.language_bridge.clone() {
                         self.watchdog.mark_ping_sent(now);
                         let slot = Arc::clone(&self.pending_heartbeat_result);
+                        let wake = Arc::clone(&self.wake_callback);
                         self.runtime.handle().spawn(async move {
                             let res = bridge.ping_ext_host().await;
                             *slot.lock() = Some((Instant::now(), res));
+                            if let Some(cb) = wake.lock().as_ref().cloned() {
+                                cb();
+                            }
                         });
                     }
                 }
@@ -2441,6 +2638,7 @@ impl RuntimeLoop {
                     WatchdogHealth::Unresponsive { .. } => {
                         if !self.watchdog_warning_shown {
                             self.watchdog_warning_shown = true;
+                            changed = true;
                             push_warning_notification(
                                 window,
                                 "Extension Host unresponsive — use 'Developer: Restart Extension Host' to restart.",
@@ -2450,6 +2648,7 @@ impl RuntimeLoop {
                     WatchdogHealth::RestartLimitReached { .. } => {
                         if !self.watchdog_warning_shown {
                             self.watchdog_warning_shown = true;
+                            changed = true;
                             push_warning_notification(
                                 window,
                                 "Extension Host unresponsive and reached auto-restart limit.",
@@ -2469,6 +2668,7 @@ impl RuntimeLoop {
         // Handle scheduled restart
         if let Some(deadline) = self.ext_host_next_restart_at {
             if Instant::now() >= deadline {
+                changed = true;
                 self.ext_host_next_restart_at = None;
                 self.ext_host_restart_count += 1;
                 if self.spawn_ext_host(window) {
@@ -2479,7 +2679,7 @@ impl RuntimeLoop {
                     }
                 }
             }
-            return;
+            return changed;
         }
 
         if self.config.spawn_ext_host_on_startup && self.ext_host_process.is_none() {
@@ -2492,18 +2692,29 @@ impl RuntimeLoop {
             self.trigger_activation_event(window, "*");
         }
 
-        // "onLanguage:<lang>" for open editors
-        let open_langs: Vec<String> = window
-            .view
-            .editor_area
-            .editors
-            .values()
-            .filter_map(|ed| ed.document.as_ref().map(|d| d.read().language_id.clone()))
-            .collect();
-        for lang in open_langs {
-            let event = format!("onLanguage:{lang}");
-            if self.dispatched_activation_events.insert(event.clone()) {
-                self.trigger_activation_event(window, &event);
+        // "onLanguage:<lang>" for open editors (only allocate if an unseen language exists)
+        let has_unseen_lang = window.view.editor_area.editors.values().any(|ed| {
+            ed.document.as_ref().is_some_and(|d| {
+                let guard = d.read();
+                let mut key = String::with_capacity(11 + guard.language_id.len());
+                key.push_str("onLanguage:");
+                key.push_str(&guard.language_id);
+                !self.dispatched_activation_events.contains(&key)
+            })
+        });
+        if has_unseen_lang {
+            let open_langs: Vec<String> = window
+                .view
+                .editor_area
+                .editors
+                .values()
+                .filter_map(|ed| ed.document.as_ref().map(|d| d.read().language_id.clone()))
+                .collect();
+            for lang in open_langs {
+                let event = format!("onLanguage:{lang}");
+                if self.dispatched_activation_events.insert(event.clone()) {
+                    self.trigger_activation_event(window, &event);
+                }
             }
         }
 
@@ -2520,7 +2731,9 @@ impl RuntimeLoop {
             let event = format!("onCommand:{cmd}");
             self.dispatched_activation_events.insert(event.clone());
             self.trigger_activation_event(window, &event);
+            changed = true;
         }
+        changed
     }
 
     fn spawn_ext_host(&mut self, window: &WorkbenchWindow) -> bool {
@@ -2628,9 +2841,13 @@ impl RuntimeLoop {
 
         let id = ext_id.to_string();
         let activating = Arc::clone(&self.activating_extension_ids);
+        let wake = Arc::clone(&self.wake_callback);
         self.runtime.handle().spawn(async move {
             let _ = bridge.activate_extension(&id).await;
             activating.lock().remove(&id);
+            if let Some(cb) = wake.lock().as_ref().cloned() {
+                cb();
+            }
         });
     }
 
@@ -3510,6 +3727,72 @@ exports.activate = (context) => {
             .any(|n| n.id == "builtin:crashRecovery"));
         clean_next.runtime_loop.shutdown(&mut clean_next.window);
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_runtime_loop_idle_wake_deadline_and_change_reporting() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_rt_idle_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let user_data = tmp.join("user-data");
+        let ext_dir = tmp.join("extensions");
+        let ws = tmp.join("workspace");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("idle.txt");
+        std::fs::write(&file_a, "hello idle world\n").unwrap();
+
+        let opts = CliOptions {
+            paths: vec![ws.clone()],
+            user_data_dir: Some(user_data.clone()),
+            extensions_dir: Some(ext_dir.clone()),
+            disable_extensions: true,
+            ..CliOptions::default()
+        };
+
+        let mut app = bootstrap_app(&opts, false).unwrap();
+        assert!(app.window.open_path(&file_a, false));
+
+        // First tick settles startup watches and initial sync
+        let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+        // Subsequent idle tick reports no change (so desktop skips redraw & native sync)
+        assert!(!app.runtime_loop.tick_reporting_change(&mut app.window));
+        assert!(
+            !app.window.has_active_background_work(),
+            "idle window should not report active background work"
+        );
+        assert!(
+            !app.window.has_active_lsp_clients(),
+            "plaintext window should not have active LSP clients"
+        );
+        assert_eq!(app.runtime_loop.auto_save.next_deadline(), None);
+        assert_eq!(app.window.backup_service.next_flush_deadline(), None);
+        assert!(app.runtime_loop.fs_events.lock().is_empty());
+        assert!(!app.runtime_loop.updater.is_checking());
+        // Completely idle with clean buffer and auto-updates off -> None (ControlFlow::Wait)
+        assert_eq!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now()),
+            None
+        );
+
+        // Editing the buffer schedules a bounded hot-exit backup deadline
+        if let Some(ed) = app.window.view.editor_area.active_editor_mut() {
+            ed.insert_text("// dirty\n");
+        }
+        app.window.view.editor_area.sync_dirty_states();
+        let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+        assert!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now())
+                .is_some(),
+            "dirty buffer with pending backup flush must schedule a wake deadline"
+        );
+
+        app.runtime_loop.shutdown(&mut app.window);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

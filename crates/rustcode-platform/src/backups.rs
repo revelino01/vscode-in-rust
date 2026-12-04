@@ -313,6 +313,27 @@ impl BackupService {
             || g.persisted_uris.contains(uri)
     }
 
+    /// Whether any backup is currently pending, staged, or persisted.
+    pub fn has_tracked_backups(&self) -> bool {
+        let g = self.inner.lock();
+        !g.pending.is_empty()
+            || !g.staged_fingerprints.is_empty()
+            || !g.persisted_uris.is_empty()
+    }
+
+    /// Earliest instant at which a pending debounced backup becomes due to flush.
+    pub fn next_flush_deadline(&self) -> Option<Instant> {
+        let g = self.inner.lock();
+        if g.hot_exit_mode == HotExitMode::Off || g.pending.is_empty() {
+            return None;
+        }
+        let delay = g.debounce_delay;
+        g.pending
+            .values()
+            .map(|p| p.last_edited_at + delay)
+            .min()
+    }
+
     pub fn pending_count(&self) -> usize {
         self.inner.lock().pending.len()
     }

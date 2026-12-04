@@ -379,6 +379,7 @@ mod tests {
     fn test_smooth_scroll_eases_to_its_target() {
         let mut view = editor("a");
         view.scroll_target = Some(10.0);
+        assert!(view.has_active_smooth_scroll());
         assert!(view.advance_smooth_scroll());
         assert!(view.scroll_top > 0.0 && view.scroll_top < 10.0);
         let mut frames = 0;
@@ -387,6 +388,40 @@ mod tests {
             assert!(frames < 100);
         }
         assert_eq!(view.scroll_top, 10.0);
+        assert!(!view.has_active_smooth_scroll());
+    }
+
+    #[test]
+    fn test_smooth_scroll_dt_is_framerate_independent_and_settles() {
+        // 60 Hz (6 frames of 1/60s = 100ms) vs 120 Hz (12 frames of 1/120s = 100ms)
+        let mut v60 = editor("a");
+        v60.scroll_target = Some(12.0);
+        for _ in 0..6 {
+            v60.advance_smooth_scroll_dt(1.0 / 60.0);
+        }
+
+        let mut v120 = editor("a");
+        v120.scroll_target = Some(12.0);
+        for _ in 0..12 {
+            v120.advance_smooth_scroll_dt(1.0 / 120.0);
+        }
+
+        assert!(
+            (v60.scroll_top - v120.scroll_top).abs() < 0.02,
+            "expected framerate-independent progress: 60Hz={} vs 120Hz={}",
+            v60.scroll_top,
+            v120.scroll_top
+        );
+
+        // Once settled, subsequent steps return false and do not keep animating.
+        let mut steps = 0;
+        while v120.advance_smooth_scroll_dt(1.0 / 120.0) {
+            steps += 1;
+            assert!(steps < 200);
+        }
+        assert!(!v120.has_active_smooth_scroll());
+        assert!(!v120.advance_smooth_scroll_dt(1.0 / 120.0));
+        assert_eq!(v120.scroll_top, 12.0);
     }
 
     #[test]

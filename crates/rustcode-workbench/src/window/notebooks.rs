@@ -36,6 +36,12 @@ pub(super) struct NotebookRunState {
     picker_uri: Option<String>,
 }
 
+impl NotebookRunState {
+    pub(super) fn is_active(&self) -> bool {
+        !self.pending.is_empty() || !self.watches.is_empty()
+    }
+}
+
 fn cell_output_from_ext(output: &ExtNotebookCellOutput) -> CellOutput {
     if let Some(item) = output.items.first() {
         let text = String::from_utf8_lossy(&item.data).into_owned();

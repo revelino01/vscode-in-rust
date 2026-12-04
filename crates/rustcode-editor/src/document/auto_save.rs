@@ -84,6 +84,14 @@ impl AutoSaveService {
         }
     }
 
+    /// Earliest instant at which a pending `AfterDelay` auto-save expires.
+    pub fn next_deadline(&self) -> Option<Instant> {
+        if self.config.mode != AutoSaveMode::AfterDelay {
+            return None;
+        }
+        self.pending_delay_saves.values().copied().min()
+    }
+
     /// Periodic tick for `AfterDelay` mode to save expired documents.
     pub fn tick(&mut self, fs: &FileSystemService) -> Vec<Result<FileMetadata, FileSystemError>> {
         if self.config.mode != AutoSaveMode::AfterDelay {

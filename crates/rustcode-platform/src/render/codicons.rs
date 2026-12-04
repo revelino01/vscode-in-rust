@@ -1004,7 +1004,7 @@ mod tests {
             bounds,
             &font,
             font.font_size,
-            crate::render::color::Rgba::WHITE,
+            crate::render::color::Rgba::white(),
             false,
             false,
             false,

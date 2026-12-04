@@ -187,34 +187,72 @@ impl KeybindingService {
         self.bindings.write().push(binding);
     }
 
-    /// Lookup formatted keybinding display string for a command ID.
-    pub fn lookup_keybinding(&self, command: &str) -> Option<String> {
-        let bindings = self.bindings.read();
-        for b in bindings.iter() {
-            if b.command == command {
-                return Some(b.chord.to_display_string());
-            }
+    fn matches_command_or_alias(candidate: &str, requested: &str) -> bool {
+        if candidate == requested {
+            return true;
         }
-        None
+        Self::command_aliases(requested).contains(&candidate)
     }
 
-    /// The binding that wins for `command` (the one registered last).
-    pub fn effective_keybinding(&self, command: &str) -> Option<String> {
-        self.bindings
-            .read()
+    fn command_aliases(command: &str) -> &'static [&'static str] {
+        match command {
+            "workbench.action.toggleSidebarVisibility" | "workbench.action.toggleSidebar" => &[
+                "workbench.action.toggleSidebarVisibility",
+                "workbench.action.toggleSidebar",
+            ],
+            "renameFile" | "explorer.rename" => &["renameFile", "explorer.rename"],
+            "deleteFile" | "explorer.delete" => &["deleteFile", "explorer.delete"],
+            "undo" | "editor.action.undo" => &["undo", "editor.action.undo"],
+            "redo" | "editor.action.redo" => &["redo", "editor.action.redo"],
+            "editor.action.goToReferences" | "editor.action.referenceSearch.trigger" => &[
+                "editor.action.goToReferences",
+                "editor.action.referenceSearch.trigger",
+            ],
+            "workbench.action.debug.continue" | "debug.continue" => {
+                &["workbench.action.debug.continue", "debug.continue"]
+            }
+            "workbench.action.debug.stepOver" | "debug.stepOver" => {
+                &["workbench.action.debug.stepOver", "debug.stepOver"]
+            }
+            _ => &[],
+        }
+    }
+
+    /// Lookup formatted keybinding display string for a command ID (falling back to canonical aliases).
+    pub fn lookup_keybinding(&self, command: &str) -> Option<String> {
+        let bindings = self.bindings.read();
+        if let Some(b) = bindings.iter().find(|b| b.command == command) {
+            return Some(b.chord.to_display_string());
+        }
+        bindings
             .iter()
-            .rev()
-            .find(|b| b.command == command)
+            .find(|b| Self::matches_command_or_alias(&b.command, command))
             .map(|b| b.chord.to_display_string())
     }
 
-    /// The `when` clause of the binding registered last for `command`.
-    pub fn when_clause(&self, command: &str) -> Option<String> {
-        self.raw_entries
-            .read()
+    /// The binding that wins for `command` (the one registered last, with alias fallback).
+    pub fn effective_keybinding(&self, command: &str) -> Option<String> {
+        let bindings = self.bindings.read();
+        if let Some(b) = bindings.iter().rev().find(|b| b.command == command) {
+            return Some(b.chord.to_display_string());
+        }
+        bindings
             .iter()
             .rev()
-            .find(|e| e.command == command)
+            .find(|b| Self::matches_command_or_alias(&b.command, command))
+            .map(|b| b.chord.to_display_string())
+    }
+
+    /// The `when` clause of the binding registered last for `command` (with alias fallback).
+    pub fn when_clause(&self, command: &str) -> Option<String> {
+        let entries = self.raw_entries.read();
+        if let Some(e) = entries.iter().rev().find(|e| e.command == command) {
+            return e.when.clone();
+        }
+        entries
+            .iter()
+            .rev()
+            .find(|e| Self::matches_command_or_alias(&e.command, command))
             .and_then(|e| e.when.clone())
     }
 
@@ -284,6 +322,29 @@ impl KeybindingService {
         }
     }
 
+    /// Update or remove a user keybinding for `command` in `keybindings.json` while
+    /// preserving all existing JSONC comments and formatting.
+    pub fn save_user_keybinding_to_disk(
+        path: &Path,
+        command: &str,
+        chord: &str,
+    ) -> Result<(), String> {
+        let existing = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(format!(
+                    "Failed to read user keybindings '{}': {}",
+                    path.display(),
+                    err
+                ));
+            }
+        };
+        let updated =
+            crate::configuration::jsonc_save::update_keybindings_jsonc(&existing, command, chord)?;
+        crate::configuration::jsonc_save::atomic_write_text(path, &updated)
+    }
+
     /// Process a key press event. Returns Some(command_id) if a binding triggered,
     /// or None if no match or if awaiting the second key of a chord.
     pub fn handle_key(&self, key: &KeyCombo, context: &ContextKeyService) -> Option<String> {
@@ -349,21 +410,190 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_default_keymaps_have_no_conflicting_bindings() {
-        for keymap in [
-            include_str!("../../../../resources/default-keymaps/linux.json"),
-            include_str!("../../../../resources/default-keymaps/macos.json"),
-            include_str!("../../../../resources/default-keymaps/windows.json"),
+    fn test_default_keymaps_have_no_conflicting_or_shadowed_bindings() {
+        for (name, keymap) in [
+            (
+                "linux",
+                include_str!("../../../../resources/default-keymaps/linux.json"),
+            ),
+            (
+                "macos",
+                include_str!("../../../../resources/default-keymaps/macos.json"),
+            ),
+            (
+                "windows",
+                include_str!("../../../../resources/default-keymaps/windows.json"),
+            ),
         ] {
-            let (_, entries) = KeybindingService::parse_entries(keymap).unwrap();
-            let mut seen = std::collections::HashMap::new();
-            for entry in &entries {
-                let key = (entry.key.to_ascii_lowercase(), entry.when.clone());
-                if let Some(previous) = seen.insert(key, entry.command.clone()) {
-                    assert_eq!(previous, entry.command, "conflicting binding {}", entry.key);
+            let (resolved, entries) = KeybindingService::parse_entries(keymap).unwrap();
+            assert_eq!(
+                resolved.len(),
+                entries.len(),
+                "{name}: every entry in default keymap must parse as a valid KeyChord"
+            );
+
+            // 1. No duplicate (normalized KeyChord, when) pointing to different commands
+            let mut seen_exact: std::collections::HashMap<(KeyChord, Option<String>), String> =
+                std::collections::HashMap::new();
+            // 2. Track every prior binding per normalized KeyChord to catch shadowing:
+            //    since handle_key resolves in reverse order, an unconditional binding AFTER
+            //    a conditional binding on the same normalized chord completely shadows it!
+            let mut seen_chords: std::collections::HashMap<KeyChord, Vec<(Option<String>, String)>> =
+                std::collections::HashMap::new();
+
+            for (binding, raw) in resolved.iter().zip(entries.iter()) {
+                let exact_key = (binding.chord.clone(), raw.when.clone());
+                if let Some(previous) = seen_exact.insert(exact_key, raw.command.clone()) {
+                    assert_eq!(
+                        previous, raw.command,
+                        "{name}: conflicting normalized binding {} ({:?})",
+                        raw.key, binding.chord
+                    );
                 }
+
+                let prior = seen_chords.entry(binding.chord.clone()).or_default();
+                if raw.when.is_none() {
+                    for (prev_when, prev_cmd) in prior.iter() {
+                        assert_eq!(
+                            prev_cmd, &raw.command,
+                            "{name}: unconditional binding '{}' ({}) shadows earlier '{}' (when={:?})",
+                            raw.key, raw.command, prev_cmd, prev_when
+                        );
+                    }
+                }
+                prior.push((raw.when.clone(), raw.command.clone()));
             }
         }
+    }
+
+    #[test]
+    fn test_macos_previously_shadowed_and_output_toggle_bindings_resolve() {
+        let mac = KeybindingService::new();
+        mac.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/linux.json"
+        ))
+        .unwrap();
+        mac.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/macos.json"
+        ))
+        .unwrap();
+
+        let ctx = ContextKeyService::new();
+        ctx.set_bool("editorTextFocus", true);
+        ctx.set_bool("foldingEnabled", true);
+
+        // 1. editor.fold / editor.unfold resolve on Alt+Cmd+[ / Alt+Cmd+]
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("alt+cmd+[").unwrap(), &ctx)
+                .as_deref(),
+            Some("editor.fold")
+        );
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("alt+cmd+]").unwrap(), &ctx)
+                .as_deref(),
+            Some("editor.unfold")
+        );
+        // Shift+Cmd+[ / Shift+Cmd+] remain previousEditor / nextEditor
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("shift+cmd+[").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.previousEditor")
+        );
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("shift+cmd+]").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.nextEditor")
+        );
+
+        // 2. Cmd+Shift+F resolves findInFiles (regardless of modifier order)
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+shift+f").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.findInFiles")
+        );
+
+        // 3. Cmd+\ splits editor normally, and splits terminal when terminalFocus is true
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+\\").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.splitEditor")
+        );
+        ctx.set_bool("terminalFocus", true);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+\\").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.terminal.split")
+        );
+
+        // 4. Cmd+Shift+U / Ctrl+Shift+U toggle Output BOTH when closed and when open
+        ctx.set_bool("workbench.panel.output.active", false);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+shift+u").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.output.toggleOutput")
+        );
+        ctx.set_bool("workbench.panel.output.active", true);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+shift+u").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.output.toggleOutput")
+        );
+
+        let win = KeybindingService::new();
+        win.load_keybindings_json(include_str!(
+            "../../../../resources/default-keymaps/windows.json"
+        ))
+        .unwrap();
+        ctx.set_bool("workbench.panel.output.active", false);
+        assert_eq!(
+            win.handle_key(&KeyCombo::parse("ctrl+shift+u").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.output.toggleOutput")
+        );
+        ctx.set_bool("workbench.panel.output.active", true);
+        assert_eq!(
+            win.handle_key(&KeyCombo::parse("ctrl+shift+u").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.output.toggleOutput")
+        );
+        // Canonical toggleSidebarVisibility and legacy toggleSidebar alias both look up Ctrl+B
+        assert_eq!(
+            win.lookup_keybinding("workbench.action.toggleSidebarVisibility")
+                .as_deref(),
+            Some("Ctrl+B")
+        );
+        assert_eq!(
+            win.lookup_keybinding("workbench.action.toggleSidebar")
+                .as_deref(),
+            Some("Ctrl+B")
+        );
+    }
+
+    #[test]
+    fn test_save_user_keybinding_to_disk_preserves_comments() {
+        let dir = std::env::temp_dir().join(format!("rustcode_kb_save_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("keybindings.json");
+        std::fs::write(
+            &path,
+            "[\n  // Keep my custom comment\n  {\n    \"key\": \"ctrl+alt+r\",\n    \"command\": \"workbench.action.reloadWindow\"\n  }\n]\n",
+        )
+        .unwrap();
+
+        KeybindingService::save_user_keybinding_to_disk(&path, "editor.action.deleteLines", "ctrl+k ctrl+x")
+            .unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("// Keep my custom comment"));
+        assert!(text.contains("ctrl+k ctrl+x"));
+
+        let svc = KeybindingService::new();
+        assert!(svc.load_user_keybindings_from_disk(&path).unwrap());
+        assert_eq!(
+            svc.lookup_keybinding("editor.action.deleteLines").as_deref(),
+            Some("Ctrl+K Ctrl+X")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -398,9 +628,9 @@ mod tests {
         let c_combo = KeyCombo::parse("ctrl+c").unwrap();
         assert_eq!(service.handle_key(&c_combo, &context), None);
 
-        // Second attempt with context active
-        assert_eq!(service.handle_key(&k_combo, &context), None);
+        // Second attempt with context active before starting chord
         context.set_bool("editorTextFocus", true);
+        assert_eq!(service.handle_key(&k_combo, &context), None);
         let chord_cmd = service.handle_key(&c_combo, &context);
         assert_eq!(chord_cmd, Some("editor.action.addCommentLine".to_string()));
     }

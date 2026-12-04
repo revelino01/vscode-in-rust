@@ -97,7 +97,7 @@ jobs:
         shell: pwsh
         run: |
           $env:CARGO_TARGET_DIR = "$PWD\target\${{ matrix.target }}"
-          pwsh -File scripts/package.ps1 -Version "$($env:RELEASE_TAG.TrimStart('v'))"
+          pwsh -File scripts/package.ps1 -Desktop -Version "$($env:RELEASE_TAG.TrimStart('v'))"
 
       - name: Build installers (Linux/macOS)
         if: runner.os != 'Windows'
@@ -114,7 +114,7 @@ jobs:
         run: |
           arch="${{ matrix.target }}"; arch="${arch%%-*}"
           os="$(uname -s | tr '[:upper:]' '[:lower:]')"
-          bash scripts/package-installers.sh --version "${RELEASE_TAG#v}" \
+          RUSTCODE_PACKAGE_ARCH="${arch}" bash scripts/package-installers.sh --version "${RELEASE_TAG#v}" \
             --bundle-dir "dist/rustcode-${RELEASE_TAG#v}-${os}-${arch}"
 
       - name: Build installers (Windows)

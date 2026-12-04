@@ -10,10 +10,18 @@ const {
   FileType,
   FileSystemError,
   EndOfLine,
+  TextDocumentSaveReason,
 } = require('./types');
 
 const _fsProviders = new Map();
 const _contentProviders = new Map();
+const _fileSystemWatchers = new Map();
+const _openNotebooks = new Map();
+
+let nextWatcherId = 1;
+
+// Default VS Code word regex built via string so JS static delimiter checks never trip on regex literals.
+const DEFAULT_WORD_PATTERN_SRC = '(-?\\d*\\.\\d\\w*)|([^`~!@#%^&*()\\-=+\\[{\\]}\\\\\\|;:\'",.<>/?\\s]+)';
 
 function hasOwn(obj, key) {
   return Object.prototype.hasOwnProperty.call(obj, key);
@@ -177,10 +185,14 @@ function deepMergeConfig(target, src) {
 
 const _configCache = {
   root: {},
+  defaults: null,
+  global: null,
+  workspace: null,
   folders: new Map(), // normFsPath -> object
 };
 
 let _workspaceFolders = [];
+let _workspaceFile = undefined;
 let _isWorkspaceTrusted = true;
 const _openDocuments = new Map();
 
@@ -191,6 +203,33 @@ const _onDidOpenTextDocument = new EventEmitter();
 const _onDidChangeTextDocument = new EventEmitter();
 const _onDidSaveTextDocument = new EventEmitter();
 const _onDidCloseTextDocument = new EventEmitter();
+const _onDidCreateFiles = new EventEmitter();
+const _onDidDeleteFiles = new EventEmitter();
+const _onDidRenameFiles = new EventEmitter();
+const _onDidOpenNotebookDocument = new EventEmitter();
+const _onDidCloseNotebookDocument = new EventEmitter();
+const _onDidChangeNotebookDocument = new EventEmitter();
+const _onDidSaveNotebookDocument = new EventEmitter();
+
+// Keep track of raw will-listeners so we can collect waitUntil() promises reliably.
+const _willSaveListeners = new Set();
+const _willCreateListeners = new Set();
+const _willDeleteListeners = new Set();
+const _willRenameListeners = new Set();
+
+function makeWillEvent(listenerSet) {
+  return function onWillEvent(listener, thisArgs, disposables) {
+    const fn = thisArgs !== undefined && thisArgs !== null ? listener.bind(thisArgs) : listener;
+    listenerSet.add(fn);
+    const disp = new Disposable(() => {
+      listenerSet.delete(fn);
+    });
+    if (Array.isArray(disposables)) {
+      disposables.push(disp);
+    }
+    return disp;
+  };
+}
 
 function normalizeWorkspaceFolder(raw, fallbackIdx = 0) {
   if (!raw || typeof raw !== 'object') {
@@ -242,20 +281,77 @@ function resolveScopeFsPath(scope) {
   return null;
 }
 
-function getMergedConfigFromCache(section, scope) {
-  let merged = _configCache.root || {};
+function resolveScopeLanguageId(scope) {
+  if (scope && typeof scope === 'object' && typeof scope.languageId === 'string' && scope.languageId) {
+    return scope.languageId;
+  }
+  return null;
+}
+
+function findMatchingFolderConfig(scope) {
   const scopePath = resolveScopeFsPath(scope);
-  if (scopePath && _configCache.folders.size > 0) {
-    const scopeNorm = normalizePathForCompare(scopePath);
-    const matching = [];
-    for (const [folderNorm, folderCfg] of _configCache.folders.entries()) {
-      if (pathStartsWithNormalized(scopeNorm, folderNorm)) {
-        matching.push([folderNorm, folderCfg]);
+  if (!scopePath || _configCache.folders.size === 0) {
+    return null;
+  }
+  const scopeNorm = normalizePathForCompare(scopePath);
+  const matching = [];
+  for (const [folderNorm, folderCfg] of _configCache.folders.entries()) {
+    if (pathStartsWithNormalized(scopeNorm, folderNorm)) {
+      matching.push([folderNorm, folderCfg]);
+    }
+  }
+  if (matching.length === 0) return null;
+  matching.sort((a, b) => a[0].length - b[0].length);
+  let merged = {};
+  for (const [, cfg] of matching) {
+    merged = deepMergeConfig(merged, cfg);
+  }
+  return merged;
+}
+
+function lookupLanguageOverrideValue(layerObj, languageId, fullKey) {
+  if (!layerObj || typeof layerObj !== 'object' || !languageId) {
+    return undefined;
+  }
+  const blockKey = `[${languageId}]`;
+  const block = layerObj[blockKey];
+  if (!block || typeof block !== 'object') {
+    return undefined;
+  }
+  return traverseConfigSection(block, fullKey);
+}
+
+function collectLanguageOverrideIds(fullKey) {
+  const ids = new Set();
+  const layers = [_configCache.defaults, _configCache.global, _configCache.workspace, _configCache.root];
+  for (const cfg of _configCache.folders.values()) {
+    layers.push(cfg);
+  }
+  for (const layer of layers) {
+    if (!layer || typeof layer !== 'object') continue;
+    for (const k of Object.keys(layer)) {
+      if (k.startsWith('[') && k.endsWith(']') && k.length > 2) {
+        const block = layer[k];
+        if (block && typeof block === 'object' && traverseConfigSection(block, fullKey) !== undefined) {
+          ids.add(k.slice(1, -1));
+        }
       }
     }
-    matching.sort((a, b) => a[0].length - b[0].length);
-    for (const [, folderCfg] of matching) {
-      merged = deepMergeConfig(merged, folderCfg);
+  }
+  return ids.size > 0 ? Array.from(ids) : undefined;
+}
+
+function getMergedConfigFromCache(section, scope) {
+  let merged = _configCache.root || {};
+  const folderMerged = findMatchingFolderConfig(scope);
+  if (folderMerged) {
+    merged = deepMergeConfig(merged, folderMerged);
+  }
+  const langId = resolveScopeLanguageId(scope);
+  if (langId) {
+    const langBlock = merged[`[${langId}]`];
+    if (langBlock && typeof langBlock === 'object') {
+      merged = deepMergeConfig(merged, langBlock);
     }
   }
   if (!section) {
@@ -316,30 +412,62 @@ class WorkspaceConfiguration {
 
   inspect(section) {
     const fullKey = (this._section && section) ? `${this._section}.${section}` : (this._section || section || '');
-    const remote = rpc.callSync('workspace.inspectConfiguration', {
-      key: fullKey,
-      scope: this._scope,
-    });
-    if (remote && typeof remote === 'object') {
-      return remote;
+    if (rpc.hasSyncTransport()) {
+      const remote = rpc.callSync('workspace.inspectConfiguration', {
+        key: fullKey,
+        scope: this._scope,
+      });
+      if (remote && typeof remote === 'object') {
+        return remote;
+      }
     }
-    const res = this._resolve(section);
-    return {
+
+    // Async-safe layered snapshot resolution (never relies on broken callSync in live Node stdio)
+    const folderCfg = findMatchingFolderConfig(this._scope);
+    const langId = resolveScopeLanguageId(this._scope);
+    const hasLayered = _configCache.defaults !== null || _configCache.global !== null || _configCache.workspace !== null;
+    const defaultValue = _configCache.defaults !== null
+      ? traverseConfigSection(_configCache.defaults, fullKey)
+      : (!hasLayered ? this._resolve(section).value : undefined);
+    const globalValue = _configCache.global !== null
+      ? traverseConfigSection(_configCache.global, fullKey)
+      : undefined;
+    const workspaceValue = _configCache.workspace !== null
+      ? traverseConfigSection(_configCache.workspace, fullKey)
+      : undefined;
+    const workspaceFolderValue = folderCfg
+      ? traverseConfigSection(folderCfg, fullKey)
+      : undefined;
+
+    const result = {
       key: fullKey,
-      defaultValue: res.found ? res.value : undefined,
-      globalValue: undefined,
-      workspaceValue: undefined,
-      workspaceFolderValue: undefined,
+      defaultValue,
+      globalValue,
+      workspaceValue,
+      workspaceFolderValue,
     };
+
+    if (langId) {
+      result.defaultLanguageValue = lookupLanguageOverrideValue(_configCache.defaults, langId, fullKey);
+      result.globalLanguageValue = lookupLanguageOverrideValue(_configCache.global, langId, fullKey);
+      result.workspaceLanguageValue = lookupLanguageOverrideValue(_configCache.workspace, langId, fullKey);
+      result.workspaceFolderLanguageValue = lookupLanguageOverrideValue(folderCfg, langId, fullKey);
+    }
+    const languageIds = collectLanguageOverrideIds(fullKey);
+    if (languageIds) {
+      result.languageIds = languageIds;
+    }
+    return result;
   }
 
-  async update(section, value, configurationTarget) {
+  async update(section, value, configurationTarget, overrideInLanguage) {
     const fullKey = (this._section && section) ? `${this._section}.${section}` : (this._section || section || '');
     const res = await rpc.call('workspace.updateConfiguration', {
       key: fullKey,
       value,
       target: configurationTarget,
       scope: this._scope,
+      overrideInLanguage: Boolean(overrideInLanguage),
     });
     // Refresh local snapshot from Rust if live RPC responded, otherwise update local view directly
     if (res !== null && res !== undefined) {
@@ -367,7 +495,7 @@ class WorkspaceConfiguration {
 
 class TextDocumentProxy {
   constructor(raw) {
-    this.uri = typeof raw.uri === 'string' ? Uri.parse(raw.uri) : raw.uri;
+    this.uri = typeof raw.uri === 'string' ? Uri.parse(raw.uri) : uriFromInput(raw.uri);
     this.fileName = raw.fileName || (this.uri ? this.uri.fsPath : '');
     this.languageId = raw.languageId || 'plaintext';
     this.version = typeof raw.version === 'number' ? raw.version : 1;
@@ -400,6 +528,33 @@ class TextDocumentProxy {
       this._lineStarts.push(0);
       this._lines.push('');
     }
+  }
+
+  _applyContentChanges(changes) {
+    if (!Array.isArray(changes) || changes.length === 0) {
+      return;
+    }
+    for (const ch of changes) {
+      if (!ch || typeof ch.text !== 'string') continue;
+      if (ch.range && ch.range.start && ch.range.end) {
+        const startOff = this.offsetAt(ch.range.start);
+        const endOff = this.offsetAt(ch.range.end);
+        const lo = Math.min(startOff, endOff);
+        const hi = Math.max(startOff, endOff);
+        this.text = this.text.slice(0, lo) + ch.text + this.text.slice(hi);
+        this._rebuildLines();
+      } else if (typeof ch.rangeOffset === 'number' && typeof ch.rangeLength === 'number') {
+        const lo = Math.max(0, Math.min(ch.rangeOffset, this.text.length));
+        const hi = Math.max(lo, Math.min(lo + ch.rangeLength, this.text.length));
+        this.text = this.text.slice(0, lo) + ch.text + this.text.slice(hi);
+        this._rebuildLines();
+      } else {
+        this.text = ch.text;
+        this._rebuildLines();
+      }
+    }
+    this.eol = this.text.indexOf('\r\n') !== -1 ? EndOfLine.CRLF : EndOfLine.LF;
+    this.lineCount = this._lines.length;
   }
 
   _updateFromRaw(raw) {
@@ -486,6 +641,34 @@ class TextDocumentProxy {
     };
   }
 
+  getWordRangeAtPosition(position, regex) {
+    const pos = this.validatePosition(position);
+    const lineText = this._lines[pos.line] || '';
+    let wordRegex;
+    if (regex instanceof RegExp) {
+      const flags = regex.flags.indexOf('g') !== -1 ? regex.flags : regex.flags + 'g';
+      wordRegex = new RegExp(regex.source, flags);
+    } else {
+      wordRegex = new RegExp(DEFAULT_WORD_PATTERN_SRC, 'g');
+    }
+    let match;
+    while ((match = wordRegex.exec(lineText)) !== null) {
+      const start = match.index;
+      const end = start + match[0].length;
+      if (match[0].length === 0) {
+        wordRegex.lastIndex += 1;
+        continue;
+      }
+      if (pos.character >= start && pos.character <= end) {
+        return new Range(pos.line, start, pos.line, end);
+      }
+      if (start > pos.character) {
+        break;
+      }
+    }
+    return undefined;
+  }
+
   async save() {
     const res = await rpc.call('workspace.saveTextDocument', {
       uri: this.uri.toString(),
@@ -496,6 +679,12 @@ class TextDocumentProxy {
     }
     return false;
   }
+}
+
+function getDocumentProxy(uriLike) {
+  if (!uriLike) return undefined;
+  const key = canonicalDocKey(uriLike);
+  return _openDocuments.get(key);
 }
 
 function upsertDocumentProxy(raw) {
@@ -511,6 +700,34 @@ function upsertDocumentProxy(raw) {
     _openDocuments.set(key, doc);
   }
   return doc;
+}
+
+function computeMinimalContentChange(prevDoc, newText) {
+  const oldText = prevDoc.text;
+  if (oldText === newText) {
+    return [];
+  }
+  let prefix = 0;
+  const minLen = Math.min(oldText.length, newText.length);
+  while (prefix < minLen && oldText.charCodeAt(prefix) === newText.charCodeAt(prefix)) {
+    prefix++;
+  }
+  let oldEnd = oldText.length;
+  let newEnd = newText.length;
+  while (oldEnd > prefix && newEnd > prefix && oldText.charCodeAt(oldEnd - 1) === newText.charCodeAt(newEnd - 1)) {
+    oldEnd--;
+    newEnd--;
+  }
+  const startPos = prevDoc.positionAt(prefix);
+  const endPos = prevDoc.positionAt(oldEnd);
+  return [
+    {
+      range: new Range(startPos, endPos),
+      rangeOffset: prefix,
+      rangeLength: oldEnd - prefix,
+      text: newText.slice(prefix, newEnd),
+    },
+  ];
 }
 
 function mapFsRpcError(err, uri) {
@@ -534,7 +751,11 @@ const workspaceFs = {
       return await localProvider.provider.stat(u);
     }
     if (u.scheme && u.scheme !== 'file') {
-      return await rpc.call('workspace.fs.stat', { uri: u.toString() });
+      try {
+        return await rpc.call('workspace.fs.stat', { uri: u.toString() });
+      } catch (err) {
+        throw mapFsRpcError(err, u);
+      }
     }
     try {
       const st = await rpc.call('fs.stat', { path: u.toString() });
@@ -563,7 +784,12 @@ const workspaceFs = {
       return await localProvider.provider.readDirectory(u);
     }
     if (u.scheme && u.scheme !== 'file') {
-      return await rpc.call('workspace.fs.readDirectory', { uri: u.toString() });
+      try {
+        const entries = await rpc.call('workspace.fs.readDirectory', { uri: u.toString() });
+        return Array.isArray(entries) ? entries : [];
+      } catch (err) {
+        throw mapFsRpcError(err, u);
+      }
     }
     try {
       const entries = await rpc.call('fs.readdir', { path: u.toString(), withFileTypes: true });
@@ -597,6 +823,14 @@ const workspaceFs = {
         return;
       }
     }
+    if (u.scheme && u.scheme !== 'file') {
+      try {
+        await rpc.call('workspace.fs.createDirectory', { uri: u.toString() });
+        return;
+      } catch (err) {
+        throw mapFsRpcError(err, u);
+      }
+    }
     try {
       await rpc.call('fs.mkdir', { path: u.toString(), options: { recursive: true } });
     } catch (err) {
@@ -611,10 +845,14 @@ const workspaceFs = {
       return await localProvider.provider.readFile(u);
     }
     if (u.scheme && u.scheme !== 'file') {
-      const bytes = await rpc.call('workspace.fs.readFile', { uri: u.toString() });
-      if (bytes instanceof Uint8Array) return bytes;
-      if (Array.isArray(bytes)) return Uint8Array.from(bytes);
-      return Buffer.from(String(bytes ?? ''), 'utf8');
+      try {
+        const bytes = await rpc.call('workspace.fs.readFile', { uri: u.toString() });
+        if (bytes instanceof Uint8Array) return bytes;
+        if (Array.isArray(bytes)) return Uint8Array.from(bytes);
+        return Buffer.from(String(bytes ?? ''), 'utf8');
+      } catch (err) {
+        throw mapFsRpcError(err, u);
+      }
     }
     try {
       const bytes = await rpc.call('fs.readFile', { path: u.toString(), encoding: null });
@@ -641,9 +879,13 @@ const workspaceFs = {
       }
     }
     if (u.scheme && u.scheme !== 'file') {
-      const data = content instanceof Uint8Array ? Array.from(content) : Array.from(Buffer.from(String(content ?? ''), 'utf8'));
-      await rpc.call('workspace.fs.writeFile', { uri: u.toString(), content: data, options: { create: true, overwrite: true } });
-      return;
+      try {
+        const data = content instanceof Uint8Array ? Array.from(content) : Array.from(Buffer.from(String(content ?? ''), 'utf8'));
+        await rpc.call('workspace.fs.writeFile', { uri: u.toString(), content: data, options: { create: true, overwrite: true } });
+        return;
+      } catch (err) {
+        throw mapFsRpcError(err, u);
+      }
     }
     try {
       const data = content instanceof Uint8Array
@@ -667,6 +909,20 @@ const workspaceFs = {
         return;
       }
     }
+    if (u.scheme && u.scheme !== 'file') {
+      try {
+        await rpc.call('workspace.fs.delete', {
+          uri: u.toString(),
+          options: {
+            recursive: Boolean(options && options.recursive),
+            useTrash: Boolean(options && options.useTrash),
+          },
+        });
+        return;
+      } catch (err) {
+        throw mapFsRpcError(err, u);
+      }
+    }
     try {
       await rpc.call('fs.rm', {
         path: u.toString(),
@@ -684,13 +940,25 @@ const workspaceFs = {
     const src = uriFromInput(source);
     const dst = uriFromInput(target);
     const localProvider = src.scheme && src.scheme !== 'file' ? _fsProviders.get(src.scheme.toLowerCase()) : null;
-    if (localProvider) {
+    if (localProvider && src.scheme.toLowerCase() === dst.scheme.toLowerCase()) {
       if (localProvider.options.isReadonly) {
         throw FileSystemError.NoPermissions(src);
       }
       if (typeof localProvider.provider.rename === 'function') {
         await localProvider.provider.rename(src, dst, { overwrite: Boolean(options && options.overwrite) });
         return;
+      }
+    }
+    if ((src.scheme && src.scheme !== 'file') || (dst.scheme && dst.scheme !== 'file')) {
+      try {
+        await rpc.call('workspace.fs.rename', {
+          source: src.toString(),
+          target: dst.toString(),
+          options: { overwrite: Boolean(options && options.overwrite) },
+        });
+        return;
+      } catch (err) {
+        throw mapFsRpcError(err, src);
       }
     }
     try {
@@ -713,6 +981,33 @@ const workspaceFs = {
   async copy(source, target, options = {}) {
     const src = uriFromInput(source);
     const dst = uriFromInput(target);
+    const srcLocal = src.scheme && src.scheme !== 'file' ? _fsProviders.get(src.scheme.toLowerCase()) : null;
+    const dstLocal = dst.scheme && dst.scheme !== 'file' ? _fsProviders.get(dst.scheme.toLowerCase()) : null;
+    if (srcLocal && dstLocal && src.scheme.toLowerCase() === dst.scheme.toLowerCase()) {
+      if (dstLocal.options.isReadonly) {
+        throw FileSystemError.NoPermissions(dst);
+      }
+      if (typeof srcLocal.provider.copy === 'function') {
+        await srcLocal.provider.copy(src, dst, { overwrite: Boolean(options && options.overwrite) });
+        return;
+      }
+      // Fallback: readFile + writeFile on same local custom provider
+      const bytes = await workspaceFs.readFile(src);
+      await workspaceFs.writeFile(dst, bytes);
+      return;
+    }
+    if ((src.scheme && src.scheme !== 'file') || (dst.scheme && dst.scheme !== 'file')) {
+      try {
+        await rpc.call('workspace.fs.copy', {
+          source: src.toString(),
+          target: dst.toString(),
+          options: { overwrite: Boolean(options && options.overwrite) },
+        });
+        return;
+      } catch (err) {
+        throw mapFsRpcError(err, src);
+      }
+    }
     try {
       const mode = options && options.overwrite ? 0 : 1;
       await rpc.call('fs.copyFile', { src: src.toString(), dest: dst.toString(), mode });
@@ -738,6 +1033,10 @@ const workspace = {
     return _workspaceFolders.slice();
   },
 
+  get workspaceFile() {
+    return _workspaceFile;
+  },
+
   get isTrusted() {
     return _isWorkspaceTrusted;
   },
@@ -748,6 +1047,10 @@ const workspace = {
 
   get textDocuments() {
     return Array.from(_openDocuments.values());
+  },
+
+  get notebookDocuments() {
+    return Array.from(_openNotebooks.values());
   },
 
   fs: workspaceFs,
@@ -771,6 +1074,32 @@ const workspace = {
       }
     }
     return best;
+  },
+
+  updateWorkspaceFolders(start, deleteCount, ...workspaceFoldersToAdd) {
+    if (typeof start !== 'number' || start < 0 || start > _workspaceFolders.length) {
+      return false;
+    }
+    const delCount = typeof deleteCount === 'number' && deleteCount > 0 ? deleteCount : 0;
+    const additions = workspaceFoldersToAdd
+      .filter((f) => f && f.uri)
+      .map((f, idx) => normalizeWorkspaceFolder({ uri: f.uri, name: f.name, index: start + idx }, start + idx));
+
+    const next = _workspaceFolders.slice();
+    const removed = next.splice(start, delCount, ...additions);
+    for (let i = 0; i < next.length; i++) {
+      next[i] = { ...next[i], index: i };
+    }
+    _workspaceFolders = next;
+    rpc.fireAndForget('workspace.updateWorkspaceFolders', {
+      start,
+      deleteCount: delCount,
+      foldersToAdd: additions.map((f) => ({ uri: f.uri.toString(), name: f.name })),
+    });
+    if (additions.length > 0 || removed.length > 0) {
+      _onDidChangeWorkspaceFolders.fire({ added: additions, removed });
+    }
+    return true;
   },
 
   asRelativePath(pathOrUri, includeWorkspaceFolder) {
@@ -805,6 +1134,57 @@ const workspace = {
     return new WorkspaceConfiguration(section, data || {}, scope);
   },
 
+  createFileSystemWatcher(globPattern, ignoreCreateEvents = false, ignoreChangeEvents = false, ignoreDeleteEvents = false) {
+    const id = `fsw_${nextWatcherId++}`;
+    const onDidCreateEmitter = new EventEmitter();
+    const onDidChangeEmitter = new EventEmitter();
+    const onDidDeleteEmitter = new EventEmitter();
+    const serializedPattern = globPattern && typeof globPattern.toJSON === 'function'
+      ? globPattern.toJSON()
+      : String(globPattern ?? '**/*');
+    let disposed = false;
+
+    const watcher = {
+      _id: id,
+      ignoreCreateEvents: Boolean(ignoreCreateEvents),
+      ignoreChangeEvents: Boolean(ignoreChangeEvents),
+      ignoreDeleteEvents: Boolean(ignoreDeleteEvents),
+      onDidCreate: onDidCreateEmitter.event,
+      onDidChange: onDidChangeEmitter.event,
+      onDidDelete: onDidDeleteEmitter.event,
+      _dispatchEvent(type, uriLike) {
+        if (disposed || !uriLike) return;
+        const uri = uriFromInput(uriLike);
+        if ((type === 'create' || type === 'created' || type === 2) && !this.ignoreCreateEvents) {
+          onDidCreateEmitter.fire(uri);
+        } else if ((type === 'change' || type === 'changed' || type === 1) && !this.ignoreChangeEvents) {
+          onDidChangeEmitter.fire(uri);
+        } else if ((type === 'delete' || type === 'deleted' || type === 3) && !this.ignoreDeleteEvents) {
+          onDidDeleteEmitter.fire(uri);
+        }
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        _fileSystemWatchers.delete(id);
+        onDidCreateEmitter.dispose();
+        onDidChangeEmitter.dispose();
+        onDidDeleteEmitter.dispose();
+        rpc.fireAndForget('workspace.disposeFileSystemWatcher', { id });
+      },
+    };
+
+    _fileSystemWatchers.set(id, watcher);
+    rpc.fireAndForget('workspace.createFileSystemWatcher', {
+      id,
+      globPattern: serializedPattern,
+      ignoreCreateEvents: watcher.ignoreCreateEvents,
+      ignoreChangeEvents: watcher.ignoreChangeEvents,
+      ignoreDeleteEvents: watcher.ignoreDeleteEvents,
+    });
+    return watcher;
+  },
+
   async openTextDocument(uriOrFileName) {
     let payload;
     if (uriOrFileName === undefined || uriOrFileName === null) {
@@ -828,6 +1208,56 @@ const workspace = {
       return upsertDocumentProxy(res);
     }
     return res;
+  },
+
+  async openNotebookDocument(uriOrNotebookType, content) {
+    let payload;
+    if (typeof uriOrNotebookType === 'string' && !hasUriScheme(uriOrNotebookType) && content !== undefined) {
+      payload = { notebookType: uriOrNotebookType, content };
+    } else {
+      payload = { uri: uriFromInput(uriOrNotebookType).toString() };
+    }
+    const res = await rpc.call('workspace.openNotebookDocument', payload);
+    if (res && typeof res === 'object') {
+      const uri = res.uri ? uriFromInput(res.uri) : Uri.parse(`untitled:notebook-${Date.now()}`);
+      const doc = {
+        ...res,
+        uri,
+        cellCount: Array.isArray(res.cells) ? res.cells.length : (res.cellCount || 0),
+        getCells(range) {
+          const cells = Array.isArray(res.cells) ? res.cells : [];
+          if (!range) return cells.slice();
+          return cells.slice(range.start || 0, range.end);
+        },
+        cellAt(idx) {
+          return Array.isArray(res.cells) ? res.cells[idx] : undefined;
+        },
+      };
+      _openNotebooks.set(uri.toString(), doc);
+      return doc;
+    }
+    return res;
+  },
+
+  async save(uri) {
+    const u = uriFromInput(uri);
+    const res = await rpc.call('workspace.save', { uri: u.toString() });
+    if (typeof res === 'string' && res) {
+      return uriFromInput(res);
+    }
+    if (res === true) {
+      return u;
+    }
+    return undefined;
+  },
+
+  async saveAs(uri) {
+    const u = uriFromInput(uri);
+    const res = await rpc.call('workspace.saveAs', { uri: u.toString() });
+    if (typeof res === 'string' && res) {
+      return uriFromInput(res);
+    }
+    return undefined;
   },
 
   async saveAll(includeUntitled = false) {
@@ -946,11 +1376,18 @@ const workspace = {
   onDidOpenTextDocument: _onDidOpenTextDocument.event,
   onDidCloseTextDocument: _onDidCloseTextDocument.event,
   onDidChangeTextDocument: _onDidChangeTextDocument.event,
+  onWillSaveTextDocument: makeWillEvent(_willSaveListeners),
   onDidSaveTextDocument: _onDidSaveTextDocument.event,
-  onDidOpenNotebookDocument: rpc.createEvent('notebooks.onDidOpenNotebookDocument'),
-  onDidCloseNotebookDocument: rpc.createEvent('notebooks.onDidCloseNotebookDocument'),
-  onDidChangeNotebookDocument: rpc.createEvent('notebooks.onDidChangeNotebookDocument'),
-  onDidSaveNotebookDocument: rpc.createEvent('notebooks.onDidSaveNotebookDocument'),
+  onWillCreateFiles: makeWillEvent(_willCreateListeners),
+  onDidCreateFiles: _onDidCreateFiles.event,
+  onWillDeleteFiles: makeWillEvent(_willDeleteListeners),
+  onDidDeleteFiles: _onDidDeleteFiles.event,
+  onWillRenameFiles: makeWillEvent(_willRenameListeners),
+  onDidRenameFiles: _onDidRenameFiles.event,
+  onDidOpenNotebookDocument: _onDidOpenNotebookDocument.event,
+  onDidCloseNotebookDocument: _onDidCloseNotebookDocument.event,
+  onDidChangeNotebookDocument: _onDidChangeNotebookDocument.event,
+  onDidSaveNotebookDocument: _onDidSaveNotebookDocument.event,
 };
 
 Object.defineProperty(workspace, '_TextDocumentProxy', {
@@ -965,6 +1402,127 @@ Object.defineProperty(workspace, '_upsertDocumentProxy', {
   value: upsertDocumentProxy,
   enumerable: false,
 });
+Object.defineProperty(workspace, '_getDocumentProxy', {
+  value: getDocumentProxy,
+  enumerable: false,
+});
+Object.defineProperty(workspace, '_dispatchWillSaveTextDocument', {
+  value: async function _dispatchWillSaveTextDocument(params) {
+    const rawDoc = params && (params.document || (params.uri ? { uri: params.uri } : null));
+    const doc = rawDoc
+      ? (getDocumentProxy(rawDoc.uri) || upsertDocumentProxy(rawDoc))
+      : new TextDocumentProxy({ uri: 'untitled:Untitled-1' });
+    const reason = (params && typeof params.reason === 'number') ? params.reason : TextDocumentSaveReason.Manual;
+    const timeoutMs = (params && typeof params.timeoutMs === 'number' && params.timeoutMs > 0) ? params.timeoutMs : 1500;
+    const waitPromises = [];
+    const ev = {
+      document: doc,
+      reason,
+      waitUntil(thenable) {
+        if (thenable !== undefined && thenable !== null) {
+          waitPromises.push(Promise.resolve(thenable));
+        }
+      },
+    };
+    for (const listener of Array.from(_willSaveListeners)) {
+      try {
+        listener(ev);
+      } catch (err) {
+        console.error('[RustCode ExtHost] Error in onWillSaveTextDocument listener:', err);
+      }
+    }
+    if (waitPromises.length === 0) {
+      return { edits: [] };
+    }
+    let timer = null;
+    const timeoutPromise = new Promise((resolve) => {
+      timer = setTimeout(() => resolve('__timeout__'), timeoutMs);
+    });
+    const settled = await Promise.race([Promise.allSettled(waitPromises), timeoutPromise]);
+    if (timer) clearTimeout(timer);
+    const edits = [];
+    if (Array.isArray(settled)) {
+      for (const item of settled) {
+        if (item.status === 'fulfilled' && Array.isArray(item.value)) {
+          for (const edit of item.value) {
+            if (edit && typeof edit === 'object') {
+              edits.push(edit);
+            }
+          }
+        }
+      }
+    }
+    return { edits };
+  },
+  enumerable: false,
+});
+Object.defineProperty(workspace, '_dispatchWillFileOp', {
+  value: async function _dispatchWillFileOp(method, params) {
+    let listenerSet = null;
+    let filesPayload = [];
+    if (method === 'workspace.willCreateFiles') {
+      listenerSet = _willCreateListeners;
+      filesPayload = Array.isArray(params.files) ? params.files.map(uriFromInput) : [];
+    } else if (method === 'workspace.willDeleteFiles') {
+      listenerSet = _willDeleteListeners;
+      filesPayload = Array.isArray(params.files) ? params.files.map(uriFromInput) : [];
+    } else if (method === 'workspace.willRenameFiles') {
+      listenerSet = _willRenameListeners;
+      filesPayload = Array.isArray(params.files)
+        ? params.files.map((f) => ({
+            oldUri: uriFromInput(f.oldUri),
+            newUri: uriFromInput(f.newUri),
+          }))
+        : [];
+    }
+    if (!listenerSet || listenerSet.size === 0) {
+      return { edits: [] };
+    }
+    const { token, cleanup } = rpc.createCancellationToken(params);
+    const waitPromises = [];
+    const ev = {
+      token,
+      files: filesPayload,
+      waitUntil(thenable) {
+        if (thenable !== undefined && thenable !== null) {
+          waitPromises.push(Promise.resolve(thenable));
+        }
+      },
+    };
+    try {
+      for (const listener of Array.from(listenerSet)) {
+        try {
+          listener(ev);
+        } catch (err) {
+          console.error(`[RustCode ExtHost] Error in ${method} listener:`, err);
+        }
+      }
+      if (waitPromises.length === 0) {
+        return { edits: [] };
+      }
+      const timeoutMs = (params && typeof params.timeoutMs === 'number' && params.timeoutMs > 0) ? params.timeoutMs : 1500;
+      let timer = null;
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => resolve('__timeout__'), timeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+      });
+      const settled = await Promise.race([Promise.allSettled(waitPromises), timeoutPromise]);
+      if (timer) clearTimeout(timer);
+      const edits = [];
+      if (Array.isArray(settled)) {
+        for (const item of settled) {
+          if (item.status === 'fulfilled' && item.value && typeof item.value === 'object') {
+            edits.push(typeof item.value.toJSON === 'function' ? item.value.toJSON() : item.value);
+          }
+        }
+      }
+      return { edits };
+    } finally {
+      cleanup();
+    }
+  },
+  enumerable: false,
+});
 Object.defineProperty(workspace, '_dispatchVfsRequest', {
   value: async function _dispatchVfsRequest(method, params) {
     const rawUri = params && params.uri ? String(params.uri) : '';
@@ -975,8 +1533,13 @@ Object.defineProperty(workspace, '_dispatchVfsRequest', {
       if (!provider) {
         throw new Error(`TextDocumentContentProvider not registered for scheme '${scheme}'`);
       }
-      const content = await provider.provideTextDocumentContent(uri, params.token || { isCancellationRequested: false });
-      return content === undefined || content === null ? '' : String(content);
+      const { token, cleanup } = rpc.createCancellationToken(params);
+      try {
+        const content = await provider.provideTextDocumentContent(uri, token);
+        return content === undefined || content === null ? '' : String(content);
+      } finally {
+        cleanup();
+      }
     }
     const entry = _fsProviders.get(scheme);
     if (!entry || !entry.provider) {
@@ -1010,8 +1573,17 @@ Object.defineProperty(workspace, '_dispatchVfsRequest', {
         return { created: true };
       case 'vfs.rename':
         if (entry.options.isReadonly) throw FileSystemError.NoPermissions(uri);
-        await p.rename(uri, Uri.parse(params.newUri || ''), params.options || { overwrite: false });
+        await p.rename(uri, Uri.parse(params.newUri || params.target || ''), params.options || { overwrite: false });
         return { renamed: true };
+      case 'vfs.copy':
+        if (entry.options.isReadonly) throw FileSystemError.NoPermissions(uri);
+        if (typeof p.copy === 'function') {
+          await p.copy(uri, Uri.parse(params.newUri || params.target || ''), params.options || { overwrite: false });
+        } else {
+          const bytes = await p.readFile(uri);
+          await p.writeFile(Uri.parse(params.newUri || params.target || ''), bytes, { create: true, overwrite: Boolean(params.options && params.options.overwrite) });
+        }
+        return { copied: true };
       default:
         throw new Error(`Unknown VFS method '${method}'`);
     }
@@ -1029,6 +1601,11 @@ rpc.createEvent('workspace.onDidChangeWorkspaceFolders')((payload) => {
   if (diff.added.length > 0 || diff.removed.length > 0) {
     _onDidChangeWorkspaceFolders.fire(diff);
   }
+});
+
+rpc.createEvent('workspace.onDidChangeWorkspaceFile')((payload) => {
+  const raw = typeof payload === 'string' ? payload : (payload && payload.uri);
+  _workspaceFile = raw ? uriFromInput(raw) : undefined;
 });
 
 rpc.createEvent('workspace.onDidChangeTrust')((payload) => {
@@ -1065,6 +1642,15 @@ rpc.createEvent('workspace.onDidChangeConfiguration')((payload) => {
     .filter(Boolean);
   if (payload && payload.config && typeof payload.config === 'object') {
     _configCache.root = payload.config;
+  }
+  if (payload && payload.defaults && typeof payload.defaults === 'object') {
+    _configCache.defaults = payload.defaults;
+  }
+  if (payload && payload.globalConfig && typeof payload.globalConfig === 'object') {
+    _configCache.global = payload.globalConfig;
+  }
+  if (payload && payload.workspaceConfig && typeof payload.workspaceConfig === 'object') {
+    _configCache.workspace = payload.workspaceConfig;
   }
   if (payload && payload.folderConfigs && typeof payload.folderConfigs === 'object') {
     _configCache.folders.clear();
@@ -1133,11 +1719,45 @@ rpc.createEvent('workspace.onDidOpenTextDocument')((payload) => {
 rpc.createEvent('workspace.onDidChangeTextDocument')((payload) => {
   if (!payload || typeof payload !== 'object') return;
   const rawDoc = payload.document || payload;
-  const doc = upsertDocumentProxy(rawDoc);
+  const key = rawDoc && rawDoc.uri ? canonicalDocKey(rawDoc.uri) : null;
+  const existing = key ? _openDocuments.get(key) : null;
+
+  const rawChanges = Array.isArray(payload.contentChanges) ? payload.contentChanges : [];
+  let revivedChanges = rawChanges.map((ch) => {
+    const range = ch && ch.range && ch.range.start && ch.range.end
+      ? new Range(
+          new Position(ch.range.start.line || 0, ch.range.start.character || 0),
+          new Position(ch.range.end.line || 0, ch.range.end.character || 0)
+        )
+      : undefined;
+    return {
+      range,
+      rangeOffset: typeof ch.rangeOffset === 'number' ? ch.rangeOffset : (range && existing ? existing.offsetAt(range.start) : 0),
+      rangeLength: typeof ch.rangeLength === 'number' ? ch.rangeLength : (range && existing ? Math.max(0, existing.offsetAt(range.end) - existing.offsetAt(range.start)) : 0),
+      text: typeof ch.text === 'string' ? ch.text : '',
+    };
+  });
+
+  let doc;
+  if (existing && typeof rawDoc.text !== 'string' && revivedChanges.length > 0) {
+    // True incremental update: apply contentChanges directly to cached TextDocumentProxy
+    existing._applyContentChanges(revivedChanges);
+    if (typeof rawDoc.version === 'number') existing.version = rawDoc.version;
+    if (rawDoc.isDirty !== undefined) existing.isDirty = Boolean(rawDoc.isDirty);
+    if (rawDoc.languageId !== undefined) existing.languageId = rawDoc.languageId;
+    doc = existing;
+  } else {
+    if (existing && typeof rawDoc.text === 'string' && revivedChanges.length === 0 && existing.text !== rawDoc.text) {
+      // Host sent full text without contentChanges: synthesize minimal incremental diff!
+      revivedChanges = computeMinimalContentChange(existing, rawDoc.text);
+    }
+    doc = upsertDocumentProxy(rawDoc);
+  }
+
   if (doc) {
     _onDidChangeTextDocument.fire({
       document: doc,
-      contentChanges: Array.isArray(payload.contentChanges) ? payload.contentChanges : [],
+      contentChanges: revivedChanges,
       reason: payload.reason === null ? undefined : payload.reason,
     });
   }
@@ -1164,6 +1784,74 @@ rpc.createEvent('workspace.onDidCloseTextDocument')((payload) => {
     doc = new TextDocumentProxy({ ...payload, isClosed: true });
   }
   _onDidCloseTextDocument.fire(doc);
+});
+
+rpc.createEvent('workspace.fileSystemWatcherEvent')((payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  const watcher = payload.id ? _fileSystemWatchers.get(payload.id) : null;
+  if (watcher) {
+    if (Array.isArray(payload.events)) {
+      for (const ev of payload.events) {
+        if (ev) watcher._dispatchEvent(ev.type, ev.uri);
+      }
+    } else if (payload.type && payload.uri) {
+      watcher._dispatchEvent(payload.type, payload.uri);
+    }
+  } else if (!payload.id && payload.type && payload.uri) {
+    for (const w of _fileSystemWatchers.values()) {
+      w._dispatchEvent(payload.type, payload.uri);
+    }
+  }
+});
+
+rpc.createEvent('workspace.onDidCreateFiles')((payload) => {
+  const rawFiles = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.files) ? payload.files : []);
+  _onDidCreateFiles.fire({ files: rawFiles.map(uriFromInput) });
+});
+
+rpc.createEvent('workspace.onDidDeleteFiles')((payload) => {
+  const rawFiles = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.files) ? payload.files : []);
+  _onDidDeleteFiles.fire({ files: rawFiles.map(uriFromInput) });
+});
+
+rpc.createEvent('workspace.onDidRenameFiles')((payload) => {
+  const rawFiles = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.files) ? payload.files : []);
+  _onDidRenameFiles.fire({
+    files: rawFiles.map((f) => ({
+      oldUri: uriFromInput(f.oldUri),
+      newUri: uriFromInput(f.newUri),
+    })),
+  });
+});
+
+rpc.createEvent('notebooks.onDidOpenNotebookDocument')((payload) => {
+  if (payload && typeof payload === 'object' && payload.uri) {
+    const uri = uriFromInput(payload.uri);
+    const doc = { ...payload, uri };
+    _openNotebooks.set(uri.toString(), doc);
+    _onDidOpenNotebookDocument.fire(doc);
+  } else {
+    _onDidOpenNotebookDocument.fire(payload);
+  }
+});
+
+rpc.createEvent('notebooks.onDidCloseNotebookDocument')((payload) => {
+  if (payload && typeof payload === 'object' && payload.uri) {
+    const uri = uriFromInput(payload.uri);
+    const existing = _openNotebooks.get(uri.toString());
+    _openNotebooks.delete(uri.toString());
+    _onDidCloseNotebookDocument.fire(existing || { ...payload, uri });
+  } else {
+    _onDidCloseNotebookDocument.fire(payload);
+  }
+});
+
+rpc.createEvent('notebooks.onDidChangeNotebookDocument')((payload) => {
+  _onDidChangeNotebookDocument.fire(payload);
+});
+
+rpc.createEvent('notebooks.onDidSaveNotebookDocument')((payload) => {
+  _onDidSaveNotebookDocument.fire(payload);
 });
 
 if (rpc.hasSyncTransport()) {
@@ -1202,11 +1890,38 @@ if (typeof rpc.registerInitHook === 'function') {
       }
     } catch (_) {}
     try {
-      const cfg = await rpc.call('workspace.getConfiguration', {});
-      if (cfg && typeof cfg === 'object') {
-        _configCache.root = cfg;
+      const wsFile = await rpc.call('workspace.getWorkspaceFile');
+      if (typeof wsFile === 'string' && wsFile) {
+        _workspaceFile = uriFromInput(wsFile);
       }
     } catch (_) {}
+    try {
+      const snap = await rpc.call('workspace.getConfigurationSnapshot', {});
+      if (snap && typeof snap === 'object') {
+        if (snap.config && typeof snap.config === 'object') _configCache.root = snap.config;
+        if (snap.defaults && typeof snap.defaults === 'object') _configCache.defaults = snap.defaults;
+        if (snap.globalConfig && typeof snap.globalConfig === 'object') _configCache.global = snap.globalConfig;
+        if (snap.workspaceConfig && typeof snap.workspaceConfig === 'object') _configCache.workspace = snap.workspaceConfig;
+        if (snap.folderConfigs && typeof snap.folderConfigs === 'object') {
+          _configCache.folders.clear();
+          for (const [uriStr, cfgVal] of Object.entries(snap.folderConfigs)) {
+            _configCache.folders.set(normalizePathForCompare(uriFromInput(uriStr).fsPath), cfgVal);
+          }
+        }
+      } else {
+        const cfg = await rpc.call('workspace.getConfiguration', {});
+        if (cfg && typeof cfg === 'object') {
+          _configCache.root = cfg;
+        }
+      }
+    } catch (_) {
+      try {
+        const cfg = await rpc.call('workspace.getConfiguration', {});
+        if (cfg && typeof cfg === 'object') {
+          _configCache.root = cfg;
+        }
+      } catch (_err) {}
+    }
     try {
       const docs = await rpc.call('workspace.getTextDocuments');
       if (Array.isArray(docs)) {

@@ -2028,7 +2028,7 @@ exec.end(true, 200);
     assert(JSON.stringify(semTokens.data) === JSON.stringify([0, 3, 4, 0, 1, 1, 4, 3, 1, 2]), 'SemanticTokensBuilder delta mismatch');
 
     const loc = new vscode.Location(vscode.Uri.file('/tmp/a.rs'), new vscode.Range(1, 2, 1, 5));
-    assert(loc.uri === 'file:///tmp/a.rs' && loc.range.start.line === 1, 'Location failed');
+    assert(loc.uri instanceof vscode.Uri && loc.uri.toString() === 'file:///tmp/a.rs' && loc.toJSON().uri === 'file:///tmp/a.rs' && loc.range.start.line === 1, 'Location failed');
 
     const sigHelp = new vscode.SignatureHelp();
     const sigInfo = new vscode.SignatureInformation('fn foo(a: i32)', new vscode.MarkdownString('Docs'));
@@ -2187,6 +2187,1038 @@ exec.end(true, 200);
     const mappedUri = samplePanel.webview.asWebviewUri(vscode.Uri.file('/tmp/assets/app.js'));
     assert(mappedUri.scheme === 'rustcode-webview' && mappedUri.path.endsWith('/assets/app.js'), 'asWebviewUri should map file URI to rustcode-webview');
     samplePanel.dispose();
+  }
+
+  console.log('[Test] Testing Phase 2 M2.1 ESM activation, deactivate(), and vscode.l10n...');
+  {
+    const fs = require('fs');
+    const os = require('os');
+    const nodePath = require('path');
+
+    assert(vscode.version === '1.100.0', 'vscode.version must be 1.100.0');
+    rpc.installVscodeModuleHook();
+    const hookDiag = rpc.getModuleResolutionDiagnostics();
+    assert(hookDiag.hookInstalled === true && hookDiag.esmHookInstalled === true, 'Both CJS and ESM vscode hooks must be installed');
+
+    const tmpRoot = fs.mkdtempSync(nodePath.join(os.tmpdir(), 'rustcode-m2-esm-'));
+    try {
+      // 1. ESM extension via "type": "module" in package.json
+      const esmPkgDir = nodePath.join(tmpRoot, 'esm-pkg');
+      fs.mkdirSync(esmPkgDir, { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(esmPkgDir, 'package.json'),
+        JSON.stringify({ name: 'esm-pkg', version: '1.0.0', type: 'module', main: './index.js' })
+      );
+      fs.writeFileSync(
+        nodePath.join(esmPkgDir, 'index.js'),
+        [
+          "import * as vscode from 'vscode';",
+          "import { Uri, commands, comments } from 'vscode';",
+          "let deactivatedFlag = false;",
+          "let disposedOrder = [];",
+          "export async function activate(context) {",
+          "  context.subscriptions.push({ dispose() { disposedOrder.push('first'); } });",
+          "  context.subscriptions.push({ dispose() { disposedOrder.push('second'); } });",
+          "  context.subscriptions.push(commands.registerCommand('esmPkg.ping', (x) => `pong:${x}:${vscode.version}`));",
+          "  return {",
+          "    sameUriCtor: Uri === vscode.Uri,",
+          "    hasComments: typeof comments.createCommentController === 'function',",
+          "    storageUriIsUri: context.storageUri instanceof Uri,",
+          "    globalStorageUriIsUri: context.globalStorageUri instanceof Uri,",
+          "    logUriIsUri: context.logUri instanceof Uri,",
+          "    extensionUriIsUri: context.extensionUri instanceof Uri,",
+          "    storagePath: context.storageUri.fsPath,",
+          "    globalStoragePath: context.globalStorageUri.fsPath,",
+          "    logPath: context.logUri.fsPath,",
+          "    isDeactivated: () => deactivatedFlag,",
+          "    getDisposedOrder: () => disposedOrder.slice(),",
+          "  };",
+          "}",
+          "export async function deactivate() {",
+          "  await new Promise((r) => setTimeout(r, 10));",
+          "  deactivatedFlag = true;",
+          "}",
+        ].join('\n')
+      );
+
+      // 2. ESM extension via .mjs entry point
+      const mjsDir = nodePath.join(tmpRoot, 'mjs-ext');
+      fs.mkdirSync(mjsDir, { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(mjsDir, 'ext.mjs'),
+        [
+          "import vscode, { Position } from 'vscode';",
+          "export function activate() {",
+          "  return { mjsOk: true, pos: new Position(2, 3), ver: vscode.version };",
+          "}",
+          "export function deactivate() {",
+          "  return new Promise(() => {});", // intentionally hangs to test timeout guard
+          "}",
+        ].join('\n')
+      );
+
+      const actRes1 = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.esm-pkg',
+        extensionPath: esmPkgDir,
+        packageJSON: { name: 'esm-pkg', type: 'module', main: './index.js' },
+      });
+      assert(actRes1 && actRes1.activated === true, 'ESM package activation failed');
+      const esmExt = vscode.extensions.getExtension('test.esm-pkg');
+      assert(esmExt && esmExt.isActive === true, 'ESM extension should be active');
+      assert(esmExt.exports.sameUriCtor === true && esmExt.exports.hasComments === true, 'ESM vscode named imports failed');
+      assert(
+        esmExt.exports.storageUriIsUri &&
+        esmExt.exports.globalStorageUriIsUri &&
+        esmExt.exports.logUriIsUri &&
+        esmExt.exports.extensionUriIsUri,
+        'Context storage/log/extension URIs must be real Uri instances'
+      );
+      assert(
+        !esmExt.exports.storagePath.startsWith(esmPkgDir) &&
+        !esmExt.exports.globalStoragePath.startsWith(esmPkgDir) &&
+        !esmExt.exports.logPath.startsWith(esmPkgDir),
+        'Isolated storage/log directories must NOT live inside extPath'
+      );
+      const pingOut = await vscode.commands.executeCommand('esmPkg.ping', 'ok');
+      assert(pingOut === 'pong:ok:1.100.0', 'ESM-registered command failed: ' + pingOut);
+
+      // Deactivate ESM extension and verify async deactivate() + reverse subscription disposal
+      const deactRes1 = await rpc.handleIncomingRequest('extensions.deactivate', {
+        id: 'test.esm-pkg',
+        reason: 'disable',
+        timeoutMs: 1000,
+      });
+      assert(deactRes1.deactivated === true && deactRes1.hadDeactivate === true && deactRes1.timedOut === false, 'ESM deactivate failed');
+      assert(esmExt.isActive === false, 'ESM extension isActive should be false after deactivate');
+      assert(rpc.hasCommandHandler('esmPkg.ping') === false, 'ESM command subscription should be disposed');
+
+      // Activate .mjs extension and test deactivate timeout + extHost.shutdown
+      const actRes2 = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.mjs-ext',
+        extensionPath: mjsDir,
+        packageJSON: { name: 'mjs-ext', main: './ext.mjs' },
+      });
+      assert(actRes2 && actRes2.activated === true, '.mjs extension activation failed');
+      const mjsExt = vscode.extensions.getExtension('test.mjs-ext');
+      assert(mjsExt && mjsExt.exports && mjsExt.exports.mjsOk === true && mjsExt.exports.pos.line === 2, '.mjs exports mismatch');
+
+      const shutdownRes = await rpc.handleIncomingRequest('extHost.shutdown', { timeoutMs: 60 });
+      assert(shutdownRes.count >= 1, 'extHost.shutdown should deactivate active extensions');
+      const mjsDeact = shutdownRes.deactivated.find((d) => d.id === 'test.mjs-ext');
+      assert(mjsDeact && mjsDeact.timedOut === true, 'Hung deactivate() must time out cleanly');
+
+      // 2b. Extensionless ESM main ("./out/extension" -> out/extension.js), directory main ("./out" -> out/index.js), and extensionless .mjs main ("./out/mod" -> out/mod.mjs)
+      const extlessEsmDir = nodePath.join(tmpRoot, 'extless-esm');
+      fs.mkdirSync(nodePath.join(extlessEsmDir, 'out'), { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(extlessEsmDir, 'package.json'),
+        JSON.stringify({ name: 'extless-esm', version: '1.0.0', type: 'module', main: './out/extension' })
+      );
+      fs.writeFileSync(
+        nodePath.join(extlessEsmDir, 'out', 'extension.js'),
+        "import { version } from 'vscode'; export function activate() { return { kind: 'extless-esm', version }; }\n"
+      );
+      const extlessRes = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.extless-esm',
+        extensionPath: extlessEsmDir,
+        packageJSON: { name: 'extless-esm', type: 'module', main: './out/extension' },
+      });
+      assert(extlessRes && extlessRes.activated === true, 'Extensionless ESM main activation failed');
+      assert(vscode.extensions.getExtension('test.extless-esm').exports.kind === 'extless-esm', 'Extensionless ESM exports mismatch');
+
+      const dirMainEsmDir = nodePath.join(tmpRoot, 'dirmain-esm');
+      fs.mkdirSync(nodePath.join(dirMainEsmDir, 'out'), { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(dirMainEsmDir, 'package.json'),
+        JSON.stringify({ name: 'dirmain-esm', version: '1.0.0', type: 'module', main: './out' })
+      );
+      fs.writeFileSync(
+        nodePath.join(dirMainEsmDir, 'out', 'index.js'),
+        "import { Uri } from 'vscode'; export function activate() { return { kind: 'dirmain-esm', isUri: Uri.file('/a') instanceof Uri }; }\n"
+      );
+      const dirMainRes = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.dirmain-esm',
+        extensionPath: dirMainEsmDir,
+        packageJSON: { name: 'dirmain-esm', type: 'module', main: './out' },
+      });
+      assert(dirMainRes && dirMainRes.activated === true, 'Directory ESM main activation failed');
+      assert(vscode.extensions.getExtension('test.dirmain-esm').exports.isUri === true, 'Directory ESM exports mismatch');
+
+      const extlessMjsDir = nodePath.join(tmpRoot, 'extless-mjs');
+      fs.mkdirSync(nodePath.join(extlessMjsDir, 'out'), { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(extlessMjsDir, 'out', 'mod.mjs'),
+        "import { Position } from 'vscode'; export function activate() { return { kind: 'extless-mjs', line: new Position(4, 1).line }; }\n"
+      );
+      const extlessMjsRes = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.extless-mjs',
+        extensionPath: extlessMjsDir,
+        packageJSON: { name: 'extless-mjs', main: './out/mod' },
+      });
+      assert(extlessMjsRes && extlessMjsRes.activated === true, 'Extensionless .mjs main activation failed');
+      assert(vscode.extensions.getExtension('test.extless-mjs').exports.line === 4, 'Extensionless .mjs exports mismatch');
+
+      // 2c. Late rejection after deactivate() timeout must NOT cause unhandledRejection
+      const lateRejectDir = nodePath.join(tmpRoot, 'late-reject-ext');
+      fs.mkdirSync(lateRejectDir, { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(lateRejectDir, 'index.js'),
+        [
+          'exports.activate = function () { return { ok: true }; };',
+          'exports.deactivate = function () {',
+          '  return new Promise((_, reject) => setTimeout(() => reject(new Error("late deactivate boom")), 60));',
+          '};',
+        ].join('\n')
+      );
+      const lateAct = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.late-reject-ext',
+        extensionPath: lateRejectDir,
+        packageJSON: { name: 'late-reject-ext', main: './index.js' },
+      });
+      assert(lateAct && lateAct.activated === true, 'late-reject-ext activation failed');
+      const unhandledErrors = [];
+      const onUnhandled = (reason) => { unhandledErrors.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const lateDeact = await rpc.handleIncomingRequest('extensions.deactivate', {
+          id: 'test.late-reject-ext',
+          reason: 'disable',
+          timeoutMs: 20,
+        });
+        assert(lateDeact && lateDeact.deactivated === true && lateDeact.timedOut === true, 'late-reject deactivate should time out');
+        await new Promise((r) => setTimeout(r, 100));
+        assert(unhandledErrors.length === 0, 'Late rejection after deactivate timeout leaked unhandledRejection: ' + unhandledErrors.map(String).join(', '));
+      } finally {
+        process.removeListener('unhandledRejection', onUnhandled);
+      }
+
+      await rpc.handleIncomingRequest('extHost.shutdown', { timeoutMs: 200 });
+
+      // 3. vscode.l10n bundle loading, Uri instance, positional/named/comment t()
+      const bundlePath = nodePath.join(tmpRoot, 'bundle.l10n.fr.json');
+      fs.writeFileSync(
+        bundlePath,
+        JSON.stringify({
+          'Hello {0}!': 'Bonjour {0} !',
+          'Open {file} ({count})': 'Ouvrir {file} ({count})',
+          'Save/verb': 'Enregistrer',
+          'Save/noun': 'Sauvegarde',
+        })
+      );
+      const savedL10nEnv = process.env.RUSTCODE_L10N_BUNDLE;
+      try {
+        process.env.RUSTCODE_L10N_BUNDLE = bundlePath;
+        vscode.l10n._reloadFromEnv();
+        assert(vscode.l10n.uri instanceof vscode.Uri, 'l10n.uri must be a real Uri instance');
+        assert(vscode.l10n.bundle && vscode.l10n.bundle['Hello {0}!'] === 'Bonjour {0} !', 'l10n.bundle did not load');
+        assert(vscode.l10n.t('Hello {0}!', 'RustCode') === 'Bonjour RustCode !', 'l10n.t positional failed');
+        assert(vscode.l10n.t('Open {file} ({count})', { file: 'a.rs', count: 3 }) === 'Ouvrir a.rs (3)', 'l10n.t named failed');
+        assert(vscode.l10n.t({ message: 'Save', comment: 'verb' }) === 'Enregistrer', 'l10n.t comment string failed');
+        assert(vscode.l10n.t({ message: 'Save', comment: ['noun'] }) === 'Sauvegarde', 'l10n.t comment array failed');
+        assert(vscode.l10n.t('Fallback {0}', 42) === 'Fallback 42', 'l10n.t fallback failed');
+      } finally {
+        if (savedL10nEnv === undefined) {
+          delete process.env.RUSTCODE_L10N_BUNDLE;
+        } else {
+          process.env.RUSTCODE_L10N_BUNDLE = savedL10nEnv;
+        }
+        vscode.l10n._setBundle(undefined, undefined);
+      }
+    } finally {
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  console.log('[Test] Testing Phase 2 M2.2 Core RPC Contracts (TextDocumentProxy, CancellationToken, Uri, Memento, EnvVarCollection)...');
+  {
+    const savedCallM22 = rpc.call;
+    const capturedRpcs = [];
+    try {
+      rpc.call = async (method, params) => {
+        capturedRpcs.push({ method, params });
+        if (method === 'commands.executeCommand') {
+          return { forwardedCommand: params.command, forwardedArgs: params.args };
+        }
+        if (method === 'storage.getState') {
+          return params.scope === 'global' ? { hydratedKey: 'from-sqlite' } : { wsKey: 7 };
+        }
+        if (method === 'storage.updateState') {
+          return { saved: true };
+        }
+        return null;
+      };
+
+      // Open a multi-line document into cache
+      rpc.dispatchNotification('workspace.onDidOpenTextDocument', {
+        uri: 'file:///proj/demo.ts',
+        fileName: '/proj/demo.ts',
+        languageId: 'typescript',
+        version: 4,
+        isDirty: true,
+        isUntitled: false,
+        text: 'const greeting = "hello_world";\nfunction computeValue(x: number) {\n  return x + 1;\n}',
+      });
+
+      // Verify language providers receive real TextDocumentProxy + real Position + real CancellationToken
+      let receivedDoc = null;
+      let receivedPos = null;
+      let receivedToken = null;
+      let cancelFired = false;
+
+      const hoverDisp = vscode.languages.registerHoverProvider('typescript', {
+        async provideHover(doc, pos, token) {
+          receivedDoc = doc;
+          receivedPos = pos;
+          receivedToken = token;
+          token.onCancellationRequested(() => {
+            cancelFired = true;
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          return new vscode.Hover(new vscode.MarkdownString(`word=${doc.getText(doc.getWordRangeAtPosition(pos))}`));
+        },
+      });
+
+      const hoverPromise = rpc.handleIncomingRequest('languages.provideHover', {
+        providerId: 'typescript',
+        uri: 'file:///proj/demo.ts',
+        position: { line: 1, character: 12 },
+        cancellationId: 'cancel_req_42',
+      });
+      // Cancel in flight via cancellation RPC notification!
+      rpc.dispatchNotification('rpc.cancelRequest', { cancellationId: 'cancel_req_42' });
+      const hoverRes = await hoverPromise;
+      assert(receivedDoc && receivedDoc.uri instanceof vscode.Uri, 'Provider must receive real TextDocumentProxy with Uri');
+      assert(receivedDoc.languageId === 'typescript' && receivedDoc.version === 4 && receivedDoc.lineCount === 4, 'TextDocumentProxy metadata mismatch');
+      assert(receivedDoc.lineAt(1).text.includes('computeValue'), 'TextDocumentProxy.lineAt failed');
+      assert(receivedDoc.getText(receivedDoc.getWordRangeAtPosition(receivedPos)) === 'computeValue', 'TextDocumentProxy.getWordRangeAtPosition failed');
+      assert(receivedPos instanceof vscode.Position && receivedPos.line === 1 && receivedPos.character === 12, 'Provider must receive real Position');
+      assert(receivedToken && receivedToken.isCancellationRequested === true && cancelFired === true, 'Provider CancellationToken RPC cancellation failed');
+      assert(hoverRes && hoverRes.contents[0].value === 'word=computeValue', 'Hover result mismatch');
+      hoverDisp.dispose();
+
+      // Verify Uri objects on DocumentLink, CallHierarchyItem, TypeHierarchyItem
+      const dl = new vscode.DocumentLink(new vscode.Range(0, 0, 0, 5), 'https://rustcode.dev/docs');
+      assert(dl.target instanceof vscode.Uri && dl.toJSON().target === 'https://rustcode.dev/docs', 'DocumentLink.target must be Uri');
+      const chi = new vscode.CallHierarchyItem(vscode.SymbolKind.Function, 'fnA', 'mod', 'file:///proj/demo.ts', new vscode.Range(0, 0, 1, 0), new vscode.Range(0, 0, 0, 3));
+      assert(chi.uri instanceof vscode.Uri && chi.toJSON().uri === 'file:///proj/demo.ts', 'CallHierarchyItem.uri must be Uri');
+      const thi = new vscode.TypeHierarchyItem(vscode.SymbolKind.Interface, 'IFoo', 'mod', 'file:///proj/demo.ts', new vscode.Range(0, 0, 1, 0), new vscode.Range(0, 0, 0, 4));
+      assert(thi.uri instanceof vscode.Uri && thi.toJSON().uri === 'file:///proj/demo.ts', 'TypeHierarchyItem.uri must be Uri');
+
+      // Verify commands.executeCommand forwards ALL args & awaits real result
+      const hostCmdRes = await vscode.commands.executeCommand('rust.host.cmd', 'arg1', 2, { nested: true });
+      assert(
+        hostCmdRes &&
+        hostCmdRes.forwardedCommand === 'rust.host.cmd' &&
+        hostCmdRes.forwardedArgs.length === 3 &&
+        hostCmdRes.forwardedArgs[2].nested === true,
+        'commands.executeCommand argument forwarding failed'
+      );
+
+      // Verify Memento (globalState/workspaceState) & EnvironmentVariableCollection
+      const envMod = require('./vscode-api/env');
+      const ctx = envMod._createExtensionContext(
+        { id: 'pub.my-ext', extensionPath: '/ext/my-ext', extensionUri: vscode.Uri.file('/ext/my-ext') },
+        {
+          globalState: { initG: 'hello' },
+          workspaceState: { initW: 99 },
+          globalStoragePath: '/userdata/globalStorage/pub.my-ext',
+          storagePath: '/userdata/workspaceStorage/ws1/pub.my-ext',
+          logPath: '/userdata/logs/pub.my-ext',
+        }
+      );
+      assert(ctx.globalState.get('initG') === 'hello' && ctx.workspaceState.get('initW') === 99, 'Memento initial hydration failed');
+      assert(ctx.globalState.get('missing', 'def') === 'def', 'Memento defaultValue failed');
+      await ctx.globalState.update('theme', 'monokai');
+      assert(ctx.globalState.get('theme') === 'monokai' && ctx.globalState.keys().includes('theme'), 'Memento update failed');
+      assert(capturedRpcs.some((r) => r.method === 'storage.updateState' && r.params.scope === 'global' && r.params.key === 'theme' && r.params.value === 'monokai'), 'Memento write-through RPC missing');
+      await ctx.globalState.update('theme', undefined);
+      assert(!ctx.globalState.keys().includes('theme'), 'Memento delete failed');
+      assert(capturedRpcs.some((r) => r.method === 'storage.updateState' && r.params.delete === true), 'Memento delete RPC missing');
+      ctx.globalState.setKeysForSync(['initG']);
+      assert(capturedRpcs.some((r) => r.method === 'storage.setKeysForSync' && r.params.keys[0] === 'initG'), 'Memento setKeysForSync RPC missing');
+
+      assert(ctx.globalStorageUri instanceof vscode.Uri && ctx.globalStorageUri.fsPath.endsWith('pub.my-ext'), 'globalStorageUri mismatch');
+      assert(ctx.storageUri instanceof vscode.Uri && ctx.logUri instanceof vscode.Uri, 'storageUri/logUri must be Uri');
+
+      ctx.environmentVariableCollection.persistent = false;
+      ctx.environmentVariableCollection.description = 'My Toolchain';
+      ctx.environmentVariableCollection.replace('FOO', '1');
+      ctx.environmentVariableCollection.append('PATH', ':/opt/bin');
+      ctx.environmentVariableCollection.prepend('PATH', '/pre/bin:');
+      assert(ctx.environmentVariableCollection.get('FOO').value === '1', 'envVarCollection.get failed');
+      const scopedEnv = ctx.environmentVariableCollection.getScoped({ workspaceFolder: { uri: vscode.Uri.file('/ws/a') } });
+      scopedEnv.replace('WS_VAR', 'yes');
+      assert(scopedEnv.get('WS_VAR').value === 'yes', 'envVarCollection.getScoped failed');
+      assert(capturedRpcs.some((r) => r.method === 'env.updateEnvironmentVariables' && r.params.scope === 'file:///ws/a'), 'envVarCollection scoped RPC sync missing');
+      ctx.environmentVariableCollection.delete('FOO');
+      assert(ctx.environmentVariableCollection.get('FOO') === undefined, 'envVarCollection.delete failed');
+      ctx.environmentVariableCollection.clear();
+      assert(Array.from(ctx.environmentVariableCollection).length === 0, 'envVarCollection.clear failed');
+    } finally {
+      rpc.call = savedCallM22;
+    }
+  }
+
+  console.log('[Test] Testing Phase 2 M2.3 Core Types, Window, Workspace, Languages, Comments, & Namespaces...');
+  {
+    // 1. Uri.joinPath, Uri.with, Uri.isUri & WorkspaceEdit file ops
+    const baseU = vscode.Uri.file('/workspace/project');
+    assert(vscode.Uri.isUri(baseU) === true && vscode.Uri.isUri({ scheme: 'file' }) === false, 'Uri.isUri failed');
+    const joinedU = vscode.Uri.joinPath(baseU, 'src', '../lib', 'index.ts');
+    assert(joinedU.path === '/workspace/project/lib/index.ts', 'Uri.joinPath failed: ' + joinedU.path);
+    const winU = vscode.Uri.joinPath(vscode.Uri.file('C:\\work\\app'), '..', '..', 'top.txt');
+    assert(winU.path === '/C:/top.txt', 'Uri.joinPath Windows drive guard failed: ' + winU.path);
+    const modU = joinedU.with({ scheme: 'git', query: 'ref=HEAD', fragment: 'L10' });
+    assert(modU.scheme === 'git' && modU.query === 'ref=HEAD' && modU.fragment === 'L10', 'Uri.with failed');
+
+    const fileEdit = new vscode.WorkspaceEdit();
+    fileEdit.createFile(vscode.Uri.file('/workspace/new.txt'), { overwrite: true });
+    fileEdit.renameFile(vscode.Uri.file('/workspace/old.txt'), vscode.Uri.file('/workspace/renamed.txt'));
+    fileEdit.deleteFile(vscode.Uri.file('/workspace/dead.txt'), { recursive: true });
+    const fileEditJson = fileEdit.toJSON();
+    assert(fileEdit.size === 3 && fileEditJson.fileOperations.length === 3 && fileEditJson.fileOperations[1].kind === 'rename', 'WorkspaceEdit file ops failed');
+
+    // Verify new types exist and construct properly
+    const docSym = new vscode.DocumentSymbol('myFn', 'fn()', vscode.SymbolKind.Function, new vscode.Range(0, 0, 2, 1), new vscode.Range(0, 3, 0, 7));
+    const symInfo = new vscode.SymbolInformation('myFn', vscode.SymbolKind.Function, 'mod', new vscode.Location(baseU, new vscode.Range(0, 0, 0, 4)));
+    assert(docSym.name === 'myFn' && symInfo.toJSON().location.uri === 'file:///workspace/project', 'DocumentSymbol/SymbolInformation failed');
+    const compList = new vscode.CompletionList([new vscode.CompletionItem('foo', vscode.CompletionItemKind.Function)], true);
+    assert(compList.isIncomplete === true && compList.items.length === 1, 'CompletionList failed');
+    const diagRel = new vscode.DiagnosticRelatedInformation(new vscode.Location(baseU, new vscode.Range(0, 0, 0, 1)), 'declared here');
+    assert(vscode.DiagnosticTag.Unnecessary === 1 && diagRel.toJSON().message === 'declared here', 'DiagnosticTag/RelatedInformation failed');
+    assert(vscode.ProgressLocation.Notification === 15 && vscode.QuickPickItemKind.Separator === -1 && vscode.QuickInputButtons.Back.tooltip === 'Back', 'Progress/QuickPick enums failed');
+    assert(vscode.ColorThemeKind.Dark === 2 && vscode.ExtensionMode.Production === 1 && vscode.ExtensionKind.Workspace === 2, 'Theme/Extension enums failed');
+    assert(new vscode.FileDecoration('M', 'Modified', new vscode.ThemeColor('gitDecoration.modifiedResourceForeground')).badge === 'M', 'FileDecoration failed');
+    assert(new vscode.FoldingRange(0, 5, vscode.FoldingRangeKind.Region).kind === 3, 'FoldingRange failed');
+    assert(new vscode.DocumentHighlight(new vscode.Range(0, 0, 0, 3), vscode.DocumentHighlightKind.Write).kind === 2, 'DocumentHighlight failed');
+    assert(new vscode.Color(1, 0.5, 0, 1).green === 0.5 && new vscode.ColorPresentation('#ff8000').label === '#ff8000', 'Color types failed');
+
+    // 2. vscode.languages.match, DiagnosticCollection full API, & new providers
+    const tsDoc = { uri: vscode.Uri.file('/repo/src/app.ts'), fileName: '/repo/src/app.ts', languageId: 'typescript' };
+    assert(vscode.languages.match('typescript', tsDoc) === 10, 'languages.match exact language failed');
+    assert(vscode.languages.match('*', tsDoc) === 5, 'languages.match wildcard failed');
+    assert(vscode.languages.match('rust', tsDoc) === 0, 'languages.match mismatch failed');
+    assert(vscode.languages.match({ scheme: 'file', pattern: '**/*.ts' }, tsDoc) === 10, 'languages.match scheme+glob failed');
+    assert(vscode.languages.match({ pattern: new vscode.RelativePattern('/repo', 'src/*.ts') }, tsDoc) === 5, 'languages.match RelativePattern failed');
+    assert(vscode.languages.match({ scheme: 'untitled', language: 'typescript' }, tsDoc) === 0, 'languages.match scheme mismatch failed');
+    assert(vscode.languages.match(['rust', { language: 'typescript', scheme: 'file' }], tsDoc) === 10, 'languages.match array failed');
+    assert(vscode.languages.match({ notebookType: 'jupyter-notebook' }, { uri: vscode.Uri.parse('vscode-notebook-cell:///a.ipynb'), languageId: 'python', notebookType: 'jupyter-notebook' }) === 10, 'languages.match notebookType failed');
+    assert(vscode.languages.match({ pattern: '[z-a]' }, tsDoc) === 0, 'languages.match malformed glob must return 0 without throwing');
+    assert(vscode.languages.match({ pattern: new vscode.RelativePattern('/repo', '[z-a]') }, tsDoc) === 0, 'languages.match malformed RelativePattern must return 0 without throwing');
+
+    const diagEvents = [];
+    const diagEvDisp = vscode.languages.onDidChangeDiagnostics((e) => diagEvents.push(e.uris.map((u) => u.toString())));
+    const dCol = vscode.languages.createDiagnosticCollection('eslint');
+    const dUri1 = vscode.Uri.file('/repo/src/a.ts');
+    const dUri2 = vscode.Uri.file('/repo/src/b.ts');
+    dCol.set([
+      [dUri1, [new vscode.Diagnostic(new vscode.Range(0, 0, 0, 5), 'err1', vscode.DiagnosticSeverity.Error)]],
+      [dUri2, [new vscode.Diagnostic(new vscode.Range(1, 0, 1, 3), 'warn1', vscode.DiagnosticSeverity.Warning)]],
+    ]);
+    assert(dCol.has(dUri1) && dCol.get(dUri1).length === 1, 'DiagnosticCollection tuple set/has/get failed');
+    const iterated = [];
+    dCol.forEach((u, ds) => iterated.push([u.toString(), ds.length]));
+    assert(iterated.length === 2 && Array.from(dCol).length === 2, 'DiagnosticCollection forEach/iterator failed');
+    assert(vscode.languages.getDiagnostics(dUri1).length === 1 && vscode.languages.getDiagnostics().length >= 2, 'languages.getDiagnostics failed');
+    assert(diagEvents.length >= 1, 'onDidChangeDiagnostics should fire on collection set');
+    dCol.delete(dUri1);
+    assert(!dCol.has(dUri1), 'DiagnosticCollection.delete failed');
+    dCol.dispose();
+    diagEvDisp.dispose();
+
+    // Register & invoke new M2.3 language providers
+    const pDisps = [
+      vscode.languages.registerDocumentSymbolProvider('typescript', { provideDocumentSymbols: (doc, tok) => doc.uri instanceof vscode.Uri && tok ? [docSym] : [] }),
+      vscode.languages.registerWorkspaceSymbolProvider({ provideWorkspaceSymbols: (q) => [new vscode.SymbolInformation(q, vscode.SymbolKind.Class, '', new vscode.Location(baseU, new vscode.Range(0, 0, 0, 1)))] }),
+      vscode.languages.registerDocumentHighlightProvider('typescript', { provideDocumentHighlights: () => [new vscode.DocumentHighlight(new vscode.Range(0, 0, 0, 3))] }),
+      vscode.languages.registerDocumentRangeFormattingEditProvider('typescript', { provideDocumentRangeFormattingEdits: (_d, r) => [vscode.TextEdit.replace(r, 'fmt')] }),
+      vscode.languages.registerOnTypeFormattingEditProvider('typescript', { provideOnTypeFormattingEdits: (_d, p, ch) => [vscode.TextEdit.insert(p, ch)] }, ';'),
+      vscode.languages.registerFoldingRangeProvider('typescript', { provideFoldingRanges: () => [new vscode.FoldingRange(0, 3)] }),
+      vscode.languages.registerSelectionRangeProvider('typescript', { provideSelectionRanges: (_d, ps) => ps.map((p) => new vscode.SelectionRange(new vscode.Range(p, p))) }),
+      vscode.languages.registerLinkedEditingRangeProvider('typescript', { provideLinkedEditingRanges: () => new vscode.LinkedEditingRanges([new vscode.Range(0, 0, 0, 3)]) }),
+      vscode.languages.registerColorProvider('typescript', {
+        provideDocumentColors: () => [new vscode.ColorInformation(new vscode.Range(0, 0, 0, 7), new vscode.Color(1, 0, 0, 1))],
+        provideColorPresentations: () => [new vscode.ColorPresentation('#ff0000')],
+      }),
+      vscode.languages.registerEvaluatableExpressionProvider('typescript', { provideEvaluatableExpression: () => new vscode.EvaluatableExpression(new vscode.Range(0, 0, 0, 3), 'foo') }),
+      vscode.languages.registerInlineValuesProvider('typescript', { provideInlineValues: () => [new vscode.InlineValueText(new vscode.Range(0, 0, 0, 3), 'x = 1')] }),
+      vscode.languages.registerDocumentDropEditProvider('typescript', { provideDocumentDropEdits: () => new vscode.DocumentDropEdit('dropped') }),
+      vscode.languages.registerDocumentPasteEditProvider('typescript', { provideDocumentPasteEdits: () => [new vscode.DocumentPasteEdit('pasted')] }),
+      vscode.languages.registerDeclarationProvider('typescript', { provideDeclaration: () => new vscode.Location(baseU, new vscode.Range(0, 0, 0, 1)) }),
+    ];
+    assert((await rpc.handleIncomingRequest('languages.provideDocumentSymbols', { providerId: 'typescript', uri: 'file:///proj/demo.ts' })).length === 1, 'provideDocumentSymbols failed');
+    assert((await rpc.handleIncomingRequest('languages.provideWorkspaceSymbols', { providerId: '*', query: 'MyClass' }))[0].name === 'MyClass', 'provideWorkspaceSymbols failed');
+    assert((await rpc.handleIncomingRequest('languages.provideDocumentHighlights', { providerId: 'typescript', uri: 'file:///proj/demo.ts', position: { line: 0, character: 0 } })).length === 1, 'provideDocumentHighlights failed');
+    assert((await rpc.handleIncomingRequest('languages.provideDocumentRangeFormattingEdits', { providerId: 'typescript', uri: 'file:///proj/demo.ts', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 3 } } })).length === 1, 'provideDocumentRangeFormattingEdits failed');
+    assert((await rpc.handleIncomingRequest('languages.provideOnTypeFormattingEdits', { providerId: 'typescript', uri: 'file:///proj/demo.ts', position: { line: 0, character: 1 }, ch: ';' }))[0].newText === ';', 'provideOnTypeFormattingEdits failed');
+    assert((await rpc.handleIncomingRequest('languages.provideFoldingRanges', { providerId: 'typescript', uri: 'file:///proj/demo.ts' })).length === 1, 'provideFoldingRanges failed');
+    assert((await rpc.handleIncomingRequest('languages.provideSelectionRanges', { providerId: 'typescript', uri: 'file:///proj/demo.ts', positions: [{ line: 0, character: 1 }] })).length === 1, 'provideSelectionRanges failed');
+    assert((await rpc.handleIncomingRequest('languages.provideLinkedEditingRanges', { providerId: 'typescript', uri: 'file:///proj/demo.ts', position: { line: 0, character: 1 } })).ranges.length === 1, 'provideLinkedEditingRanges failed');
+    assert((await rpc.handleIncomingRequest('languages.provideDocumentColors', { providerId: 'typescript', uri: 'file:///proj/demo.ts' })).length === 1, 'provideDocumentColors failed');
+    assert((await rpc.handleIncomingRequest('languages.provideColorPresentations', { providerId: 'typescript', uri: 'file:///proj/demo.ts', color: { red: 1, green: 0, blue: 0, alpha: 1 }, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 7 } } }))[0].label === '#ff0000', 'provideColorPresentations failed');
+    assert((await rpc.handleIncomingRequest('languages.provideEvaluatableExpression', { providerId: 'typescript', uri: 'file:///proj/demo.ts', position: { line: 0, character: 0 } })).expression === 'foo', 'provideEvaluatableExpression failed');
+    assert((await rpc.handleIncomingRequest('languages.provideInlineValues', { providerId: 'typescript', uri: 'file:///proj/demo.ts', viewPort: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } } }))[0].text === 'x = 1', 'provideInlineValues failed');
+    assert((await rpc.handleIncomingRequest('languages.provideDocumentDropEdits', { providerId: 'typescript', uri: 'file:///proj/demo.ts', position: { line: 0, character: 0 }, dataTransfer: { 'text/plain': 'hi' } })).insertText === 'dropped', 'provideDocumentDropEdits failed');
+    assert((await rpc.handleIncomingRequest('languages.provideDocumentPasteEdits', { providerId: 'typescript', uri: 'file:///proj/demo.ts', ranges: [{ start: { line: 0, character: 0 }, end: { line: 0, character: 0 } }], dataTransfer: { 'text/plain': 'hi' } }))[0].insertText === 'pasted', 'provideDocumentPasteEdits failed');
+    assert((await rpc.handleIncomingRequest('languages.provideDeclaration', { providerId: 'typescript', uri: 'file:///proj/demo.ts', position: { line: 0, character: 0 } })).uri instanceof vscode.Uri, 'provideDeclaration failed');
+    pDisps.forEach((d) => d.dispose());
+
+    const langList = await vscode.languages.getLanguages();
+    assert(langList.includes('rust') && langList.includes('typescript'), 'languages.getLanguages failed');
+    const langCfgDisp = vscode.languages.setLanguageConfiguration('rust', { wordPattern: /\w+/ });
+    langCfgDisp.dispose();
+    const langStatus = vscode.languages.createLanguageStatusItem('ra.status', 'rust');
+    langStatus.text = 'rust-analyzer';
+    langStatus.severity = vscode.LanguageStatusSeverity.Information;
+    langStatus.dispose();
+
+    // 3. vscode.comments namespace
+    const commentCtrl = vscode.comments.createCommentController('pr-review', 'PR Review');
+    commentCtrl.commentingRangeProvider = {
+      provideCommentingRanges(doc, tok) {
+        assert(doc.uri instanceof vscode.Uri && tok && typeof tok.onCancellationRequested === 'function', 'commentingRangeProvider args invalid');
+        return [new vscode.Range(0, 0, 2, 0)];
+      },
+    };
+    const thread = commentCtrl.createCommentThread(vscode.Uri.file('/proj/demo.ts'), new vscode.Range(0, 0, 0, 5), [
+      { body: new vscode.MarkdownString('Looks good!'), mode: vscode.CommentMode.Preview, author: { name: 'Alice' } },
+    ]);
+    thread.collapsibleState = vscode.CommentThreadCollapsibleState.Expanded;
+    thread.state = vscode.CommentThreadState.Resolved;
+    const reply = new vscode.CommentReply('Thanks!', thread);
+    assert(reply.text === 'Thanks!' && reply.thread === thread, 'CommentReply failed');
+    const commentRanges = await rpc.handleIncomingRequest('comments.provideCommentingRanges', {
+      controllerId: 'pr-review',
+      uri: 'file:///proj/demo.ts',
+    });
+    assert(Array.isArray(commentRanges) && commentRanges.length === 1, 'comments.provideCommentingRanges failed');
+    thread.dispose();
+    commentCtrl.dispose();
+
+    // 4. vscode.window M2.3 APIs (withProgress, QuickPick/InputBox, Decorations, Providers, tabGroups, theme, state, Pty, StatusBar, TreeView)
+    const savedCallM23 = rpc.call;
+    const m23Rpcs = [];
+    try {
+      rpc.call = async (method, params) => {
+        m23Rpcs.push({ method, params });
+        if (method === 'window.showOpenDialog') return ['file:///picked/a.rs', 'file:///picked/b.rs'];
+        if (method === 'window.showSaveDialog') return 'file:///saved/out.rs';
+        if (method === 'window.showWorkspaceFolderPick') return { uri: 'file:///ws/one', name: 'one', index: 0 };
+        if (method === 'window.insertSnippet') return true;
+        if (method === 'window.setTextEditorEol') return true;
+        if (method === 'workspace.applyEdit') return true;
+        if (method === 'env.asExternalUri') return 'https://forwarded.local/port/3000';
+        if (method === 'debug.customRequest') return { ok: true, cmd: params.command };
+        return null;
+      };
+
+      const progResult = await vscode.window.withProgress(
+        { location: vscode.ProgressLocation.Notification, title: 'Indexing', cancellable: true },
+        async (progress, token) => {
+          progress.report({ message: '50%', increment: 50 });
+          assert(typeof token.onCancellationRequested === 'function', 'withProgress token missing');
+          return 'indexed';
+        }
+      );
+      assert(progResult === 'indexed', 'withProgress return value mismatch');
+      assert(
+        m23Rpcs.some((r) => r.method === 'window.startProgress') &&
+        m23Rpcs.some((r) => r.method === 'window.reportProgress' && r.params.increment === 50) &&
+        m23Rpcs.some((r) => r.method === 'window.endProgress'),
+        'withProgress RPC lifecycle missing'
+      );
+
+      const sbmDisp = vscode.window.setStatusBarMessage('Working...', 50);
+      assert(m23Rpcs.some((r) => r.method === 'window.setStatusBarMessage' && r.params.text === 'Working...'), 'setStatusBarMessage RPC missing');
+      sbmDisp.dispose();
+      assert(m23Rpcs.some((r) => r.method === 'window.clearStatusBarMessage'), 'clearStatusBarMessage RPC missing');
+
+      const openedUris = await vscode.window.showOpenDialog({ canSelectMany: true });
+      assert(Array.isArray(openedUris) && openedUris.length === 2 && openedUris[0] instanceof vscode.Uri, 'showOpenDialog failed');
+      const savedUri = await vscode.window.showSaveDialog({ saveLabel: 'Export' });
+      assert(savedUri instanceof vscode.Uri && savedUri.path === '/saved/out.rs', 'showSaveDialog failed');
+      const pickedFolder = await vscode.window.showWorkspaceFolderPick({ placeHolder: 'Pick folder' });
+      assert(pickedFolder && pickedFolder.uri instanceof vscode.Uri && pickedFolder.name === 'one', 'showWorkspaceFolderPick failed');
+
+      // createQuickPick + createInputBox full interactive flow
+      const qp = vscode.window.createQuickPick();
+      qp.title = 'Step Picker';
+      qp.step = 1;
+      qp.totalSteps = 2;
+      qp.canSelectMany = true;
+      qp.busy = true;
+      qp.buttons = [vscode.QuickInputButtons.Back];
+      const itemBtn = { iconPath: new vscode.ThemeIcon('trash'), tooltip: 'Remove' };
+      qp.items = [
+        { label: 'Group', kind: vscode.QuickPickItemKind.Separator },
+        { label: 'Alpha', buttons: [itemBtn] },
+      ];
+      let qpAccepted = false;
+      let qpBtnTriggered = false;
+      let qpItemBtnTriggered = false;
+      qp.onDidAccept(() => { qpAccepted = true; });
+      qp.onDidTriggerButton(() => { qpBtnTriggered = true; });
+      qp.onDidTriggerItemButton((e) => { qpItemBtnTriggered = e.item.label === 'Alpha' && e.button === itemBtn; });
+      qp.show();
+      rpc.dispatchNotification('window.quickInputEvent', { id: qp._id, event: 'didTriggerButton', buttonIndex: 0 });
+      rpc.dispatchNotification('window.quickInputEvent', { id: qp._id, event: 'didTriggerItemButton', item: { label: 'Alpha' }, buttonIndex: 0 });
+      rpc.dispatchNotification('window.quickInputEvent', { id: qp._id, event: 'didAccept', selectedItems: [{ label: 'Alpha' }] });
+      assert(qpBtnTriggered && qpItemBtnTriggered && qpAccepted && qp.selectedItems[0].label === 'Alpha', 'createQuickPick interactive flow failed');
+      qp.dispose();
+
+      const ib = vscode.window.createInputBox();
+      ib.validationMessage = 'Too short';
+      let ibVal = '';
+      ib.onDidChangeValue((v) => { ibVal = v; });
+      ib.show();
+      rpc.dispatchNotification('window.quickInputEvent', { id: ib._id, event: 'didChangeValue', value: 'hello' });
+      assert(ibVal === 'hello' && ib.value === 'hello', 'createInputBox interactive flow failed');
+      ib.dispose();
+
+      // Decorations + TextEditor methods + registerTextEditorCommand
+      const decType = vscode.window.createTextEditorDecorationType({ backgroundColor: '#ff000033', isWholeLine: true });
+      rpc.dispatchNotification('window.onDidChangeActiveTextEditor', {
+        id: 'ed_m23',
+        document: { uri: 'file:///proj/demo.ts', languageId: 'typescript', text: 'abc\ndef', version: 5 },
+      });
+      const actEd = vscode.window.activeTextEditor;
+      actEd.setDecorations(decType, [{ range: new vscode.Range(0, 0, 0, 3), hoverMessage: 'Error here' }]);
+      actEd.revealRange(new vscode.Range(1, 0, 1, 3), vscode.TextEditorRevealType.InCenter);
+      await actEd.insertSnippet(new vscode.SnippetString('const $1 = $2;'));
+      await actEd.edit((b) => { b.setEndOfLine(vscode.EndOfLine.CRLF); });
+      assert(actEd.document.eol === vscode.EndOfLine.CRLF, 'TextEditor.edit setEndOfLine failed');
+      const plainEditCountBefore = m23Rpcs.filter((r) => r.method === 'workspace.applyEdit').length;
+      const plainEditOk = await actEd.edit((b) => {
+        b.insert({ line: 2, character: 4 }, 'ins');
+        b.replace({ start: { line: 1, character: 0 }, end: { line: 1, character: 3 } }, 'rep');
+        b.delete({ start: { line: 0, character: 1 }, end: { line: 0, character: 2 } });
+      });
+      assert(plainEditOk === true, 'TextEditor.edit plain object locations failed');
+      const applyEditRpcs = m23Rpcs.filter((r) => r.method === 'workspace.applyEdit');
+      assert(applyEditRpcs.length === plainEditCountBefore + 1, 'Expected one workspace.applyEdit RPC for plain edits');
+      const plainEdits = applyEditRpcs[applyEditRpcs.length - 1].params.edit.changes['file:///proj/demo.ts'];
+      assert(Array.isArray(plainEdits) && plainEdits.length === 3, 'Expected 3 text edits in plain object edit test');
+      assert(
+        plainEdits[0].range.start.line === 2 && plainEdits[0].range.start.character === 4 &&
+        plainEdits[0].range.end.line === 2 && plainEdits[0].range.end.character === 4 &&
+        plainEdits[0].newText === 'ins',
+        'TextEditor.edit plain insert coordinates mismatch: ' + JSON.stringify(plainEdits[0])
+      );
+      assert(
+        plainEdits[1].range.start.line === 1 && plainEdits[1].range.start.character === 0 &&
+        plainEdits[1].range.end.line === 1 && plainEdits[1].range.end.character === 3 &&
+        plainEdits[1].newText === 'rep',
+        'TextEditor.edit plain replace coordinates mismatch: ' + JSON.stringify(plainEdits[1])
+      );
+      assert(
+        plainEdits[2].range.start.line === 0 && plainEdits[2].range.start.character === 1 &&
+        plainEdits[2].range.end.line === 0 && plainEdits[2].range.end.character === 2 &&
+        plainEdits[2].newText === '',
+        'TextEditor.edit plain delete coordinates mismatch: ' + JSON.stringify(plainEdits[2])
+      );
+      assert(m23Rpcs.some((r) => r.method === 'window.setTextEditorDecorations' && r.params.key === decType.key), 'setDecorations RPC missing');
+      assert(m23Rpcs.some((r) => r.method === 'window.revealTextEditorRange'), 'revealRange RPC missing');
+      decType.dispose();
+
+      const teCmdDisp = vscode.commands.registerTextEditorCommand('m23.edCmd', (ed, edit, tag) => {
+        edit.insert(new vscode.Position(0, 0), tag);
+        return ed.document.languageId + ':' + tag;
+      });
+      const teCmdOut = await vscode.commands.executeCommand('m23.edCmd', '//hi');
+      assert(teCmdOut === 'typescript://hi', 'registerTextEditorCommand failed: ' + teCmdOut);
+      teCmdDisp.dispose();
+
+      // Window providers
+      let handledUriStr = '';
+      const uriHDisp = vscode.window.registerUriHandler({ handleUri(u) { handledUriStr = u.toString(); } });
+      await rpc.handleIncomingRequest('window.handleUri', { uri: 'rustcode://pub.ext/auth?code=99' });
+      assert(handledUriStr === 'rustcode://pub.ext/auth?code=99', 'registerUriHandler failed');
+      uriHDisp.dispose();
+
+      const tlpDisp = vscode.window.registerTerminalLinkProvider({
+        provideTerminalLinks: () => [new vscode.TerminalLink(0, 5, 'Open')],
+        handleTerminalLink: () => 'opened',
+      });
+      const tppDisp = vscode.window.registerTerminalProfileProvider('my.shell', {
+        provideTerminalProfile: () => new vscode.TerminalProfile({ name: 'MyShell' }),
+      });
+      const profRes = await rpc.handleIncomingRequest('window.provideTerminalProfile', { id: 'my.shell' });
+      assert(profRes && profRes.options.name === 'MyShell', 'registerTerminalProfileProvider failed');
+      tlpDisp.dispose();
+      tppDisp.dispose();
+
+      const fdpDisp = vscode.window.registerFileDecorationProvider({
+        provideFileDecoration: (u) => new vscode.FileDecoration('M', u.path),
+      });
+      const fdRes = await rpc.handleIncomingRequest('window.provideFileDecoration', { uri: 'file:///proj/demo.ts' });
+      assert(fdRes && fdRes.badge === 'M', 'registerFileDecorationProvider failed');
+      fdpDisp.dispose();
+
+      const wpsDisp = vscode.window.registerWebviewPanelSerializer('my.webview', {
+        deserializeWebviewPanel(panel, state) {
+          panel.webview.html = `<p>${state.restored}</p>`;
+        },
+      });
+      const restoredWv = await rpc.handleIncomingRequest('window.deserializeWebviewPanel', {
+        viewType: 'my.webview',
+        state: { restored: 'ok' },
+      });
+      assert(restoredWv && restoredWv.html === '<p>ok</p>', 'registerWebviewPanelSerializer failed');
+      wpsDisp.dispose();
+
+      // tabGroups, activeColorTheme, window.state
+      let themeChanged = null;
+      const thDisp = vscode.window.onDidChangeActiveColorTheme((t) => { themeChanged = t.kind; });
+      rpc.dispatchNotification('window.onDidChangeActiveColorTheme', { kind: vscode.ColorThemeKind.Light });
+      assert(vscode.window.activeColorTheme.kind === vscode.ColorThemeKind.Light && themeChanged === vscode.ColorThemeKind.Light, 'activeColorTheme failed');
+      thDisp.dispose();
+
+      let winFocused = true;
+      const wsDisp = vscode.window.onDidChangeWindowState((s) => { winFocused = s.focused; });
+      rpc.dispatchNotification('window.onDidChangeWindowState', { focused: false, active: false });
+      assert(vscode.window.state.focused === false && winFocused === false, 'window.state failed');
+      wsDisp.dispose();
+
+      rpc.dispatchNotification('window.onDidChangeTabGroups', {
+        all: [{ isActive: true, viewColumn: 1, tabs: [{ id: 't1', label: 'demo.ts', isActive: true, input: { kind: 'text', uri: 'file:///proj/demo.ts' } }] }],
+      });
+      assert(vscode.window.tabGroups.activeTabGroup.tabs.length === 1 && vscode.window.tabGroups.activeTabGroup.activeTab.input instanceof vscode.TabInputText, 'tabGroups failed');
+
+      // Pseudoterminal + terminals + activeTerminal
+      const ptyWriteEmitter = new vscode.EventEmitter();
+      const ptyCloseEmitter = new vscode.EventEmitter();
+      let ptyReceivedInput = '';
+      const ptyTerm = vscode.window.createTerminal({
+        name: 'CustomPty',
+        pty: {
+          onDidWrite: ptyWriteEmitter.event,
+          onDidClose: ptyCloseEmitter.event,
+          open() {},
+          close() {},
+          handleInput(data) { ptyReceivedInput += data; },
+        },
+      });
+      assert(vscode.window.terminals.includes(ptyTerm) && vscode.window.activeTerminal === ptyTerm, 'terminals/activeTerminal tracking failed');
+      let termData = '';
+      const wdDisp = vscode.window.onDidWriteTerminalData((e) => { termData += e.data; });
+      ptyWriteEmitter.fire('hello pty');
+      assert(termData === 'hello pty', 'Pseudoterminal onDidWrite failed');
+      await rpc.handleIncomingRequest('window.ptyHandleInput', { id: ptyTerm.id, data: 'ls\r' });
+      assert(ptyReceivedInput === 'ls\r', 'Pseudoterminal handleInput RPC failed');
+      ptyTerm.dispose();
+      wdDisp.dispose();
+
+      // StatusBarItem(id, alignment, priority) + backgroundColor/color/name
+      const sb = vscode.window.createStatusBarItem('ext.sb', vscode.StatusBarAlignment.Right, 100);
+      sb.name = 'Ext Status';
+      sb.text = '$(check) OK';
+      sb.color = new vscode.ThemeColor('statusBarItem.warningForeground');
+      sb.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      sb.show();
+      assert(
+        sb.id === 'ext.sb' &&
+        m23Rpcs.some((r) => r.method === 'window.setStatusBarItem' && r.params.id === 'ext.sb' && r.params.backgroundColor && r.params.backgroundColor.id === 'statusBarItem.warningBackground'),
+        'StatusBarItem(id, alignment, priority) failed'
+      );
+      sb.dispose();
+
+      // TreeView reveal + metadata + selection/checkbox events
+      const tvNode = { label: 'Item A' };
+      const tv = vscode.window.createTreeView('m23.tree', {
+        treeDataProvider: {
+          getChildren: () => [tvNode],
+          getTreeItem: (el) => new vscode.TreeItem(el.label),
+        },
+      });
+      tv.title = 'My Tree';
+      tv.description = 'desc';
+      tv.message = 'Loading...';
+      tv.badge = { value: 3, tooltip: '3 items' };
+      const tvItems = await rpc.handleIncomingRequest('treeView.getChildren', { viewId: 'm23.tree' });
+      await tv.reveal(tvNode, { select: true, focus: true });
+      assert(m23Rpcs.some((r) => r.method === 'treeView.reveal' && r.params.elementId === tvItems[0].id), 'TreeView.reveal failed');
+      let tvSelected = null;
+      tv.onDidChangeSelection((e) => { tvSelected = e.selection; });
+      rpc.dispatchNotification('treeView.onDidChangeSelection.m23.tree', { selection: [tvItems[0].id] });
+      assert(tvSelected && tvSelected[0] === tvNode, 'TreeView selection revival failed');
+      tv.dispose();
+
+      // 5. vscode.workspace M2.3 APIs (FileSystemWatcher, onWillSaveTextDocument, file ops, incremental changes, async-safe inspect, custom-scheme fs)
+      const watcher = vscode.workspace.createFileSystemWatcher('**/*.ts', false, false, true);
+      const watchedEvents = [];
+      watcher.onDidCreate((u) => watchedEvents.push(['create', u.toString()]));
+      watcher.onDidChange((u) => watchedEvents.push(['change', u.toString()]));
+      watcher.onDidDelete((u) => watchedEvents.push(['delete', u.toString()]));
+      rpc.dispatchNotification('workspace.fileSystemWatcherEvent', { id: watcher._id, type: 'create', uri: 'file:///proj/a.ts' });
+      rpc.dispatchNotification('workspace.fileSystemWatcherEvent', { id: watcher._id, type: 'delete', uri: 'file:///proj/a.ts' });
+      assert(watchedEvents.length === 1 && watchedEvents[0][0] === 'create', 'createFileSystemWatcher event/ignoreDelete failed');
+      watcher.dispose();
+
+      const willSaveDisp = vscode.workspace.onWillSaveTextDocument((e) => {
+        e.waitUntil(Promise.resolve([vscode.TextEdit.insert(new vscode.Position(0, 0), '// formatted\n')]));
+      });
+      const willSaveRes = await rpc.handleIncomingRequest('workspace.willSaveTextDocument', {
+        uri: 'file:///proj/demo.ts',
+        reason: vscode.TextDocumentSaveReason.Manual,
+      });
+      assert(willSaveRes && willSaveRes.edits.length === 1 && willSaveRes.edits[0].newText === '// formatted\n', 'onWillSaveTextDocument waitUntil failed');
+      willSaveDisp.dispose();
+
+      const willCreateDisp = vscode.workspace.onWillCreateFiles((e) => {
+        const we = new vscode.WorkspaceEdit();
+        we.insert(e.files[0], new vscode.Position(0, 0), '// header');
+        e.waitUntil(Promise.resolve(we));
+      });
+      const willCreateRes = await rpc.handleIncomingRequest('workspace.willCreateFiles', { files: ['file:///proj/created.ts'] });
+      assert(willCreateRes && willCreateRes.edits.length === 1, 'onWillCreateFiles waitUntil failed');
+      willCreateDisp.dispose();
+
+      // Incremental onDidChangeTextDocument contentChanges
+      let lastChangeEv = null;
+      const chgDisp = vscode.workspace.onDidChangeTextDocument((ev) => { lastChangeEv = ev; });
+      rpc.dispatchNotification('workspace.onDidOpenTextDocument', {
+        uri: 'file:///proj/inc.txt',
+        languageId: 'plaintext',
+        version: 1,
+        text: 'hello world',
+      });
+      rpc.dispatchNotification('workspace.onDidChangeTextDocument', {
+        document: { uri: 'file:///proj/inc.txt', version: 2 },
+        contentChanges: [{ range: { start: { line: 0, character: 6 }, end: { line: 0, character: 11 } }, text: 'rustcode' }],
+      });
+      assert(lastChangeEv && lastChangeEv.document.getText() === 'hello rustcode' && lastChangeEv.contentChanges[0].range instanceof vscode.Range, 'Incremental onDidChangeTextDocument failed');
+      chgDisp.dispose();
+
+      // Async-safe WorkspaceConfiguration.inspect (no sync handler!) + overrideInLanguage
+      rpc.dispatchNotification('workspace.onDidChangeConfiguration', {
+        affectedKeys: ['*'],
+        config: { editor: { tabSize: 2 }, '[rust]': { 'editor.tabSize': 4 } },
+        defaults: { editor: { tabSize: 4 } },
+        globalConfig: { editor: { tabSize: 2 }, '[rust]': { 'editor.tabSize': 4 } },
+        workspaceConfig: { editor: { tabSize: 8 } },
+      });
+      const cfg = vscode.workspace.getConfiguration('editor', { languageId: 'rust' });
+      const insp = cfg.inspect('tabSize');
+      assert(
+        insp.defaultValue === 4 &&
+        insp.globalValue === 2 &&
+        insp.workspaceValue === 8 &&
+        insp.globalLanguageValue === 4,
+        'Async-safe WorkspaceConfiguration.inspect failed: ' + JSON.stringify(insp)
+      );
+      await cfg.update('tabSize', 4, vscode.ConfigurationTarget.Global, true);
+      assert(m23Rpcs.some((r) => r.method === 'workspace.updateConfiguration' && r.params.overrideInLanguage === true), 'overrideInLanguage not forwarded');
+
+      // Custom-scheme RPC routing for ALL workspace.fs methods (remote scheme not registered locally)
+      await vscode.workspace.fs.createDirectory(vscode.Uri.parse('remote-vfs://srv/dir'));
+      await vscode.workspace.fs.delete(vscode.Uri.parse('remote-vfs://srv/dir/a'), { recursive: true });
+      await vscode.workspace.fs.rename(vscode.Uri.parse('remote-vfs://srv/a'), vscode.Uri.parse('remote-vfs://srv/b'), { overwrite: true });
+      await vscode.workspace.fs.copy(vscode.Uri.parse('remote-vfs://srv/b'), vscode.Uri.parse('remote-vfs://srv/c'), { overwrite: true });
+      assert(
+        m23Rpcs.some((r) => r.method === 'workspace.fs.createDirectory' && r.params.uri === 'remote-vfs://srv/dir') &&
+        m23Rpcs.some((r) => r.method === 'workspace.fs.delete' && r.params.uri === 'remote-vfs://srv/dir/a') &&
+        m23Rpcs.some((r) => r.method === 'workspace.fs.rename' && r.params.source === 'remote-vfs://srv/a') &&
+        m23Rpcs.some((r) => r.method === 'workspace.fs.copy' && r.params.source === 'remote-vfs://srv/b'),
+        'Custom-scheme workspace.fs RPC routing incomplete'
+      );
+
+      // 6. env, authentication, tasks, tests coverage + live TestItem sync, notebooks renderer messaging, scm, debug
+      const extUri = await vscode.env.asExternalUri(vscode.Uri.parse('http://localhost:3000'));
+      assert(extUri instanceof vscode.Uri && extUri.toString() === 'https://forwarded.local/port/3000', 'env.asExternalUri failed');
+      let logLv = null;
+      const llDisp = vscode.env.onDidChangeLogLevel((lv) => { logLv = lv; });
+      rpc.dispatchNotification('env.onDidChangeLogLevel', { logLevel: vscode.LogLevel.Debug });
+      assert(vscode.env.logLevel === vscode.LogLevel.Debug && logLv === vscode.LogLevel.Debug, 'env.logLevel failed');
+      llDisp.dispose();
+
+      // authentication.getSession full provider flow
+      const authProvDisp = vscode.authentication.registerAuthenticationProvider('oauth-test', 'OAuth', {
+        getSessions: () => [],
+        createSession: (scopes) => ({ id: 's_created', accessToken: 'tok', account: { id: 'u1', label: 'dev' }, scopes }),
+        removeSession: () => {},
+      });
+      const silentNone = await vscode.authentication.getSession('oauth-test', ['read'], { silent: true });
+      assert(silentNone === undefined, 'authentication.getSession silent should return undefined');
+      const createdSess = await vscode.authentication.getSession('oauth-test', ['read'], { createIfNone: true });
+      assert(createdSess && createdSess.id === 's_created', 'authentication.getSession createIfNone failed');
+      authProvDisp.dispose();
+
+      // tasks.fetchTasks local provider invocation + CustomExecution handleInput
+      let customTaskInput = '';
+      const taskPDisp = vscode.tasks.registerTaskProvider('demo', {
+        provideTasks: () => [new vscode.Task({ type: 'demo' }, vscode.TaskScope.Workspace, 'run-demo', 'demo', new vscode.CustomExecution(async () => ({
+          onDidWrite: new vscode.EventEmitter().event,
+          onDidClose: new vscode.EventEmitter().event,
+          open() {},
+          close() {},
+          handleInput(d) { customTaskInput += d; },
+        })))],
+        resolveTask: (t) => t,
+      });
+      const fetchedTasks = await vscode.tasks.fetchTasks({ type: 'demo' });
+      assert(fetchedTasks.length === 1 && fetchedTasks[0].name === 'run-demo', 'tasks.fetchTasks failed');
+      const tExec = await vscode.tasks.executeTask(fetchedTasks[0]);
+      await new Promise((r) => setTimeout(r, 15));
+      await rpc.handleIncomingRequest('tasks.customExecutionInput', { id: tExec.id, data: 'y\n' });
+      assert(customTaskInput === 'y\n', 'tasks CustomExecution handleInput failed');
+      tExec.terminate();
+      taskPDisp.dispose();
+
+      // tests coverage APIs + live TestItem mutation sync
+      const covCtrl = vscode.tests.createTestController('cov-ctrl', 'Cov');
+      const covItem = covCtrl.createTestItem('t1', 'initial', vscode.Uri.file('/proj/demo.ts'));
+      covCtrl.items.add(covItem);
+      covItem.busy = true;
+      covItem.label = 'updated-label';
+      assert(m23Rpcs.some((r) => r.method === 'tests.updateTestItem' && r.params.patch.label === 'updated-label'), 'TestItem live field mutation sync failed');
+      const fileCov = vscode.FileCoverage.fromDetails(vscode.Uri.file('/proj/demo.ts'), [
+        new vscode.StatementCoverage(1, new vscode.Position(0, 0), [new vscode.BranchCoverage(1, new vscode.Position(0, 0), 'then'), new vscode.BranchCoverage(0, new vscode.Position(0, 5), 'else')]),
+        new vscode.DeclarationCoverage('fnA', true, new vscode.Range(0, 0, 1, 0)),
+      ]);
+      assert(fileCov.statementCoverage.covered === 1 && fileCov.branchCoverage.covered === 1 && fileCov.branchCoverage.total === 2 && fileCov.declarationCoverage.covered === 1, 'FileCoverage.fromDetails failed');
+      const covRun = covCtrl.createTestRun(new vscode.TestRunRequest());
+      covRun.addCoverage(fileCov);
+      assert(m23Rpcs.some((r) => r.method === 'tests.addCoverage'), 'TestRun.addCoverage RPC missing');
+      covRun.end();
+      covCtrl.dispose();
+
+      // notebooks renderer messaging
+      const rm = vscode.notebooks.createRendererMessaging('my.renderer');
+      let rmGot = null;
+      const rmSub = rm.onDidReceiveMessage((m) => { rmGot = m; });
+      await rm.postMessage({ hello: 'renderer' });
+      rpc.dispatchNotification('notebooks.onDidReceiveRendererMessage.my.renderer', { reply: 1 });
+      assert(rmGot && rmGot.reply === 1 && m23Rpcs.some((r) => r.method === 'notebooks.postRendererMessage'), 'notebooks.createRendererMessaging failed');
+      rmSub.dispose();
+
+      // scm actionButton + historyProvider
+      const sc2 = vscode.scm.createSourceControl('git2', 'Git2', vscode.Uri.file('/repo'));
+      sc2.actionButton = { command: { title: 'Commit', command: 'git.commit' }, enabled: true };
+      sc2.historyProvider = { provideHistoryItems: () => [{ id: 'abc123', message: 'init' }] };
+      const histItems = await rpc.handleIncomingRequest('scm.provideHistoryItems', { providerId: 'git2' });
+      assert(Array.isArray(histItems) && histItems[0].id === 'abc123', 'scm.historyProvider failed');
+      sc2.dispose();
+
+      // debug DataBreakpoint, activeStackItem, customRequest, tracker factory, inline adapter transport
+      const dbp = new vscode.DataBreakpoint('x', 'addr:0x1', false, [vscode.DataBreakpointAccessType.Write], vscode.DataBreakpointAccessType.Write);
+      assert(dbp.toJSON().kind === 'data' && dbp.dataId === 'addr:0x1', 'DataBreakpoint failed');
+      rpc.dispatchNotification('debug.onDidStartDebugSession', { id: 'ds_1', type: 'node', name: 'App' });
+      const custRes = await vscode.debug.activeDebugSession.customRequest('evaluate', { expression: '1+1' });
+      assert(custRes && custRes.ok === true && custRes.cmd === 'evaluate', 'DebugSession.customRequest failed');
+      rpc.dispatchNotification('debug.onDidChangeActiveStackItem', { sessionId: 'ds_1', threadId: 1, frameId: 2 });
+      assert(vscode.debug.activeStackItem instanceof vscode.DebugStackFrame && vscode.debug.activeStackItem.frameId === 2, 'debug.activeStackItem failed');
+
+      let trackerSawMsg = null;
+      const trkDisp = vscode.debug.registerDebugAdapterTrackerFactory('node', {
+        createDebugAdapterTracker: () => ({ onDidSendMessage(m) { trackerSawMsg = m; } }),
+      });
+      await rpc.handleIncomingRequest('debug.createDebugAdapterTracker', { debugType: 'node', session: { id: 'ds_1', type: 'node', name: 'App' } });
+      await rpc.handleIncomingRequest('debug.trackerEvent', { sessionId: 'ds_1', event: 'onDidSendMessage', message: { seq: 7 } });
+      assert(trackerSawMsg && trackerSawMsg.seq === 7, 'registerDebugAdapterTrackerFactory RPC failed');
+      trkDisp.dispose();
+
+      const inlineEmitter = new vscode.EventEmitter();
+      let inlineGot = null;
+      const inlineImpl = new vscode.DebugAdapterInlineImplementation({
+        onDidSendMessage: inlineEmitter.event,
+        handleMessage(msg) { inlineGot = msg; },
+        dispose() {},
+      });
+      inlineEmitter.fire({ type: 'event', event: 'initialized' });
+      assert(m23Rpcs.some((r) => r.method === 'debug.inlineAdapterMessage' && r.params.adapterId === inlineImpl.adapterId), 'DebugAdapterInlineImplementation outbound failed');
+      await rpc.handleIncomingRequest('debug.sendInlineAdapterMessage', { adapterId: inlineImpl.adapterId, message: { command: 'threads' } });
+      assert(inlineGot && inlineGot.command === 'threads', 'DebugAdapterInlineImplementation inbound failed');
+      await rpc.handleIncomingRequest('debug.disposeInlineAdapter', { adapterId: inlineImpl.adapterId });
+    } finally {
+      rpc.call = savedCallM23;
+    }
+  }
+
+  console.log('[Test] Testing Phase 2 live framed stdio wire-format (Uri JSON serialization + in-flight cancellation + real command result)...');
+  {
+    const { PassThrough } = require('stream');
+    const hostToJs = new PassThrough();
+    const jsToHost = new PassThrough();
+    const receivedFrames = [];
+    let readBuf = Buffer.alloc(0);
+
+    jsToHost.on('data', (chunk) => {
+      readBuf = Buffer.concat([readBuf, chunk]);
+      while (true) {
+        const sep = readBuf.indexOf('\r\n\r\n');
+        if (sep === -1) break;
+        const header = readBuf.subarray(0, sep).toString('utf8');
+        const m = /Content-Length:\s*(\d+)/i.exec(header);
+        const len = m ? parseInt(m[1], 10) : 0;
+        if (readBuf.length < sep + 4 + len) break;
+        const body = readBuf.subarray(sep + 4, sep + 4 + len).toString('utf8');
+        readBuf = readBuf.subarray(sep + 4 + len);
+        const msg = JSON.parse(body);
+        receivedFrames.push(msg);
+        // Respond to init-hook requests so pending calls resolve cleanly
+        if (msg.type === 'request') {
+          const resp = JSON.stringify({ type: 'response', id: msg.id, result: null, error: null });
+          const buf = Buffer.from(resp, 'utf8');
+          hostToJs.write(`Content-Length: ${buf.length}\r\n\r\n`);
+          hostToJs.write(buf);
+        }
+      }
+    });
+
+    const sendToJs = (obj) => {
+      const body = Buffer.from(JSON.stringify(obj), 'utf8');
+      hostToJs.write(`Content-Length: ${body.length}\r\n\r\n`);
+      hostToJs.write(body);
+    };
+
+    const waitForResponse = (id, timeoutMs = 2000) =>
+      new Promise((resolve, reject) => {
+        const started = Date.now();
+        const tick = () => {
+          const hit = receivedFrames.find((f) => f.type === 'response' && f.id === id);
+          if (hit) return resolve(hit);
+          if (Date.now() - started > timeoutMs) return reject(new Error('Timed out waiting for response ' + id));
+          setTimeout(tick, 10);
+        };
+        tick();
+      });
+
+    rpc.startStdioTransport({ input: hostToJs, output: jsToHost, format: 'content-length', redirectConsole: false });
+    const defDisp = vscode.languages.registerDefinitionProvider('rust', {
+      provideDefinition(doc, pos, token) {
+        assert(doc.uri instanceof vscode.Uri && pos instanceof vscode.Position && typeof token.onCancellationRequested === 'function', 'stdio provideDefinition args invalid');
+        return [new vscode.Location(vscode.Uri.file('/wire/target.rs'), new vscode.Range(3, 0, 3, 10))];
+      },
+    });
+    const cmdDisp = vscode.commands.registerCommand('wire.echoSum', (a, b) => ({ sum: a + b }));
+    try {
+      sendToJs({
+        type: 'request',
+        id: 901,
+        method: 'languages.provideDefinition',
+        params: { providerId: 'rust', uri: 'file:///wire/src.rs', position: { line: 0, character: 2 }, cancellationId: 'c901' },
+      });
+      const defResp = await waitForResponse(901);
+      assert(
+        defResp && !defResp.error && Array.isArray(defResp.result) &&
+        defResp.result[0].uri === 'file:///wire/target.rs' &&
+        defResp.result[0].range.start.line === 3,
+        'Wire JSON Location.uri must serialize as string for Rust LspLocation serde: ' + JSON.stringify(defResp)
+      );
+
+      sendToJs({
+        type: 'request',
+        id: 902,
+        method: 'commands.executeCommand',
+        params: { command: 'wire.echoSum', args: [19, 23] },
+      });
+      const cmdResp = await waitForResponse(902);
+      assert(cmdResp && !cmdResp.error && cmdResp.result && cmdResp.result.sum === 42, 'Wire commands.executeCommand must return real result');
+    } finally {
+      defDisp.dispose();
+      cmdDisp.dispose();
+      rpc.stopStdioTransport();
+    }
   }
 
   console.log('All JavaScript extension host tests passed successfully!');

@@ -3,6 +3,8 @@
 const rpc = require('../rpc-bridge');
 const { Disposable, CancellationTokenSource } = require('./types');
 
+let nextCellStatusBarProviderId = 1;
+
 function _encodeUtf8(str) {
   const input = typeof str === 'string' ? str : String(str ?? '');
   if (typeof TextEncoder !== 'undefined') {
@@ -35,6 +37,22 @@ const NotebookCellKind = {
   Markup: 1,
   Code: 2,
 };
+
+const NotebookCellStatusBarAlignment = {
+  Left: 1,
+  Right: 2,
+};
+
+class NotebookCellStatusBarItem {
+  constructor(text, alignment) {
+    this.text = String(text ?? '');
+    this.alignment = alignment || NotebookCellStatusBarAlignment.Left;
+    this.command = undefined;
+    this.tooltip = undefined;
+    this.priority = undefined;
+    this.accessibilityInformation = undefined;
+  }
+}
 
 class NotebookCellOutputItem {
   constructor(data, mime) {
@@ -280,18 +298,46 @@ class NotebookController {
   constructor(id, notebookType, label, handler) {
     this.id = id;
     this.notebookType = notebookType;
-    this.label = label;
-    this.description = undefined;
-    this.detail = undefined;
-    this.supportedLanguages = [];
-    this.supportsExecutionOrder = false;
+    this._label = label;
+    this._description = undefined;
+    this._detail = undefined;
+    this._supportedLanguages = [];
+    this._supportsExecutionOrder = false;
     this.executeHandler = handler;
     this.interruptHandler = undefined;
     this.onDidChangeSelectedNotebooks = rpc.createEvent(
       `notebooks.onDidChangeSelectedNotebooks.${id}`
     );
     this._onDispose = null;
+    this._ready = false;
   }
+
+  _syncMeta() {
+    if (!this._ready) return;
+    rpc.fireAndForget('notebooks.updateController', {
+      id: this.id,
+      label: this._label,
+      description: this._description,
+      detail: this._detail,
+      supportedLanguages: this._supportedLanguages,
+      supportsExecutionOrder: this._supportsExecutionOrder,
+    });
+  }
+
+  get label() { return this._label; }
+  set label(v) { this._label = String(v ?? ''); this._syncMeta(); }
+
+  get description() { return this._description; }
+  set description(v) { this._description = v; this._syncMeta(); }
+
+  get detail() { return this._detail; }
+  set detail(v) { this._detail = v; this._syncMeta(); }
+
+  get supportedLanguages() { return this._supportedLanguages; }
+  set supportedLanguages(v) { this._supportedLanguages = Array.isArray(v) ? v.slice() : []; this._syncMeta(); }
+
+  get supportsExecutionOrder() { return this._supportsExecutionOrder; }
+  set supportsExecutionOrder(v) { this._supportsExecutionOrder = Boolean(v); this._syncMeta(); }
 
   createNotebookCellExecution(cell) {
     return new NotebookCellExecution(this.id, cell);
@@ -307,6 +353,7 @@ class NotebookController {
   }
 
   dispose() {
+    this._ready = false;
     if (typeof this._onDispose === 'function') {
       this._onDispose();
       this._onDispose = null;
@@ -366,6 +413,7 @@ const notebooks = {
       supportedLanguages: controller.supportedLanguages,
       supportsExecutionOrder: controller.supportsExecutionOrder,
     });
+    controller._ready = true;
     controller._onDispose = () => {
       proxyDisp.dispose();
       rpc.fireAndForget('notebooks.disposeController', { id });
@@ -377,7 +425,44 @@ const notebooks = {
     return new NotebookCellExecution(controllerId, cell);
   },
 
-  // Events
+  createRendererMessaging(rendererId) {
+    const id = String(rendererId || '');
+    const onDidReceiveMessage = rpc.createEvent(`notebooks.onDidReceiveRendererMessage.${id}`);
+    return {
+      onDidReceiveMessage,
+      async postMessage(message, editor) {
+        const editorId = editor && editor.id ? editor.id : undefined;
+        const notebookUri = editor && editor.notebook && editor.notebook.uri
+          ? editor.notebook.uri.toString()
+          : undefined;
+        const res = await rpc.call('notebooks.postRendererMessage', {
+          rendererId: id,
+          message,
+          editorId,
+          notebookUri,
+        });
+        return res === null ? true : Boolean(res);
+      },
+    };
+  },
+
+  registerNotebookCellStatusBarItemProvider(notebookType, provider) {
+    const id = `nb_status_${nextCellStatusBarProviderId++}`;
+    const proxyDisp = rpc.registerObjectProxy(
+      'NotebookCellStatusBarItemProvider',
+      id,
+      provider,
+      ['provideCellStatusBarItems'],
+      { selector: notebookType, notebookType }
+    );
+    rpc.fireAndForget('notebooks.registerCellStatusBarItemProvider', { id, notebookType });
+    return new Disposable(() => {
+      proxyDisp.dispose();
+      rpc.fireAndForget('notebooks.unregisterCellStatusBarItemProvider', { id, notebookType });
+    });
+  },
+
+  // Compatibility aliases kept here; canonical VS Code events are also exposed on window and workspace
   onDidOpenNotebookDocument: rpc.createEvent('notebooks.onDidOpenNotebookDocument'),
   onDidCloseNotebookDocument: rpc.createEvent('notebooks.onDidCloseNotebookDocument'),
   onDidChangeNotebookDocument: rpc.createEvent('notebooks.onDidChangeNotebookDocument'),
@@ -390,6 +475,8 @@ const notebooks = {
 module.exports = {
   notebooks,
   NotebookCellKind,
+  NotebookCellStatusBarAlignment,
+  NotebookCellStatusBarItem,
   NotebookCellData,
   NotebookData,
   NotebookCellOutput,

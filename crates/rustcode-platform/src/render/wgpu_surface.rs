@@ -17,7 +17,9 @@ use std::sync::{
 };
 
 /// Default glyph atlas texture dimension (width & height in texels).
-pub const DEFAULT_ATLAS_SIZE: u32 = 1024;
+/// Sized at 2048x2048 (16 MB RGBA8) so 2x/3x HiDPI Retina glyphs (4x–9x area)
+/// fit comfortably without triggering mid-frame atlas resets.
+pub const DEFAULT_ATLAS_SIZE: u32 = 2048;
 
 /// Sanitize a HiDPI scale factor, falling back to `1.0` when non-finite or non-positive.
 pub fn sanitize_scale_factor(scale_factor: f32) -> f32 {
@@ -1462,7 +1464,12 @@ mod desktop_impl {
             }
         }
 
-        fn physical(&self, offset: (f32, f32), scale: f32) -> cosmic_text::PhysicalGlyph {
+        /// Compute physical pixel coordinates and rasterization cache key for this glyph.
+        ///
+        /// `physical_offset` MUST already be in **physical** framebuffer pixels
+        /// (`(logical_x * scale, logical_baseline_y * scale)`), matching
+        /// `cosmic_text::LayoutGlyph::physical`.
+        fn physical(&self, physical_offset: (f32, f32), scale: f32) -> cosmic_text::PhysicalGlyph {
             let x_offset = self.font_size * self.x_offset;
             let y_offset = self.font_size * self.y_offset;
             let (cache_key, x, y) = cosmic_text::CacheKey::new(
@@ -1470,8 +1477,8 @@ mod desktop_impl {
                 self.glyph_id,
                 self.font_size * scale,
                 (
-                    (self.x + x_offset) * scale + offset.0,
-                    ((self.y - y_offset) * scale + offset.1).trunc(),
+                    (self.x + x_offset) * scale + physical_offset.0,
+                    ((self.y - y_offset) * scale + physical_offset.1).trunc(),
                 ),
                 self.cache_key_flags,
             );
@@ -1702,11 +1709,16 @@ mod desktop_impl {
             let mut total_advance_width = 0.0_f32;
             let mut baseline_y = 0.0_f32;
 
+            let run_x_px = run.origin.x * scale;
             for layout_run in &cached.runs {
                 baseline_y = layout_run.line_y;
                 total_advance_width = total_advance_width.max(layout_run.line_w);
                 let run_y = run.origin.y + layout_run.line_y;
-                if !run_y.is_finite() || (run_y * scale).abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX {
+                let run_y_px = run_y * scale;
+                if !run_y.is_finite()
+                    || !run_y_px.is_finite()
+                    || run_y_px.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
+                {
                     continue;
                 }
                 for g in &layout_run.glyphs {
@@ -1719,7 +1731,7 @@ mod desktop_impl {
                     {
                         continue;
                     }
-                    let phys = g.physical((run.origin.x, run_y), scale);
+                    let phys = g.physical((run_x_px, run_y_px), scale);
                     let img_opt = self
                         .swash_cache
                         .get_image(&mut self.font_system, phys.cache_key)
@@ -2165,7 +2177,7 @@ mod desktop_impl {
                 }],
             });
 
-            let atlas_size = DEFAULT_ATLAS_SIZE;
+            let atlas_size = DEFAULT_ATLAS_SIZE.min(device.limits().max_texture_dimension_2d);
             let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("rustcode_glyph_atlas"),
                 size: wgpu::Extent3d {
@@ -2571,7 +2583,14 @@ mod desktop_impl {
 
         /// Resize the surface safely, guarding `0x0` minimized dimensions so `wgpu::SurfaceConfiguration` never panics.
         pub fn resize_surface(&mut self, width: u32, height: u32, scale_factor: f32) {
-            self.scale_factor = sanitize_scale_factor(scale_factor);
+            let new_scale = sanitize_scale_factor(scale_factor);
+            let scale_changed = (new_scale - self.scale_factor).abs() > f32::EPSILON;
+            self.scale_factor = new_scale;
+            if scale_changed && !self.atlas_allocator.is_empty() {
+                self.atlas_allocator.reset();
+                self.shaper.reset_swash_cache();
+                self.clear_atlas_texture();
+            }
             if width == 0 || height == 0 {
                 self.is_minimized = true;
                 return;
@@ -2749,10 +2768,13 @@ mod desktop_impl {
                         let glyph_start_idx = self.glyph_instances.staging.len() as u32;
                         let mut reset_occurred = false;
 
+                        let run_x_px = run.origin.x * scale;
                         for layout_run in &shaped.runs {
                             let run_y = run.origin.y + layout_run.line_y;
+                            let run_y_px = run_y * scale;
                             if !run_y.is_finite()
-                                || (run_y * scale).abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
+                                || !run_y_px.is_finite()
+                                || run_y_px.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
                             {
                                 continue;
                             }
@@ -2766,7 +2788,7 @@ mod desktop_impl {
                                 {
                                     continue;
                                 }
-                                let phys = g.physical((run.origin.x, run_y), scale);
+                                let phys = g.physical((run_x_px, run_y_px), scale);
                                 let key = glyph_cache_key_from_cosmic(phys.cache_key);
                                 let rect_opt = if let Some(hit) = self.atlas_allocator.get(&key) {
                                     Some(hit)
@@ -3965,5 +3987,131 @@ mod tests {
         let (_, m_hits, m_misses, _) = measurer.cache_stats();
         assert_eq!(m_hits, 1);
         assert_eq!(m_misses, 1);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_wgpu_hidpi_glyph_run_alignment_scales_1x_1_5x_2x() {
+        let logical_w = 800.0_f32;
+        let logical_h = 600.0_f32;
+        let box_rect = Rect::from_xywh(300.0, 200.0, 200.0, 40.0);
+        let text_origin = Point::new(310.0, 208.0);
+        let mut ink_counts: Vec<(f32, usize)> = Vec::new();
+
+        let count_ink = |rgba: &[u8], fb_w: u32, fb_h: u32, x0: u32, y0: u32, x1: u32, y1: u32| {
+            let mut count = 0usize;
+            for py in y0.min(fb_h)..y1.min(fb_h) {
+                for px in x0.min(fb_w)..x1.min(fb_w) {
+                    let idx = ((py * fb_w + px) * 4) as usize;
+                    let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                    if r > 180 && g > 180 && b > 180 {
+                        count += 1;
+                    }
+                }
+            }
+            count
+        };
+
+        for scale in [1.0_f32, 1.5_f32, 2.0_f32] {
+            let phys_w = (logical_w * scale).round() as u32;
+            let phys_h = (logical_h * scale).round() as u32;
+            let mut surface = match WgpuRenderSurface::new_headless(phys_w, phys_h, scale) {
+                Ok(s) => s,
+                Err(_) => return,
+            };
+
+            let px0 = (box_rect.min_x() * scale).round() as u32;
+            let py0 = (box_rect.min_y() * scale).round() as u32;
+            let px1 = (box_rect.max_x() * scale).round() as u32;
+            let py1 = (box_rect.max_y() * scale).round() as u32;
+
+            // 1. Unclipped scene: glyphs must land strictly inside the scaled physical quad bounds,
+            //    with zero ink leaking into the unscaled buggy region [300..500, 200..240].
+            let build_scene = |clipped: bool| {
+                let mut scene = Scene::new();
+                if clipped {
+                    scene.push_clip(box_rect);
+                }
+                scene.push_quad(
+                    Quad::new(box_rect).with_background(Rgba::new(0.05, 0.15, 0.35, 1.0)),
+                );
+                scene.push_text(GlyphRun::new(
+                    "RustCode HiDPI".to_string(),
+                    text_origin,
+                    box_rect,
+                    Rgba::white(),
+                    14.0,
+                ));
+                if clipped {
+                    scene.pop_clip();
+                }
+                scene
+            };
+
+            let unclipped_scene = build_scene(false);
+            surface.render_scene(&unclipped_scene);
+            assert_eq!(
+                surface.last_frame_stats().atlas_resets,
+                0,
+                "atlas must not reset on simple HiDPI frame at scale {scale}"
+            );
+            let rgba = surface.read_rgba().expect("read_rgba unclipped");
+            let total_ink = count_ink(&rgba, phys_w, phys_h, 0, 0, phys_w, phys_h);
+            let inside_ink = count_ink(&rgba, phys_w, phys_h, px0, py0, px1, py1);
+            assert!(
+                inside_ink > 0,
+                "expected visible glyph ink inside physical quad [{px0}..{px1}, {py0}..{py1}] at scale {scale}"
+            );
+            assert_eq!(
+                inside_ink, total_ink,
+                "all glyph ink must lie strictly inside physical quad at scale {scale} (inside={inside_ink}, total={total_ink})"
+            );
+            if scale >= 1.5 {
+                let buggy_unscaled_ink = count_ink(&rgba, phys_w, phys_h, 300, 200, 500, 240);
+                assert_eq!(
+                    buggy_unscaled_ink, 0,
+                    "zero glyph ink must appear in unscaled region [300..500, 200..240] at scale {scale}"
+                );
+            }
+            ink_counts.push((scale, inside_ink));
+
+            // 2. Clipped scene (like modals/sidebars): scaled scissor must NOT clip away glyphs.
+            let clipped_scene = build_scene(true);
+            surface.render_scene(&clipped_scene);
+            let clipped_rgba = surface.read_rgba().expect("read_rgba clipped");
+            let clipped_inside = count_ink(&clipped_rgba, phys_w, phys_h, px0, py0, px1, py1);
+            let clipped_total = count_ink(&clipped_rgba, phys_w, phys_h, 0, 0, phys_w, phys_h);
+            assert_eq!(
+                clipped_inside, inside_ink,
+                "clipped glyph ink must match unclipped ink at scale {scale}"
+            );
+            assert_eq!(clipped_inside, clipped_total);
+
+            // 3. Dynamic scale-factor transition clears stale DPI glyphs and stays aligned.
+            if (scale - 2.0).abs() < f32::EPSILON {
+                let (entries_2x, _, _, _) = surface.atlas_stats();
+                assert!(entries_2x > 0);
+                surface.resize(800, 600, 1.0);
+                let (entries_after_reset, _, _, _) = surface.atlas_stats();
+                assert_eq!(
+                    entries_after_reset, 0,
+                    "changing scale_factor must clear stale glyphs from previous DPI"
+                );
+                surface.render_scene(&clipped_scene);
+                let after_rgba = surface.read_rgba().expect("read_rgba after scale change");
+                let after_inside = count_ink(&after_rgba, 800, 600, 300, 200, 500, 240);
+                let after_total = count_ink(&after_rgba, 800, 600, 0, 0, 800, 600);
+                assert!(after_inside > 0);
+                assert_eq!(after_inside, after_total);
+            }
+        }
+
+        // Rasterized glyph ink area at 2.0x should be significantly larger than at 1.0x (~4x).
+        if let (Some(&(_, ink_1x)), Some(&(_, ink_2x))) = (ink_counts.first(), ink_counts.last()) {
+            assert!(
+                ink_2x > ink_1x * 2,
+                "expected 2.0x Retina glyph ink ({ink_2x}) to be >2x the 1.0x ink ({ink_1x})"
+            );
+        }
     }
 }

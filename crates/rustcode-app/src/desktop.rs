@@ -698,6 +698,7 @@ fn flush_coalesced_resize(win: &mut ManagedDesktopWindow) {
     win.window
         .sync_webview_presentation(win.bounds, can_present_window(win), false);
     sync_native_window_state(win);
+    sync_ime_state(win);
     update_normal_window_bounds(win);
     if can_present_window(win) {
         win.damage.mark_damaged();
@@ -2152,6 +2153,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), true);
                 sync_native_window_state(win);
+                sync_ime_state(win);
                 update_normal_window_bounds(win);
                 if can_present_window(win) {
                     win.damage.mark_damaged();

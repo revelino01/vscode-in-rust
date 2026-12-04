@@ -1,0 +1,113 @@
+{
+  "name": "Swift",
+  "scopeName": "source.swift",
+  "fileTypes": [
+    "swift"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "name": "string.quoted.triple.swift"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.swift",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.swift"
+        },
+        {
+          "begin": "\\\\\\(",
+          "end": "\\)",
+          "name": "meta.interpolation.swift",
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "match": "@[A-Za-z_][A-Za-z0-9_]*|#[A-Za-z_][A-Za-z0-9_]*",
+      "name": "keyword.other.attribute.swift"
+    },
+    {
+      "match": "\\b(import|if|else|guard|switch|case|default|for|in|while|repeat|break|continue|fallthrough|return|throw|throws|rethrows|try|catch|do|defer|where|async|await)\\b",
+      "name": "keyword.control.swift"
+    },
+    {
+      "match": "\\b(func|let|var|class|struct|enum|protocol|extension|actor|typealias|associatedtype|init|deinit|subscript|static|public|private|fileprivate|internal|open|final|override|mutating|nonmutating|weak|unowned|lazy|inout|some|any)\\b",
+      "name": "storage.type.swift"
+    },
+    {
+      "match": "\\b(true|false|nil|self|Self|super)\\b",
+      "name": "constant.language.swift"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.swift"
+    },
+    {
+      "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.swift"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.swift"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.swift"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.swift"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.swift"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.swift"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.swift"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.swift"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.swift"
+        }
+      ]
+    }
+  }
+}

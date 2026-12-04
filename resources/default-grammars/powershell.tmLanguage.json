@@ -1,0 +1,98 @@
+{
+  "name": "PowerShell",
+  "scopeName": "source.powershell",
+  "fileTypes": [
+    "ps1",
+    "psm1",
+    "psd1"
+  ],
+  "patterns": [
+    {
+      "begin": "<#",
+      "end": "#>",
+      "name": "comment.block.powershell"
+    },
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.powershell",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.powershell"
+        },
+        {
+          "match": "\\$[A-Za-z_][A-Za-z0-9_:]*",
+          "name": "variable.other.powershell"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.powershell",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.powershell"
+        }
+      ]
+    },
+    {
+      "match": "\\$(true|false|null)\\b",
+      "name": "constant.language.powershell"
+    },
+    {
+      "match": "\\$[A-Za-z_][A-Za-z0-9_:]*",
+      "name": "variable.other.powershell"
+    },
+    {
+      "match": "(?i)\\b(function|filter|workflow|class|enum|param|begin|process|end|if|elseif|else|switch|for|foreach|in|while|do|until|break|continue|return|try|catch|finally|throw|trap|using|module|exit)\\b",
+      "name": "keyword.control.powershell"
+    },
+    {
+      "match": "(?i)-(eq|ne|gt|ge|lt|le|like|notlike|match|notmatch|contains|notcontains|in|notin|replace|split|join|and|or|not|xor|is|isnot|as)\\b",
+      "name": "keyword.operator.powershell"
+    },
+    {
+      "match": "\\b([A-Z][a-z]+-[A-Z][A-Za-z0-9]*)\\b",
+      "name": "support.function.cmdlet.powershell"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.powershell"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.powershell"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.powershell"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.powershell"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.powershell"
+        }
+      ]
+    }
+  }
+}

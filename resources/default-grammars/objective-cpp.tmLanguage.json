@@ -1,0 +1,108 @@
+{
+  "name": "Objective-C++",
+  "scopeName": "source.objcpp",
+  "fileTypes": [
+    "mm"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "match": "^\\s*#(import|include|define|ifdef|ifndef|endif|pragma)\\b.*$",
+      "name": "keyword.other.preprocessor.objcpp"
+    },
+    {
+      "begin": "@\"",
+      "end": "\"",
+      "name": "string.quoted.double.objcpp",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.objcpp"
+        }
+      ]
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.objcpp",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.objcpp"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.objcpp",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.objcpp"
+        }
+      ]
+    },
+    {
+      "match": "@(interface|implementation|protocol|end|property|synthesize|selector|class|autoreleasepool|try|catch|finally|throw)\\b",
+      "name": "keyword.control.objcpp"
+    },
+    {
+      "match": "\\b(if|else|switch|case|default|for|in|while|do|break|continue|return|try|catch|throw|new|delete|namespace|using|template|typename|class|struct|enum|union|public|private|protected|virtual|override|final|const|constexpr|static|auto|void|bool|int|long|double|float|BOOL|id|instancetype)\\b",
+      "name": "storage.type.objcpp"
+    },
+    {
+      "match": "\\b(YES|NO|nil|Nil|NULL|nullptr|true|false|this|self|super)\\b",
+      "name": "constant.language.objcpp"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.objcpp"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.objcpp"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.objcpp"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.objcpp"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.objcpp"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.objcpp"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.objcpp"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.objcpp"
+        }
+      ]
+    }
+  }
+}

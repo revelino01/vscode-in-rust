@@ -1,0 +1,76 @@
+{
+  "name": "CMake",
+  "scopeName": "source.cmake",
+  "fileTypes": [
+    "cmake"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.cmake",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.cmake"
+        },
+        {
+          "match": "\\$\\{[^}]+\\}",
+          "name": "variable.other.cmake"
+        }
+      ]
+    },
+    {
+      "match": "\\$\\{[^}]+\\}|\\$ENV\\{[^}]+\\}",
+      "name": "variable.other.cmake"
+    },
+    {
+      "match": "(?i)\\b(if|elseif|else|endif|foreach|endforeach|while|endwhile|function|endfunction|macro|endmacro|return|break|continue)\\b",
+      "name": "keyword.control.cmake"
+    },
+    {
+      "match": "(?i)\\b(cmake_minimum_required|project|add_executable|add_library|target_link_libraries|target_include_directories|target_compile_definitions|target_compile_options|find_package|set|unset|option|message|include|add_subdirectory|install|enable_testing|add_test|configure_file|file|list|string)\\b",
+      "name": "support.function.cmake"
+    },
+    {
+      "match": "\\b(PUBLIC|PRIVATE|INTERFACE|REQUIRED|QUIET|STATIC|SHARED|OBJECT|ON|OFF|TRUE|FALSE|AND|OR|NOT|STREQUAL|MATCHES|VERSION|LANGUAGES)\\b",
+      "name": "constant.language.cmake"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.cmake"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.cmake"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.cmake"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.cmake"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.cmake"
+        }
+      ]
+    }
+  }
+}

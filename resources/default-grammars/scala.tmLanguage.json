@@ -1,0 +1,112 @@
+{
+  "name": "Scala",
+  "scopeName": "source.scala",
+  "fileTypes": [
+    "scala",
+    "sc",
+    "sbt"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "name": "string.quoted.triple.scala"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.scala",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.scala"
+        },
+        {
+          "match": "\\$([a-zA-Z_][a-zA-Z0-9_]*|\\{[^}]+\\})",
+          "name": "variable.other.interpolation.scala"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.scala",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.scala"
+        }
+      ]
+    },
+    {
+      "match": "@[A-Za-z_][A-Za-z0-9_]*",
+      "name": "entity.name.function.annotation.scala"
+    },
+    {
+      "match": "\\b(package|import|if|then|else|match|case|for|yield|while|do|return|try|catch|finally|throw|new|extends|with|derives)\\b",
+      "name": "keyword.control.scala"
+    },
+    {
+      "match": "\\b(object|class|trait|enum|def|val|var|type|lazy|implicit|given|using|override|abstract|sealed|final|private|protected|inline|opaque|export)\\b",
+      "name": "storage.type.scala"
+    },
+    {
+      "match": "\\b(true|false|null|this|super|Unit|Int|Long|Double|Float|Boolean|String|Option|Some|None|Either|List|Seq|Map|Set)\\b",
+      "name": "constant.language.scala"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.scala"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.scala"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.scala"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.scala"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.scala"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.scala"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.scala"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.scala"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.scala"
+        }
+      ]
+    }
+  }
+}

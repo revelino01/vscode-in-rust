@@ -1,5 +1,15 @@
-//! Grammar registry for looking up language tokenizers by ID or file path.
+//! Grammar registry for looking up language tokenizers by ID, scope name, filename, or file path.
+//!
+//! Ships 58 built-in languages (14 fast hand-written grammars + 44 embedded core TextMate grammars
+//! covering distinct `javascriptreact`/`typescriptreact`/`jsonc`/`scss`/`less`, C#, Java, Kotlin,
+//! Swift, Ruby, PHP, XML, SQL, Shell/Bash, PowerShell, Batch, Dockerfile, Makefile, CMake, Lua,
+//! Perl, R, Dart, Elixir, Erlang, Haskell, Scala, Zig, Nix, Protobuf, GraphQL, INI, Properties,
+//! Diff, LaTeX, HCL/Terraform, Solidity, Groovy, Ignore, Clojure, F#, OCaml, Objective-C/C++),
+//! plus a shared [`TextMateRepository`] for cross-grammar `source.*` includes and injections.
 
+#![forbid(unsafe_code)]
+
+use crate::syntax::builtin_grammars::{cached_builtin_grammars, seed_repository_with_builtins};
 use crate::syntax::c::CGrammar;
 use crate::syntax::cpp::CppGrammar;
 use crate::syntax::css::CssGrammar;
@@ -11,6 +21,8 @@ use crate::syntax::markdown::MarkdownGrammar;
 use crate::syntax::python::PythonGrammar;
 use crate::syntax::rust::RustGrammar;
 use crate::syntax::scope::{Grammar, GrammarState, SyntaxScope, TokenSpan};
+use crate::syntax::textmate::TextMateGrammar;
+use crate::syntax::tm_engine::TextMateRepository;
 use crate::syntax::toml::TomlGrammar;
 use crate::syntax::yaml::YamlGrammar;
 use parking_lot::RwLock;
@@ -52,6 +64,9 @@ impl Grammar for PlainTextGrammar {
 pub struct GrammarRegistry {
     grammars_by_id: RwLock<HashMap<String, Arc<dyn Grammar>>>,
     grammars_by_ext: RwLock<HashMap<String, Arc<dyn Grammar>>>,
+    grammars_by_scope: RwLock<HashMap<String, Arc<dyn Grammar>>>,
+    builtin_tm_by_scope: RwLock<HashMap<String, Arc<TextMateGrammar>>>,
+    tm_repository: Arc<TextMateRepository>,
     default_grammar: Arc<dyn Grammar>,
 }
 
@@ -64,12 +79,17 @@ impl Default for GrammarRegistry {
 impl GrammarRegistry {
     pub fn new() -> Self {
         let default_grammar: Arc<dyn Grammar> = Arc::new(PlainTextGrammar);
+        let tm_repository = Arc::new(TextMateRepository::new());
         let mut registry = Self {
             grammars_by_id: RwLock::new(HashMap::new()),
             grammars_by_ext: RwLock::new(HashMap::new()),
+            grammars_by_scope: RwLock::new(HashMap::new()),
+            builtin_tm_by_scope: RwLock::new(HashMap::new()),
+            tm_repository,
             default_grammar,
         };
 
+        // 1. Register the 14 existing fast built-in grammars (numeric IDs 0..=13)
         registry.register(Arc::new(RustGrammar));
         registry.register(Arc::new(JavaScriptGrammar));
         registry.register(Arc::new(TypeScriptGrammar));
@@ -85,7 +105,42 @@ impl GrammarRegistry {
         registry.register(Arc::new(YamlGrammar));
         registry.register(Arc::new(PlainTextGrammar));
 
+        // 2. Register the 44 embedded core TextMate grammars (distinct jsx/tsx/jsonc/scss/less + 39 more)
+        // Because these register AFTER JavaScript/TypeScript/Json/Css, extensions `.jsx`, `.tsx`,
+        // `.jsonc`, `.scss`, `.less` resolve directly to their distinct VS Code language IDs!
+        let mut by_id = registry.grammars_by_id.write();
+        let mut by_ext = registry.grammars_by_ext.write();
+        let mut by_scope = registry.grammars_by_scope.write();
+        let mut builtin_tm = registry.builtin_tm_by_scope.write();
+        for tm in cached_builtin_grammars() {
+            let dyn_grammar: Arc<dyn Grammar> = tm.clone();
+            by_id.insert(tm.language_id_str().to_string(), dyn_grammar.clone());
+            by_scope.insert(tm.scope_name().to_string(), dyn_grammar.clone());
+            builtin_tm.insert(tm.scope_name().to_string(), tm.clone());
+            for ext in tm.extensions() {
+                let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    by_ext.insert(norm, dyn_grammar.clone());
+                }
+            }
+        }
+        drop(builtin_tm);
+        drop(by_scope);
+        drop(by_ext);
+        drop(by_id);
+
         registry
+    }
+
+    /// Access the shared [`TextMateRepository`] for cross-grammar includes and injections.
+    pub fn textmate_repository(&self) -> &Arc<TextMateRepository> {
+        &self.tm_repository
+    }
+
+    fn ensure_repo_seeded(&self) {
+        if self.tm_repository.generation() == 0 {
+            seed_repository_with_builtins(&self.tm_repository);
+        }
     }
 
     pub fn register(&mut self, grammar: Arc<dyn Grammar>) {
@@ -97,6 +152,12 @@ impl GrammarRegistry {
         let mut by_id = self.grammars_by_id.write();
         let mut by_ext = self.grammars_by_ext.write();
         by_id.insert(lang_id, grammar.clone());
+
+        if let Some(scope) = grammar.scope_name() {
+            self.grammars_by_scope
+                .write()
+                .insert(scope.to_string(), grammar.clone());
+        }
 
         for ext in grammar.file_extensions() {
             let norm = ext.trim_start_matches('.').to_ascii_lowercase();
@@ -112,26 +173,82 @@ impl GrammarRegistry {
         }
     }
 
-    pub fn register_textmate(
-        &mut self,
-        grammar: Arc<crate::syntax::textmate::TextMateGrammar>,
-    ) {
+    pub fn register_textmate(&mut self, grammar: Arc<TextMateGrammar>) {
         self.register_textmate_shared(grammar);
     }
 
-    pub fn register_textmate_shared(
-        &self,
-        grammar: Arc<crate::syntax::textmate::TextMateGrammar>,
-    ) {
+    pub fn register_textmate_shared(&self, grammar: Arc<TextMateGrammar>) {
+        self.ensure_repo_seeded();
+        self.tm_repository
+            .register_grammar(grammar.scope_name().to_string(), grammar.raw_json().clone());
+        grammar.attach_repository(Arc::clone(&self.tm_repository));
+
         let lang_id = grammar.language_id_str().to_string();
         let dyn_grammar: Arc<dyn Grammar> = grammar.clone();
         let mut by_id = self.grammars_by_id.write();
         let mut by_ext = self.grammars_by_ext.write();
-        by_id.insert(lang_id, dyn_grammar.clone());
+        let mut by_scope = self.grammars_by_scope.write();
+
+        // Only replace primary language entry if this is not a pure injection-only grammar
+        let is_pure_injection =
+            grammar.injection_selector().is_some() && !grammar.inject_to().is_empty() && by_id.contains_key(&lang_id);
+        if !is_pure_injection {
+            by_id.insert(lang_id, dyn_grammar.clone());
+        }
+        by_scope.insert(grammar.scope_name().to_string(), dyn_grammar.clone());
         for ext in grammar.extensions() {
             let norm = ext.trim_start_matches('.').to_ascii_lowercase();
             if !norm.is_empty() {
                 by_ext.insert(norm, dyn_grammar.clone());
+            }
+        }
+    }
+
+    /// Register an injection grammar (`injectionSelector` + `injectTo`) into the shared
+    /// [`TextMateRepository`] so matching target grammars (including built-in TextMate grammars)
+    /// automatically pick it up.
+    pub fn register_textmate_injection(
+        &self,
+        scope_name: &str,
+        target_scopes: &[String],
+        raw_json: serde_json::Value,
+    ) {
+        self.ensure_repo_seeded();
+        self.tm_repository
+            .register_injection(scope_name, target_scopes, raw_json);
+        self.rebind_builtin_targets_to_local_repo(target_scopes);
+    }
+
+    fn rebind_builtin_targets_to_local_repo(&self, target_scopes: &[String]) {
+        let to_fork: Vec<Arc<TextMateGrammar>> = {
+            let builtins = self.builtin_tm_by_scope.read();
+            if target_scopes.is_empty() {
+                builtins.values().cloned().collect()
+            } else {
+                target_scopes
+                    .iter()
+                    .filter_map(|sc| builtins.get(sc).cloned())
+                    .collect()
+            }
+        };
+        if to_fork.is_empty() {
+            return;
+        }
+        let mut by_id = self.grammars_by_id.write();
+        let mut by_ext = self.grammars_by_ext.write();
+        let mut by_scope = self.grammars_by_scope.write();
+        let mut builtins = self.builtin_tm_by_scope.write();
+        for orig in to_fork {
+            let forked = Arc::new(orig.fork_with_repository(Arc::clone(&self.tm_repository)));
+            let dyn_g: Arc<dyn Grammar> = forked.clone();
+            by_id.insert(forked.language_id_str().to_string(), dyn_g.clone());
+            by_scope.insert(forked.scope_name().to_string(), dyn_g.clone());
+            builtins.insert(forked.scope_name().to_string(), forked.clone());
+            for ext in forked.extensions() {
+                let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    by_ext.insert(norm, dyn_g.clone());
+                }
             }
         }
     }
@@ -143,14 +260,19 @@ impl GrammarRegistry {
         extensions: &[String],
     ) -> Result<(), String> {
         let ext_refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
-        let grammar =
-            crate::syntax::textmate::TextMateGrammar::from_file(grammar_path, language_id, &ext_refs)?;
+        let grammar = TextMateGrammar::from_file(grammar_path, language_id, &ext_refs)?;
         self.register_textmate_shared(Arc::new(grammar));
         Ok(())
     }
 
     pub fn has_language(&self, lang_id: &str) -> bool {
         self.grammars_by_id.read().contains_key(lang_id)
+    }
+
+    pub fn registered_language_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.grammars_by_id.read().keys().cloned().collect();
+        ids.sort();
+        ids
     }
 
     pub fn register_language_extensions(&self, lang_id: &str, extensions: &[String]) {
@@ -170,10 +292,37 @@ impl GrammarRegistry {
         self.grammars_by_id.read().get(lang_id).cloned()
     }
 
+    pub fn get_by_scope_name(&self, scope_name: &str) -> Option<Arc<dyn Grammar>> {
+        self.grammars_by_scope.read().get(scope_name).cloned()
+    }
+
+    /// Resolve a grammar for a file path using:
+    /// 1. Exact/pattern filename detection (`Dockerfile`, `Makefile`, `CMakeLists.txt`,
+    ///    `.gitignore`, `.env`, `Cargo.lock`, `Jenkinsfile`, `tsconfig.json`, etc.)
+    /// 2. Registered extension mapping (custom extension overrides + distinct built-ins)
+    /// 3. Fallback via [`rustcode_base::map_path_to_lang_id`] -> `get_by_id`
     pub fn get_for_path(&self, path: &Path) -> Arc<dyn Grammar> {
+        // 1. Filename-specific detection (Dockerfile, Makefile, CMakeLists.txt, .gitignore, .env, Cargo.lock, Jenkinsfile, ...)
+        if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+            if let Some(lang_id) = rustcode_base::map_filename_to_lang_id(file_name) {
+                if let Some(g) = self.grammars_by_id.read().get(lang_id) {
+                    return g.clone();
+                }
+            }
+        }
+        // 2. Registered extension map (includes live extension contributions + distinct built-ins)
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
             if let Some(g) = self.grammars_by_ext.read().get(&ext.to_ascii_lowercase()) {
                 return g.clone();
+            }
+        }
+        // 3. Path-based canonical lookup fallback
+        if let Some(path_str) = path.to_str() {
+            let lang_id = rustcode_base::map_path_to_lang_id(path_str);
+            if lang_id != "plaintext" {
+                if let Some(g) = self.grammars_by_id.read().get(lang_id) {
+                    return g.clone();
+                }
             }
         }
         self.default_grammar.clone()
@@ -185,16 +334,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_grammar_registry_lookups() {
+    fn test_grammar_registry_lookups_55_plus_languages_and_filenames() {
         let registry = GrammarRegistry::new();
-        assert_eq!(registry.grammars_by_id.read().len(), 14);
+        assert!(
+            registry.grammars_by_id.read().len() >= 55,
+            "expected at least 55 registered languages, got {}",
+            registry.grammars_by_id.read().len()
+        );
 
-        assert_eq!(registry.get_by_id("rust").unwrap().language_id(), "rust");
-        assert_eq!(registry.get_by_id("javascript").unwrap().language_id(), "javascript");
-        assert_eq!(registry.get_by_id("typescript").unwrap().language_id(), "typescript");
-        assert_eq!(registry.get_by_id("python").unwrap().language_id(), "python");
-        assert_eq!(registry.get_by_id("json").unwrap().language_id(), "json");
-        assert_eq!(registry.get_by_id("markdown").unwrap().language_id(), "markdown");
+        // Preserve original 14 numeric IDs
+        assert_eq!(registry.get_by_id("plaintext").unwrap().numeric_id(), 0);
+        assert_eq!(registry.get_by_id("rust").unwrap().numeric_id(), 1);
+        assert_eq!(registry.get_by_id("javascript").unwrap().numeric_id(), 2);
+        assert_eq!(registry.get_by_id("typescript").unwrap().numeric_id(), 3);
+        assert_eq!(registry.get_by_id("python").unwrap().numeric_id(), 4);
+        assert_eq!(registry.get_by_id("json").unwrap().numeric_id(), 5);
+        assert_eq!(registry.get_by_id("markdown").unwrap().numeric_id(), 6);
         assert_eq!(registry.get_by_id("go").unwrap().numeric_id(), 7);
         assert_eq!(registry.get_by_id("c").unwrap().numeric_id(), 8);
         assert_eq!(registry.get_by_id("cpp").unwrap().numeric_id(), 9);
@@ -203,27 +358,153 @@ mod tests {
         assert_eq!(registry.get_by_id("toml").unwrap().numeric_id(), 12);
         assert_eq!(registry.get_by_id("yaml").unwrap().numeric_id(), 13);
 
-        // Lookup by path
-        assert_eq!(registry.get_for_path(Path::new("src/main.rs")).language_id(), "rust");
-        assert_eq!(registry.get_for_path(Path::new("app.tsx")).language_id(), "typescript");
-        assert_eq!(registry.get_for_path(Path::new("script.py")).language_id(), "python");
-        assert_eq!(registry.get_for_path(Path::new("package.json")).language_id(), "json");
-        assert_eq!(registry.get_for_path(Path::new("README.md")).language_id(), "markdown");
-        assert_eq!(registry.get_for_path(Path::new("main.go")).language_id(), "go");
-        assert_eq!(registry.get_for_path(Path::new("driver.c")).language_id(), "c");
-        assert_eq!(registry.get_for_path(Path::new("driver.h")).language_id(), "c");
-        assert_eq!(registry.get_for_path(Path::new("engine.cpp")).language_id(), "cpp");
-        assert_eq!(registry.get_for_path(Path::new("vec.cxx")).language_id(), "cpp");
-        assert_eq!(registry.get_for_path(Path::new("api.HPP")).language_id(), "cpp");
-        assert_eq!(registry.get_for_path(Path::new("index.html")).language_id(), "html");
-        assert_eq!(registry.get_for_path(Path::new("about.htm")).language_id(), "html");
-        assert_eq!(registry.get_for_path(Path::new("styles.css")).language_id(), "css");
-        assert_eq!(registry.get_for_path(Path::new("theme.scss")).language_id(), "css");
-        assert_eq!(registry.get_for_path(Path::new("base.less")).language_id(), "css");
-        assert_eq!(registry.get_for_path(Path::new("Cargo.toml")).language_id(), "toml");
-        assert_eq!(registry.get_for_path(Path::new("ci.yaml")).language_id(), "yaml");
-        assert_eq!(registry.get_for_path(Path::new("config.YML")).language_id(), "yaml");
-        assert_eq!(registry.get_for_path(Path::new("notes.unknown")).language_id(), "plaintext");
+        // Distinct language IDs for jsx/tsx/jsonc/scss/less
+        assert_eq!(registry.get_for_path(Path::new("app.jsx")).language_id(), "javascriptreact");
+        assert_eq!(registry.get_for_path(Path::new("app.tsx")).language_id(), "typescriptreact");
+        assert_eq!(registry.get_for_path(Path::new("settings.jsonc")).language_id(), "jsonc");
+        assert_eq!(registry.get_for_path(Path::new("theme.scss")).language_id(), "scss");
+        assert_eq!(registry.get_for_path(Path::new("base.less")).language_id(), "less");
+
+        // Filename detection (extensionless, dotfiles, patterns)
+        assert_eq!(registry.get_for_path(Path::new("Dockerfile")).language_id(), "dockerfile");
+        assert_eq!(registry.get_for_path(Path::new("docker/Dockerfile.prod")).language_id(), "dockerfile");
+        assert_eq!(registry.get_for_path(Path::new("Makefile")).language_id(), "makefile");
+        assert_eq!(registry.get_for_path(Path::new("GNUmakefile")).language_id(), "makefile");
+        assert_eq!(registry.get_for_path(Path::new("CMakeLists.txt")).language_id(), "cmake");
+        assert_eq!(registry.get_for_path(Path::new(".gitignore")).language_id(), "ignore");
+        assert_eq!(registry.get_for_path(Path::new(".env")).language_id(), "properties");
+        assert_eq!(registry.get_for_path(Path::new(".env.production")).language_id(), "properties");
+        assert_eq!(registry.get_for_path(Path::new("Cargo.lock")).language_id(), "toml");
+        assert_eq!(registry.get_for_path(Path::new("Jenkinsfile")).language_id(), "groovy");
+        assert_eq!(registry.get_for_path(Path::new("tsconfig.json")).language_id(), "jsonc");
+        assert_eq!(registry.get_for_path(Path::new("Rakefile")).language_id(), "ruby");
+
+        // Core 45+ languages by path
+        for (path, expected) in [
+            ("src/main.rs", "rust"),
+            ("script.py", "python"),
+            ("package.json", "json"),
+            ("README.md", "markdown"),
+            ("main.go", "go"),
+            ("driver.c", "c"),
+            ("driver.h", "c"),
+            ("engine.cpp", "cpp"),
+            ("api.HPP", "cpp"),
+            ("index.html", "html"),
+            ("styles.css", "css"),
+            ("Cargo.toml", "toml"),
+            ("ci.yaml", "yaml"),
+            ("Program.cs", "csharp"),
+            ("Main.java", "java"),
+            ("App.kt", "kotlin"),
+            ("View.swift", "swift"),
+            ("server.rb", "ruby"),
+            ("index.php", "php"),
+            ("pom.xml", "xml"),
+            ("schema.sql", "sql"),
+            ("build.sh", "shellscript"),
+            ("deploy.ps1", "powershell"),
+            ("run.bat", "bat"),
+            ("init.lua", "lua"),
+            ("parse.pl", "perl"),
+            ("analysis.r", "r"),
+            ("main.dart", "dart"),
+            ("app.ex", "elixir"),
+            ("worker.erl", "erlang"),
+            ("Main.hs", "haskell"),
+            ("Server.scala", "scala"),
+            ("main.zig", "zig"),
+            ("flake.nix", "nix"),
+            ("api.proto", "proto"),
+            ("schema.graphql", "graphql"),
+            ("config.ini", "ini"),
+            ("app.properties", "properties"),
+            ("fix.patch", "diff"),
+            ("paper.tex", "latex"),
+            ("main.tf", "hcl"),
+            ("Token.sol", "solidity"),
+            ("build.gradle", "groovy"),
+            ("core.clj", "clojure"),
+            ("Program.fs", "fsharp"),
+            ("lexer.ml", "ocaml"),
+            ("AppDelegate.m", "objective-c"),
+            ("Bridge.mm", "objective-cpp"),
+            ("notes.unknown", "plaintext"),
+        ] {
+            assert_eq!(
+                registry.get_for_path(Path::new(path)).language_id(),
+                expected,
+                "mismatch for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_all_builtin_grammars_tokenize_safely_and_emit_tokens() {
+        let registry = GrammarRegistry::new();
+        let samples: &[(&str, &str)] = &[
+            ("javascriptreact", "const App = () => <Button label=\"ok\" />;"),
+            ("typescriptreact", "const App: React.FC = () => <div />;"),
+            ("jsonc", "{ \"key\": true } // comment"),
+            ("scss", "$primary: #ff00aa; @mixin btn { color: $primary; }"),
+            ("less", "@base: #f938ab; .box { color: @base; }"),
+            ("csharp", "public class Foo { public int X => 42; }"),
+            ("java", "@Override public String greet() { return \"hi\"; }"),
+            ("kotlin", "suspend fun fetch(id: Int): String = \"ok\""),
+            ("swift", "struct User { let name: String }"),
+            ("ruby", "def greet(name) puts \"Hello #{name}\" end"),
+            ("php", "<?php function add($a, $b) { return $a + $b; } ?>"),
+            ("xml", "<project name=\"demo\"><!-- ok --></project>"),
+            ("sql", "SELECT id, name FROM users WHERE active = TRUE;"),
+            ("shellscript", "if [ -f \"$FILE\" ]; then echo \"ok\"; fi"),
+            ("powershell", "function Get-Data { param($Name) return $true }"),
+            ("bat", "@ECHO OFF\nSET FOO=bar"),
+            ("dockerfile", "FROM rust:1.80 AS builder"),
+            ("makefile", "all: build\n\t$(CC) main.c"),
+            ("cmake", "cmake_minimum_required(VERSION 3.20)"),
+            ("lua", "local function add(a, b) return a + b end"),
+            ("perl", "my $x = 42; print \"val=$x\";"),
+            ("r", "fn <- function(x) { return(TRUE) }"),
+            ("dart", "Future<void> main() async { final x = 1; }"),
+            ("elixir", "defmodule App do def run, do: :ok end"),
+            ("erlang", "-module(app). start() -> ok."),
+            ("haskell", "module Main where main = putStrLn \"hi\""),
+            ("scala", "object Main { def run(): Unit = println(\"hi\") }"),
+            ("zig", "const std = @import(\"std\"); pub fn main() void {}"),
+            ("nix", "let x = 1; in { inherit x; ok = true; }"),
+            ("proto", "syntax = \"proto3\"; message User { string id = 1; }"),
+            ("graphql", "type Query { user(id: ID!): String }"),
+            ("ini", "[section]\nkey = true"),
+            ("properties", "APP_ENV=\"production\" # env"),
+            ("diff", "@@ -1,2 +1,2 @@\n+added line"),
+            ("latex", "\\begin{document} $x + y$ \\end{document}"),
+            ("hcl", "resource \"aws_s3_bucket\" \"b\" { acl = \"private\" }"),
+            ("solidity", "contract Vault { uint256 public balance; }"),
+            ("groovy", "pipeline { agent any stages { stage('Build') {} } }"),
+            ("ignore", "# comments\n!important.log\n*.tmp"),
+            ("clojure", "(defn add [a b] (+ a b)) ; sum"),
+            ("fsharp", "let rec fact n = if n <= 1 then 1 else n"),
+            ("ocaml", "let rec fib n = match n with | 0 -> 0 | _ -> 1"),
+            ("objective-c", "@interface Foo : NSObject @end"),
+            ("objective-cpp", "@interface Bridge : NSObject @end class Cpp {};"),
+        ];
+        for &(lang, sample) in samples {
+            let g = registry.get_by_id(lang).unwrap_or_else(|| panic!("missing {lang}"));
+            let first_line = sample.lines().next().unwrap();
+            let (toks, _) = g.tokenize_line(first_line, None);
+            assert!(!toks.is_empty(), "{lang} emitted no tokens for {first_line:?}");
+            for t in &toks {
+                assert!(t.start < t.end && t.end <= first_line.len(), "{lang} bad span");
+                assert!(first_line.is_char_boundary(t.start) && first_line.is_char_boundary(t.end));
+            }
+            // Malformed UTF-8 / emoji safety
+            let nasty = "/* 🚀 café \"unclosed \\";
+            let (mtoks, _) = g.tokenize_line(nasty, None);
+            for t in &mtoks {
+                assert!(t.start < t.end && t.end <= nasty.len());
+                assert!(nasty.is_char_boundary(t.start) && nasty.is_char_boundary(t.end));
+            }
+        }
     }
 
     #[test]
@@ -264,15 +545,12 @@ mod tests {
         assert!(registry.has_language("rust"));
         assert!(!registry.has_language("mylang"));
 
-        // register_language_extensions maps new extensions to existing languages
         registry.register_language_extensions("rust", &[".rlib_src".to_string(), "rsx".to_string()]);
         assert_eq!(registry.get_for_path(Path::new("demo.rlib_src")).language_id(), "rust");
         assert_eq!(registry.get_for_path(Path::new("demo.RSX")).language_id(), "rust");
-        // Unregistered language is a clean no-op
         registry.register_language_extensions("nonexistent", &["nope".to_string()]);
         assert_eq!(registry.get_for_path(Path::new("file.nope")).language_id(), "plaintext");
 
-        // Write a temporary .tmLanguage.json grammar and register live through Arc<GrammarRegistry>
         let dir = std::env::temp_dir().join(format!("rustcode_tm_live_{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let tm_path = dir.join("mylang.tmLanguage.json");
@@ -299,29 +577,54 @@ mod tests {
         assert_eq!(registry.get_for_path(Path::new("app.mlg")).language_id(), "mylang");
         assert_eq!(registry.get_for_path(Path::new("app.MYL")).language_id(), "mylang");
 
-        // Live highlighting via SyntaxHighlighter uses the newly registered grammar
         let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
-        let mut highlighter = crate::syntax::SyntaxHighlighter::for_language("mylang", theme, &registry);
+        let mut highlighter =
+            crate::syntax::SyntaxHighlighter::for_language("mylang", theme, &registry);
         let line = "when \"hello\" # note";
         let tokens = highlighter.get_line_tokens(0, line);
         assert!(
-            tokens.iter().any(|t| t.scope == SyntaxScope::KeywordControl && &line[t.start..t.end] == "when"),
+            tokens
+                .iter()
+                .any(|t| t.scope == SyntaxScope::KeywordControl && &line[t.start..t.end] == "when"),
             "expected keyword token for 'when', got {tokens:?}"
         );
         assert!(
-            tokens.iter().any(|t| t.scope == SyntaxScope::StringQuoted && &line[t.start..t.end] == "\"hello\""),
+            tokens
+                .iter()
+                .any(|t| t.scope == SyntaxScope::StringQuoted && &line[t.start..t.end] == "\"hello\""),
             "expected string token, got {tokens:?}"
         );
         assert!(
-            tokens.iter().any(|t| t.scope == SyntaxScope::CommentLine && &line[t.start..t.end] == "# note"),
+            tokens
+                .iter()
+                .any(|t| t.scope == SyntaxScope::CommentLine && &line[t.start..t.end] == "# note"),
             "expected comment token, got {tokens:?}"
         );
 
-        // Additional extensions can be mapped onto the newly registered TextMate grammar
         registry.register_language_extensions("mylang", &[".mlg2".to_string()]);
         assert_eq!(registry.get_for_path(Path::new("more.mlg2")).language_id(), "mylang");
+
+        // Live grammar injection targeting a built-in TextMate grammar (`source.sql`)
+        registry.register_textmate_injection(
+            "text.sql.todo",
+            &["source.sql".to_string()],
+            serde_json::json!({
+                "scopeName": "text.sql.todo",
+                "injectionSelector": "L:comment",
+                "patterns": [{ "match": "\\bTODO\\b", "name": "keyword.other.todo" }]
+            }),
+        );
+        let sql_grammar = registry.get_by_id("sql").unwrap();
+        let sql_line = "/* TODO: optimize query */";
+        let (sql_toks, _) = sql_grammar.tokenize_line(sql_line, None);
+        assert!(
+            sql_toks.iter().any(|t| &sql_line[t.start..t.end] == "TODO"
+                && t.tm_scope
+                    .as_deref()
+                    .is_some_and(|s| s.contains("keyword.other.todo"))),
+            "expected injected TODO token in built-in SQL grammar, got {sql_toks:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
-

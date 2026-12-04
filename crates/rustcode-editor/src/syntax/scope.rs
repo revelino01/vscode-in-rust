@@ -338,6 +338,12 @@ pub struct TextMateStackFrame {
     pub end_pattern: Option<String>,
     pub while_pattern: Option<String>,
     pub content_scope: Option<String>,
+    /// Full TextMate scope stack for this rule's `name` (before `contentName` is pushed).
+    pub name_scopes: Vec<String>,
+    /// Full TextMate scope stack inside this rule's content (`name` + `contentName`).
+    pub content_scopes: Vec<String>,
+    /// Whether this frame's `begin` rule consumed the virtual trailing `\n`, enabling `\G` at col 0 on the next line.
+    pub begin_rule_captured_eol: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,6 +370,19 @@ pub trait Grammar: Send + Sync {
             .iter()
             .map(|s| (*s).to_string())
             .collect()
+    }
+    /// Optional TextMate root `scopeName` (e.g. `"source.rust"`, `"text.html.basic"`).
+    fn scope_name(&self) -> Option<&str> {
+        None
+    }
+    /// Whether this grammar is backed by the TextMate rule engine.
+    fn is_textmate(&self) -> bool {
+        false
+    }
+    /// Whether this grammar should take highlighting precedence over bundled `tree-sitter`
+    /// (true for user/extension-contributed TextMate overrides, false for built-in defaults).
+    fn prefer_over_tree_sitter(&self) -> bool {
+        false
     }
     fn tokenize_line(
         &self,

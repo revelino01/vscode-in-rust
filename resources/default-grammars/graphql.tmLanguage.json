@@ -1,0 +1,86 @@
+{
+  "name": "GraphQL",
+  "scopeName": "source.graphql",
+  "fileTypes": [
+    "graphql",
+    "gql"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"\"\"",
+      "end": "\"\"\"",
+      "name": "string.quoted.triple.graphql"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.graphql",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.graphql"
+        }
+      ]
+    },
+    {
+      "match": "@[a-zA-Z_][a-zA-Z0-9_]*",
+      "name": "entity.name.function.directive.graphql"
+    },
+    {
+      "match": "\\$[a-zA-Z_][a-zA-Z0-9_]*",
+      "name": "variable.parameter.graphql"
+    },
+    {
+      "match": "\\b(query|mutation|subscription|fragment|on|type|interface|union|enum|input|scalar|schema|extend|implements|directive|repeatable)\\b",
+      "name": "keyword.control.graphql"
+    },
+    {
+      "match": "\\b(Int|Float|String|Boolean|ID)\\b",
+      "name": "support.type.scalar.graphql"
+    },
+    {
+      "match": "\\b(true|false|null)\\b",
+      "name": "constant.language.graphql"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.graphql"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.graphql"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.graphql"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.graphql"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.graphql"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.graphql"
+        }
+      ]
+    }
+  }
+}

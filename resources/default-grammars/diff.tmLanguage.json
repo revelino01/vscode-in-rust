@@ -1,0 +1,27 @@
+{
+  "name": "Diff",
+  "scopeName": "source.diff",
+  "fileTypes": [
+    "diff",
+    "patch"
+  ],
+  "patterns": [
+    {
+      "match": "^(diff --git|index |new file mode|deleted file mode|--- |\\+\\+\\+ ).*$",
+      "name": "meta.diff.header"
+    },
+    {
+      "match": "^@@.*@@.*$",
+      "name": "markup.heading.diff"
+    },
+    {
+      "match": "^\\+.*$",
+      "name": "markup.inserted.diff"
+    },
+    {
+      "match": "^-.*$",
+      "name": "markup.deleted.diff"
+    }
+  ],
+  "repository": {}
+}

@@ -1,0 +1,107 @@
+{
+  "name": "Groovy",
+  "scopeName": "source.groovy",
+  "fileTypes": [
+    "groovy",
+    "gvy",
+    "gradle"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.groovy",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.groovy"
+        },
+        {
+          "match": "\\$([a-zA-Z_][a-zA-Z0-9_]*|\\{[^}]+\\})",
+          "name": "variable.other.interpolation.groovy"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.groovy",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.groovy"
+        }
+      ]
+    },
+    {
+      "match": "\\b(package|import|as|if|else|switch|case|default|for|in|while|break|continue|return|try|catch|finally|throw|assert|new|instanceof|pipeline|agent|stages|stage|steps|post|environment|options|parameters|triggers)\\b",
+      "name": "keyword.control.groovy"
+    },
+    {
+      "match": "\\b(def|class|interface|trait|enum|extends|implements|public|private|protected|static|final|abstract|void|boolean|int|long|double|float|String|var)\\b",
+      "name": "storage.type.groovy"
+    },
+    {
+      "match": "\\b(true|false|null|this|super|it)\\b",
+      "name": "constant.language.groovy"
+    },
+    {
+      "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.groovy"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.groovy"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.groovy"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.groovy"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.groovy"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.groovy"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.groovy"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.groovy"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.groovy"
+        }
+      ]
+    }
+  }
+}

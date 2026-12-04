@@ -1,0 +1,46 @@
+{
+  "name": "LaTeX",
+  "scopeName": "text.tex.latex",
+  "fileTypes": [
+    "tex",
+    "sty",
+    "cls",
+    "bib"
+  ],
+  "patterns": [
+    {
+      "match": "(?<!\\\\)%.*$",
+      "name": "comment.line.percentage.latex"
+    },
+    {
+      "begin": "\\$\\$",
+      "end": "\\$\\$",
+      "name": "string.other.math.block.latex"
+    },
+    {
+      "begin": "(?<!\\\\)\\$",
+      "end": "(?<!\\\\)\\$",
+      "name": "string.other.math.inline.latex"
+    },
+    {
+      "match": "(\\\\(?:begin|end))\\{([^}]+)\\}",
+      "captures": {
+        "1": {
+          "name": "keyword.control.latex"
+        },
+        "2": {
+          "name": "entity.name.type.environment.latex"
+        }
+      }
+    },
+    {
+      "match": "\\\\[a-zA-Z@]+\\*?",
+      "name": "support.function.command.latex"
+    },
+    {
+      "match": "[{}]",
+      "name": "punctuation.bracket.latex"
+    }
+  ],
+  "repository": {}
+}

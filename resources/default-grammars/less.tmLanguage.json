@@ -1,0 +1,86 @@
+{
+  "name": "Less",
+  "scopeName": "source.css.less",
+  "fileTypes": [
+    "less"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.less",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.less"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.less",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.less"
+        }
+      ]
+    },
+    {
+      "match": "@(import|media|keyframes|supports|charset|namespace|plugin)\\b",
+      "name": "keyword.control.at-rule.less"
+    },
+    {
+      "match": "@[a-zA-Z_-][a-zA-Z0-9_-]*",
+      "name": "variable.other.less"
+    },
+    {
+      "match": "#[0-9a-fA-F]{3,8}\\b",
+      "name": "constant.other.color.less"
+    },
+    {
+      "match": "([a-z-]+)\\s*(?=:)",
+      "captures": {
+        "1": {
+          "name": "support.type.property-name.less"
+        }
+      }
+    },
+    {
+      "match": "\\b[0-9]+(\\.[0-9]+)?(px|em|rem|%|vh|vw|deg|s|ms)?\\b",
+      "name": "constant.numeric.less"
+    },
+    {
+      "match": "!important",
+      "name": "keyword.other.important.less"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.less"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.less"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.less"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.less"
+        }
+      ]
+    }
+  }
+}

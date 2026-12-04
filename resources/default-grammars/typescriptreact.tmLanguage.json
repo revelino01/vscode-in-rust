@@ -1,0 +1,163 @@
+{
+  "name": "TypeScript TSX",
+  "scopeName": "source.tsx",
+  "fileTypes": [
+    "tsx"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "match": "(</?)([A-Z][A-Za-z0-9_.$]*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.tag.tsx"
+        },
+        "2": {
+          "name": "support.class.component.tsx"
+        }
+      }
+    },
+    {
+      "match": "(</?)([a-z][a-z0-9-]*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.tag.tsx"
+        },
+        "2": {
+          "name": "entity.name.tag.tsx"
+        }
+      }
+    },
+    {
+      "match": "/?>",
+      "name": "punctuation.definition.tag.tsx"
+    },
+    {
+      "match": "\\b(import|export|from|default|as|if|else|for|while|do|switch|case|break|continue|return|try|catch|finally|throw|await|yield|new|delete|typeof|instanceof|in|of|keyof|infer|satisfies|is)\\b",
+      "name": "keyword.control.tsx"
+    },
+    {
+      "match": "\\b(const|let|var|function|class|interface|type|enum|namespace|declare|abstract|implements|extends|public|private|protected|readonly|override|static|async)\\b",
+      "name": "storage.type.tsx"
+    },
+    {
+      "match": "\\b(string|number|boolean|void|never|unknown|any|object|bigint|symbol)\\b",
+      "name": "support.type.primitive.tsx"
+    },
+    {
+      "match": "\\b(true|false|null|undefined|NaN|Infinity|this|super)\\b",
+      "name": "constant.language.tsx"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.tsx"
+    },
+    {
+      "match": "\\b([a-zA-Z_$][a-zA-Z0-9_$]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.tsx"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.tsx"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.tsx"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.tsx"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.tsx"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.tsx",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.tsx"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "end": "'",
+          "name": "string.quoted.single.tsx",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.tsx"
+            }
+          ]
+        },
+        {
+          "begin": "`",
+          "end": "`",
+          "name": "string.template.tsx",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.tsx"
+            },
+            {
+              "begin": "\\$\\{",
+              "end": "\\}",
+              "name": "meta.template.expression.tsx",
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.tsx"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.tsx"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.tsx"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.tsx"
+        }
+      ]
+    }
+  }
+}

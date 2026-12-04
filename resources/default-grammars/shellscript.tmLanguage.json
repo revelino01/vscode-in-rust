@@ -1,0 +1,94 @@
+{
+  "name": "Shell Script",
+  "scopeName": "source.shell",
+  "fileTypes": [
+    "sh",
+    "bash",
+    "zsh"
+  ],
+  "patterns": [
+    {
+      "match": "^#!.*$",
+      "name": "comment.line.shebang.shell"
+    },
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "<<-?\\s*['\"]?([A-Za-z_][A-Za-z0-9_]*)['\"]?",
+      "end": "^\\s*\\1$",
+      "name": "string.unquoted.heredoc.shell"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.shell",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.shell"
+        },
+        {
+          "match": "\\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]|\\{[^}]+\\})",
+          "name": "variable.other.shell"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.shell",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.shell"
+        }
+      ]
+    },
+    {
+      "match": "\\$([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-]|\\{[^}]+\\})",
+      "name": "variable.other.shell"
+    },
+    {
+      "match": "\\b(if|then|elif|else|fi|for|in|do|done|while|until|case|esac|select|function|return|exit|break|continue|local|export|readonly|declare|typeset|unset|shift|source|eval|exec|trap|set)\\b",
+      "name": "keyword.control.shell"
+    },
+    {
+      "match": "\\b(echo|printf|cd|pwd|ls|cat|grep|sed|awk|find|xargs|mkdir|rm|cp|mv|chmod|chown|curl|wget|git|test|true|false)\\b",
+      "name": "support.function.builtin.shell"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.shell"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.shell"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.shell"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.shell"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.shell"
+        }
+      ]
+    }
+  }
+}

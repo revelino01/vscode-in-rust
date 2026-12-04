@@ -1,0 +1,101 @@
+{
+  "name": "JavaScript (Embedded)",
+  "scopeName": "source.js",
+  "fileTypes": [
+    "js"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.js",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.js"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.js",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.js"
+        }
+      ]
+    },
+    {
+      "match": "\\b(import|export|from|default|if|else|for|while|do|switch|case|break|continue|return|try|catch|finally|throw|await|yield|new|typeof|instanceof|in|of)\\b",
+      "name": "keyword.control.js"
+    },
+    {
+      "match": "\\b(const|let|var|function|class|extends|static|async)\\b",
+      "name": "storage.type.js"
+    },
+    {
+      "match": "\\b(true|false|null|undefined|this|super)\\b",
+      "name": "constant.language.js"
+    },
+    {
+      "match": "\\b([a-zA-Z_$][a-zA-Z0-9_$]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.js"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.js"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.js"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.js"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.js"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.js"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.js"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.js"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.js"
+        }
+      ]
+    }
+  }
+}

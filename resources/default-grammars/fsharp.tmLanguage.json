@@ -1,0 +1,83 @@
+{
+  "name": "F#",
+  "scopeName": "source.fsharp",
+  "fileTypes": [
+    "fs",
+    "fsi",
+    "fsx"
+  ],
+  "patterns": [
+    {
+      "begin": "\\(\\*",
+      "end": "\\*\\)",
+      "name": "comment.block.fsharp"
+    },
+    {
+      "match": "///.*$",
+      "name": "comment.line.documentation.fsharp"
+    },
+    {
+      "match": "//.*$",
+      "name": "comment.line.double-slash.fsharp"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.fsharp",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.fsharp"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.fsharp",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.fsharp"
+        }
+      ]
+    },
+    {
+      "match": "\\b(let|rec|mut|mutable|in|if|then|elif|else|match|with|function|fun|for|to|downto|while|do|done|try|finally|raise|failwith|open|module|namespace|type|of|and|or|not|yield|return|use|async|task|member|override|interface|abstract|static|val|new|when|as)\\b",
+      "name": "keyword.control.fsharp"
+    },
+    {
+      "match": "\\b(true|false|null|Some|None|Ok|Error)\\b",
+      "name": "constant.language.fsharp"
+    },
+    {
+      "match": "\\|>|<\\||->|<-",
+      "name": "keyword.operator.fsharp"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.fsharp"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.fsharp"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.fsharp"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.fsharp"
+        }
+      ]
+    }
+  }
+}

@@ -68,21 +68,11 @@ pub struct CliOptions {
 impl CliOptions {
     /// Determine whether to launch the headless bootstrap or desktop `winit` event loop.
     ///
-    /// Preserves the F17 `scenario_09` & `M2-01` invariant:
-    /// - Zero positional paths / `--goto` / `--gui`, OR `--headless` -> `StartupMode::Headless`.
-    /// - When `desktop` feature is compiled AND `--headless` is NOT set AND (`--gui` or
-    ///   positional `[path...]` or `--goto`) -> `StartupMode::Desktop`.
+    /// A desktop build opens its window unless `--headless` is given, so that starting the
+    /// executable with no arguments (a double click) shows the app. Builds without the
+    /// `desktop` feature are always headless.
     pub fn startup_mode(&self, desktop_compiled: bool) -> StartupMode {
-        if self.headless {
-            StartupMode::Headless
-        } else if desktop_compiled
-            && (self.gui
-                || self.test_driver.is_some()
-                || !self.paths.is_empty()
-                || !self.goto.is_empty()
-                || self.remote.is_some()
-                || !self.folder_uris.is_empty())
-        {
+        if desktop_compiled && !self.headless {
             StartupMode::Desktop
         } else {
             StartupMode::Headless
@@ -431,8 +421,8 @@ mod tests {
         };
         assert!(!empty.headless);
         assert_eq!(empty.startup_mode(false), StartupMode::Headless);
-        // Zero-arg must stay Headless even when compiled with --features desktop (F17 scenario_09 / M2-01)
-        assert_eq!(empty.startup_mode(true), StartupMode::Headless);
+        // A double click on the desktop build opens the window.
+        assert_eq!(empty.startup_mode(true), StartupMode::Desktop);
 
         let headless_with_path = match parse_cli_args(["--headless", "src/main.rs"]).unwrap() {
             CliAction::Run(opts) => opts,
@@ -562,12 +552,12 @@ mod tests {
     }
 
     #[test]
-    fn test_cli_new_window_and_reuse_window_preserve_headless_zero_arg_contract() {
+    fn test_cli_new_window_and_reuse_window_startup_modes() {
         let zero = match parse_cli_args::<[&str; 0], &str>([]).unwrap() {
             CliAction::Run(o) => o,
             other => panic!("unexpected {other:?}"),
         };
-        assert_eq!(zero.startup_mode(true), StartupMode::Headless);
+        assert_eq!(zero.startup_mode(true), StartupMode::Desktop);
         assert!(!zero.new_window);
         assert!(!zero.reuse_window);
 

@@ -32,6 +32,7 @@ use rustcode_workbench::titlebar::TitleBarStyle;
 use rustcode_workbench::WorkbenchWindow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -662,6 +663,9 @@ impl ManagedDesktopWindow {
 const DEFAULT_SMOKE_FRAMES: u32 = 10;
 /// A `--smoke-screenshot` run that takes longer than this fails instead of hanging.
 const SMOKE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Runtime ticks handled during a smoke run: tells a stuck event loop from missing frames.
+static SMOKE_TICKS: AtomicU32 = AtomicU32::new(0);
 
 /// Report how far a `--smoke-screenshot` run got.
 fn smoke_trace(stage: &str) {
@@ -1442,6 +1446,12 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             DesktopWakeEvent::RuntimeTick => {
                 for win in self.windows.values_mut() {
                     self.runtime_loop.tick(&mut win.window);
+                    // The redraw asked for while painting may not arrive; a smoke run
+                    // needs its frames regardless.
+                    if self.smoke.is_some() {
+                        SMOKE_TICKS.fetch_add(1, Ordering::Relaxed);
+                        win.request_redraw();
+                    }
                     attach_webviews_to_window(
                         &mut win.window,
                         &win.os_window,
@@ -1866,7 +1876,10 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
         smoke_trace("starting");
         std::thread::spawn(|| {
             std::thread::sleep(SMOKE_TIMEOUT);
-            smoke_trace("timed out, giving up");
+            smoke_trace(&format!(
+                "timed out after {} runtime ticks, giving up",
+                SMOKE_TICKS.load(Ordering::Relaxed)
+            ));
             std::process::exit(3);
         });
     }

@@ -348,7 +348,7 @@ exports.activate = (context) => {
 fn t3_03_ci_packaging_and_phase8_docs_invariants() {
     let root = repo_root();
 
-    let ci = std::fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
+    let ci = std::fs::read_to_string(root.join(".github/workflows/full-tests.yml")).unwrap();
     for required in [
         "windows-latest",
         "ubuntu-latest",
@@ -359,7 +359,7 @@ fn t3_03_ci_packaging_and_phase8_docs_invariants() {
         "scripts/package.ps1",
         "scripts/package.sh",
     ] {
-        assert!(ci.contains(required), "ci.yml missing '{required}'");
+        assert!(ci.contains(required), "full-tests.yml missing '{required}'");
     }
 
     let pkg_ps1 = std::fs::read_to_string(root.join("scripts/package.ps1")).unwrap();

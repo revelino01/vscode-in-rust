@@ -161,7 +161,7 @@ fn tier3_m3_multi_window_cli_and_single_instance_ipc() {
         CliAction::Run(o) => o,
         other => panic!("unexpected cli action: {other:?}"),
     };
-    assert_eq!(zero.startup_mode(true), StartupMode::Headless);
+    assert_eq!(zero.startup_mode(true), StartupMode::Desktop);
 
     let mut mgr = WindowManager::new();
     let root_a = ws.mkdir_all("proj_a");

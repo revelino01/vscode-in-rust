@@ -251,7 +251,7 @@ fn t1_m2_cli_parser_disk_resources_and_sqlite_storage() {
         CliAction::Run(o) => o,
         other => panic!("unexpected: {other:?}"),
     };
-    assert_eq!(zero_opts.startup_mode(true), StartupMode::Headless);
+    assert_eq!(zero_opts.startup_mode(true), StartupMode::Desktop);
 
     let goto_win = parse_goto_spec(r"C:\dir\file with spaces\main.rs:15:3").unwrap();
     assert_eq!(goto_win.path, PathBuf::from(r"C:\dir\file with spaces\main.rs"));

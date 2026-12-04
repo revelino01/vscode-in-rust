@@ -79,7 +79,7 @@ vscode-in-rust/
 │   │                           # scm, debug, tasks, tests, authentication, env, types (`EventEmitter`, `Uri`, `RelativePattern`, etc.)
 │   ├── node-compat/            # 9 Node.js compat polyfills (`events`, `fs`, `path`, `buffer`, `url`, `util`, `os`, `crypto`, `child_process`)
 │   └── test.js                 # JavaScript extension host suite (`ext-host-js/test.js`)
-├── .github/workflows/ci.yml    # Windows (`windows-latest`) & Linux (`ubuntu-latest`) CI: tests, E2E suites, clippy, benches & packaging
+├── .github/workflows/          # ci.yml: Windows desktop build; full-tests.yml: on-demand test matrix; release.yml
 ├── resources/                  # Default Dark+/Light+ & High Contrast (dark/light) themes, Linux keymaps, `de` language pack, sample extension, `rustcode.desktop`
 ├── scripts/                    # Release packaging scripts: `scripts/package.ps1` (Windows `.zip`) & `scripts/package.sh` (Linux/macOS `.tar.gz`)
 ├── tests/phase7-e2e/           # Standalone Phase 7 opaque-box E2E harness (Tiers 1–4, excluded from root Cargo `[workspace]`)
@@ -201,7 +201,8 @@ Goal: `rustcode --gui` (`--features desktop`) opens a window that looks, reads a
 ## 💻 CLI Usage & Running RustCode
 
 ```bash
-# Default headless bootstrap (zero-arg & --headless preserve MockRenderSurface smoke output)
+# Headless bootstrap (MockRenderSurface smoke output). Without --features desktop the binary is
+# always headless; a desktop build opens its window unless --headless is given.
 cargo run --bin rustcode -j 2
 cargo run --bin rustcode -j 2 -- --headless
 cargo run --bin rustcode -j 2 -- --version
@@ -311,7 +312,8 @@ cargo bench -j 2 -p rustcode-editor --bench editor_latency
 cargo bench -j 2 -p rustcode-editor --bench large_file
 cargo bench --workspace --no-run -j 2
 
-# Build release binary and package distribution bundle (CI runs both via .github/workflows/ci.yml):
+# Build release binary and package distribution bundle. Pushes build the Windows desktop zip
+# (.github/workflows/ci.yml); the full test matrix runs on demand (full-tests.yml):
 # Linux / macOS (.tar.gz + rustcode.desktop on Linux; pass --desktop to include desktop GUI features):
 ./scripts/package.sh --build --jobs 2
 ./scripts/package.sh --build --desktop --jobs 2

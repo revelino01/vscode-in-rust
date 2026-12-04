@@ -1480,7 +1480,8 @@ mod desktop_impl {
             let safe_w = width.max(1);
             let safe_h = height.max(1);
             let is_minimized = width == 0 || height == 0;
-            let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+            // Not an sRGB format: scene colours are already sRGB-encoded.
+            let format = wgpu::TextureFormat::Rgba8Unorm;
             let texture = Self::create_offscreen_texture(&device, safe_w, safe_h, format);
             let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
 
@@ -1532,13 +1533,16 @@ mod desktop_impl {
                 .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
 
             let caps = surface.get_capabilities(&adapter);
+            // Scene colours are already sRGB-encoded, so an sRGB target would encode them
+            // twice. Where only sRGB formats are offered, render through a linear view.
             let format = caps
                 .formats
                 .iter()
                 .copied()
-                .find(|f| f.is_srgb())
+                .find(|f| !f.is_srgb())
                 .or_else(|| caps.formats.first().copied())
                 .ok_or_else(|| "Surface reported no supported texture formats".to_string())?;
+            let view_format = format.remove_srgb_suffix();
             let alpha_mode = caps
                 .alpha_modes
                 .first()
@@ -1556,7 +1560,11 @@ mod desktop_impl {
                 present_mode: wgpu::PresentMode::Fifo,
                 desired_maximum_frame_latency: 2,
                 alpha_mode,
-                view_formats: vec![],
+                view_formats: if view_format == format {
+                    vec![]
+                } else {
+                    vec![view_format]
+                },
             };
             if !is_minimized {
                 surface.configure(&device, &config);
@@ -1568,7 +1576,7 @@ mod desktop_impl {
                 device,
                 queue,
                 target,
-                format,
+                view_format,
                 safe_w,
                 safe_h,
                 scale_factor,
@@ -2411,10 +2419,11 @@ mod desktop_impl {
 
             let target_view_owned;
             let target_view: &wgpu::TextureView = match (&self.target, &surface_frame) {
-                (RenderTarget::WindowSurface { .. }, Some(frame)) => {
-                    target_view_owned = frame
-                        .texture
-                        .create_view(&wgpu::TextureViewDescriptor::default());
+                (RenderTarget::WindowSurface { config, .. }, Some(frame)) => {
+                    target_view_owned = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                        format: Some(config.format.remove_srgb_suffix()),
+                        ..Default::default()
+                    });
                     &target_view_owned
                 }
                 (RenderTarget::Offscreen { view, .. }, _) => view,

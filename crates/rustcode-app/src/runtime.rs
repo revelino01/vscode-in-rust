@@ -756,10 +756,12 @@ fn apply_paths_and_goto(
     let mut file_paths = Vec::new();
 
     for path in paths {
+        // `rustcode .` names the folder after the directory, not ".".
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
         if path.is_dir() {
-            workspace_dirs.push(path.clone());
+            workspace_dirs.push(path);
         } else {
-            file_paths.push(path.clone());
+            file_paths.push(path);
         }
     }
 

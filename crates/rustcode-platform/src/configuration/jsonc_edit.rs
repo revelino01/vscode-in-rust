@@ -449,17 +449,41 @@ impl<'a> Scanner<'a> {
                     break;
                 }
                 let ch2 = self.bytes[self.pos];
-                self.pos += 1;
                 match ch2 {
-                    b'"' => self.string_value.push(u16::from(b'"')),
-                    b'\\' => self.string_value.push(u16::from(b'\\')),
-                    b'/' => self.string_value.push(u16::from(b'/')),
-                    b'b' => self.string_value.push(0x08),
-                    b'f' => self.string_value.push(0x0C),
-                    b'n' => self.string_value.push(0x0A),
-                    b'r' => self.string_value.push(0x0D),
-                    b't' => self.string_value.push(0x09),
+                    b'"' => {
+                        self.pos += 1;
+                        self.string_value.push(u16::from(b'"'));
+                    }
+                    b'\\' => {
+                        self.pos += 1;
+                        self.string_value.push(u16::from(b'\\'));
+                    }
+                    b'/' => {
+                        self.pos += 1;
+                        self.string_value.push(u16::from(b'/'));
+                    }
+                    b'b' => {
+                        self.pos += 1;
+                        self.string_value.push(0x08);
+                    }
+                    b'f' => {
+                        self.pos += 1;
+                        self.string_value.push(0x0C);
+                    }
+                    b'n' => {
+                        self.pos += 1;
+                        self.string_value.push(0x0A);
+                    }
+                    b'r' => {
+                        self.pos += 1;
+                        self.string_value.push(0x0D);
+                    }
+                    b't' => {
+                        self.pos += 1;
+                        self.string_value.push(0x09);
+                    }
                     b'u' => {
+                        self.pos += 1;
                         if let Some(u) = self.scan_hex_digits(4) {
                             self.string_value.push(u);
                         } else {
@@ -467,6 +491,11 @@ impl<'a> Scanner<'a> {
                         }
                     }
                     _ => {
+                        let ch_len = self.text[self.pos..]
+                            .chars()
+                            .next()
+                            .map_or(1, char::len_utf8);
+                        self.pos += ch_len;
                         self.scan_error = ScanError::InvalidEscapeCharacter;
                     }
                 }
@@ -1429,9 +1458,18 @@ fn set_property(
                 if idx < child_len {
                     let to_remove = &nodes[parent_node.children[idx]];
                     let edit = if child_len == 1 {
+                        let has_close = text
+                            .as_bytes()
+                            .get(parent_node.offset + parent_node.length.saturating_sub(1))
+                            == Some(&b']');
+                        let remove_len = if has_close {
+                            parent_node.length.saturating_sub(2)
+                        } else {
+                            parent_node.length.saturating_sub(1)
+                        };
                         Edit {
                             offset: parent_node.offset + 1,
-                            length: parent_node.length.saturating_sub(2),
+                            length: remove_len,
                             content: String::new(),
                         }
                     } else if child_len - 1 == idx {
@@ -1905,5 +1943,39 @@ mod tests {
         assert!(detected.insert_spaces);
         assert_eq!(detected.tab_size, 2);
         assert_eq!(detected.eol, "\n");
+    }
+
+    #[test]
+    fn utf8_char_boundary_regressions_do_not_panic() {
+        // 1. Invalid backslash escape followed by multi-byte UTF-8 (e.g. unescaped Windows path)
+        let invalid_esc = "{\n  \"a\": \"\\é\",\n  \"p\": \"C:\\Üser\\🚀\",\n  \"b\": 1\n}\n";
+        let updated = set_jsonc_property(invalid_esc, "b", Some(&json!(2))).unwrap();
+        assert_eq!(
+            updated,
+            "{\n  \"a\": \"\\é\",\n  \"p\": \"C:\\Üser\\🚀\",\n  \"b\": 2\n}\n"
+        );
+        assert_eq!(
+            strip_jsonc_comments("{\"a\": \"\\é\"} // hi\n"),
+            "{\"a\": \"\\é\"}      \n"
+        );
+
+        // 2. Deleting the sole element of an unclosed array ending in multi-byte UTF-8
+        let unclosed = modify_jsonc(
+            "[\"é",
+            &[JsonPathSegment::Index(0)],
+            None,
+            &FormattingOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(unclosed, "[");
+
+        let unclosed_emoji = modify_jsonc(
+            "[\"🚀",
+            &[JsonPathSegment::Index(0)],
+            None,
+            &FormattingOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(unclosed_emoji, "[");
     }
 }

@@ -205,6 +205,45 @@ pub fn is_file(path: impl AsRef<Path>) -> bool {
     metadata(path).map(|m| m.is_file()).unwrap_or(false)
 }
 
+/// Returns `true` if `path` is a local symbolic link (remote mounts always return `false`).
+pub fn is_symlink(path: impl AsRef<Path>) -> bool {
+    let p = path.as_ref();
+    if is_mounted_path(p) {
+        return false;
+    }
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Delete a file or directory, optionally routing local paths through OS Trash / Recycle Bin
+/// when `use_trash` is `true` (remote mounted filesystems delete directly on the remote mount).
+pub fn delete(path: impl AsRef<Path>, use_trash: bool) -> io::Result<()> {
+    let p = path.as_ref();
+    if let Some((fs, remote_path)) = resolve(p) {
+        let meta = fs.metadata(&remote_path)?;
+        return if meta.is_dir() {
+            fs.remove_dir_all(&remote_path)
+        } else {
+            fs.remove_file(&remote_path)
+        };
+    }
+    if use_trash {
+        use crate::fs::trash::{OsTrashBackend, TrashBackend};
+        OsTrashBackend.move_to_trash(p).map_err(|err| match err {
+            crate::fs::FileSystemError::Io(io_err) => io_err,
+            crate::fs::FileSystemError::NotFound(_) => io::Error::from(io::ErrorKind::NotFound),
+            other => io::Error::other(other.to_string()),
+        })
+    } else {
+        crate::fs::trash::permanent_delete(p).map_err(|err| match err {
+            crate::fs::FileSystemError::Io(io_err) => io_err,
+            crate::fs::FileSystemError::NotFound(_) => io::Error::from(io::ErrorKind::NotFound),
+            other => io::Error::other(other.to_string()),
+        })
+    }
+}
+
 /// List a directory. Entry paths keep the form of `path` (local path or remote URI).
 pub fn read_dir(path: impl AsRef<Path>) -> io::Result<Vec<WorkspaceDirEntry>> {
     let path = path.as_ref();
@@ -421,5 +460,29 @@ mod tests {
             join("vscode-remote://ssh-remote+b/home/", "a\\b"),
             PathBuf::from("vscode-remote://ssh-remote+b/home/a/b")
         );
+    }
+
+    #[test]
+    fn workspace_fs_delete_handles_local_and_remote() {
+        let prefix = "vscode-remote://ssh-remote+wsfs-del-test";
+        let fs = Arc::new(MemFs::default());
+        mount(prefix, fs);
+        let remote_file = PathBuf::from(format!("{prefix}/tmp/demo.txt"));
+        write(&remote_file, "remote").unwrap();
+        assert!(exists(&remote_file));
+        assert!(!is_symlink(&remote_file));
+        delete(&remote_file, true).unwrap();
+        assert!(!exists(&remote_file));
+        assert!(unmount(prefix));
+
+        let local_dir =
+            std::env::temp_dir().join(format!("rustcode-wsfs-del-{}", uuid::Uuid::new_v4()));
+        create_dir_all(&local_dir).unwrap();
+        let local_file = local_dir.join("perm.txt");
+        write(&local_file, "bye").unwrap();
+        delete(&local_file, false).unwrap();
+        assert!(!exists(&local_file));
+        delete(&local_dir, false).unwrap();
+        assert!(!exists(&local_dir));
     }
 }

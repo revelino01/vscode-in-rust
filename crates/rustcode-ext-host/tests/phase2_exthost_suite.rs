@@ -5,13 +5,15 @@ use parking_lot::RwLock;
 use rustcode_ext_host::comments::ExtHostCommentsManager;
 use rustcode_ext_host::debug::ExtHostDebugManager;
 use rustcode_ext_host::env::ExtHostEnvVarManager;
-use rustcode_ext_host::manifest::{ActivationEvent, ExtensionLoader};
+use rustcode_ext_host::manifest::{ActivationEvent, ExtensionLoader, ExtensionSnapshot};
 use rustcode_ext_host::notebook::ExtHostNotebookManager;
 use rustcode_ext_host::provider::{
     DocumentFilter, ExtStatusBarManager, LanguageFeatureBridge, ProviderRegistration,
     ProviderRegistry, ProviderType,
 };
-use rustcode_ext_host::rpc::{NodeExtHostConfig, NodeExtHostProcess, RpcBridge, RpcWireFormat};
+use rustcode_ext_host::rpc::{
+    NodeExtHostConfig, NodeExtHostProcess, RpcBridge, RpcMessage, RpcWireFormat,
+};
 use rustcode_ext_host::runtime_health::{
     ExtHostSupervisor, ExtHostWatchdog, WatchdogHealth, WatchdogRecoveryOutcome,
 };
@@ -19,7 +21,7 @@ use rustcode_ext_host::scm::ExtHostScmManager;
 use rustcode_ext_host::storage::{ExtHostStorageManager, JsonFileStorageBackend};
 use rustcode_ext_host::terminal::ExtHostTerminalManager;
 use rustcode_ext_host::testing::ExtHostTestManager;
-use rustcode_ext_host::watcher::ExtHostFileWatcherManager;
+use rustcode_ext_host::watcher::{ExtFileWatcherEntry, ExtHostFileWatcherManager};
 use rustcode_ext_host::webview::ExtHostWebviewManager;
 use rustcode_ext_host::window::{
     ExtColorTheme, ExtDialogKind, ExtHostWindowManager, ExtTabGroupState, ExtTabState,
@@ -392,12 +394,45 @@ fn test_m21_implicit_174_and_explicit_activation_events() {
     assert!(!legacy_manifest.matches_activation_event("onCommand:legacy.hidden"));
 
     // workspaceContains:<glob> matching against real filesystem
-    let ws = TempDirGuard(unique_temp_dir("ws_contains"));
-    std::fs::create_dir_all(ws.0.join("src")).unwrap();
-    std::fs::write(ws.0.join("src/main.rs"), "fn main() {}").unwrap();
-    assert!(modern_manifest.matches_workspace(std::slice::from_ref(&ws.0)));
+    let ws_parent = TempDirGuard(unique_temp_dir("ws_contains_parent"));
+    let ws_root = ws_parent.0.join("workspace");
+    std::fs::create_dir_all(ws_root.join("src")).unwrap();
+    std::fs::write(ws_root.join("src/main.rs"), "fn main() {}").unwrap();
+    let outside_secret = ws_parent.0.join("outside_secret.txt");
+    std::fs::write(&outside_secret, "secret").unwrap();
+    assert!(modern_manifest.matches_workspace(std::slice::from_ref(&ws_root)));
     let empty_ws = TempDirGuard(unique_temp_dir("ws_empty"));
     assert!(!modern_manifest.matches_workspace(std::slice::from_ref(&empty_ws.0)));
+
+    // Security regression: workspaceContains:<glob> must reject absolute, drive-prefixed,
+    // and parent-traversal (`..`) patterns so manifests cannot probe outside the workspace root.
+    let outside_abs = outside_secret.to_string_lossy().replace('\\', "/");
+    for unsafe_event in [
+        "workspaceContains:../outside_secret.txt".to_string(),
+        "workspaceContains:..\\outside_secret.txt".to_string(),
+        "workspaceContains:./../outside_secret.txt".to_string(),
+        "workspaceContains:src/../../outside_secret.txt".to_string(),
+        format!("workspaceContains:{}", outside_abs),
+        "workspaceContains:/etc/passwd".to_string(),
+        "workspaceContains:.//etc/passwd".to_string(),
+        "workspaceContains:C:/Windows/win.ini".to_string(),
+        "workspaceContains:./C:/Windows/win.ini".to_string(),
+    ] {
+        let raw_json = serde_json::to_string(&json!({
+            "name": "escape-probe",
+            "publisher": "acme",
+            "version": "1.0.0",
+            "engines": { "vscode": "^1.85.0" },
+            "activationEvents": [unsafe_event],
+        }))
+        .unwrap();
+        let m = ExtensionLoader::parse_manifest(&raw_json).unwrap();
+        assert!(
+            !m.matches_workspace(std::slice::from_ref(&ws_root)),
+            "unsafe workspaceContains pattern must not match outside workspace: {:?}",
+            m.activation_events
+        );
+    }
 
     // Typed ActivationEvent roundtrip
     for raw in [
@@ -702,6 +737,31 @@ async fn test_m23_managers_and_document_filter_scoring() {
     );
     assert_eq!(rpc.drain_notifications().len(), 1);
 
+    // Regression: base_uri prefix matching must respect directory boundaries (no sibling prefix
+    // false positives) and handle case-insensitive Windows drive letters.
+    let scoped_watcher = ExtFileWatcherEntry {
+        id: "w-scoped".to_string(),
+        glob_pattern: "**/*.rs".to_string(),
+        base_uri: Some("file:///repo/app".to_string()),
+        ..Default::default()
+    };
+    assert!(scoped_watcher.matches("change", "file:///repo/app/main.rs"));
+    assert!(scoped_watcher.matches("change", "file:///repo/app/src/lib.rs"));
+    assert!(
+        !scoped_watcher.matches("change", "file:///repo/app2/main.rs"),
+        "base_uri file:///repo/app must NOT match sibling file:///repo/app2/main.rs"
+    );
+
+    let win_watcher = ExtFileWatcherEntry {
+        id: "w-win".to_string(),
+        glob_pattern: "**/*.rs".to_string(),
+        base_uri: Some("file:///C:/repo/app".to_string()),
+        ..Default::default()
+    };
+    assert!(win_watcher.matches("change", "file:///c:/repo/app/main.rs"));
+    assert!(win_watcher.matches("change", "file:///c%3A/repo/app/src/lib.rs"));
+    assert!(!win_watcher.matches("change", "file:///c:/repo/app2/main.rs"));
+
     // Window manager new M2.3 RPCs + production_default
     let win = ExtHostWindowManager::production_default();
     assert!(win.await_responses());
@@ -908,6 +968,120 @@ async fn test_m23_managers_and_document_filter_scoring() {
     term.handle_rpc_call("window.writeTerminalPty", &json!({ "id": "t1", "data": "hello\r\n" }))
         .unwrap();
     assert_eq!(term.get_terminal("t1").unwrap().pty_output, vec!["hello\r\n"]);
+}
+
+// =============================================================================
+// 5b. M2.1 Cancel-Safety Regression for activate_extension_for_event
+// =============================================================================
+
+#[tokio::test]
+async fn test_m21_activation_cancel_safety_no_deadlock() {
+    let rpc = Arc::new(RpcBridge::new());
+    rpc.set_transport_active(true);
+    let bridge = Arc::new(LanguageFeatureBridge::new(
+        Arc::new(ProviderRegistry::new()),
+        Arc::clone(&rpc),
+        Arc::new(rustcode_protocols::lsp::LspClientManager::new()),
+    ));
+
+    bridge.env_manager().set_extensions(
+        ["acme.cancel-concurrent", "acme.cancel-sequential"]
+            .into_iter()
+            .map(|ext_id| ExtensionSnapshot {
+                id: ext_id.to_string(),
+                extension_path: "/tmp/ext".to_string(),
+                is_active: false,
+                package_json: json!({ "name": ext_id, "publisher": "acme", "version": "1.0.0" }),
+                extension_kind: 1,
+            })
+            .collect(),
+    );
+
+    async fn wait_for_activate_request(rpc: &RpcBridge, target_id: &str) -> u64 {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            for msg in rpc.take_outbound_requests() {
+                match msg {
+                    RpcMessage::Request { id, method, params }
+                        if method == "extensions.activate"
+                            && params["id"].as_str() == Some(target_id) =>
+                    {
+                        return id;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for extensions.activate for {}",
+                target_id
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    // 1. Concurrent waiter case: caller 1 is cancelled mid-await via timeout; caller 2 waiting on
+    //    the in-flight entry wakes immediately from Cancelled, retries activation, and succeeds.
+    let b1 = Arc::clone(&bridge);
+    let caller1 = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_millis(80),
+            b1.activate_extension_for_event("acme.cancel-concurrent", Some("onCommand:first")),
+        )
+        .await
+    });
+
+    let req1_id = wait_for_activate_request(&rpc, "acme.cancel-concurrent").await;
+    assert!(req1_id > 0);
+
+    let b2 = Arc::clone(&bridge);
+    let caller2 = tokio::spawn(async move {
+        b2.activate_extension_for_event("acme.cancel-concurrent", Some("onCommand:second"))
+            .await
+    });
+
+    // Wait for caller 1 to time out (dropping its future mid-await).
+    let c1_res = caller1.await.unwrap();
+    assert!(c1_res.is_err(), "caller 1 should have been cancelled by timeout");
+
+    // Caller 2 must NOT deadlock: it wakes, becomes the new activator, and sends a fresh request.
+    let req2_id = wait_for_activate_request(&rpc, "acme.cancel-concurrent").await;
+    assert_ne!(req2_id, req1_id);
+    assert!(rpc.handle_incoming_response(req2_id, Some(json!({ "ok": true })), None));
+
+    let snap = tokio::time::timeout(Duration::from_secs(2), caller2)
+        .await
+        .expect("concurrent caller must not deadlock after first caller cancellation")
+        .unwrap()
+        .expect("concurrent caller retry should succeed");
+    assert!(snap.is_active);
+
+    // 2. Sequential case: isolated caller is cancelled mid-await; subsequent caller succeeds.
+    let b3 = Arc::clone(&bridge);
+    let seq1 = tokio::spawn(async move {
+        tokio::time::timeout(
+            Duration::from_millis(60),
+            b3.activate_extension_for_event("acme.cancel-sequential", Some("onCommand:one")),
+        )
+        .await
+    });
+    let _stalled_id = wait_for_activate_request(&rpc, "acme.cancel-sequential").await;
+    assert!(seq1.await.unwrap().is_err());
+
+    let b4 = Arc::clone(&bridge);
+    let seq2 = tokio::spawn(async move {
+        b4.activate_extension_for_event("acme.cancel-sequential", Some("onCommand:two"))
+            .await
+    });
+    let retry_id = wait_for_activate_request(&rpc, "acme.cancel-sequential").await;
+    assert!(rpc.handle_incoming_response(retry_id, Some(json!({ "ok": true })), None));
+
+    let snap2 = tokio::time::timeout(Duration::from_secs(2), seq2)
+        .await
+        .expect("subsequent caller must not deadlock after prior cancelled activation")
+        .unwrap()
+        .expect("subsequent activation should succeed");
+    assert!(snap2.is_active);
 }
 
 // =============================================================================

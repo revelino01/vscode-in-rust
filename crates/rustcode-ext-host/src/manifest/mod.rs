@@ -571,13 +571,69 @@ fn activation_event_matches(declared: &str, query: &str) -> bool {
     false
 }
 
+fn is_safe_workspace_relative_pattern(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return false;
+    }
+    if has_absolute_or_drive_prefix(trimmed) {
+        return false;
+    }
+    let raw_path = Path::new(trimmed);
+    if raw_path.is_absolute()
+        || raw_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    if normalized.split('/').any(|seg| seg == "..") {
+        return false;
+    }
+    let stripped = strip_leading_dot_slashes(&normalized);
+    if stripped.is_empty() || has_absolute_or_drive_prefix(stripped) {
+        return false;
+    }
+    let norm_path = Path::new(stripped);
+    !(norm_path.is_absolute()
+        || norm_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::Prefix(_)
+                    | std::path::Component::RootDir
+                    | std::path::Component::ParentDir
+            )
+        }))
+}
+
+fn has_absolute_or_drive_prefix(s: &str) -> bool {
+    if s.starts_with('/') || s.starts_with('\\') {
+        return true;
+    }
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+fn strip_leading_dot_slashes(mut s: &str) -> &str {
+    while let Some(rest) = s.strip_prefix("./") {
+        s = rest;
+    }
+    s
+}
+
 fn workspace_root_matches_glob(root: &Path, raw_pattern: &str) -> bool {
-    let pattern = raw_pattern
-        .trim()
-        .trim_start_matches("./")
-        .trim_start_matches(".\\")
-        .replace('\\', "/");
-    if pattern.is_empty() || !root.is_dir() {
+    if !root.is_dir() || !is_safe_workspace_relative_pattern(raw_pattern) {
+        return false;
+    }
+    let normalized = raw_pattern.trim().replace('\\', "/");
+    let pattern = strip_leading_dot_slashes(&normalized).to_string();
+    if pattern.is_empty() {
         return false;
     }
     if !pattern.contains('*') && !pattern.contains('?') {

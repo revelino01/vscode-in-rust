@@ -38,8 +38,8 @@ impl ExtFileWatcherEntry {
         let rel_target = if let Some(base) = self.base_uri.as_deref() {
             let base_norm = normalize_uri_for_glob(base).trim_end_matches('/').to_string();
             if !base_norm.is_empty() {
-                if let Some(stripped) = target_norm.strip_prefix(&base_norm) {
-                    stripped.trim_start_matches('/').to_string()
+                if let Some(stripped) = strip_base_prefix(&target_norm, &base_norm) {
+                    stripped.to_string()
                 } else {
                     return false;
                 }
@@ -58,11 +58,22 @@ impl ExtFileWatcherEntry {
     }
 }
 
+fn strip_base_prefix<'a>(target: &'a str, base: &str) -> Option<&'a str> {
+    let stripped = target.strip_prefix(base)?;
+    if stripped.is_empty() {
+        Some("")
+    } else if let Some(rest) = stripped.strip_prefix('/') {
+        Some(rest)
+    } else {
+        None
+    }
+}
+
 fn normalize_uri_for_glob(raw: &str) -> String {
     let trimmed = raw.trim();
     let without_scheme = if let Some(rest) = trimmed.strip_prefix("file:///") {
-        // Preserve leading `/` on Unix paths while leaving Windows drive paths (`C:/...`) clean.
-        if rest.as_bytes().get(1) == Some(&b':') {
+        // Preserve leading `/` on Unix paths while leaving Windows drive paths (`C:/...` or `c%3A/...`) clean.
+        if has_windows_drive_prefix(rest) {
             rest
         } else {
             &trimmed["file://".len()..]
@@ -72,7 +83,37 @@ fn normalize_uri_for_glob(raw: &str) -> String {
     } else {
         trimmed
     };
-    without_scheme.replace('\\', "/")
+    let mut normalized = without_scheme.replace('\\', "/");
+    // Normalize Windows drive letters (`C:/...`, `c%3A/...`, `C%3a/...`) to lowercase `c:/...`
+    // so drive-letter casing differences never cause false mismatches.
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b'%'
+        && bytes[2] == b'3'
+        && (bytes[3] == b'a' || bytes[3] == b'A')
+    {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = &normalized[4..];
+        normalized = format!("{}:{}", drive, rest);
+    } else if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = (bytes[0] as char).to_ascii_lowercase();
+        let rest = &normalized[1..];
+        normalized = format!("{}{}", drive, rest);
+    }
+    normalized
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return true;
+    }
+    bytes.len() >= 4
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b'%'
+        && bytes[2] == b'3'
+        && (bytes[3] == b'a' || bytes[3] == b'A')
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -669,6 +669,42 @@ pub struct TreeViewRevealRequest {
     pub options: Value,
 }
 
+#[derive(Clone)]
+enum ActivationWaitState {
+    Pending,
+    Completed(Result<(), RpcError>),
+    Cancelled,
+}
+
+type ActivationInFlightMap =
+    Arc<Mutex<HashMap<String, tokio::sync::watch::Sender<ActivationWaitState>>>>;
+
+struct ActivationInFlightGuard {
+    map: ActivationInFlightMap,
+    key: String,
+    finished: bool,
+}
+
+impl ActivationInFlightGuard {
+    fn finish(mut self, outcome: Result<(), RpcError>) {
+        self.finished = true;
+        if let Some(tx) = self.map.lock().remove(&self.key) {
+            let _ = tx.send(ActivationWaitState::Completed(outcome));
+        }
+    }
+}
+
+impl Drop for ActivationInFlightGuard {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        if let Some(tx) = self.map.lock().remove(&self.key) {
+            let _ = tx.send(ActivationWaitState::Cancelled);
+        }
+    }
+}
+
 pub struct LanguageFeatureBridge {
     pub provider_registry: Arc<ProviderRegistry>,
     pub rpc_bridge: Arc<RpcBridge>,
@@ -708,7 +744,7 @@ pub struct LanguageFeatureBridge {
     language_status_items: Arc<RwLock<HashMap<String, ExtLanguageStatusItem>>>,
     deactivation_records: Arc<RwLock<Vec<ExtDeactivationRecord>>>,
     extension_loader: Arc<RwLock<Option<Arc<RwLock<crate::manifest::ExtensionLoader>>>>>,
-    activating_extensions: Arc<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>>,
+    activating_extensions: ActivationInFlightMap,
     pending_workspace_edits: Arc<Mutex<Vec<Value>>>,
     command_disposables: Arc<Mutex<HashMap<String, Box<dyn Disposable>>>>,
     js_commands: Arc<RwLock<HashSet<String>>>,
@@ -779,7 +815,7 @@ impl LanguageFeatureBridge {
             language_status_items: Arc::new(RwLock::new(HashMap::new())),
             deactivation_records: Arc::new(RwLock::new(Vec::new())),
             extension_loader: Arc::new(RwLock::new(None)),
-            activating_extensions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            activating_extensions: Arc::new(Mutex::new(HashMap::new())),
             pending_workspace_edits: Arc::new(Mutex::new(Vec::new())),
             command_disposables: Arc::new(Mutex::new(HashMap::new())),
             js_commands: Arc::new(RwLock::new(HashSet::new())),
@@ -1774,25 +1810,55 @@ impl LanguageFeatureBridge {
         }
 
         let canonical_key = initial_snap.id.to_ascii_lowercase();
-        let existing_notify = {
-            let mut in_flight = self.activating_extensions.lock().await;
-            if let Some(n) = in_flight.get(&canonical_key) {
-                Some(Arc::clone(n))
-            } else {
-                in_flight.insert(canonical_key.clone(), Arc::new(tokio::sync::Notify::new()));
-                None
-            }
-        };
-
-        if let Some(notify) = existing_notify {
-            notify.notified().await;
-            return self
+        let guard = loop {
+            if let Some(current) = self
                 .env_manager
                 .get_extension(&initial_snap.id)
-                .ok_or_else(|| {
-                    RpcError::new("NOT_FOUND", format!("Extension '{}' not found", id))
-                });
-        }
+                .filter(|s| s.is_active)
+            {
+                return Ok(current);
+            }
+            let existing_rx = {
+                let mut in_flight = self.activating_extensions.lock();
+                if let Some(tx) = in_flight.get(&canonical_key) {
+                    Some(tx.subscribe())
+                } else {
+                    let (tx, _rx) = tokio::sync::watch::channel(ActivationWaitState::Pending);
+                    in_flight.insert(canonical_key.clone(), tx);
+                    None
+                }
+            };
+
+            if let Some(mut rx) = existing_rx {
+                let state = match rx
+                    .wait_for(|s| !matches!(s, ActivationWaitState::Pending))
+                    .await
+                {
+                    Ok(state_ref) => state_ref.clone(),
+                    Err(_) => ActivationWaitState::Cancelled,
+                };
+                match state {
+                    ActivationWaitState::Completed(Ok(())) => {
+                        return self
+                            .env_manager
+                            .get_extension(&initial_snap.id)
+                            .ok_or_else(|| {
+                                RpcError::new("NOT_FOUND", format!("Extension '{}' not found", id))
+                            });
+                    }
+                    ActivationWaitState::Completed(Err(err)) => return Err(err),
+                    ActivationWaitState::Cancelled | ActivationWaitState::Pending => {
+                        continue;
+                    }
+                }
+            }
+
+            break ActivationInFlightGuard {
+                map: Arc::clone(&self.activating_extensions),
+                key: canonical_key.clone(),
+                finished: false,
+            };
+        };
 
         let result = async {
             if self.rpc_bridge.has_active_transport() {
@@ -1845,10 +1911,7 @@ impl LanguageFeatureBridge {
         }
         .await;
 
-        let notify = self.activating_extensions.lock().await.remove(&canonical_key);
-        if let Some(n) = notify {
-            n.notify_waiters();
-        }
+        guard.finish(result.as_ref().map(|_| ()).map_err(Clone::clone));
         result
     }
 

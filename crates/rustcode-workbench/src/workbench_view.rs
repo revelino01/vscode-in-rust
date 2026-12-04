@@ -1,7 +1,9 @@
 //! GPUI WorkbenchView coordinator composing all UI shell regions into a cohesive presentation tree.
 
 use crate::activitybar::{ActivityBarAction, ActivityBarView};
-use crate::context_menu::{ContextMenuRegistry, MenuLocation, WorkbenchContextMenu};
+use crate::context_menu::{
+    ContextMenuRegistry, MenuDisplayEntry, MenuLocation, WorkbenchContextMenu,
+};
 use crate::debug::{
     DebugConsoleView, DebugSidebarView, DebugToolbarAction, DebugToolbarView, DebugViewAction,
 };
@@ -825,6 +827,13 @@ impl WorkbenchView {
 
     fn process_editor_area_action(&mut self) {
         match self.editor_area.last_action.take() {
+            Some(EditorAreaAction::TitleCommand(command)) => {
+                self.last_action = Some(WorkbenchAction::ExecuteCommand(command));
+            }
+            Some(EditorAreaAction::TitleMenu) => {
+                let anchor = self.editor_area.title_menu_anchor;
+                self.open_editor_title_menu(anchor);
+            }
             Some(EditorAreaAction::MergeEditor(act)) => {
                 if let MergeEditorAction::CompareConflict {
                     ref relative_path,
@@ -1052,6 +1061,61 @@ impl WorkbenchView {
             (sec_rect.height() - hdr_h).max(0.0),
         );
         (tab_outline, tab_hierarchy, close_rect, content_rect)
+    }
+
+    /// The explorer's `...` menu: which of its sections are shown.
+    pub fn open_explorer_view_menu(&mut self, pos: Point) {
+        let item = |label: &str, command: &str, checked: bool| MenuDisplayEntry::Item {
+            command: command.to_string(),
+            label: format!("{}{label}", if checked { "\u{2713} " } else { "    " }),
+            shortcut: None,
+        };
+        let entries = vec![
+            item(
+                "Open Editors",
+                "explorer.view.toggleOpenEditors",
+                self.explorer.show_open_editors,
+            ),
+            item(
+                "Folders",
+                "explorer.view.toggleFolders",
+                self.explorer.show_folders,
+            ),
+            item(
+                "Timeline",
+                "explorer.view.toggleTimeline",
+                self.explorer.show_timeline,
+            ),
+        ];
+        self.context_menu.open("explorer/title", pos, entries, None);
+    }
+
+    /// The `...` menu of the editor title.
+    pub fn open_editor_title_menu(&mut self, pos: Point) {
+        let item = |label: &str, command: &str| MenuDisplayEntry::Item {
+            command: command.to_string(),
+            label: label.to_string(),
+            shortcut: None,
+        };
+        let preview = if self.editor_area.preview_enabled {
+            "\u{2713} Enable Preview Editors"
+        } else {
+            "    Enable Preview Editors"
+        };
+        let entries = vec![
+            item(
+                "Show Opened Editors",
+                "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
+            ),
+            MenuDisplayEntry::Separator,
+            item("Close All", "workbench.action.closeAllEditors"),
+            item("Close Saved", "workbench.action.closeUnmodifiedEditors"),
+            MenuDisplayEntry::Separator,
+            item(preview, "workbench.action.toggleEnablePreview"),
+            MenuDisplayEntry::Separator,
+            item("Configure Editors", "workbench.action.configureEditors"),
+        ];
+        self.context_menu.open("editor/title", pos, entries, None);
     }
 
     fn open_context_menu_at(&mut self, location: MenuLocation, pos: Point, context_path: Option<PathBuf>) {
@@ -2144,6 +2208,17 @@ impl View for WorkbenchView {
 
         // 1b. Title bar
         if self.layout.title_bar_visible {
+            *self.title_bar.chrome.write() = crate::titlebar::TitleBarState {
+                workspace: self
+                    .workspace
+                    .folders()
+                    .first()
+                    .map(|folder| folder.name.clone())
+                    .unwrap_or_default(),
+                primary_visible: self.layout.sidebar_visible,
+                panel_visible: self.layout.panel_visible,
+                secondary_visible: self.layout.secondary_sidebar_visible,
+            };
             self.title_bar
                 .render_bar(regions.title_bar, theme, ui_font, scene);
         }
@@ -2155,6 +2230,7 @@ impl View for WorkbenchView {
         }
 
         // 3. Primary sidebar (Explorer / SCM / Debug / Search / Extensions)
+        *self.explorer.open_editors.write() = self.editor_area.open_editor_entries();
         if self.layout.sidebar_visible {
             let view_id = self.layout.active_sidebar_view.as_str();
             if view_id == "scm" || view_id == "workbench.view.scm" {

@@ -634,8 +634,24 @@ impl EditorArea {
     }
 }
 
+/// Width kept at the right of a tab bar for the split and `...` buttons.
+const TITLE_ACTIONS_W: f32 = 58.0;
+
+/// The split and `...` buttons of a group's tab bar.
+fn title_action_rects(group: Rect) -> (Rect, Rect) {
+    let button = |from_right: f32| {
+        Rect::from_xywh(group.max_x() - from_right, group.min_y() + 6.0, 24.0, 23.0)
+            .clamp_to_bounds(group)
+    };
+    (button(56.0), button(28.0))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorAreaAction {
+    /// A button of the editor title ran a command.
+    TitleCommand(String),
+    /// The `...` button of the editor title; the menu opens at `title_menu_anchor`.
+    TitleMenu,
     TabSelected(usize),
     TabClosed(usize),
     BreadcrumbSelected(BreadcrumbItem),
@@ -690,6 +706,9 @@ pub struct EditorAreaView {
     pub trust_views: HashMap<String, TrustManagerView>,
     pub welcome_views: HashMap<String, WelcomeView>,
     pub keybindings_views: HashMap<String, KeybindingsView>,
+    pub title_menu_anchor: Point,
+    /// `workbench.editor.enablePreview`.
+    pub preview_enabled: bool,
     pub notebooks: HashMap<String, NotebookEditorView>,
     pub grammar_registry: Arc<GrammarRegistry>,
     pub language_configs: LanguageConfigurationRegistry,
@@ -737,6 +756,8 @@ impl EditorAreaView {
             trust_views: HashMap::new(),
             welcome_views: HashMap::new(),
             keybindings_views: HashMap::new(),
+            title_menu_anchor: Point::zero(),
+            preview_enabled: true,
             notebooks: HashMap::new(),
             grammar_registry: Arc::new(GrammarRegistry::new()),
             language_configs: LanguageConfigurationRegistry::new(),
@@ -1055,7 +1076,7 @@ impl EditorAreaView {
             return Vec::new();
         };
         let mut cur_x = group_rect.min_x()
-            - self.tab_scroll_offset(group_id, group_rect.width(), font);
+            - self.tab_scroll_offset(group_id, group_rect.width() - TITLE_ACTIONS_W, font);
         let mut list = Vec::with_capacity(group.tabs.len());
         for (idx, tab) in group.tabs.iter().enumerate() {
             let tab_w = self.compute_tab_width(&tab.title, font);
@@ -1657,6 +1678,54 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    /// Close the tabs of the active group that have no unsaved changes.
+    pub fn close_saved_editors(&mut self) {
+        let group_id = self.model.active_group_id();
+        let saved: Vec<usize> = self
+            .model
+            .group_by_id(group_id)
+            .map(|group| {
+                group
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, tab)| {
+                        !tab.is_dirty
+                            && !self
+                                .any_editor_for_uri(&tab.uri)
+                                .is_some_and(|e| e.is_dirty())
+                            && !self
+                                .notebooks
+                                .get(&tab.uri)
+                                .is_some_and(|n| n.document.is_dirty)
+                    })
+                    .map(|(index, _)| index)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for index in saved.into_iter().rev() {
+            self.close_tab_in_group(group_id, index);
+        }
+    }
+
+    /// Tabs of every group, for the explorer's Open Editors section.
+    pub fn open_editor_entries(&self) -> Vec<crate::explorer::OpenEditorEntry> {
+        let active = self.model.current_group_ref().active_tab().map(|t| &t.uri);
+        let mut entries: Vec<crate::explorer::OpenEditorEntry> = Vec::new();
+        for tab in self.model.groups.iter().flat_map(|group| &group.tabs) {
+            if entries.iter().any(|entry| entry.uri == tab.uri) {
+                continue;
+            }
+            entries.push(crate::explorer::OpenEditorEntry {
+                uri: tab.uri.clone(),
+                name: tab.title.clone(),
+                dirty: tab.is_dirty,
+                active: active == Some(&tab.uri),
+            });
+        }
+        entries
+    }
+
     pub fn open_keybindings(&mut self, rows: Vec<KeybindingRow>) {
         let group = self.model.current_group();
         group.open_tab(KEYBINDINGS_URI, "Keyboard Shortcuts", false);
@@ -2105,6 +2174,7 @@ impl EditorAreaView {
     }
 
     pub fn open_file(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
+        let is_preview = is_preview && self.preview_enabled;
         if Self::is_notebook_uri(uri) {
             self.open_notebook(uri, title, content, is_preview);
             return;
@@ -2657,7 +2727,7 @@ impl EditorAreaView {
             );
 
             let mut cur_x = group_rect.min_x()
-                - self.tab_scroll_offset(group_id, group_rect.width(), font);
+                - self.tab_scroll_offset(group_id, group_rect.width() - TITLE_ACTIONS_W, font);
             for (idx, tab) in group.tabs.iter().enumerate() {
                 let is_active = group.active_tab_index == Some(idx);
                 let tab_w = self.compute_tab_width(&tab.title, font);
@@ -2800,6 +2870,34 @@ impl EditorAreaView {
                 );
             }
 
+            if !group.tabs.is_empty() {
+                let (split, more) = title_action_rects(group_rect);
+                scene.push_finite_quad(
+                    Quad::new(Rect::from_xywh(
+                        split.min_x() - 2.0,
+                        group_rect.min_y(),
+                        (group_rect.max_x() - split.min_x() + 2.0).max(0.0),
+                        tab_bar_h - 1.0,
+                    ))
+                    .with_background(theme.chrome.tabs_header_bg),
+                );
+                for (rect, name) in [(split, "split-horizontal"), (more, "ellipsis")] {
+                    let size = font.font_size * 1.1;
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        &format!("$({name})"),
+                        Point::new(rect.min_x() + 4.0, rect.min_y() + 3.0),
+                        rect,
+                        font,
+                        size,
+                        theme.tab_active_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+
             scene.pop_clip();
         }
 
@@ -2925,6 +3023,24 @@ impl View for EditorAreaView {
                 }
 
                 if mouse.position.y < group_rect.min_y() + tab_bar_h {
+                    let has_tabs = self
+                        .model
+                        .group_by_id(group_id)
+                        .is_some_and(|group| !group.tabs.is_empty());
+                    if has_tabs && mouse.button == MouseButton::Left {
+                        let (split, more) = title_action_rects(group_rect);
+                        if split.contains(mouse.position) {
+                            self.last_action = Some(EditorAreaAction::TitleCommand(
+                                "workbench.action.splitEditor".to_string(),
+                            ));
+                            return EventResult::Consumed;
+                        }
+                        if more.contains(mouse.position) {
+                            self.title_menu_anchor = Point::new(more.max_x(), more.max_y());
+                            self.last_action = Some(EditorAreaAction::TitleMenu);
+                            return EventResult::Consumed;
+                        }
+                    }
                     let font = self.last_ui_font.read().clone();
                     let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
 

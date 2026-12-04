@@ -8,6 +8,17 @@ use rustcode_platform::configuration::{strip_json_comments, ConfigurationTarget}
 use rustcode_platform::keybindings::{KeyChord, ResolvedKeybinding};
 use serde_json::{json, Value};
 
+const COMMAND_CENTER_PICK: &str = "builtin:commandCenter";
+const COMMAND_CENTER_ENTRIES: [(&str, &str); 8] = [
+    ("Go to File", "workbench.action.quickOpen"),
+    ("Show and Run Commands >", "workbench.action.showCommands"),
+    ("Search for Text", "workbench.action.findInFiles"),
+    ("Go to Symbol in Editor @", "workbench.action.gotoSymbol"),
+    ("Go to Symbol in Workspace #", "workbench.action.showAllSymbols"),
+    ("Go to Line :", "workbench.action.gotoLine"),
+    ("Start Debugging", "workbench.action.debug.start"),
+    ("Run Task", "workbench.action.tasks.runTask"),
+];
 const RECENT_EDITORS_PICK: &str = "builtin:recentEditors";
 const OPEN_RECENT_PICK: &str = "builtin:openRecent";
 pub(super) const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
@@ -126,7 +137,7 @@ impl WorkbenchWindow {
     }
 
     /// Focus the tab showing `uri`, opening the file again when no tab does.
-    fn activate_uri(&mut self, uri: &str) -> bool {
+    pub(super) fn activate_uri(&mut self, uri: &str) -> bool {
         let found = self
             .view
             .editor_area
@@ -306,6 +317,27 @@ impl WorkbenchWindow {
                 }
             }
             "search.action.openInEditor" => self.open_search_results_editor(),
+            "workbench.action.quickOpenWithModes" => self.open_command_center(),
+            "workbench.action.closeUnmodifiedEditors" => {
+                self.view.editor_area.close_saved_editors();
+                self.sync_document_lifecycle();
+            }
+            "workbench.action.toggleEnablePreview" => {
+                let enabled = !self.view.editor_area.preview_enabled;
+                self.view.editor_area.preview_enabled = enabled;
+                self.persist_user_setting("workbench.editor.enablePreview", json!(enabled));
+            }
+            "workbench.action.configureEditors" => {
+                self.open_settings();
+                if let Some(settings) = self
+                    .view
+                    .editor_area
+                    .settings_views
+                    .get_mut("rustcode://settings")
+                {
+                    settings.state.search_query = "workbench.editor".to_string();
+                }
+            }
             "workbench.action.showWelcomePage" => {
                 let recent = self.storage_backend.recent_workspaces().unwrap_or_default();
                 self.view.editor_area.open_welcome(recent);
@@ -552,11 +584,31 @@ impl WorkbenchWindow {
         });
     }
 
+    /// What the command center in the title bar offers.
+    fn open_command_center(&mut self) {
+        let items = COMMAND_CENTER_ENTRIES
+            .iter()
+            .map(|(label, command)| {
+                let keys = self
+                    .keybindings
+                    .effective_keybinding(command)
+                    .unwrap_or_default();
+                json!({ "label": label, "description": keys, "command": command })
+            })
+            .collect();
+        self.show_pick(COMMAND_CENTER_PICK, "Search files and commands", items);
+    }
+
     /// Apply the choice made in one of the pickers opened above.
     pub(super) fn handle_workbench_pick(&mut self, id: &str, value: &Value) {
         let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
         match id {
             super::notebooks::KERNEL_PICK => self.choose_notebook_kernel(value),
+            COMMAND_CENTER_PICK => {
+                if let Some(command) = text("command") {
+                    self.handle_builtin_command_effects(&command);
+                }
+            }
             RECENT_EDITORS_PICK => {
                 if let Some(uri) = text("uri") {
                     self.activate_uri(&uri);

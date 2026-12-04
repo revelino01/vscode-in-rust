@@ -4,9 +4,10 @@
 //! dropdown overlays, layout control toggles (Primary Sidebar / Panel / Secondary Sidebar),
 //! active title readout, and window controls (`Minimize`, `Maximize`, `Close`).
 
+use parking_lot::RwLock;
 use rustcode_platform::render::{
-    CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton,
-    Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent,
+    KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 
@@ -54,9 +55,25 @@ pub enum TitleBarAction {
     DragWindow,
 }
 
+/// What the bar shows about the window; set while the workbench renders.
+#[derive(Debug, Clone, Default)]
+pub struct TitleBarState {
+    /// Name of the open folder, shown in the command center.
+    pub workspace: String,
+    pub primary_visible: bool,
+    pub panel_visible: bool,
+    pub secondary_visible: bool,
+}
+
+/// Width of the Back and Forward buttons together.
+const NAV_W: f32 = 52.0;
+
 #[derive(Debug, Clone)]
 struct TitleBarLayout {
     bar_rect: Rect,
+    back_rect: Rect,
+    forward_rect: Rect,
+    command_center_rect: Rect,
     menu_rects: Vec<Rect>,
     toggle_primary_rect: Rect,
     toggle_panel_rect: Rect,
@@ -82,6 +99,7 @@ pub struct TitleBarView {
     pub is_maximized: bool,
     /// The window does not have keyboard focus.
     pub inactive: bool,
+    pub chrome: RwLock<TitleBarState>,
     last_font: FontMetrics,
 }
 
@@ -110,6 +128,7 @@ impl TitleBarView {
             show_window_controls: true,
             is_maximized: false,
             inactive: false,
+            chrome: RwLock::new(TitleBarState::default()),
             last_font: FontMetrics::default_monospace(),
         }
     }
@@ -316,8 +335,37 @@ impl TitleBarView {
         let toggle_panel_rect = make_right_btn(&mut rx);
         let toggle_primary_rect = make_right_btn(&mut rx);
 
+        // Back, Forward and the command center sit in the middle of the window, pushed
+        // aside by the menus or the layout buttons when space is short.
+        let menus_end = menu_rects
+            .iter()
+            .filter(|r| r.is_finite_positive())
+            .map(|r| r.max_x())
+            .fold(bar_rect.min_x() + left_inset, f32::max);
+        let free_left = menus_end + 8.0;
+        let free_right = toggle_primary_rect.min_x() - 8.0;
+        let width = (bar_rect.width() * 0.38)
+            .clamp(200.0, 600.0)
+            .min(free_right - free_left - NAV_W);
+        let (back_rect, forward_rect, command_center_rect) = if width >= 140.0 {
+            let centered = bar_rect.min_x() + (bar_rect.width() - width) * 0.5;
+            let x = centered.max(free_left + NAV_W).min(free_right - width);
+            let y = bar_rect.min_y() + 4.0;
+            let h = (bar_rect.height() - 8.0).max(0.0);
+            (
+                Rect::from_xywh(x - NAV_W, y, 24.0, h),
+                Rect::from_xywh(x - NAV_W + 24.0, y, 24.0, h),
+                Rect::from_xywh(x, y, width, h),
+            )
+        } else {
+            (Rect::zero(), Rect::zero(), Rect::zero())
+        };
+
         TitleBarLayout {
             bar_rect,
+            back_rect,
+            forward_rect,
+            command_center_rect,
             menu_rects,
             toggle_primary_rect,
             toggle_panel_rect,
@@ -404,10 +452,64 @@ impl TitleBarView {
             );
         }
 
-        // Centered window title in remaining gap
+        let state = self.chrome.read().clone();
+        let icon = |scene: &mut Scene, name: &str, rect: Rect| {
+            if !rect.is_finite_positive() {
+                return;
+            }
+            let size = font.font_size * 1.15;
+            let origin = Point::new(
+                rect.min_x() + ((rect.width() - size) * 0.5).max(0.0),
+                rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0),
+            );
+            let _ = push_label_glyph_runs(
+                scene,
+                &format!("$({name})"),
+                origin,
+                rect,
+                font,
+                size,
+                bar_fg,
+                false,
+                false,
+                false,
+            );
+        };
+
+        // Command center; the plain window title where it does not fit.
+        let center = layout.command_center_rect;
         let gap_left = menus_end_x + 12.0;
         let gap_right = layout.toggle_primary_rect.min_x() - 12.0;
-        if gap_right > gap_left + 40.0 {
+        if center.is_finite_positive() {
+            icon(scene, "arrow-left", layout.back_rect);
+            icon(scene, "arrow-right", layout.forward_rect);
+            scene.push_finite_quad(
+                Quad::new(center)
+                    .with_background(theme.widgets.input_bg)
+                    .with_border(theme.widgets.widget_border, 1.0)
+                    .with_corner_radius(6.0),
+            );
+            let name = if state.workspace.is_empty() {
+                self.title.as_str()
+            } else {
+                state.workspace.as_str()
+            };
+            let text = format!("$(search) {name}");
+            let text_w = font.text_width(name) + font.font_size * 1.8;
+            let x = center.min_x() + ((center.width() - text_w) * 0.5).max(8.0);
+            let _ = push_label_glyph_runs(
+                scene,
+                &text,
+                Point::new(x, text_y),
+                center,
+                font,
+                font.font_size,
+                bar_fg,
+                false,
+                false,
+                false,
+            );
+        } else if gap_right > gap_left + 40.0 {
             let title_w = font.text_width(&self.title);
             let title_x = (gap_left + (gap_right - gap_left - title_w) * 0.5).max(gap_left);
             let title_rect = Rect::from_xywh(gap_left, layout.bar_rect.min_y(), gap_right - gap_left, layout.bar_rect.height());
@@ -423,30 +525,36 @@ impl TitleBarView {
             );
         }
 
-        let maximize_label = if self.is_maximized { "[=]" } else { "[]" };
-        for (btn_rect, label, fg) in [
-            (layout.toggle_primary_rect, "[L]", bar_fg),
-            (layout.toggle_panel_rect, "[P]", bar_fg),
-            (layout.toggle_secondary_rect, "[R]", bar_fg),
-            (layout.minimize_rect, "_", bar_fg),
-            (layout.maximize_rect, maximize_label, bar_fg),
-            (layout.close_rect, "X", bar_fg),
+        let pick = |visible: bool, on: &'static str, off: &'static str| if visible { on } else { off };
+        for (rect, name) in [
+            (
+                layout.toggle_primary_rect,
+                pick(
+                    state.primary_visible,
+                    "layout-sidebar-left",
+                    "layout-sidebar-left-off",
+                ),
+            ),
+            (
+                layout.toggle_panel_rect,
+                pick(state.panel_visible, "layout-panel", "layout-panel-off"),
+            ),
+            (
+                layout.toggle_secondary_rect,
+                pick(
+                    state.secondary_visible,
+                    "layout-sidebar-right",
+                    "layout-sidebar-right-off",
+                ),
+            ),
+            (layout.minimize_rect, "chrome-minimize"),
+            (
+                layout.maximize_rect,
+                pick(self.is_maximized, "chrome-restore", "chrome-maximize"),
+            ),
+            (layout.close_rect, "chrome-close"),
         ] {
-            if !btn_rect.is_finite_positive() {
-                continue;
-            }
-            let lw = font.text_width(label);
-            let lx = btn_rect.min_x() + ((btn_rect.width() - lw) * 0.5).max(2.0);
-            scene.push_finite_text(
-                GlyphRun::new(
-                    label.to_string(),
-                    Point::new(lx, text_y),
-                    btn_rect,
-                    fg,
-                    font.font_size,
-                )
-                .with_font_metrics(font),
-            );
+            icon(scene, name, rect);
         }
     }
 
@@ -677,6 +785,21 @@ impl TitleBarView {
                         return EventResult::Consumed;
                     }
                 }
+                for (rect, command) in [
+                    (layout.back_rect, "workbench.action.navigateBack"),
+                    (layout.forward_rect, "workbench.action.navigateForward"),
+                    (
+                        layout.command_center_rect,
+                        "workbench.action.quickOpenWithModes",
+                    ),
+                ] {
+                    if rect.is_finite_positive() && rect.contains(mouse.position) {
+                        self.close_dropdown();
+                        self.last_action =
+                            Some(TitleBarAction::ExecuteCommand(command.to_string()));
+                        return EventResult::Consumed;
+                    }
+                }
                 if layout.toggle_primary_rect.is_finite_positive()
                     && layout.toggle_primary_rect.contains(mouse.position)
                 {
@@ -753,6 +876,9 @@ impl TitleBarView {
             return CursorShape::Pointer;
         }
         for rect in [
+            layout.back_rect,
+            layout.forward_rect,
+            layout.command_center_rect,
             layout.toggle_primary_rect,
             layout.toggle_panel_rect,
             layout.toggle_secondary_rect,
@@ -875,8 +1001,26 @@ mod tests {
         );
         assert_eq!(tb.take_action(), Some(TitleBarAction::CloseWindow));
 
+        // The command center sits between the menus and the layout buttons.
+        let center = layout.command_center_rect;
+        assert!(center.is_finite_positive());
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(center.min_x() + 4.0, 16.0),
+                MouseButton::Left,
+            )),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(
+            tb.take_action(),
+            Some(TitleBarAction::ExecuteCommand(
+                "workbench.action.quickOpenWithModes".to_string()
+            ))
+        );
+
         // Empty bar drag & double-click maximize
-        let drag_pt = Point::new(700.0, 16.0);
+        let drag_pt = Point::new(layout.toggle_primary_rect.min_x() - 4.0, 16.0);
         assert_eq!(tb.cursor_shape_at(drag_pt, bar_bounds, win_bounds), CursorShape::Default);
         assert_eq!(
             tb.cursor_shape_at(close_center, bar_bounds, win_bounds),

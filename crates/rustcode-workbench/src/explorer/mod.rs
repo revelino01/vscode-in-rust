@@ -515,6 +515,33 @@ pub enum ExplorerAction {
         file_path: PathBuf,
         commit: CommitInfo,
     },
+    /// An entry of the Open Editors section was clicked.
+    ActivateEditor(String),
+    CloseEditor(String),
+    /// The `...` button of the title was clicked; the menu opens at this point.
+    ShowViewMenu(Point),
+}
+
+/// A row of the Open Editors section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenEditorEntry {
+    pub uri: String,
+    pub name: String,
+    pub dirty: bool,
+    pub active: bool,
+}
+
+/// VS Code's default for `explorer.openEditors.visible`.
+const MAX_OPEN_EDITOR_ROWS: usize = 9;
+
+/// X offset of a tree row. The workspace folder is the section header, its children start
+/// just inside it, and each level adds VS Code's default `workbench.tree.indent` of 8 px.
+fn row_indent(depth: usize) -> f32 {
+    if depth == 0 {
+        4.0
+    } else {
+        12.0 + (depth - 1) as f32 * 8.0
+    }
 }
 
 pub const TIMELINE_BUILTIN_VIEW_ID: &str = "__builtin__.timeline";
@@ -878,8 +905,13 @@ struct ContributedSectionLayout {
 #[derive(Debug, Clone)]
 struct ExplorerLayout {
     header_rect: Rect,
+    menu_rect: Rect,
+    open_header_rect: Rect,
+    open_rows: Vec<(OpenEditorEntry, Rect)>,
     new_file_rect: Rect,
     new_folder_rect: Rect,
+    refresh_rect: Rect,
+    collapse_rect: Rect,
     inline_input_rect: Option<Rect>,
     inline_error_rect: Option<Rect>,
     confirm_rect: Option<Rect>,
@@ -897,6 +929,36 @@ pub struct ExplorerDragState {
     pub start_pos: Point,
     pub current_pos: Point,
     pub active: bool,
+}
+
+/// Draw a Codicon centred in `rect`.
+fn draw_icon(
+    scene: &mut Scene,
+    name: &str,
+    rect: Rect,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+) {
+    if rect.width() <= 2.0 || rect.height() <= 2.0 {
+        return;
+    }
+    let size = font.font_size * 1.1;
+    let origin = Point::new(
+        rect.min_x() + ((rect.width() - size) * 0.5).max(0.0),
+        rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0),
+    );
+    let _ = push_label_glyph_runs(
+        scene,
+        &format!("$({name})"),
+        origin,
+        rect,
+        font,
+        size,
+        theme.sidebar_fg,
+        false,
+        false,
+        false,
+    );
 }
 
 pub struct FileExplorerView {
@@ -920,6 +982,12 @@ pub struct FileExplorerView {
     pub file_nesting: NestingPatterns,
     /// Copied or cut entry; `true` means cut.
     clipboard: Option<(PathBuf, bool)>,
+    /// Open editors, set while the workbench renders.
+    pub open_editors: RwLock<Vec<OpenEditorEntry>>,
+    pub show_open_editors: bool,
+    pub open_editors_collapsed: bool,
+    pub show_folders: bool,
+    pub show_timeline: bool,
 }
 
 impl Default for FileExplorerView {
@@ -947,6 +1015,11 @@ impl FileExplorerView {
             compact_folders: false,
             file_nesting: Vec::new(),
             clipboard: None,
+            open_editors: RwLock::new(Vec::new()),
+            show_open_editors: true,
+            open_editors_collapsed: false,
+            show_folders: true,
+            show_timeline: true,
         }
     }
 
@@ -962,6 +1035,14 @@ impl FileExplorerView {
                 self.timeline.selected_hash = None;
             }
         }
+    }
+
+    /// Collapse every folder below the workspace folders.
+    pub fn collapse_folders(&mut self) {
+        let roots: Vec<PathBuf> = self.model.roots.iter().map(|r| r.path.clone()).collect();
+        self.model
+            .expanded_paths
+            .retain(|path| roots.contains(path));
     }
 
     pub fn flattened_rows(&self) -> Vec<ExplorerRow> {
@@ -1436,6 +1517,11 @@ impl FileExplorerView {
         }
         if layout.new_file_rect.contains(pos)
             || layout.new_folder_rect.contains(pos)
+            || layout.menu_rect.contains(pos)
+            || layout.refresh_rect.contains(pos)
+            || layout.collapse_rect.contains(pos)
+            || layout.open_header_rect.contains(pos)
+            || layout.open_rows.iter().any(|(_, r)| r.contains(pos))
             || layout.confirm_delete_btn_rect.is_some_and(|r| r.contains(pos))
             || layout.confirm_cancel_btn_rect.is_some_and(|r| r.contains(pos))
             || layout.file_rows.iter().any(|(_, r)| r.contains(pos))
@@ -1445,14 +1531,19 @@ impl FileExplorerView {
         CursorShape::Default
     }
 
-    fn compute_layout(&self, bounds: Rect, font: &FontMetrics) -> ExplorerLayout {
+    fn compute_layout(&self, bounds: Rect, _font: &FontMetrics) -> ExplorerLayout {
         let safe_bounds = if bounds.is_finite_positive() {
             bounds
         } else {
             return ExplorerLayout {
                 header_rect: Rect::zero(),
+                menu_rect: Rect::zero(),
+                open_header_rect: Rect::zero(),
+                open_rows: Vec::new(),
                 new_file_rect: Rect::zero(),
                 new_folder_rect: Rect::zero(),
+                refresh_rect: Rect::zero(),
+                collapse_rect: Rect::zero(),
                 inline_input_rect: None,
                 inline_error_rect: None,
                 confirm_rect: None,
@@ -1475,22 +1566,10 @@ impl FileExplorerView {
 
         let btn_h = 20.0f32.min(header_h);
         let btn_y = header_rect.min_y() + ((header_h - btn_h) * 0.5).max(0.0);
-        let btn_w = ((font.text_width("+F") + 8.0).max(22.0))
-            .min((header_rect.width() * 0.28).max(0.0));
-        let gap = 4.0f32.min((header_rect.width() * 0.05).max(0.0));
-        let right_pad = 4.0f32.min((header_rect.width() * 0.05).max(0.0));
-
-        let new_folder_rect = Rect::from_xywh(
-            (header_rect.max_x() - right_pad - btn_w).max(header_rect.min_x()),
+        let menu_rect = Rect::from_xywh(
+            (header_rect.max_x() - 26.0).max(header_rect.min_x()),
             btn_y,
-            btn_w,
-            btn_h,
-        )
-        .clamp_to_bounds(header_rect);
-        let new_file_rect = Rect::from_xywh(
-            (new_folder_rect.min_x() - gap - btn_w).max(header_rect.min_x()),
-            btn_y,
-            btn_w,
+            22.0,
             btn_h,
         )
         .clamp_to_bounds(header_rect);
@@ -1539,6 +1618,24 @@ impl FileExplorerView {
             ExplorerInputMode::None => {}
         }
 
+        let mut open_header_rect = Rect::zero();
+        let mut open_rows = Vec::new();
+        let entries = self.open_editors.read().clone();
+        if self.show_open_editors && !entries.is_empty() {
+            let section_row = |y: &mut f32| {
+                let rect = Rect::from_xywh(safe_bounds.min_x(), *y, safe_bounds.width(), 22.0)
+                    .clamp_to_bounds(safe_bounds);
+                *y = rect.max_y();
+                rect
+            };
+            open_header_rect = section_row(&mut cur_y);
+            if !self.open_editors_collapsed {
+                for entry in entries.into_iter().take(MAX_OPEN_EDITOR_ROWS) {
+                    open_rows.push((entry, section_row(&mut cur_y)));
+                }
+            }
+        }
+
         let body_rect = Rect::from_xywh(
             safe_bounds.min_x(),
             cur_y,
@@ -1547,7 +1644,11 @@ impl FileExplorerView {
         )
         .clamp_to_bounds(safe_bounds);
 
-        let all_file_rows = self.flattened_rows();
+        let all_file_rows = if self.show_folders {
+            self.flattened_rows()
+        } else {
+            Vec::new()
+        };
         let row_h = 22.0;
 
         type ContribSnapshot = (
@@ -1578,7 +1679,9 @@ impl FileExplorerView {
                 .collect()
         };
 
-        if self.timeline.file_path.is_some() || !self.timeline.commits.is_empty() {
+        if self.show_timeline
+            && (self.timeline.file_path.is_some() || !self.timeline.commits.is_empty())
+        {
             let flat_items = if self.timeline.collapsed {
                 Vec::new()
             } else if self.timeline.commits.is_empty() {
@@ -1748,10 +1851,36 @@ impl FileExplorerView {
             });
         }
 
+        // New File, New Folder, Refresh and Collapse sit on the workspace folder's row.
+        let root_row = file_rows
+            .iter()
+            .find(|(row, _)| row.depth == 0)
+            .map(|(_, rect)| *rect);
+        let button = |slot: f32| {
+            root_row.map_or_else(Rect::zero, |row| {
+                Rect::from_xywh(
+                    row.max_x() - 6.0 - 22.0 * slot,
+                    row.min_y() + 1.0,
+                    20.0,
+                    (row.height() - 2.0).max(0.0),
+                )
+                .clamp_to_bounds(row)
+            })
+        };
+        let new_file_rect = button(4.0);
+        let new_folder_rect = button(3.0);
+        let refresh_rect = button(2.0);
+        let collapse_rect = button(1.0);
+
         ExplorerLayout {
             header_rect,
+            menu_rect,
+            open_header_rect,
+            open_rows,
             new_file_rect,
             new_folder_rect,
+            refresh_rect,
+            collapse_rect,
             inline_input_rect,
             inline_error_rect,
             confirm_rect,
@@ -1934,7 +2063,7 @@ impl View for FileExplorerView {
             let title_x = (layout.header_rect.min_x() + 12.0).min(layout.header_rect.max_x());
             let title_y = layout.header_rect.min_y()
                 + ((layout.header_rect.height() - font.line_height) * 0.5).max(0.0);
-            let title_w = (layout.new_file_rect.min_x() - title_x - 4.0).max(0.0);
+            let title_w = (layout.menu_rect.min_x() - title_x - 4.0).max(0.0);
             if title_w > 0.0 {
                 let tr = Rect::from_xywh(
                     title_x,
@@ -1955,35 +2084,62 @@ impl View for FileExplorerView {
                 );
             }
 
-            for (btn_rect, label) in [(layout.new_file_rect, "+F"), (layout.new_folder_rect, "+D")] {
-                if btn_rect.width() > 2.0 && btn_rect.height() > 2.0 {
-                    scene.push_finite_quad(
-                        Quad::new(btn_rect)
-                            .with_background(theme.command_palette_selected_bg)
-                            .with_corner_radius(3.0),
-                    );
-                    let lx = (btn_rect.min_x() + 4.0).min(btn_rect.max_x());
-                    let ly = btn_rect.min_y()
-                        + ((btn_rect.height() - font.line_height) * 0.5).max(0.0);
-                    let lr = Rect::from_xywh(
-                        lx,
-                        ly,
-                        (btn_rect.max_x() - lx).max(0.0),
-                        font.line_height.min(btn_rect.height()),
-                    )
-                    .clamp_to_bounds(btn_rect);
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            label.to_string(),
-                            Point::new(lx, ly),
-                            lr,
-                            theme.activity_bar_fg,
-                            font.font_size * 0.85,
-                        )
-                        .with_font_metrics(font),
-                    );
-                }
+            draw_icon(scene, "ellipsis", layout.menu_rect, theme, font);
+        }
+
+        // Open Editors section
+        if layout.open_header_rect.height() > 0.0 {
+            let chevron = if self.open_editors_collapsed {
+                "chevron-right"
+            } else {
+                "chevron-down"
+            };
+            let header = layout.open_header_rect;
+            let _ = push_label_glyph_runs(
+                scene,
+                &format!("$({chevron}) Open Editors"),
+                Point::new(header.min_x() + 4.0, header.min_y() + 2.0),
+                header,
+                font,
+                font.font_size * 0.9,
+                theme.sidebar_header_fg,
+                true,
+                false,
+                false,
+            );
+        }
+        for (entry, rect) in &layout.open_rows {
+            if entry.active {
+                scene.push_finite_quad(Quad::new(*rect).with_background(theme.list_hover_bg));
             }
+            let mark = if entry.dirty {
+                "circle-filled"
+            } else {
+                "close"
+            };
+            let mark_rect = Rect::from_xywh(rect.min_x() + 8.0, rect.min_y(), 18.0, rect.height());
+            draw_icon(scene, mark, mark_rect, theme, font);
+            let icon_x = rect.min_x() + 28.0;
+            let advance = self.file_icons.push(
+                scene,
+                &entry.name,
+                Point::new(icon_x, rect.min_y()),
+                rect.height(),
+                font.font_size,
+                theme.sidebar_fg,
+            );
+            let _ = push_label_glyph_runs(
+                scene,
+                &entry.name,
+                Point::new(icon_x + advance, rect.min_y() + 2.0),
+                *rect,
+                font,
+                font.font_size,
+                theme.sidebar_fg,
+                false,
+                false,
+                false,
+            );
         }
 
         // Inline input or ConfirmDelete banner
@@ -2168,7 +2324,7 @@ impl View for FileExplorerView {
             }
 
             let max_indent = (row_rect.width() - 48.0).max(0.0);
-            let indent_offset = (8.0 + (row.depth as f32 * 14.0)).min(max_indent);
+            let indent_offset = row_indent(row.depth).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
             let name_x = indent_x + 18.0;
             if row.has_nested {
@@ -2256,8 +2412,18 @@ impl View for FileExplorerView {
                     label_color,
                     font.font_size,
                 )
-                .with_font_metrics(font),
+                .with_font_metrics(font)
+                // The workspace folder is a section header.
+                .with_style(row.depth == 0, false, false),
             );
+        }
+        for (rect, name) in [
+            (layout.new_file_rect, "new-file"),
+            (layout.new_folder_rect, "new-folder"),
+            (layout.refresh_rect, "refresh"),
+            (layout.collapse_rect, "collapse-all"),
+        ] {
+            draw_icon(scene, name, rect, theme, font);
         }
 
         // Overlay scrollbar thumb when the file tree overflows
@@ -2360,6 +2526,41 @@ impl View for FileExplorerView {
                     return EventResult::Ignored;
                 }
                 let layout = self.compute_layout(bounds, &font);
+
+                if layout.menu_rect.contains(mouse.position) {
+                    self.last_action = Some(ExplorerAction::ShowViewMenu(Point::new(
+                        layout.menu_rect.min_x(),
+                        layout.menu_rect.max_y(),
+                    )));
+                    return EventResult::Consumed;
+                }
+                if layout.open_header_rect.contains(mouse.position) {
+                    self.open_editors_collapsed = !self.open_editors_collapsed;
+                    return EventResult::Consumed;
+                }
+                if let Some((entry, rect)) = layout
+                    .open_rows
+                    .iter()
+                    .find(|(_, r)| r.contains(mouse.position))
+                {
+                    let uri = entry.uri.clone();
+                    self.last_action = Some(if mouse.position.x < rect.min_x() + 26.0 {
+                        ExplorerAction::CloseEditor(uri)
+                    } else {
+                        ExplorerAction::ActivateEditor(uri)
+                    });
+                    return EventResult::Consumed;
+                }
+                if layout.refresh_rect.contains(mouse.position) {
+                    self.last_action = None;
+                    self.model.refresh_from_disk();
+                    return EventResult::Consumed;
+                }
+                if layout.collapse_rect.contains(mouse.position) {
+                    self.last_action = None;
+                    self.collapse_folders();
+                    return EventResult::Consumed;
+                }
 
                 if layout.new_file_rect.contains(mouse.position) {
                     self.last_action = None;
@@ -2499,7 +2700,7 @@ impl View for FileExplorerView {
                             });
                             let on_chevron = row.has_nested
                                 && mouse.position.x
-                                    < row_rect.min_x() + 26.0 + row.depth as f32 * 14.0;
+                                    < row_rect.min_x() + row_indent(row.depth) + 18.0;
                             if row.is_dir || on_chevron {
                                 self.model.toggle_expanded(&row.path);
                                 self.last_action = Some(ExplorerAction::ToggleDir(row.path.clone()));

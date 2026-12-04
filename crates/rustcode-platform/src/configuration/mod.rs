@@ -117,6 +117,9 @@ impl ConfigurationService {
                 "preferredLightColorTheme": "Default Light Modern",
                 "iconTheme": "vs-seti",
                 "startupEditor": "welcomePage",
+                "editor": {
+                    "enablePreview": true
+                },
                 "productIconTheme": "Default",
                 "sideBar": {
                     "location": "left"

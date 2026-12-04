@@ -1573,6 +1573,10 @@ impl WorkbenchWindow {
 
     pub fn sync_configuration(&mut self) {
         self.view.cached_config = Some(self.config.clone());
+        self.view.editor_area.preview_enabled = self
+            .config
+            .get::<bool>("workbench.editor.enablePreview")
+            .unwrap_or(true);
         self.sync_hot_exit_config();
         let theme_key = Some(self.current_theme_sync_key());
         if theme_key != self.last_synced_theme_key {
@@ -6553,6 +6557,16 @@ impl WorkbenchWindow {
                 ExplorerAction::SelectTimelineCommit { file_path, commit } => {
                     self.open_timeline_commit_diff(&file_path, &commit);
                 }
+                ExplorerAction::ActivateEditor(uri) => {
+                    self.activate_uri(&uri);
+                    self.sync_focus_context_keys();
+                }
+                ExplorerAction::CloseEditor(uri) => {
+                    if self.activate_uri(&uri) {
+                        self.handle_builtin_command_effects("workbench.action.closeActiveEditor");
+                    }
+                }
+                ExplorerAction::ShowViewMenu(pos) => self.view.open_explorer_view_menu(pos),
                 ExplorerAction::OpenFile(_)
                 | ExplorerAction::ToggleDir(_)
                 | ExplorerAction::CreateFile(_)
@@ -7425,6 +7439,15 @@ impl WorkbenchWindow {
                     self.sync_closed_webview_panels();
                     self.sync_document_lifecycle();
                 }
+            }
+            "explorer.view.toggleOpenEditors" => {
+                self.view.explorer.show_open_editors = !self.view.explorer.show_open_editors;
+            }
+            "explorer.view.toggleFolders" => {
+                self.view.explorer.show_folders = !self.view.explorer.show_folders;
+            }
+            "explorer.view.toggleTimeline" => {
+                self.view.explorer.show_timeline = !self.view.explorer.show_timeline;
             }
             "explorer.newFile" => {
                 self.view.focused_region = FocusedRegion::Sidebar;

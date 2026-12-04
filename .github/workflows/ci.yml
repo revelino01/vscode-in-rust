@@ -53,7 +53,7 @@ jobs:
           & "$($bundle.FullName)\bin\rustcode.exe" --disable-extensions `
             --user-data-dir "$env:RUNNER_TEMP\rustcode-data" `
             --extensions-dir "$env:RUNNER_TEMP\rustcode-extensions" `
-            --smoke-screenshot "dist\smoke\windows.png" .
+            --smoke-screenshot "dist\smoke\windows.png" . README.md
           if ($LASTEXITCODE -ne 0) { throw "rustcode.exe exited with code $LASTEXITCODE" }
 
       - name: Upload screenshot

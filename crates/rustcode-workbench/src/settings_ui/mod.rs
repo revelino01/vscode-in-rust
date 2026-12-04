@@ -256,6 +256,14 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             Value::from("vs-seti"),
         ),
         SettingsItem::new(
+            "workbench.editor.enablePreview",
+            "Workbench",
+            "Enable Preview Editors",
+            "Show a file opened with a single click in a tab that the next one reuses.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
             "workbench.sideBar.location",
             "Workbench",
             "Sidebar Location",

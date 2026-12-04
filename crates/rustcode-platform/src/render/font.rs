@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
+use unicode_bidi::{BidiInfo, Level};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
@@ -69,14 +71,24 @@ pub fn compute_line_height(font_size: f32, raw_line_height: f32) -> f32 {
     compute_line_height_for_platform(font_size, raw_line_height, cfg!(target_os = "macos"))
 }
 
-/// Parse a comma-separated CSS-style `font-family` list, allowing `'...'` or `"..."` quotes.
+/// Parse a comma-separated CSS-style `font-family` list, stripping `'...'` or `"..."` quotes,
+/// supporting escaped quotes (`\'`, `\"`), and collapsing redundant unquoted whitespace.
 pub fn parse_font_family_list(spec: &str) -> Vec<String> {
     let mut families = Vec::new();
     let mut current = String::new();
     let mut in_quote: Option<char> = None;
+    let mut escape = false;
 
     for ch in spec.chars() {
+        if escape {
+            current.push(ch);
+            escape = false;
+            continue;
+        }
         match in_quote {
+            Some(_) if ch == '\\' => {
+                escape = true;
+            }
             Some(q) if ch == q => {
                 in_quote = None;
                 current.push(ch);
@@ -106,19 +118,80 @@ fn clean_css_family_entry(raw: &str) -> Option<String> {
     if trimmed.is_empty() {
         return None;
     }
-    let unquoted = if trimmed.len() >= 2
+    let was_quoted = trimmed.len() >= 2
         && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')));
+    let unquoted = if was_quoted {
         trimmed[1..trimmed.len() - 1].trim()
+    } else if trimmed.starts_with('\'') || trimmed.starts_with('"') {
+        // Tolerate an unclosed leading quote gracefully.
+        trimmed[1..].trim()
     } else {
         trimmed
     };
     if unquoted.is_empty() {
-        None
-    } else {
-        Some(unquoted.to_string())
+        return None;
     }
+    if was_quoted {
+        Some(unquoted.to_string())
+    } else {
+        let collapsed: String = unquoted.split_whitespace().collect::<Vec<_>>().join(" ");
+        if collapsed.is_empty() {
+            None
+        } else {
+            Some(collapsed)
+        }
+    }
+}
+
+/// CSS generic font family categories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GenericFontFamily {
+    Monospace,
+    SansSerif,
+    Serif,
+    Cursive,
+    Fantasy,
+}
+
+/// Result of resolving a CSS `font-family` fallback chain against installed font families.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ResolvedFontFamily {
+    Named(String),
+    Generic(GenericFontFamily),
+}
+
+/// Recognize CSS generic font-family keywords (including `ui-monospace`, `system-ui`, etc.).
+pub fn parse_generic_font_family(name: &str) -> Option<GenericFontFamily> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "monospace" | "ui-monospace" => Some(GenericFontFamily::Monospace),
+        "sans-serif" | "ui-sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" => {
+            Some(GenericFontFamily::SansSerif)
+        }
+        "serif" | "ui-serif" => Some(GenericFontFamily::Serif),
+        "cursive" => Some(GenericFontFamily::Cursive),
+        "fantasy" => Some(GenericFontFamily::Fantasy),
+        _ => None,
+    }
+}
+
+/// Resolve a CSS comma-separated `font-family` fallback chain by trying each specific family
+/// against `find_installed` in order before falling back to any declared CSS generic family
+/// (or [`GenericFontFamily::Monospace`] if none match).
+pub fn resolve_font_family_chain<F>(spec: &str, mut find_installed: F) -> ResolvedFontFamily
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    let candidates = parse_font_family_list(spec);
+    for candidate in candidates {
+        if let Some(generic) = parse_generic_font_family(&candidate) {
+            return ResolvedFontFamily::Generic(generic);
+        }
+        if let Some(exact) = find_installed(&candidate) {
+            return ResolvedFontFamily::Named(exact);
+        }
+    }
+    ResolvedFontFamily::Generic(GenericFontFamily::Monospace)
 }
 
 /// Parse `fontWeight` from a string (`"normal"`, `"bold"`, `"500"`).
@@ -203,18 +276,18 @@ pub fn parse_css_font_features(spec: &str) -> Vec<([u8; 4], u32)> {
 /// Default proportional UI font-family list for the given OS name (`"windows"`, `"macos"`, etc.).
 pub fn default_ui_font_family_for(os: &str) -> &'static str {
     match os {
-        "windows" => "\"Segoe UI\", sans-serif",
-        "macos" => "\".AppleSystemUIFont\", \"SF Pro Text\", sans-serif",
-        _ => "\"Ubuntu\", sans-serif",
+        "windows" => "\"Segoe UI\", \"Segoe UI Variable\", Arial, sans-serif",
+        "macos" => "\".AppleSystemUIFont\", \"SF Pro Text\", \"Helvetica Neue\", sans-serif",
+        _ => "\"Ubuntu\", \"Noto Sans\", \"DejaVu Sans\", \"Liberation Sans\", sans-serif",
     }
 }
 
 /// Default monospace editor/terminal font-family list for the given OS name.
 pub fn default_monospace_font_family_for(os: &str) -> &'static str {
     match os {
-        "windows" => "Consolas, monospace",
-        "macos" => "Menlo, monospace",
-        _ => "\"Droid Sans Mono\", monospace",
+        "windows" => "Consolas, \"Cascadia Mono\", \"Courier New\", monospace",
+        "macos" => "Menlo, Monaco, \"Courier New\", monospace",
+        _ => "\"Droid Sans Mono\", \"DejaVu Sans Mono\", \"Liberation Mono\", \"Ubuntu Mono\", \"Noto Sans Mono\", monospace",
     }
 }
 
@@ -256,7 +329,7 @@ pub trait TextMeasurer: Send + Sync + std::fmt::Debug {
     fn measure_text(&self, text: &str, font: &FontMetrics, spec: &TextMeasureSpec<'_>) -> f32;
 
     /// Measure the pixel X offset of `byte_end` on a single `line`, accounting for tabs,
-    /// wide/CJK/emoji glyphs, kerning, and ligatures.
+    /// wide/CJK/emoji glyphs, kerning, ligatures, and BiDi/RTL visual reordering.
     fn measure_line_prefix_width(
         &self,
         line: &str,
@@ -264,6 +337,12 @@ pub trait TextMeasurer: Send + Sync + std::fmt::Debug {
         font: &FontMetrics,
         tab_size: usize,
     ) -> f32;
+
+    /// Measure the total visual advance width of a full single `line` (always `>= 0`, even for
+    /// pure-RTL lines where caret X at `line.len()` is on the left edge).
+    fn measure_line_full_width(&self, line: &str, font: &FontMetrics, tab_size: usize) -> f32 {
+        self.measure_line_prefix_width(line, line.len(), font, tab_size)
+    }
 
     /// Hit-test a horizontal offset `rel_x` from column 0 on `line`, returning a UTF-16
     /// code-unit column. When `round` is true, snaps to the nearest grapheme boundary.
@@ -372,6 +451,612 @@ fn headless_prefix_display_cols(s: &str, tab_size: usize) -> usize {
     col
 }
 
+/// Resolved paragraph or run text direction (Unicode UAX #9).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum TextDirection {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+impl TextDirection {
+    pub fn is_rtl(self) -> bool {
+        matches!(self, Self::Rtl)
+    }
+}
+
+/// Caret affinity at directional run boundaries where a single logical offset maps to two
+/// visual positions (leading edge of the following character vs trailing edge of the preceding one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum CaretAffinity {
+    /// Attach caret to the following logical character (`byte_start == offset`).
+    #[default]
+    Downstream,
+    /// Attach caret to the preceding logical character (`byte_end == offset`).
+    Upstream,
+}
+
+/// One visually ordered directional run on a single line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidiVisualRun {
+    /// Logical UTF-8 byte range in the source line.
+    pub byte_range: Range<usize>,
+    /// UAX #9 embedding level (even = LTR, odd = RTL).
+    pub level: u8,
+    pub direction: TextDirection,
+}
+
+/// One extended grapheme cluster in visual left-to-right display order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidiGraphemeSlot {
+    pub byte_start: usize,
+    pub byte_end: usize,
+    pub char_start: usize,
+    pub char_end: usize,
+    pub utf16_start: usize,
+    pub utf16_end: usize,
+    pub visual_col_start: usize,
+    pub visual_col_end: usize,
+    pub direction: TextDirection,
+    pub level: u8,
+}
+
+/// Result of click hit-testing a visual X offset on a BiDi/RTL line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BidiHitTestResult {
+    pub byte_offset: usize,
+    pub char_offset: usize,
+    pub utf16_col: usize,
+    pub visual_col: usize,
+    pub direction: TextDirection,
+}
+
+/// Fast check for whether `line` contains any non-ASCII characters that could trigger RTL reordering.
+#[inline]
+pub fn line_may_have_rtl(line: &str) -> bool {
+    !line.is_ascii()
+}
+
+/// Complete Unicode UAX #9 BiDi visual layout and logical↔visual mapping for a single line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BidiLineLayout {
+    pub base_direction: TextDirection,
+    pub has_rtl: bool,
+    pub visual_runs: Vec<BidiVisualRun>,
+    pub slots: Vec<BidiGraphemeSlot>,
+    total_visual_cols: usize,
+    line_len_bytes: usize,
+    line_len_chars: usize,
+    line_len_utf16: usize,
+}
+
+impl BidiLineLayout {
+    /// Analyze a single `line` using Unicode UAX #9 (`unicode-bidi`).
+    /// When `base_direction` is `None`, paragraph direction is auto-detected from the first
+    /// strong directional character (defaulting to LTR).
+    pub fn analyze(line: &str, base_direction: Option<TextDirection>) -> Self {
+        Self::analyze_with_tab_size(line, base_direction, 4)
+    }
+
+    /// Analyze a single `line` with explicit `tab_size` for visual display column calculation.
+    pub fn analyze_with_tab_size(
+        line: &str,
+        base_direction: Option<TextDirection>,
+        tab_size: usize,
+    ) -> Self {
+        let tab_w = tab_size.max(1);
+        let line_len_bytes = line.len();
+        let line_len_chars = line.chars().count();
+        let line_len_utf16 = line.encode_utf16().count();
+
+        if line.is_empty() {
+            return Self {
+                base_direction: base_direction.unwrap_or(TextDirection::Ltr),
+                has_rtl: false,
+                visual_runs: Vec::new(),
+                slots: Vec::new(),
+                total_visual_cols: 0,
+                line_len_bytes: 0,
+                line_len_chars: 0,
+                line_len_utf16: 0,
+            };
+        }
+
+        // Precompute byte -> (char_offset, utf16_offset) lookup for char boundaries.
+        let mut byte_to_offsets: Vec<(usize, usize, usize)> = Vec::with_capacity(line_len_chars + 1);
+        let mut u16_idx = 0usize;
+        for (c_idx, (b_idx, ch)) in line.char_indices().enumerate() {
+            byte_to_offsets.push((b_idx, c_idx, u16_idx));
+            u16_idx += ch.len_utf16();
+        }
+        byte_to_offsets.push((line_len_bytes, line_len_chars, line_len_utf16));
+
+        let lookup_offsets = |byte_idx: usize| -> (usize, usize) {
+            match byte_to_offsets.binary_search_by_key(&byte_idx, |&(b, _, _)| b) {
+                Ok(pos) => (byte_to_offsets[pos].1, byte_to_offsets[pos].2),
+                Err(pos) => {
+                    let clamped = pos.min(byte_to_offsets.len() - 1);
+                    (byte_to_offsets[clamped].1, byte_to_offsets[clamped].2)
+                }
+            }
+        };
+
+        let explicit_level = base_direction.map(|d| match d {
+            TextDirection::Ltr => Level::ltr(),
+            TextDirection::Rtl => Level::rtl(),
+        });
+
+        let bidi_info = BidiInfo::new(line, explicit_level);
+        let has_rtl = bidi_info.has_rtl() || base_direction == Some(TextDirection::Rtl);
+
+        let (resolved_base_dir, visual_runs) = if let Some(para) = bidi_info.paragraphs.first() {
+            let para_dir = if para.level.is_rtl() {
+                TextDirection::Rtl
+            } else {
+                TextDirection::Ltr
+            };
+            let (levels, runs) = bidi_info.visual_runs(para, 0..line_len_bytes);
+            let mapped = runs
+                .into_iter()
+                .filter(|r| !r.is_empty())
+                .map(|r| {
+                    let lvl = levels.get(r.start).copied().unwrap_or(para.level);
+                    BidiVisualRun {
+                        byte_range: r,
+                        level: lvl.number(),
+                        direction: if lvl.is_rtl() {
+                            TextDirection::Rtl
+                        } else {
+                            TextDirection::Ltr
+                        },
+                    }
+                })
+                .collect::<Vec<_>>();
+            (para_dir, mapped)
+        } else {
+            let dir = base_direction.unwrap_or(TextDirection::Ltr);
+            let lvl = if dir.is_rtl() { 1 } else { 0 };
+            (
+                dir,
+                vec![BidiVisualRun {
+                    byte_range: 0..line_len_bytes,
+                    level: lvl,
+                    direction: dir,
+                }],
+            )
+        };
+
+        let mut slots = Vec::new();
+        let mut visual_col = 0usize;
+        for run in &visual_runs {
+            let slice = &line[run.byte_range.clone()];
+            let mut run_graphemes: Vec<(usize, &str)> =
+                UnicodeSegmentation::grapheme_indices(slice, true)
+                    .map(|(rel_b, g)| (run.byte_range.start + rel_b, g))
+                    .collect();
+            if run.direction.is_rtl() {
+                run_graphemes.reverse();
+            }
+            for (b_start, g) in run_graphemes {
+                let b_end = b_start + g.len();
+                let (char_start, utf16_start) = lookup_offsets(b_start);
+                let (char_end, utf16_end) = lookup_offsets(b_end);
+                let gw = if g == "\t" {
+                    (visual_col / tab_w + 1) * tab_w - visual_col
+                } else {
+                    headless_grapheme_display_width(g)
+                };
+                let next_col = visual_col + gw;
+                slots.push(BidiGraphemeSlot {
+                    byte_start: b_start,
+                    byte_end: b_end,
+                    char_start,
+                    char_end,
+                    utf16_start,
+                    utf16_end,
+                    visual_col_start: visual_col,
+                    visual_col_end: next_col,
+                    direction: run.direction,
+                    level: run.level,
+                });
+                visual_col = next_col;
+            }
+        }
+
+        Self {
+            base_direction: resolved_base_dir,
+            has_rtl,
+            visual_runs,
+            slots,
+            total_visual_cols: visual_col,
+            line_len_bytes,
+            line_len_chars,
+            line_len_utf16,
+        }
+    }
+
+    pub fn total_visual_cols(&self) -> usize {
+        self.total_visual_cols
+    }
+
+    /// Reconstruct the visual left-to-right grapheme sequence of `line`.
+    pub fn visual_text(&self, line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        for slot in &self.slots {
+            if slot.byte_end <= line.len() && slot.byte_start <= slot.byte_end {
+                out.push_str(&line[slot.byte_start..slot.byte_end]);
+            }
+        }
+        out
+    }
+
+    /// Map a logical UTF-8 byte offset to a visual display column (using downstream affinity).
+    pub fn logical_to_visual_col(&self, logical_byte: usize) -> usize {
+        self.logical_to_visual_col_with_affinity(logical_byte, CaretAffinity::Downstream)
+    }
+
+    /// Map a logical UTF-8 byte offset to a visual display column with explicit boundary affinity.
+    pub fn logical_to_visual_col_with_affinity(
+        &self,
+        logical_byte: usize,
+        affinity: CaretAffinity,
+    ) -> usize {
+        if self.slots.is_empty() {
+            return 0;
+        }
+        let target = logical_byte.min(self.line_len_bytes);
+
+        // If offset falls strictly inside a multi-byte grapheme cluster, snap to its leading edge.
+        if let Some(inside) = self
+            .slots
+            .iter()
+            .find(|s| s.byte_start < target && target < s.byte_end)
+        {
+            return if inside.direction.is_rtl() {
+                inside.visual_col_end
+            } else {
+                inside.visual_col_start
+            };
+        }
+
+        let leading_of_next = self.slots.iter().find(|s| s.byte_start == target).map(|s| {
+            if s.direction.is_rtl() {
+                s.visual_col_end
+            } else {
+                s.visual_col_start
+            }
+        });
+        let trailing_of_prev = self.slots.iter().find(|s| s.byte_end == target).map(|s| {
+            if s.direction.is_rtl() {
+                s.visual_col_start
+            } else {
+                s.visual_col_end
+            }
+        });
+
+        match affinity {
+            CaretAffinity::Downstream => leading_of_next.or(trailing_of_prev).unwrap_or_else(|| {
+                if self.base_direction.is_rtl() {
+                    0
+                } else {
+                    self.total_visual_cols
+                }
+            }),
+            CaretAffinity::Upstream => trailing_of_prev.or(leading_of_next).unwrap_or_else(|| {
+                if self.base_direction.is_rtl() {
+                    0
+                } else {
+                    self.total_visual_cols
+                }
+            }),
+        }
+    }
+
+    /// Map a visual display column to its logical UTF-8 byte offset.
+    pub fn visual_to_logical_byte(&self, visual_col: usize) -> usize {
+        self.visual_to_logical_slot_boundary(visual_col).0
+    }
+
+    /// Map a visual display column to its logical Unicode scalar (`char`) offset.
+    pub fn visual_to_logical_char(&self, visual_col: usize) -> usize {
+        self.visual_to_logical_slot_boundary(visual_col).1
+    }
+
+    /// Map a visual display column to `(byte_offset, char_offset, utf16_col, direction)`.
+    fn visual_to_logical_slot_boundary(
+        &self,
+        visual_col: usize,
+    ) -> (usize, usize, usize, TextDirection) {
+        if self.slots.is_empty() {
+            return (0, 0, 0, self.base_direction);
+        }
+        if visual_col == 0 {
+            let first = &self.slots[0];
+            return if first.direction.is_rtl() {
+                (first.byte_end, first.char_end, first.utf16_end, first.direction)
+            } else {
+                (
+                    first.byte_start,
+                    first.char_start,
+                    first.utf16_start,
+                    first.direction,
+                )
+            };
+        }
+        if visual_col >= self.total_visual_cols {
+            let last = self.slots.last().expect("non-empty");
+            return if last.direction.is_rtl() {
+                (
+                    last.byte_start,
+                    last.char_start,
+                    last.utf16_start,
+                    last.direction,
+                )
+            } else {
+                (last.byte_end, last.char_end, last.utf16_end, last.direction)
+            };
+        }
+        for slot in &self.slots {
+            if visual_col >= slot.visual_col_start && visual_col < slot.visual_col_end {
+                return if slot.direction.is_rtl() {
+                    (slot.byte_end, slot.char_end, slot.utf16_end, slot.direction)
+                } else {
+                    (
+                        slot.byte_start,
+                        slot.char_start,
+                        slot.utf16_start,
+                        slot.direction,
+                    )
+                };
+            }
+        }
+        (
+            self.line_len_bytes,
+            self.line_len_chars,
+            self.line_len_utf16,
+            self.base_direction,
+        )
+    }
+
+    /// Compute horizontal visual spans `[x_start, x_end]` for each visual slot using `font`.
+    fn slot_pixel_spans(&self, line: &str, font: &FontMetrics, tab_size: usize) -> Vec<(f32, f32)> {
+        if self.slots.is_empty() || !font.is_finite() {
+            return Vec::new();
+        }
+        if font.is_fixed_grid() {
+            return self
+                .slots
+                .iter()
+                .map(|s| {
+                    (
+                        s.visual_col_start as f32 * font.char_width,
+                        s.visual_col_end as f32 * font.char_width,
+                    )
+                })
+                .collect();
+        }
+        let spec = font.as_measure_spec(tab_size);
+        let mut x = 0.0_f32;
+        let mut spans = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let g = &line[slot.byte_start..slot.byte_end];
+            let w = if g == "\t" {
+                let cols = (slot.visual_col_end - slot.visual_col_start).max(1);
+                cols as f32 * font.char_width
+            } else {
+                let measured = font.measurer.measure_text(g, font, &spec);
+                if measured.is_finite() && measured > 0.0 {
+                    measured
+                } else {
+                    (slot.visual_col_end - slot.visual_col_start) as f32 * font.char_width
+                }
+            };
+            spans.push((x, x + w));
+            x += w;
+        }
+        spans
+    }
+
+    /// Compute the visual caret X coordinate for `logical_byte` on `line` (downstream affinity).
+    pub fn caret_x(
+        &self,
+        line: &str,
+        logical_byte: usize,
+        font: &FontMetrics,
+        tab_size: usize,
+    ) -> f32 {
+        self.caret_x_with_affinity(line, logical_byte, CaretAffinity::Downstream, font, tab_size)
+    }
+
+    /// Compute the visual caret X coordinate for `logical_byte` with explicit directional affinity.
+    pub fn caret_x_with_affinity(
+        &self,
+        line: &str,
+        logical_byte: usize,
+        affinity: CaretAffinity,
+        font: &FontMetrics,
+        tab_size: usize,
+    ) -> f32 {
+        if self.slots.is_empty() || !font.is_finite() {
+            return 0.0;
+        }
+        if font.is_fixed_grid() {
+            let vcol = self.logical_to_visual_col_with_affinity(logical_byte, affinity);
+            return vcol as f32 * font.char_width;
+        }
+
+        let spans = self.slot_pixel_spans(line, font, tab_size);
+        let total_w = spans.last().map_or(0.0, |&(_, end)| end);
+        let target = logical_byte.min(self.line_len_bytes);
+
+        if let Some((idx, inside)) = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.byte_start < target && target < s.byte_end)
+        {
+            return if inside.direction.is_rtl() {
+                spans[idx].1
+            } else {
+                spans[idx].0
+            };
+        }
+
+        let leading = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.byte_start == target)
+            .map(|(i, s)| if s.direction.is_rtl() { spans[i].1 } else { spans[i].0 });
+        let trailing = self
+            .slots
+            .iter()
+            .enumerate()
+            .find(|(_, s)| s.byte_end == target)
+            .map(|(i, s)| if s.direction.is_rtl() { spans[i].0 } else { spans[i].1 });
+
+        match affinity {
+            CaretAffinity::Downstream => leading.or(trailing).unwrap_or_else(|| {
+                if self.base_direction.is_rtl() {
+                    0.0
+                } else {
+                    total_w
+                }
+            }),
+            CaretAffinity::Upstream => trailing.or(leading).unwrap_or_else(|| {
+                if self.base_direction.is_rtl() {
+                    0.0
+                } else {
+                    total_w
+                }
+            }),
+        }
+    }
+
+    /// Hit-test visual X coordinate `rel_x` on `line`, returning logical byte/char/UTF-16 offsets.
+    pub fn hit_test_x(
+        &self,
+        line: &str,
+        rel_x: f32,
+        font: &FontMetrics,
+        tab_size: usize,
+        round: bool,
+    ) -> BidiHitTestResult {
+        if self.slots.is_empty() || !font.is_finite() {
+            return BidiHitTestResult {
+                byte_offset: 0,
+                char_offset: 0,
+                utf16_col: 0,
+                visual_col: 0,
+                direction: self.base_direction,
+            };
+        }
+        let spans = self.slot_pixel_spans(line, font, tab_size);
+        let total_w = spans.last().map_or(0.0, |&(_, end)| end);
+
+        if !rel_x.is_finite() || rel_x <= 0.0 {
+            let first = &self.slots[0];
+            return if first.direction.is_rtl() {
+                BidiHitTestResult {
+                    byte_offset: first.byte_end,
+                    char_offset: first.char_end,
+                    utf16_col: first.utf16_end,
+                    visual_col: 0,
+                    direction: first.direction,
+                }
+            } else {
+                BidiHitTestResult {
+                    byte_offset: first.byte_start,
+                    char_offset: first.char_start,
+                    utf16_col: first.utf16_start,
+                    visual_col: 0,
+                    direction: first.direction,
+                }
+            };
+        }
+
+        if rel_x >= total_w {
+            let last = self.slots.last().expect("non-empty");
+            return if last.direction.is_rtl() {
+                BidiHitTestResult {
+                    byte_offset: last.byte_start,
+                    char_offset: last.char_start,
+                    utf16_col: last.utf16_start,
+                    visual_col: self.total_visual_cols,
+                    direction: last.direction,
+                }
+            } else {
+                BidiHitTestResult {
+                    byte_offset: last.byte_end,
+                    char_offset: last.char_end,
+                    utf16_col: last.utf16_end,
+                    visual_col: self.total_visual_cols,
+                    direction: last.direction,
+                }
+            };
+        }
+
+        for (slot, &(sx, ex)) in self.slots.iter().zip(spans.iter()) {
+            if rel_x <= ex {
+                let threshold = if round { (sx + ex) * 0.5 } else { ex };
+                let pick_left_edge = rel_x < threshold;
+                return match (slot.direction, pick_left_edge) {
+                    (TextDirection::Ltr, true) => BidiHitTestResult {
+                        byte_offset: slot.byte_start,
+                        char_offset: slot.char_start,
+                        utf16_col: slot.utf16_start,
+                        visual_col: slot.visual_col_start,
+                        direction: TextDirection::Ltr,
+                    },
+                    (TextDirection::Ltr, false) => BidiHitTestResult {
+                        byte_offset: slot.byte_end,
+                        char_offset: slot.char_end,
+                        utf16_col: slot.utf16_end,
+                        visual_col: slot.visual_col_end,
+                        direction: TextDirection::Ltr,
+                    },
+                    // In RTL, left visual edge = logical end; right visual edge = logical start.
+                    (TextDirection::Rtl, true) => BidiHitTestResult {
+                        byte_offset: slot.byte_end,
+                        char_offset: slot.char_end,
+                        utf16_col: slot.utf16_end,
+                        visual_col: slot.visual_col_start,
+                        direction: TextDirection::Rtl,
+                    },
+                    (TextDirection::Rtl, false) => BidiHitTestResult {
+                        byte_offset: slot.byte_start,
+                        char_offset: slot.char_start,
+                        utf16_col: slot.utf16_start,
+                        visual_col: slot.visual_col_end,
+                        direction: TextDirection::Rtl,
+                    },
+                };
+            }
+        }
+
+        let last = self.slots.last().expect("non-empty");
+        BidiHitTestResult {
+            byte_offset: if last.direction.is_rtl() {
+                last.byte_start
+            } else {
+                last.byte_end
+            },
+            char_offset: if last.direction.is_rtl() {
+                last.char_start
+            } else {
+                last.char_end
+            },
+            utf16_col: if last.direction.is_rtl() {
+                last.utf16_start
+            } else {
+                last.utf16_end
+            },
+            visual_col: self.total_visual_cols,
+            direction: last.direction,
+        }
+    }
+}
+
 impl TextMeasurer for HeadlessTextMeasurer {
     fn is_fixed_grid(&self) -> bool {
         true
@@ -401,7 +1086,20 @@ impl TextMeasurer for HeadlessTextMeasurer {
             return 0.0;
         }
         let clamped = clamp_to_char_boundary_floor(line, byte_end);
+        if line_may_have_rtl(line) {
+            let layout = BidiLineLayout::analyze_with_tab_size(line, None, tab_size);
+            if layout.has_rtl {
+                return layout.caret_x(line, clamped, font, tab_size);
+            }
+        }
         headless_prefix_display_cols(&line[..clamped], tab_size) as f32 * font.char_width
+    }
+
+    fn measure_line_full_width(&self, line: &str, font: &FontMetrics, tab_size: usize) -> f32 {
+        if !font.char_width.is_finite() || line.is_empty() {
+            return 0.0;
+        }
+        headless_prefix_display_cols(line, tab_size) as f32 * font.char_width
     }
 
     fn hit_test_line_utf16(
@@ -412,11 +1110,20 @@ impl TextMeasurer for HeadlessTextMeasurer {
         tab_size: usize,
         round: bool,
     ) -> usize {
-        if !rel_x.is_finite()
-            || rel_x <= 0.0
+        if line.is_empty()
+            || !rel_x.is_finite()
             || !font.char_width.is_finite()
             || font.char_width <= 0.0
         {
+            return 0;
+        }
+        if line_may_have_rtl(line) {
+            let layout = BidiLineLayout::analyze_with_tab_size(line, None, tab_size);
+            if layout.has_rtl {
+                return layout.hit_test_x(line, rel_x, font, tab_size, round).utf16_col;
+            }
+        }
+        if rel_x <= 0.0 {
             return 0;
         }
         let target_cols = rel_x / font.char_width;
@@ -698,7 +1405,37 @@ impl FontMetrics {
 
     /// Measure the full single-line advance width using code-line rules (tabs + wide/CJK + shaping).
     pub fn line_full_width(&self, line: &str, tab_size: usize) -> f32 {
-        self.line_prefix_width(line, line.len(), tab_size)
+        self.measurer
+            .measure_line_full_width(line, self, tab_size.max(1))
+    }
+
+    /// Analyze BiDi/RTL visual runs and logical↔visual mapping for `line`.
+    pub fn bidi_layout(
+        &self,
+        line: &str,
+        base_direction: Option<TextDirection>,
+        tab_size: usize,
+    ) -> BidiLineLayout {
+        BidiLineLayout::analyze_with_tab_size(line, base_direction, tab_size.max(1))
+    }
+
+    /// Compute the visual caret X coordinate for `logical_byte` on a possibly BiDi/RTL `line`.
+    pub fn bidi_caret_x(&self, line: &str, logical_byte: usize, tab_size: usize) -> f32 {
+        let layout = self.bidi_layout(line, None, tab_size);
+        layout.caret_x(line, logical_byte, self, tab_size.max(1))
+    }
+
+    /// Hit-test horizontal pixel offset `rel_x` on a possibly BiDi/RTL `line`, returning full
+    /// logical byte/char/UTF-16 offsets and directional metadata.
+    pub fn bidi_hit_test(
+        &self,
+        line: &str,
+        rel_x: f32,
+        tab_size: usize,
+        round: bool,
+    ) -> BidiHitTestResult {
+        let layout = self.bidi_layout(line, None, tab_size);
+        layout.hit_test_x(line, rel_x, self, tab_size.max(1), round)
     }
 
     /// Hit-test horizontal pixel offset `rel_x` on `line`, returning the UTF-16 column.
@@ -927,5 +1664,144 @@ mod tests {
         assert!(spy.width_calls.load(Ordering::SeqCst) >= 2);
         assert_eq!(spy.prefix_calls.load(Ordering::SeqCst), 1);
         assert_eq!(spy.hit_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_css_font_family_fallback_chain_resolution() {
+        let installed = ["Cascadia Code", "Consolas", "Segoe UI"];
+        let lookup = |name: &str| {
+            installed
+                .iter()
+                .find(|fam| fam.eq_ignore_ascii_case(name))
+                .map(|s| (*s).to_string())
+        };
+
+        // First installed family wins after skipping missing quoted family
+        let res = resolve_font_family_chain(
+            "'JetBrains Mono', 'Cascadia Code', Consolas, monospace",
+            lookup,
+        );
+        assert_eq!(res, ResolvedFontFamily::Named("Cascadia Code".to_string()));
+
+        // Falls through to Consolas when earlier fonts are missing
+        let res2 = resolve_font_family_chain("'NonExistent', \"Missing\", consolas, monospace", lookup);
+        assert_eq!(res2, ResolvedFontFamily::Named("Consolas".to_string()));
+
+        // Falls back to explicit generic keyword when none installed
+        let res3 = resolve_font_family_chain("'NoFontA', 'NoFontB', ui-sans-serif", lookup);
+        assert_eq!(res3, ResolvedFontFamily::Generic(GenericFontFamily::SansSerif));
+
+        // Escaped quotes inside quoted names are stripped cleanly
+        assert_eq!(
+            parse_font_family_list("'O\\'Reilly Mono',   Cascadia   Code , ui-monospace"),
+            vec![
+                "O'Reilly Mono".to_string(),
+                "Cascadia Code".to_string(),
+                "ui-monospace".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_bidi_pure_hebrew_and_arabic_visual_order_caret_and_hit_test() {
+        let font = FontMetrics::new("monospace", 14.0); // char_width = 8.0
+        let cw = font.char_width;
+
+        // Pure Hebrew: logical "שלום" (4 chars, 8 bytes) -> visual left-to-right "םולש"
+        let hebrew = "שלום";
+        let layout = BidiLineLayout::analyze(hebrew, None);
+        assert_eq!(layout.base_direction, TextDirection::Rtl);
+        assert!(layout.has_rtl);
+        assert_eq!(layout.visual_text(hebrew), "םולש");
+        assert_eq!(layout.total_visual_cols(), 4);
+
+        // Logical byte 0 (start of RTL) -> rightmost visual col 4
+        assert_eq!(layout.logical_to_visual_col(0), 4);
+        assert_eq!(layout.logical_to_visual_col(2), 3);
+        assert_eq!(layout.logical_to_visual_col(4), 2);
+        assert_eq!(layout.logical_to_visual_col(6), 1);
+        // Logical byte 8 (end of RTL) -> leftmost visual col 0
+        assert_eq!(layout.logical_to_visual_col(8), 0);
+
+        // Caret X coordinates decrease as logical byte advances in RTL
+        assert_eq!(font.bidi_caret_x(hebrew, 0, 4), 4.0 * cw);
+        assert_eq!(font.bidi_caret_x(hebrew, 2, 4), 3.0 * cw);
+        assert_eq!(font.bidi_caret_x(hebrew, 8, 4), 0.0);
+        // Full line width remains positive 4 * cw
+        assert_eq!(font.line_full_width(hebrew, 4), 4.0 * cw);
+
+        // Hit-testing leftmost pixel hits logical end (after 'ם', byte 8, char 4)
+        let left_hit = font.bidi_hit_test(hebrew, 1.0, 4, true);
+        assert_eq!(left_hit.byte_offset, 8);
+        assert_eq!(left_hit.char_offset, 4);
+        assert_eq!(left_hit.utf16_col, 4);
+        assert_eq!(left_hit.direction, TextDirection::Rtl);
+
+        // Hit-testing rightmost pixel hits logical start (before 'ש', byte 0, char 0)
+        let right_hit = font.bidi_hit_test(hebrew, 3.8 * cw, 4, true);
+        assert_eq!(right_hit.byte_offset, 0);
+        assert_eq!(right_hit.char_offset, 0);
+        assert_eq!(right_hit.utf16_col, 0);
+
+        // Pure Arabic: "مرحبا" (5 chars) -> visual reversed "ابحرم"
+        let arabic = "مرحبا";
+        let ar_layout = BidiLineLayout::analyze(arabic, None);
+        assert_eq!(ar_layout.base_direction, TextDirection::Rtl);
+        assert_eq!(ar_layout.visual_text(arabic), "ابحرم");
+        assert_eq!(ar_layout.logical_to_visual_col(0), 5);
+        assert_eq!(ar_layout.logical_to_visual_col(arabic.len()), 0);
+        assert_eq!(font.hit_test_line_utf16(arabic, 0.2 * cw, 4, true), 5);
+        assert_eq!(font.hit_test_line_utf16(arabic, 4.8 * cw, 4, true), 0);
+    }
+
+    #[test]
+    fn test_bidi_mixed_ltr_rtl_and_digits_caret_mapping() {
+        let font = FontMetrics::new("monospace", 14.0);
+        let cw = font.char_width;
+
+        // Mixed LTR + Hebrew + LTR: base direction LTR
+        let mixed = "hi שלום ok";
+        let layout = BidiLineLayout::analyze(mixed, None);
+        assert_eq!(layout.base_direction, TextDirection::Ltr);
+        assert!(layout.has_rtl);
+        assert_eq!(layout.visual_runs.len(), 3);
+        assert_eq!(layout.visual_text(mixed), "hi םולש ok");
+
+        // LTR prefix "hi " maps 0..3 -> visual cols 0..3
+        assert_eq!(layout.logical_to_visual_col(0), 0);
+        assert_eq!(layout.logical_to_visual_col(1), 1);
+        assert_eq!(layout.logical_to_visual_col(2), 2);
+        // Boundary at byte 3: upstream = right of ' ' (3), downstream = right of 'ש' (7)
+        assert_eq!(
+            layout.logical_to_visual_col_with_affinity(3, CaretAffinity::Upstream),
+            3
+        );
+        assert_eq!(
+            layout.logical_to_visual_col_with_affinity(3, CaretAffinity::Downstream),
+            7
+        );
+        // Inside RTL "שלום": after 'ש' (byte 5) -> visual col 6; after 'ל' (byte 7) -> visual col 5
+        assert_eq!(layout.logical_to_visual_col(5), 6);
+        assert_eq!(layout.logical_to_visual_col(7), 5);
+        assert_eq!(layout.logical_to_visual_col(9), 4);
+        // LTR suffix " ok" (bytes 11..14) -> visual cols 7..10
+        assert_eq!(layout.logical_to_visual_col(11), 7);
+        assert_eq!(layout.logical_to_visual_col(12), 8);
+        assert_eq!(layout.logical_to_visual_col(14), 10);
+
+        // Click inside 'ש' (visual slot 6..7) on left half -> after 'ש' (byte 5, char 4)
+        let hit_sh_left = font.bidi_hit_test(mixed, 6.2 * cw, 4, true);
+        assert_eq!(hit_sh_left.byte_offset, 5);
+        assert_eq!(hit_sh_left.char_offset, 4);
+        // Click inside 'ש' on right half -> before 'ש' (byte 3, char 3)
+        let hit_sh_right = font.bidi_hit_test(mixed, 6.8 * cw, 4, true);
+        assert_eq!(hit_sh_right.byte_offset, 3);
+        assert_eq!(hit_sh_right.char_offset, 3);
+
+        // Mixed Arabic with LTR digits: "عدد 123 نص" (digits stay LTR inside RTL paragraph)
+        let ar_digits = "عدد 123 نص";
+        let dg_layout = BidiLineLayout::analyze(ar_digits, None);
+        assert_eq!(dg_layout.base_direction, TextDirection::Rtl);
+        assert!(dg_layout.visual_text(ar_digits).contains("123"));
     }
 }

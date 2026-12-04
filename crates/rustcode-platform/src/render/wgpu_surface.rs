@@ -1,9 +1,13 @@
 //! Hardware GPU render surface (`wgpu` + `cosmic-text`) and pure-Rust scene batching/clip/atlas primitives.
 
-use crate::render::geometry::{Corners, Rect, MAX_RECT_COORD};
+use crate::render::color::Rgba;
+use crate::render::geometry::{Corners, Point, Rect, Transform2D, MAX_RECT_COORD};
 #[cfg(feature = "desktop")]
 use crate::render::scene::GlyphRun;
-use crate::render::scene::{Quad, Scene, SceneNode, Shadow};
+use crate::render::scene::{
+    ImageQuad, LineCap, Quad, RoundedShadow, Scene, SceneNode, Shadow, StrokeStyle, VectorPath,
+};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 #[cfg(feature = "desktop")]
@@ -20,6 +24,110 @@ use std::sync::{
 /// Sized at 2048x2048 (16 MB RGBA8) so 2x/3x HiDPI Retina glyphs (4x–9x area)
 /// fit comfortably without triggering mid-frame atlas resets.
 pub const DEFAULT_ATLAS_SIZE: u32 = 2048;
+
+/// Default image icon atlas texture dimension for small raster/SVG images (<= 256x256 px).
+pub const DEFAULT_IMAGE_ATLAS_SIZE: u32 = 1024;
+
+/// Maximum edge length (in physical pixels) for images packed into the shared image atlas;
+/// larger images receive a dedicated cached GPU texture & bind group.
+pub const MAX_IMAGE_ATLAS_TILE_DIM: u32 = 256;
+
+/// Anti-aliasing and alpha-blending pipeline mode for glyph rasterization and shading.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum GlyphAaMode {
+    /// Grayscale coverage mask composited with linear-light gamma correction.
+    #[default]
+    GrayscaleLinear,
+    /// Legacy sRGB grayscale alpha blending.
+    GrayscaleSrgb,
+    /// Horizontal RGB LCD subpixel anti-aliasing (uses dual-source blending when supported).
+    SubpixelRgb,
+    /// Horizontal BGR LCD subpixel anti-aliasing (uses dual-source blending when supported).
+    SubpixelBgr,
+}
+
+impl GlyphAaMode {
+    pub fn uses_linear_light(self) -> bool {
+        !matches!(self, Self::GrayscaleSrgb)
+    }
+
+    pub fn is_subpixel(self) -> bool {
+        matches!(self, Self::SubpixelRgb | Self::SubpixelBgr)
+    }
+}
+
+/// Convert an sRGB channel in `[0.0, 1.0]` to linear light.
+#[inline]
+pub fn srgb_channel_to_linear(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Adjust raw glyph coverage in `[0.0, 1.0]` for linear-light alpha blending on a non-sRGB
+/// (sRGB-encoded) render target based on the foreground color's perceptual luminance.
+///
+/// Exact at the white-on-black (`lum = 1.0`) and black-on-white (`lum = 0.0`) extremes and
+/// smoothly interpolated for colored syntax tokens.
+pub fn linear_light_glyph_coverage(coverage: f32, fg: Rgba) -> f32 {
+    let cov = coverage.clamp(0.0, 1.0);
+    if cov <= 0.0 || cov >= 1.0 {
+        return cov;
+    }
+    let lum = 0.2126 * srgb_channel_to_linear(fg.r)
+        + 0.7152 * srgb_channel_to_linear(fg.g)
+        + 0.0722 * srgb_channel_to_linear(fg.b);
+    let dark_on_light = 1.0 - (1.0 - cov).powf(1.0 / 2.2);
+    let light_on_dark = cov.powf(1.0 / 2.2);
+    (dark_on_light + (light_on_dark - dark_on_light) * lum).clamp(0.0, 1.0)
+}
+
+/// Nested 2D affine transform stack matching `SceneNode::PushTransform` / `SceneNode::PopTransform`.
+#[derive(Debug, Clone, Default)]
+pub struct TransformStack {
+    stack: Vec<Transform2D>,
+}
+
+impl TransformStack {
+    pub fn new() -> Self {
+        Self { stack: Vec::new() }
+    }
+
+    pub fn push(&mut self, transform: Transform2D) {
+        let composed = if transform.is_finite() {
+            self.current().compose(transform)
+        } else {
+            self.current()
+        };
+        self.stack.push(composed);
+    }
+
+    pub fn pop(&mut self) {
+        let _ = self.stack.pop();
+    }
+
+    pub fn current(&self) -> Transform2D {
+        self.stack
+            .last()
+            .copied()
+            .unwrap_or_else(Transform2D::identity)
+    }
+
+    pub fn is_identity(&self) -> bool {
+        self.stack.is_empty() || self.current().is_identity()
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+
+    pub fn clear(&mut self) {
+        self.stack.clear();
+    }
+}
 
 /// Sanitize a HiDPI scale factor, falling back to `1.0` when non-finite or non-positive.
 pub fn sanitize_scale_factor(scale_factor: f32) -> f32 {
@@ -149,7 +257,7 @@ pub struct GlobalsUniform {
 
 /// GPU instance payload for `SceneNode::Quad` in physical pixel coordinates.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "desktop", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct QuadInstance {
     /// `[x, y, width, height]` in physical pixels
@@ -162,13 +270,40 @@ pub struct QuadInstance {
     pub border_widths: [f32; 4],
     /// `[top_left, top_right, bottom_right, bottom_left]` clamped in physical pixels
     pub corner_radii: [f32; 4],
+    /// 2D affine linear matrix `[a, b, c, d]`
+    pub xform_abcd: [f32; 4],
+    /// 2D affine translation `[tx, ty, 0.0, 0.0]` in physical pixels
+    pub xform_t: [f32; 4],
+}
+
+impl Default for QuadInstance {
+    fn default() -> Self {
+        Self {
+            bounds: [0.0; 4],
+            bg_color: [0.0; 4],
+            border_color: [0.0; 4],
+            border_widths: [0.0; 4],
+            corner_radii: [0.0; 4],
+            xform_abcd: [1.0, 0.0, 0.0, 1.0],
+            xform_t: [0.0; 4],
+        }
+    }
 }
 
 impl QuadInstance {
     /// Convert a logical `SceneNode::Quad` into a physical-pixel `QuadInstance`.
     /// Returns `None` for non-finite or zero/negative-area bounds.
     pub fn from_quad(quad: &Quad, scale_factor: f32) -> Option<Self> {
-        if !quad.bounds.is_finite_positive() {
+        Self::from_quad_transformed(quad, Transform2D::identity(), scale_factor)
+    }
+
+    /// Convert a logical `SceneNode::Quad` with an active 2D transform into a physical-pixel `QuadInstance`.
+    pub fn from_quad_transformed(
+        quad: &Quad,
+        transform: Transform2D,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        if !quad.bounds.is_finite_positive() || !transform.is_finite() {
             return None;
         }
         let scale = sanitize_scale_factor(scale_factor);
@@ -208,6 +343,10 @@ impl QuadInstance {
             quad.corner_radii.bottom_left * scale,
         );
         let corner_radii = clamp_corner_radii(scaled_corners, w, h);
+        let phys_xform = transform.to_physical(scale);
+        if !phys_xform.iter().all(|v| v.is_finite()) {
+            return None;
+        }
 
         Some(Self {
             bounds: [x, y, w, h],
@@ -215,6 +354,8 @@ impl QuadInstance {
             border_color,
             border_widths,
             corner_radii,
+            xform_abcd: [phys_xform[0], phys_xform[1], phys_xform[2], phys_xform[3]],
+            xform_t: [phys_xform[4], phys_xform[5], 0.0, 0.0],
         })
     }
 
@@ -226,9 +367,9 @@ impl QuadInstance {
     }
 }
 
-/// GPU instance payload for `SceneNode::Shadow` in physical pixel coordinates.
+/// GPU instance payload for `SceneNode::Shadow` / `SceneNode::RoundedShadow` in physical pixel coordinates.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "desktop", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct ShadowInstance {
     /// Expanded outer quad `[x, y, width, height]` in physical pixels
@@ -237,15 +378,66 @@ pub struct ShadowInstance {
     pub shadow_rect: [f32; 4],
     /// `[r, g, b, a]`
     pub color: [f32; 4],
-    /// `[blur_px, spread_px, corner_radius_px, 0.0]`
+    /// `[blur_px, spread_px, max_corner_radius_px, 0.0]`
     pub params: [f32; 4],
+    /// `[top_left, top_right, bottom_right, bottom_left]` clamped corner radii in physical pixels
+    pub corner_radii: [f32; 4],
+    /// 2D affine linear matrix `[a, b, c, d]`
+    pub xform_abcd: [f32; 4],
+    /// 2D affine translation `[tx, ty, 0.0, 0.0]` in physical pixels
+    pub xform_t: [f32; 4],
+}
+
+impl Default for ShadowInstance {
+    fn default() -> Self {
+        Self {
+            bounds: [0.0; 4],
+            shadow_rect: [0.0; 4],
+            color: [0.0; 4],
+            params: [0.0; 4],
+            corner_radii: [0.0; 4],
+            xform_abcd: [1.0, 0.0, 0.0, 1.0],
+            xform_t: [0.0; 4],
+        }
+    }
 }
 
 impl ShadowInstance {
-    /// Convert a logical `SceneNode::Shadow` into a physical-pixel `ShadowInstance`.
-    /// Safely handles `blur == 0.0`, negative `spread`, and non-finite inputs without panicking.
+    /// Convert a logical `SceneNode::Shadow` into a physical-pixel `ShadowInstance`
+    /// using the default 4px logical widget corner radius.
     pub fn from_shadow(shadow: &Shadow, scale_factor: f32) -> Option<Self> {
+        Self::from_rounded_shadow_transformed(
+            shadow,
+            Corners::all(4.0),
+            Transform2D::identity(),
+            scale_factor,
+        )
+    }
+
+    /// Convert a logical `RoundedShadow` with explicit per-corner radii into a `ShadowInstance`.
+    pub fn from_rounded_shadow(
+        shadow: &Shadow,
+        corner_radii: Corners,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        Self::from_rounded_shadow_transformed(
+            shadow,
+            corner_radii,
+            Transform2D::identity(),
+            scale_factor,
+        )
+    }
+
+    /// Convert a logical shadow with per-corner radii and an active 2D transform into a `ShadowInstance`.
+    /// Safely handles `blur == 0.0`, negative `spread`, and non-finite inputs without panicking.
+    pub fn from_rounded_shadow_transformed(
+        shadow: &Shadow,
+        corner_radii: Corners,
+        transform: Transform2D,
+        scale_factor: f32,
+    ) -> Option<Self> {
         if !shadow.bounds.is_finite_positive()
+            || !transform.is_finite()
             || !shadow.offset.x.is_finite()
             || !shadow.offset.y.is_finite()
             || shadow.offset.x.abs() > MAX_RECT_COORD
@@ -292,14 +484,26 @@ impl ShadowInstance {
         let outer_y = core_y - pad;
         let outer_w = core_w + 2.0 * pad;
         let outer_h = core_h + 2.0 * pad;
-        let corner_radius = (4.0 * scale).min(core_w.min(core_h) * 0.5);
+        let scaled_radii = Corners::new(
+            corner_radii.top_left * scale,
+            corner_radii.top_right * scale,
+            corner_radii.bottom_right * scale,
+            corner_radii.bottom_left * scale,
+        );
+        let clamped_radii = clamp_corner_radii(scaled_radii, core_w, core_h);
+        let max_corner = clamped_radii
+            .iter()
+            .copied()
+            .fold(0.0_f32, f32::max);
+        let phys_xform = transform.to_physical(scale);
         if !outer_x.is_finite()
             || !outer_y.is_finite()
             || !outer_w.is_finite()
             || !outer_h.is_finite()
             || outer_w <= 0.0
             || outer_h <= 0.0
-            || !corner_radius.is_finite()
+            || !max_corner.is_finite()
+            || !phys_xform.iter().all(|v| v.is_finite())
         {
             return None;
         }
@@ -308,14 +512,17 @@ impl ShadowInstance {
             bounds: [outer_x, outer_y, outer_w, outer_h],
             shadow_rect: [core_x, core_y, core_w, core_h],
             color: [shadow.color.r, shadow.color.g, shadow.color.b, shadow.color.a],
-            params: [blur, spread, corner_radius, 0.0],
+            params: [blur, spread, max_corner, 0.0],
+            corner_radii: clamped_radii,
+            xform_abcd: [phys_xform[0], phys_xform[1], phys_xform[2], phys_xform[3]],
+            xform_t: [phys_xform[4], phys_xform[5], 0.0, 0.0],
         })
     }
 }
 
 /// GPU instance payload for a single rasterized glyph quad in physical pixels.
 #[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(feature = "desktop", derive(bytemuck::Pod, bytemuck::Zeroable))]
 pub struct GlyphInstance {
     /// `[x, y, width, height]` in physical pixels
@@ -324,8 +531,243 @@ pub struct GlyphInstance {
     pub uv_rect: [f32; 4],
     /// `[r, g, b, a]`
     pub color: [f32; 4],
-    /// `[is_color (1.0 or 0.0), 0.0, 0.0, 0.0]`
+    /// `[glyph_kind (0=alpha, 1=color, 2=subpixel), linear_light (1.0/0.0), 0.0, 0.0]`
     pub mode: [f32; 4],
+    /// 2D affine linear matrix `[a, b, c, d]`
+    pub xform_abcd: [f32; 4],
+    /// 2D affine translation `[tx, ty, 0.0, 0.0]` in physical pixels
+    pub xform_t: [f32; 4],
+}
+
+impl Default for GlyphInstance {
+    fn default() -> Self {
+        Self {
+            pos_size: [0.0; 4],
+            uv_rect: [0.0; 4],
+            color: [0.0; 4],
+            mode: [0.0; 4],
+            xform_abcd: [1.0, 0.0, 0.0, 1.0],
+            xform_t: [0.0; 4],
+        }
+    }
+}
+
+/// GPU instance payload for `SceneNode::Image` (RGBA8 texture quad with tint, opacity, corner radii, and 2D transform).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "desktop", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct ImageInstance {
+    /// `[x, y, width, height]` in physical pixels
+    pub bounds: [f32; 4],
+    /// `[u0, v0, u1, v1]` normalized texture/atlas UVs
+    pub uv_rect: [f32; 4],
+    /// `[r, g, b, a]` tint color (white when untinted)
+    pub tint: [f32; 4],
+    /// `[top_left, top_right, bottom_right, bottom_left]` clamped corner radii in physical pixels
+    pub corner_radii: [f32; 4],
+    /// `[use_tint (1.0/0.0), premultiplied (1.0/0.0), opacity, 0.0]`
+    pub flags: [f32; 4],
+    /// 2D affine linear matrix `[a, b, c, d]`
+    pub xform_abcd: [f32; 4],
+    /// 2D affine translation `[tx, ty, 0.0, 0.0]` in physical pixels
+    pub xform_t: [f32; 4],
+}
+
+impl Default for ImageInstance {
+    fn default() -> Self {
+        Self {
+            bounds: [0.0; 4],
+            uv_rect: [0.0, 0.0, 1.0, 1.0],
+            tint: [1.0, 1.0, 1.0, 1.0],
+            corner_radii: [0.0; 4],
+            flags: [0.0, 0.0, 1.0, 0.0],
+            xform_abcd: [1.0, 0.0, 0.0, 1.0],
+            xform_t: [0.0; 4],
+        }
+    }
+}
+
+impl ImageInstance {
+    pub fn from_image_quad(
+        quad: &ImageQuad,
+        atlas_uv: [f32; 4],
+        transform: Transform2D,
+        scale_factor: f32,
+    ) -> Option<Self> {
+        if !quad.is_finite_valid() || !transform.is_finite() {
+            return None;
+        }
+        let scale = sanitize_scale_factor(scale_factor);
+        let x = quad.bounds.min_x() * scale;
+        let y = quad.bounds.min_y() * scale;
+        let w = quad.bounds.width() * scale;
+        let h = quad.bounds.height() * scale;
+        let phys_xform = transform.to_physical(scale);
+        if !x.is_finite()
+            || !y.is_finite()
+            || !w.is_finite()
+            || !h.is_finite()
+            || w <= 0.0
+            || h <= 0.0
+            || !phys_xform.iter().all(|v| v.is_finite())
+        {
+            return None;
+        }
+
+        // Compose sub-crop `quad.uv_rect` inside `atlas_uv`.
+        let au0 = atlas_uv[0];
+        let av0 = atlas_uv[1];
+        let au_span = atlas_uv[2] - atlas_uv[0];
+        let av_span = atlas_uv[3] - atlas_uv[1];
+        let uv_rect = [
+            au0 + au_span * quad.uv_rect[0],
+            av0 + av_span * quad.uv_rect[1],
+            au0 + au_span * quad.uv_rect[2],
+            av0 + av_span * quad.uv_rect[3],
+        ];
+        if !uv_rect.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+
+        let (use_tint, tint) = match quad.tint {
+            Some(c) => (1.0, [c.r, c.g, c.b, c.a]),
+            None => (0.0, [1.0, 1.0, 1.0, 1.0]),
+        };
+        let scaled_radii = Corners::new(
+            quad.corner_radii.top_left * scale,
+            quad.corner_radii.top_right * scale,
+            quad.corner_radii.bottom_right * scale,
+            quad.corner_radii.bottom_left * scale,
+        );
+        let corner_radii = clamp_corner_radii(scaled_radii, w, h);
+
+        Some(Self {
+            bounds: [x, y, w, h],
+            uv_rect,
+            tint,
+            corner_radii,
+            flags: [
+                use_tint,
+                if quad.image.premultiplied { 1.0 } else { 0.0 },
+                quad.opacity.clamp(0.0, 1.0),
+                0.0,
+            ],
+            xform_abcd: [phys_xform[0], phys_xform[1], phys_xform[2], phys_xform[3]],
+            xform_t: [phys_xform[4], phys_xform[5], 0.0, 0.0],
+        })
+    }
+}
+
+/// GPU instance payload for a single segment of a `SceneNode::Path` (solid, dashed, dotted, or wavy).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[cfg_attr(feature = "desktop", derive(bytemuck::Pod, bytemuck::Zeroable))]
+pub struct PathSegmentInstance {
+    /// `[x0, y0, x1, y1]` endpoints in physical pixels (already 2D-transformed)
+    pub p0_p1: [f32; 4],
+    /// `[r, g, b, a]` stroke color
+    pub color: [f32; 4],
+    /// `[half_width_px, dist_offset_px, param_a_px, param_b_px]`
+    pub style_params: [f32; 4],
+    /// `[mode (0=solid, 1=dashed, 2=dotted, 3=wavy), phase_px, cap (0=round, 1=butt, 2=square), 0.0]`
+    pub mode: [f32; 4],
+}
+
+impl PathSegmentInstance {
+    /// Expand a logical `VectorPath` into physical-pixel GPU `PathSegmentInstance` items
+    /// with continuous cumulative arc-length tracking across consecutive segments.
+    pub fn emit_from_vector_path(
+        path: &VectorPath,
+        transform: Transform2D,
+        scale_factor: f32,
+        out: &mut Vec<Self>,
+    ) -> usize {
+        if !path.is_finite_valid() || !transform.is_finite() {
+            return 0;
+        }
+        let scale = sanitize_scale_factor(scale_factor);
+        let eff_scale = scale * transform.average_scale();
+        if !eff_scale.is_finite() || eff_scale <= 0.0 {
+            return 0;
+        }
+        let half_w = (path.stroke_width * eff_scale * 0.5).max(0.5);
+        let cap_code = match path.cap {
+            LineCap::Round => 0.0,
+            LineCap::Butt => 1.0,
+            LineCap::Square => 2.0,
+        };
+        let (mode_code, param_a, param_b, phase) = match path.style {
+            StrokeStyle::Solid => (0.0, 0.0, 0.0, 0.0),
+            StrokeStyle::Dashed {
+                dash_len,
+                gap_len,
+                phase,
+            } => (
+                1.0,
+                (dash_len * eff_scale).max(1.0),
+                (gap_len * eff_scale).max(0.0),
+                phase * eff_scale,
+            ),
+            StrokeStyle::Dotted {
+                dot_radius,
+                gap_len,
+                phase,
+            } => (
+                2.0,
+                (dot_radius * eff_scale).max(0.5),
+                (gap_len * eff_scale).max(0.5),
+                phase * eff_scale,
+            ),
+            StrokeStyle::Wavy {
+                amplitude,
+                wavelength,
+                phase,
+            } => (
+                3.0,
+                (amplitude * eff_scale).max(0.25),
+                (wavelength * eff_scale).max(1.0),
+                phase * eff_scale,
+            ),
+        };
+        let color = [path.color.r, path.color.g, path.color.b, path.color.a];
+        let to_phys = |p: Point| -> Option<(f32, f32)> {
+            let tp = transform.apply_point(p);
+            let px = tp.x * scale;
+            let py = tp.y * scale;
+            if px.is_finite() && py.is_finite() {
+                Some((px, py))
+            } else {
+                None
+            }
+        };
+
+        let start_len = out.len();
+        let mut dist_offset = 0.0_f32;
+        let seg_count = if path.closed {
+            path.points.len()
+        } else {
+            path.points.len().saturating_sub(1)
+        };
+        for i in 0..seg_count {
+            let p0_log = path.points[i];
+            let p1_log = path.points[(i + 1) % path.points.len()];
+            let (Some((x0, y0)), Some((x1, y1))) = (to_phys(p0_log), to_phys(p1_log)) else {
+                continue;
+            };
+            let seg_len = ((x1 - x0).hypot(y1 - y0)).max(0.0);
+            if !seg_len.is_finite() || seg_len < 1e-4 {
+                continue;
+            }
+            out.push(Self {
+                p0_p1: [x0, y0, x1, y1],
+                color,
+                style_params: [half_w, dist_offset, param_a, param_b],
+                mode: [mode_code, phase, cap_code, 0.0],
+            });
+            dist_offset += seg_len;
+        }
+        out.len() - start_len
+    }
 }
 
 /// Cache key identifying a rasterized glyph in the atlas.
@@ -374,6 +816,17 @@ pub enum AtlasInsertResult {
     Hit(GlyphAtlasRect),
     Allocated(GlyphAtlasRect),
     AllocatedAfterReset(GlyphAtlasRect),
+    TooLarge,
+}
+
+/// Non-destructive result of attempting to allocate in `GlyphAtlasAllocator` WITHOUT
+/// clearing the atlas mid-frame. Callers receiving [`AtlasTryInsertResult::Full`] MUST flush
+/// pending GPU draw commands referencing the current atlas before calling [`GlyphAtlasAllocator::reset`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AtlasTryInsertResult {
+    Hit(GlyphAtlasRect),
+    Allocated(GlyphAtlasRect),
+    Full,
     TooLarge,
 }
 
@@ -454,7 +907,10 @@ impl GlyphAtlasAllocator {
         }
     }
 
-    pub fn insert(
+    /// Attempt to fetch or allocate a glyph WITHOUT resetting the atlas when full.
+    /// Allows the GPU renderer to flush all already-queued draw calls before resetting the
+    /// atlas texture so mid-frame overflows never corrupt earlier glyphs in the same frame.
+    pub fn try_insert_without_reset(
         &mut self,
         key: GlyphCacheKey,
         glyph_width: u32,
@@ -462,14 +918,14 @@ impl GlyphAtlasAllocator {
         left: i32,
         top: i32,
         is_color: bool,
-    ) -> AtlasInsertResult {
+    ) -> AtlasTryInsertResult {
         if let Some(existing) = self.get(&key) {
-            return AtlasInsertResult::Hit(existing);
+            return AtlasTryInsertResult::Hit(existing);
         }
-        self.miss_count = self.miss_count.saturating_add(1);
 
         // Zero-area glyphs (e.g. spaces) occupy no atlas texels.
         if glyph_width == 0 || glyph_height == 0 {
+            self.miss_count = self.miss_count.saturating_add(1);
             let rect = GlyphAtlasRect {
                 x: 0,
                 y: 0,
@@ -481,28 +937,54 @@ impl GlyphAtlasAllocator {
                 last_used_frame: self.frame_counter,
             };
             self.entries.insert(key, rect);
-            return AtlasInsertResult::Allocated(rect);
+            return AtlasTryInsertResult::Allocated(rect);
         }
 
         // Leave 1px padding around every glyph to avoid filtering bleed.
         let fits_width = matches!(glyph_width.checked_add(2), Some(w) if w <= self.width);
         let fits_height = matches!(glyph_height.checked_add(2), Some(h) if h <= self.height);
         if !fits_width || !fits_height {
-            return AtlasInsertResult::TooLarge;
+            return AtlasTryInsertResult::TooLarge;
         }
 
         if let Some(rect) = self.try_allocate(glyph_width, glyph_height, left, top, is_color) {
+            self.miss_count = self.miss_count.saturating_add(1);
             self.entries.insert(key, rect);
-            return AtlasInsertResult::Allocated(rect);
-        }
-
-        // Atlas is full: clear stale entries and start from the top shelf.
-        self.reset();
-        if let Some(rect) = self.try_allocate(glyph_width, glyph_height, left, top, is_color) {
-            self.entries.insert(key, rect);
-            AtlasInsertResult::AllocatedAfterReset(rect)
+            AtlasTryInsertResult::Allocated(rect)
         } else {
-            AtlasInsertResult::TooLarge
+            AtlasTryInsertResult::Full
+        }
+    }
+
+    pub fn insert(
+        &mut self,
+        key: GlyphCacheKey,
+        glyph_width: u32,
+        glyph_height: u32,
+        left: i32,
+        top: i32,
+        is_color: bool,
+    ) -> AtlasInsertResult {
+        match self.try_insert_without_reset(key, glyph_width, glyph_height, left, top, is_color) {
+            AtlasTryInsertResult::Hit(r) => AtlasInsertResult::Hit(r),
+            AtlasTryInsertResult::Allocated(r) => AtlasInsertResult::Allocated(r),
+            AtlasTryInsertResult::TooLarge => {
+                self.miss_count = self.miss_count.saturating_add(1);
+                AtlasInsertResult::TooLarge
+            }
+            AtlasTryInsertResult::Full => {
+                // Atlas is full: clear stale entries and start from the top shelf.
+                self.reset();
+                self.miss_count = self.miss_count.saturating_add(1);
+                if let Some(rect) =
+                    self.try_allocate(glyph_width, glyph_height, left, top, is_color)
+                {
+                    self.entries.insert(key, rect);
+                    AtlasInsertResult::AllocatedAfterReset(rect)
+                } else {
+                    AtlasInsertResult::TooLarge
+                }
+            }
         }
     }
 
@@ -555,6 +1037,8 @@ pub enum DrawCommand {
     DrawQuads(Vec<QuadInstance>),
     DrawShadows(Vec<ShadowInstance>),
     DrawGlyphs(Vec<GlyphInstance>),
+    DrawImages(Vec<ImageInstance>),
+    DrawPaths(Vec<PathSegmentInstance>),
 }
 
 /// Telemetry counters for a single rendered frame.
@@ -563,13 +1047,17 @@ pub struct RenderFrameStats {
     pub quad_count: usize,
     pub shadow_count: usize,
     pub glyph_count: usize,
+    pub image_count: usize,
+    pub path_segment_count: usize,
     pub draw_calls: usize,
+    pub render_passes: usize,
     pub scissor_changes: usize,
     pub atlas_resets: u64,
     pub skipped_clipped: usize,
 }
 
-/// Pure-Rust scene batcher preserving z-order across `Quad`, `Shadow`, `PushClip`, and `PopClip`.
+/// Pure-Rust scene batcher preserving z-order across `Quad`, `Shadow`, `RoundedShadow`,
+/// `Image`, `Path`, `PushClip`/`PopClip`, and `PushTransform`/`PopTransform`.
 #[derive(Debug, Default)]
 pub struct SceneBatchBuilder {
     pub commands: Vec<DrawCommand>,
@@ -591,17 +1079,23 @@ impl SceneBatchBuilder {
     ) -> Self {
         let mut builder = Self::new();
         let mut clips = ClipStack::new(logical_viewport);
+        let mut transforms = TransformStack::new();
+        let mut path_scratch = Vec::new();
         for node in scene.nodes() {
             match node {
                 SceneNode::PushClip(rect) => clips.push(*rect),
                 SceneNode::PopClip => clips.pop(),
+                SceneNode::PushTransform(xform) => transforms.push(*xform),
+                SceneNode::PopTransform => transforms.pop(),
                 SceneNode::Quad(quad) => {
                     let scissor = clips.scissor_rect(scale_factor, fb_width, fb_height);
                     if scissor.is_none() {
                         builder.stats.skipped_clipped += 1;
                         continue;
                     }
-                    if let Some(inst) = QuadInstance::from_quad(quad, scale_factor) {
+                    if let Some(inst) =
+                        QuadInstance::from_quad_transformed(quad, transforms.current(), scale_factor)
+                    {
                         if inst.is_visible() {
                             builder.push_quad(inst, scissor);
                         }
@@ -613,13 +1107,69 @@ impl SceneBatchBuilder {
                         builder.stats.skipped_clipped += 1;
                         continue;
                     }
-                    if let Some(inst) = ShadowInstance::from_shadow(shadow, scale_factor) {
+                    if let Some(inst) = ShadowInstance::from_rounded_shadow_transformed(
+                        shadow,
+                        Corners::all(4.0),
+                        transforms.current(),
+                        scale_factor,
+                    ) {
                         builder.push_shadow(inst, scissor);
+                    }
+                }
+                SceneNode::RoundedShadow(RoundedShadow {
+                    shadow,
+                    corner_radii,
+                }) => {
+                    let scissor = clips.scissor_rect(scale_factor, fb_width, fb_height);
+                    if scissor.is_none() {
+                        builder.stats.skipped_clipped += 1;
+                        continue;
+                    }
+                    if let Some(inst) = ShadowInstance::from_rounded_shadow_transformed(
+                        shadow,
+                        *corner_radii,
+                        transforms.current(),
+                        scale_factor,
+                    ) {
+                        builder.push_shadow(inst, scissor);
+                    }
+                }
+                SceneNode::Image(img) => {
+                    let scissor = clips.scissor_rect(scale_factor, fb_width, fb_height);
+                    if scissor.is_none() {
+                        builder.stats.skipped_clipped += 1;
+                        continue;
+                    }
+                    if let Some(inst) = ImageInstance::from_image_quad(
+                        img,
+                        [0.0, 0.0, 1.0, 1.0],
+                        transforms.current(),
+                        scale_factor,
+                    ) {
+                        builder.push_image(inst, scissor);
+                    }
+                }
+                SceneNode::Path(path) => {
+                    let scissor = clips.scissor_rect(scale_factor, fb_width, fb_height);
+                    if scissor.is_none() {
+                        builder.stats.skipped_clipped += 1;
+                        continue;
+                    }
+                    path_scratch.clear();
+                    PathSegmentInstance::emit_from_vector_path(
+                        path,
+                        transforms.current(),
+                        scale_factor,
+                        &mut path_scratch,
+                    );
+                    for seg in path_scratch.drain(..) {
+                        builder.push_path_segment(seg, scissor);
                     }
                 }
                 SceneNode::GlyphRun(_) => {}
             }
         }
+        builder.stats.render_passes = 1;
         builder
     }
 
@@ -664,13 +1214,35 @@ impl SceneBatchBuilder {
         }
     }
 
+    pub fn push_image(&mut self, inst: ImageInstance, scissor: Option<[u32; 4]>) {
+        self.ensure_scissor(scissor);
+        self.stats.image_count += 1;
+        if let Some(DrawCommand::DrawImages(ref mut vec)) = self.commands.last_mut() {
+            vec.push(inst);
+        } else {
+            self.commands.push(DrawCommand::DrawImages(vec![inst]));
+            self.stats.draw_calls += 1;
+        }
+    }
+
+    pub fn push_path_segment(&mut self, inst: PathSegmentInstance, scissor: Option<[u32; 4]>) {
+        self.ensure_scissor(scissor);
+        self.stats.path_segment_count += 1;
+        if let Some(DrawCommand::DrawPaths(ref mut vec)) = self.commands.last_mut() {
+            vec.push(inst);
+        } else {
+            self.commands.push(DrawCommand::DrawPaths(vec![inst]));
+            self.stats.draw_calls += 1;
+        }
+    }
+
     /// Force a break in the current glyph batch (used when the atlas resets mid-frame).
     pub fn split_glyph_batch(&mut self) {
         self.active_scissor = None;
     }
 }
 
-/// WGSL shader for instanced SDF rounded-corner quads with asymmetric borders.
+/// WGSL shader for instanced SDF rounded-corner quads with asymmetric borders and 2D transforms.
 pub const QUAD_WGSL: &str = r#"
 struct Uniforms {
     viewport: vec4<f32>,
@@ -685,6 +1257,8 @@ struct QuadIn {
     @location(2) border_color: vec4<f32>,
     @location(3) border_widths: vec4<f32>,
     @location(4) corner_radii: vec4<f32>,
+    @location(5) xform_abcd: vec4<f32>,
+    @location(6) xform_t: vec4<f32>,
 };
 
 struct QuadOut {
@@ -708,7 +1282,11 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: QuadIn) -> QuadOut {
         vec2<f32>(0.0, 1.0)
     );
     let unit = corners[v_idx];
-    let px = inst.bounds.xy + unit * inst.bounds.zw;
+    let local_px = inst.bounds.xy + unit * inst.bounds.zw;
+    let px = vec2<f32>(
+        inst.xform_abcd.x * local_px.x + inst.xform_abcd.z * local_px.y + inst.xform_t.x,
+        inst.xform_abcd.y * local_px.x + inst.xform_abcd.w * local_px.y + inst.xform_t.y
+    );
     let ndc_x = (px.x / max(u_globals.viewport.x, 1.0)) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / max(u_globals.viewport.y, 1.0)) * 2.0;
 
@@ -778,7 +1356,7 @@ fn fs_main(in: QuadOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// WGSL shader for soft drop shadows (`SceneNode::Shadow`).
+/// WGSL shader for soft drop shadows with per-corner radii and 2D transforms.
 pub const SHADOW_WGSL: &str = r#"
 struct Uniforms {
     viewport: vec4<f32>,
@@ -792,6 +1370,9 @@ struct ShadowIn {
     @location(1) shadow_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) params: vec4<f32>,
+    @location(4) corner_radii: vec4<f32>,
+    @location(5) xform_abcd: vec4<f32>,
+    @location(6) xform_t: vec4<f32>,
 };
 
 struct ShadowOut {
@@ -800,6 +1381,7 @@ struct ShadowOut {
     @location(1) shadow_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) params: vec4<f32>,
+    @location(4) corner_radii: vec4<f32>,
 };
 
 @vertex
@@ -813,16 +1395,21 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: ShadowIn) -> ShadowOut {
         vec2<f32>(0.0, 1.0)
     );
     let unit = corners[v_idx];
-    let px = inst.bounds.xy + unit * inst.bounds.zw;
+    let local_px = inst.bounds.xy + unit * inst.bounds.zw;
+    let px = vec2<f32>(
+        inst.xform_abcd.x * local_px.x + inst.xform_abcd.z * local_px.y + inst.xform_t.x,
+        inst.xform_abcd.y * local_px.x + inst.xform_abcd.w * local_px.y + inst.xform_t.y
+    );
     let ndc_x = (px.x / max(u_globals.viewport.x, 1.0)) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / max(u_globals.viewport.y, 1.0)) * 2.0;
 
     var out: ShadowOut;
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
-    out.frag_px = px;
+    out.frag_px = local_px;
     out.shadow_rect = inst.shadow_rect;
     out.color = inst.color;
     out.params = inst.params;
+    out.corner_radii = inst.corner_radii;
     return out;
 }
 
@@ -835,7 +1422,14 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 fn fs_main(in: ShadowOut) -> @location(0) vec4<f32> {
     let center = in.shadow_rect.xy + 0.5 * in.shadow_rect.zw;
     let half_ext = 0.5 * in.shadow_rect.zw;
-    let d = sd_rounded_box(in.frag_px - center, half_ext, in.params.z);
+    let p = in.frag_px - center;
+    var r = in.corner_radii.x;
+    if (p.x >= 0.0) {
+        r = select(in.corner_radii.y, in.corner_radii.z, p.y >= 0.0);
+    } else {
+        r = select(in.corner_radii.x, in.corner_radii.w, p.y >= 0.0);
+    }
+    let d = sd_rounded_box(p, half_ext, r);
     let blur = in.params.x;
 
     var coverage: f32 = 0.0;
@@ -854,7 +1448,8 @@ fn fs_main(in: ShadowOut) -> @location(0) vec4<f32> {
 }
 "#;
 
-/// WGSL shader for glyph atlas quads (alpha-masked text and full-color emoji).
+/// WGSL shader for glyph atlas quads supporting linear-light alpha blending, sRGB fallback,
+/// full-color emoji, subpixel luminance fallback, and 2D transforms.
 pub const GLYPH_WGSL: &str = r#"
 struct Uniforms {
     viewport: vec4<f32>,
@@ -874,6 +1469,8 @@ struct GlyphIn {
     @location(1) uv_rect: vec4<f32>,
     @location(2) color: vec4<f32>,
     @location(3) mode: vec4<f32>,
+    @location(4) xform_abcd: vec4<f32>,
+    @location(5) xform_t: vec4<f32>,
 };
 
 struct GlyphOut {
@@ -894,7 +1491,11 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: GlyphIn) -> GlyphOut {
         vec2<f32>(0.0, 1.0)
     );
     let unit = corners[v_idx];
-    let px = inst.pos_size.xy + unit * inst.pos_size.zw;
+    let local_px = inst.pos_size.xy + unit * inst.pos_size.zw;
+    let px = vec2<f32>(
+        inst.xform_abcd.x * local_px.x + inst.xform_abcd.z * local_px.y + inst.xform_t.x,
+        inst.xform_abcd.y * local_px.x + inst.xform_abcd.w * local_px.y + inst.xform_t.y
+    );
     let ndc_x = (px.x / max(u_globals.viewport.x, 1.0)) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / max(u_globals.viewport.y, 1.0)) * 2.0;
 
@@ -906,16 +1507,414 @@ fn vs_main(@builtin(vertex_index) v_idx: u32, inst: GlyphIn) -> GlyphOut {
     return out;
 }
 
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn adjust_linear_cov(cov: f32, fg_rgb: vec3<f32>) -> f32 {
+    let c = clamp(cov, 0.0, 1.0);
+    let lum = dot(
+        vec3<f32>(
+            srgb_to_linear_ch(fg_rgb.r),
+            srgb_to_linear_ch(fg_rgb.g),
+            srgb_to_linear_ch(fg_rgb.b)
+        ),
+        vec3<f32>(0.2126, 0.7152, 0.0722)
+    );
+    let dark_on_light = 1.0 - pow(max(1.0 - c, 0.0), 1.0 / 2.2);
+    let light_on_dark = pow(c, 1.0 / 2.2);
+    return clamp(mix(dark_on_light, light_on_dark, lum), 0.0, 1.0);
+}
+
 @fragment
 fn fs_main(in: GlyphOut) -> @location(0) vec4<f32> {
     let texel = textureSample(t_atlas, s_atlas, in.uv);
-    if (in.mode.x > 0.5) {
+    if (in.mode.x > 1.5) {
+        // Subpixel mask luminance fallback when hardware dual-source blending is unavailable.
+        let raw_cov = dot(texel.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let cov = select(raw_cov, adjust_linear_cov(raw_cov, in.color.rgb), in.mode.y > 0.5);
+        let a = cov * in.color.a;
+        return vec4<f32>(in.color.rgb * a, a);
+    } else if (in.mode.x > 0.5) {
         let a = texel.a * in.color.a;
         return vec4<f32>(texel.rgb * a, a);
     } else {
-        let a = texel.a * in.color.a;
+        let cov = select(texel.a, adjust_linear_cov(texel.a, in.color.rgb), in.mode.y > 0.5);
+        let a = cov * in.color.a;
         return vec4<f32>(in.color.rgb * a, a);
     }
+}
+"#;
+
+/// WGSL dual-source blending shader for hardware per-channel LCD RGB/BGR subpixel glyph AA.
+pub const GLYPH_SUBPIXEL_WGSL: &str = r#"
+enable dual_source_blending;
+
+struct Uniforms {
+    viewport: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_globals: Uniforms;
+
+@group(1) @binding(0)
+var t_atlas: texture_2d<f32>;
+
+@group(1) @binding(1)
+var s_atlas: sampler;
+
+struct GlyphIn {
+    @location(0) pos_size: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) color: vec4<f32>,
+    @location(3) mode: vec4<f32>,
+    @location(4) xform_abcd: vec4<f32>,
+    @location(5) xform_t: vec4<f32>,
+};
+
+struct GlyphOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) mode: vec4<f32>,
+};
+
+struct DualOut {
+    @location(0) @blend_src(0) color: vec4<f32>,
+    @location(0) @blend_src(1) mask: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) v_idx: u32, inst: GlyphIn) -> GlyphOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0)
+    );
+    let unit = corners[v_idx];
+    let local_px = inst.pos_size.xy + unit * inst.pos_size.zw;
+    let px = vec2<f32>(
+        inst.xform_abcd.x * local_px.x + inst.xform_abcd.z * local_px.y + inst.xform_t.x,
+        inst.xform_abcd.y * local_px.x + inst.xform_abcd.w * local_px.y + inst.xform_t.y
+    );
+    let ndc_x = (px.x / max(u_globals.viewport.x, 1.0)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (px.y / max(u_globals.viewport.y, 1.0)) * 2.0;
+
+    var out: GlyphOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, unit);
+    out.color = inst.color;
+    out.mode = inst.mode;
+    return out;
+}
+
+fn srgb_to_linear_ch(c: f32) -> f32 {
+    if (c <= 0.04045) {
+        return c / 12.92;
+    }
+    return pow((c + 0.055) / 1.055, 2.4);
+}
+
+fn adjust_linear_ch(cov: f32, lum: f32) -> f32 {
+    let c = clamp(cov, 0.0, 1.0);
+    let dark_on_light = 1.0 - pow(max(1.0 - c, 0.0), 1.0 / 2.2);
+    let light_on_dark = pow(c, 1.0 / 2.2);
+    return clamp(mix(dark_on_light, light_on_dark, lum), 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(in: GlyphOut) -> DualOut {
+    let texel = textureSample(t_atlas, s_atlas, in.uv);
+    var out: DualOut;
+    if (in.mode.x > 1.5) {
+        let lum = dot(
+            vec3<f32>(
+                srgb_to_linear_ch(in.color.r),
+                srgb_to_linear_ch(in.color.g),
+                srgb_to_linear_ch(in.color.b)
+            ),
+            vec3<f32>(0.2126, 0.7152, 0.0722)
+        );
+        let cov_rgb = vec3<f32>(
+            adjust_linear_ch(texel.r, lum),
+            adjust_linear_ch(texel.g, lum),
+            adjust_linear_ch(texel.b, lum)
+        ) * in.color.a;
+        let cov_a = max(max(cov_rgb.r, cov_rgb.g), cov_rgb.b);
+        out.color = vec4<f32>(in.color.rgb * cov_rgb, cov_a);
+        out.mask = vec4<f32>(cov_rgb, cov_a);
+    } else if (in.mode.x > 0.5) {
+        let a = texel.a * in.color.a;
+        out.color = vec4<f32>(texel.rgb * a, a);
+        out.mask = vec4<f32>(a, a, a, a);
+    } else {
+        let lum = dot(
+            vec3<f32>(
+                srgb_to_linear_ch(in.color.r),
+                srgb_to_linear_ch(in.color.g),
+                srgb_to_linear_ch(in.color.b)
+            ),
+            vec3<f32>(0.2126, 0.7152, 0.0722)
+        );
+        let cov = select(texel.a, adjust_linear_ch(texel.a, lum), in.mode.y > 0.5);
+        let a = cov * in.color.a;
+        out.color = vec4<f32>(in.color.rgb * a, a);
+        out.mask = vec4<f32>(a, a, a, a);
+    }
+    return out;
+}
+"#;
+
+/// WGSL shader for textured RGBA8 images (raster icons, rasterized SVGs, inline images)
+/// with color tinting, opacity, rounded-corner SDF clipping, and 2D transforms.
+pub const IMAGE_WGSL: &str = r#"
+struct Uniforms {
+    viewport: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_globals: Uniforms;
+
+@group(1) @binding(0)
+var t_image: texture_2d<f32>;
+
+@group(1) @binding(1)
+var s_image: sampler;
+
+struct ImageIn {
+    @location(0) bounds: vec4<f32>,
+    @location(1) uv_rect: vec4<f32>,
+    @location(2) tint: vec4<f32>,
+    @location(3) corner_radii: vec4<f32>,
+    @location(4) flags: vec4<f32>,
+    @location(5) xform_abcd: vec4<f32>,
+    @location(6) xform_t: vec4<f32>,
+};
+
+struct ImageOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) local_pos: vec2<f32>,
+    @location(2) size: vec2<f32>,
+    @location(3) tint: vec4<f32>,
+    @location(4) corner_radii: vec4<f32>,
+    @location(5) flags: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) v_idx: u32, inst: ImageIn) -> ImageOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, 0.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, 0.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0)
+    );
+    let unit = corners[v_idx];
+    let local_px = inst.bounds.xy + unit * inst.bounds.zw;
+    let px = vec2<f32>(
+        inst.xform_abcd.x * local_px.x + inst.xform_abcd.z * local_px.y + inst.xform_t.x,
+        inst.xform_abcd.y * local_px.x + inst.xform_abcd.w * local_px.y + inst.xform_t.y
+    );
+    let ndc_x = (px.x / max(u_globals.viewport.x, 1.0)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (px.y / max(u_globals.viewport.y, 1.0)) * 2.0;
+
+    var out: ImageOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.uv = mix(inst.uv_rect.xy, inst.uv_rect.zw, unit);
+    out.local_pos = unit * inst.bounds.zw;
+    out.size = inst.bounds.zw;
+    out.tint = inst.tint;
+    out.corner_radii = inst.corner_radii;
+    out.flags = inst.flags;
+    return out;
+}
+
+fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
+    let q = abs(p) - b + vec2<f32>(r, r);
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+@fragment
+fn fs_main(in: ImageOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(t_image, s_image, in.uv);
+    let half_size = 0.5 * in.size;
+    let p = in.local_pos - half_size;
+    var r = in.corner_radii.x;
+    if (p.x >= 0.0) {
+        r = select(in.corner_radii.y, in.corner_radii.z, p.y >= 0.0);
+    } else {
+        r = select(in.corner_radii.x, in.corner_radii.w, p.y >= 0.0);
+    }
+    let clip_alpha = 1.0 - smoothstep(-0.5, 0.5, sd_rounded_box(p, half_size, r));
+    if (clip_alpha <= 0.0) {
+        discard;
+    }
+
+    let opacity = in.flags.z * clip_alpha;
+    var pm_rgb = texel.rgb;
+    var alpha = texel.a;
+    if (in.flags.y < 0.5) {
+        // Straight alpha -> premultiply
+        pm_rgb = texel.rgb * texel.a;
+    }
+    if (in.flags.x > 0.5) {
+        // Apply tint color (works cleanly for both white monochrome icons and colored imagery)
+        pm_rgb = pm_rgb * in.tint.rgb * in.tint.a;
+        alpha = alpha * in.tint.a;
+    }
+    return vec4<f32>(pm_rgb * opacity, alpha * opacity);
+}
+"#;
+
+/// WGSL shader for GPU SDF vector path strokes: solid polylines, dashed/dotted borders,
+/// and exact anti-aliased sinusoidal wavy diagnostic squiggles.
+pub const PATH_WGSL: &str = r#"
+struct Uniforms {
+    viewport: vec4<f32>,
+};
+
+@group(0) @binding(0)
+var<uniform> u_globals: Uniforms;
+
+struct PathIn {
+    @location(0) p0_p1: vec4<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) style_params: vec4<f32>,
+    @location(3) mode: vec4<f32>,
+};
+
+struct PathOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) local_coord: vec2<f32>, // (along_segment_px, perp_px)
+    @location(1) seg_len: f32,
+    @location(2) color: vec4<f32>,
+    @location(3) style_params: vec4<f32>,
+    @location(4) mode: vec4<f32>,
+};
+
+@vertex
+fn vs_main(@builtin(vertex_index) v_idx: u32, inst: PathIn) -> PathOut {
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(0.0, -1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(0.0, 1.0),
+        vec2<f32>(1.0, -1.0),
+        vec2<f32>(1.0, 1.0),
+        vec2<f32>(0.0, 1.0)
+    );
+    let unit = corners[v_idx];
+    let p0 = inst.p0_p1.xy;
+    let p1 = inst.p0_p1.zw;
+    let delta = p1 - p0;
+    let seg_len = max(length(delta), 0.0001);
+    let tangent = delta / seg_len;
+    let normal = vec2<f32>(-tangent.y, tangent.x);
+
+    let half_w = inst.style_params.x;
+    let extra_perp = select(0.0, inst.style_params.z, inst.mode.x > 2.5)
+        + select(0.0, inst.style_params.z, inst.mode.x > 1.5 && inst.mode.x <= 2.5);
+    let pad_along = half_w + 2.0;
+    let pad_perp = half_w + extra_perp + 2.0;
+
+    let along = mix(-pad_along, seg_len + pad_along, unit.x);
+    let perp = unit.y * pad_perp;
+    let px = p0 + tangent * along + normal * perp;
+
+    let ndc_x = (px.x / max(u_globals.viewport.x, 1.0)) * 2.0 - 1.0;
+    let ndc_y = 1.0 - (px.y / max(u_globals.viewport.y, 1.0)) * 2.0;
+
+    var out: PathOut;
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.0, 1.0);
+    out.local_coord = vec2<f32>(along, perp);
+    out.seg_len = seg_len;
+    out.color = inst.color;
+    out.style_params = inst.style_params;
+    out.mode = inst.mode;
+    return out;
+}
+
+@fragment
+fn fs_main(in: PathOut) -> @location(0) vec4<f32> {
+    let along = in.local_coord.x;
+    let perp = in.local_coord.y;
+    let half_w = in.style_params.x;
+    let dist_offset = in.style_params.y;
+    let param_a = in.style_params.z;
+    let param_b = in.style_params.w;
+    let mode = in.mode.x;
+    let phase = in.mode.y;
+    let cap = in.mode.z;
+
+    var dist: f32 = 1000.0;
+
+    if (mode > 2.5) {
+        // Wavy diagnostic squiggle: analytical sinusoidal wave SDF with gradient normalization.
+        let amp = param_a;
+        let wave_len = max(param_b, 1.0);
+        let k = 6.28318530718 / wave_len;
+        let clamped_x = clamp(along, 0.0, in.seg_len);
+        let dx_end = along - clamped_x;
+        let theta = k * (clamped_x + dist_offset + phase);
+        let y_wave = amp * sin(theta);
+        let dy_dx = amp * k * cos(theta);
+        let curve_dist = abs(perp - y_wave) / sqrt(1.0 + dy_dx * dy_dx);
+        dist = length(vec2<f32>(dx_end, curve_dist)) - half_w;
+    } else if (mode > 1.5) {
+        // Dotted stroke: periodic circular dots spaced along cumulative arc length.
+        let dot_r = max(param_a, 0.5);
+        let period = max(dot_r * 2.0 + param_b, 1.0);
+        if (along < -dot_r || along > in.seg_len + dot_r) {
+            discard;
+        }
+        let s = along + dist_offset + phase;
+        let cell_pos = s - floor(s / period) * period;
+        let nearest_dot_s = clamp(s - cell_pos + dot_r, dist_offset, dist_offset + in.seg_len);
+        let d_along = s - nearest_dot_s;
+        dist = length(vec2<f32>(d_along, perp)) - dot_r;
+    } else if (mode > 0.5) {
+        // Dashed stroke: periodic dashes along cumulative arc length.
+        let dash_len = max(param_a, 1.0);
+        let period = max(dash_len + param_b, 1.0);
+        let end_clip = max(-along, along - in.seg_len);
+        let s = along + dist_offset + phase;
+        let m = s - floor(s / period) * period;
+        var dash_d: f32 = 0.0;
+        if (m > dash_len) {
+            dash_d = min(m - dash_len, period - m);
+        }
+        let d_along = max(end_clip, dash_d);
+        let d_perp = abs(perp) - half_w;
+        dist = max(d_along, d_perp);
+    } else {
+        // Solid capsule / butt / square stroke segment.
+        if (cap > 1.5) {
+            // Square cap
+            let d_along = max(-along - half_w, along - in.seg_len - half_w);
+            dist = max(d_along, abs(perp) - half_w);
+        } else if (cap > 0.5) {
+            // Butt cap
+            let d_along = max(-along, along - in.seg_len);
+            dist = max(d_along, abs(perp) - half_w);
+        } else {
+            // Round cap (seamless round joins between connected segments)
+            let clamped = clamp(along, 0.0, in.seg_len);
+            dist = length(vec2<f32>(along - clamped, perp)) - half_w;
+        }
+    }
+
+    let alpha = (1.0 - smoothstep(-0.5, 0.5, dist)) * in.color.a;
+    if (alpha <= 0.0) {
+        discard;
+    }
+    return vec4<f32>(in.color.rgb * alpha, alpha);
 }
 "#;
 
@@ -928,13 +1927,14 @@ mod desktop_impl {
     use super::*;
     use crate::render::codicons::{CODICON_FONT_BYTES, SETI_FONT_BYTES};
     use crate::render::font::{
-        default_monospace_font_family, default_ui_font_family, parse_css_font_features,
-        parse_font_family_list, FontLigatures, FontMetrics, SharedTextMeasurer, TextMeasureSpec,
-        TextMeasurer,
+        default_monospace_font_family, default_ui_font_family, line_may_have_rtl,
+        parse_css_font_features, parse_font_family_list, resolve_font_family_chain,
+        BidiLineLayout, FontLigatures, FontMetrics, GenericFontFamily, ResolvedFontFamily,
+        SharedTextMeasurer, TextDirection, TextMeasureSpec, TextMeasurer,
     };
     use cosmic_text::{
-        Attrs, Buffer, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping, Style,
-        SwashCache, SwashContent, Weight, Wrap,
+        Attrs, Buffer, CacheKeyFlags, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
+        Shaping, Style, SwashCache, SwashContent, Weight, Wrap,
     };
     use parking_lot::Mutex;
     use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
@@ -942,26 +1942,14 @@ mod desktop_impl {
     use unicode_segmentation::UnicodeSegmentation;
     use wgpu::util::DeviceExt;
 
-    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
-    enum ResolvedFamily {
-        Named(String),
-        Monospace,
-        SansSerif,
-        Serif,
-        Cursive,
-        Fantasy,
-    }
-
-    impl ResolvedFamily {
-        fn as_cosmic(&self) -> Family<'_> {
-            match self {
-                Self::Named(n) => Family::Name(n.as_str()),
-                Self::Monospace => Family::Monospace,
-                Self::SansSerif => Family::SansSerif,
-                Self::Serif => Family::Serif,
-                Self::Cursive => Family::Cursive,
-                Self::Fantasy => Family::Fantasy,
-            }
+    fn resolved_family_as_cosmic(family: &ResolvedFontFamily) -> Family<'_> {
+        match family {
+            ResolvedFontFamily::Named(n) => Family::Name(n.as_str()),
+            ResolvedFontFamily::Generic(GenericFontFamily::Monospace) => Family::Monospace,
+            ResolvedFontFamily::Generic(GenericFontFamily::SansSerif) => Family::SansSerif,
+            ResolvedFontFamily::Generic(GenericFontFamily::Serif) => Family::Serif,
+            ResolvedFontFamily::Generic(GenericFontFamily::Cursive) => Family::Cursive,
+            ResolvedFontFamily::Generic(GenericFontFamily::Fantasy) => Family::Fantasy,
         }
     }
 
@@ -981,43 +1969,19 @@ mod desktop_impl {
 
     fn resolve_family_spec(
         db: &cosmic_text::fontdb::Database,
-        cache: &mut HashMap<String, ResolvedFamily>,
+        cache: &mut HashMap<String, ResolvedFontFamily>,
         raw_spec: &str,
-    ) -> ResolvedFamily {
+    ) -> ResolvedFontFamily {
         if let Some(hit) = cache.get(raw_spec) {
             return hit.clone();
         }
-        let resolved = resolve_family_spec_uncached(db, raw_spec);
+        let resolved =
+            resolve_font_family_chain(raw_spec, |cand| find_installed_family(db, cand));
         if cache.len() >= 256 {
             cache.clear();
         }
         cache.insert(raw_spec.to_string(), resolved.clone());
         resolved
-    }
-
-    fn resolve_family_spec_uncached(
-        db: &cosmic_text::fontdb::Database,
-        raw_spec: &str,
-    ) -> ResolvedFamily {
-        let candidates = parse_font_family_list(raw_spec);
-        for candidate in candidates {
-            let lower = candidate.to_ascii_lowercase();
-            match lower.as_str() {
-                "monospace" => return ResolvedFamily::Monospace,
-                "sans-serif" | "system-ui" | "-apple-system" | "blinkmacsystemfont" => {
-                    return ResolvedFamily::SansSerif;
-                }
-                "serif" => return ResolvedFamily::Serif,
-                "cursive" => return ResolvedFamily::Cursive,
-                "fantasy" => return ResolvedFamily::Fantasy,
-                _ => {
-                    if let Some(exact) = find_installed_family(db, &candidate) {
-                        return ResolvedFamily::Named(exact);
-                    }
-                }
-            }
-        }
-        ResolvedFamily::Monospace
     }
 
     /// Construct a `cosmic_text::FontSystem` with bundled Codicon & Seti fonts loaded and
@@ -1070,7 +2034,7 @@ mod desktop_impl {
     fn shape_text_into_buffer(
         font_system: &mut FontSystem,
         buffer: &mut Buffer,
-        family_cache: &mut HashMap<String, ResolvedFamily>,
+        family_cache: &mut HashMap<String, ResolvedFontFamily>,
         text: &str,
         font_family: &str,
         font_size: f32,
@@ -1093,7 +2057,7 @@ mod desktop_impl {
         let style = if italic { Style::Italic } else { Style::Normal };
         let features = build_font_features(ligatures);
         let mut attrs = Attrs::new()
-            .family(resolved_family.as_cosmic())
+            .family(resolved_family_as_cosmic(&resolved_family))
             .weight(Weight(weight_num))
             .style(style)
             .font_features(features);
@@ -1204,6 +2168,7 @@ mod desktop_impl {
             &str,
             &str,
             u32,
+            u32,
             u16,
             u32,
             &FontLigatures,
@@ -1232,6 +2197,7 @@ mod desktop_impl {
         text: String,
         font_family: String,
         font_size_bits: u32,
+        line_height_bits: u32,
         font_weight: u16,
         letter_spacing_bits: u32,
         ligatures: FontLigatures,
@@ -1247,6 +2213,7 @@ mod desktop_impl {
             &str,
             &str,
             u32,
+            u32,
             u16,
             u32,
             &FontLigatures,
@@ -1258,6 +2225,7 @@ mod desktop_impl {
                 &self.text,
                 &self.font_family,
                 self.font_size_bits,
+                self.line_height_bits,
                 self.font_weight,
                 self.letter_spacing_bits,
                 &self.ligatures,
@@ -1292,6 +2260,7 @@ mod desktop_impl {
         text: &'a str,
         font_family: &'a str,
         font_size_bits: u32,
+        line_height_bits: u32,
         font_weight: u16,
         letter_spacing_bits: u32,
         ligatures: &'a FontLigatures,
@@ -1306,6 +2275,7 @@ mod desktop_impl {
                 text: self.text.to_string(),
                 font_family: self.font_family.to_string(),
                 font_size_bits: self.font_size_bits,
+                line_height_bits: self.line_height_bits,
                 font_weight: self.font_weight,
                 letter_spacing_bits: self.letter_spacing_bits,
                 ligatures: self.ligatures.clone(),
@@ -1323,6 +2293,7 @@ mod desktop_impl {
             &str,
             &str,
             u32,
+            u32,
             u16,
             u32,
             &FontLigatures,
@@ -1334,6 +2305,7 @@ mod desktop_impl {
                 self.text,
                 self.font_family,
                 self.font_size_bits,
+                self.line_height_bits,
                 self.font_weight,
                 self.letter_spacing_bits,
                 self.ligatures,
@@ -1488,7 +2460,6 @@ mod desktop_impl {
 
     #[derive(Debug, Clone)]
     struct CachedLayoutRun {
-        line_w: f32,
         line_y: f32,
         glyphs: Vec<CachedLayoutGlyph>,
     }
@@ -1521,12 +2492,14 @@ mod desktop_impl {
         pub baseline_y: f32,
     }
 
-    /// Wrapper around `cosmic_text::FontSystem`, `SwashCache`, and bounded shaped-run LRU cache.
+    /// Wrapper around `cosmic_text::FontSystem`, `SwashCache`, LCD subpixel `swash::scale::ScaleContext`,
+    /// and bounded shaped-run LRU cache.
     pub struct TextShaper {
         pub font_system: FontSystem,
         pub swash_cache: SwashCache,
+        subpixel_scale_ctx: swash::scale::ScaleContext,
         scratch_buffer: Buffer,
-        family_cache: HashMap<String, ResolvedFamily>,
+        family_cache: HashMap<String, ResolvedFontFamily>,
         shaped_run_cache: BoundedTextCache<Arc<CachedShapedRun>>,
         swash_raster_count: usize,
     }
@@ -1537,11 +2510,27 @@ mod desktop_impl {
         }
     }
 
+    fn split_chunk_at_char_boundary(s: &str, max_bytes: usize) -> (&str, &str) {
+        if s.len() <= max_bytes {
+            return (s, "");
+        }
+        let mut end = max_bytes;
+        while end > 0 && !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == 0 {
+            end = s.chars().next().map_or(0, char::len_utf8);
+        }
+        (&s[..end], &s[end..])
+    }
+
     impl TextShaper {
         /// Maximum cached shaped glyph runs kept in memory (preserves low RAM).
         pub const MAX_SHAPED_RUN_CACHE_ENTRIES: usize = 1024;
         /// Skip caching unusually long single runs to prevent RAM spikes on minified lines.
         const MAX_CACHED_RUN_BYTES: usize = 512;
+        /// Chunk byte size used when shaping very long lines without silent 16,384-char loss.
+        const LONG_LINE_CHUNK_BYTES: usize = 4096;
         /// Reset CPU-side `SwashCache` after this many GPU atlas uploads so CPU RAM stays bounded.
         const MAX_SWASH_RASTER_BEFORE_RESET: usize = 512;
 
@@ -1552,6 +2541,7 @@ mod desktop_impl {
             Self {
                 font_system,
                 swash_cache,
+                subpixel_scale_ctx: swash::scale::ScaleContext::new(),
                 scratch_buffer,
                 family_cache: HashMap::new(),
                 shaped_run_cache: BoundedTextCache::new(Self::MAX_SHAPED_RUN_CACHE_ENTRIES),
@@ -1586,14 +2576,26 @@ mod desktop_impl {
             }
         }
 
-        fn prepare_scratch_buffer_for_run(&mut self, run: &GlyphRun, capped_text: &str) {
+        fn effective_line_height(run: &GlyphRun) -> f32 {
+            match run.line_height {
+                Some(lh) if lh.is_finite() && lh > 0.0 => lh.max(1.0),
+                _ => (run.font_size * 1.5).round().max(1.0),
+            }
+        }
+
+        fn effective_tab_size(run: &GlyphRun) -> usize {
+            run.tab_size.unwrap_or(4).clamp(1, 64)
+        }
+
+        fn prepare_scratch_buffer_for_run(&mut self, run: &GlyphRun, text_slice: &str) {
             let font_size = run.font_size;
-            let line_height = (font_size * 1.5).round().max(1.0);
+            let line_height = Self::effective_line_height(run);
+            let tab_size = Self::effective_tab_size(run);
             shape_text_into_buffer(
                 &mut self.font_system,
                 &mut self.scratch_buffer,
                 &mut self.family_cache,
-                capped_text,
+                text_slice,
                 &run.font_family,
                 font_size,
                 line_height,
@@ -1602,35 +2604,38 @@ mod desktop_impl {
                 &run.font_ligatures,
                 run.bold,
                 run.italic,
-                4,
+                tab_size,
             );
         }
 
-        /// Return cached origin-independent shaped layout for `run`, shaping on cache miss.
-        fn get_or_shape_cached(&mut self, run: &GlyphRun, capped_text: &str) -> Arc<CachedShapedRun> {
+        /// Return cached origin-independent shaped layout for `text_slice`, shaping on cache miss.
+        fn get_or_shape_cached(&mut self, run: &GlyphRun, text_slice: &str) -> Arc<CachedShapedRun> {
             let safe_ls = if run.letter_spacing.is_finite() {
                 run.letter_spacing
             } else {
                 0.0
             };
+            let eff_lh = Self::effective_line_height(run);
+            let eff_tab = Self::effective_tab_size(run) as u16;
             let lookup = TextShapeKeyLookup {
-                text: capped_text,
+                text: text_slice,
                 font_family: &run.font_family,
                 font_size_bits: run.font_size.max(1.0).to_bits(),
+                line_height_bits: eff_lh.to_bits(),
                 font_weight: run.font_weight,
                 letter_spacing_bits: safe_ls.to_bits(),
                 ligatures: &run.font_ligatures,
                 bold: run.bold,
                 italic: run.italic,
-                tab_size: 4,
+                tab_size: eff_tab,
             };
-            if capped_text.len() <= Self::MAX_CACHED_RUN_BYTES {
+            if text_slice.len() <= Self::MAX_CACHED_RUN_BYTES {
                 if let Some(hit) = self.shaped_run_cache.get(&lookup) {
                     return Arc::clone(hit);
                 }
             }
 
-            self.prepare_scratch_buffer_for_run(run, capped_text);
+            self.prepare_scratch_buffer_for_run(run, text_slice);
             let mut runs = Vec::new();
             let mut max_line_w = 0.0_f32;
             let mut last_line_y = run.font_size * 0.8;
@@ -1643,7 +2648,6 @@ mod desktop_impl {
                     .map(CachedLayoutGlyph::from_layout_glyph)
                     .collect();
                 runs.push(CachedLayoutRun {
-                    line_w: layout_run.line_w,
                     line_y: layout_run.line_y,
                     glyphs,
                 });
@@ -1653,14 +2657,85 @@ mod desktop_impl {
                 max_line_w,
                 last_line_y,
             });
-            if capped_text.len() <= Self::MAX_CACHED_RUN_BYTES {
+            if text_slice.len() <= Self::MAX_CACHED_RUN_BYTES {
                 self.shaped_run_cache
                     .insert(lookup.to_owned_key(), Arc::clone(&shaped));
             }
             shaped
         }
 
-        const MAX_SHAPED_RUN_CHARS: usize = 16_384;
+        /// Rasterize a single glyph to RGBA8 into `out`, returning `(w, h, left, top, glyph_kind)`
+        /// where `glyph_kind`: `0` = alpha mask, `1` = color bitmap, `2` = LCD subpixel RGB/BGR mask.
+        fn rasterize_glyph_rgba8(
+            &mut self,
+            cache_key: cosmic_text::CacheKey,
+            aa_mode: GlyphAaMode,
+            out: &mut Vec<u8>,
+        ) -> Option<(u32, u32, i32, i32, u8)> {
+            if aa_mode.is_subpixel() {
+                let font = self.font_system.get_font(cache_key.font_id)?;
+                let mut scaler = self
+                    .subpixel_scale_ctx
+                    .builder(font.as_swash())
+                    .size(f32::from_bits(cache_key.font_size_bits))
+                    .hint(true)
+                    .build();
+                let offset = swash::zeno::Vector::new(
+                    cache_key.x_bin.as_float(),
+                    cache_key.y_bin.as_float(),
+                );
+                let img = swash::scale::Render::new(&[
+                    swash::scale::Source::ColorOutline(0),
+                    swash::scale::Source::ColorBitmap(swash::scale::StrikeWith::BestFit),
+                    swash::scale::Source::Outline,
+                ])
+                .format(swash::zeno::Format::Subpixel)
+                .offset(offset)
+                .transform(if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) {
+                    Some(swash::zeno::Transform::skew(
+                        swash::zeno::Angle::from_degrees(14.0),
+                        swash::zeno::Angle::from_degrees(0.0),
+                    ))
+                } else {
+                    None
+                })
+                .render(&mut scaler, cache_key.glyph_id)?;
+                let kind = convert_swash_image_to_rgba8_into(
+                    out,
+                    img.content,
+                    &img.data,
+                    matches!(aa_mode, GlyphAaMode::SubpixelBgr),
+                );
+                return Some((
+                    img.placement.width,
+                    img.placement.height,
+                    img.placement.left,
+                    img.placement.top,
+                    kind,
+                ));
+            }
+
+            let img_opt = self
+                .swash_cache
+                .get_image(&mut self.font_system, cache_key)
+                .as_ref();
+            let result = img_opt.map(|img| {
+                let kind = convert_swash_image_to_rgba8_into(out, img.content, &img.data, false);
+                (
+                    img.placement.width,
+                    img.placement.height,
+                    img.placement.left,
+                    img.placement.top,
+                    kind,
+                )
+            });
+            if result.is_some() {
+                self.note_swash_raster();
+            }
+            result
+        }
+
+        const MAX_SINGLE_SHAPE_BYTES: usize = 16_384;
         const MAX_SAFE_TEXT_ORIGIN_PX: f32 = 1.0e7;
         const MAX_SAFE_FONT_SIZE: f32 = 4096.0;
 
@@ -1681,17 +2756,9 @@ mod desktop_impl {
                 && (run.font_size * scale) <= Self::MAX_SAFE_FONT_SIZE * 16.0
         }
 
-        fn truncate_run_text(text: &str) -> &str {
-            if text.len() <= Self::MAX_SHAPED_RUN_CHARS {
-                return text;
-            }
-            match text.char_indices().nth(Self::MAX_SHAPED_RUN_CHARS) {
-                Some((byte_idx, _)) => &text[..byte_idx],
-                None => text,
-            }
-        }
-
         /// Shape and rasterize-probe a `GlyphRun` without requiring a GPU device.
+        /// Long single-line runs (> 16 KiB) are shaped in viewport-culled chunks so visible text
+        /// past column 16,384 renders accurately while offscreen tails are skipped without hanging.
         pub fn shape_run(&mut self, run: &GlyphRun, scale_factor: f32) -> ShapedGlyphRun {
             let scale = sanitize_scale_factor(scale_factor);
             if !Self::is_valid_glyph_run(run, scale) {
@@ -1702,61 +2769,109 @@ mod desktop_impl {
                     baseline_y: 0.0,
                 };
             }
-            let capped_text = Self::truncate_run_text(&run.text);
-            let cached = self.get_or_shape_cached(run, capped_text);
 
             let mut glyphs = Vec::new();
             let mut total_advance_width = 0.0_f32;
             let mut baseline_y = 0.0_f32;
+            let mut shaped_text = String::new();
 
-            let run_x_px = run.origin.x * scale;
-            for layout_run in &cached.runs {
-                baseline_y = layout_run.line_y;
-                total_advance_width = total_advance_width.max(layout_run.line_w);
-                let run_y = run.origin.y + layout_run.line_y;
-                let run_y_px = run_y * scale;
-                if !run_y.is_finite()
-                    || !run_y_px.is_finite()
-                    || run_y_px.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
-                {
+            let is_long = run.text.len() > Self::MAX_SINGLE_SHAPE_BYTES;
+            let cull_to_bounds = is_long && run.bounds.is_finite_positive();
+            let vis_min_x = run.bounds.min_x() - run.font_size * 4.0;
+            let vis_max_x = run.bounds.max_x() + run.font_size * 4.0;
+
+            let mut remaining = run.text.as_str();
+            let mut chunk_offset_x = 0.0_f32;
+
+            while !remaining.is_empty() {
+                let (chunk, rest) = if is_long {
+                    split_chunk_at_char_boundary(remaining, Self::LONG_LINE_CHUNK_BYTES)
+                } else {
+                    (remaining, "")
+                };
+                remaining = rest;
+
+                let chunk_start_x = run.origin.x + chunk_offset_x;
+                if cull_to_bounds && chunk_start_x > vis_max_x {
+                    break;
+                }
+
+                let cached = self.get_or_shape_cached(run, chunk);
+                let chunk_w = cached.max_line_w;
+                let chunk_end_x = chunk_start_x + chunk_w;
+                if cull_to_bounds && chunk_end_x < vis_min_x {
+                    chunk_offset_x += chunk_w;
+                    total_advance_width = chunk_offset_x;
+                    baseline_y = cached.last_line_y;
                     continue;
                 }
-                for g in &layout_run.glyphs {
-                    let gx = (run.origin.x + g.x) * scale;
-                    let gy = (run_y + g.y) * scale;
-                    if !gx.is_finite()
-                        || !gy.is_finite()
-                        || gx.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
-                        || gy.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
+
+                let chunk_x_px = chunk_start_x * scale;
+                for layout_run in &cached.runs {
+                    baseline_y = layout_run.line_y;
+                    let run_y = run.origin.y + layout_run.line_y;
+                    let run_y_px = run_y * scale;
+                    if !run_y.is_finite()
+                        || !run_y_px.is_finite()
+                        || run_y_px.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
                     {
                         continue;
                     }
-                    let phys = g.physical((run_x_px, run_y_px), scale);
-                    let img_opt = self
-                        .swash_cache
-                        .get_image(&mut self.font_system, phys.cache_key)
-                        .as_ref();
-                    let (has_bitmap, is_color) = match img_opt {
-                        Some(img) => (
-                            img.placement.width > 0 && img.placement.height > 0,
-                            matches!(img.content, SwashContent::Color),
-                        ),
-                        None => (false, false),
-                    };
-                    glyphs.push(ShapedGlyphInfo {
-                        glyph_id: g.glyph_id,
-                        font_id: hash_font_id(g.font_id),
-                        x: g.x,
-                        y: g.y,
-                        advance_width: g.w,
-                        has_bitmap,
-                        is_color,
-                    });
+                    for g in &layout_run.glyphs {
+                        let gx_log = chunk_start_x + g.x;
+                        if cull_to_bounds && (gx_log + g.w < vis_min_x || gx_log > vis_max_x) {
+                            continue;
+                        }
+                        let gx = gx_log * scale;
+                        let gy = (run_y + g.y) * scale;
+                        if !gx.is_finite()
+                            || !gy.is_finite()
+                            || gx.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
+                            || gy.abs() > Self::MAX_SAFE_TEXT_ORIGIN_PX
+                        {
+                            continue;
+                        }
+                        let phys = g.physical((chunk_x_px, run_y_px), scale);
+                        let img_opt = self
+                            .swash_cache
+                            .get_image(&mut self.font_system, phys.cache_key)
+                            .as_ref();
+                        let (has_bitmap, is_color) = match img_opt {
+                            Some(img) => (
+                                img.placement.width > 0 && img.placement.height > 0,
+                                matches!(img.content, SwashContent::Color),
+                            ),
+                            None => (false, false),
+                        };
+                        glyphs.push(ShapedGlyphInfo {
+                            glyph_id: g.glyph_id,
+                            font_id: hash_font_id(g.font_id),
+                            x: chunk_offset_x + g.x,
+                            y: g.y,
+                            advance_width: g.w,
+                            has_bitmap,
+                            is_color,
+                        });
+                    }
+                }
+
+                if !is_long {
+                    shaped_text.push_str(chunk);
+                    total_advance_width = total_advance_width.max(chunk_w);
+                } else {
+                    // Record visible text snippet (bounded for long lines clipped to bounds)
+                    if shaped_text.len() < Self::MAX_SINGLE_SHAPE_BYTES {
+                        let avail = Self::MAX_SINGLE_SHAPE_BYTES - shaped_text.len();
+                        let (prefix, _) = split_chunk_at_char_boundary(chunk, avail);
+                        shaped_text.push_str(prefix);
+                    }
+                    chunk_offset_x += chunk_w;
+                    total_advance_width = chunk_offset_x;
                 }
             }
 
             ShapedGlyphRun {
-                text: capped_text.to_string(),
+                text: shaped_text,
                 glyphs,
                 total_advance_width,
                 baseline_y,
@@ -1771,43 +2886,68 @@ mod desktop_impl {
         hasher.finish()
     }
 
-    fn glyph_cache_key_from_cosmic(key: cosmic_text::CacheKey) -> GlyphCacheKey {
+    fn glyph_cache_key_from_cosmic(key: cosmic_text::CacheKey, aa_mode: GlyphAaMode) -> GlyphCacheKey {
+        let mode_bits: u8 = match aa_mode {
+            GlyphAaMode::GrayscaleLinear | GlyphAaMode::GrayscaleSrgb => 0,
+            GlyphAaMode::SubpixelRgb => 1 << 6,
+            GlyphAaMode::SubpixelBgr => 2 << 6,
+        };
         GlyphCacheKey {
             font_id: hash_font_id(key.font_id),
             glyph_id: key.glyph_id,
             font_size_bits: key.font_size_bits,
             x_bin: key.x_bin as u8,
             y_bin: key.y_bin as u8,
-            flags: key.flags.bits() as u8,
+            flags: ((key.flags.bits() as u8) & 0x3F) | mode_bits,
         }
     }
 
-    fn convert_swash_image_to_rgba8_into(
+    fn image_atlas_key(cache_key: u64, width: u32, height: u32) -> GlyphCacheKey {
+        GlyphCacheKey {
+            font_id: cache_key,
+            glyph_id: (width & 0xFFFF) as u16,
+            font_size_bits: (width << 16) ^ height,
+            x_bin: 0,
+            y_bin: 0,
+            flags: 0xFF,
+        }
+    }
+
+    /// Convert a `swash` rasterized image into tightly packed RGBA8 bytes in `out`.
+    /// Returns `glyph_kind`: `0` = grayscale mask, `1` = color emoji, `2` = LCD subpixel RGB/BGR mask.
+    pub(super) fn convert_swash_image_to_rgba8_into(
         out: &mut Vec<u8>,
         content: SwashContent,
         data: &[u8],
-    ) -> bool {
+        swap_bgr: bool,
+    ) -> u8 {
         out.clear();
         match content {
             SwashContent::Color => {
                 out.extend_from_slice(data);
-                true
+                1
             }
             SwashContent::Mask => {
+                // Encode coverage in all four channels `[alpha, alpha, alpha, alpha]` so both
+                // grayscale mode (`texel.a`) and subpixel mode (`texel.rgb` when a font falls
+                // back to a grayscale bitmap strike) get accurate coverage instead of a solid box.
                 out.reserve(data.len() * 4);
                 for &alpha in data {
-                    out.extend_from_slice(&[255, 255, 255, alpha]);
+                    out.extend_from_slice(&[alpha, alpha, alpha, alpha]);
                 }
-                false
+                0
             }
             SwashContent::SubpixelMask => {
-                let (chunks, _) = data.as_chunks::<3>();
-                out.reserve(chunks.len() * 4);
-                for rgb in chunks {
-                    let avg = ((rgb[0] as u16 + rgb[1] as u16 + rgb[2] as u16) / 3) as u8;
-                    out.extend_from_slice(&[255, 255, 255, avg]);
+                // `swash` Format::Subpixel outputs 32-bit RGBA per pixel [r_cov, g_cov, b_cov, a_cov].
+                out.reserve(data.len());
+                for px in data.as_chunks::<4>().0 {
+                    if swap_bgr {
+                        out.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                    } else {
+                        out.extend_from_slice(px);
+                    }
                 }
-                false
+                2
             }
         }
     }
@@ -1903,6 +3043,12 @@ mod desktop_impl {
         Quads(std::ops::Range<u32>),
         Shadows(std::ops::Range<u32>),
         Glyphs(std::ops::Range<u32>),
+        Images {
+            /// `None` uses the shared small-image atlas bind group; `Some(key)` uses `direct_image_cache[key]`.
+            texture_key: Option<u64>,
+            range: std::ops::Range<u32>,
+        },
+        Paths(std::ops::Range<u32>),
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1910,6 +3056,16 @@ mod desktop_impl {
         Quad,
         Shadow,
         Glyph,
+        GlyphSubpixel,
+        ImageAtlas,
+        ImageDirect(u64),
+        Path,
+    }
+
+    struct CachedDirectTexture {
+        _texture: wgpu::Texture,
+        bind_group: wgpu::BindGroup,
+        last_used_frame: u64,
     }
 
     enum RenderTarget {
@@ -1919,7 +3075,7 @@ mod desktop_impl {
         },
         Offscreen {
             texture: wgpu::Texture,
-            view: wgpu::TextureView,
+            view: Arc<wgpu::TextureView>,
             format: wgpu::TextureFormat,
         },
     }
@@ -1940,14 +3096,28 @@ mod desktop_impl {
         quad_pipeline: wgpu::RenderPipeline,
         shadow_pipeline: wgpu::RenderPipeline,
         glyph_pipeline: wgpu::RenderPipeline,
+        glyph_subpixel_pipeline: Option<wgpu::RenderPipeline>,
+        image_pipeline: wgpu::RenderPipeline,
+        path_pipeline: wgpu::RenderPipeline,
+        texture_bgl: wgpu::BindGroupLayout,
+        texture_sampler: wgpu::Sampler,
         quad_instances: ReusableInstanceBuffer<QuadInstance>,
         shadow_instances: ReusableInstanceBuffer<ShadowInstance>,
         glyph_instances: ReusableInstanceBuffer<GlyphInstance>,
+        image_instances: ReusableInstanceBuffer<ImageInstance>,
+        path_instances: ReusableInstanceBuffer<PathSegmentInstance>,
         frame_ops: Vec<FrameDrawOp>,
         rgba_scratch: Vec<u8>,
+        path_scratch: Vec<PathSegmentInstance>,
         atlas_texture: wgpu::Texture,
         atlas_bind_group: wgpu::BindGroup,
         atlas_allocator: GlyphAtlasAllocator,
+        image_atlas_texture: wgpu::Texture,
+        image_atlas_bind_group: wgpu::BindGroup,
+        image_atlas_allocator: GlyphAtlasAllocator,
+        direct_image_cache: HashMap<u64, CachedDirectTexture>,
+        frame_counter: u64,
+        glyph_aa_mode: GlyphAaMode,
         shaper: TextShaper,
         last_stats: RenderFrameStats,
         device_lost: Arc<AtomicBool>,
@@ -1956,6 +3126,28 @@ mod desktop_impl {
     }
 
     impl WgpuRenderSurface {
+        const MAX_DIRECT_IMAGE_CACHE: usize = 128;
+
+        fn request_device_with_optional_features(
+            adapter: &wgpu::Adapter,
+        ) -> Result<(wgpu::Device, wgpu::Queue), String> {
+            let mut required_features = wgpu::Features::empty();
+            if adapter
+                .features()
+                .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+            {
+                required_features |= wgpu::Features::DUAL_SOURCE_BLENDING;
+            }
+            let desc = wgpu::DeviceDescriptor {
+                label: Some("rustcode_wgpu_device"),
+                required_features,
+                ..Default::default()
+            };
+            block_on(adapter.request_device(&desc))
+                .or_else(|_| block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())))
+                .map_err(|e| format!("Failed to request wgpu device: {e}"))
+        }
+
         /// Create a `WgpuRenderSurface` attached to an owned `raw-window-handle` window (`Arc<W>`).
         pub fn new_for_window<W>(
             window: Arc<W>,
@@ -2015,6 +3207,17 @@ mod desktop_impl {
         /// Create a headless offscreen `WgpuRenderSurface` (no window handle required).
         /// Returns `Err(...)` cleanly if no compatible GPU adapter is available.
         pub fn new_headless(width: u32, height: u32, scale_factor: f32) -> Result<Self, String> {
+            Self::new_headless_with_atlas_size(width, height, scale_factor, DEFAULT_ATLAS_SIZE)
+        }
+
+        /// Create a headless offscreen `WgpuRenderSurface` with a custom glyph atlas dimension
+        /// (useful for deterministic mid-frame atlas overflow regression testing).
+        pub fn new_headless_with_atlas_size(
+            width: u32,
+            height: u32,
+            scale_factor: f32,
+            atlas_size: u32,
+        ) -> Result<Self, String> {
             let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
             let adapter = request_adapter_with_fallback(
                 &instance,
@@ -2023,8 +3226,7 @@ mod desktop_impl {
             )
             .map_err(|e| format!("No GPU adapter available for headless wgpu surface: {e}"))?;
 
-            let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
+            let (device, queue) = Self::request_device_with_optional_features(&adapter)?;
 
             let safe_w = width.max(1);
             let safe_h = height.max(1);
@@ -2032,7 +3234,7 @@ mod desktop_impl {
             // Not an sRGB format: scene colours are already sRGB-encoded.
             let format = wgpu::TextureFormat::Rgba8Unorm;
             let texture = Self::create_offscreen_texture(&device, safe_w, safe_h, format);
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
 
             let target = RenderTarget::Offscreen {
                 texture,
@@ -2049,6 +3251,7 @@ mod desktop_impl {
                 safe_h,
                 scale_factor,
                 is_minimized,
+                atlas_size,
             )
         }
 
@@ -2078,8 +3281,7 @@ mod desktop_impl {
             )
             .map_err(|e| format!("No compatible GPU adapter found for window surface: {e}"))?;
 
-            let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                .map_err(|e| format!("Failed to request wgpu device: {e}"))?;
+            let (device, queue) = Self::request_device_with_optional_features(&adapter)?;
 
             let caps = surface.get_capabilities(&adapter);
             // Scene colours are already sRGB-encoded, so an sRGB target would encode them
@@ -2130,6 +3332,7 @@ mod desktop_impl {
                 safe_h,
                 scale_factor,
                 is_minimized,
+                DEFAULT_ATLAS_SIZE,
             )
         }
 
@@ -2144,6 +3347,7 @@ mod desktop_impl {
             physical_height: u32,
             scale_factor: f32,
             is_minimized: bool,
+            requested_atlas_size: u32,
         ) -> Result<Self, String> {
             let scale = sanitize_scale_factor(scale_factor);
             let globals = GlobalsUniform {
@@ -2177,24 +3381,12 @@ mod desktop_impl {
                 }],
             });
 
-            let atlas_size = DEFAULT_ATLAS_SIZE.min(device.limits().max_texture_dimension_2d);
-            let atlas_texture = device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("rustcode_glyph_atlas"),
-                size: wgpu::Extent3d {
-                    width: atlas_size,
-                    height: atlas_size,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let atlas_view = atlas_texture.create_view(&wgpu::TextureViewDescriptor::default());
-            let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("rustcode_glyph_sampler"),
+            let max_dim = device.limits().max_texture_dimension_2d;
+            let atlas_size = requested_atlas_size.clamp(32, max_dim);
+            let image_atlas_size = DEFAULT_IMAGE_ATLAS_SIZE.clamp(64, max_dim);
+
+            let texture_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("rustcode_texture_sampler"),
                 address_mode_u: wgpu::AddressMode::ClampToEdge,
                 address_mode_v: wgpu::AddressMode::ClampToEdge,
                 address_mode_w: wgpu::AddressMode::ClampToEdge,
@@ -2204,8 +3396,8 @@ mod desktop_impl {
                 ..Default::default()
             });
 
-            let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("rustcode_atlas_bgl"),
+            let texture_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("rustcode_texture_bgl"),
                 entries: &[
                     wgpu::BindGroupLayoutEntry {
                         binding: 0,
@@ -2225,25 +3417,64 @@ mod desktop_impl {
                     },
                 ],
             });
-            let atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("rustcode_atlas_bg"),
-                layout: &atlas_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&atlas_view),
+
+            let create_atlas = |label: &str, dim: u32| -> (wgpu::Texture, wgpu::BindGroup) {
+                let tex = device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: dim,
+                        height: dim,
+                        depth_or_array_layers: 1,
                     },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&atlas_sampler),
-                    },
-                ],
-            });
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(label),
+                    layout: &texture_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&texture_sampler),
+                        },
+                    ],
+                });
+                (tex, bg)
+            };
+
+            let (atlas_texture, atlas_bind_group) = create_atlas("rustcode_glyph_atlas", atlas_size);
+            let (image_atlas_texture, image_atlas_bind_group) =
+                create_atlas("rustcode_image_atlas", image_atlas_size);
 
             let quad_pipeline = Self::create_quad_pipeline(&device, format, &globals_bgl);
             let shadow_pipeline = Self::create_shadow_pipeline(&device, format, &globals_bgl);
             let glyph_pipeline =
-                Self::create_glyph_pipeline(&device, format, &globals_bgl, &atlas_bgl);
+                Self::create_glyph_pipeline(&device, format, &globals_bgl, &texture_bgl);
+            let glyph_subpixel_pipeline = if device
+                .features()
+                .contains(wgpu::Features::DUAL_SOURCE_BLENDING)
+            {
+                Some(Self::create_glyph_subpixel_pipeline(
+                    &device,
+                    format,
+                    &globals_bgl,
+                    &texture_bgl,
+                ))
+            } else {
+                None
+            };
+            let image_pipeline =
+                Self::create_image_pipeline(&device, format, &globals_bgl, &texture_bgl);
+            let path_pipeline = Self::create_path_pipeline(&device, format, &globals_bgl);
 
             let device_lost = Arc::new(AtomicBool::new(false));
             {
@@ -2268,14 +3499,28 @@ mod desktop_impl {
                 quad_pipeline,
                 shadow_pipeline,
                 glyph_pipeline,
+                glyph_subpixel_pipeline,
+                image_pipeline,
+                path_pipeline,
+                texture_bgl,
+                texture_sampler,
                 quad_instances: ReusableInstanceBuffer::new("rustcode_quad_instances", 4096),
                 shadow_instances: ReusableInstanceBuffer::new("rustcode_shadow_instances", 256),
                 glyph_instances: ReusableInstanceBuffer::new("rustcode_glyph_instances", 8192),
+                image_instances: ReusableInstanceBuffer::new("rustcode_image_instances", 512),
+                path_instances: ReusableInstanceBuffer::new("rustcode_path_instances", 1024),
                 frame_ops: Vec::new(),
                 rgba_scratch: Vec::new(),
+                path_scratch: Vec::new(),
                 atlas_texture,
                 atlas_bind_group,
                 atlas_allocator: GlyphAtlasAllocator::new(atlas_size, atlas_size),
+                image_atlas_texture,
+                image_atlas_bind_group,
+                image_atlas_allocator: GlyphAtlasAllocator::new(image_atlas_size, image_atlas_size),
+                direct_image_cache: HashMap::new(),
+                frame_counter: 0,
+                glyph_aa_mode: GlyphAaMode::default(),
                 shaper: TextShaper::new(),
                 last_stats: RenderFrameStats::default(),
                 device_lost,
@@ -2325,7 +3570,9 @@ mod desktop_impl {
                 1 => Float32x4,
                 2 => Float32x4,
                 3 => Float32x4,
-                4 => Float32x4
+                4 => Float32x4,
+                5 => Float32x4,
+                6 => Float32x4
             ];
             Self::build_instanced_pipeline(
                 device,
@@ -2335,6 +3582,7 @@ mod desktop_impl {
                 format,
                 std::mem::size_of::<QuadInstance>() as u64,
                 &attrs,
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             )
         }
 
@@ -2356,7 +3604,10 @@ mod desktop_impl {
                 0 => Float32x4,
                 1 => Float32x4,
                 2 => Float32x4,
-                3 => Float32x4
+                3 => Float32x4,
+                4 => Float32x4,
+                5 => Float32x4,
+                6 => Float32x4
             ];
             Self::build_instanced_pipeline(
                 device,
@@ -2366,6 +3617,7 @@ mod desktop_impl {
                 format,
                 std::mem::size_of::<ShadowInstance>() as u64,
                 &attrs,
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             )
         }
 
@@ -2388,7 +3640,9 @@ mod desktop_impl {
                 0 => Float32x4,
                 1 => Float32x4,
                 2 => Float32x4,
-                3 => Float32x4
+                3 => Float32x4,
+                4 => Float32x4,
+                5 => Float32x4
             ];
             Self::build_instanced_pipeline(
                 device,
@@ -2398,9 +3652,126 @@ mod desktop_impl {
                 format,
                 std::mem::size_of::<GlyphInstance>() as u64,
                 &attrs,
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
             )
         }
 
+        fn create_glyph_subpixel_pipeline(
+            device: &wgpu::Device,
+            format: wgpu::TextureFormat,
+            globals_bgl: &wgpu::BindGroupLayout,
+            atlas_bgl: &wgpu::BindGroupLayout,
+        ) -> wgpu::RenderPipeline {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("rustcode_glyph_subpixel_shader"),
+                source: wgpu::ShaderSource::Wgsl(GLYPH_SUBPIXEL_WGSL.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rustcode_glyph_subpixel_layout"),
+                bind_group_layouts: &[globals_bgl, atlas_bgl],
+                push_constant_ranges: &[],
+            });
+            let attrs = wgpu::vertex_attr_array![
+                0 => Float32x4,
+                1 => Float32x4,
+                2 => Float32x4,
+                3 => Float32x4,
+                4 => Float32x4,
+                5 => Float32x4
+            ];
+            let dual_blend = wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc1,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrc1Alpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
+            };
+            Self::build_instanced_pipeline(
+                device,
+                "rustcode_glyph_subpixel_pipeline",
+                &layout,
+                &shader,
+                format,
+                std::mem::size_of::<GlyphInstance>() as u64,
+                &attrs,
+                dual_blend,
+            )
+        }
+
+        fn create_image_pipeline(
+            device: &wgpu::Device,
+            format: wgpu::TextureFormat,
+            globals_bgl: &wgpu::BindGroupLayout,
+            texture_bgl: &wgpu::BindGroupLayout,
+        ) -> wgpu::RenderPipeline {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("rustcode_image_shader"),
+                source: wgpu::ShaderSource::Wgsl(IMAGE_WGSL.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rustcode_image_layout"),
+                bind_group_layouts: &[globals_bgl, texture_bgl],
+                push_constant_ranges: &[],
+            });
+            let attrs = wgpu::vertex_attr_array![
+                0 => Float32x4,
+                1 => Float32x4,
+                2 => Float32x4,
+                3 => Float32x4,
+                4 => Float32x4,
+                5 => Float32x4,
+                6 => Float32x4
+            ];
+            Self::build_instanced_pipeline(
+                device,
+                "rustcode_image_pipeline",
+                &layout,
+                &shader,
+                format,
+                std::mem::size_of::<ImageInstance>() as u64,
+                &attrs,
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            )
+        }
+
+        fn create_path_pipeline(
+            device: &wgpu::Device,
+            format: wgpu::TextureFormat,
+            globals_bgl: &wgpu::BindGroupLayout,
+        ) -> wgpu::RenderPipeline {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("rustcode_path_shader"),
+                source: wgpu::ShaderSource::Wgsl(PATH_WGSL.into()),
+            });
+            let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("rustcode_path_layout"),
+                bind_group_layouts: &[globals_bgl],
+                push_constant_ranges: &[],
+            });
+            let attrs = wgpu::vertex_attr_array![
+                0 => Float32x4,
+                1 => Float32x4,
+                2 => Float32x4,
+                3 => Float32x4
+            ];
+            Self::build_instanced_pipeline(
+                device,
+                "rustcode_path_pipeline",
+                &layout,
+                &shader,
+                format,
+                std::mem::size_of::<PathSegmentInstance>() as u64,
+                &attrs,
+                wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
         fn build_instanced_pipeline(
             device: &wgpu::Device,
             label: &str,
@@ -2409,6 +3780,7 @@ mod desktop_impl {
             format: wgpu::TextureFormat,
             stride: u64,
             attributes: &[wgpu::VertexAttribute],
+            blend: wgpu::BlendState,
         ) -> wgpu::RenderPipeline {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
@@ -2435,7 +3807,7 @@ mod desktop_impl {
                     compilation_options: wgpu::PipelineCompilationOptions::default(),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
-                        blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                        blend: Some(blend),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -2555,6 +3927,26 @@ mod desktop_impl {
             )
         }
 
+        /// Configure glyph anti-aliasing & linear-light / LCD subpixel blending mode.
+        pub fn set_glyph_aa_mode(&mut self, mode: GlyphAaMode) {
+            if self.glyph_aa_mode != mode {
+                self.glyph_aa_mode = mode;
+                if !self.atlas_allocator.is_empty() {
+                    self.atlas_allocator.reset();
+                    self.shaper.reset_swash_cache();
+                    self.clear_atlas_texture();
+                }
+            }
+        }
+
+        pub fn glyph_aa_mode(&self) -> GlyphAaMode {
+            self.glyph_aa_mode
+        }
+
+        pub fn supports_hardware_subpixel_blending(&self) -> bool {
+            self.glyph_subpixel_pipeline.is_some()
+        }
+
         /// Returns `(quad_allocs, shadow_allocs, glyph_allocs)` for reusable GPU vertex buffers.
         pub fn instance_buffer_alloc_counts(&self) -> (u64, u64, u64) {
             (
@@ -2625,18 +4017,23 @@ mod desktop_impl {
                     format,
                 } => {
                     *texture = Self::create_offscreen_texture(&self.device, width, height, *format);
-                    *view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                    *view = Arc::new(texture.create_view(&wgpu::TextureViewDescriptor::default()));
                 }
             }
         }
 
-        fn upload_glyph_to_atlas(&self, rect: GlyphAtlasRect, rgba_bytes: &[u8]) {
+        fn upload_rgba_to_texture(
+            queue: &wgpu::Queue,
+            texture: &wgpu::Texture,
+            rect: GlyphAtlasRect,
+            rgba_bytes: &[u8],
+        ) {
             if rect.width == 0 || rect.height == 0 {
                 return;
             }
-            self.queue.write_texture(
+            queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: rect.x,
@@ -2659,12 +4056,11 @@ mod desktop_impl {
             );
         }
 
-        fn clear_atlas_texture(&self) {
-            let (aw, ah) = self.atlas_allocator.dimensions();
-            let zeros = vec![0u8; (aw * ah * 4) as usize];
-            self.queue.write_texture(
+        fn clear_texture(queue: &wgpu::Queue, texture: &wgpu::Texture, width: u32, height: u32) {
+            let zeros = vec![0u8; (width * height * 4) as usize];
+            queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
-                    texture: &self.atlas_texture,
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
@@ -2672,37 +4068,324 @@ mod desktop_impl {
                 &zeros,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(aw * 4),
-                    rows_per_image: Some(ah),
+                    bytes_per_row: Some(width * 4),
+                    rows_per_image: Some(height),
                 },
                 wgpu::Extent3d {
-                    width: aw,
-                    height: ah,
+                    width,
+                    height,
                     depth_or_array_layers: 1,
                 },
             );
         }
 
-        fn record_scene_into_frame_buffers(&mut self, scene: &Scene) -> RenderFrameStats {
-            let logical_size = self.size();
-            let viewport = Rect::from_xywh(0.0, 0.0, logical_size.width, logical_size.height);
-            let mut clips = ClipStack::new(viewport);
-            let mut stats = RenderFrameStats::default();
-            let mut active_scissor: Option<[u32; 4]> = None;
+        fn upload_glyph_to_atlas(&self, rect: GlyphAtlasRect, rgba_bytes: &[u8]) {
+            Self::upload_rgba_to_texture(&self.queue, &self.atlas_texture, rect, rgba_bytes);
+        }
+
+        fn clear_atlas_texture(&self) {
+            let (aw, ah) = self.atlas_allocator.dimensions();
+            Self::clear_texture(&self.queue, &self.atlas_texture, aw, ah);
+        }
+
+        fn clear_image_atlas_texture(&self) {
+            let (aw, ah) = self.image_atlas_allocator.dimensions();
+            Self::clear_texture(&self.queue, &self.image_atlas_texture, aw, ah);
+        }
+
+        fn ensure_direct_image_texture(&mut self, img: &crate::render::scene::ImageData) -> u64 {
+            let key = img.cache_key;
+            if let Some(entry) = self.direct_image_cache.get_mut(&key) {
+                entry.last_used_frame = self.frame_counter;
+                return key;
+            }
+            if self.direct_image_cache.len() >= Self::MAX_DIRECT_IMAGE_CACHE {
+                // Evict least-recently-used texture not used in the current frame.
+                if let Some((&evict_key, _)) = self
+                    .direct_image_cache
+                    .iter()
+                    .filter(|(_, e)| e.last_used_frame < self.frame_counter)
+                    .min_by_key(|(_, e)| e.last_used_frame)
+                {
+                    self.direct_image_cache.remove(&evict_key);
+                }
+            }
+            let max_dim = self.device.limits().max_texture_dimension_2d;
+            let w = img.width.clamp(1, max_dim);
+            let h = img.height.clamp(1, max_dim);
+            let tex = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("rustcode_direct_image"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let expected = (w as usize) * (h as usize) * 4;
+            if img.pixels.len() >= expected {
+                self.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &tex,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &img.pixels[..expected],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(w * 4),
+                        rows_per_image: Some(h),
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("rustcode_direct_image_bg"),
+                layout: &self.texture_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::Sampler(&self.texture_sampler),
+                    },
+                ],
+            });
+            self.direct_image_cache.insert(
+                key,
+                CachedDirectTexture {
+                    _texture: tex,
+                    bind_group,
+                    last_used_frame: self.frame_counter,
+                },
+            );
+            key
+        }
+
+        /// Upload all staged instance buffers, submit a GPU render pass (`Clear` on pass 0,
+        /// `Load` on subsequent mid-frame atlas-flush passes), and reset staging buffers.
+        fn flush_render_pass(
+            &mut self,
+            target_view: &wgpu::TextureView,
+            clear_color: wgpu::Color,
+            is_first_pass: bool,
+            stats: &mut RenderFrameStats,
+        ) {
+            if !is_first_pass && self.frame_ops.is_empty() {
+                return;
+            }
+            self.quad_instances.upload(&self.device, &self.queue);
+            self.shadow_instances.upload(&self.device, &self.queue);
+            self.glyph_instances.upload(&self.device, &self.queue);
+            self.image_instances.upload(&self.device, &self.queue);
+            self.path_instances.upload(&self.device, &self.queue);
+
+            let fb_w = self.physical_width;
+            let fb_h = self.physical_height;
+            let use_subpixel_pipeline =
+                self.glyph_aa_mode.is_subpixel() && self.glyph_subpixel_pipeline.is_some();
+
+            let mut encoder = self
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("rustcode_render_encoder"),
+                });
+
+            {
+                let load_op = if is_first_pass {
+                    wgpu::LoadOp::Clear(clear_color)
+                } else {
+                    wgpu::LoadOp::Load
+                };
+                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some(if is_first_pass {
+                        "rustcode_main_pass"
+                    } else {
+                        "rustcode_atlas_split_pass"
+                    }),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: target_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: load_op,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+
+                pass.set_scissor_rect(0, 0, fb_w, fb_h);
+                pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                let mut active_pipeline: Option<ActivePipeline> = None;
+                for op in &self.frame_ops {
+                    match op {
+                        FrameDrawOp::SetScissor([x, y, w, h]) => {
+                            if *w > 0 && *h > 0 && x + w <= fb_w && y + h <= fb_h {
+                                pass.set_scissor_rect(*x, *y, *w, *h);
+                            }
+                        }
+                        FrameDrawOp::Quads(range) if !range.is_empty() => {
+                            if let Some(buf) = self.quad_instances.buffer() {
+                                if active_pipeline != Some(ActivePipeline::Quad) {
+                                    pass.set_pipeline(&self.quad_pipeline);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(ActivePipeline::Quad);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
+                        }
+                        FrameDrawOp::Shadows(range) if !range.is_empty() => {
+                            if let Some(buf) = self.shadow_instances.buffer() {
+                                if active_pipeline != Some(ActivePipeline::Shadow) {
+                                    pass.set_pipeline(&self.shadow_pipeline);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(ActivePipeline::Shadow);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
+                        }
+                        FrameDrawOp::Glyphs(range) if !range.is_empty() => {
+                            if let Some(buf) = self.glyph_instances.buffer() {
+                                let desired = if use_subpixel_pipeline {
+                                    ActivePipeline::GlyphSubpixel
+                                } else {
+                                    ActivePipeline::Glyph
+                                };
+                                if active_pipeline != Some(desired) {
+                                    if let (true, Some(sp)) =
+                                        (use_subpixel_pipeline, &self.glyph_subpixel_pipeline)
+                                    {
+                                        pass.set_pipeline(sp);
+                                    } else {
+                                        pass.set_pipeline(&self.glyph_pipeline);
+                                    }
+                                    pass.set_bind_group(1, &self.atlas_bind_group, &[]);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(desired);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
+                        }
+                        FrameDrawOp::Images { texture_key, range } if !range.is_empty() => {
+                            if let Some(buf) = self.image_instances.buffer() {
+                                match texture_key {
+                                    None => {
+                                        if active_pipeline != Some(ActivePipeline::ImageAtlas) {
+                                            pass.set_pipeline(&self.image_pipeline);
+                                            pass.set_bind_group(
+                                                1,
+                                                &self.image_atlas_bind_group,
+                                                &[],
+                                            );
+                                            pass.set_vertex_buffer(0, buf.slice(..));
+                                            active_pipeline = Some(ActivePipeline::ImageAtlas);
+                                        }
+                                        pass.draw(0..6, range.clone());
+                                    }
+                                    Some(key) => {
+                                        if let Some(cached) = self.direct_image_cache.get(key) {
+                                            let desired = ActivePipeline::ImageDirect(*key);
+                                            if active_pipeline != Some(desired) {
+                                                pass.set_pipeline(&self.image_pipeline);
+                                                pass.set_bind_group(1, &cached.bind_group, &[]);
+                                                pass.set_vertex_buffer(0, buf.slice(..));
+                                                active_pipeline = Some(desired);
+                                            }
+                                            pass.draw(0..6, range.clone());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        FrameDrawOp::Paths(range) if !range.is_empty() => {
+                            if let Some(buf) = self.path_instances.buffer() {
+                                if active_pipeline != Some(ActivePipeline::Path) {
+                                    pass.set_pipeline(&self.path_pipeline);
+                                    pass.set_vertex_buffer(0, buf.slice(..));
+                                    active_pipeline = Some(ActivePipeline::Path);
+                                }
+                                pass.draw(0..6, range.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+
+            self.queue.submit(std::iter::once(encoder.finish()));
+            stats.render_passes += 1;
 
             self.quad_instances.begin_frame();
             self.shadow_instances.begin_frame();
             self.glyph_instances.begin_frame();
+            self.image_instances.begin_frame();
+            self.path_instances.begin_frame();
+            self.frame_ops.clear();
+        }
+
+        fn record_and_submit_scene(
+            &mut self,
+            scene: &Scene,
+            target_view: &wgpu::TextureView,
+        ) -> RenderFrameStats {
+            let logical_size = self.size();
+            let viewport = Rect::from_xywh(0.0, 0.0, logical_size.width, logical_size.height);
+            let mut clips = ClipStack::new(viewport);
+            let mut transforms = TransformStack::new();
+            let mut stats = RenderFrameStats::default();
+            let mut active_scissor: Option<[u32; 4]> = None;
+            let mut pass_index: usize = 0;
+
+            let clear_color = scene.clear_color.map_or(
+                wgpu::Color {
+                    r: 0.117,
+                    g: 0.117,
+                    b: 0.117,
+                    a: 1.0,
+                },
+                |c| wgpu::Color {
+                    r: f64::from(c.r),
+                    g: f64::from(c.g),
+                    b: f64::from(c.b),
+                    a: f64::from(c.a),
+                },
+            );
+
+            self.frame_counter = self.frame_counter.saturating_add(1);
+            self.quad_instances.begin_frame();
+            self.shadow_instances.begin_frame();
+            self.glyph_instances.begin_frame();
+            self.image_instances.begin_frame();
+            self.path_instances.begin_frame();
             self.frame_ops.clear();
             if self.frame_ops.capacity() > 4096 {
                 self.frame_ops.shrink_to(1024);
             }
             self.atlas_allocator.begin_frame();
+            self.image_atlas_allocator.begin_frame();
 
             let scale = self.scale_factor;
             let fb_w = self.physical_width;
             let fb_h = self.physical_height;
             let (atlas_w, atlas_h) = self.atlas_allocator.dimensions();
+            let (img_atlas_w, img_atlas_h) = self.image_atlas_allocator.dimensions();
+            let aa_mode = self.glyph_aa_mode;
+            let linear_flag = if aa_mode.uses_linear_light() { 1.0 } else { 0.0 };
 
             macro_rules! ensure_scissor {
                 ($sc:expr) => {{
@@ -2714,26 +4397,52 @@ mod desktop_impl {
                 }};
             }
 
+            macro_rules! push_quad_op {
+                ($inst:expr, $sc:expr) => {{
+                    ensure_scissor!($sc);
+                    let idx = self.quad_instances.push($inst);
+                    stats.quad_count += 1;
+                    if let Some(FrameDrawOp::Quads(range)) = self.frame_ops.last_mut() {
+                        range.end = idx + 1;
+                    } else {
+                        self.frame_ops.push(FrameDrawOp::Quads(idx..idx + 1));
+                        stats.draw_calls += 1;
+                    }
+                }};
+            }
+
+            macro_rules! commit_glyph_batch {
+                ($start_idx:expr, $sc:expr) => {{
+                    let end_idx = self.glyph_instances.staging.len() as u32;
+                    if end_idx > $start_idx {
+                        stats.glyph_count += (end_idx - $start_idx) as usize;
+                        ensure_scissor!($sc);
+                        if let Some(FrameDrawOp::Glyphs(range)) = self.frame_ops.last_mut() {
+                            range.end = end_idx;
+                        } else {
+                            self.frame_ops.push(FrameDrawOp::Glyphs($start_idx..end_idx));
+                            stats.draw_calls += 1;
+                        }
+                    }
+                }};
+            }
+
             for node in scene.nodes() {
                 match node {
                     SceneNode::PushClip(rect) => clips.push(*rect),
                     SceneNode::PopClip => clips.pop(),
+                    SceneNode::PushTransform(xform) => transforms.push(*xform),
+                    SceneNode::PopTransform => transforms.pop(),
                     SceneNode::Quad(quad) => {
                         let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
                             stats.skipped_clipped += 1;
                             continue;
                         };
-                        if let Some(inst) = QuadInstance::from_quad(quad, scale) {
+                        if let Some(inst) =
+                            QuadInstance::from_quad_transformed(quad, transforms.current(), scale)
+                        {
                             if inst.is_visible() {
-                                ensure_scissor!(scissor);
-                                let idx = self.quad_instances.push(inst);
-                                stats.quad_count += 1;
-                                if let Some(FrameDrawOp::Quads(range)) = self.frame_ops.last_mut() {
-                                    range.end = idx + 1;
-                                } else {
-                                    self.frame_ops.push(FrameDrawOp::Quads(idx..idx + 1));
-                                    stats.draw_calls += 1;
-                                }
+                                push_quad_op!(inst, scissor);
                             }
                         }
                     }
@@ -2742,7 +4451,12 @@ mod desktop_impl {
                             stats.skipped_clipped += 1;
                             continue;
                         };
-                        if let Some(inst) = ShadowInstance::from_shadow(shadow, scale) {
+                        if let Some(inst) = ShadowInstance::from_rounded_shadow_transformed(
+                            shadow,
+                            Corners::all(4.0),
+                            transforms.current(),
+                            scale,
+                        ) {
                             ensure_scissor!(scissor);
                             let idx = self.shadow_instances.push(inst);
                             stats.shadow_count += 1;
@@ -2750,6 +4464,172 @@ mod desktop_impl {
                                 range.end = idx + 1;
                             } else {
                                 self.frame_ops.push(FrameDrawOp::Shadows(idx..idx + 1));
+                                stats.draw_calls += 1;
+                            }
+                        }
+                    }
+                    SceneNode::RoundedShadow(RoundedShadow {
+                        shadow,
+                        corner_radii,
+                    }) => {
+                        let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
+                            stats.skipped_clipped += 1;
+                            continue;
+                        };
+                        if let Some(inst) = ShadowInstance::from_rounded_shadow_transformed(
+                            shadow,
+                            *corner_radii,
+                            transforms.current(),
+                            scale,
+                        ) {
+                            ensure_scissor!(scissor);
+                            let idx = self.shadow_instances.push(inst);
+                            stats.shadow_count += 1;
+                            if let Some(FrameDrawOp::Shadows(range)) = self.frame_ops.last_mut() {
+                                range.end = idx + 1;
+                            } else {
+                                self.frame_ops.push(FrameDrawOp::Shadows(idx..idx + 1));
+                                stats.draw_calls += 1;
+                            }
+                        }
+                    }
+                    SceneNode::Image(img_quad) => {
+                        let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
+                            stats.skipped_clipped += 1;
+                            continue;
+                        };
+                        if !img_quad.is_finite_valid() {
+                            continue;
+                        }
+                        let img = &img_quad.image;
+                        let fits_in_atlas = img.width <= MAX_IMAGE_ATLAS_TILE_DIM
+                            && img.height <= MAX_IMAGE_ATLAS_TILE_DIM
+                            && img.width + 2 <= img_atlas_w
+                            && img.height + 2 <= img_atlas_h;
+
+                        let (texture_key, atlas_uv) = if fits_in_atlas {
+                            let akey = image_atlas_key(img.cache_key, img.width, img.height);
+                            let rect_opt = match self.image_atlas_allocator.try_insert_without_reset(
+                                akey,
+                                img.width,
+                                img.height,
+                                0,
+                                0,
+                                true,
+                            ) {
+                                AtlasTryInsertResult::Hit(r) => Some(r),
+                                AtlasTryInsertResult::Allocated(r) => {
+                                    Self::upload_rgba_to_texture(
+                                        &self.queue,
+                                        &self.image_atlas_texture,
+                                        r,
+                                        &img.pixels,
+                                    );
+                                    Some(r)
+                                }
+                                AtlasTryInsertResult::Full => {
+                                    // Flush all queued draws referencing the old image atlas before clearing it!
+                                    self.flush_render_pass(
+                                        target_view,
+                                        clear_color,
+                                        pass_index == 0,
+                                        &mut stats,
+                                    );
+                                    pass_index += 1;
+                                    active_scissor = None;
+                                    self.image_atlas_allocator.reset();
+                                    self.clear_image_atlas_texture();
+                                    match self.image_atlas_allocator.try_insert_without_reset(
+                                        akey,
+                                        img.width,
+                                        img.height,
+                                        0,
+                                        0,
+                                        true,
+                                    ) {
+                                        AtlasTryInsertResult::Allocated(r)
+                                        | AtlasTryInsertResult::Hit(r) => {
+                                            Self::upload_rgba_to_texture(
+                                                &self.queue,
+                                                &self.image_atlas_texture,
+                                                r,
+                                                &img.pixels,
+                                            );
+                                            Some(r)
+                                        }
+                                        _ => None,
+                                    }
+                                }
+                                AtlasTryInsertResult::TooLarge => None,
+                            };
+                            match rect_opt {
+                                Some(r) => (None, r.uv_rect(img_atlas_w, img_atlas_h)),
+                                None => {
+                                    let dk = self.ensure_direct_image_texture(img);
+                                    (Some(dk), [0.0, 0.0, 1.0, 1.0])
+                                }
+                            }
+                        } else {
+                            let dk = self.ensure_direct_image_texture(img);
+                            (Some(dk), [0.0, 0.0, 1.0, 1.0])
+                        };
+
+                        if let Some(inst) = ImageInstance::from_image_quad(
+                            img_quad,
+                            atlas_uv,
+                            transforms.current(),
+                            scale,
+                        ) {
+                            ensure_scissor!(scissor);
+                            let idx = self.image_instances.push(inst);
+                            stats.image_count += 1;
+                            if let Some(FrameDrawOp::Images {
+                                texture_key: prev_key,
+                                range,
+                            }) = self.frame_ops.last_mut()
+                            {
+                                if *prev_key == texture_key {
+                                    range.end = idx + 1;
+                                } else {
+                                    self.frame_ops.push(FrameDrawOp::Images {
+                                        texture_key,
+                                        range: idx..idx + 1,
+                                    });
+                                    stats.draw_calls += 1;
+                                }
+                            } else {
+                                self.frame_ops.push(FrameDrawOp::Images {
+                                    texture_key,
+                                    range: idx..idx + 1,
+                                });
+                                stats.draw_calls += 1;
+                            }
+                        }
+                    }
+                    SceneNode::Path(path) => {
+                        let Some(scissor) = clips.scissor_rect(scale, fb_w, fb_h) else {
+                            stats.skipped_clipped += 1;
+                            continue;
+                        };
+                        self.path_scratch.clear();
+                        PathSegmentInstance::emit_from_vector_path(
+                            path,
+                            transforms.current(),
+                            scale,
+                            &mut self.path_scratch,
+                        );
+                        if !self.path_scratch.is_empty() {
+                            ensure_scissor!(scissor);
+                            let start_idx = self.path_instances.staging.len() as u32;
+                            for seg in self.path_scratch.drain(..) {
+                                self.path_instances.push(seg);
+                            }
+                            let end_idx = self.path_instances.staging.len() as u32;
+                            stats.path_segment_count += (end_idx - start_idx) as usize;
+                            if let Some(FrameDrawOp::Paths(range)) = self.frame_ops.last_mut() {
+                                range.end = end_idx;
+                            } else {
+                                self.frame_ops.push(FrameDrawOp::Paths(start_idx..end_idx));
                                 stats.draw_calls += 1;
                             }
                         }
@@ -2763,166 +4643,233 @@ mod desktop_impl {
                             continue;
                         }
 
-                        let capped_text = TextShaper::truncate_run_text(&run.text);
-                        let shaped = self.shaper.get_or_shape_cached(run, capped_text);
-                        let glyph_start_idx = self.glyph_instances.staging.len() as u32;
-                        let mut reset_occurred = false;
+                        let xform = transforms.current();
+                        let phys_xform = xform.to_physical(scale);
+                        if !phys_xform.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let xform_abcd = [phys_xform[0], phys_xform[1], phys_xform[2], phys_xform[3]];
+                        let xform_t = [phys_xform[4], phys_xform[5], 0.0, 0.0];
 
-                        let run_x_px = run.origin.x * scale;
-                        for layout_run in &shaped.runs {
-                            let run_y = run.origin.y + layout_run.line_y;
-                            let run_y_px = run_y * scale;
-                            if !run_y.is_finite()
-                                || !run_y_px.is_finite()
-                                || run_y_px.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
-                            {
+                        let clip_log = clips.current();
+                        let is_long = run.text.len() > TextShaper::MAX_SINGLE_SHAPE_BYTES;
+                        let cull_horizontal = is_long && xform.is_identity();
+                        let vis_min_x = clip_log.min_x() - run.font_size * 4.0;
+                        let vis_max_x = clip_log.max_x() + run.font_size * 4.0;
+
+                        let mut remaining = run.text.as_str();
+                        let mut chunk_offset_x = 0.0_f32;
+                        let mut total_line_w = 0.0_f32;
+                        let mut deco_line_y = run.font_size * 0.8;
+
+                        let mut glyph_start_idx = self.glyph_instances.staging.len() as u32;
+
+                        while !remaining.is_empty() {
+                            let (chunk, rest) = if is_long {
+                                split_chunk_at_char_boundary(
+                                    remaining,
+                                    TextShaper::LONG_LINE_CHUNK_BYTES,
+                                )
+                            } else {
+                                (remaining, "")
+                            };
+                            remaining = rest;
+
+                            let chunk_origin_x = run.origin.x + chunk_offset_x;
+                            if cull_horizontal && chunk_origin_x > vis_max_x {
+                                break;
+                            }
+
+                            let shaped = self.shaper.get_or_shape_cached(run, chunk);
+                            let chunk_w = shaped.max_line_w;
+                            deco_line_y = shaped.last_line_y;
+
+                            if cull_horizontal && (chunk_origin_x + chunk_w) < vis_min_x {
+                                chunk_offset_x += chunk_w;
+                                total_line_w = chunk_offset_x;
                                 continue;
                             }
-                            for g in &layout_run.glyphs {
-                                let g_px = (run.origin.x + g.x) * scale;
-                                let g_py = (run_y + g.y) * scale;
-                                if !g_px.is_finite()
-                                    || !g_py.is_finite()
-                                    || g_px.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
-                                    || g_py.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
+
+                            let run_x_px = chunk_origin_x * scale;
+                            for layout_run in &shaped.runs {
+                                let run_y = run.origin.y + layout_run.line_y;
+                                let run_y_px = run_y * scale;
+                                if !run_y.is_finite()
+                                    || !run_y_px.is_finite()
+                                    || run_y_px.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
                                 {
                                     continue;
                                 }
-                                let phys = g.physical((run_x_px, run_y_px), scale);
-                                let key = glyph_cache_key_from_cosmic(phys.cache_key);
-                                let rect_opt = if let Some(hit) = self.atlas_allocator.get(&key) {
-                                    Some(hit)
-                                } else {
-                                    let raster = {
-                                        let img_opt = self
-                                            .shaper
-                                            .swash_cache
-                                            .get_image(&mut self.shaper.font_system, phys.cache_key)
-                                            .as_ref();
-                                        img_opt.map(|img| {
-                                            let is_color = convert_swash_image_to_rgba8_into(
-                                                &mut self.rgba_scratch,
-                                                img.content,
-                                                &img.data,
-                                            );
-                                            (
-                                                img.placement.width,
-                                                img.placement.height,
-                                                img.placement.left,
-                                                img.placement.top,
-                                                is_color,
-                                            )
-                                        })
-                                    };
-                                    let Some((gw, gh, left, top, is_color)) = raster else {
+                                for g in &layout_run.glyphs {
+                                    let g_log_x = chunk_origin_x + g.x;
+                                    if cull_horizontal
+                                        && (g_log_x + g.w < vis_min_x || g_log_x > vis_max_x)
+                                    {
                                         continue;
+                                    }
+                                    let g_px = g_log_x * scale;
+                                    let g_py = (run_y + g.y) * scale;
+                                    if !g_px.is_finite()
+                                        || !g_py.is_finite()
+                                        || g_px.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
+                                        || g_py.abs() > TextShaper::MAX_SAFE_TEXT_ORIGIN_PX
+                                    {
+                                        continue;
+                                    }
+                                    let phys = g.physical((run_x_px, run_y_px), scale);
+                                    let key = glyph_cache_key_from_cosmic(phys.cache_key, aa_mode);
+                                    let rect_opt = if let Some(hit) = self.atlas_allocator.get(&key)
+                                    {
+                                        Some(hit)
+                                    } else {
+                                        let Some((gw, gh, left, top, glyph_kind)) =
+                                            self.shaper.rasterize_glyph_rgba8(
+                                                phys.cache_key,
+                                                aa_mode,
+                                                &mut self.rgba_scratch,
+                                            )
+                                        else {
+                                            continue;
+                                        };
+                                        let is_color = glyph_kind == 1;
+                                        match self.atlas_allocator.try_insert_without_reset(
+                                            key, gw, gh, left, top, is_color,
+                                        ) {
+                                            AtlasTryInsertResult::Hit(r) => Some(r),
+                                            AtlasTryInsertResult::Allocated(r) => {
+                                                self.upload_glyph_to_atlas(r, &self.rgba_scratch);
+                                                Some(r)
+                                            }
+                                            AtlasTryInsertResult::Full => {
+                                                // CRITICAL FIX: Flush all pending draws using the OLD
+                                                // atlas BEFORE resetting & overwriting the GPU texture!
+                                                commit_glyph_batch!(glyph_start_idx, scissor);
+                                                self.flush_render_pass(
+                                                    target_view,
+                                                    clear_color,
+                                                    pass_index == 0,
+                                                    &mut stats,
+                                                );
+                                                pass_index += 1;
+                                                let _ = active_scissor.take();
+                                                glyph_start_idx = 0;
+
+                                                self.atlas_allocator.reset();
+                                                self.shaper.reset_swash_cache();
+                                                self.clear_atlas_texture();
+
+                                                match self.atlas_allocator.try_insert_without_reset(
+                                                    key, gw, gh, left, top, is_color,
+                                                ) {
+                                                    AtlasTryInsertResult::Allocated(r)
+                                                    | AtlasTryInsertResult::Hit(r) => {
+                                                        self.upload_glyph_to_atlas(
+                                                            r,
+                                                            &self.rgba_scratch,
+                                                        );
+                                                        Some(r)
+                                                    }
+                                                    _ => None,
+                                                }
+                                            }
+                                            AtlasTryInsertResult::TooLarge => None,
+                                        }
                                     };
-                                    self.shaper.note_swash_raster();
-                                    match self.atlas_allocator.insert(
-                                        key, gw, gh, left, top, is_color,
-                                    ) {
-                                        AtlasInsertResult::Hit(r)
-                                        | AtlasInsertResult::Allocated(r) => {
-                                            self.upload_glyph_to_atlas(r, &self.rgba_scratch);
-                                            Some(r)
-                                        }
-                                        AtlasInsertResult::AllocatedAfterReset(r) => {
-                                            reset_occurred = true;
-                                            self.shaper.reset_swash_cache();
-                                            self.clear_atlas_texture();
-                                            self.upload_glyph_to_atlas(r, &self.rgba_scratch);
-                                            Some(r)
-                                        }
-                                        AtlasInsertResult::TooLarge => None,
-                                    }
-                                };
 
-                                if let Some(rect) = rect_opt {
-                                    if rect.width > 0 && rect.height > 0 {
-                                        let gx = phys.x as f32 + rect.left as f32;
-                                        let gy = phys.y as f32 - rect.top as f32;
-                                        self.glyph_instances.push(GlyphInstance {
-                                            pos_size: [
-                                                gx,
-                                                gy,
-                                                rect.width as f32,
-                                                rect.height as f32,
-                                            ],
-                                            uv_rect: rect.uv_rect(atlas_w, atlas_h),
-                                            color: [
-                                                run.color.r,
-                                                run.color.g,
-                                                run.color.b,
-                                                run.color.a,
-                                            ],
-                                            mode: [
-                                                if rect.is_color { 1.0 } else { 0.0 },
-                                                0.0,
-                                                0.0,
-                                                0.0,
-                                            ],
-                                        });
+                                    if let Some(rect) = rect_opt {
+                                        if rect.width > 0 && rect.height > 0 {
+                                            let gx = phys.x as f32 + rect.left as f32;
+                                            let gy = phys.y as f32 - rect.top as f32;
+                                            let mode_kind = if rect.is_color {
+                                                1.0
+                                            } else if aa_mode.is_subpixel() {
+                                                2.0
+                                            } else {
+                                                0.0
+                                            };
+                                            self.glyph_instances.push(GlyphInstance {
+                                                pos_size: [
+                                                    gx,
+                                                    gy,
+                                                    rect.width as f32,
+                                                    rect.height as f32,
+                                                ],
+                                                uv_rect: rect.uv_rect(atlas_w, atlas_h),
+                                                color: [
+                                                    run.color.r,
+                                                    run.color.g,
+                                                    run.color.b,
+                                                    run.color.a,
+                                                ],
+                                                mode: [mode_kind, linear_flag, 0.0, 0.0],
+                                                xform_abcd,
+                                                xform_t,
+                                            });
+                                        }
                                     }
                                 }
                             }
-                        }
 
-                        let glyph_end_idx = self.glyph_instances.staging.len() as u32;
-                        if glyph_end_idx > glyph_start_idx {
-                            let added = (glyph_end_idx - glyph_start_idx) as usize;
-                            stats.glyph_count += added;
-                            if reset_occurred {
-                                active_scissor = None;
-                            }
-                            ensure_scissor!(scissor);
-                            if !reset_occurred {
-                                if let Some(FrameDrawOp::Glyphs(range)) = self.frame_ops.last_mut()
-                                {
-                                    range.end = glyph_end_idx;
-                                } else {
-                                    self.frame_ops
-                                        .push(FrameDrawOp::Glyphs(glyph_start_idx..glyph_end_idx));
-                                    stats.draw_calls += 1;
-                                }
+                            if is_long {
+                                chunk_offset_x += chunk_w;
+                                total_line_w = chunk_offset_x;
                             } else {
-                                self.frame_ops
-                                    .push(FrameDrawOp::Glyphs(glyph_start_idx..glyph_end_idx));
-                                stats.draw_calls += 1;
+                                total_line_w = total_line_w.max(chunk_w);
                             }
                         }
 
-                        if run.underline && shaped.max_line_w > 0.0 {
-                            let uw = shaped.max_line_w * scale;
-                            let uh = (1.0 * scale).max(1.0);
-                            let ux = run.origin.x * scale;
-                            let uy = (run.origin.y + shaped.last_line_y + 2.0) * scale;
-                            if ux.is_finite()
-                                && uy.is_finite()
-                                && uw.is_finite()
-                                && uh.is_finite()
-                                && uw > 0.0
-                                && uh > 0.0
-                            {
-                                ensure_scissor!(scissor);
-                                let idx = self.quad_instances.push(QuadInstance {
-                                    bounds: [ux, uy, uw, uh],
-                                    bg_color: [run.color.r, run.color.g, run.color.b, run.color.a],
-                                    border_color: [0.0; 4],
-                                    border_widths: [0.0; 4],
-                                    corner_radii: [0.0; 4],
-                                });
-                                stats.quad_count += 1;
-                                if let Some(FrameDrawOp::Quads(range)) = self.frame_ops.last_mut() {
-                                    range.end = idx + 1;
-                                } else {
-                                    self.frame_ops.push(FrameDrawOp::Quads(idx..idx + 1));
-                                    stats.draw_calls += 1;
+                        commit_glyph_batch!(glyph_start_idx, scissor);
+
+                        // Text decorations: underline, strikethrough, and overline.
+                        if total_line_w > 0.0 && (run.underline || run.strikethrough || run.overline)
+                        {
+                            let deco_w = total_line_w * scale;
+                            let deco_h = (1.0 * scale).max(1.0);
+                            let deco_x = run.origin.x * scale;
+                            let deco_color = [run.color.r, run.color.g, run.color.b, run.color.a];
+
+                            let mut emit_deco = |y_logical: f32| {
+                                let dy = y_logical * scale;
+                                if deco_x.is_finite()
+                                    && dy.is_finite()
+                                    && deco_w.is_finite()
+                                    && deco_h.is_finite()
+                                    && deco_w > 0.0
+                                    && deco_h > 0.0
+                                {
+                                    push_quad_op!(
+                                        QuadInstance {
+                                            bounds: [deco_x, dy, deco_w, deco_h],
+                                            bg_color: deco_color,
+                                            border_color: [0.0; 4],
+                                            border_widths: [0.0; 4],
+                                            corner_radii: [0.0; 4],
+                                            xform_abcd,
+                                            xform_t,
+                                        },
+                                        scissor
+                                    );
                                 }
+                            };
+
+                            if run.underline {
+                                emit_deco(run.origin.y + deco_line_y + 2.0);
+                            }
+                            if run.strikethrough {
+                                emit_deco(run.origin.y + deco_line_y - run.font_size * 0.32);
+                            }
+                            if run.overline {
+                                emit_deco(
+                                    run.origin.y + (deco_line_y - run.font_size * 0.85).max(0.0),
+                                );
                             }
                         }
                     }
                 }
             }
+
+            // Always flush final pass (ensures pass 0 clears the framebuffer even on an empty scene).
+            self.flush_render_pass(target_view, clear_color, pass_index == 0, &mut stats);
 
             if self.rgba_scratch.capacity() > 65_536 {
                 self.rgba_scratch.shrink_to(16_384);
@@ -2955,14 +4902,6 @@ mod desktop_impl {
                     .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
                 self.last_uploaded_globals = Some(globals);
             }
-
-            let stats = self.record_scene_into_frame_buffers(scene);
-            self.quad_instances.upload(&self.device, &self.queue);
-            self.shadow_instances.upload(&self.device, &self.queue);
-            self.glyph_instances.upload(&self.device, &self.queue);
-
-            let fb_w = self.physical_width;
-            let fb_h = self.physical_height;
 
             let surface_frame = match &self.target {
                 RenderTarget::WindowSurface { surface, config } => {
@@ -3016,93 +4955,19 @@ mod desktop_impl {
                 RenderTarget::Offscreen { .. } => None,
             };
 
-            let target_view_owned;
-            let target_view: &wgpu::TextureView = match (&self.target, &surface_frame) {
+            let target_view: Arc<wgpu::TextureView> = match (&self.target, &surface_frame) {
                 (RenderTarget::WindowSurface { config, .. }, Some(frame)) => {
-                    target_view_owned = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+                    Arc::new(frame.texture.create_view(&wgpu::TextureViewDescriptor {
                         format: Some(config.format.remove_srgb_suffix()),
                         ..Default::default()
-                    });
-                    &target_view_owned
+                    }))
                 }
-                (RenderTarget::Offscreen { view, .. }, _) => view,
+                (RenderTarget::Offscreen { view, .. }, _) => Arc::clone(view),
                 _ => return,
             };
 
-            let mut encoder = self
-                .device
-                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("rustcode_render_encoder"),
-                });
+            let stats = self.record_and_submit_scene(scene, &target_view);
 
-            {
-                let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("rustcode_main_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: target_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.117,
-                                g: 0.117,
-                                b: 0.117,
-                                a: 1.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-
-                pass.set_scissor_rect(0, 0, fb_w, fb_h);
-                pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                let mut active_pipeline: Option<ActivePipeline> = None;
-                for op in &self.frame_ops {
-                    match op {
-                        FrameDrawOp::SetScissor([x, y, w, h]) => {
-                            if *w > 0 && *h > 0 && x + w <= fb_w && y + h <= fb_h {
-                                pass.set_scissor_rect(*x, *y, *w, *h);
-                            }
-                        }
-                        FrameDrawOp::Quads(range) if !range.is_empty() => {
-                            if let Some(buf) = self.quad_instances.buffer() {
-                                if active_pipeline != Some(ActivePipeline::Quad) {
-                                    pass.set_pipeline(&self.quad_pipeline);
-                                    pass.set_vertex_buffer(0, buf.slice(..));
-                                    active_pipeline = Some(ActivePipeline::Quad);
-                                }
-                                pass.draw(0..6, range.clone());
-                            }
-                        }
-                        FrameDrawOp::Shadows(range) if !range.is_empty() => {
-                            if let Some(buf) = self.shadow_instances.buffer() {
-                                if active_pipeline != Some(ActivePipeline::Shadow) {
-                                    pass.set_pipeline(&self.shadow_pipeline);
-                                    pass.set_vertex_buffer(0, buf.slice(..));
-                                    active_pipeline = Some(ActivePipeline::Shadow);
-                                }
-                                pass.draw(0..6, range.clone());
-                            }
-                        }
-                        FrameDrawOp::Glyphs(range) if !range.is_empty() => {
-                            if let Some(buf) = self.glyph_instances.buffer() {
-                                if active_pipeline != Some(ActivePipeline::Glyph) {
-                                    pass.set_pipeline(&self.glyph_pipeline);
-                                    pass.set_bind_group(1, &self.atlas_bind_group, &[]);
-                                    pass.set_vertex_buffer(0, buf.slice(..));
-                                    active_pipeline = Some(ActivePipeline::Glyph);
-                                }
-                                pass.draw(0..6, range.clone());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            self.queue.submit(std::iter::once(encoder.finish()));
             let mut reconfigure_suboptimal = false;
             if let Some(frame) = surface_frame {
                 reconfigure_suboptimal = frame.suboptimal;
@@ -3134,6 +4999,7 @@ mod desktop_impl {
         byte_end: usize,
         x_start: f32,
         x_end: f32,
+        is_rtl: bool,
     }
 
     #[derive(Clone, Debug)]
@@ -3145,7 +5011,7 @@ mod desktop_impl {
     struct CosmicMeasurerState {
         font_system: FontSystem,
         scratch_buffer: Buffer,
-        family_cache: HashMap<String, ResolvedFamily>,
+        family_cache: HashMap<String, ResolvedFontFamily>,
         line_cache: BoundedTextCache<Arc<CachedShapedLine>>,
     }
 
@@ -3178,12 +5044,17 @@ mod desktop_impl {
             italic: bool,
             tab_size: usize,
         ) -> Arc<CachedShapedLine> {
-            let capped = TextShaper::truncate_run_text(text);
             let safe_size = font_size.max(1.0);
+            let safe_lh = if line_height.is_finite() && line_height > 0.0 {
+                line_height.max(1.0)
+            } else {
+                (safe_size * 1.5).round().max(1.0)
+            };
             let lookup = TextShapeKeyLookup {
-                text: capped,
+                text,
                 font_family,
                 font_size_bits: safe_size.to_bits(),
+                line_height_bits: safe_lh.to_bits(),
                 font_weight,
                 letter_spacing_bits: if letter_spacing.is_finite() {
                     letter_spacing.to_bits()
@@ -3195,64 +5066,89 @@ mod desktop_impl {
                 italic,
                 tab_size: tab_size.clamp(1, 64) as u16,
             };
-            if capped.len() <= Self::MAX_CACHED_LINE_BYTES {
+            if text.len() <= Self::MAX_CACHED_LINE_BYTES {
                 if let Some(hit) = self.line_cache.get(&lookup) {
                     return Arc::clone(hit);
                 }
             }
 
-            let safe_lh = if line_height.is_finite() && line_height > 0.0 {
-                line_height
-            } else {
-                (safe_size * 1.5).round().max(1.0)
-            };
-            shape_text_into_buffer(
-                &mut self.font_system,
-                &mut self.scratch_buffer,
-                &mut self.family_cache,
-                capped,
-                font_family,
-                safe_size,
-                safe_lh,
-                font_weight,
-                letter_spacing,
-                ligatures,
-                bold,
-                italic,
-                tab_size,
-            );
-
             let mut total_width = 0.0_f32;
             let mut clusters: Vec<CachedGlyphCluster> = Vec::new();
-            let mut first_run = true;
-            for layout_run in self.scratch_buffer.layout_runs() {
-                total_width = total_width.max(layout_run.line_w);
-                if first_run {
-                    first_run = false;
-                    for g in layout_run.glyphs.iter() {
-                        let x_start = g.x;
-                        let x_end = g.x + g.w;
-                        if let Some(prev) = clusters.last_mut() {
-                            if prev.byte_start == g.start && prev.byte_end == g.end {
-                                prev.x_start = prev.x_start.min(x_start);
-                                prev.x_end = prev.x_end.max(x_end);
-                                continue;
+            let is_long = text.len() > TextShaper::MAX_SINGLE_SHAPE_BYTES;
+            let mut remaining = text;
+            let mut byte_base = 0usize;
+            let mut x_base = 0.0_f32;
+
+            while !remaining.is_empty() {
+                let (chunk, rest) = if is_long {
+                    split_chunk_at_char_boundary(remaining, TextShaper::LONG_LINE_CHUNK_BYTES)
+                } else {
+                    (remaining, "")
+                };
+                remaining = rest;
+
+                shape_text_into_buffer(
+                    &mut self.font_system,
+                    &mut self.scratch_buffer,
+                    &mut self.family_cache,
+                    chunk,
+                    font_family,
+                    safe_size,
+                    safe_lh,
+                    font_weight,
+                    letter_spacing,
+                    ligatures,
+                    bold,
+                    italic,
+                    tab_size,
+                );
+
+                let mut chunk_w = 0.0_f32;
+                let mut first_run = true;
+                for layout_run in self.scratch_buffer.layout_runs() {
+                    chunk_w = chunk_w.max(layout_run.line_w);
+                    if first_run {
+                        first_run = false;
+                        for g in layout_run.glyphs.iter() {
+                            let x_start = x_base + g.x;
+                            let x_end = x_base + g.x + g.w;
+                            let b_start = byte_base + g.start;
+                            let b_end = byte_base + g.end;
+                            let is_rtl = g.level.is_rtl();
+                            if let Some(prev) = clusters.last_mut() {
+                                if prev.byte_start == b_start
+                                    && prev.byte_end == b_end
+                                    && prev.is_rtl == is_rtl
+                                {
+                                    prev.x_start = prev.x_start.min(x_start);
+                                    prev.x_end = prev.x_end.max(x_end);
+                                    continue;
+                                }
                             }
+                            clusters.push(CachedGlyphCluster {
+                                byte_start: b_start,
+                                byte_end: b_end,
+                                x_start,
+                                x_end,
+                                is_rtl,
+                            });
                         }
-                        clusters.push(CachedGlyphCluster {
-                            byte_start: g.start,
-                            byte_end: g.end,
-                            x_start,
-                            x_end,
-                        });
                     }
                 }
+                byte_base += chunk.len();
+                x_base += chunk_w;
+                total_width = x_base;
             }
+
+            // Ensure clusters are strictly ordered left-to-right visually (cosmic-text may emit
+            // RTL run glyphs in descending visual X order).
+            clusters.sort_by(|a, b| a.x_start.total_cmp(&b.x_start));
+
             let shaped = Arc::new(CachedShapedLine {
                 total_width,
                 clusters,
             });
-            if capped.len() <= Self::MAX_CACHED_LINE_BYTES {
+            if text.len() <= Self::MAX_CACHED_LINE_BYTES {
                 self.line_cache
                     .insert(lookup.to_owned_key(), Arc::clone(&shaped));
             }
@@ -3333,10 +5229,12 @@ mod desktop_impl {
             {
                 return 0.0;
             }
-            let lh = if font.line_height.is_finite() && font.line_height > 0.0 {
-                (spec.font_size * 1.5).round().max(1.0)
+            let lh = if spec.line_height.is_finite() && spec.line_height > 0.0 {
+                spec.line_height
+            } else if font.line_height.is_finite() && font.line_height > 0.0 {
+                font.line_height
             } else {
-                1.0
+                (spec.font_size * 1.5).round().max(1.0)
             };
             let mut state = self.state.lock();
             state
@@ -3355,6 +5253,27 @@ mod desktop_impl {
                 .total_width
         }
 
+        fn measure_line_full_width(&self, line: &str, font: &FontMetrics, tab_size: usize) -> f32 {
+            if line.is_empty() || !font.is_finite() || font.font_size <= 0.0 {
+                return 0.0;
+            }
+            let mut state = self.state.lock();
+            state
+                .shape_cached(
+                    line,
+                    &font.font_family,
+                    font.font_size,
+                    font.line_height,
+                    font.font_weight,
+                    font.letter_spacing,
+                    &font.font_ligatures,
+                    false,
+                    false,
+                    tab_size,
+                )
+                .total_width
+        }
+
         fn measure_line_prefix_width(
             &self,
             line: &str,
@@ -3362,11 +5281,11 @@ mod desktop_impl {
             font: &FontMetrics,
             tab_size: usize,
         ) -> f32 {
-            if line.is_empty() || byte_end == 0 || !font.is_finite() || font.font_size <= 0.0 {
+            if line.is_empty() || !font.is_finite() || font.font_size <= 0.0 {
                 return 0.0;
             }
             let clamped = clamp_to_char_boundary(line, byte_end);
-            if clamped == 0 {
+            if clamped == 0 && !line_may_have_rtl(line) {
                 return 0.0;
             }
             let shaped = {
@@ -3384,10 +5303,46 @@ mod desktop_impl {
                     tab_size,
                 )
             };
-            let capped_len = TextShaper::truncate_run_text(line).len();
-            if clamped >= capped_len {
-                return shaped.total_width;
+            let has_rtl_cluster = shaped.clusters.iter().any(|c| c.is_rtl);
+            if !has_rtl_cluster {
+                if clamped == 0 {
+                    return 0.0;
+                }
+                if clamped >= line.len() {
+                    return shaped.total_width;
+                }
+                if let Some(inside) = shaped
+                    .clusters
+                    .iter()
+                    .find(|c| c.byte_start < clamped && clamped < c.byte_end)
+                {
+                    let seg = &line[inside.byte_start..inside.byte_end];
+                    let total_g = UnicodeSegmentation::graphemes(seg, true).count();
+                    if total_g > 1 {
+                        let prefix_g =
+                            UnicodeSegmentation::graphemes(&line[inside.byte_start..clamped], true)
+                                .count();
+                        let t = prefix_g as f32 / total_g as f32;
+                        return inside.x_start + (inside.x_end - inside.x_start) * t;
+                    }
+                    return inside.x_start;
+                }
+                if let Some(exact) = shaped.clusters.iter().rfind(|c| c.byte_end == clamped) {
+                    return exact.x_end;
+                }
+                if let Some(next) = shaped.clusters.iter().find(|c| c.byte_start == clamped) {
+                    return next.x_start;
+                }
+                return shaped
+                    .clusters
+                    .iter()
+                    .filter(|c| c.byte_end <= clamped)
+                    .map(|c| c.x_end)
+                    .max_by(|a, b| a.total_cmp(b))
+                    .unwrap_or(0.0);
             }
+
+            // BiDi/RTL-aware caret X lookup over visually ordered clusters.
             if let Some(inside) = shaped
                 .clusters
                 .iter()
@@ -3400,23 +5355,46 @@ mod desktop_impl {
                         UnicodeSegmentation::graphemes(&line[inside.byte_start..clamped], true)
                             .count();
                     let t = prefix_g as f32 / total_g as f32;
-                    return inside.x_start + (inside.x_end - inside.x_start) * t;
+                    return if inside.is_rtl {
+                        inside.x_end - (inside.x_end - inside.x_start) * t
+                    } else {
+                        inside.x_start + (inside.x_end - inside.x_start) * t
+                    };
                 }
-                return inside.x_start;
+                return if inside.is_rtl {
+                    inside.x_end
+                } else {
+                    inside.x_start
+                };
             }
-            if let Some(exact) = shaped.clusters.iter().rfind(|c| c.byte_end == clamped) {
-                return exact.x_end;
-            }
+            // Downstream affinity: prefer leading edge of cluster starting at `clamped`,
+            // else trailing edge of cluster ending at `clamped`.
             if let Some(next) = shaped.clusters.iter().find(|c| c.byte_start == clamped) {
-                return next.x_start;
+                return if next.is_rtl {
+                    next.x_end
+                } else {
+                    next.x_start
+                };
             }
-            shaped
-                .clusters
-                .iter()
-                .filter(|c| c.byte_end <= clamped)
-                .map(|c| c.x_end)
-                .max_by(|a, b| a.total_cmp(b))
-                .unwrap_or(0.0)
+            if let Some(prev) = shaped.clusters.iter().rfind(|c| c.byte_end == clamped) {
+                return if prev.is_rtl {
+                    prev.x_start
+                } else {
+                    prev.x_end
+                };
+            }
+            let base_dir = BidiLineLayout::analyze(line, None).base_direction;
+            if clamped >= line.len() {
+                if base_dir == TextDirection::Rtl {
+                    0.0
+                } else {
+                    shaped.total_width
+                }
+            } else if base_dir == TextDirection::Rtl {
+                shaped.total_width
+            } else {
+                0.0
+            }
         }
 
         fn hit_test_line_utf16(
@@ -3429,7 +5407,6 @@ mod desktop_impl {
         ) -> usize {
             if line.is_empty()
                 || !rel_x.is_finite()
-                || rel_x <= 0.0
                 || !font.is_finite()
                 || font.font_size <= 0.0
             {
@@ -3450,8 +5427,30 @@ mod desktop_impl {
                     tab_size,
                 )
             };
-            if shaped.clusters.is_empty() || rel_x >= shaped.total_width {
-                return line.encode_utf16().count();
+            if shaped.clusters.is_empty() {
+                return if rel_x <= 0.0 {
+                    0
+                } else {
+                    line.encode_utf16().count()
+                };
+            }
+            if rel_x <= 0.0 {
+                let first = &shaped.clusters[0];
+                let edge_byte = if first.is_rtl {
+                    first.byte_end.min(line.len())
+                } else {
+                    first.byte_start.min(line.len())
+                };
+                return line[..edge_byte].encode_utf16().count();
+            }
+            if rel_x >= shaped.total_width {
+                let last = shaped.clusters.last().expect("non-empty");
+                let edge_byte = if last.is_rtl {
+                    last.byte_start.min(line.len())
+                } else {
+                    last.byte_end.min(line.len())
+                };
+                return line[..edge_byte].encode_utf16().count();
             }
             for c in &shaped.clusters {
                 let seg_end = c.byte_end.min(line.len());
@@ -3461,31 +5460,52 @@ mod desktop_impl {
                     UnicodeSegmentation::grapheme_indices(seg, true).collect();
                 if graphemes.len() > 1 {
                     let slot_w = (c.x_end - c.x_start) / graphemes.len() as f32;
-                    for (i, (rel_b, g)) in graphemes.iter().enumerate() {
-                        let sx = c.x_start + i as f32 * slot_w;
-                        let ex = sx + slot_w;
-                        let threshold = if round { (sx + ex) * 0.5 } else { ex };
-                        if rel_x < threshold {
-                            return line[..seg_start + *rel_b].encode_utf16().count();
+                    if c.is_rtl {
+                        for (i, (rel_b, g)) in graphemes.iter().rev().enumerate() {
+                            let sx = c.x_start + i as f32 * slot_w;
+                            let ex = sx + slot_w;
+                            let threshold = if round { (sx + ex) * 0.5 } else { ex };
+                            if rel_x < threshold {
+                                let end_b = seg_start + *rel_b + g.len();
+                                return line[..end_b].encode_utf16().count();
+                            }
+                            if i + 1 == graphemes.len() && rel_x <= c.x_end {
+                                return line[..seg_start + *rel_b].encode_utf16().count();
+                            }
                         }
-                        if i + 1 == graphemes.len() && rel_x <= c.x_end {
-                            let end_b = seg_start + *rel_b + g.len();
-                            return line[..end_b].encode_utf16().count();
+                    } else {
+                        for (i, (rel_b, g)) in graphemes.iter().enumerate() {
+                            let sx = c.x_start + i as f32 * slot_w;
+                            let ex = sx + slot_w;
+                            let threshold = if round { (sx + ex) * 0.5 } else { ex };
+                            if rel_x < threshold {
+                                return line[..seg_start + *rel_b].encode_utf16().count();
+                            }
+                            if i + 1 == graphemes.len() && rel_x <= c.x_end {
+                                let end_b = seg_start + *rel_b + g.len();
+                                return line[..end_b].encode_utf16().count();
+                            }
                         }
                     }
-                } else if round {
+                } else if rel_x <= c.x_end {
                     let mid = (c.x_start + c.x_end) * 0.5;
-                    if rel_x < mid {
-                        return line[..seg_start].encode_utf16().count();
-                    }
-                    if rel_x <= c.x_end {
-                        return line[..seg_end].encode_utf16().count();
-                    }
-                } else if rel_x < c.x_end {
-                    return line[..seg_start].encode_utf16().count();
+                    let pick_left = if round { rel_x < mid } else { true };
+                    let target_byte = match (c.is_rtl, pick_left) {
+                        (false, true) => seg_start,
+                        (false, false) => seg_end,
+                        (true, true) => seg_end,
+                        (true, false) => seg_start,
+                    };
+                    return line[..target_byte].encode_utf16().count();
                 }
             }
-            line.encode_utf16().count()
+            let last = shaped.clusters.last().expect("non-empty");
+            let edge_byte = if last.is_rtl {
+                last.byte_start.min(line.len())
+            } else {
+                last.byte_end.min(line.len())
+            };
+            line[..edge_byte].encode_utf16().count()
         }
     }
 
@@ -4113,5 +6133,430 @@ mod tests {
                 "expected 2.0x Retina glyph ink ({ink_2x}) to be >2x the 1.0x ink ({ink_1x})"
             );
         }
+    }
+
+    #[test]
+    fn test_linear_light_glyph_coverage_extremes_and_monotonicity() {
+        // White text on dark background: exact linear-light blend = cov^(1/2.2) > cov
+        let white_half = linear_light_glyph_coverage(0.5, Rgba::white());
+        let expected_white = 0.5_f32.powf(1.0 / 2.2);
+        assert!((white_half - expected_white).abs() < 1e-4);
+        assert!(white_half > 0.5);
+
+        // Black text on light background: exact linear-light blend = 1 - (1 - cov)^(1/2.2) < cov
+        let black_half = linear_light_glyph_coverage(0.5, Rgba::black());
+        let expected_black = 1.0 - 0.5_f32.powf(1.0 / 2.2);
+        assert!((black_half - expected_black).abs() < 1e-4);
+        assert!(black_half < 0.5);
+
+        assert_eq!(linear_light_glyph_coverage(0.0, Rgba::white()), 0.0);
+        assert_eq!(linear_light_glyph_coverage(1.0, Rgba::black()), 1.0);
+    }
+
+    #[test]
+    fn test_transform_stack_and_extended_scene_batch_builder() {
+        use crate::render::scene::{ImageData, ImageQuad, RoundedShadow, VectorPath};
+
+        let mut xforms = TransformStack::new();
+        assert!(xforms.is_identity());
+        xforms.pop(); // unbalanced pop is safe no-op
+        xforms.push(Transform2D::translate(10.0, 20.0));
+        xforms.push(Transform2D::scale(2.0, 2.0));
+        let p = xforms.current().apply_point(Point::new(3.0, 4.0));
+        assert!((p.x - 16.0).abs() < 1e-4);
+        assert!((p.y - 28.0).abs() < 1e-4);
+        xforms.pop();
+        xforms.pop();
+        assert!(xforms.is_identity());
+
+        let mut scene = Scene::new();
+        scene.push_rounded_shadow(RoundedShadow::new(
+            Shadow::new(
+                Rect::from_xywh(10.0, 10.0, 100.0, 50.0),
+                Point::new(0.0, 4.0),
+                6.0,
+                0.0,
+                Rgba::new(0.0, 0.0, 0.0, 0.4),
+            ),
+            Corners::new(2.0, 4.0, 6.0, 8.0),
+        ));
+        let img = ImageData::from_rgba8(4, 4, vec![255; 64]).unwrap();
+        scene.push_transform(Transform2D::rotate_around(0.25, Point::new(50.0, 50.0)));
+        scene.push_image(ImageQuad::new(Rect::from_xywh(20.0, 20.0, 32.0, 32.0), img));
+        scene.push_path(VectorPath::wavy_underline(
+            Point::new(10.0, 80.0),
+            60.0,
+            Rgba::from_hex("#ff0000").unwrap(),
+            1.5,
+            1.5,
+            6.0,
+        ));
+        scene.push_path(VectorPath::dashed_rect(
+            Rect::from_xywh(100.0, 20.0, 40.0, 30.0),
+            Corners::all(4.0),
+            Rgba::white(),
+            1.0,
+            4.0,
+            2.0,
+        ));
+        scene.pop_transform();
+
+        let batch = SceneBatchBuilder::build_non_text(
+            &scene,
+            Rect::from_xywh(0.0, 0.0, 800.0, 600.0),
+            2.0,
+            1600,
+            1200,
+        );
+        assert_eq!(batch.stats.shadow_count, 1);
+        assert_eq!(batch.stats.image_count, 1);
+        assert!(batch.stats.path_segment_count >= 5);
+        // Verify rounded shadow preserved distinct per-corner radii scaled by 2.0
+        if let Some(DrawCommand::DrawShadows(shadows)) =
+            batch.commands.iter().find(|c| matches!(c, DrawCommand::DrawShadows(_)))
+        {
+            assert_eq!(shadows[0].corner_radii, [4.0, 8.0, 12.0, 16.0]);
+        } else {
+            panic!("expected DrawShadows command");
+        }
+    }
+
+    #[test]
+    fn test_atlas_try_insert_without_reset_signals_full_without_mutating() {
+        let mut atlas = GlyphAtlasAllocator::new(32, 32);
+        let base_key = GlyphCacheKey {
+            font_id: 7,
+            glyph_id: 1,
+            font_size_bits: 14.0_f32.to_bits(),
+            x_bin: 0,
+            y_bin: 0,
+            flags: 0,
+        };
+        let mut inserted = 0usize;
+        let mut saw_full = false;
+        for gid in 1..20u16 {
+            let k = GlyphCacheKey {
+                glyph_id: gid,
+                ..base_key
+            };
+            match atlas.try_insert_without_reset(k, 14, 14, 0, 12, false) {
+                AtlasTryInsertResult::Allocated(_) => inserted += 1,
+                AtlasTryInsertResult::Full => {
+                    saw_full = true;
+                    break;
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert!(inserted >= 1);
+        assert!(saw_full, "expected Full signal before clearing existing entries");
+        assert_eq!(atlas.reset_count(), 0);
+        // Previously inserted glyph must still be intact in atlas!
+        assert!(atlas.get(&base_key).is_some());
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_wgpu_mid_frame_glyph_atlas_overflow_splits_render_pass_without_corruption() {
+        let Ok(mut surface) = WgpuRenderSurface::new_headless_with_atlas_size(400, 160, 1.0, 64)
+        else {
+            return;
+        };
+
+        let bg = Rgba::from_hex("#101010").unwrap();
+        let mut scene = Scene::new().with_clear_color(bg);
+        let lines = [
+            "ABCDEFGHIJKLM",
+            "NOPQRSTUVWXYZ",
+            "abcdefghijklm",
+            "nopqrstuvwxyz",
+            "0123456789!@#",
+        ];
+        for (idx, line) in lines.iter().enumerate() {
+            let y = 8.0 + idx as f32 * 28.0;
+            scene.push_text(
+                GlyphRun::new(
+                    (*line).to_string(),
+                    Point::new(10.0, y),
+                    Rect::from_xywh(10.0, y, 380.0, 26.0),
+                    Rgba::white(),
+                    20.0,
+                )
+                .with_font_family("monospace"),
+            );
+        }
+
+        surface.render_scene(&scene);
+        let stats = *surface.last_frame_stats();
+        assert!(
+            stats.atlas_resets >= 1,
+            "tiny 64x64 atlas must overflow on 65 unique 20px glyphs: {stats:?}"
+        );
+        assert!(
+            stats.render_passes >= 2,
+            "mid-frame atlas overflow must flush into >= 2 render passes: {stats:?}"
+        );
+
+        let rgba = surface.read_rgba().expect("read_rgba");
+        let count_bright = |y0: u32, y1: u32| -> usize {
+            let mut n = 0usize;
+            for y in y0..y1 {
+                for x in 0..400u32 {
+                    let i = ((y * 400 + x) * 4) as usize;
+                    if rgba[i] > 80 || rgba[i + 1] > 80 || rgba[i + 2] > 80 {
+                        n += 1;
+                    }
+                }
+            }
+            n
+        };
+        // Both first line (pre-overflow pass) and last line (post-overflow pass) must have intact ink!
+        let first_line_ink = count_bright(4, 36);
+        let last_line_ink = count_bright(116, 156);
+        assert!(
+            first_line_ink > 30,
+            "first line rendered BEFORE atlas overflow was corrupted (ink={first_line_ink})"
+        );
+        assert!(
+            last_line_ink > 30,
+            "last line rendered AFTER atlas overflow was missing (ink={last_line_ink})"
+        );
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_wgpu_extended_primitives_clear_color_svg_wavy_decorations_transforms_subpixel() {
+        use crate::render::scene::{ImageQuad, VectorPath};
+        use crate::render::svg::rasterize_svg;
+
+        let Ok(mut surface) = WgpuRenderSurface::new_headless(320, 200, 1.0) else {
+            return;
+        };
+
+        let clear = Rgba::from_hex("#123456").unwrap();
+        let mut scene = Scene::new().with_clear_color(clear);
+
+        // 1. SVG rasterized icon pushed as ImageQuad
+        let svg_bytes = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+            <rect x="0" y="0" width="16" height="16" fill="currentColor"/>
+        </svg>"##;
+        let svg_img = rasterize_svg(
+            svg_bytes,
+            24.0,
+            24.0,
+            1.0,
+            Some(Rgba::from_hex("#00ff00").unwrap()),
+        )
+        .expect("svg rasterize");
+        scene.push_image(ImageQuad::new(
+            Rect::from_xywh(16.0, 16.0, 24.0, 24.0),
+            svg_img,
+        ));
+
+        // 2. Wavy red diagnostic squiggle + dashed rounded box
+        scene.push_path(VectorPath::wavy_underline(
+            Point::new(16.0, 70.0),
+            120.0,
+            Rgba::from_hex("#ff2020").unwrap(),
+            2.0,
+            3.0,
+            8.0,
+        ));
+        scene.push_path(VectorPath::dashed_rect(
+            Rect::from_xywh(160.0, 16.0, 100.0, 40.0),
+            Corners::all(6.0),
+            Rgba::white(),
+            2.0,
+            6.0,
+            4.0,
+        ));
+
+        // 3. RoundedShadow + decorated GlyphRun (underline + strikethrough + overline) + 2D transform
+        scene.push_rounded_shadow(
+            Shadow::new(
+                Rect::from_xywh(16.0, 100.0, 120.0, 32.0),
+                Point::new(0.0, 4.0),
+                6.0,
+                0.0,
+                Rgba::new(0.0, 0.0, 0.0, 0.5),
+            )
+            .with_corner_radius(8.0),
+        );
+        scene.push_text(
+            GlyphRun::new(
+                "Decorated".to_string(),
+                Point::new(20.0, 104.0),
+                Rect::from_xywh(20.0, 104.0, 140.0, 24.0),
+                Rgba::white(),
+                14.0,
+            )
+            .with_decorations(true, true, true)
+            .with_line_height(22.0)
+            .with_tab_size(8),
+        );
+        scene.push_transform(Transform2D::rotate_around(
+            std::f32::consts::FRAC_PI_4,
+            Point::new(220.0, 120.0),
+        ));
+        scene.push_text(GlyphRun::new(
+            "X".to_string(),
+            Point::new(212.0, 108.0),
+            Rect::from_xywh(200.0, 100.0, 40.0, 40.0),
+            Rgba::from_hex("#ffff00").unwrap(),
+            16.0,
+        ));
+        scene.pop_transform();
+
+        surface.render_scene(&scene);
+        let stats = *surface.last_frame_stats();
+        assert_eq!(stats.image_count, 1);
+        assert!(stats.path_segment_count >= 5);
+        assert_eq!(stats.shadow_count, 1);
+        // Underline + strikethrough + overline => 3 decoration quads
+        assert_eq!(stats.quad_count, 3);
+
+        let rgba = surface.read_rgba().expect("read_rgba");
+        // Verify theme-driven swapchain clear color at untouched corner pixel (315, 195)
+        let corner = ((195 * 320 + 315) * 4) as usize;
+        assert!((rgba[corner] as i32 - 0x12).abs() <= 2);
+        assert!((rgba[corner + 1] as i32 - 0x34).abs() <= 2);
+        assert!((rgba[corner + 2] as i32 - 0x56).abs() <= 2);
+
+        // Verify green SVG icon rendered at center (28, 28)
+        let icon_px = ((28 * 320 + 28) * 4) as usize;
+        assert!(rgba[icon_px + 1] > 200 && rgba[icon_px] < 30);
+
+        // Verify red wavy squiggle rendered along y in [65..76], x in [20..130]
+        let mut red_pixels = 0usize;
+        for y in 65..76u32 {
+            for x in 20..130u32 {
+                let idx = ((y * 320 + x) * 4) as usize;
+                if rgba[idx] > 180 && rgba[idx + 1] < 80 {
+                    red_pixels += 1;
+                }
+            }
+        }
+        assert!(red_pixels > 40, "expected visible red wavy squiggle (got {red_pixels} px)");
+
+        // Verify configurable LCD subpixel AA modes render cleanly without panicking
+        for mode in [
+            GlyphAaMode::GrayscaleSrgb,
+            GlyphAaMode::SubpixelRgb,
+            GlyphAaMode::SubpixelBgr,
+            GlyphAaMode::GrayscaleLinear,
+        ] {
+            surface.set_glyph_aa_mode(mode);
+            assert_eq!(surface.glyph_aa_mode(), mode);
+            surface.render_scene(&scene);
+            assert!(surface.last_frame_stats().glyph_count > 0);
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_long_line_past_16384_line_height_tab_size_and_cosmic_bidi() {
+        use crate::render::font::FontMetrics;
+
+        let mut shaper = TextShaper::new();
+
+        // 1. GlyphRun respects tab_size and line_height accurately
+        let run_tab2 = GlyphRun::new(
+            "\tx".to_string(),
+            Point::zero(),
+            Rect::from_xywh(0.0, 0.0, 400.0, 24.0),
+            Rgba::white(),
+            14.0,
+        )
+        .with_tab_size(2)
+        .with_line_height(18.0);
+        let run_tab8 = GlyphRun::new(
+            "\tx".to_string(),
+            Point::zero(),
+            Rect::from_xywh(0.0, 0.0, 400.0, 24.0),
+            Rgba::white(),
+            14.0,
+        )
+        .with_tab_size(8)
+        .with_line_height(32.0);
+        let s2 = shaper.shape_run(&run_tab2, 1.0);
+        let s8 = shaper.shape_run(&run_tab8, 1.0);
+        assert!(s8.total_advance_width > s2.total_advance_width);
+        assert!(s8.baseline_y > s2.baseline_y);
+
+        // 2. Line longer than 16,384 characters: scrolled visible tail past column 18,000 renders!
+        let long_text = format!("{}VISIBLE_TAIL", "a".repeat(18_000));
+        let single_w = shaper
+            .shape_run(
+                &GlyphRun::new(
+                    "a".to_string(),
+                    Point::zero(),
+                    Rect::from_xywh(0.0, 0.0, 100.0, 24.0),
+                    Rgba::white(),
+                    14.0,
+                ),
+                1.0,
+            )
+            .total_advance_width;
+        let scrolled_run = GlyphRun::new(
+            long_text.clone(),
+            Point::new(-18_000.0 * single_w, 0.0),
+            Rect::from_xywh(0.0, 0.0, 400.0, 24.0),
+            Rgba::white(),
+            14.0,
+        );
+        let shaped_tail = shaper.shape_run(&scrolled_run, 1.0);
+        assert!(
+            !shaped_tail.glyphs.is_empty(),
+            "visible tail past char 18,000 must NOT be silently truncated at 16,384"
+        );
+
+        // 3. CosmicTextMeasurer measures prefixes past 16,384 accurately without silent clamp
+        let measurer = desktop_text_measurer();
+        let font = FontMetrics::new("monospace", 14.0).with_measurer(measurer);
+        let w_17k = font.line_prefix_width(&long_text, 17_000, 4);
+        let w_18k = font.line_prefix_width(&long_text, 18_000, 4);
+        assert!(
+            w_18k > w_17k + 100.0,
+            "expected width at 18,000 ({w_18k}) > width at 17,000 ({w_17k})"
+        );
+
+        // 4. CosmicTextMeasurer BiDi/RTL caret X & click hit-test on Hebrew
+        let hebrew = "שלום";
+        let full_w = font.line_full_width(hebrew, 4);
+        assert!(full_w > 0.0);
+        let x_start = font.line_prefix_width(hebrew, 0, 4);
+        let x_end = font.line_prefix_width(hebrew, hebrew.len(), 4);
+        assert!(
+            x_start > x_end,
+            "RTL logical start ({x_start}) must be to the RIGHT of logical end ({x_end})"
+        );
+        // Clicking left edge of RTL Hebrew hits logical end (UTF-16 col 4); right edge hits start (0)
+        assert_eq!(font.hit_test_line_utf16(hebrew, 0.5, 4, true), 4);
+        assert_eq!(font.hit_test_line_utf16(hebrew, full_w - 0.5, 4, true), 0);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_swash_grayscale_mask_encodes_rgba_coverage_and_image_wgsl_samples_before_discard() {
+        let mut rgba = Vec::new();
+        let kind = super::desktop_impl::convert_swash_image_to_rgba8_into(
+            &mut rgba,
+            cosmic_text::SwashContent::Mask,
+            &[0, 64, 255],
+            false,
+        );
+        assert_eq!(kind, 0);
+        assert_eq!(rgba, vec![0, 0, 0, 0, 64, 64, 64, 64, 255, 255, 255, 255]);
+
+        let sample_pos = IMAGE_WGSL
+            .find("textureSample(t_image, s_image, in.uv)")
+            .expect("IMAGE_WGSL must sample t_image");
+        let discard_pos = IMAGE_WGSL
+            .find("discard;")
+            .expect("IMAGE_WGSL has rounded-corner discard");
+        assert!(
+            sample_pos < discard_pos,
+            "IMAGE_WGSL must execute textureSample before non-uniform discard"
+        );
     }
 }

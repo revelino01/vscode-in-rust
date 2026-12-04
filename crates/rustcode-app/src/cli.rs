@@ -82,6 +82,7 @@ impl CliOptions {
 
 /// Top-level CLI outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum CliAction {
     ShowHelp,
     ShowVersion,

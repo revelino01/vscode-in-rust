@@ -157,7 +157,7 @@ fn exercise_cycle(
     run_cmd(ctx, window, "workbench.action.terminal.kill");
 
     // 4. Quick-open / command-palette query then close
-    if iter % 2 == 0 {
+    if iter.is_multiple_of(2) {
         run_cmd(ctx, window, "workbench.action.showCommands");
     } else {
         run_cmd(ctx, window, "workbench.action.quickOpen");

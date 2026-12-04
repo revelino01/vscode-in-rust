@@ -10,7 +10,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Once, OnceLock};
+use std::sync::{Arc, Once, OnceLock, Weak};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const ACK_INDEX_FILE: &str = ".acknowledged.json";
@@ -26,6 +26,21 @@ thread_local! {
 struct CrashHookTarget {
     crashes_dir: PathBuf,
     backup_service: Arc<BackupService>,
+    extra_backup_services: Vec<Weak<BackupService>>,
+}
+
+impl CrashHookTarget {
+    fn all_live_backup_services(&self) -> Vec<Arc<BackupService>> {
+        let mut out = vec![Arc::clone(&self.backup_service)];
+        for weak in &self.extra_backup_services {
+            if let Some(svc) = weak.upgrade() {
+                if !out.iter().any(|existing| Arc::ptr_eq(existing, &svc)) {
+                    out.push(svc);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Thread-local RAII crash target override so parallel tests exercising
@@ -36,11 +51,20 @@ pub struct ScopedCrashTargetGuard {
 
 impl ScopedCrashTargetGuard {
     pub fn enter(crashes_dir: PathBuf, backup_service: Arc<BackupService>) -> Self {
+        Self::enter_with_services(crashes_dir, backup_service, &[])
+    }
+
+    pub fn enter_with_services(
+        crashes_dir: PathBuf,
+        backup_service: Arc<BackupService>,
+        extra: &[Arc<BackupService>],
+    ) -> Self {
         ensure_panic_hook_installed();
         let prev = THREAD_CRASH_TARGET.with(|slot| {
             slot.borrow_mut().replace(CrashHookTarget {
                 crashes_dir,
                 backup_service,
+                extra_backup_services: extra.iter().map(Arc::downgrade).collect(),
             })
         });
         Self { prev }
@@ -88,7 +112,9 @@ fn ensure_panic_hook_installed() {
                         .and_then(|g| g.clone())
                 });
             if let Some(t) = target {
-                let _ = handle_panic_info(&t.crashes_dir, Some(&t.backup_service), info);
+                let services = t.all_live_backup_services();
+                let refs: Vec<&BackupService> = services.iter().map(Arc::as_ref).collect();
+                let _ = handle_panic_info_for_services(&t.crashes_dir, &refs, info);
             }
             prev(info);
         }));
@@ -105,8 +131,45 @@ pub fn install_panic_hook(crashes_dir: PathBuf, backup_service: Arc<BackupServic
     *active_target_lock().lock() = Some(CrashHookTarget {
         crashes_dir,
         backup_service,
+        extra_backup_services: Vec::new(),
     });
     ensure_panic_hook_installed();
+}
+
+/// Register an additional window's `BackupService` so panics flush every open window's dirty buffers.
+pub fn register_crash_backup_service(backup_service: &Arc<BackupService>) {
+    let mut guard = active_target_lock().lock();
+    let Some(target) = guard.as_mut() else {
+        return;
+    };
+    if Arc::ptr_eq(&target.backup_service, backup_service) {
+        return;
+    }
+    target
+        .extra_backup_services
+        .retain(|w| w.strong_count() > 0);
+    if !target
+        .extra_backup_services
+        .iter()
+        .any(|w| w.upgrade().is_some_and(|svc| Arc::ptr_eq(&svc, backup_service)))
+    {
+        target
+            .extra_backup_services
+            .push(Arc::downgrade(backup_service));
+    }
+}
+
+/// Unregister a closed window's `BackupService` from the crash hook target.
+pub fn unregister_crash_backup_service(backup_service: &Arc<BackupService>) {
+    if let Some(lock) = ACTIVE_CRASH_TARGET.get() {
+        let mut guard = lock.lock();
+        if let Some(target) = guard.as_mut() {
+            target.extra_backup_services.retain(|w| {
+                w.upgrade()
+                    .is_some_and(|svc| !Arc::ptr_eq(&svc, backup_service))
+            });
+        }
+    }
 }
 
 /// Clear the active crash hook target on clean shutdown so subsequent test
@@ -136,7 +199,22 @@ pub fn handle_panic_info(
     backup_service: Option<&BackupService>,
     info: &PanicHookInfo<'_>,
 ) -> std::io::Result<PathBuf> {
-    let flushed_backups = backup_service.map_or(0, BackupService::flush_all_try_lock);
+    match backup_service {
+        Some(svc) => handle_panic_info_for_services(crashes_dir, &[svc], info),
+        None => handle_panic_info_for_services(crashes_dir, &[], info),
+    }
+}
+
+/// Synchronously flush pending dirty backups across all open windows and write `<crashes_dir>/<timestamp>.txt`.
+pub fn handle_panic_info_for_services(
+    crashes_dir: &Path,
+    backup_services: &[&BackupService],
+    info: &PanicHookInfo<'_>,
+) -> std::io::Result<PathBuf> {
+    let flushed_backups: usize = backup_services
+        .iter()
+        .map(|svc| svc.flush_all_try_lock())
+        .sum();
     let message = panic_payload_message(info);
     let location = info
         .location()
@@ -418,5 +496,64 @@ mod tests {
         let text = fs::read_to_string(&reports[0].path).unwrap();
         assert!(text.contains("simulated panic during editing"));
         assert!(text.contains("Backups Flushed: 1"));
+    }
+
+    #[test]
+    fn test_panic_hook_flushes_multiple_window_backup_services() {
+        let dir = tempdir().unwrap();
+        let crashes_dir = dir.path().join("crashes");
+        let ws_a = dir.path().join("ws_a");
+        let ws_b = dir.path().join("ws_b");
+        fs::create_dir_all(&ws_a).unwrap();
+        fs::create_dir_all(&ws_b).unwrap();
+
+        let backups_a = Arc::new(BackupService::new(dir.path().join("Backups"), Some(&ws_a)));
+        let backups_b = Arc::new(BackupService::new(dir.path().join("Backups"), Some(&ws_b)));
+
+        backups_a.stage_dirty(BackupEntry {
+            uri: "untitled:A-1".to_string(),
+            title: "A-1".to_string(),
+            file_path: None,
+            is_untitled: true,
+            encoding: "UTF-8".to_string(),
+            eol: "LF".to_string(),
+            version: 1,
+            content: "window A unsaved".to_string(),
+            updated_at_epoch_secs: 1_700_000_001,
+        });
+        backups_b.stage_dirty(BackupEntry {
+            uri: "untitled:B-1".to_string(),
+            title: "B-1".to_string(),
+            file_path: None,
+            is_untitled: true,
+            encoding: "UTF-8".to_string(),
+            eol: "LF".to_string(),
+            version: 1,
+            content: "window B unsaved".to_string(),
+            updated_at_epoch_secs: 1_700_000_002,
+        });
+
+        let _guard = ScopedCrashTargetGuard::enter_with_services(
+            crashes_dir.clone(),
+            Arc::clone(&backups_a),
+            &[Arc::clone(&backups_b)],
+        );
+        let res = std::panic::catch_unwind(|| {
+            panic!("multi-window panic");
+        });
+        assert!(res.is_err());
+        drop(_guard);
+
+        let flushed_a = backups_a.load_workspace_backups();
+        let flushed_b = backups_b.load_workspace_backups();
+        assert_eq!(flushed_a.len(), 1);
+        assert_eq!(flushed_a[0].content, "window A unsaved");
+        assert_eq!(flushed_b.len(), 1);
+        assert_eq!(flushed_b[0].content, "window B unsaved");
+
+        let reports = detect_unacknowledged_crashes(&crashes_dir);
+        assert_eq!(reports.len(), 1);
+        let text = fs::read_to_string(&reports[0].path).unwrap();
+        assert!(text.contains("Backups Flushed: 2"));
     }
 }

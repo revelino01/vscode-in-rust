@@ -236,7 +236,7 @@ fn bench_keystroke_and_frame_pacing(tmp_root: &Path, report: &mut BudgetReport) 
 
     let ctx = RustCodeContext::new();
     let mut window = ctx.create_window();
-    window.view.workspace = Workspace::from_folder(dir);
+    window.view.workspace = Workspace::from_folder(dir.clone());
     let uri = path_to_file_uri(&main_path);
     window.open_file(&uri, "main.rs", &source, false);
     window.view.focused_region = FocusedRegion::Editor;
@@ -278,7 +278,7 @@ fn bench_keystroke_and_frame_pacing(tmp_root: &Path, report: &mut BudgetReport) 
     let mut scroll_samples = Vec::with_capacity(FRAME_SAMPLES);
     for i in 0..FRAME_SAMPLES {
         // Fifty frames one way, then fifty back.
-        let delta = if (i / 50) % 2 == 0 { -120.0 } else { 120.0 };
+        let delta = if (i / 50).is_multiple_of(2) { -120.0 } else { 120.0 };
         let ev = InputEvent::ScrollWheel(ScrollEvent::new(Point::new(960.0, 500.0), 0.0, delta));
         surface.clear();
         let start = Instant::now();
@@ -348,7 +348,7 @@ fn bench_open_1mb_file(tmp_root: &Path, report: &mut BudgetReport) {
 
     let ctx = RustCodeContext::new();
     let mut window = ctx.create_window();
-    window.view.workspace = Workspace::from_folder(dir);
+    window.view.workspace = Workspace::from_folder(dir.clone());
     let mut surface = MockRenderSurface::new(1920.0, 1080.0);
 
     // 3 warm-ups
@@ -430,7 +430,7 @@ fn bench_workspace_search_100k(tmp_root: &Path, report: &mut BudgetReport) {
     };
 
     // Warm up OS page cache + worker pool
-    let warm = try_search_text(&[folder.clone()], &query).expect("warmup workspace search");
+    let warm = try_search_text(std::slice::from_ref(&folder), &query).expect("warmup workspace search");
     if total_files > 0 {
         assert!(warm.total_matches > 0, "expected search matches in fixture");
     }
@@ -439,7 +439,7 @@ fn bench_workspace_search_100k(tmp_root: &Path, report: &mut BudgetReport) {
     let mut samples = Vec::with_capacity(SEARCH_RUNS);
     for _ in 0..SEARCH_RUNS {
         let start = Instant::now();
-        let res = try_search_text(&[folder.clone()], &query).expect("workspace search");
+        let res = try_search_text(std::slice::from_ref(&folder), &query).expect("workspace search");
         let elapsed = start.elapsed();
         if total_files > 0 {
             assert_eq!(res.total_matches, warm.total_matches);

@@ -2,13 +2,48 @@
 
 use crate::cli::{CliOptions, GotoTarget};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.has_root() {
+                    out.push(Component::ParentDir.as_os_str());
+                }
+            }
+            Component::Normal(s) => out.push(s),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
+fn absolutize_path_against(path: &Path, base_dir: &Path) -> PathBuf {
+    if path.is_absolute() || path.has_root() {
+        return path.to_path_buf();
+    }
+    if matches!(path.components().next(), Some(Component::Prefix(_))) {
+        return std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    }
+    let joined = base_dir.join(path);
+    rustcode_platform::strip_windows_verbatim_prefix(lexical_normalize_path(&joined))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenRequest {
@@ -25,6 +60,43 @@ impl OpenRequest {
             goto: opts.goto.clone(),
             new_window: opts.new_window,
             reuse_window: opts.reuse_window,
+        }
+    }
+
+    /// Resolve any relative paths (in both `paths` and `goto`) against `base_dir`
+    /// so forwarding to an existing instance with a different CWD opens the right files.
+    pub fn absolutize_against(&self, base_dir: &Path) -> Self {
+        let base = if base_dir.is_absolute() {
+            base_dir.to_path_buf()
+        } else {
+            std::path::absolute(base_dir).unwrap_or_else(|_| base_dir.to_path_buf())
+        };
+        let base = rustcode_platform::strip_windows_verbatim_prefix(base);
+        Self {
+            paths: self
+                .paths
+                .iter()
+                .map(|p| absolutize_path_against(p, &base))
+                .collect(),
+            goto: self
+                .goto
+                .iter()
+                .map(|g| GotoTarget {
+                    path: absolutize_path_against(&g.path, &base),
+                    line: g.line,
+                    column: g.column,
+                })
+                .collect(),
+            new_window: self.new_window,
+            reuse_window: self.reuse_window,
+        }
+    }
+
+    /// Resolve any relative paths against the current process working directory.
+    pub fn with_absolute_paths(&self) -> Self {
+        match std::env::current_dir() {
+            Ok(cwd) => self.absolutize_against(&cwd),
+            Err(_) => self.clone(),
         }
     }
 
@@ -191,7 +263,7 @@ pub struct SingleInstanceIpcServer {
     rx: mpsc::Receiver<OpenRequest>,
     shutdown: Arc<AtomicBool>,
     join_handle: Option<JoinHandle<()>>,
-    cleanup_path: PathBuf,
+    cleanup_paths: Vec<PathBuf>,
     endpoint: String,
     wake_addr: String,
     token: String,
@@ -222,7 +294,9 @@ impl Drop for SingleInstanceIpcServer {
         if let Some(handle) = self.join_handle.take() {
             let _ = handle.join();
         }
-        let _ = std::fs::remove_file(&self.cleanup_path);
+        for path in &self.cleanup_paths {
+            let _ = std::fs::remove_file(path);
+        }
     }
 }
 
@@ -235,7 +309,8 @@ pub struct SingleInstanceIpc;
 
 impl SingleInstanceIpc {
     /// Attempt to bind the primary-instance IPC endpoint under `data_dir`.
-    /// If another healthy instance is already listening, forwards `request` to it
+    /// If another healthy instance is already listening, absolutizes relative paths against
+    /// the client's current working directory, forwards `request` to the leader with token auth,
     /// and returns `SingleInstanceBind::Forwarded`.
     pub fn try_bind_or_forward(
         data_dir: &Path,
@@ -243,28 +318,361 @@ impl SingleInstanceIpc {
         on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<SingleInstanceBind> {
         std::fs::create_dir_all(data_dir)?;
-        platform_ipc::try_bind_or_forward_impl(data_dir, request, on_wake)
+        let absolute_request = request.with_absolute_paths();
+        platform_ipc::try_bind_or_forward_impl(data_dir, &absolute_request, on_wake)
     }
 }
 
 fn generate_ipc_token() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
-    format!("rc-{}-{}-{}", std::process::id(), nanos, seq)
+    let mut bytes = [0u8; 32];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        use sha2::{Digest, Sha256};
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = TOKEN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut hasher = Sha256::new();
+        hasher.update(std::process::id().to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(seq.to_le_bytes());
+        bytes.copy_from_slice(&hasher.finalize());
+    }
+    let mut hex = String::with_capacity(3 + bytes.len() * 2);
+    hex.push_str("rc-");
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[cfg(windows)]
 mod platform_ipc {
     use super::*;
+    use sha2::{Digest, Sha256};
+    use std::ffi::c_void;
+    use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
-    use std::net::{SocketAddr, TcpListener, TcpStream};
-    use std::time::Duration;
+    use std::os::windows::ffi::OsStrExt;
+    use std::time::{Duration, Instant};
+
+    const INVALID_HANDLE_VALUE: *mut c_void = (-1isize) as *mut c_void;
+    const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: u32 = 0x0008_0000;
+    const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+    const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+    const PIPE_WAIT: u32 = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: u32 = 0x0000_0008;
+    const ERROR_PIPE_CONNECTED: u32 = 535;
+    const ERROR_PIPE_BUSY: i32 = 231;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_INFO_CLASS: u32 = 1;
+    const SDDL_REVISION_1: u32 = 1;
+    const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
+
+    #[repr(C)]
+    struct SecurityAttributes {
+        n_length: u32,
+        lp_security_descriptor: *mut c_void,
+        b_inherit_handle: i32,
+    }
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateNamedPipeW(
+            lp_name: *const u16,
+            dw_open_mode: u32,
+            dw_pipe_mode: u32,
+            n_max_instances: u32,
+            n_out_buffer_size: u32,
+            n_in_buffer_size: u32,
+            n_default_time_out: u32,
+            lp_security_attributes: *mut SecurityAttributes,
+        ) -> *mut c_void;
+        fn ConnectNamedPipe(h_named_pipe: *mut c_void, lp_overlapped: *mut c_void) -> i32;
+        fn DisconnectNamedPipe(h_named_pipe: *mut c_void) -> i32;
+        fn ReadFile(
+            h_file: *mut c_void,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: u32,
+            lp_number_of_bytes_read: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            h_file: *mut c_void,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: u32,
+            lp_number_of_bytes_written: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn FlushFileBuffers(h_file: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+        fn GetLastError() -> u32;
+        fn GetCurrentProcess() -> *mut c_void;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+        fn WaitNamedPipeW(lp_named_pipe_name: *const u16, n_time_out: u32) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+        fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            string_security_descriptor: *const u16,
+            string_sd_revision: u32,
+            security_descriptor: *mut *mut c_void,
+            security_descriptor_size: *mut u32,
+        ) -> i32;
+    }
+
+    struct OwnedPipeHandle(*mut c_void);
+
+    // SAFETY: Windows named pipe HANDLEs can be transferred between OS threads when owned exclusively.
+    unsafe impl Send for OwnedPipeHandle {}
+
+    impl Drop for OwnedPipeHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) struct OwnedSecurityDescriptor(*mut c_void);
+
+    impl Drop for OwnedSecurityDescriptor {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide_null(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    /// Build a Windows Security Descriptor whose Protected DACL grants `GENERIC_ALL`
+    /// exclusively to the current process owner's SID.
+    pub(super) fn current_user_only_sd() -> Option<OwnedSecurityDescriptor> {
+        unsafe {
+            let mut token: *mut c_void = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return None;
+            }
+            struct TokenGuard(*mut c_void);
+            impl Drop for TokenGuard {
+                fn drop(&mut self) {
+                    unsafe {
+                        CloseHandle(self.0);
+                    }
+                }
+            }
+            let _token_guard = TokenGuard(token);
+
+            let mut needed: u32 = 0;
+            let _ = GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                std::ptr::null_mut(),
+                0,
+                &mut needed,
+            );
+            let min_size = std::mem::size_of::<SidAndAttributes>();
+            if (needed as usize) < min_size {
+                return None;
+            }
+            let word_size = std::mem::size_of::<usize>();
+            let words = (needed as usize).div_ceil(word_size);
+            let mut buf = vec![0usize; words];
+            let buf_bytes = u32::try_from(words.checked_mul(word_size)?).ok()?;
+            let mut returned: u32 = 0;
+            if GetTokenInformation(
+                token,
+                TOKEN_USER_INFO_CLASS,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes,
+                &mut returned,
+            ) == 0
+                || (returned as usize) < min_size
+            {
+                return None;
+            }
+            let sid_and_attrs = std::ptr::read_unaligned(buf.as_ptr().cast::<SidAndAttributes>());
+            if sid_and_attrs.sid.is_null() {
+                return None;
+            }
+            let mut sid_wide: *mut u16 = std::ptr::null_mut();
+            if ConvertSidToStringSidW(sid_and_attrs.sid, &mut sid_wide) == 0 || sid_wide.is_null() {
+                return None;
+            }
+            let mut len = 0usize;
+            while *sid_wide.add(len) != 0 {
+                len += 1;
+            }
+            let sid_str = String::from_utf16_lossy(std::slice::from_raw_parts(sid_wide, len));
+            LocalFree(sid_wide.cast::<c_void>());
+
+            let sddl = format!("D:P(A;;GA;;;{sid_str})");
+            let sddl_wide = to_wide_null(&sddl);
+            let mut sd: *mut c_void = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl_wide.as_ptr(),
+                SDDL_REVISION_1,
+                &mut sd,
+                std::ptr::null_mut(),
+            ) == 0
+                || sd.is_null()
+            {
+                return None;
+            }
+            Some(OwnedSecurityDescriptor(sd))
+        }
+    }
+
+    fn create_named_pipe(pipe_name: &str) -> std::io::Result<OwnedPipeHandle> {
+        let wide_name = to_wide_null(pipe_name);
+        let sd = current_user_only_sd();
+        let mut sa = sd.as_ref().map(|desc| SecurityAttributes {
+            n_length: std::mem::size_of::<SecurityAttributes>() as u32,
+            lp_security_descriptor: desc.0,
+            b_inherit_handle: 0,
+        });
+        let sa_ptr = sa
+            .as_mut()
+            .map_or(std::ptr::null_mut(), |s| s as *mut SecurityAttributes);
+        let handle = unsafe {
+            CreateNamedPipeW(
+                wide_name.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                64 * 1024,
+                64 * 1024,
+                0,
+                sa_ptr,
+            )
+        };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(OwnedPipeHandle(handle))
+        }
+    }
+
+    fn pipe_read_line(handle: *mut c_void) -> Option<String> {
+        let mut out = Vec::new();
+        let mut byte = [0u8; 1];
+        while out.len() < MAX_IPC_LINE_BYTES {
+            let mut read = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    byte.as_mut_ptr(),
+                    1,
+                    &mut read,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || read == 0 {
+                break;
+            }
+            if byte[0] == b'\n' {
+                break;
+            }
+            out.push(byte[0]);
+        }
+        if out.is_empty() {
+            None
+        } else {
+            String::from_utf8(out).ok()
+        }
+    }
+
+    fn pipe_write_all(handle: *mut c_void, data: &[u8]) {
+        let mut written_total = 0usize;
+        while written_total < data.len() {
+            let mut written = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    handle,
+                    data[written_total..].as_ptr(),
+                    (data.len() - written_total) as u32,
+                    &mut written,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 || written == 0 {
+                break;
+            }
+            written_total += written as usize;
+        }
+        unsafe {
+            FlushFileBuffers(handle);
+        }
+    }
+
+    fn open_pipe_client(pipe_name: &str, timeout: Duration) -> std::io::Result<std::fs::File> {
+        let deadline = Instant::now() + timeout;
+        let wide = to_wide_null(pipe_name);
+        loop {
+            match OpenOptions::new().read(true).write(true).open(pipe_name) {
+                Ok(file) => return Ok(file),
+                Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    let wait_ms = remaining.as_millis().clamp(1, 200) as u32;
+                    unsafe {
+                        let _ = WaitNamedPipeW(wide.as_ptr(), wait_ms);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
 
     #[derive(Debug, Clone, Serialize, Deserialize)]
     struct LockFileData {
-        port: u16,
+        pipe_name: String,
         token: String,
         pid: u32,
     }
@@ -273,10 +681,32 @@ mod platform_ipc {
         data_dir.join("rustcode-ipc.lock")
     }
 
-    fn send_to_existing(addr: SocketAddr, token: &str, request: &OpenRequest) -> std::io::Result<()> {
-        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400))?;
-        stream.set_read_timeout(Some(Duration::from_secs(2)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(2)))?;
+    fn make_pipe_name(data_dir: &Path) -> String {
+        let canon = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+        let mut hasher = Sha256::new();
+        hasher.update(canon.to_string_lossy().as_bytes());
+        let dir_hash = hasher.finalize();
+        let mut nonce = [0u8; 8];
+        let _ = getrandom::getrandom(&mut nonce);
+        let mut name = String::from(r"\\.\pipe\rustcode-ipc-");
+        for b in &dir_hash[..8] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut name, "{b:02x}");
+        }
+        name.push('-');
+        for b in nonce {
+            use std::fmt::Write as _;
+            let _ = write!(&mut name, "{b:02x}");
+        }
+        name
+    }
+
+    pub(super) fn send_to_existing(
+        pipe_name: &str,
+        token: &str,
+        request: &OpenRequest,
+    ) -> std::io::Result<()> {
+        let mut pipe = open_pipe_client(pipe_name, Duration::from_millis(500))?;
         let env = IpcEnvelope {
             token: token.to_string(),
             shutdown: false,
@@ -284,31 +714,31 @@ mod platform_ipc {
         };
         let payload = serde_json::to_string(&env)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writeln!(stream, "{payload}")?;
-        stream.flush()?;
+        writeln!(pipe, "{payload}")?;
+        pipe.flush()?;
         let mut ack = String::new();
-        let mut reader = BufReader::new(stream);
+        let mut reader = BufReader::new(pipe);
         reader.read_line(&mut ack)?;
         if ack.trim() == "OK" {
             Ok(())
         } else {
             Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::PermissionDenied,
                 "IPC peer rejected or failed ack",
             ))
         }
     }
 
     pub(super) fn wake_listener(wake_addr: &str, token: &str) {
-        if let Ok(mut stream) = TcpStream::connect(wake_addr) {
+        if let Ok(mut pipe) = open_pipe_client(wake_addr, Duration::from_millis(300)) {
             let env = IpcEnvelope {
                 token: token.to_string(),
                 shutdown: true,
                 request: None,
             };
             if let Ok(line) = serde_json::to_string(&env) {
-                let _ = writeln!(stream, "{line}");
-                let _ = stream.flush();
+                let _ = writeln!(pipe, "{line}");
+                let _ = pipe.flush();
             }
         }
     }
@@ -321,8 +751,10 @@ mod platform_ipc {
         let lp = lock_path(data_dir);
         if let Ok(raw) = std::fs::read_to_string(&lp) {
             if let Ok(info) = serde_json::from_str::<LockFileData>(&raw) {
-                let addr = SocketAddr::from(([127, 0, 0, 1], info.port));
-                if send_to_existing(addr, &info.token, request).is_ok() {
+                if !info.pipe_name.is_empty()
+                    && !info.token.is_empty()
+                    && send_to_existing(&info.pipe_name, &info.token, request).is_ok()
+                {
                     return Ok(SingleInstanceBind::Forwarded);
                 }
             }
@@ -330,11 +762,11 @@ mod platform_ipc {
             let _ = std::fs::remove_file(&lp);
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let local_addr = listener.local_addr()?;
+        let pipe_name = make_pipe_name(data_dir);
+        let pipe = create_named_pipe(&pipe_name)?;
         let token = generate_ipc_token();
         let lock_data = LockFileData {
-            port: local_addr.port(),
+            pipe_name: pipe_name.clone(),
             token: token.clone(),
             pid: std::process::id(),
         };
@@ -349,37 +781,44 @@ mod platform_ipc {
         let join_handle = std::thread::Builder::new()
             .name("rustcode-ipc".to_string())
             .spawn(move || {
-                for stream in listener.incoming() {
+                let pipe = pipe;
+                loop {
                     if shutdown_bg.load(Ordering::SeqCst) {
                         break;
                     }
-                    let Ok(mut stream) = stream else {
-                        continue;
-                    };
-                    let mut line = String::new();
-                    let read_ok = {
-                        let mut reader = BufReader::new(&stream);
-                        reader.read_line(&mut line).is_ok()
-                    };
-                    if !read_ok {
-                        continue;
-                    }
-                    if let Ok(env) = serde_json::from_str::<IpcEnvelope>(line.trim()) {
-                        if env.token != expected_token {
-                            continue;
-                        }
-                        if env.shutdown || shutdown_bg.load(Ordering::SeqCst) {
-                            let _ = writeln!(stream, "OK");
+                    let connected = unsafe { ConnectNamedPipe(pipe.0, std::ptr::null_mut()) != 0 }
+                        || unsafe { GetLastError() == ERROR_PIPE_CONNECTED };
+                    if !connected {
+                        if shutdown_bg.load(Ordering::SeqCst) {
                             break;
                         }
-                        if let Some(req) = env.request {
-                            let _ = tx.send(req);
-                            if let Some(cb) = &on_wake {
-                                cb();
+                        continue;
+                    }
+                    if let Some(line) = pipe_read_line(pipe.0) {
+                        if let Ok(env) = serde_json::from_str::<IpcEnvelope>(line.trim()) {
+                            if !constant_time_eq(&env.token, &expected_token) {
+                                pipe_write_all(pipe.0, b"ERR\n");
+                            } else if env.shutdown || shutdown_bg.load(Ordering::SeqCst) {
+                                pipe_write_all(pipe.0, b"OK\n");
+                                unsafe {
+                                    DisconnectNamedPipe(pipe.0);
+                                }
+                                break;
+                            } else if let Some(req) = env.request {
+                                let _ = tx.send(req);
+                                if let Some(cb) = &on_wake {
+                                    cb();
+                                }
+                                pipe_write_all(pipe.0, b"OK\n");
+                            } else {
+                                pipe_write_all(pipe.0, b"ERR\n");
                             }
-                            let _ = writeln!(stream, "OK");
-                            let _ = stream.flush();
+                        } else {
+                            pipe_write_all(pipe.0, b"ERR\n");
                         }
+                    }
+                    unsafe {
+                        DisconnectNamedPipe(pipe.0);
                     }
                 }
             })?;
@@ -388,9 +827,9 @@ mod platform_ipc {
             rx,
             shutdown,
             join_handle: Some(join_handle),
-            cleanup_path: lp,
-            endpoint: local_addr.to_string(),
-            wake_addr: local_addr.to_string(),
+            cleanup_paths: vec![lp],
+            endpoint: pipe_name.clone(),
+            wake_addr: pipe_name,
             token,
         }))
     }
@@ -399,14 +838,37 @@ mod platform_ipc {
 #[cfg(unix)]
 mod platform_ipc {
     use super::*;
+    use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     fn socket_path(data_dir: &Path) -> PathBuf {
         data_dir.join("rustcode-ipc.sock")
     }
 
-    fn send_to_existing(sock: &Path, token: &str, request: &OpenRequest) -> std::io::Result<()> {
+    fn token_path(data_dir: &Path) -> PathBuf {
+        data_dir.join("rustcode-ipc.token")
+    }
+
+    fn write_restricted_token(path: &Path, token: &str) -> std::io::Result<()> {
+        let _ = std::fs::remove_file(path);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(token.as_bytes())?;
+        file.sync_all()?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        Ok(())
+    }
+
+    pub(super) fn send_to_existing(
+        sock: &Path,
+        token: &str,
+        request: &OpenRequest,
+    ) -> std::io::Result<()> {
         let mut stream = UnixStream::connect(sock)?;
         let env = IpcEnvelope {
             token: token.to_string(),
@@ -424,7 +886,7 @@ mod platform_ipc {
             Ok(())
         } else {
             Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
+                std::io::ErrorKind::PermissionDenied,
                 "IPC peer rejected or failed ack",
             ))
         }
@@ -450,15 +912,22 @@ mod platform_ipc {
         on_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> std::io::Result<SingleInstanceBind> {
         let sp = socket_path(data_dir);
+        let tp = token_path(data_dir);
         if sp.exists() {
-            if send_to_existing(&sp, "", request).is_ok() {
+            let existing_token = std::fs::read_to_string(&tp).unwrap_or_default();
+            let trimmed = existing_token.trim();
+            if !trimmed.is_empty() && send_to_existing(&sp, trimmed, request).is_ok() {
                 return Ok(SingleInstanceBind::Forwarded);
             }
             let _ = std::fs::remove_file(&sp);
+            let _ = std::fs::remove_file(&tp);
         }
 
-        let listener = UnixListener::bind(&sp)?;
         let token = generate_ipc_token();
+        write_restricted_token(&tp, &token)?;
+        let listener = UnixListener::bind(&sp)?;
+        std::fs::set_permissions(&sp, std::fs::Permissions::from_mode(0o600))?;
+
         let (tx, rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
@@ -482,20 +951,30 @@ mod platform_ipc {
                         continue;
                     }
                     if let Ok(env) = serde_json::from_str::<IpcEnvelope>(line.trim()) {
-                        if env.shutdown && env.token == expected_token {
+                        if !constant_time_eq(&env.token, &expected_token) {
+                            let _ = writeln!(stream, "ERR");
+                            let _ = stream.flush();
+                            continue;
+                        }
+                        if env.shutdown || shutdown_bg.load(Ordering::SeqCst) {
                             let _ = writeln!(stream, "OK");
+                            let _ = stream.flush();
                             break;
                         }
-                        if !env.shutdown {
-                            if let Some(req) = env.request {
-                                let _ = tx.send(req);
-                                if let Some(cb) = &on_wake {
-                                    cb();
-                                }
-                                let _ = writeln!(stream, "OK");
-                                let _ = stream.flush();
+                        if let Some(req) = env.request {
+                            let _ = tx.send(req);
+                            if let Some(cb) = &on_wake {
+                                cb();
                             }
+                            let _ = writeln!(stream, "OK");
+                            let _ = stream.flush();
+                        } else {
+                            let _ = writeln!(stream, "ERR");
+                            let _ = stream.flush();
                         }
+                    } else {
+                        let _ = writeln!(stream, "ERR");
+                        let _ = stream.flush();
                     }
                 }
             })?;
@@ -505,7 +984,7 @@ mod platform_ipc {
             rx,
             shutdown,
             join_handle: Some(join_handle),
-            cleanup_path: sp,
+            cleanup_paths: vec![sp, tp],
             endpoint: sp_str.clone(),
             wake_addr: sp_str,
             token,
@@ -634,6 +1113,144 @@ mod tests {
         let rebound = SingleInstanceIpc::try_bind_or_forward(&dir, &initial, None).unwrap();
         assert!(matches!(rebound, SingleInstanceBind::Leader(_)));
         drop(rebound);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_single_instance_ipc_absolutizes_relative_paths_and_hardens_auth() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_ipc_hardened_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Cryptographic token is 256-bit random hex and unique
+        let t1 = generate_ipc_token();
+        let t2 = generate_ipc_token();
+        assert_eq!(t1.len(), 3 + 64);
+        assert!(t1.starts_with("rc-"));
+        assert!(t1[3..].chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+        assert!(constant_time_eq(&t1, &t1));
+        assert!(!constant_time_eq(&t1, &t2));
+
+        // 2. OpenRequest::absolutize_against resolves relative paths & goto against client CWD
+        let client_cwd = dir.join("client_proj");
+        std::fs::create_dir_all(&client_cwd).unwrap();
+        let rel_req = OpenRequest {
+            paths: vec![
+                PathBuf::from("."),
+                PathBuf::from("src/lib.rs"),
+                PathBuf::from("../sibling/file.rs"),
+            ],
+            goto: vec![GotoTarget {
+                path: PathBuf::from("./sub/main.rs"),
+                line: 9,
+                column: 3,
+            }],
+            new_window: false,
+            reuse_window: false,
+        };
+        let abs_req = rel_req.absolutize_against(&client_cwd);
+        assert_eq!(abs_req.paths[0], rustcode_platform::strip_windows_verbatim_prefix(client_cwd.clone()));
+        assert_eq!(
+            abs_req.paths[1],
+            rustcode_platform::strip_windows_verbatim_prefix(client_cwd.join("src").join("lib.rs"))
+        );
+        assert_eq!(
+            abs_req.paths[2],
+            rustcode_platform::strip_windows_verbatim_prefix(dir.join("sibling").join("file.rs"))
+        );
+        assert_eq!(
+            abs_req.goto[0].path,
+            rustcode_platform::strip_windows_verbatim_prefix(client_cwd.join("sub").join("main.rs"))
+        );
+        assert_eq!(abs_req.goto[0].line, 9);
+        assert_eq!(abs_req.goto[0].column, 3);
+
+        // 3. Live IPC server endpoint, permissions, relative-path forwarding & auth rejection
+        let initial = OpenRequest::from_cli(&CliOptions::default());
+        let leader = match SingleInstanceIpc::try_bind_or_forward(&dir, &initial, None).unwrap() {
+            SingleInstanceBind::Leader(srv) => srv,
+            SingleInstanceBind::Forwarded => panic!("expected leader"),
+        };
+
+        #[cfg(windows)]
+        {
+            assert!(
+                platform_ipc::current_user_only_sd().is_some(),
+                "Windows IPC must build a current-user Protected DACL security descriptor"
+            );
+            assert!(
+                leader.endpoint_label().starts_with(r"\\.\pipe\rustcode-ipc-"),
+                "Windows IPC must use a named pipe, got {}",
+                leader.endpoint_label()
+            );
+            // Wrong token must be rejected
+            let bad = platform_ipc::send_to_existing(
+                leader.endpoint_label(),
+                "rc-wrong-token",
+                &abs_req,
+            );
+            assert!(bad.is_err(), "IPC server must reject mismatched auth token");
+            assert!(leader.drain_requests().is_empty());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let sock_mode = std::fs::metadata(dir.join("rustcode-ipc.sock"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            let tok_mode = std::fs::metadata(dir.join("rustcode-ipc.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(sock_mode, 0o600);
+            assert_eq!(tok_mode, 0o600);
+            let bad = platform_ipc::send_to_existing(
+                &dir.join("rustcode-ipc.sock"),
+                "rc-wrong-token",
+                &abs_req,
+            );
+            assert!(bad.is_err(), "Unix IPC server must reject mismatched auth token");
+            assert!(leader.drain_requests().is_empty());
+        }
+
+        // Forwarding a relative path absolutizes it against current_dir()
+        let cwd = std::env::current_dir().unwrap();
+        let fwd_req = OpenRequest {
+            paths: vec![PathBuf::from("relative_file.rs")],
+            goto: vec![GotoTarget {
+                path: PathBuf::from("./nested/goto.rs"),
+                line: 4,
+                column: 2,
+            }],
+            new_window: false,
+            reuse_window: false,
+        };
+        let res = SingleInstanceIpc::try_bind_or_forward(&dir, &fwd_req, None).unwrap();
+        assert!(matches!(res, SingleInstanceBind::Forwarded));
+        let received = leader.drain_requests();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].paths[0].is_absolute());
+        assert_eq!(
+            received[0].paths[0],
+            rustcode_platform::strip_windows_verbatim_prefix(cwd.join("relative_file.rs"))
+        );
+        assert!(received[0].goto[0].path.is_absolute());
+        assert_eq!(
+            received[0].goto[0].path,
+            rustcode_platform::strip_windows_verbatim_prefix(cwd.join("nested").join("goto.rs"))
+        );
+
+        drop(leader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

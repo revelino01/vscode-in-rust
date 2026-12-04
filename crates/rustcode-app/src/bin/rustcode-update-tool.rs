@@ -63,8 +63,10 @@ fn run(args: &[String]) -> Result<(), String> {
     }
 }
 
+type ParsedArgs = (Vec<String>, Vec<(String, String)>);
+
 /// Split `args` into positional values and `--flag value` pairs (flags may repeat).
-fn parse(args: &[String]) -> Result<(Vec<String>, Vec<(String, String)>), String> {
+fn parse(args: &[String]) -> Result<ParsedArgs, String> {
     let mut positional = Vec::new();
     let mut flags = Vec::new();
     let mut iter = args.iter();

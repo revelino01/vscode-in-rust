@@ -30,6 +30,7 @@ rustcode-editor = { path = "../rustcode-editor" }
 rustcode-protocols = { path = "../rustcode-protocols" }
 rustcode-ext-host = { path = "../rustcode-ext-host" }
 rustcode-workbench = { path = "../rustcode-workbench" }
+rustcode-terminal = { path = "../rustcode-terminal" }
 rustcode-remote = { path = "../rustcode-remote" }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
@@ -50,7 +51,6 @@ raw-window-handle = { version = "0.6", optional = true }
 muda = { version = "0.21", default-features = false, optional = true }
 
 [dev-dependencies]
-rustcode-terminal = { path = "../rustcode-terminal" }
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }

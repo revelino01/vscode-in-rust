@@ -21,8 +21,8 @@ use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
     sanitize_scale_factor, ClickTracker, CursorShape, EventResult, GlyphRun, InputEvent, KeyCode,
-    KeyEvent, MouseButton, MouseEvent, MouseMoveEvent, Point, Rect, RenderSurface, Rgba,
-    ScrollEvent, WgpuRenderSurface,
+    KeyEvent, MouseButton, MouseEvent, MouseMoveEvent, Point, Rect, RenderFrameStats,
+    RenderSurface, Rgba, Scene, ScrollEvent, WgpuRenderSurface,
 };
 use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::storage::{
@@ -456,25 +456,63 @@ pub fn winit_key_to_keycode(
     }
 }
 
-/// Translate a `winit` keyboard event into `InputEvent::KeyDown` or `InputEvent::KeyUp`.
-pub fn translate_winit_key_event(
+/// Translate a `winit` keyboard event into `InputEvent::KeyDown` or `InputEvent::KeyUp`,
+/// preserving AltGr (Windows/Linux: `Ctrl+Alt` producing printable text) and Option
+/// (macOS: `Alt` producing printable text) while keeping standard shortcut chords intact.
+pub fn translate_winit_key_event_for_platform(
     logical_key: &Key,
     physical_key: Option<PhysicalKey>,
     text: Option<&str>,
     state: ElementState,
     modifiers: Modifiers,
+    is_macos: bool,
 ) -> Option<InputEvent> {
     if matches!(logical_key, Key::Dead(_)) {
         return None;
     }
-    let key = winit_key_to_keycode(logical_key, physical_key, modifiers)?;
-    let mut key_ev = KeyEvent::new(key, modifiers);
-    if !modifiers.ctrl && !modifiers.alt && !modifiers.meta {
-        if let Some(t) = text {
-            if !t.is_empty() && !t.chars().all(char::is_control) {
-                key_ev.text = Some(t.to_string());
-            }
-        }
+    let printable_text = text.filter(|t| !t.is_empty() && !t.chars().any(char::is_control));
+    let is_non_named_key = !matches!(logical_key, Key::Named(_));
+
+    // Windows/Linux AltGr synthesizes `Ctrl+Alt` alongside a layout-produced printable char
+    // (e.g. `@`, `€`, `[`, `]`, `{`, `}`, `\`, `|`, `~`, accented letters).
+    let is_altgr_text = !is_macos
+        && modifiers.ctrl
+        && modifiers.alt
+        && !modifiers.meta
+        && is_non_named_key
+        && printable_text.is_some();
+
+    // macOS Option (`Alt` without `Ctrl`/`Cmd`) produces printable symbols & accented chars.
+    let is_macos_option_text = is_macos
+        && modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.meta
+        && is_non_named_key
+        && printable_text.is_some();
+
+    let mut effective_modifiers = modifiers;
+    if is_altgr_text {
+        effective_modifiers.ctrl = false;
+        effective_modifiers.alt = false;
+    } else if is_macos_option_text {
+        effective_modifiers.alt = false;
+    }
+
+    let key = if is_altgr_text || is_macos_option_text {
+        printable_text
+            .and_then(|t| t.chars().next())
+            .map(KeyCode::Char)
+            .or_else(|| winit_key_to_keycode(logical_key, physical_key, effective_modifiers))
+    } else {
+        winit_key_to_keycode(logical_key, physical_key, effective_modifiers)
+    }?;
+
+    let mut key_ev = KeyEvent::new(key, effective_modifiers);
+    if is_altgr_text
+        || is_macos_option_text
+        || (!modifiers.ctrl && !modifiers.alt && !modifiers.meta)
+    {
+        key_ev.text = printable_text.map(str::to_string);
     } else {
         key_ev.text = None;
     }
@@ -483,6 +521,24 @@ pub fn translate_winit_key_event(
         ElementState::Pressed => InputEvent::KeyDown(key_ev),
         ElementState::Released => InputEvent::KeyUp(key_ev),
     })
+}
+
+/// Translate a `winit` keyboard event into `InputEvent::KeyDown` or `InputEvent::KeyUp`.
+pub fn translate_winit_key_event(
+    logical_key: &Key,
+    physical_key: Option<PhysicalKey>,
+    text: Option<&str>,
+    state: ElementState,
+    modifiers: Modifiers,
+) -> Option<InputEvent> {
+    translate_winit_key_event_for_platform(
+        logical_key,
+        physical_key,
+        text,
+        state,
+        modifiers,
+        cfg!(target_os = "macos"),
+    )
 }
 
 /// Translate `winit::event::Ime` into RustCode IME `InputEvent` variants.
@@ -599,6 +655,8 @@ fn attach_webviews_to_window<W>(
     attached.retain(|k| live_ids.contains(k));
 }
 
+type NormalWindowBounds = (Option<(i32, i32)>, u32, u32);
+
 struct ManagedDesktopWindow {
     logical_id: u64,
     window: WorkbenchWindow,
@@ -624,7 +682,7 @@ struct ManagedDesktopWindow {
     applied_title_bar_style: TitleBarStyle,
     last_os_title: String,
     last_dirty: bool,
-    last_normal_bounds: Option<(Option<(i32, i32)>, u32, u32)>,
+    last_normal_bounds: Option<NormalWindowBounds>,
     hovered_drop_files: Vec<PathBuf>,
     caret_blink_on: bool,
     last_caret_blink: Instant,
@@ -632,6 +690,22 @@ struct ManagedDesktopWindow {
     damage: DamageTracker,
     coalescer: InputCoalescer,
     last_animation_frame: Option<Instant>,
+    presented_swapchain_frames: u64,
+    last_presented_stats: RenderFrameStats,
+    last_presented_scene: Option<Scene>,
+}
+
+/// Emit incremental AccessKit tree updates whenever an assistive client is active.
+/// Zero-cost no-op when no screen reader / accessibility client has activated the window.
+fn sync_accessibility_tree(win: &mut ManagedDesktopWindow) {
+    if !win.accesskit_active || !win.bounds.is_finite_positive() {
+        return;
+    }
+    win.accesskit_bridge.set_scale_factor(win.scale_factor);
+    let tree = win.window.accessibility_tree(win.bounds);
+    if let Some(update) = win.accesskit_bridge.build_update(&tree) {
+        win.accesskit_adapter.update_if_active(|| update);
+    }
 }
 
 fn sync_ime_state(win: &mut ManagedDesktopWindow) {
@@ -699,6 +773,7 @@ fn flush_coalesced_resize(win: &mut ManagedDesktopWindow) {
         .sync_webview_presentation(win.bounds, can_present_window(win), false);
     sync_native_window_state(win);
     sync_ime_state(win);
+    sync_accessibility_tree(win);
     update_normal_window_bounds(win);
     if can_present_window(win) {
         win.damage.mark_damaged();
@@ -992,25 +1067,138 @@ struct SmokeCapture {
     frames_remaining: u32,
 }
 
-/// Render the window's workbench into a headless surface of the same size and save it as PNG.
-/// Fails when the window has no GPU surface or the frame is a single flat colour.
-fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Result<(), String> {
-    if win.surface.is_none() {
-        return Err("The desktop window has no GPU surface".to_string());
+/// Live swapchain telemetry captured from the real desktop `WgpuRenderSurface`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwapchainFrameReport {
+    pub healthy: bool,
+    pub physical_width: u32,
+    pub physical_height: u32,
+    pub presented_frames: u64,
+    pub stats: RenderFrameStats,
+}
+
+/// Verify that the live desktop wgpu swapchain presented a healthy, non-empty frame and that
+/// the captured RGBA image matches the live swapchain's scene output with non-flat pixels.
+pub fn verify_live_swapchain_frame(
+    live: SwapchainFrameReport,
+    readback_stats: RenderFrameStats,
+    rgba: &[u8],
+) -> Result<(), String> {
+    if !live.healthy {
+        return Err("Desktop GPU swapchain surface is unhealthy or device was lost".to_string());
     }
-    let phys = win.os_window.inner_size();
-    let mut headless = WgpuRenderSurface::new_headless(phys.width, phys.height, win.scale_factor)?;
-    let _ = win.window.render(&mut headless);
-    let rgba = headless.read_rgba()?;
-    let first = rgba.get(..4).ok_or_else(|| "Empty screenshot".to_string())?;
-    if rgba.chunks_exact(4).all(|px| px == first) {
+    if live.physical_width == 0 || live.physical_height == 0 {
+        return Err("Desktop swapchain has zero physical dimensions".to_string());
+    }
+    if live.presented_frames == 0 {
+        return Err("Desktop swapchain never presented a frame".to_string());
+    }
+    if live.stats.draw_calls == 0 || live.stats.quad_count == 0 {
+        return Err(format!(
+            "Live desktop swapchain presented an empty frame (draw_calls={}, quads={})",
+            live.stats.draw_calls, live.stats.quad_count
+        ));
+    }
+    if live.stats.glyph_count == 0 {
+        return Err("Live desktop swapchain presented zero rendered text glyphs".to_string());
+    }
+    if readback_stats.quad_count != live.stats.quad_count
+        || readback_stats.shadow_count != live.stats.shadow_count
+        || readback_stats.glyph_count != live.stats.glyph_count
+    {
+        return Err(format!(
+            "Smoke capture diverged from live swapchain (live: q={} s={} g={}, readback: q={} s={} g={})",
+            live.stats.quad_count,
+            live.stats.shadow_count,
+            live.stats.glyph_count,
+            readback_stats.quad_count,
+            readback_stats.shadow_count,
+            readback_stats.glyph_count,
+        ));
+    }
+    let expected_bytes = (live.physical_width as usize)
+        .saturating_mul(live.physical_height as usize)
+        .saturating_mul(4);
+    if rgba.len() != expected_bytes || rgba.len() < 4 {
+        return Err(format!(
+            "Unexpected screenshot byte length {} (expected {})",
+            rgba.len(),
+            expected_bytes
+        ));
+    }
+    let first = &rgba[..4];
+    if rgba.as_chunks::<4>().0.iter().all(|px| px.as_slice() == first) {
         return Err("Screenshot is a single flat colour; nothing was drawn".to_string());
     }
+    Ok(())
+}
+
+/// Verify the live desktop wgpu swapchain presented healthy non-empty frames and save the
+/// exact presented swapchain scene as a PNG after confirming readback parity.
+fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Result<(), String> {
+    // If called outside RedrawRequested (e.g. DriverStep::Screenshot) or when UI state changed
+    // since the last present, submit a fresh frame to the live desktop swapchain first so we
+    // always verify and capture the up-to-date real swapchain path.
+    if win.last_presented_scene.is_none() || win.damage.is_damaged() {
+        if let Some(surface) = &mut win.surface {
+            let sz = surface.size();
+            if sz.width > 0.0 && sz.height > 0.0 {
+                let scene = win.window.build_scene(sz);
+                surface.render_scene(&scene);
+                let stats = *surface.last_frame_stats();
+                if surface.is_healthy()
+                    && !surface.is_minimized()
+                    && stats.draw_calls > 0
+                    && stats.quad_count > 0
+                {
+                    win.presented_swapchain_frames += 1;
+                    win.last_presented_stats = stats;
+                    win.last_presented_scene = Some(scene);
+                    win.damage.begin_paint();
+                }
+            }
+        }
+    }
+
+    let Some(surface) = win.surface.as_ref() else {
+        return Err("The desktop window has no GPU surface".to_string());
+    };
+    let (phys_w, phys_h) = surface.physical_size();
+    let scale = surface.scale_factor();
+    let live_report = SwapchainFrameReport {
+        healthy: surface.is_healthy(),
+        physical_width: phys_w,
+        physical_height: phys_h,
+        presented_frames: win.presented_swapchain_frames,
+        stats: win.last_presented_stats,
+    };
+    let scene = win
+        .last_presented_scene
+        .as_ref()
+        .ok_or_else(|| "No presented desktop swapchain scene available to capture".to_string())?;
+
+    let mut readback = WgpuRenderSurface::new_headless(phys_w, phys_h, scale)?;
+    readback.render_scene(scene);
+    let readback_stats = *readback.last_frame_stats();
+    let rgba = readback.read_rgba()?;
+    verify_live_swapchain_frame(live_report, readback_stats, &rgba)?;
+
+    smoke_trace(&format!(
+        "swapchain verified: {}x{} @{}x, frames={}, quads={}, glyphs={}, draws={}",
+        phys_w,
+        phys_h,
+        scale,
+        live_report.presented_frames,
+        live_report.stats.quad_count,
+        live_report.stats.glyph_count,
+        live_report.stats.draw_calls
+    ));
+
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
     }
-    headless.save_png(path)
+    readback.save_png(path)
 }
 
 /// Progress through a `--test-driver` script; one step runs per runtime tick.
@@ -1067,6 +1255,7 @@ fn after_user_action(win: &mut ManagedDesktopWindow) {
         .sync_webview_presentation(win.bounds, can_present_window(win), false);
     sync_native_window_state(win);
     sync_ime_state(win);
+    sync_accessibility_tree(win);
     win.damage.mark_damaged();
 }
 
@@ -1286,6 +1475,8 @@ fn run_driver_step(
         }
         DriverStep::Screenshot(name) => {
             let path = driver.report_path.with_file_name(name);
+            // Force a fresh live swapchain frame reflecting the latest driver state.
+            win.last_presented_scene = None;
             capture_smoke_screenshot(win, &path)?;
             Ok(path.display().to_string())
         }
@@ -1394,6 +1585,16 @@ impl DesktopApp {
     ) -> Result<WindowId, String> {
         wb_window.background_git = true;
         wb_window.confirm_dirty_close = true;
+        if !wb_window.view.terminal_panel.manager.has_default_pty_spawner() {
+            wb_window
+                .view
+                .terminal_panel
+                .manager
+                .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
+            // MERGE-WIRE: wb_window.set_pty_enabled(true);
+        }
+        crate::crash_recovery::register_crash_backup_service(&wb_window.backup_service);
+        self.context.set_active_window(&wb_window);
         wb_window.set_wake_callback(self.make_wake_callback());
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
@@ -1552,7 +1753,7 @@ impl DesktopApp {
             os_window: created,
             surface,
             accesskit_adapter,
-            accesskit_bridge: AccessKitBridge::new(),
+            accesskit_bridge: AccessKitBridge::new().with_scale_factor(scale),
             accesskit_active: false,
             last_ime_allowed: ime_allowed,
             last_ime_cursor_area: None,
@@ -1579,6 +1780,9 @@ impl DesktopApp {
             damage: initial_damage,
             coalescer: InputCoalescer::default(),
             last_animation_frame: None,
+            presented_swapchain_frames: 0,
+            last_presented_stats: RenderFrameStats::default(),
+            last_presented_scene: None,
         };
         sync_ime_state(&mut managed);
         self.windows.insert(winit_id, managed);
@@ -1586,17 +1790,33 @@ impl DesktopApp {
         Ok(winit_id)
     }
 
-    /// A window beside the first one, wired up as the desktop needs it.
+    /// A window beside the first one, wired up with isolated trust, backups, settings/keybindings/argv
+    /// persistence paths, and real local PTY support.
     fn new_secondary_window(&mut self) -> WorkbenchWindow {
         let mut window = self
             .context
             .create_window()
             .with_storage_backend(Arc::clone(&self.storage_backend))
             .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
-            .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
+            .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend))
+            .with_backup_service(Arc::new(BackupService::in_memory()));
+        if let Some(app_paths) = &self.runtime_loop.app_paths {
+            window = window
+                .with_argv_path(app_paths.argv_file())
+                .with_user_settings_path(app_paths.settings_file.clone())
+                .with_user_keybindings_path(app_paths.keybindings_file.clone());
+        }
+        window
+            .view
+            .terminal_panel
+            .manager
+            .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
+        // MERGE-WIRE: window.set_pty_enabled(true);
         self.runtime_loop.register_contributed_command_stubs(&mut window);
         // Before any folder opens: without it every folder counts as trusted.
         window.set_trust_service(self.trust_service.for_new_window());
+        window.sync_workspace_trust();
+        window.sync_extension_trust_state(&self.runtime_loop.ext_loader().read());
         window.background_git = true;
         window.confirm_dirty_close = true;
         window
@@ -1703,12 +1923,22 @@ impl DesktopApp {
         if let Some(mut win) = self.windows.remove(&window_id) {
             if !win.shutdown_done {
                 win.shutdown_done = true;
+                let _ = self.runtime_loop.flush_pending_settings_writes(&mut win.window);
                 save_native_window_state(&win);
                 finalize_window_hot_exit(&mut win.window, will_exit);
                 let _ = save_workbench_state(&win.window);
             }
+            crate::crash_recovery::unregister_crash_backup_service(&win.window.backup_service);
+            self.runtime_loop.cleanup_window(&win.window);
             self.logical_to_winit.remove(&win.logical_id);
             self.window_manager.unregister_window(win.logical_id);
+        }
+        if let Some(active_logical) = self.window_manager.active_window_id() {
+            if let Some(winit_id) = self.logical_to_winit.get(&active_logical) {
+                if let Some(active_win) = self.windows.get(winit_id) {
+                    self.context.set_active_window(&active_win.window);
+                }
+            }
         }
         if self.windows.is_empty() {
             self.perform_global_shutdown();
@@ -1725,10 +1955,12 @@ impl DesktopApp {
             for w in self.windows.values_mut() {
                 if !w.shutdown_done {
                     w.shutdown_done = true;
+                    let _ = self.runtime_loop.flush_pending_settings_writes(&mut w.window);
                     save_native_window_state(w);
                     finalize_window_hot_exit(&mut w.window, true);
                     let _ = save_workbench_state(&w.window);
                 }
+                crate::crash_recovery::unregister_crash_backup_service(&w.window.backup_service);
             }
             if let Some(first) = self.windows.values_mut().next() {
                 self.runtime_loop.shutdown(&mut first.window);
@@ -1822,8 +2054,10 @@ impl DesktopApp {
                                 .collect();
                             self.window_manager.update_workspace_roots(window_id, roots);
                             self.window_manager.set_focused(window_id);
+                            self.context.set_active_window(&win.window);
                             win.os_window.focus_window();
                             sync_native_window_state(win);
+                            sync_accessibility_tree(win);
                             win.damage.mark_damaged();
                             self.schedule_dirty = true;
                             continue;
@@ -1977,6 +2211,7 @@ impl DesktopApp {
                 );
                 sync_native_window_state(win);
                 sync_ime_state(win);
+                sync_accessibility_tree(win);
                 win.damage.mark_damaged();
             }
         }
@@ -2075,6 +2310,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     match ak_event.window_event {
                         accesskit_winit::WindowEvent::InitialTreeRequested => {
                             win.accesskit_active = true;
+                            win.accesskit_bridge.set_scale_factor(win.scale_factor);
                             let bounds = if win.bounds.is_finite_positive() {
                                 win.bounds
                             } else {
@@ -2089,6 +2325,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                                 if win.window.dispatch_accessibility_action(action) {
                                     sync_ime_state(win);
                                     sync_native_window_state(win);
+                                    sync_accessibility_tree(win);
                                     win.damage.mark_damaged();
                                     self.schedule_dirty = true;
                                 }
@@ -2110,6 +2347,10 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            win.accesskit_adapter.process_event(&win.os_window, &event);
+        }
+
         if matches!(event, WindowEvent::CloseRequested) {
             self.request_close_window(event_loop, window_id);
             return;
@@ -2143,6 +2384,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 win.scale_factor = sanitize_scale_factor(scale_factor as f32);
+                win.accesskit_bridge.set_scale_factor(win.scale_factor);
                 let _ = win.coalescer.take_resize();
                 let phys = win.os_window.inner_size();
                 win.minimized = phys.width == 0 || phys.height == 0;
@@ -2154,6 +2396,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     .sync_webview_presentation(win.bounds, can_present_window(win), true);
                 sync_native_window_state(win);
                 sync_ime_state(win);
+                sync_accessibility_tree(win);
                 update_normal_window_bounds(win);
                 if can_present_window(win) {
                     win.damage.mark_damaged();
@@ -2219,6 +2462,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.window.dispatch_event(&input_ev, win.bounds);
                     sync_native_window_state(win);
                     sync_ime_state(win);
+                    sync_accessibility_tree(win);
                     win.damage.mark_damaged();
                     mark_schedule_dirty = true;
                 }
@@ -2309,6 +2553,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                             .sync_webview_presentation(win.bounds, can_present_window(win), false);
                         sync_native_window_state(win);
                         sync_ime_state(win);
+                        sync_accessibility_tree(win);
                         update_window_cursor(win);
                         win.damage.mark_damaged();
                         mark_schedule_dirty = true;
@@ -2345,6 +2590,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
                 sync_ime_state(win);
+                sync_accessibility_tree(win);
                 if win.window.view.layout.sidebar_visible
                     && matches!(
                         win.window.view.layout.active_sidebar_view.as_str(),
@@ -2365,6 +2611,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.window.view.set_caret_blink_visible(true);
                 }
                 self.runtime_loop.on_window_blur(&mut win.window);
+                sync_accessibility_tree(win);
                 win.damage.mark_damaged();
                 mark_schedule_dirty = true;
             }
@@ -2409,6 +2656,8 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     {
                         recreate_window_surface(win);
                     }
+                    let capture_scene = self.smoke.is_some() || self.driver.is_some();
+                    let mut presented_this_frame = false;
                     if let Some(surface) = &mut win.surface {
                         let sz = surface.size();
                         if sz.width > 0.0 && sz.height > 0.0 {
@@ -2425,36 +2674,79 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                                     if r_sz.width > 0.0 && r_sz.height > 0.0 {
                                         let retry_scene = win.window.build_scene(r_sz);
                                         recovered.render_scene(&retry_scene);
+                                        let stats = *recovered.last_frame_stats();
+                                        if recovered.is_healthy()
+                                            && !recovered.is_minimized()
+                                            && stats.draw_calls > 0
+                                            && stats.quad_count > 0
+                                        {
+                                            presented_this_frame = true;
+                                            win.presented_swapchain_frames += 1;
+                                            win.last_presented_stats = stats;
+                                            if capture_scene {
+                                                win.last_presented_scene = Some(retry_scene);
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let stats = *surface.last_frame_stats();
+                                if surface.is_healthy()
+                                    && !surface.is_minimized()
+                                    && stats.draw_calls > 0
+                                    && stats.quad_count > 0
+                                {
+                                    presented_this_frame = true;
+                                    win.presented_swapchain_frames += 1;
+                                    win.last_presented_stats = stats;
+                                    if capture_scene {
+                                        win.last_presented_scene = Some(scene);
                                     }
                                 }
                             }
                         }
                     }
-                }
 
-                // Request next VSync frame ONLY while an animation is still moving.
-                if can_present_window(win)
-                    && win.surface.is_some()
-                    && win.window.has_active_animations()
-                {
-                    win.damage.mark_damaged();
+                    sync_accessibility_tree(win);
+
+                    // Request next VSync frame ONLY while an animation is still moving.
+                    if can_present_window(win)
+                        && win.surface.is_some()
+                        && win.window.has_active_animations()
+                    {
+                        win.damage.mark_damaged();
+                    } else {
+                        win.last_animation_frame = None;
+                    }
+
+                    if let Some(driver) = &mut self.driver {
+                        driver.report.redraws += 1;
+                        driver.max_frame = driver.max_frame.max(frame_start.elapsed());
+                    }
+                    if let Some(smoke) = &mut self.smoke {
+                        if presented_this_frame {
+                            smoke.frames_remaining = smoke.frames_remaining.saturating_sub(1);
+                            smoke_trace(&format!(
+                                "swapchain frame presented, {} to go (quads={}, glyphs={})",
+                                smoke.frames_remaining,
+                                win.last_presented_stats.quad_count,
+                                win.last_presented_stats.glyph_count
+                            ));
+                            if smoke.frames_remaining == 0 {
+                                let result = capture_smoke_screenshot(win, &smoke.path);
+                                smoke_trace(&format!("captured: {result:?}"));
+                                self.smoke_result = Some(result);
+                                smoke_finished = true;
+                            } else {
+                                win.damage.mark_damaged();
+                            }
+                        } else {
+                            win.damage.mark_damaged();
+                        }
+                    }
                 } else {
                     win.last_animation_frame = None;
-                }
-
-                if let Some(driver) = &mut self.driver {
-                    driver.report.redraws += 1;
-                    driver.max_frame = driver.max_frame.max(frame_start.elapsed());
-                }
-                if let Some(smoke) = &mut self.smoke {
-                    smoke.frames_remaining = smoke.frames_remaining.saturating_sub(1);
-                    smoke_trace(&format!("frame drawn, {} to go", smoke.frames_remaining));
-                    if smoke.frames_remaining == 0 {
-                        let result = capture_smoke_screenshot(win, &smoke.path);
-                        smoke_trace(&format!("captured: {result:?}"));
-                        self.smoke_result = Some(result);
-                        smoke_finished = true;
-                    } else {
+                    if self.smoke.is_some() {
                         win.damage.mark_damaged();
                     }
                 }
@@ -2491,6 +2783,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
 
         if focus_gained {
             self.window_manager.set_focused(logical_id);
+            if let Some(win) = self.windows.get(&window_id) {
+                self.context.set_active_window(&win.window);
+            }
         }
         self.drain_window_spawn_or_close(event_loop);
     }
@@ -2618,7 +2913,7 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
         opts.user_data_dir.as_deref(),
         opts.extensions_dir.as_deref(),
     );
-    let request = OpenRequest::from_cli(&opts);
+    let request = OpenRequest::from_cli(&opts).with_absolute_paths();
     let wake_slot: Arc<Mutex<Option<EventLoopProxy<DesktopWakeEvent>>>> = Arc::new(Mutex::new(None));
     let wake_cb_slot = Arc::clone(&wake_slot);
     let driver = match &opts.test_driver {
@@ -2664,6 +2959,12 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     if opts.smoke_screenshot.is_some() {
         smoke_trace("services started");
     }
+    // Keep the RuntimeLoop Tokio runtime entered on the desktop UI thread for the full
+    // lifetime of the winit event loop so every `Handle::try_current()` LSP/DAP/TreeView
+    // call site works live on the UI thread.
+    let runtime_handle = bootstrapped.runtime_loop.tokio_handle().clone();
+    let _rt_guard = runtime_handle.enter();
+
     let event_loop = build_event_loop()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -2677,6 +2978,7 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     event_loop
         .run_app(&mut app)
         .map_err(|e| format!("Desktop event loop error: {e}"))?;
+    drop(_rt_guard);
     if opts.smoke_screenshot.is_some() {
         smoke_trace("event loop returned");
         return app
@@ -2709,13 +3011,17 @@ fn build_event_loop() -> Result<EventLoop<DesktopWakeEvent>, String> {
 
 /// Run the native `winit` + `WgpuRenderSurface` desktop event loop from an already-bootstrapped app.
 pub fn run_desktop_event_loop(bootstrapped: BootstrappedApp) -> Result<(), String> {
+    let runtime_handle = bootstrapped.runtime_loop.tokio_handle().clone();
+    let _rt_guard = runtime_handle.enter();
     let event_loop = build_event_loop()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     let mut app = DesktopApp::new(bootstrapped, proxy, None);
-    event_loop
+    let res = event_loop
         .run_app(&mut app)
-        .map_err(|e| format!("Desktop event loop error: {e}"))
+        .map_err(|e| format!("Desktop event loop error: {e}"));
+    drop(_rt_guard);
+    res
 }
 
 #[cfg(test)]
@@ -3065,5 +3371,307 @@ mod tests {
         assert!((remaining.delta_y - 60.0).abs() < 1e-4);
         assert_eq!(remaining.modifiers, ctrl_mods);
         assert!(coalescer.is_empty());
+    }
+
+    #[test]
+    fn test_m1_2_translate_winit_key_altgr_option_and_normal_shortcuts() {
+        let altgr = Modifiers {
+            ctrl: true,
+            alt: true,
+            shift: false,
+            meta: false,
+        };
+        let option = Modifiers {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            meta: false,
+        };
+        let ctrl_only = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let cmd_only = Modifiers {
+            meta: true,
+            ..Modifiers::none()
+        };
+
+        // 1. Windows/Linux AltGr (`Ctrl+Alt` + printable text) emits text with ctrl/alt stripped
+        for (ch, phys) in [
+            ("@", WinitPhysicalKeyCode::KeyQ),
+            ("€", WinitPhysicalKeyCode::KeyE),
+            ("[", WinitPhysicalKeyCode::Digit8),
+            ("]", WinitPhysicalKeyCode::Digit9),
+            ("{", WinitPhysicalKeyCode::Digit7),
+            ("}", WinitPhysicalKeyCode::Digit0),
+            ("\\", WinitPhysicalKeyCode::Minus),
+            ("|", WinitPhysicalKeyCode::Backslash),
+            ("~", WinitPhysicalKeyCode::BracketRight),
+            ("ą", WinitPhysicalKeyCode::KeyA),
+            ("é", WinitPhysicalKeyCode::KeyE),
+        ] {
+            let ev = translate_winit_key_event_for_platform(
+                &Key::Character(ch.into()),
+                Some(PhysicalKey::Code(phys)),
+                Some(ch),
+                ElementState::Pressed,
+                altgr,
+                false,
+            )
+            .expect("AltGr printable char must produce KeyDown");
+            match ev {
+                InputEvent::KeyDown(ke) => {
+                    assert_eq!(ke.text.as_deref(), Some(ch), "AltGr char '{ch}' text lost");
+                    assert!(!ke.modifiers.ctrl, "AltGr char '{ch}' must clear ctrl");
+                    assert!(!ke.modifiers.alt, "AltGr char '{ch}' must clear alt");
+                    assert!(!ke.modifiers.meta);
+                }
+                other => panic!("expected KeyDown, got {other:?}"),
+            }
+        }
+
+        // 2. macOS Option (`Alt` + printable text) emits text with alt stripped
+        for (ch, phys) in [
+            ("@", WinitPhysicalKeyCode::KeyL),
+            ("€", WinitPhysicalKeyCode::KeyE),
+            ("[", WinitPhysicalKeyCode::Digit5),
+            ("]", WinitPhysicalKeyCode::Digit6),
+            ("{", WinitPhysicalKeyCode::Digit8),
+            ("}", WinitPhysicalKeyCode::Digit9),
+            ("\\", WinitPhysicalKeyCode::Digit7),
+            ("|", WinitPhysicalKeyCode::Digit7),
+            ("~", WinitPhysicalKeyCode::KeyN),
+            ("é", WinitPhysicalKeyCode::KeyE),
+        ] {
+            let ev = translate_winit_key_event_for_platform(
+                &Key::Character(ch.into()),
+                Some(PhysicalKey::Code(phys)),
+                Some(ch),
+                ElementState::Pressed,
+                option,
+                true,
+            )
+            .expect("macOS Option printable char must produce KeyDown");
+            match ev {
+                InputEvent::KeyDown(ke) => {
+                    assert_eq!(ke.text.as_deref(), Some(ch), "Option char '{ch}' text lost");
+                    assert!(!ke.modifiers.alt, "macOS Option char '{ch}' must clear alt");
+                    assert!(!ke.modifiers.ctrl);
+                    assert!(!ke.modifiers.meta);
+                }
+                other => panic!("expected KeyDown, got {other:?}"),
+            }
+        }
+
+        // 3. Real shortcuts MUST remain shortcut chords with `text: None` and modifiers intact!
+        // Ctrl+C (Windows/Linux & macOS)
+        for is_macos in [false, true] {
+            let ctrl_c = translate_winit_key_event_for_platform(
+                &Key::Character("\u{3}".into()),
+                Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyC)),
+                Some("\u{3}"),
+                ElementState::Pressed,
+                ctrl_only,
+                is_macos,
+            )
+            .unwrap();
+            assert!(matches!(
+                ctrl_c,
+                InputEvent::KeyDown(KeyEvent {
+                    key: KeyCode::Char('c'),
+                    modifiers: Modifiers { ctrl: true, alt: false, meta: false, .. },
+                    text: None,
+                })
+            ));
+        }
+
+        // Cmd+S (macOS)
+        let cmd_s = translate_winit_key_event_for_platform(
+            &Key::Character("s".into()),
+            Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyS)),
+            Some("s"),
+            ElementState::Pressed,
+            cmd_only,
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd_s,
+            InputEvent::KeyDown(KeyEvent {
+                key: KeyCode::Char('s'),
+                modifiers: Modifiers { meta: true, ctrl: false, alt: false, .. },
+                text: None,
+            })
+        ));
+
+        // Alt+F4 (Windows/Linux & macOS)
+        for is_macos in [false, true] {
+            let alt_f4 = translate_winit_key_event_for_platform(
+                &Key::Named(NamedKey::F4),
+                Some(PhysicalKey::Code(WinitPhysicalKeyCode::F4)),
+                None,
+                ElementState::Pressed,
+                option,
+                is_macos,
+            )
+            .unwrap();
+            assert!(matches!(
+                alt_f4,
+                InputEvent::KeyDown(KeyEvent {
+                    key: KeyCode::F4,
+                    modifiers: Modifiers { alt: true, ctrl: false, meta: false, .. },
+                    text: None,
+                })
+            ));
+        }
+
+        // Bare Alt+Z on Windows/Linux stays a shortcut (toggleWordWrap), NOT text!
+        let win_alt_z = translate_winit_key_event_for_platform(
+            &Key::Character("z".into()),
+            Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyZ)),
+            Some("z"),
+            ElementState::Pressed,
+            option,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            win_alt_z,
+            InputEvent::KeyDown(KeyEvent {
+                key: KeyCode::Char('z'),
+                modifiers: Modifiers { alt: true, ctrl: false, .. },
+                text: None,
+            })
+        ));
+
+        // Ctrl+Alt+B with no printable text (US layout toggleAuxiliaryBar) stays a shortcut!
+        let ctrl_alt_b = translate_winit_key_event_for_platform(
+            &Key::Character("b".into()),
+            Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyB)),
+            None,
+            ElementState::Pressed,
+            altgr,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            ctrl_alt_b,
+            InputEvent::KeyDown(KeyEvent {
+                key: KeyCode::Char('b'),
+                modifiers: Modifiers { ctrl: true, alt: true, .. },
+                text: None,
+            })
+        ));
+
+        // Cmd+Alt+F on macOS stays a shortcut even if text is passed
+        let cmd_alt_f = translate_winit_key_event_for_platform(
+            &Key::Character("f".into()),
+            Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyF)),
+            Some("ƒ"),
+            ElementState::Pressed,
+            Modifiers {
+                meta: true,
+                alt: true,
+                ..Modifiers::none()
+            },
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            cmd_alt_f,
+            InputEvent::KeyDown(KeyEvent {
+                modifiers: Modifiers { meta: true, alt: true, .. },
+                text: None,
+                ..
+            })
+        ));
+
+        // When a platform reports base logical key ("q") alongside AltGr printable text ("@"),
+        // both KeyCode::Char and text must reflect the produced symbol so all widgets insert it.
+        let base_logical_altgr = translate_winit_key_event_for_platform(
+            &Key::Character("q".into()),
+            Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyQ)),
+            Some("@"),
+            ElementState::Pressed,
+            altgr,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            base_logical_altgr,
+            InputEvent::KeyDown(KeyEvent {
+                key: KeyCode::Char('@'),
+                modifiers: Modifiers { ctrl: false, alt: false, meta: false, .. },
+                text: Some(ref t),
+            }) if t == "@"
+        ));
+
+        // Unidentified logical key with AltGr printable text ("€") still emits the character
+        let unid_altgr = translate_winit_key_event_for_platform(
+            &Key::Unidentified(winit::keyboard::NativeKey::Unidentified),
+            Some(PhysicalKey::Code(WinitPhysicalKeyCode::KeyE)),
+            Some("€"),
+            ElementState::Pressed,
+            altgr,
+            false,
+        )
+        .unwrap();
+        assert!(matches!(
+            unid_altgr,
+            InputEvent::KeyDown(KeyEvent {
+                key: KeyCode::Char('€'),
+                modifiers: Modifiers { ctrl: false, alt: false, meta: false, .. },
+                text: Some(ref t),
+            }) if t == "€"
+        ));
+    }
+
+    #[test]
+    fn test_m1_4a_verify_live_swapchain_frame_rejects_unhealthy_empty_and_diverged_frames() {
+        let good_stats = RenderFrameStats {
+            quad_count: 42,
+            shadow_count: 2,
+            glyph_count: 120,
+            draw_calls: 6,
+            scissor_changes: 4,
+            atlas_resets: 0,
+            skipped_clipped: 0,
+        };
+        let good_live = SwapchainFrameReport {
+            healthy: true,
+            physical_width: 2,
+            physical_height: 2,
+            presented_frames: 10,
+            stats: good_stats,
+        };
+        // Non-flat 2x2 RGBA image (16 bytes)
+        let non_flat_rgba = [
+            30, 30, 30, 255, 255, 255, 255, 255, 30, 30, 30, 255, 0, 122, 204, 255,
+        ];
+        assert!(verify_live_swapchain_frame(good_live, good_stats, &non_flat_rgba).is_ok());
+
+        // Rejects unhealthy swapchain
+        let mut unhealthy = good_live;
+        unhealthy.healthy = false;
+        assert!(verify_live_swapchain_frame(unhealthy, good_stats, &non_flat_rgba).is_err());
+
+        // Rejects 0 presented swapchain frames
+        let mut zero_frames = good_live;
+        zero_frames.presented_frames = 0;
+        assert!(verify_live_swapchain_frame(zero_frames, good_stats, &non_flat_rgba).is_err());
+
+        // Rejects empty draw stats on live swapchain
+        let mut no_glyphs = good_live;
+        no_glyphs.stats.glyph_count = 0;
+        assert!(verify_live_swapchain_frame(no_glyphs, no_glyphs.stats, &non_flat_rgba).is_err());
+
+        // Rejects readback divergence from live swapchain stats
+        let mut diverged = good_stats;
+        diverged.quad_count += 1;
+        assert!(verify_live_swapchain_frame(good_live, diverged, &non_flat_rgba).is_err());
+
+        // Rejects flat color image
+        let flat_rgba = [30u8, 30, 30, 255].repeat(4);
+        assert!(verify_live_swapchain_frame(good_live, good_stats, &flat_rgba).is_err());
     }
 }

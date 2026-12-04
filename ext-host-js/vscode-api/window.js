@@ -475,22 +475,38 @@ class TextEditorProxy {
     if (typeof callback !== 'function') {
       return false;
     }
+    const coercePos = (loc) => {
+      if (loc instanceof Position) return loc;
+      if (loc && typeof loc === 'object') {
+        if (typeof loc.line === 'number') {
+          return new Position(loc.line, loc.character || 0);
+        }
+        if (loc.start) {
+          return coercePos(loc.start);
+        }
+      }
+      return new Position(0, 0);
+    };
+    const coerceRng = (loc) => {
+      if (loc instanceof Range) return loc;
+      if (loc && typeof loc === 'object' && loc.start && loc.end) {
+        return new Range(coercePos(loc.start), coercePos(loc.end));
+      }
+      const p = coercePos(loc);
+      return new Range(p, p);
+    };
     const pendingEdits = [];
     let pendingEol = undefined;
     const builder = {
       replace: (location, value) => {
-        const range = location instanceof Range
-          ? location
-          : new Range(location, location);
-        pendingEdits.push({ kind: 'replace', range, text: String(value ?? '') });
+        pendingEdits.push({ kind: 'replace', range: coerceRng(location), text: String(value ?? '') });
       },
       insert: (location, value) => {
-        const pos = location instanceof Position ? location : (location && location.start) || new Position(0, 0);
+        const pos = coercePos(location);
         pendingEdits.push({ kind: 'insert', range: new Range(pos, pos), text: String(value ?? '') });
       },
       delete: (location) => {
-        const range = location instanceof Range ? location : new Range(location, location);
-        pendingEdits.push({ kind: 'delete', range, text: '' });
+        pendingEdits.push({ kind: 'delete', range: coerceRng(location), text: '' });
       },
       setEndOfLine: (endOfLine) => {
         if (endOfLine === 1 || endOfLine === 2) {

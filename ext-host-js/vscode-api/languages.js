@@ -295,15 +295,24 @@ function matchGlobPattern(pattern, candidateFsPath) {
       return false;
     }
     const rel = normCandidate.slice(trimmedBase.length).replace(/^\/+/, '');
-    const re = new RegExp('^' + globToRegExpSource(normalizeSlashPath(pattern.pattern)) + '$', isWin ? 'i' : '');
-    return re.test(rel);
+    try {
+      const re = new RegExp('^' + globToRegExpSource(normalizeSlashPath(pattern.pattern)) + '$', isWin ? 'i' : '');
+      return re.test(rel);
+    } catch (_) {
+      return false;
+    }
   }
 
   const patStr = normalizeSlashPath(String(pattern));
   if (patStr === normCandidate || (isWin && patStr.toLowerCase() === normCandidate.toLowerCase())) {
     return true;
   }
-  const re = new RegExp('^' + globToRegExpSource(patStr) + '$', isWin ? 'i' : '');
+  let re;
+  try {
+    re = new RegExp('^' + globToRegExpSource(patStr) + '$', isWin ? 'i' : '');
+  } catch (_) {
+    return false;
+  }
   if (re.test(normCandidate)) {
     return true;
   }

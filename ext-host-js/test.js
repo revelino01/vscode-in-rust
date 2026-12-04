@@ -2307,6 +2307,93 @@ exec.end(true, 200);
       const mjsDeact = shutdownRes.deactivated.find((d) => d.id === 'test.mjs-ext');
       assert(mjsDeact && mjsDeact.timedOut === true, 'Hung deactivate() must time out cleanly');
 
+      // 2b. Extensionless ESM main ("./out/extension" -> out/extension.js), directory main ("./out" -> out/index.js), and extensionless .mjs main ("./out/mod" -> out/mod.mjs)
+      const extlessEsmDir = nodePath.join(tmpRoot, 'extless-esm');
+      fs.mkdirSync(nodePath.join(extlessEsmDir, 'out'), { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(extlessEsmDir, 'package.json'),
+        JSON.stringify({ name: 'extless-esm', version: '1.0.0', type: 'module', main: './out/extension' })
+      );
+      fs.writeFileSync(
+        nodePath.join(extlessEsmDir, 'out', 'extension.js'),
+        "import { version } from 'vscode'; export function activate() { return { kind: 'extless-esm', version }; }\n"
+      );
+      const extlessRes = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.extless-esm',
+        extensionPath: extlessEsmDir,
+        packageJSON: { name: 'extless-esm', type: 'module', main: './out/extension' },
+      });
+      assert(extlessRes && extlessRes.activated === true, 'Extensionless ESM main activation failed');
+      assert(vscode.extensions.getExtension('test.extless-esm').exports.kind === 'extless-esm', 'Extensionless ESM exports mismatch');
+
+      const dirMainEsmDir = nodePath.join(tmpRoot, 'dirmain-esm');
+      fs.mkdirSync(nodePath.join(dirMainEsmDir, 'out'), { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(dirMainEsmDir, 'package.json'),
+        JSON.stringify({ name: 'dirmain-esm', version: '1.0.0', type: 'module', main: './out' })
+      );
+      fs.writeFileSync(
+        nodePath.join(dirMainEsmDir, 'out', 'index.js'),
+        "import { Uri } from 'vscode'; export function activate() { return { kind: 'dirmain-esm', isUri: Uri.file('/a') instanceof Uri }; }\n"
+      );
+      const dirMainRes = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.dirmain-esm',
+        extensionPath: dirMainEsmDir,
+        packageJSON: { name: 'dirmain-esm', type: 'module', main: './out' },
+      });
+      assert(dirMainRes && dirMainRes.activated === true, 'Directory ESM main activation failed');
+      assert(vscode.extensions.getExtension('test.dirmain-esm').exports.isUri === true, 'Directory ESM exports mismatch');
+
+      const extlessMjsDir = nodePath.join(tmpRoot, 'extless-mjs');
+      fs.mkdirSync(nodePath.join(extlessMjsDir, 'out'), { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(extlessMjsDir, 'out', 'mod.mjs'),
+        "import { Position } from 'vscode'; export function activate() { return { kind: 'extless-mjs', line: new Position(4, 1).line }; }\n"
+      );
+      const extlessMjsRes = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.extless-mjs',
+        extensionPath: extlessMjsDir,
+        packageJSON: { name: 'extless-mjs', main: './out/mod' },
+      });
+      assert(extlessMjsRes && extlessMjsRes.activated === true, 'Extensionless .mjs main activation failed');
+      assert(vscode.extensions.getExtension('test.extless-mjs').exports.line === 4, 'Extensionless .mjs exports mismatch');
+
+      // 2c. Late rejection after deactivate() timeout must NOT cause unhandledRejection
+      const lateRejectDir = nodePath.join(tmpRoot, 'late-reject-ext');
+      fs.mkdirSync(lateRejectDir, { recursive: true });
+      fs.writeFileSync(
+        nodePath.join(lateRejectDir, 'index.js'),
+        [
+          'exports.activate = function () { return { ok: true }; };',
+          'exports.deactivate = function () {',
+          '  return new Promise((_, reject) => setTimeout(() => reject(new Error("late deactivate boom")), 60));',
+          '};',
+        ].join('\n')
+      );
+      const lateAct = await rpc.handleIncomingRequest('extensions.activate', {
+        id: 'test.late-reject-ext',
+        extensionPath: lateRejectDir,
+        packageJSON: { name: 'late-reject-ext', main: './index.js' },
+      });
+      assert(lateAct && lateAct.activated === true, 'late-reject-ext activation failed');
+      const unhandledErrors = [];
+      const onUnhandled = (reason) => { unhandledErrors.push(reason); };
+      process.on('unhandledRejection', onUnhandled);
+      try {
+        const lateDeact = await rpc.handleIncomingRequest('extensions.deactivate', {
+          id: 'test.late-reject-ext',
+          reason: 'disable',
+          timeoutMs: 20,
+        });
+        assert(lateDeact && lateDeact.deactivated === true && lateDeact.timedOut === true, 'late-reject deactivate should time out');
+        await new Promise((r) => setTimeout(r, 100));
+        assert(unhandledErrors.length === 0, 'Late rejection after deactivate timeout leaked unhandledRejection: ' + unhandledErrors.map(String).join(', '));
+      } finally {
+        process.removeListener('unhandledRejection', onUnhandled);
+      }
+
+      await rpc.handleIncomingRequest('extHost.shutdown', { timeoutMs: 200 });
+
       // 3. vscode.l10n bundle loading, Uri instance, positional/named/comment t()
       const bundlePath = nodePath.join(tmpRoot, 'bundle.l10n.fr.json');
       fs.writeFileSync(
@@ -2516,6 +2603,8 @@ exec.end(true, 200);
     assert(vscode.languages.match({ scheme: 'untitled', language: 'typescript' }, tsDoc) === 0, 'languages.match scheme mismatch failed');
     assert(vscode.languages.match(['rust', { language: 'typescript', scheme: 'file' }], tsDoc) === 10, 'languages.match array failed');
     assert(vscode.languages.match({ notebookType: 'jupyter-notebook' }, { uri: vscode.Uri.parse('vscode-notebook-cell:///a.ipynb'), languageId: 'python', notebookType: 'jupyter-notebook' }) === 10, 'languages.match notebookType failed');
+    assert(vscode.languages.match({ pattern: '[z-a]' }, tsDoc) === 0, 'languages.match malformed glob must return 0 without throwing');
+    assert(vscode.languages.match({ pattern: new vscode.RelativePattern('/repo', '[z-a]') }, tsDoc) === 0, 'languages.match malformed RelativePattern must return 0 without throwing');
 
     const diagEvents = [];
     const diagEvDisp = vscode.languages.onDidChangeDiagnostics((e) => diagEvents.push(e.uris.map((u) => u.toString())));
@@ -2698,6 +2787,35 @@ exec.end(true, 200);
       await actEd.insertSnippet(new vscode.SnippetString('const $1 = $2;'));
       await actEd.edit((b) => { b.setEndOfLine(vscode.EndOfLine.CRLF); });
       assert(actEd.document.eol === vscode.EndOfLine.CRLF, 'TextEditor.edit setEndOfLine failed');
+      const plainEditCountBefore = m23Rpcs.filter((r) => r.method === 'workspace.applyEdit').length;
+      const plainEditOk = await actEd.edit((b) => {
+        b.insert({ line: 2, character: 4 }, 'ins');
+        b.replace({ start: { line: 1, character: 0 }, end: { line: 1, character: 3 } }, 'rep');
+        b.delete({ start: { line: 0, character: 1 }, end: { line: 0, character: 2 } });
+      });
+      assert(plainEditOk === true, 'TextEditor.edit plain object locations failed');
+      const applyEditRpcs = m23Rpcs.filter((r) => r.method === 'workspace.applyEdit');
+      assert(applyEditRpcs.length === plainEditCountBefore + 1, 'Expected one workspace.applyEdit RPC for plain edits');
+      const plainEdits = applyEditRpcs[applyEditRpcs.length - 1].params.edit.changes['file:///proj/demo.ts'];
+      assert(Array.isArray(plainEdits) && plainEdits.length === 3, 'Expected 3 text edits in plain object edit test');
+      assert(
+        plainEdits[0].range.start.line === 2 && plainEdits[0].range.start.character === 4 &&
+        plainEdits[0].range.end.line === 2 && plainEdits[0].range.end.character === 4 &&
+        plainEdits[0].newText === 'ins',
+        'TextEditor.edit plain insert coordinates mismatch: ' + JSON.stringify(plainEdits[0])
+      );
+      assert(
+        plainEdits[1].range.start.line === 1 && plainEdits[1].range.start.character === 0 &&
+        plainEdits[1].range.end.line === 1 && plainEdits[1].range.end.character === 3 &&
+        plainEdits[1].newText === 'rep',
+        'TextEditor.edit plain replace coordinates mismatch: ' + JSON.stringify(plainEdits[1])
+      );
+      assert(
+        plainEdits[2].range.start.line === 0 && plainEdits[2].range.start.character === 1 &&
+        plainEdits[2].range.end.line === 0 && plainEdits[2].range.end.character === 2 &&
+        plainEdits[2].newText === '',
+        'TextEditor.edit plain delete coordinates mismatch: ' + JSON.stringify(plainEdits[2])
+      );
       assert(m23Rpcs.some((r) => r.method === 'window.setTextEditorDecorations' && r.params.key === decType.key), 'setDecorations RPC missing');
       assert(m23Rpcs.some((r) => r.method === 'window.revealTextEditorRange'), 'revealRange RPC missing');
       decType.dispose();

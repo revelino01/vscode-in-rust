@@ -1,5 +1,6 @@
 // vscode.env and vscode.extensions
 
+const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const url = require('url');
@@ -511,6 +512,36 @@ function isPathInsideBase(basePath, targetPath) {
   return cmpTarget.startsWith(prefix);
 }
 
+function isExistingFile(filePath) {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch (_) {
+    return false;
+  }
+}
+
+function resolveEntryFileCandidate(entryPath, extensionPath) {
+  const candidates = [
+    entryPath,
+    `${entryPath}.js`,
+    `${entryPath}.mjs`,
+    `${entryPath}.cjs`,
+    path.join(entryPath, 'index.js'),
+    path.join(entryPath, 'index.mjs'),
+    path.join(entryPath, 'index.cjs'),
+  ];
+  for (const candidate of candidates) {
+    if (isExistingFile(candidate)) {
+      const resolved = path.resolve(candidate);
+      if (extensionPath && !isPathInsideBase(extensionPath, resolved)) {
+        throw new Error(`Resolved extension entry '${resolved}' escapes extensionPath`);
+      }
+      return resolved;
+    }
+  }
+  return entryPath;
+}
+
 function shouldLoadAsEsm(entryPath, packageJSON) {
   const lower = String(entryPath || '').toLowerCase();
   if (lower.endsWith('.mjs')) {
@@ -525,23 +556,31 @@ function shouldLoadAsEsm(entryPath, packageJSON) {
   return false;
 }
 
-async function loadExtensionModule(entryPath, packageJSON, reloadCount) {
-  const isEsm = shouldLoadAsEsm(entryPath, packageJSON);
+async function loadExtensionModule(entryPath, extensionPath, packageJSON, reloadCount) {
+  const resolvedEntry = resolveEntryFileCandidate(entryPath, extensionPath);
+  const isEsm = shouldLoadAsEsm(resolvedEntry, packageJSON);
   if (isEsm) {
-    const fileUrl = url.pathToFileURL(entryPath).href;
+    const fileUrl = url.pathToFileURL(resolvedEntry).href;
     const importSpec = reloadCount > 0 ? `${fileUrl}?rustcode_reload=${reloadCount}` : fileUrl;
     const ns = await import(importSpec);
-    return { mod: ns, isEsm: true };
+    return { mod: ns, isEsm: true, resolvedEntry };
   }
   try {
-    const mod = require(entryPath);
-    return { mod, isEsm: false };
+    const mod = require(resolvedEntry);
+    return { mod, isEsm: false, resolvedEntry };
   } catch (err) {
     if (err && (err.code === 'ERR_REQUIRE_ESM' || err.code === 'ERR_REQUIRE_ASYNC_MODULE')) {
-      const fileUrl = url.pathToFileURL(entryPath).href;
+      let fallbackPath = resolvedEntry;
+      try {
+        const reqResolved = require.resolve(resolvedEntry);
+        if (!extensionPath || isPathInsideBase(extensionPath, reqResolved)) {
+          fallbackPath = reqResolved;
+        }
+      } catch (_) {}
+      const fileUrl = url.pathToFileURL(fallbackPath).href;
       const importSpec = reloadCount > 0 ? `${fileUrl}?rustcode_reload=${reloadCount}` : fileUrl;
       const ns = await import(importSpec);
-      return { mod: ns, isEsm: true };
+      return { mod: ns, isEsm: true, resolvedEntry: fallbackPath };
     }
     throw err;
   }
@@ -615,9 +654,10 @@ async function _activateLocalModule(ext, hostParams = {}) {
       context = createExtensionContext(ext, hostParams);
       await hydrateMementoFromHost(context, ext.id, hostParams);
       const reloadCount = (key && sharedState.extensionReloadCounts.get(key)) || 0;
-      const loaded = await loadExtensionModule(entryPath, ext.packageJSON, reloadCount);
+      const loaded = await loadExtensionModule(entryPath, ext.extensionPath, ext.packageJSON, reloadCount);
       mod = loaded.mod;
       isEsm = loaded.isEsm;
+      entryPath = loaded.resolvedEntry || entryPath;
       const activateFn = resolveLifecycleFn(mod, 'activate');
       if (activateFn) {
         const t0 = Date.now();
@@ -712,14 +752,23 @@ async function _deactivateExtension(extensionId, options = {}) {
     hadDeactivate = true;
     let timer = null;
     try {
-      const work = Promise.resolve().then(() => deactivateFn());
+      // Catch rejections inside `work` so late rejections after timeout never cause unhandledRejection.
+      const work = Promise.resolve()
+        .then(() => deactivateFn())
+        .then(
+          () => ({ ok: true, timedOut: false }),
+          (err) => ({ ok: false, timedOut: false, err })
+        );
       const timeoutPromise = new Promise((resolve) => {
         timer = setTimeout(() => {
           timedOut = true;
-          resolve();
+          resolve({ ok: true, timedOut: true });
         }, timeoutMs);
       });
-      await Promise.race([work, timeoutPromise]);
+      const outcome = await Promise.race([work, timeoutPromise]);
+      if (outcome && !outcome.timedOut && !outcome.ok) {
+        error = String((outcome.err && outcome.err.message) || outcome.err);
+      }
     } catch (err) {
       error = String((err && err.message) || err);
     } finally {

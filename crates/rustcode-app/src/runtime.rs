@@ -12,7 +12,7 @@ use rustcode_ext_host::marketplace::WorkspaceExtensionsRecommendations;
 use rustcode_ext_host::rpc::{NodeExtHostConfig, NodeExtHostProcess, RpcWireFormat};
 use rustcode_ext_host::runtime_health::{ExtHostWatchdog, WatchdogHealth};
 use rustcode_ext_host::window::NotificationSeverity;
-use rustcode_platform::backups::{BackupService, HotExitMode};
+use rustcode_platform::backups::BackupService;
 use rustcode_platform::fs::{
     file_uri_to_path, is_file_uri, path_to_file_uri, strip_windows_verbatim_prefix,
     FileChangeEvent, FileChangeType, FileSystemWatcher,
@@ -819,20 +819,10 @@ fn apply_paths_and_goto(
 /// Finalize dirty-buffer backups on window close or application shutdown per `files.hotExit`.
 pub fn finalize_window_hot_exit(window: &mut WorkbenchWindow, app_exiting: bool) {
     window.sync_hot_exit_config();
-    match window.hot_exit_mode() {
-        HotExitMode::Off => {
-            window.backup_service.clear_workspace_backups();
-        }
-        HotExitMode::OnExit => {
-            if app_exiting {
-                window.flush_backups();
-            } else {
-                window.backup_service.clear_workspace_backups();
-            }
-        }
-        HotExitMode::OnExitAndWindowClose => {
-            window.flush_backups();
-        }
+    if window.backs_up_on_close(app_exiting) {
+        window.flush_backups();
+    } else {
+        window.backup_service.clear_workspace_backups();
     }
 }
 

@@ -887,6 +887,34 @@ impl EditorAreaView {
             return false;
         }
 
+        self.apply_renames(renamed_entries);
+        true
+    }
+
+    /// Point the tabs showing `old_uri`, an editor without a file, at `path`.
+    pub fn retarget_tab(&mut self, old_uri: &str, path: &std::path::Path) -> bool {
+        let new_uri = rustcode_platform::path_to_file_uri(path);
+        let title = path.file_name().and_then(|n| n.to_str()).unwrap_or("untitled");
+        let mut found = false;
+        for group in &mut self.model.groups {
+            for tab in &mut group.tabs {
+                if tab.uri == old_uri {
+                    tab.id = new_uri.clone();
+                    tab.uri = new_uri.clone();
+                    tab.title = title.to_string();
+                    tab.is_dirty = false;
+                    found = true;
+                }
+            }
+        }
+        if found {
+            self.apply_renames(vec![(old_uri.to_string(), new_uri, path.to_path_buf())]);
+        }
+        found
+    }
+
+    /// Move what is keyed by URI after tabs were renamed: `(old URI, new URI, new path)`.
+    fn apply_renames(&mut self, renamed_entries: Vec<(String, String, PathBuf)>) {
         for (old_uri, new_uri, updated_path) in renamed_entries {
             let new_lang = self.grammar_registry.get_for_path(&updated_path).language_id();
 
@@ -960,7 +988,6 @@ impl EditorAreaView {
 
         self.sync_editor_focus();
         self.sync_breadcrumbs(None);
-        true
     }
 
     pub fn close_tabs_for_path(&mut self, target_path: &std::path::Path) -> usize {

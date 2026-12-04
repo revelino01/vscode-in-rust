@@ -153,6 +153,73 @@ fn same_entry(a: &Path, b: &Path) -> bool {
     rustcode_platform::paths_equivalent(a, b)
 }
 
+const ROW_HEIGHT: f32 = 22.0;
+/// VS Code keeps pinned rows within this share of the tree.
+const STICKY_MAX_VIEW_RATIO: f32 = 0.4;
+
+/// The ancestor VS Code looks at next: the one of `row` directly below `previous`, or the
+/// outermost one. `depths` lists the tree's rows in pre-order.
+fn ancestor_below(depths: &[usize], row: usize, previous: Option<usize>) -> Option<usize> {
+    let mut current = row;
+    while let Some(parent) = (0..current).rev().find(|&i| depths[i] < depths[current]) {
+        if Some(parent) == previous {
+            return Some(current);
+        }
+        current = parent;
+    }
+    previous.is_none().then_some(current)
+}
+
+/// Folders kept at the top of a tree scrolled by `scroll`, as VS Code's tree sticky scroll
+/// does: `(row index, top within the view)`. A top moves up, under the row above it, as the
+/// folder's last entry scrolls past.
+fn sticky_rows(depths: &[usize], scroll: f32, view_height: f32, max_items: usize) -> Vec<(usize, f32)> {
+    let mut sticky: Vec<(usize, f32)> = Vec::new();
+    if scroll <= 0.0 || view_height <= 0.0 {
+        return sticky;
+    }
+    let row_at = |y: f32| {
+        let index = ((scroll + y) / ROW_HEIGHT).floor() as usize;
+        (index < depths.len()).then_some(index)
+    };
+    let mut height = 0.0;
+    let mut below = row_at(0.0);
+    while let Some(row) = below {
+        let previous = sticky.last().map(|&(index, _)| index);
+        let Some(node) = ancestor_below(depths, row, previous) else {
+            break;
+        };
+        let is_parent = depths.get(node + 1).is_some_and(|&next| next > depths[node]);
+        // Nothing to pin for a plain row, or a folder that has not scrolled past yet.
+        if (node == row && !is_parent) || scroll + height <= node as f32 * ROW_HEIGHT {
+            break;
+        }
+        let end = (node + 1..depths.len())
+            .find(|&i| depths[i] <= depths[node])
+            .unwrap_or(depths.len());
+        let subtree_bottom = end as f32 * ROW_HEIGHT - scroll;
+        let top = if height + ROW_HEIGHT > subtree_bottom && height <= subtree_bottom {
+            subtree_bottom - ROW_HEIGHT
+        } else {
+            height
+        };
+        sticky.push((node, top));
+        height += ROW_HEIGHT;
+        if sticky.len() > max_items {
+            break;
+        }
+        below = row_at(top + ROW_HEIGHT);
+    }
+    let max_height = view_height * STICKY_MAX_VIEW_RATIO;
+    let kept = sticky
+        .iter()
+        .enumerate()
+        .position(|(i, &(_, top))| i >= max_items || top + ROW_HEIGHT > max_height)
+        .unwrap_or(sticky.len());
+    sticky.truncate(kept);
+    sticky
+}
+
 /// Badge colour VS Code uses for a git status.
 fn git_color(status: GitStatusKind, fallback: Rgba) -> Rgba {
     let hex = match status {
@@ -1015,7 +1082,10 @@ struct ExplorerLayout {
     file_rows: Vec<(ExplorerRow, Rect)>,
     /// Where each of `file_rows` is drawn from; above its clickable part when cut off.
     row_tops: Vec<f32>,
-    /// Leading rows of `file_rows` that stay at the top of the tree (the workspace folder).
+    /// Leading rows of `file_rows` that stand for the section header: a single workspace
+    /// folder, which always stays.
+    header_rows: usize,
+    /// Leading rows of `file_rows` that do not scroll: the header and sticky folders.
     pinned_rows: usize,
     /// Area the other rows scroll in.
     scroll_rect: Rect,
@@ -1030,6 +1100,8 @@ pub struct ExplorerDragState {
     pub start_pos: Point,
     pub current_pos: Point,
     pub active: bool,
+    /// Pressed on a folder pinned by sticky scroll.
+    pub sticky: bool,
 }
 
 /// Draw a Codicon centred in `rect`.
@@ -1079,6 +1151,10 @@ pub struct FileExplorerView {
     pub git_decorations: HashMap<PathBuf, GitStatusKind>,
     /// `explorer.compactFolders`: show chains of single child folders as one row.
     pub compact_folders: bool,
+    /// `workbench.tree.enableStickyScroll`: keep parent folders at the top while scrolling.
+    pub sticky_scroll: bool,
+    /// `workbench.tree.stickyScrollMaxItemCount`.
+    pub sticky_scroll_max: usize,
     /// Empty unless `explorer.fileNesting.enabled`.
     pub file_nesting: NestingPatterns,
     /// Copied or cut entry; `true` means cut.
@@ -1114,6 +1190,8 @@ impl FileExplorerView {
             file_icons: FileIcons::default(),
             git_decorations: HashMap::new(),
             compact_folders: false,
+            sticky_scroll: true,
+            sticky_scroll_max: 7,
             file_nesting: Vec::new(),
             clipboard: None,
             open_editors: RwLock::new(Vec::new()),
@@ -1529,12 +1607,34 @@ impl FileExplorerView {
     }
 
     /// A click on the row for `path`, `x` being its offset from the left of the tree.
-    fn click_row(&mut self, path: &Path, x: f32) {
-        let Some(row) = self.flattened_rows().into_iter().find(|row| row.path == path) else {
+    fn click_row(&mut self, path: &Path, x: f32, sticky: bool) {
+        let mut rows = self.flattened_rows();
+        let Some(index) = rows.iter().position(|row| row.path == path) else {
             return;
         };
-        let on_chevron = row.has_nested && x < row_indent(row.depth) + 18.0;
-        if row.is_dir || on_chevron {
+        if sticky {
+            // Bring the folder into view just below the folders pinned above it.
+            let header_rows = usize::from(self.model.roots.len() == 1);
+            let mut depth = rows[index].depth;
+            let mut ancestors = 0;
+            for row in rows[header_rows..index].iter().rev() {
+                if row.depth < depth {
+                    depth = row.depth;
+                    ancestors += 1;
+                }
+            }
+            let above = ancestors.min(self.sticky_scroll_max);
+            self.scroll_top = index.saturating_sub(header_rows + above) as f32 * ROW_HEIGHT;
+        }
+        let row = rows.swap_remove(index);
+        let on_chevron = (row.is_dir || row.has_nested)
+            && x >= row_indent(row.depth)
+            && x < row_indent(row.depth) + 18.0;
+        // A pinned row only toggles by its chevron; a folder in the tree by any part.
+        if sticky && !on_chevron {
+            return;
+        }
+        if on_chevron || row.is_dir {
             self.model.toggle_expanded(&row.path);
             self.last_action = Some(ExplorerAction::ToggleDir(row.path));
         } else {
@@ -1665,6 +1765,7 @@ impl FileExplorerView {
                 file_tree_rect: Rect::zero(),
                 file_rows: Vec::new(),
                 row_tops: Vec::new(),
+                header_rows: 0,
                 pinned_rows: 0,
                 scroll_rect: Rect::zero(),
                 total_rows: 0,
@@ -1766,7 +1867,7 @@ impl FileExplorerView {
         } else {
             Vec::new()
         };
-        let row_h = 22.0;
+        let row_h = ROW_HEIGHT;
 
         type ContribSnapshot = (
             String,
@@ -1906,49 +2007,60 @@ impl FileExplorerView {
         // Folders can collapse under a scrolled view, so the offset is limited here too.
         let max_scroll = (total_rows as f32 * row_h - file_tree_rect.height()).max(0.0);
         let scroll = self.scroll_top.clamp(0.0, max_scroll);
-        // The workspace folder owning the top of the view stays there.
-        let top_index = ((scroll / row_h) as usize).min(total_rows.saturating_sub(1));
-        let pinned = all_file_rows
-            .get(..=top_index)
-            .and_then(|rows| rows.iter().rposition(|row| row.depth == 0));
-        let pinned_rows = usize::from(pinned.is_some());
-        let scroll_top_edge = (file_tree_rect.min_y() + pinned_rows as f32 * row_h)
+        // A single workspace folder is the section header; VS Code never scrolls it.
+        let header_rows = usize::from(self.model.roots.len() == 1 && total_rows > 0);
+        let view_top = (file_tree_rect.min_y() + header_rows as f32 * row_h)
             .min(file_tree_rect.max_y());
-        let scroll_rect = Rect::from_xywh(
-            file_tree_rect.min_x(),
-            scroll_top_edge,
-            file_tree_rect.width(),
-            (file_tree_rect.max_y() - scroll_top_edge).max(0.0),
-        );
+        let view_height = (file_tree_rect.max_y() - view_top).max(0.0);
+        let sticky = if self.sticky_scroll {
+            let depths: Vec<usize> = all_file_rows[header_rows..]
+                .iter()
+                .map(|row| row.depth)
+                .collect();
+            sticky_rows(&depths, scroll, view_height, self.sticky_scroll_max)
+        } else {
+            Vec::new()
+        };
 
         let mut file_rows = Vec::new();
         let mut row_tops = Vec::new();
-        if let Some(idx) = pinned {
-            let rect = Rect::from_xywh(
+        let band = |from: f32, to: f32| {
+            Rect::from_xywh(
                 file_tree_rect.min_x(),
-                file_tree_rect.min_y(),
+                from,
                 file_tree_rect.width(),
-                row_h.min(file_tree_rect.height()),
-            );
-            file_rows.push((all_file_rows[idx].clone(), rect));
-            row_tops.push(file_tree_rect.min_y());
+                (to.min(file_tree_rect.max_y()) - from).max(0.0),
+            )
+        };
+        if header_rows > 0 {
+            let top = file_tree_rect.min_y();
+            file_rows.push((all_file_rows[0].clone(), band(top, top + row_h)));
+            row_tops.push(top);
         }
-        for (idx, row) in all_file_rows.into_iter().enumerate() {
+        let mut sticky_bottom = view_top;
+        for (index, offset) in &sticky {
+            let top = view_top + offset;
+            // A row pushed up shows only below the row above it.
+            let visible = band(top.max(sticky_bottom), top + row_h);
+            sticky_bottom = sticky_bottom.max(visible.max_y());
+            file_rows.push((all_file_rows[header_rows + index].clone(), visible));
+            row_tops.push(top);
+        }
+        let pinned_rows = file_rows.len();
+        let scroll_rect = band(
+            sticky_bottom.min(file_tree_rect.max_y()),
+            file_tree_rect.max_y(),
+        );
+
+        for (idx, row) in all_file_rows.into_iter().enumerate().skip(header_rows) {
             let row_y = file_tree_rect.min_y() - scroll + idx as f32 * row_h;
-            if Some(idx) == pinned || row_y + row_h <= scroll_top_edge {
+            if row_y + row_h <= scroll_rect.min_y() {
                 continue;
             }
             if row_y >= file_tree_rect.max_y() {
                 break;
             }
-            let visible_y = row_y.max(scroll_top_edge);
-            let rr = Rect::from_xywh(
-                file_tree_rect.min_x(),
-                visible_y,
-                file_tree_rect.width(),
-                ((row_y + row_h).min(file_tree_rect.max_y()) - visible_y).max(0.0),
-            );
-            file_rows.push((row, rr));
+            file_rows.push((row, band(row_y.max(scroll_rect.min_y()), row_y + row_h)));
             row_tops.push(row_y);
         }
 
@@ -2037,6 +2149,7 @@ impl FileExplorerView {
             file_tree_rect,
             file_rows,
             row_tops,
+            header_rows,
             pinned_rows,
             scroll_rect,
             total_rows,
@@ -2465,7 +2578,12 @@ impl View for FileExplorerView {
             if visible.width() <= 0.0 || visible.height() <= 0.0 {
                 continue;
             }
-            let row_rect = Rect::from_xywh(visible.min_x(), top, visible.width(), 22.0);
+            let sticky = index >= layout.header_rows && index < layout.pinned_rows;
+            if sticky {
+                scene.push_clip(visible);
+                scene.push_finite_quad(Quad::new(visible).with_background(theme.sidebar_bg));
+            }
+            let row_rect = Rect::from_xywh(visible.min_x(), top, visible.width(), ROW_HEIGHT);
             if row.is_selected {
                 scene.push_finite_quad(
                     Quad::new(row_rect).with_background(theme.list_active_selection_bg),
@@ -2576,9 +2694,24 @@ impl View for FileExplorerView {
                 // The workspace folder is a section header.
                 .with_style(row.depth == 0, false, false),
             );
+            if sticky {
+                scene.pop_clip();
+            }
         }
         if scrolling {
             scene.pop_clip();
+        }
+        // The edge of the pinned folders.
+        if layout.pinned_rows > layout.header_rows {
+            scene.push_finite_quad(
+                Quad::new(Rect::from_xywh(
+                    layout.scroll_rect.min_x(),
+                    layout.scroll_rect.min_y(),
+                    layout.scroll_rect.width(),
+                    1.0,
+                ))
+                .with_background(theme.sidebar_border),
+            );
         }
         for (rect, name) in [
             (layout.new_file_rect, "new-file"),
@@ -2850,7 +2983,7 @@ impl View for FileExplorerView {
 
                 // Workspace file tree rows. Pressing only selects: the row opens or toggles on
                 // release, so that dragging it does neither.
-                for (row, row_rect) in &layout.file_rows {
+                for (index, (row, row_rect)) in layout.file_rows.iter().enumerate() {
                     if row_rect.contains(mouse.position) {
                         *self.last_bounds.write() = bounds;
                         self.model.selected_path = Some(row.path.clone());
@@ -2861,6 +2994,7 @@ impl View for FileExplorerView {
                                 start_pos: mouse.position,
                                 current_pos: mouse.position,
                                 active: false,
+                                sticky: index >= layout.header_rows && index < layout.pinned_rows,
                             });
                         }
                         return EventResult::Consumed;
@@ -2897,7 +3031,8 @@ impl View for FileExplorerView {
                             let _ = self.move_entry(&drag.source_path, &target_dir);
                         }
                     } else {
-                        self.click_row(&drag.source_path, drag.start_pos.x - bounds.min_x());
+                        let x = drag.start_pos.x - bounds.min_x();
+                        self.click_row(&drag.source_path, x, drag.sticky);
                     }
                     return EventResult::Consumed;
                 }
@@ -3184,6 +3319,19 @@ mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
     use rustcode_platform::render::{KeyEvent, MouseButton, MouseEvent};
+
+    #[test]
+    fn test_sticky_rows_pin_ancestors_and_push_them_up() {
+        // a/ (b/ (two files), a file), c/ (a file)
+        let depths = [1, 2, 3, 3, 2, 1, 2];
+        assert!(sticky_rows(&depths, 0.0, 600.0, 7).is_empty());
+        assert_eq!(sticky_rows(&depths, 10.0, 600.0, 7), [(0, 0.0), (1, 22.0)]);
+        // The last entry of `b` is leaving, so `b` slides under `a`.
+        assert_eq!(sticky_rows(&depths, 50.0, 600.0, 7), [(0, 0.0), (1, 16.0)]);
+        assert_eq!(sticky_rows(&depths, 10.0, 600.0, 1), [(0, 0.0)]);
+        // At most 40% of the view.
+        assert_eq!(sticky_rows(&depths, 10.0, 60.0, 7), [(0, 0.0)]);
+    }
 
     #[test]
     fn test_explorer_copy_cut_paste_never_overwrites() {

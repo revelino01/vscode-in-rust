@@ -743,6 +743,16 @@ fn deliver_input(win: &mut ManagedDesktopWindow, event: &InputEvent) {
     after_user_action(win);
 }
 
+/// Bring a window forward to show the prompt that holds up closing it.
+fn show_close_prompt(win: &mut ManagedDesktopWindow) {
+    if win.os_window.is_minimized().unwrap_or(false) {
+        win.os_window.set_minimized(false);
+    }
+    win.minimized = false;
+    win.os_window.focus_window();
+    after_user_action(win);
+}
+
 fn after_user_action(win: &mut ManagedDesktopWindow) {
     attach_webviews_to_window(&mut win.window, &win.os_window, &mut win.attached_webviews);
     win.window
@@ -1405,7 +1415,12 @@ impl DesktopApp {
     fn drain_window_spawn_or_close(&mut self, event_loop: &ActiveEventLoop) {
         let mut spawn_count = 0usize;
         let mut to_close = Vec::new();
+        let mut quit = false;
         for (&wid, win) in &mut self.windows {
+            if win.window.pending_quit_request {
+                win.window.pending_quit_request = false;
+                quit = true;
+            }
             if win.window.pending_new_window_request {
                 win.window.pending_new_window_request = false;
                 spawn_count += 1;
@@ -1419,8 +1434,35 @@ impl DesktopApp {
             self.create_window_for_request(event_loop, None);
         }
         for wid in to_close {
-            self.close_window(event_loop, wid);
+            self.request_close_window(event_loop, wid);
         }
+        if quit {
+            self.request_quit(event_loop);
+        }
+    }
+
+    /// Close a window the user asked to close, once its unsaved files are dealt with.
+    fn request_close_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        let app_exiting = self.windows.len() <= 1;
+        if let Some(win) = self.windows.get_mut(&window_id) {
+            if !win.window.confirm_window_close(app_exiting, false) {
+                show_close_prompt(win);
+                return;
+            }
+        }
+        self.close_window(event_loop, window_id);
+    }
+
+    /// Quit the application, once every window has dealt with its unsaved files.
+    fn request_quit(&mut self, event_loop: &ActiveEventLoop) {
+        for win in self.windows.values_mut() {
+            if !win.window.confirm_window_close(true, true) {
+                show_close_prompt(win);
+                return;
+            }
+        }
+        self.perform_global_shutdown();
+        event_loop.exit();
     }
 }
 
@@ -1524,8 +1566,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
             DesktopWakeEvent::MenuCommand(command) => {
                 if command == crate::native_menu::QUIT_COMMAND {
-                    self.perform_global_shutdown();
-                    event_loop.exit();
+                    self.request_quit(event_loop);
                     return;
                 }
                 let target = self
@@ -1583,7 +1624,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         event: WindowEvent,
     ) {
         if matches!(event, WindowEvent::CloseRequested) {
-            self.close_window(event_loop, window_id);
+            self.request_close_window(event_loop, window_id);
             return;
         }
 

@@ -192,7 +192,8 @@ mod git_jobs;
 mod notebooks;
 mod remote_views;
 pub use notebooks::NotebookRun;
-use close_editors::{PendingCloses, SAVE_PROMPT_ID};
+use crate::notifications::CONFIRM_DIALOG_PREFIX;
+use close_editors::{PendingCloses, SaveAllPrompt};
 use git_jobs::{disk_stamp, load_blame, take_finished, BlameKey, CachedFileBlame, GitJob, GitJobs};
 
 /// Print UI-thread steps long enough to be felt, so a stall can be traced from the console.
@@ -285,6 +286,9 @@ pub struct WorkbenchWindow {
     /// headless runs have nobody to answer.
     pub confirm_dirty_close: bool,
     pending_closes: PendingCloses,
+    save_all_prompt: Option<SaveAllPrompt>,
+    /// Quit was confirmed in a prompt and has to be carried out again.
+    pub pending_quit_request: bool,
     last_git_head_oid: Option<String>,
     pub inline_blame_enabled: bool,
     inline_blame_override: Option<bool>,
@@ -542,6 +546,8 @@ impl WorkbenchWindow {
             background_git: false,
             confirm_dirty_close: false,
             pending_closes: PendingCloses::default(),
+            save_all_prompt: None,
+            pending_quit_request: false,
             last_git_head_oid: None,
             inline_blame_enabled: false,
             inline_blame_override: None,
@@ -856,13 +862,13 @@ impl WorkbenchWindow {
             NotificationUiAction::SelectAction {
                 ref id,
                 ref action_title,
-            } if id == SAVE_PROMPT_ID => {
+            } if id.starts_with(CONFIRM_DIALOG_PREFIX) => {
                 self.view.notifications.dismiss_local(id);
-                self.answer_save_prompt(Some(action_title));
+                self.answer_confirm_prompt(id, Some(action_title));
             }
-            NotificationUiAction::Dismiss { ref id } if id == SAVE_PROMPT_ID => {
+            NotificationUiAction::Dismiss { ref id } if id.starts_with(CONFIRM_DIALOG_PREFIX) => {
                 self.view.notifications.dismiss_local(id);
-                self.answer_save_prompt(None);
+                self.answer_confirm_prompt(id, None);
             }
             NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
                 if id.starts_with("builtin:") =>
@@ -1627,6 +1633,14 @@ impl WorkbenchWindow {
             .config
             .get::<bool>("explorer.compactFolders")
             .unwrap_or(true);
+        self.view.explorer.sticky_scroll = self
+            .config
+            .get::<bool>("workbench.tree.enableStickyScroll")
+            .unwrap_or(true);
+        self.view.explorer.sticky_scroll_max = self
+            .config
+            .get::<u64>("workbench.tree.stickyScrollMaxItemCount")
+            .map_or(7, |count| count.max(1) as usize);
         if self.manage_title_bar_from_config {
             let style = self.title_bar_style();
             if style != self.last_title_bar_style {
@@ -3784,7 +3798,7 @@ impl WorkbenchWindow {
         };
         let active_uri = active_tab.uri.clone();
         let Some(editor) = self.view.editor_area.active_editor() else {
-            return false;
+            return self.save_active_notebook_as();
         };
         let content = editor.text();
         let encoding = editor
@@ -3804,14 +3818,16 @@ impl WorkbenchWindow {
                 }
             });
 
+        // An untitled URI names no place on disk to start the dialog from.
+        let dialog_path = existing_path
+            .as_ref()
+            .filter(|_| !active_uri.starts_with("untitled:"));
         let opts = FileDialogOptions {
             title: Some("Save As".to_string()),
-            default_directory: existing_path
-                .as_ref()
+            default_directory: dialog_path
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .or_else(|| self.view.workspace.folders().first().map(|f| f.path.clone())),
-            default_file_name: existing_path
-                .as_ref()
+            default_file_name: dialog_path
                 .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
                 .or_else(|| Some(active_tab.title.clone())),
             ..Default::default()
@@ -7178,20 +7194,7 @@ impl WorkbenchWindow {
                 );
                 self.sync_configuration();
             }
-            "workbench.action.closeAllEditors" => {
-                let tabs: Vec<(usize, String)> = self
-                    .view
-                    .editor_area
-                    .model
-                    .groups
-                    .iter()
-                    .flat_map(|g| g.tabs.iter().map(|t| (g.id, t.uri.clone())))
-                    .collect();
-                if !tabs.is_empty() {
-                    self.view.focused_region = FocusedRegion::Editor;
-                    self.close_editors(tabs, None);
-                }
-            }
+            "workbench.action.closeAllEditors" => self.close_all_editors(),
             "update.checkForUpdate" | "update.restartToUpdate" | "update.showReleaseNotes" => {
                 self.pending_update_requests.push(command_id.to_string());
             }
@@ -8040,6 +8043,9 @@ impl WorkbenchWindow {
     }
 
     pub fn save_active_file(&mut self) -> bool {
+        if self.active_needs_save_as() {
+            return self.save_active_file_as();
+        }
         let active_path = self
             .view
             .editor_area
@@ -8076,6 +8082,9 @@ impl WorkbenchWindow {
     }
 
     pub async fn save_active_file_async(&mut self) -> bool {
+        if self.active_needs_save_as() {
+            return self.save_active_file_as();
+        }
         let active_path = self
             .view
             .editor_area

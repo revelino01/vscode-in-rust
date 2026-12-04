@@ -7,7 +7,7 @@ use rustcode_ext_host::window::{
 use rustcode_platform::accessibility::{AccessibleLive, AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, render_ime_preedit, EventResult, FontMetrics,
-    GlyphRun, ImeComposition, InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene, Shadow, View,
+    GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, Shadow, View,
     WorkbenchThemeStyles,
 };
 use serde_json::Value;
@@ -25,6 +25,43 @@ fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
         .map(|(idx, _)| idx)
         .unwrap_or(text.len());
     format!("{}...", &text[..end_byte])
+}
+
+/// Ids starting with this are confirmation dialogs: their text wraps, and the keyboard
+/// moves between the buttons and presses them, as in VS Code.
+pub const CONFIRM_DIALOG_PREFIX: &str = "builtin:confirm:";
+
+/// Split `text` into lines no wider than `width`, keeping its own line breaks.
+fn wrap_lines(text: &str, width: f32, font: &FontMetrics, size: f32) -> String {
+    let fits = |line: &str| font.text_width_sized(line, size) <= width;
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut line = String::new();
+        for word in paragraph.split(' ') {
+            let joined = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if fits(&joined) {
+                line = joined;
+                continue;
+            }
+            if !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+            }
+            // A word wider than the dialog, such as a long file name, breaks anywhere.
+            for ch in word.chars() {
+                line.push(ch);
+                if !fits(&line) && line.chars().count() > 1 {
+                    line.pop();
+                    lines.push(std::mem::replace(&mut line, ch.to_string()));
+                }
+            }
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -59,6 +96,8 @@ pub struct NotificationsOverlay {
     notifications: RwLock<Vec<ExtNotificationState>>,
     pub last_action: Option<NotificationUiAction>,
     last_font: RwLock<FontMetrics>,
+    /// Dialog id and the button the keyboard is on; other dialogs start at the first.
+    focused_button: RwLock<(String, usize)>,
 }
 
 impl Default for NotificationsOverlay {
@@ -73,6 +112,7 @@ impl NotificationsOverlay {
             notifications: RwLock::new(Vec::new()),
             last_action: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
+            focused_button: RwLock::new((String::new(), 0)),
         }
     }
 
@@ -133,6 +173,9 @@ impl NotificationsOverlay {
         modal: bool,
         actions: &[&str],
     ) {
+        if modal {
+            *self.focused_button.write() = (id.to_string(), 0);
+        }
         let mut guard = self.notifications.write();
         guard.retain(|n| n.id != id);
         guard.push(ExtNotificationState {
@@ -173,6 +216,53 @@ impl NotificationsOverlay {
 
     fn remove_local(&self, id: &str) {
         self.notifications.write().retain(|n| n.id != id);
+    }
+
+    fn focused_button(&self, id: &str) -> usize {
+        let focused = self.focused_button.read();
+        if focused.0 == id {
+            focused.1
+        } else {
+            0
+        }
+    }
+
+    /// Keys for the topmost confirmation dialog.
+    fn handle_confirm_key(&mut self, key: &KeyEvent) {
+        let Some((id, titles)) = self
+            .notifications
+            .read()
+            .iter()
+            .rev()
+            .find(|n| n.modal)
+            .filter(|n| n.id.starts_with(CONFIRM_DIALOG_PREFIX))
+            .map(|n| {
+                let titles: Vec<String> = n.items.iter().map(|i| i.title.clone()).collect();
+                (n.id.clone(), titles)
+            })
+        else {
+            return;
+        };
+        if titles.is_empty() || key.modifiers.ctrl || key.modifiers.alt || key.modifiers.meta {
+            return;
+        }
+        let count = titles.len();
+        let current = self.focused_button(&id).min(count - 1);
+        let next = match key.key {
+            KeyCode::Enter | KeyCode::Space => {
+                self.remove_local(&id);
+                self.last_action = Some(NotificationUiAction::SelectAction {
+                    id,
+                    action_title: titles[current].clone(),
+                });
+                return;
+            }
+            KeyCode::Tab if key.modifiers.shift => (current + count - 1) % count,
+            KeyCode::ArrowLeft => (current + count - 1) % count,
+            KeyCode::Tab | KeyCode::ArrowRight => (current + 1) % count,
+            _ => return,
+        };
+        *self.focused_button.write() = (id, next);
     }
 
     fn compute_layouts(&self, bounds: Rect, font: &FontMetrics) -> Vec<NotificationCardLayout> {
@@ -271,8 +361,34 @@ impl NotificationsOverlay {
         if let Some(modal) = list.iter().rev().find(|n| n.modal) {
             let modal_w = (440.0f32).min((bounds.width() - 24.0).max(bounds.width().min(160.0)));
             let has_detail = modal.detail.as_deref().is_some_and(|d| !d.is_empty());
-            let raw_modal_h =
-                pad + line_h + if has_detail { line_h + 8.0 } else { 0.0 } + 14.0 + btn_h + pad;
+            let confirm = modal.id.starts_with(CONFIRM_DIALOG_PREFIX);
+            let (message, detail) = if confirm {
+                let text_w = (modal_w - pad * 2.0 - 26.0).max(0.0);
+                (
+                    wrap_lines(&modal.message, text_w, font, font.font_size),
+                    modal
+                        .detail
+                        .as_deref()
+                        .map(|d| wrap_lines(d, text_w, font, font.font_size * 0.9)),
+                )
+            } else {
+                (
+                    truncate_utf8_chars(&modal.message, 200),
+                    modal.detail.as_ref().map(|d| truncate_utf8_chars(d, 200)),
+                )
+            };
+            let height_of = |text: &str| {
+                let lines = if confirm { text.split('\n').count() } else { 1 };
+                lines as f32 * line_h
+            };
+            let message_h = height_of(&message);
+            let detail_h = detail.as_deref().map_or(line_h, height_of);
+            let raw_modal_h = pad
+                + message_h
+                + if has_detail { detail_h + 8.0 } else { 0.0 }
+                + 14.0
+                + btn_h
+                + pad;
             let modal_h = raw_modal_h.min((bounds.height() - 16.0).max(bounds.height().min(90.0)));
             let modal_x = bounds.min_x() + ((bounds.width() - modal_w) * 0.5).max(0.0);
             let modal_y = bounds.min_y() + ((bounds.height() - modal_h) * 0.5).max(0.0);
@@ -293,7 +409,7 @@ impl NotificationsOverlay {
                 msg_x,
                 card_rect.min_y() + pad.min(card_rect.height() * 0.2),
                 msg_w,
-                line_h.min(card_rect.height()),
+                message_h.min(card_rect.height()),
             )
             .clamp_to_bounds(card_rect);
 
@@ -304,7 +420,7 @@ impl NotificationsOverlay {
                         msg_x,
                         dy,
                         (card_rect.max_x() - msg_x - pad).max(0.0),
-                        line_h.min((card_rect.max_y() - dy).max(0.0)),
+                        detail_h.min((card_rect.max_y() - dy).max(0.0)),
                     )
                     .clamp_to_bounds(card_rect),
                 )
@@ -335,8 +451,8 @@ impl NotificationsOverlay {
             layouts.push(NotificationCardLayout {
                 id: modal.id.clone(),
                 severity: modal.severity,
-                message: truncate_utf8_chars(&modal.message, 200),
-                detail: modal.detail.as_ref().map(|d| truncate_utf8_chars(d, 200)),
+                message,
+                detail,
                 modal: true,
                 card_rect,
                 message_rect: msg_rect,
@@ -509,8 +625,42 @@ impl View for NotificationsOverlay {
             .clamp_to_bounds(card.card_rect);
             scene.push_finite_quad(Quad::new(stripe_rect).with_background(accent));
 
+            let confirm = card.id.starts_with(CONFIRM_DIALOG_PREFIX);
+            if confirm {
+                let line_h = font.line_height.max(12.0);
+                let texts = [
+                    (
+                        Some(card.message.as_str()),
+                        Some(card.message_rect),
+                        font.font_size,
+                        theme.widgets.notification_fg,
+                    ),
+                    (
+                        card.detail.as_deref(),
+                        card.detail_rect,
+                        font.font_size * 0.9,
+                        theme.tab_inactive_fg,
+                    ),
+                ];
+                for (text, rect, size, color) in texts {
+                    let (Some(text), Some(rect)) = (text, rect) else {
+                        continue;
+                    };
+                    scene.push_clip(rect);
+                    for (index, line) in text.split('\n').enumerate() {
+                        let origin =
+                            Point::new(rect.min_x(), rect.min_y() + index as f32 * line_h);
+                        scene.push_finite_text(
+                            GlyphRun::new(line.to_string(), origin, rect, color, size)
+                                .with_font_metrics(font),
+                        );
+                    }
+                    scene.pop_clip();
+                }
+            }
+
             // Message
-            if card.message_rect.width() > 0.0 && card.message_rect.height() > 0.0 {
+            if !confirm && card.message_rect.width() > 0.0 && card.message_rect.height() > 0.0 {
                 let _ = push_label_glyph_runs(
                     scene,
                     &card.message,
@@ -526,7 +676,7 @@ impl View for NotificationsOverlay {
             }
 
             // Modal detail
-            if let (Some(detail), Some(d_rect)) = (&card.detail, card.detail_rect) {
+            if let (Some(detail), Some(d_rect), false) = (&card.detail, card.detail_rect, confirm) {
                 if d_rect.width() > 0.0 && d_rect.height() > 0.0 {
                     let _ = push_label_glyph_runs(
                         scene,
@@ -560,14 +710,20 @@ impl View for NotificationsOverlay {
             }
 
             // Action buttons
-            for (title, btn_rect) in &card.action_buttons {
+            let focused = confirm.then(|| self.focused_button(&card.id));
+            for (index, (title, btn_rect)) in card.action_buttons.iter().enumerate() {
                 if btn_rect.width() <= 0.0 || btn_rect.height() <= 0.0 {
                     continue;
                 }
+                let (border, border_w) = if focused == Some(index) {
+                    (theme.activity_bar_active_border, 2.0)
+                } else {
+                    (theme.chrome.button_border, 1.0)
+                };
                 scene.push_finite_quad(
                     Quad::new(*btn_rect)
                         .with_background(theme.widgets.button_bg)
-                        .with_border(theme.chrome.button_border, 1.0)
+                        .with_border(border, border_w)
                         .with_corner_radius(3.0),
                 );
                 let tx = (btn_rect.min_x() + 7.0).min(btn_rect.max_x());
@@ -632,6 +788,8 @@ impl View for NotificationsOverlay {
                             self.remove_local(&id);
                             self.last_action = Some(NotificationUiAction::Dismiss { id });
                         }
+                    } else {
+                        self.handle_confirm_key(key);
                     }
                     EventResult::Consumed
                 } else {

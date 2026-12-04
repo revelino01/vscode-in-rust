@@ -509,7 +509,33 @@ impl Grammar for TextMateGrammar {
             _ => None,
         };
         let compiled = self.current_compiled();
-        let (tokens, next_frames) = compiled.tokenize_line(line, prev_frames, self.numeric_id);
+        let (tokens, next_frames) = compiled.tokenize_line_with_first_line(
+            line,
+            prev_frames,
+            self.numeric_id,
+            prev_frames.is_none(),
+        );
+        let next_state = next_frames.map(GrammarState::TextMate);
+        (tokens, next_state)
+    }
+
+    fn tokenize_line_at(
+        &self,
+        line_idx: usize,
+        line: &str,
+        state: Option<&GrammarState>,
+    ) -> (Vec<TokenSpan>, Option<GrammarState>) {
+        let prev_frames = match state {
+            Some(GrammarState::TextMate(frames)) => Some(frames.as_slice()),
+            _ => None,
+        };
+        let compiled = self.current_compiled();
+        let (tokens, next_frames) = compiled.tokenize_line_with_first_line(
+            line,
+            prev_frames,
+            self.numeric_id,
+            line_idx == 0,
+        );
         let next_state = next_frames.map(GrammarState::TextMate);
         (tokens, next_state)
     }
@@ -934,8 +960,58 @@ mod tests {
             r"(?!)(?!)[A-Za-z]+$(?!\n)(?<!\n)"
         );
         assert_eq!(
+            transform_onig_pattern("(?x)[[:alpha:] #] # comment\nfoo", true, true),
+            "[A-Za-z #]foo"
+        );
+        assert_eq!(
+            transform_onig_pattern("(?x)[]a #] [^]b #] # trailing", true, true),
+            "[]a #][^]b #]"
+        );
+        assert_eq!(
             match_injection_selector("L:source.js - string", &["source.js".into(), "comment.line".into()]),
             Some(-1)
+        );
+    }
+
+    #[test]
+    fn test_textmate_start_of_doc_anchor_only_matches_line_zero() {
+        let tm = TextMateGrammar::from_json_str(
+            r##"{
+                "scopeName": "source.shebangtest",
+                "patterns": [
+                    { "match": "\\A#!.*$", "name": "comment.line.number-sign.shebang" },
+                    { "match": "#.*$", "name": "comment.line.number-sign" }
+                ]
+            }"##,
+            "shebangtest",
+            &["shb"],
+        )
+        .unwrap();
+
+        let (t0, s0) = tm.tokenize_line_at(0, "#!/usr/bin/env sh", None);
+        assert!(s0.is_none(), "stack returns to root after line 0");
+        assert!(
+            t0.iter().any(|t| t
+                .tm_scope
+                .as_deref()
+                .is_some_and(|s| s.contains("comment.line.number-sign.shebang"))),
+            "expected \\A shebang rule to match line 0, got {t0:?}"
+        );
+
+        let (t1, _) = tm.tokenize_line_at(1, "#!/usr/bin/env sh", s0.as_ref());
+        assert!(
+            t1.iter().all(|t| !t
+                .tm_scope
+                .as_deref()
+                .is_some_and(|s| s.contains("comment.line.number-sign.shebang"))),
+            "expected \\A shebang rule NOT to match line 1 even with root state, got {t1:?}"
+        );
+        assert!(
+            t1.iter().any(|t| t
+                .tm_scope
+                .as_deref()
+                .is_some_and(|s| s.ends_with("comment.line.number-sign"))),
+            "expected regular comment rule on line 1, got {t1:?}"
         );
     }
 

@@ -750,7 +750,7 @@ impl SnippetSession {
             return None;
         }
         let (p_start, p_end) = self.active_primary_span()?;
-        if edit_start < p_start || edit_end > p_end {
+        if edit_start > edit_end || edit_start < p_start || edit_end > p_end {
             self.finish();
             return None;
         }
@@ -759,7 +759,11 @@ impl SnippetSession {
         let new_p_end = (p_end as isize + delta).max(p_start as isize) as usize;
         let new_primary_value = read_updated_primary(p_start, new_p_end);
         self.choice_dropdown_open = false;
-        Some(self.update_active_text(&new_primary_value, delta))
+        Some(self.update_active_text_internal(
+            &new_primary_value,
+            delta,
+            Some((edit_start, edit_end, edit_start + inserted_text.len())),
+        ))
     }
 
     /// Update the active tabstop primary site and synchronize all linked mirrors/transforms.
@@ -769,6 +773,15 @@ impl SnippetSession {
         &mut self,
         new_primary_value: &str,
         primary_delta: isize,
+    ) -> Vec<(usize, usize, String)> {
+        self.update_active_text_internal(new_primary_value, primary_delta, None)
+    }
+
+    fn update_active_text_internal(
+        &mut self,
+        new_primary_value: &str,
+        primary_delta: isize,
+        edit_range: Option<(usize, usize, usize)>,
     ) -> Vec<(usize, usize, String)> {
         if self.finished || self.active_group >= self.tabstops.len() {
             return Vec::new();
@@ -808,8 +821,17 @@ impl SnippetSession {
             pending_mirror_edits.push((site_idx, m_delta, s_start, s_end, replacement));
         }
 
-        // Update primary site's own end & shift every site after `primary_old_start`
-        self.shift_sites_for_primary(primary_old_start, primary_old_end, primary_delta);
+        // Update primary site's own end & shift/clamp all other sites (including nested tabstops)
+        if let Some((edit_start, edit_end, edit_new_end)) = edit_range {
+            self.shift_sites_for_primary_edit(primary_old_end, edit_start, edit_end, edit_new_end);
+        } else {
+            self.shift_sites_for_primary(
+                primary_old_start,
+                primary_old_end,
+                primary_delta,
+                primary_new_end,
+            );
+        }
         self.tabstops[self.active_group].sites[0].end = primary_new_end;
 
         // Apply mirror edits in descending offset order so returned edits never invalidate each other
@@ -824,7 +846,34 @@ impl SnippetSession {
         out
     }
 
-    fn shift_sites_for_primary(&mut self, primary_start: usize, primary_end: usize, delta: isize) {
+    fn shift_sites_for_primary_edit(
+        &mut self,
+        primary_old_end: usize,
+        edit_start: usize,
+        edit_end: usize,
+        edit_new_end: usize,
+    ) {
+        if edit_start == edit_end && edit_new_end == edit_end {
+            return;
+        }
+        for (g_idx, grp) in self.tabstops.iter_mut().enumerate() {
+            for (s_idx, site) in grp.sites.iter_mut().enumerate() {
+                if g_idx == self.active_group && s_idx == 0 {
+                    continue;
+                }
+                let shift_zero_at_start = site.start >= primary_old_end;
+                adjust_span_for_edit(site, edit_start, edit_end, edit_new_end, shift_zero_at_start);
+            }
+        }
+    }
+
+    fn shift_sites_for_primary(
+        &mut self,
+        primary_start: usize,
+        primary_end: usize,
+        delta: isize,
+        primary_new_end: usize,
+    ) {
         if delta == 0 {
             return;
         }
@@ -838,6 +887,10 @@ impl SnippetSession {
                     site.end = (site.end as isize + delta).max(site.start as isize) as usize;
                 } else if site.start <= primary_start && site.end >= primary_end {
                     site.end = (site.end as isize + delta).max(site.start as isize) as usize;
+                } else if site.end > primary_start {
+                    // Nested or partially overlapping site inside the active primary: clamp in-bounds
+                    site.start = site.start.min(primary_new_end);
+                    site.end = site.end.min(primary_new_end);
                 }
             }
         }
@@ -867,6 +920,38 @@ impl SnippetSession {
                 }
             }
         }
+    }
+}
+
+fn adjust_span_for_edit(
+    site: &mut TabstopSite,
+    edit_start: usize,
+    edit_end: usize,
+    edit_new_end: usize,
+    shift_zero_width_at_start: bool,
+) {
+    let delta = edit_new_end as isize - edit_end as isize;
+    if site.start >= edit_end
+        && (site.start > edit_start || edit_end > edit_start || shift_zero_width_at_start)
+    {
+        site.start = (site.start as isize + delta).max(0) as usize;
+        site.end = (site.end as isize + delta).max(site.start as isize) as usize;
+    } else if site.end <= edit_start {
+        // Strictly before edit (or zero-width anchored before a pure insertion): unchanged.
+    } else if site.start <= edit_start && site.end >= edit_end {
+        // Site encloses the edit range: adjust its end by delta.
+        site.end = (site.end as isize + delta).max(site.start as isize) as usize;
+    } else if site.start >= edit_start && site.end <= edit_end {
+        // Site was completely overwritten by the edit: collapse to the end of inserted text.
+        site.start = edit_new_end;
+        site.end = edit_new_end;
+    } else if site.start < edit_start && site.end <= edit_end {
+        // Tail of site overlapped the deleted range: clamp end to edit_start.
+        site.end = edit_start;
+    } else {
+        // Head of site overlapped the deleted range (edit_start <= site.start < edit_end < site.end).
+        site.start = edit_new_end;
+        site.end = (site.end as isize + delta).max(edit_new_end as isize) as usize;
     }
 }
 
@@ -1143,13 +1228,61 @@ pub struct SnippetRegistry {
 }
 
 pub fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
+    // Pass 1: strip // and /* */ comments outside string literals
+    let mut no_comments = String::with_capacity(raw.len());
     let chars: Vec<char> = raw.chars().collect();
+    let n = chars.len();
     let mut i = 0;
     let mut in_str = false;
     let mut esc = false;
-    while i < chars.len() {
+    while i < n {
         let c = chars[i];
+        if in_str {
+            no_comments.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_str = true;
+            no_comments.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < n && chars[i + 1] == '/' {
+            i += 2;
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < n && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < n && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(n);
+            continue;
+        }
+        no_comments.push(c);
+        i += 1;
+    }
+
+    // Pass 2: strip trailing commas before } or ] outside string literals
+    let mut out = String::with_capacity(no_comments.len());
+    let chars2: Vec<char> = no_comments.chars().collect();
+    let m = chars2.len();
+    i = 0;
+    in_str = false;
+    esc = false;
+    while i < m {
+        let c = chars2[i];
         if in_str {
             out.push(c);
             if esc {
@@ -1168,27 +1301,12 @@ pub fn strip_jsonc_comments_and_trailing_commas(raw: &str) -> String {
             i += 1;
             continue;
         }
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
-            i += 2;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
-        }
-        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i = (i + 2).min(chars.len());
-            continue;
-        }
         if c == ',' {
             let mut j = i + 1;
-            while j < chars.len() && chars[j].is_whitespace() {
+            while j < m && chars2[j].is_whitespace() {
                 j += 1;
             }
-            if j < chars.len() && matches!(chars[j], '}' | ']') {
+            if j < m && matches!(chars2[j], '}' | ']') {
                 i += 1;
                 continue;
             }
@@ -1524,5 +1642,76 @@ mod tests {
         assert_eq!(reg.matching_prefix("javascriptreact", "uef").len(), 1);
         assert_eq!(reg.matching_prefix("typescriptreact", "uef").len(), 1);
         assert_eq!(reg.matching_prefix("python", "uef").len(), 0);
+
+        // JSONC trailing comma followed directly by // and /* */ comments must parse cleanly
+        let comment_after_comma = reg
+            .load_vscode_json(
+                "json",
+                r##"{
+                    "Trailing Comment Comma": {
+                        "prefix": "tcc",
+                        "body": [
+                            "line1", // comment after trailing comma in array
+                        ], /* block comment after trailing comma */
+                    }, // line comment before closing brace
+                }"##,
+            )
+            .unwrap();
+        assert_eq!(comment_after_comma, 1);
+        assert_eq!(reg.matching_prefix("json", "tcc").len(), 1);
+    }
+
+    #[test]
+    fn test_snippet_session_nested_tabstops_stay_in_bounds_and_aligned() {
+        // 1. Overwriting outer placeholder shrinks buffer: nested $2 collapses in-bounds
+        let exp = expand_snippet_with_context("${1:foo ${2:bar}}", &SnippetContext::default());
+        assert_eq!(exp.text, "foo bar");
+        let mut buf = exp.text.clone();
+        let mut sess = SnippetSession::from_expanded(0, exp.clone()).unwrap();
+        assert_eq!(sess.active_primary_span(), Some((0, 7)));
+        buf.replace_range(0..7, "x");
+        let edits = sess
+            .apply_edit_op(0, 7, "x", |s, e| buf[s..e].to_string())
+            .unwrap();
+        assert!(edits.is_empty());
+        assert_eq!(sess.active_primary_span(), Some((0, 1)));
+        assert!(sess.advance_tabstop());
+        let (s2, e2) = sess.active_primary_span().unwrap();
+        assert_eq!((s2, e2), (1, 1));
+        assert_eq!(&buf[s2..e2], "");
+
+        // 2. Inserting prefix inside outer placeholder shifts nested $2 forward
+        let mut buf2 = exp.text.clone();
+        let mut sess2 = SnippetSession::from_expanded(0, exp.clone()).unwrap();
+        buf2.replace_range(0..0, "pre_");
+        sess2
+            .apply_edit_op(0, 0, "pre_", |s, e| buf2[s..e].to_string())
+            .unwrap();
+        assert_eq!(sess2.active_primary_span(), Some((0, 11)));
+        assert!(sess2.advance_tabstop());
+        let (s2b, e2b) = sess2.active_primary_span().unwrap();
+        assert_eq!((s2b, e2b), (8, 11));
+        assert_eq!(&buf2[s2b..e2b], "bar");
+
+        // 3. Editing strictly inside nested $2 expands both $1 and $2
+        let mut buf3 = exp.text.clone();
+        let mut sess3 = SnippetSession::from_expanded(0, exp.clone()).unwrap();
+        buf3.replace_range(5..6, "XYZ");
+        sess3
+            .apply_edit_op(5, 6, "XYZ", |s, e| buf3[s..e].to_string())
+            .unwrap();
+        assert_eq!(sess3.active_primary_span(), Some((0, 9)));
+        assert!(sess3.advance_tabstop());
+        let (s2c, e2c) = sess3.active_primary_span().unwrap();
+        assert_eq!((s2c, e2c), (4, 9));
+        assert_eq!(&buf3[s2c..e2c], "bXYZr");
+
+        // 4. Direct update_active_text shrinks outer placeholder and clamps nested $2 <= new_end
+        let mut sess4 = SnippetSession::from_expanded(0, exp).unwrap();
+        let _ = sess4.update_active_text("x", -6);
+        assert_eq!(sess4.active_primary_span(), Some((0, 1)));
+        assert!(sess4.advance_tabstop());
+        let (s2d, e2d) = sess4.active_primary_span().unwrap();
+        assert!(s2d <= 1 && e2d <= 1);
     }
 }

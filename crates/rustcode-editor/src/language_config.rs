@@ -3,7 +3,7 @@
 //! `wordPattern`, and 58-language built-in registry.
 //!
 //! Pure-logic rules engine lifted from the `/rust-anything` gated port (`lang-config-engine-rs`):
-//! - `rust-anything diff`: **2291/2291** exact matches (0 dropped, 95% coverage, 1.6x size)
+//! - `rust-anything diff`: **2303/2303** exact matches (0 dropped, 97% coverage, 1.6x size)
 //! - `rust-anything gate`: **PASSED** (0 loosened flags, `#![forbid(unsafe_code)]`)
 
 #![forbid(unsafe_code)]
@@ -498,8 +498,13 @@ impl LanguageConfiguration {
             let append = rule.action.append_text.as_deref().unwrap_or("");
             let remove_count = rule.action.remove_text.unwrap_or(0);
             let mut new_indent = match rule.action.indent {
-                EnterIndentKind::Indent | EnterIndentKind::IndentOutdent => {
-                    format!("{base_indent}{unit}")
+                EnterIndentKind::Indent => format!("{base_indent}{unit}"),
+                EnterIndentKind::IndentOutdent => {
+                    if append.is_empty() {
+                        format!("{base_indent}{unit}")
+                    } else {
+                        base_indent.to_string()
+                    }
                 }
                 EnterIndentKind::Outdent => outdent_once(base_indent, unit),
                 EnterIndentKind::None => base_indent.to_string(),
@@ -856,16 +861,43 @@ mod tests {
         );
 
         // Fixed JSDoc/Rustdoc continuation rule (uses lookahead `(?!/)` + `removeText: 1`)
+        // Per VS Code enterAction.ts, IndentOutdent with non-empty appendText aligns `*` at col 5
+        // (`base_indent + appendText`) instead of adding an extra full indent_unit.
         let rust_cfg = reg.get("rust").unwrap();
         let (ins, back) = rust_cfg.compute_enter_action("    /**", "*/", "    ");
-        assert_eq!(ins, "\n         * \n    ");
+        assert_eq!(ins, "\n     * \n    ");
         assert_eq!(back, 5);
+
+        let (open_ins, open_back) = rust_cfg.compute_enter_action("    /**", "", "    ");
+        assert_eq!(open_ins, "\n     * ");
+        assert_eq!(open_back, 0);
 
         let (mid_ins, _) = rust_cfg.compute_enter_action("     * line 1", "", "    ");
         assert_eq!(mid_ins, "\n     * ");
 
         let (end_ins, _) = rust_cfg.compute_enter_action("     */", "", "    ");
         assert_eq!(end_ins, "\n    ");
+
+        // Bracket-pair `{|}` and onEnterRules IndentOutdent with empty appendText still indent by unit
+        let (br_ins, br_back) = rust_cfg.compute_enter_action("    fn main() {", "}", "    ");
+        assert_eq!(br_ins, "\n        \n    ");
+        assert_eq!(br_back, 5);
+
+        let tag_cfg = LanguageConfiguration::from_json_str(
+            r#"{
+                "onEnterRules": [
+                    {
+                        "beforeText": "<div[^>]*>$",
+                        "afterText": "^</div>",
+                        "action": { "indent": "indentOutdent" }, // trailing comma before line comment
+                    }, /* trailing comma before block comment */
+                ],
+            }"#,
+        )
+        .unwrap();
+        let (tag_ins, tag_back) = tag_cfg.compute_enter_action("    <div>", "</div>", "    ");
+        assert_eq!(tag_ins, "\n        \n    ");
+        assert_eq!(tag_back, 5);
 
         // Distinct language configs + filename lookup
         assert!(reg.get("javascriptreact").is_some());

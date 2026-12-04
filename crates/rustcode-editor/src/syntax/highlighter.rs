@@ -223,7 +223,7 @@ impl SyntaxHighlighter {
                     } else {
                         None
                     };
-                    self.grammar.tokenize_line(line_text, prev_state)
+                    self.grammar.tokenize_line_at(line_idx, line_text, prev_state)
                 }
             };
 
@@ -236,7 +236,7 @@ impl SyntaxHighlighter {
             } else {
                 None
             };
-            self.grammar.tokenize_line(line_text, prev_state)
+            self.grammar.tokenize_line_at(line_idx, line_text, prev_state)
         };
 
         if let Some(overlay) = &self.semantic_overlay {
@@ -652,5 +652,45 @@ mod tests {
         assert!(kw.metadata.is_bold());
         assert!(kw.metadata.is_italic());
         assert!(kw.metadata.is_underline());
+    }
+
+    #[test]
+    fn test_highlighter_passes_line_idx_for_textmate_start_of_doc_anchor() {
+        let theme = ThemeService::default_dark_theme();
+        let tm = Arc::new(
+            crate::syntax::textmate::TextMateGrammar::from_json_str(
+                r##"{
+                    "scopeName": "source.shebanghl",
+                    "patterns": [
+                        { "match": "\\A#!.*$", "name": "comment.line.shebang" },
+                        { "match": "#.*$", "name": "comment.line.regular" }
+                    ]
+                }"##,
+                "shebanghl",
+                &["shhl"],
+            )
+            .unwrap(),
+        );
+        let mut hl = SyntaxHighlighter::new(tm, theme);
+        let line0 = hl.get_line_tokens(0, "#!/bin/bash").to_vec();
+        assert!(
+            line0
+                .iter()
+                .any(|t| t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.shebang"))),
+            "expected \\A shebang match on line 0, got {line0:?}"
+        );
+        let line1 = hl.get_line_tokens(1, "#!/bin/bash").to_vec();
+        assert!(
+            line1
+                .iter()
+                .all(|t| !t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.shebang"))),
+            "expected \\A shebang NOT to match on line 1, got {line1:?}"
+        );
+        assert!(
+            line1
+                .iter()
+                .any(|t| t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.regular"))),
+            "expected regular comment rule on line 1, got {line1:?}"
+        );
     }
 }

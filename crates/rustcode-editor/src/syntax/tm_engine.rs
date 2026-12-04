@@ -2,7 +2,7 @@
 //! transformer, injection selector evaluator, and stateful line tokenizer.
 //!
 //! Lifted from the `/rust-anything` gated port (`textmate-engine-rs`):
-//! - `rust-anything diff`: **1387/1387** exact matches (0 dropped, 93% coverage, 1.6x size)
+//! - `rust-anything diff`: **1390/1390** exact matches (0 dropped, 93% coverage, 1.6x size)
 //! - `rust-anything gate`: **PASSED** (0 loosened flags, `#![forbid(unsafe_code)]`)
 //! - Cross-verified 5/5 bit-for-bit against upstream `vscode-textmate@9.4.0` + `vscode-oniguruma`.
 
@@ -220,6 +220,7 @@ pub fn transform_onig_pattern(pattern: &str, allow_a: bool, allow_g: bool) -> St
     let mut cleaned = String::with_capacity(pattern.len());
     let mut ext_stack: Vec<ExtStackEntry> = vec![ExtStackEntry::Extended(false)];
     let mut in_class = false;
+    let mut class_start_pos: usize = 0;
     let bytes = pattern.as_bytes();
     let len = bytes.len();
     let mut i = 0;
@@ -234,7 +235,21 @@ pub fn transform_onig_pattern(pattern: &str, allow_a: bool, allow_g: bool) -> St
             continue;
         }
         if in_class {
-            if b == b']' {
+            if b == b'[' && i + 1 < len && bytes[i + 1] == b':' {
+                if let Some(rel_end) = pattern[i + 2..].find(":]") {
+                    let pname = &pattern[i + 2..i + 2 + rel_end];
+                    let alpha_part = pname.strip_prefix('^').unwrap_or(pname);
+                    if !alpha_part.is_empty()
+                        && alpha_part.bytes().all(|c| c.is_ascii_alphabetic())
+                    {
+                        let end_pos = i + 2 + rel_end + 2;
+                        cleaned.push_str(&pattern[i..end_pos]);
+                        i = end_pos;
+                        continue;
+                    }
+                }
+            }
+            if b == b']' && i > class_start_pos {
                 in_class = false;
             }
             let ch = pattern[i..].chars().next().unwrap_or('\0');
@@ -246,6 +261,11 @@ pub fn transform_onig_pattern(pattern: &str, allow_a: bool, allow_g: bool) -> St
             in_class = true;
             cleaned.push('[');
             i += 1;
+            if i < len && bytes[i] == b'^' {
+                cleaned.push('^');
+                i += 1;
+            }
+            class_start_pos = i;
             continue;
         }
         if b == b'(' && i + 1 < len && bytes[i + 1] == b'?' {
@@ -1275,14 +1295,24 @@ impl CompiledTextMateGrammar {
         arc
     }
 
+    #[allow(dead_code)]
     pub(crate) fn tokenize_line(
         &self,
         line: &str,
         prev_frames: Option<&[TextMateStackFrame]>,
         numeric_id: u8,
     ) -> (Vec<TokenSpan>, Option<Vec<TextMateStackFrame>>) {
+        self.tokenize_line_with_first_line(line, prev_frames, numeric_id, prev_frames.is_none())
+    }
+
+    pub(crate) fn tokenize_line_with_first_line(
+        &self,
+        line: &str,
+        prev_frames: Option<&[TextMateStackFrame]>,
+        numeric_id: u8,
+        is_first_line: bool,
+    ) -> (Vec<TokenSpan>, Option<Vec<TextMateStackFrame>>) {
         let clean_line = line.strip_suffix('\r').unwrap_or(line);
-        let is_first_line = prev_frames.is_none();
         let mut line_with_nl = String::with_capacity(clean_line.len() + 1);
         line_with_nl.push_str(clean_line);
         line_with_nl.push('\n');

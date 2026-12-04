@@ -389,4 +389,16 @@ pub trait Grammar: Send + Sync {
         line: &str,
         state: Option<&GrammarState>,
     ) -> (Vec<TokenSpan>, Option<GrammarState>);
+
+    /// Tokenize a line at a specific 0-based `line_idx` in the document.
+    /// Grammars sensitive to start-of-document anchors (such as TextMate `\A`) override
+    /// this so `\A` only matches on `line_idx == 0` even after the stack returns to root.
+    fn tokenize_line_at(
+        &self,
+        _line_idx: usize,
+        line: &str,
+        state: Option<&GrammarState>,
+    ) -> (Vec<TokenSpan>, Option<GrammarState>) {
+        self.tokenize_line(line, state)
+    }
 }

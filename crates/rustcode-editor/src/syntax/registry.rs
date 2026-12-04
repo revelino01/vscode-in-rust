@@ -183,6 +183,10 @@ impl GrammarRegistry {
             .register_grammar(grammar.scope_name().to_string(), grammar.raw_json().clone());
         grammar.attach_repository(Arc::clone(&self.tm_repository));
 
+        if grammar.injection_selector().is_some() || !grammar.inject_to().is_empty() {
+            self.rebind_builtin_targets_to_local_repo(grammar.inject_to());
+        }
+
         let lang_id = grammar.language_id_str().to_string();
         let dyn_grammar: Arc<dyn Grammar> = grammar.clone();
         let mut by_id = self.grammars_by_id.write();
@@ -623,6 +627,34 @@ mod tests {
                     .as_deref()
                     .is_some_and(|s| s.contains("keyword.other.todo"))),
             "expected injected TODO token in built-in SQL grammar, got {sql_toks:?}"
+        );
+
+        // Registering an injection grammar via `register_textmate_shared` / `register_textmate_from_file`
+        // must also rebind built-in target grammars to the local repository.
+        let reg2 = GrammarRegistry::new();
+        let inj_grammar = Arc::new(
+            TextMateGrammar::from_json_str(
+                r##"{
+                    "scopeName": "text.sql.fixme",
+                    "injectTo": ["source.sql"],
+                    "injectionSelector": "L:comment",
+                    "patterns": [{ "match": "\\bFIXME\\b", "name": "keyword.other.fixme" }]
+                }"##,
+                "sql",
+                &[],
+            )
+            .unwrap(),
+        );
+        reg2.register_textmate_shared(inj_grammar);
+        let sql2 = reg2.get_by_id("sql").unwrap();
+        let sql_line2 = "/* FIXME: add index */";
+        let (sql_toks2, _) = sql2.tokenize_line(sql_line2, None);
+        assert!(
+            sql_toks2.iter().any(|t| &sql_line2[t.start..t.end] == "FIXME"
+                && t.tm_scope
+                    .as_deref()
+                    .is_some_and(|s| s.contains("keyword.other.fixme"))),
+            "expected injection via register_textmate_shared to reach built-in SQL grammar, got {sql_toks2:?}"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

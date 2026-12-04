@@ -1,18 +1,87 @@
-//! Minimap layout calculation and GPUI scene rendering for `EditorView`.
+//! Minimap layout calculation and scene rendering for `EditorView`.
+//!
+//! Supports both block and character-level rendering modes (`editor.minimap.renderCharacters`),
+//! git diff / find match / selection / error markers, `MARK:` section headers,
+//! configurable `side` (`left`/`right`), and `autohide` (`always`/`mouseover`).
+
+#![forbid(unsafe_code)]
 
 use crate::model::piece_table::PieceTable;
 use crate::syntax::SyntaxHighlighter;
 use crate::viewmodel::{DiagnosticSeverity, EditorDiagnostic};
 use parking_lot::Mutex;
-use rustcode_platform::render::{Edges, Quad, Rect, Scene, WorkbenchThemeStyles};
+use rustcode_platform::render::{
+    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
+};
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_MINIMAP_WIDTH: f32 = 84.0;
+
+/// Minimap rendering mode (`editor.minimap.renderCharacters`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MinimapRenderMode {
+    /// Compact horizontal token blocks (fast fallback / `renderCharacters: false`).
+    #[default]
+    Blocks,
+    /// Miniature character-level rendering (`renderCharacters: true`).
+    Characters,
+}
+
+/// Which side of the editor viewport the minimap attaches to (`editor.minimap.side`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MinimapSide {
+    #[default]
+    Right,
+    Left,
+}
+
+/// Visibility policy for the minimap (`editor.minimap.autohide`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MinimapAutohide {
+    #[default]
+    Always,
+    Mouseover,
+}
+
+/// Git diff gutter change kind surfaced on the minimap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MinimapGitChangeKind {
+    Added,
+    Modified,
+    Deleted,
+}
+
+/// Section header extracted from a `MARK:` comment or `#region` marker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MinimapSectionHeader {
+    pub line: usize,
+    pub label: String,
+    pub has_separator: bool,
+}
+
+/// Aggregated overlay markers rendered on the minimap.
+#[derive(Debug, Clone, Default)]
+pub struct MinimapMarkers {
+    pub diagnostics: Vec<EditorDiagnostic>,
+    /// `(line_idx, kind)` git diff change markers.
+    pub git_changes: Vec<(usize, MinimapGitChangeKind)>,
+    /// `(line_idx, is_current_match)` find match markers.
+    pub find_matches: Vec<(usize, bool)>,
+    /// `(start_line, end_line)` inclusive active selection line spans.
+    pub selections: Vec<(usize, usize)>,
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct MinimapState {
     pub enabled: bool,
     pub width: f32,
     pub dragging: bool,
+    pub render_mode: MinimapRenderMode,
+    pub side: MinimapSide,
+    pub autohide: MinimapAutohide,
+    pub hovered: bool,
+    pub show_section_headers: bool,
+    pub max_column: usize,
 }
 
 impl Default for MinimapState {
@@ -21,8 +90,120 @@ impl Default for MinimapState {
             enabled: true,
             width: DEFAULT_MINIMAP_WIDTH,
             dragging: false,
+            render_mode: MinimapRenderMode::Blocks,
+            side: MinimapSide::Right,
+            autohide: MinimapAutohide::Always,
+            hovered: false,
+            show_section_headers: true,
+            max_column: 120,
         }
     }
+}
+
+impl MinimapState {
+    /// Returns whether the minimap should currently be visible considering `enabled` and `autohide`.
+    pub fn is_visible(&self) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match self.autohide {
+            MinimapAutohide::Always => true,
+            MinimapAutohide::Mouseover => self.hovered || self.dragging,
+        }
+    }
+
+    /// Computes the minimap rect positioned on the configured `side` inside `editor_bounds`
+    /// (respecting `gutter_w` when positioned on the left and `scrollbar_w` on the right).
+    pub fn compute_rect(
+        &self,
+        editor_bounds: Rect,
+        gutter_w: f32,
+        scrollbar_w: f32,
+    ) -> Option<Rect> {
+        if !self.is_visible()
+            || !editor_bounds.is_finite_positive()
+            || !self.width.is_finite()
+            || self.width <= 0.0
+        {
+            return None;
+        }
+        let avail_w = (editor_bounds.width() - gutter_w - scrollbar_w).max(0.0);
+        if avail_w < self.width + 40.0 {
+            return None;
+        }
+        let x = match self.side {
+            MinimapSide::Right => editor_bounds.max_x() - scrollbar_w - self.width,
+            MinimapSide::Left => editor_bounds.min_x() + gutter_w,
+        };
+        let rect = Rect::from_xywh(x, editor_bounds.min_y(), self.width, editor_bounds.height());
+        is_finite_minimap_rect(rect).then_some(rect)
+    }
+
+    /// Update mouse-hover state (used for `MinimapAutohide::Mouseover`).
+    pub fn update_hover(&mut self, pos: Point, hit_rect: Option<Rect>) -> bool {
+        let next = pos.x.is_finite()
+            && pos.y.is_finite()
+            && hit_rect.is_some_and(|r| r.contains(pos));
+        let changed = self.hovered != next;
+        self.hovered = next;
+        changed
+    }
+}
+
+/// Extracts `MARK:` section headers (e.g. `// MARK: - Section`, `# MARK: Setup`, `/* MARK: API */`)
+/// from a buffer line.
+pub fn parse_mark_section_header(line: &str) -> Option<(String, bool)> {
+    let trimmed = line.trim();
+    let comment_body = trimmed
+        .strip_prefix("///")
+        .or_else(|| trimmed.strip_prefix("//"))
+        .or_else(|| trimmed.strip_prefix('#'))
+        .or_else(|| trimmed.strip_prefix("--"))
+        .or_else(|| {
+            trimmed
+                .strip_prefix("/*")
+                .map(|s| s.strip_suffix("*/").unwrap_or(s))
+        })?
+        .trim();
+
+    let rest = comment_body
+        .strip_prefix("MARK:")
+        .or_else(|| comment_body.strip_prefix("mark:"))?;
+    let rest = rest.trim();
+    if let Some(after_dash) = rest.strip_prefix('-') {
+        let label = after_dash.trim();
+        if label.is_empty() {
+            return None;
+        }
+        Some((label.to_string(), true))
+    } else if !rest.is_empty() {
+        Some((rest.to_string(), false))
+    } else {
+        None
+    }
+}
+
+/// Scans `buf` for all `MARK:` section headers (capped for huge files to keep rendering O(1)).
+pub fn scan_section_headers(buf: &PieceTable) -> Vec<MinimapSectionHeader> {
+    let line_count = buf.line_count();
+    if buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
+        || line_count >= crate::LARGE_FILE_LINE_THRESHOLD
+    {
+        return Vec::new();
+    }
+    let mut headers = Vec::new();
+    for line_idx in 0..line_count {
+        if let Some(line) = buf.get_line_content(line_idx) {
+            if let Some((label, has_separator)) = parse_mark_section_header(&line) {
+                headers.push(MinimapSectionHeader {
+                    line: line_idx,
+                    label,
+                    has_separator,
+                });
+            }
+        }
+    }
+    headers
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -211,12 +392,45 @@ pub fn render_minimap(
     theme: &WorkbenchThemeStyles,
     scene: &mut Scene,
 ) {
-    if !layout.rect.min_x().is_finite()
-        || !layout.rect.min_y().is_finite()
-        || !layout.rect.width().is_finite()
-        || !layout.rect.height().is_finite()
-        || !layout.rect.max_x().is_finite()
-        || !layout.rect.max_y().is_finite()
+    let markers = MinimapMarkers {
+        diagnostics: diagnostics.to_vec(),
+        ..MinimapMarkers::default()
+    };
+    let state = MinimapState {
+        dragging,
+        show_section_headers: false,
+        ..MinimapState::default()
+    };
+    render_minimap_extended(
+        layout,
+        buf,
+        syntax_highlighter,
+        &markers,
+        cursor_line,
+        &state,
+        theme,
+        None,
+        scene,
+    );
+}
+
+/// Extended minimap renderer supporting block & character-level rendering modes,
+/// git diff / find match / selection / error markers, `MARK:` section headers,
+/// `side` (`Left`/`Right`), and `autohide` (`Always`/`Mouseover`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_minimap_extended(
+    layout: &MinimapLayout,
+    buf: &PieceTable,
+    syntax_highlighter: &Mutex<Option<SyntaxHighlighter>>,
+    markers: &MinimapMarkers,
+    cursor_line: usize,
+    state: &MinimapState,
+    theme: &WorkbenchThemeStyles,
+    font: Option<&FontMetrics>,
+    scene: &mut Scene,
+) {
+    if !state.is_visible()
+        || !is_finite_minimap_rect(layout.rect)
         || layout.rect.width() <= 0.0
         || layout.rect.height() <= 0.0
         || !layout.line_step.is_finite()
@@ -229,41 +443,73 @@ pub fn render_minimap(
 
     scene.push_clip(layout.rect);
 
-    // 1. Background quad with left separator border
+    // 1. Background quad with side-appropriate separator border
+    let border_edges = match state.side {
+        MinimapSide::Right => Edges::new(0.0, 0.0, 0.0, 1.0),
+        MinimapSide::Left => Edges::new(0.0, 1.0, 0.0, 0.0),
+    };
     push_finite_minimap_quad(
         scene,
         Quad::new(layout.rect)
             .with_background(theme.minimap_background)
-            .with_border_edges(theme.editor_gutter_border, Edges::new(0.0, 0.0, 0.0, 1.0)),
+            .with_border_edges(theme.editor_gutter_border, border_edges),
     );
 
     // 2. Proportional viewport slider quad
+    let slider_x = match state.side {
+        MinimapSide::Right => layout.rect.min_x() + 1.0,
+        MinimapSide::Left => layout.rect.min_x(),
+    };
     let slider_rect = Rect::from_xywh(
-        layout.rect.min_x() + 1.0,
+        slider_x,
         layout.slider_y,
         (layout.rect.width() - 1.0).max(0.0),
         layout.slider_h,
     );
-    let slider_color = if dragging {
+    let slider_color = if state.dragging || state.hovered {
         theme.minimap_slider_hover_bg
     } else {
         theme.minimap_slider_bg
     };
     push_finite_minimap_quad(scene, Quad::new(slider_rect).with_background(slider_color));
 
-    // 3. Syntax-highlighted micro-rects per sampled line
+    // 2b. Selection highlight bands behind code
+    for &(sel_start, sel_end) in &markers.selections {
+        let s = sel_start.min(layout.line_count.saturating_sub(1));
+        let e = sel_end.min(layout.line_count.saturating_sub(1)).max(s);
+        let sy = layout.line_y(s);
+        let sh = ((e - s + 1) as f32 * layout.line_step).max(2.0);
+        push_finite_minimap_quad(
+            scene,
+            Quad::new(Rect::from_xywh(
+                layout.rect.min_x() + 2.0,
+                sy,
+                (layout.rect.width() - 4.0).max(0.0),
+                sh,
+            ))
+            .with_background(theme.editor_selection.with_alpha(0.55)),
+        );
+    }
+
+    // 3. Syntax-highlighted micro-blocks OR character-level glyphs per sampled line
     let total_lines = buf.line_count();
-    let max_rows = (layout.rect.height() / 2.0).ceil().max(1.0) as usize;
+    let min_row_px = if state.render_mode == MinimapRenderMode::Characters {
+        3.5
+    } else {
+        2.0
+    };
+    let max_rows = (layout.rect.height() / min_row_px).ceil().max(1.0) as usize;
     let sample_step = if total_lines > max_rows {
         (total_lines as f32 / max_rows as f32).ceil().max(1.0) as usize
     } else {
         1
     };
 
-    let content_x = layout.rect.min_x() + 4.0;
-    let max_content_x = layout.rect.max_x() - 4.0;
-    let max_w = (layout.rect.width() - 8.0).max(4.0);
-    let col_scale = max_w / 80.0;
+    let content_x = layout.rect.min_x() + 5.0;
+    let max_content_x = layout.rect.max_x() - 6.0;
+    let max_w = (max_content_x - content_x).max(4.0);
+    let max_cols = state.max_column.clamp(40, 200) as f32;
+    let col_scale = max_w / max_cols.min(80.0);
     let block_h = if layout.is_compressed {
         layout.line_step.clamp(1.0, 2.0)
     } else {
@@ -276,8 +522,6 @@ pub fn render_minimap(
         && block_h.is_finite()
     {
         let mut highlighter_guard = syntax_highlighter.lock();
-        // Only pre-warm the full file when all lines fit in the highlighter's cache;
-        // otherwise every frame would evict and re-tokenize lines above the cache cap.
         if total_lines <= SyntaxHighlighter::MAX_LINE_CACHE_ENTRIES
             && buf.len() < crate::LARGE_FILE_BYTE_THRESHOLD
         {
@@ -301,8 +545,29 @@ pub fn render_minimap(
             if !ry.is_finite() || !(ry + block_h).is_finite() {
                 continue;
             }
-            let mut drew_tokens = false;
 
+            if state.render_mode == MinimapRenderMode::Characters {
+                if let Some(fm) = font {
+                    if fm.is_finite() {
+                        render_character_minimap_line(
+                            line_idx,
+                            &line_content,
+                            content_x,
+                            max_content_x,
+                            ry,
+                            layout.line_step.clamp(2.5, 5.0),
+                            col_scale,
+                            highlighter_guard.as_mut(),
+                            theme.editor_foreground.with_alpha(0.72),
+                            fm,
+                            scene,
+                        );
+                        continue;
+                    }
+                }
+            }
+
+            let mut drew_tokens = false;
             if let Some(highlighter) = highlighter_guard.as_mut() {
                 let tokens = highlighter.get_line_tokens(line_idx, &line_content);
                 if !tokens.is_empty() {
@@ -361,8 +626,102 @@ pub fn render_minimap(
         }
     }
 
-    // 4. Diagnostic severity ticks on right margin
-    for diag in diagnostics {
+    // 4. `MARK:` Section headers overlay
+    if state.show_section_headers {
+        if let Some(fm) = font {
+            if fm.is_finite() {
+                let headers = scan_section_headers(buf);
+                let header_font_size = (fm.font_size * 0.65).clamp(7.0, 11.0);
+                let header_h = header_font_size + 3.0;
+                let mut last_drawn_bottom = f32::NEG_INFINITY;
+                for hdr in headers {
+                    let hy = layout.line_y(hdr.line.min(layout.line_count.saturating_sub(1)));
+                    if !hy.is_finite() || hy < last_drawn_bottom {
+                        continue;
+                    }
+                    if hdr.has_separator {
+                        push_finite_minimap_quad(
+                            scene,
+                            Quad::new(Rect::from_xywh(
+                                layout.rect.min_x() + 2.0,
+                                hy,
+                                (layout.rect.width() - 4.0).max(0.0),
+                                1.0,
+                            ))
+                            .with_background(theme.editor_gutter_border),
+                        );
+                    }
+                    let bg_rect = Rect::from_xywh(
+                        layout.rect.min_x() + 2.0,
+                        hy + 1.0,
+                        (layout.rect.width() - 4.0).max(0.0),
+                        header_h,
+                    );
+                    if is_finite_minimap_rect(bg_rect) {
+                        scene.push_quad(
+                            Quad::new(bg_rect)
+                                .with_background(theme.minimap_background.with_alpha(0.88)),
+                        );
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                hdr.label,
+                                Point::new(bg_rect.min_x() + 2.0, hy + 1.0),
+                                bg_rect,
+                                theme.editor_foreground.with_alpha(0.9),
+                                header_font_size,
+                            )
+                            .with_font_metrics(fm)
+                            .with_style(true, false, false),
+                        );
+                        last_drawn_bottom = hy + header_h + 2.0;
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Git diff markers on left strip of minimap
+    for &(line, kind) in &markers.git_changes {
+        let gy = layout.line_y(line.min(layout.line_count.saturating_sub(1)));
+        let color = match kind {
+            MinimapGitChangeKind::Added => theme.diff.overview_inserted_fg,
+            MinimapGitChangeKind::Modified => theme.editor_info_foreground,
+            MinimapGitChangeKind::Deleted => theme.diff.overview_removed_fg,
+        };
+        push_finite_minimap_quad(
+            scene,
+            Quad::new(Rect::from_xywh(
+                layout.rect.min_x() + 1.0,
+                gy,
+                3.0,
+                layout.line_step.max(2.5),
+            ))
+            .with_background(color),
+        );
+    }
+
+    // 6. Find match markers across minimap width
+    for &(line, is_current) in &markers.find_matches {
+        let fy = layout.line_y(line.min(layout.line_count.saturating_sub(1)));
+        let color = if is_current {
+            theme.editor_cursor
+        } else {
+            theme.interactive.minimap_find_match_highlight
+        };
+        push_finite_minimap_quad(
+            scene,
+            Quad::new(Rect::from_xywh(
+                layout.rect.min_x() + 4.0,
+                fy,
+                (layout.rect.width() - 10.0).max(4.0),
+                if is_current { 3.0 } else { 2.0 },
+            ))
+            .with_background(color),
+        );
+    }
+
+    // 7. Diagnostic severity ticks on right margin
+    for diag in &markers.diagnostics {
         let d_line = diag.range.start.line.min(layout.line_count.saturating_sub(1));
         let dy = layout.line_y(d_line);
         let color = match diag.severity {
@@ -378,7 +737,7 @@ pub fn render_minimap(
         );
     }
 
-    // 5. Cursor line indicator
+    // 8. Cursor line indicator
     let cy = layout.line_y(cursor_line.min(layout.line_count.saturating_sub(1)));
     push_finite_minimap_quad(
         scene,
@@ -392,6 +751,77 @@ pub fn render_minimap(
     );
 
     scene.pop_clip();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_character_minimap_line(
+    line_idx: usize,
+    line_content: &str,
+    content_x: f32,
+    max_content_x: f32,
+    ry: f32,
+    row_h: f32,
+    col_scale: f32,
+    highlighter: Option<&mut SyntaxHighlighter>,
+    default_fg: Rgba,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) {
+    let mini_font_size = (row_h * 0.95).clamp(2.5, 5.5);
+    let max_chars = 80usize;
+    let clipped: String = line_content.chars().take(max_chars).collect();
+    if let Some(hl) = highlighter {
+        let tokens = hl.get_line_tokens(line_idx, line_content);
+        if !tokens.is_empty() {
+            for span in tokens {
+                let s = span.start.min(line_content.len());
+                let e = span.end.min(line_content.len());
+                if e <= s || !line_content.is_char_boundary(s) || !line_content.is_char_boundary(e)
+                {
+                    continue;
+                }
+                let slice = &line_content[s..e];
+                if slice.trim().is_empty() {
+                    continue;
+                }
+                let start_col = line_content[..s].chars().count();
+                if start_col >= max_chars {
+                    break;
+                }
+                let rx = content_x + start_col as f32 * col_scale;
+                let rw = (max_content_x - rx).max(0.0);
+                let rect = Rect::from_xywh(rx, ry, rw, row_h);
+                if rw > 0.0 && is_finite_minimap_rect(rect) {
+                    let color = span.color.unwrap_or(default_fg).with_alpha(0.75);
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            slice.chars().take(max_chars - start_col).collect(),
+                            Point::new(rx, ry),
+                            rect,
+                            color,
+                            mini_font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
+                }
+            }
+            return;
+        }
+    }
+
+    let rect = Rect::from_xywh(content_x, ry, (max_content_x - content_x).max(0.0), row_h);
+    if rect.width() > 0.0 && is_finite_minimap_rect(rect) {
+        scene.push_finite_text(
+            GlyphRun::new(
+                clipped,
+                Point::new(content_x, ry),
+                rect,
+                default_fg,
+                mini_font_size,
+            )
+            .with_font_metrics(font),
+        );
+    }
 }
 
 fn is_finite_minimap_rect(rect: Rect) -> bool {
@@ -417,7 +847,7 @@ fn render_plaintext_line_blocks(
     ry: f32,
     block_h: f32,
     col_scale: f32,
-    color: rustcode_platform::render::Rgba,
+    color: Rgba,
     scene: &mut Scene,
 ) {
     let mut run_start: Option<usize> = None;
@@ -466,7 +896,7 @@ fn push_block(
     ry: f32,
     block_h: f32,
     col_scale: f32,
-    color: rustcode_platform::render::Rgba,
+    color: Rgba,
     scene: &mut Scene,
 ) {
     let rx = content_x + start_col as f32 * col_scale;
@@ -495,7 +925,17 @@ mod tests {
 
     #[test]
     fn test_minimap_layout_compute_short_and_non_finite_heights_no_panic() {
-        for height in [0.0_f32, 0.5, 5.0, 10.0, 12.0, 15.9, -4.0, f32::NAN, f32::INFINITY] {
+        for height in [
+            0.0_f32,
+            0.5,
+            5.0,
+            10.0,
+            12.0,
+            15.9,
+            -4.0,
+            f32::NAN,
+            f32::INFINITY,
+        ] {
             let rect = Rect::from_xywh(716.0, 0.0, 84.0, height);
             for line_count in [0, 1, 2, 300] {
                 let layout = MinimapLayout::compute(rect, line_count, 0.0, height, 20.0);
@@ -510,7 +950,6 @@ mod tests {
             }
         }
 
-        // Non-finite scroll/viewport/line_height/origin also must not panic
         let nan_rect = Rect::from_xywh(0.0, f32::NAN, 84.0, 10.0);
         let layout = MinimapLayout::compute(nan_rect, 100, f32::NAN, f32::NAN, f32::NAN);
         assert!(layout.slider_h.is_finite());
@@ -549,7 +988,14 @@ mod tests {
                 assert!(ly0.is_finite() && ly0 >= 0.0);
                 assert!(ly10.is_finite() && ly10 >= 0.0);
 
-                for y in [0.0_f32, 50.0, -25.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+                for y in [
+                    0.0_f32,
+                    50.0,
+                    -25.0,
+                    f32::NAN,
+                    f32::INFINITY,
+                    f32::NEG_INFINITY,
+                ] {
                     let st = layout.scroll_top_for_y(y);
                     assert!(
                         st.is_finite() && st >= 0.0,
@@ -562,7 +1008,6 @@ mod tests {
             }
         }
 
-        // Direct render_minimap call with manually constructed non-finite layout must emit nothing and balance clips
         let bad_layout = MinimapLayout {
             rect: Rect::new(Point::zero(), Size::new(84.0, f32::NAN)),
             line_count: 10,
@@ -631,10 +1076,8 @@ mod tests {
                         SceneNode::Quad(q) => {
                             assert!(
                                 is_finite_minimap_rect(q.bounds),
-                                "non-finite Quad bounds in minimap: {:?} (max_x={}, max_y={})",
-                                q.bounds,
-                                q.bounds.max_x(),
-                                q.bounds.max_y()
+                                "non-finite Quad bounds in minimap: {:?}",
+                                q.bounds
                             );
                         }
                         _ => {}
@@ -643,5 +1086,65 @@ mod tests {
                 assert_eq!(clip_depth, 0);
             }
         }
+    }
+
+    #[test]
+    fn test_minimap_characters_markers_mark_headers_side_and_autohide() {
+        let src = "// MARK: - Initialization\nfn init() {\n    let a = 1;\n}\n// MARK: Helpers\nfn run() {}\n";
+        let buf = PieceTable::from_str(src);
+        let headers = scan_section_headers(&buf);
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers[0].label, "Initialization");
+        assert!(headers[0].has_separator);
+        assert_eq!(headers[1].label, "Helpers");
+        assert!(!headers[1].has_separator);
+
+        let mut state = MinimapState {
+            render_mode: MinimapRenderMode::Characters,
+            side: MinimapSide::Left,
+            autohide: MinimapAutohide::Mouseover,
+            hovered: false,
+            ..MinimapState::default()
+        };
+        assert!(!state.is_visible());
+        let editor_bounds = Rect::from_xywh(0.0, 0.0, 800.0, 400.0);
+        assert!(state.compute_rect(editor_bounds, 48.0, 12.0).is_none());
+
+        state.hovered = true;
+        assert!(state.is_visible());
+        let left_rect = state.compute_rect(editor_bounds, 48.0, 12.0).unwrap();
+        assert_eq!(left_rect.min_x(), 48.0);
+
+        let layout = MinimapLayout::compute(left_rect, buf.line_count(), 0.0, 400.0, 20.0);
+        let sh = Mutex::new(None);
+        let markers = MinimapMarkers {
+            diagnostics: vec![EditorDiagnostic::error(
+                crate::cursor::Range::new(
+                    crate::cursor::Position::new(2, 0),
+                    crate::cursor::Position::new(2, 4),
+                ),
+                "boom",
+            )],
+            git_changes: vec![(1, MinimapGitChangeKind::Added), (5, MinimapGitChangeKind::Modified)],
+            find_matches: vec![(2, true), (5, false)],
+            selections: vec![(1, 3)],
+        };
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        render_minimap_extended(
+            &layout,
+            &buf,
+            &sh,
+            &markers,
+            1,
+            &state,
+            &theme,
+            Some(&font),
+            &mut scene,
+        );
+        assert!(scene.glyph_runs().iter().any(|r| r.text.contains("Initialization")));
+        assert!(scene.glyph_runs().iter().any(|r| r.text.contains("fn init")));
+        assert!(scene.quads().len() >= 6);
     }
 }

@@ -1,9 +1,16 @@
-//! Pure-Rust Myers Diff Algorithm.
+//! Linear-space Myers & Patience Diff Algorithm and display models.
 //!
-//! Implements Eugene W. Myers' O(ND) difference algorithm ("An O(ND) Difference Algorithm
-//! and Its Variations", 1986). Calculates shortest edit scripts, line additions, deletions,
-//! and modifications, producing inline and side-by-side display lists.
+//! Backed by the `/rust-anything`-gated linear-space Patience + Myers engine
+//! (`diff/engine.rs`, 1195/1195 exact differential pass, `O(N + M)` memory)
+//! producing line changes, word-level UTF-16 inline diffs, collapsible hidden
+//! unchanged regions, moved-code blocks, and inline/side-by-side display lists.
 
+#![forbid(unsafe_code)]
+
+use super::engine::{
+    compute_full_diff, compute_hidden_regions, myers_linear_hunks, split_diff_lines,
+    HiddenRegion, LineHunk, LineWordDiff, MovedBlock, WordSpan,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +58,7 @@ pub struct SideBySideDiffRow {
     pub kind: DiffOpKind,
 }
 
-/// Computes the raw edit script between two slices of strings using Myers O(ND) algorithm.
+/// Computes the raw edit script between two slices of strings using linear-space Myers (`O(N + M)` memory).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditOp<T> {
     Keep(T),
@@ -59,114 +66,53 @@ pub enum EditOp<T> {
     Insert(T),
 }
 
+/// Computes a shortest edit script between `a` and `b` using linear-space divide-and-conquer Myers.
 pub fn myers_diff<'a>(a: &[&'a str], b: &[&'a str]) -> Vec<EditOp<&'a str>> {
     let n = a.len();
     let m = b.len();
-
     if n == 0 && m == 0 {
         return Vec::new();
     }
-
     if n == 0 {
         return b.iter().map(|&s| EditOp::Insert(s)).collect();
     }
-
     if m == 0 {
         return a.iter().map(|&s| EditOp::Delete(s)).collect();
     }
 
-    let max_d = n + m;
-    let offset = max_d as isize;
-    let v_size = 2 * max_d + 1;
+    let hunks = myers_linear_hunks(a, b);
+    let mut edits = Vec::with_capacity(n.max(m));
+    let mut a_pos = 0usize;
+    let mut b_pos = 0usize;
 
-    let mut v = vec![0isize; v_size];
-    let mut history: Vec<Vec<isize>> = Vec::with_capacity(max_d + 1);
-
-    // Initial state: D = 0
-    let mut d_found = None;
-
-    'outer: for d in 0..=max_d {
-        history.push(v.clone());
-        let d_isize = d as isize;
-
-        for k in (-d_isize..=d_isize).step_by(2) {
-            let k_idx = (k + offset) as usize;
-
-            let mut x = if k == -d_isize || (k != d_isize && v[(k - 1 + offset) as usize] < v[(k + 1 + offset) as usize]) {
-                v[(k + 1 + offset) as usize]
-            } else {
-                v[(k - 1 + offset) as usize] + 1
-            };
-
-            let mut y = x - k;
-
-            while (x as usize) < n && (y as usize) < m && a[x as usize] == b[y as usize] {
-                x += 1;
-                y += 1;
-            }
-
-            v[k_idx] = x;
-
-            if (x as usize) >= n && (y as usize) >= m {
-                d_found = Some(d);
-                break 'outer;
-            }
+    for h in hunks {
+        while a_pos < h.orig_start && b_pos < h.mod_start {
+            edits.push(EditOp::Keep(a[a_pos]));
+            a_pos += 1;
+            b_pos += 1;
+        }
+        while a_pos < h.orig_end {
+            edits.push(EditOp::Delete(a[a_pos]));
+            a_pos += 1;
+        }
+        while b_pos < h.mod_end {
+            edits.push(EditOp::Insert(b[b_pos]));
+            b_pos += 1;
         }
     }
-
-    // Backtrack to build the edit script
-    let mut edits = Vec::new();
-    let mut x = n as isize;
-    let mut y = m as isize;
-
-    let d_end = d_found.unwrap_or(max_d);
-
-    for d in (1..=d_end).rev() {
-        let v_prev = &history[d];
-        let k = x - y;
-        let d_isize = d as isize;
-
-        let prev_k = if k == -d_isize || (k != d_isize && v_prev[(k - 1 + offset) as usize] < v_prev[(k + 1 + offset) as usize]) {
-            k + 1
-        } else {
-            k - 1
-        };
-
-        let prev_x = v_prev[(prev_k + offset) as usize];
-        let prev_y = prev_x - prev_k;
-
-        while x > prev_x && y > prev_y {
-            x -= 1;
-            y -= 1;
-            edits.push(EditOp::Keep(a[x as usize]));
-        }
-
-        if d > 0 {
-            if x == prev_x {
-                y -= 1;
-                edits.push(EditOp::Insert(b[y as usize]));
-            } else {
-                x -= 1;
-                edits.push(EditOp::Delete(a[x as usize]));
-            }
-        }
+    while a_pos < n && b_pos < m {
+        edits.push(EditOp::Keep(a[a_pos]));
+        a_pos += 1;
+        b_pos += 1;
     }
-
-    while x > 0 && y > 0 {
-        x -= 1;
-        y -= 1;
-        edits.push(EditOp::Keep(a[x as usize]));
+    while a_pos < n {
+        edits.push(EditOp::Delete(a[a_pos]));
+        a_pos += 1;
     }
-    while x > 0 {
-        x -= 1;
-        edits.push(EditOp::Delete(a[x as usize]));
+    while b_pos < m {
+        edits.push(EditOp::Insert(b[b_pos]));
+        b_pos += 1;
     }
-    while y > 0 {
-        y -= 1;
-        edits.push(EditOp::Insert(b[y as usize]));
-    }
-
-    edits.reverse();
     edits
 }
 
@@ -179,66 +125,86 @@ pub struct DiffModel {
     pub additions: usize,
     pub deletions: usize,
     pub modifications: usize,
+    /// Structured 0-based line hunks produced by Patience + linear-space Myers.
+    pub hunks: Vec<LineHunk>,
+    /// Word-level UTF-16 inline diffs for paired modified lines.
+    pub word_diffs: Vec<LineWordDiff>,
+    /// Collapsible unchanged regions (default 3 context lines, min 4 hidden lines).
+    pub hidden_regions: Vec<HiddenRegion>,
+    /// Detected moved code blocks across hunks.
+    pub moved_blocks: Vec<MovedBlock>,
 }
 
 impl DiffModel {
+    pub const DEFAULT_CONTEXT_LINES: usize = 3;
+    pub const DEFAULT_MIN_HIDDEN_LINES: usize = 4;
+
     pub fn compute(original: &str, modified: &str) -> Self {
-        let orig_lines: Vec<&str> = if original.is_empty() {
-            Vec::new()
-        } else {
-            original.lines().collect()
-        };
+        Self::compute_with_options(
+            original,
+            modified,
+            Self::DEFAULT_CONTEXT_LINES,
+            Self::DEFAULT_MIN_HIDDEN_LINES,
+        )
+    }
 
-        let mod_lines: Vec<&str> = if modified.is_empty() {
-            Vec::new()
-        } else {
-            modified.lines().collect()
-        };
-
-        let raw_edits = myers_diff(&orig_lines, &mod_lines);
+    pub fn compute_with_options(
+        original: &str,
+        modified: &str,
+        context_lines: usize,
+        min_hidden_lines: usize,
+    ) -> Self {
+        let orig_lines = split_diff_lines(original);
+        let mod_lines = split_diff_lines(modified);
+        let full = compute_full_diff(original, modified, context_lines, min_hidden_lines);
 
         let mut changes = Vec::new();
-        let mut old_line = 1;
-        let mut new_line = 1;
+        let mut additions = 0usize;
+        let mut deletions = 0usize;
+        let mut a_pos = 0usize;
+        let mut b_pos = 0usize;
 
-        let mut additions = 0;
-        let mut deletions = 0;
-        let mut modifications = 0;
-
-        // Convert raw edits to DiffChanges with line numbers
-        for op in raw_edits {
-            match op {
-                EditOp::Keep(text) => {
-                    changes.push(DiffChange {
-                        kind: DiffOpKind::Equal,
-                        old_line: Some(old_line),
-                        new_line: Some(new_line),
-                        text: text.to_string(),
-                    });
-                    old_line += 1;
-                    new_line += 1;
-                }
-                EditOp::Delete(text) => {
-                    changes.push(DiffChange {
-                        kind: DiffOpKind::Delete,
-                        old_line: Some(old_line),
-                        new_line: None,
-                        text: text.to_string(),
-                    });
-                    old_line += 1;
-                    deletions += 1;
-                }
-                EditOp::Insert(text) => {
-                    changes.push(DiffChange {
-                        kind: DiffOpKind::Insert,
-                        old_line: None,
-                        new_line: Some(new_line),
-                        text: text.to_string(),
-                    });
-                    new_line += 1;
-                    additions += 1;
-                }
+        for h in &full.hunks {
+            while a_pos < h.orig_start && b_pos < h.mod_start {
+                changes.push(DiffChange {
+                    kind: DiffOpKind::Equal,
+                    old_line: Some(a_pos + 1),
+                    new_line: Some(b_pos + 1),
+                    text: orig_lines[a_pos].to_string(),
+                });
+                a_pos += 1;
+                b_pos += 1;
             }
+            while a_pos < h.orig_end {
+                changes.push(DiffChange {
+                    kind: DiffOpKind::Delete,
+                    old_line: Some(a_pos + 1),
+                    new_line: None,
+                    text: orig_lines[a_pos].to_string(),
+                });
+                a_pos += 1;
+                deletions += 1;
+            }
+            while b_pos < h.mod_end {
+                changes.push(DiffChange {
+                    kind: DiffOpKind::Insert,
+                    old_line: None,
+                    new_line: Some(b_pos + 1),
+                    text: mod_lines[b_pos].to_string(),
+                });
+                b_pos += 1;
+                additions += 1;
+            }
+        }
+        while a_pos < orig_lines.len() && b_pos < mod_lines.len() {
+            changes.push(DiffChange {
+                kind: DiffOpKind::Equal,
+                old_line: Some(a_pos + 1),
+                new_line: Some(b_pos + 1),
+                text: orig_lines[a_pos].to_string(),
+            });
+            a_pos += 1;
+            b_pos += 1;
         }
 
         // Build inline display rows
@@ -261,7 +227,8 @@ impl DiffModel {
 
         // Build side-by-side display rows with modification pairing
         let mut side_by_side_rows = Vec::new();
-        let mut i = 0;
+        let mut modifications = 0usize;
+        let mut i = 0usize;
         while i < changes.len() {
             match changes[i].kind {
                 DiffOpKind::Equal => {
@@ -281,10 +248,12 @@ impl DiffModel {
                     i += 1;
                 }
                 DiffOpKind::Delete | DiffOpKind::Insert => {
-                    // Group contiguous deletions and insertions into paired modifications
                     let mut del_chunk = Vec::new();
                     let mut ins_chunk = Vec::new();
-                    while i < changes.len() && (changes[i].kind == DiffOpKind::Delete || changes[i].kind == DiffOpKind::Insert) {
+                    while i < changes.len()
+                        && (changes[i].kind == DiffOpKind::Delete
+                            || changes[i].kind == DiffOpKind::Insert)
+                    {
                         if changes[i].kind == DiffOpKind::Delete {
                             del_chunk.push(&changes[i]);
                         } else {
@@ -331,7 +300,7 @@ impl DiffModel {
                         });
                     }
                 }
-                _ => {
+                DiffOpKind::Modify => {
                     i += 1;
                 }
             }
@@ -344,7 +313,95 @@ impl DiffModel {
             additions,
             deletions,
             modifications,
+            hunks: full.hunks,
+            word_diffs: full.word_diffs,
+            hidden_regions: full.hidden_regions,
+            moved_blocks: full.moved_blocks,
         }
+    }
+
+    /// Recomputes `hidden_regions` for updated context/threshold settings without re-diffing lines.
+    pub fn recompute_hidden_regions(
+        &mut self,
+        orig_line_count: usize,
+        mod_line_count: usize,
+        context_lines: usize,
+        min_hidden_lines: usize,
+    ) {
+        self.hidden_regions = compute_hidden_regions(
+            orig_line_count,
+            mod_line_count,
+            &self.hunks,
+            context_lines,
+            min_hidden_lines,
+        );
+    }
+
+    /// Returns word-level inline spans for a paired 0-based `(orig_line, mod_line)`.
+    pub fn word_spans_for_pair(&self, orig_line: usize, mod_line: usize) -> Option<&[WordSpan]> {
+        self.word_diffs
+            .iter()
+            .find(|w| w.orig_line == orig_line && w.mod_line == mod_line)
+            .map(|w| w.spans.as_slice())
+    }
+
+    /// Formats a unified diff patch for a single hunk `hunk_idx` (suitable for `git apply --cached`).
+    pub fn hunk_unified_patch(
+        &self,
+        path: &str,
+        original: &str,
+        modified: &str,
+        hunk_idx: usize,
+        context: usize,
+    ) -> Option<String> {
+        let hunk = *self.hunks.get(hunk_idx)?;
+        let orig_lines = split_diff_lines(original);
+        let mod_lines = split_diff_lines(modified);
+
+        let pre_start_orig = hunk.orig_start.saturating_sub(context);
+        let pre_len = hunk.orig_start - pre_start_orig;
+        let post_end_orig = (hunk.orig_end + context).min(orig_lines.len());
+        let post_len = post_end_orig - hunk.orig_end;
+
+        let old_count = pre_len + (hunk.orig_end - hunk.orig_start) + post_len;
+        let new_count = pre_len + (hunk.mod_end - hunk.mod_start) + post_len;
+        let old_start_1 = if old_count == 0 {
+            pre_start_orig
+        } else {
+            pre_start_orig + 1
+        };
+        let new_start_1 = if new_count == 0 {
+            hunk.mod_start.saturating_sub(pre_len)
+        } else {
+            hunk.mod_start.saturating_sub(pre_len) + 1
+        };
+
+        let mut patch = String::new();
+        patch.push_str(&format!("--- a/{path}\n+++ b/{path}\n"));
+        patch.push_str(&format!(
+            "@@ -{old_start_1},{old_count} +{new_start_1},{new_count} @@\n"
+        ));
+        for line in &orig_lines[pre_start_orig..hunk.orig_start] {
+            patch.push(' ');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        for line in &orig_lines[hunk.orig_start..hunk.orig_end] {
+            patch.push('-');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        for line in &mod_lines[hunk.mod_start..hunk.mod_end] {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        for line in &orig_lines[hunk.orig_end..post_end_orig] {
+            patch.push(' ');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+        Some(patch)
     }
 }
 
@@ -358,6 +415,7 @@ mod tests {
         assert!(diff.changes.is_empty());
         assert_eq!(diff.additions, 0);
         assert_eq!(diff.deletions, 0);
+        assert!(diff.hunks.is_empty());
     }
 
     #[test]
@@ -403,16 +461,10 @@ mod tests {
         let diff = DiffModel::compute(old_text, new_text);
         assert!(diff.additions > 0);
         assert!(diff.deletions > 0);
-
-        // Verify side-by-side pairing has modifications
-        let has_modify = diff.side_by_side_rows.iter().any(|r| r.kind == DiffOpKind::Modify);
-        assert!(has_modify);
-
-        // Verify inline rows have both + and -
-        let has_add = diff.inline_rows.iter().any(|r| r.prefix == '+');
-        let has_del = diff.inline_rows.iter().any(|r| r.prefix == '-');
-        assert!(has_add);
-        assert!(has_del);
+        assert!(diff.side_by_side_rows.iter().any(|r| r.kind == DiffOpKind::Modify));
+        assert!(diff.inline_rows.iter().any(|r| r.prefix == '+'));
+        assert!(diff.inline_rows.iter().any(|r| r.prefix == '-'));
+        assert!(!diff.word_diffs.is_empty());
     }
 
     #[test]
@@ -453,5 +505,18 @@ mod tests {
         }
         assert_eq!(a_idx, a.len());
         assert_eq!(reconstructed, b.to_vec());
+    }
+
+    #[test]
+    fn test_hunk_unified_patch_generation() {
+        let orig = "a\nb\nc\nd\ne\n";
+        let modi = "a\nb\nC_MOD\nd\ne\n";
+        let diff = DiffModel::compute(orig, modi);
+        let patch = diff
+            .hunk_unified_patch("src/lib.rs", orig, modi, 0, 1)
+            .expect("patch");
+        assert!(patch.contains("--- a/src/lib.rs"));
+        assert!(patch.contains("+++ b/src/lib.rs"));
+        assert!(patch.contains("-c\n+C_MOD\n"));
     }
 }

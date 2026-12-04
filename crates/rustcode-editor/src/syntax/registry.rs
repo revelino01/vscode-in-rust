@@ -13,6 +13,7 @@ use crate::syntax::rust::RustGrammar;
 use crate::syntax::scope::{Grammar, GrammarState, SyntaxScope, TokenSpan};
 use crate::syntax::toml::TomlGrammar;
 use crate::syntax::yaml::YamlGrammar;
+use parking_lot::RwLock;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -49,8 +50,8 @@ impl Grammar for PlainTextGrammar {
 }
 
 pub struct GrammarRegistry {
-    grammars_by_id: HashMap<String, Arc<dyn Grammar>>,
-    grammars_by_ext: HashMap<String, Arc<dyn Grammar>>,
+    grammars_by_id: RwLock<HashMap<String, Arc<dyn Grammar>>>,
+    grammars_by_ext: RwLock<HashMap<String, Arc<dyn Grammar>>>,
     default_grammar: Arc<dyn Grammar>,
 }
 
@@ -64,8 +65,8 @@ impl GrammarRegistry {
     pub fn new() -> Self {
         let default_grammar: Arc<dyn Grammar> = Arc::new(PlainTextGrammar);
         let mut registry = Self {
-            grammars_by_id: HashMap::new(),
-            grammars_by_ext: HashMap::new(),
+            grammars_by_id: RwLock::new(HashMap::new()),
+            grammars_by_ext: RwLock::new(HashMap::new()),
             default_grammar,
         };
 
@@ -88,16 +89,26 @@ impl GrammarRegistry {
     }
 
     pub fn register(&mut self, grammar: Arc<dyn Grammar>) {
+        self.register_shared(grammar);
+    }
+
+    pub fn register_shared(&self, grammar: Arc<dyn Grammar>) {
         let lang_id = grammar.language_id().to_string();
-        self.grammars_by_id.insert(lang_id.clone(), grammar.clone());
+        let mut by_id = self.grammars_by_id.write();
+        let mut by_ext = self.grammars_by_ext.write();
+        by_id.insert(lang_id, grammar.clone());
 
         for ext in grammar.file_extensions() {
-            self.grammars_by_ext
-                .insert(ext.to_ascii_lowercase(), grammar.clone());
+            let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                by_ext.insert(norm, grammar.clone());
+            }
         }
         for ext in grammar.dynamic_file_extensions() {
-            self.grammars_by_ext
-                .insert(ext.to_ascii_lowercase(), grammar.clone());
+            let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                by_ext.insert(norm, grammar.clone());
+            }
         }
     }
 
@@ -105,22 +116,63 @@ impl GrammarRegistry {
         &mut self,
         grammar: Arc<crate::syntax::textmate::TextMateGrammar>,
     ) {
+        self.register_textmate_shared(grammar);
+    }
+
+    pub fn register_textmate_shared(
+        &self,
+        grammar: Arc<crate::syntax::textmate::TextMateGrammar>,
+    ) {
         let lang_id = grammar.language_id_str().to_string();
         let dyn_grammar: Arc<dyn Grammar> = grammar.clone();
-        self.grammars_by_id.insert(lang_id, dyn_grammar.clone());
+        let mut by_id = self.grammars_by_id.write();
+        let mut by_ext = self.grammars_by_ext.write();
+        by_id.insert(lang_id, dyn_grammar.clone());
         for ext in grammar.extensions() {
-            self.grammars_by_ext
-                .insert(ext.to_ascii_lowercase(), dyn_grammar.clone());
+            let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+            if !norm.is_empty() {
+                by_ext.insert(norm, dyn_grammar.clone());
+            }
+        }
+    }
+
+    pub fn register_textmate_from_file(
+        &self,
+        language_id: &str,
+        grammar_path: &Path,
+        extensions: &[String],
+    ) -> Result<(), String> {
+        let ext_refs: Vec<&str> = extensions.iter().map(String::as_str).collect();
+        let grammar =
+            crate::syntax::textmate::TextMateGrammar::from_file(grammar_path, language_id, &ext_refs)?;
+        self.register_textmate_shared(Arc::new(grammar));
+        Ok(())
+    }
+
+    pub fn has_language(&self, lang_id: &str) -> bool {
+        self.grammars_by_id.read().contains_key(lang_id)
+    }
+
+    pub fn register_language_extensions(&self, lang_id: &str, extensions: &[String]) {
+        let grammar = self.grammars_by_id.read().get(lang_id).cloned();
+        if let Some(grammar) = grammar {
+            let mut by_ext = self.grammars_by_ext.write();
+            for ext in extensions {
+                let norm = ext.trim_start_matches('.').to_ascii_lowercase();
+                if !norm.is_empty() {
+                    by_ext.insert(norm, grammar.clone());
+                }
+            }
         }
     }
 
     pub fn get_by_id(&self, lang_id: &str) -> Option<Arc<dyn Grammar>> {
-        self.grammars_by_id.get(lang_id).cloned()
+        self.grammars_by_id.read().get(lang_id).cloned()
     }
 
     pub fn get_for_path(&self, path: &Path) -> Arc<dyn Grammar> {
         if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-            if let Some(g) = self.grammars_by_ext.get(&ext.to_ascii_lowercase()) {
+            if let Some(g) = self.grammars_by_ext.read().get(&ext.to_ascii_lowercase()) {
                 return g.clone();
             }
         }
@@ -135,7 +187,7 @@ mod tests {
     #[test]
     fn test_grammar_registry_lookups() {
         let registry = GrammarRegistry::new();
-        assert_eq!(registry.grammars_by_id.len(), 14);
+        assert_eq!(registry.grammars_by_id.read().len(), 14);
 
         assert_eq!(registry.get_by_id("rust").unwrap().language_id(), "rust");
         assert_eq!(registry.get_by_id("javascript").unwrap().language_id(), "javascript");
@@ -204,6 +256,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_grammar_registry_live_textmate_registration_and_highlighting() {
+        let registry = Arc::new(GrammarRegistry::new());
+        assert!(registry.has_language("rust"));
+        assert!(!registry.has_language("mylang"));
+
+        // register_language_extensions maps new extensions to existing languages
+        registry.register_language_extensions("rust", &[".rlib_src".to_string(), "rsx".to_string()]);
+        assert_eq!(registry.get_for_path(Path::new("demo.rlib_src")).language_id(), "rust");
+        assert_eq!(registry.get_for_path(Path::new("demo.RSX")).language_id(), "rust");
+        // Unregistered language is a clean no-op
+        registry.register_language_extensions("nonexistent", &["nope".to_string()]);
+        assert_eq!(registry.get_for_path(Path::new("file.nope")).language_id(), "plaintext");
+
+        // Write a temporary .tmLanguage.json grammar and register live through Arc<GrammarRegistry>
+        let dir = std::env::temp_dir().join(format!("rustcode_tm_live_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tm_path = dir.join("mylang.tmLanguage.json");
+        std::fs::write(
+            &tm_path,
+            r##"{
+                "name": "MyLang",
+                "scopeName": "source.mylang",
+                "patterns": [
+                    { "name": "keyword.control.mylang", "match": "\\b(when|emit|done)\\b" },
+                    { "name": "string.quoted.double.mylang", "match": "\"[^\"]*\"" },
+                    { "name": "comment.line.mylang", "match": "#.*$" }
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        registry
+            .register_textmate_from_file("mylang", &tm_path, &[".mlg".to_string(), "myl".to_string()])
+            .unwrap();
+
+        assert!(registry.has_language("mylang"));
+        assert_eq!(registry.get_by_id("mylang").unwrap().language_id(), "mylang");
+        assert_eq!(registry.get_for_path(Path::new("app.mlg")).language_id(), "mylang");
+        assert_eq!(registry.get_for_path(Path::new("app.MYL")).language_id(), "mylang");
+
+        // Live highlighting via SyntaxHighlighter uses the newly registered grammar
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        let mut highlighter = crate::syntax::SyntaxHighlighter::for_language("mylang", theme, &registry);
+        let line = "when \"hello\" # note";
+        let tokens = highlighter.get_line_tokens(0, line);
+        assert!(
+            tokens.iter().any(|t| t.scope == SyntaxScope::KeywordControl && &line[t.start..t.end] == "when"),
+            "expected keyword token for 'when', got {tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.scope == SyntaxScope::StringQuoted && &line[t.start..t.end] == "\"hello\""),
+            "expected string token, got {tokens:?}"
+        );
+        assert!(
+            tokens.iter().any(|t| t.scope == SyntaxScope::CommentLine && &line[t.start..t.end] == "# note"),
+            "expected comment token, got {tokens:?}"
+        );
+
+        // Additional extensions can be mapped onto the newly registered TextMate grammar
+        registry.register_language_extensions("mylang", &[".mlg2".to_string()]);
+        assert_eq!(registry.get_for_path(Path::new("more.mlg2")).language_id(), "mylang");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

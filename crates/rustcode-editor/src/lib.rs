@@ -66,7 +66,8 @@ pub use syntax::{TreeSitterDocument, TreeSitterEngine};
 pub use view::{
     hit_test_codelens, parse_markdown_hover, render_inline_annotations,
     render_markdown_hover_popover, ClipboardReadFn, ClipboardWriteFn, CommentConfig,
-    ContextMenuAction, ContextMenuItem, EditorAction, EditorCodeLens, EditorContextMenu,
+    ContextMenuAction, ContextMenuItem, DecorationAttachmentStyle, DecorationTypeOptions,
+    EditorAction, EditorCodeLens, EditorCommentThread, EditorContextMenu, EditorDecorationItem,
     EditorDocumentLink, EditorGutterAction, EditorInlayHint, EditorView, LspHoverInfo,
     MarkdownBlock, MarkdownSpan, MinimapState, PeekKind, PeekLocationItem, PeekViewWidget,
     RenameInputWidget, ScrollbarAxis, SignatureEntry, SignatureHelpWidget, SignatureParamInfo,

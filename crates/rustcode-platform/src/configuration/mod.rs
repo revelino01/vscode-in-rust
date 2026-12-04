@@ -41,6 +41,7 @@ pub struct ConfigurationInspection {
 #[derive(Clone)]
 pub struct ConfigurationService {
     defaults: Arc<RwLock<Value>>,
+    extension_defaults: Arc<RwLock<Value>>,
     user: Arc<RwLock<Value>>,
     workspace: Arc<RwLock<Value>>,
     folders: Arc<RwLock<HashMap<PathBuf, Value>>>,
@@ -203,6 +204,7 @@ impl ConfigurationService {
 
         let s = Self {
             defaults: Arc::new(RwLock::new(defaults.clone())),
+            extension_defaults: Arc::new(RwLock::new(json!({}))),
             user: Arc::new(RwLock::new(json!({}))),
             workspace: Arc::new(RwLock::new(json!({}))),
             folders: Arc::new(RwLock::new(HashMap::new())),
@@ -214,6 +216,33 @@ impl ConfigurationService {
         };
         s.recompute();
         s
+    }
+
+    /// Replace extension-contributed defaults (layered between built-in defaults and user
+    /// settings: `defaults <- extension_defaults <- user <- workspace`) and recompute.
+    pub fn set_extension_defaults(
+        &self,
+        property_defaults: &HashMap<String, Value>,
+        config_defaults: &Map<String, Value>,
+    ) {
+        let mut next = json!({});
+        apply_extension_defaults_into(&mut next, property_defaults, config_defaults);
+        *self.extension_defaults.write() = next;
+        self.recompute();
+    }
+
+    /// Merge additional extension-contributed defaults into `extension_defaults`
+    /// (`defaults <- extension_defaults <- user <- workspace`) and recompute.
+    pub fn register_extension_defaults(
+        &self,
+        property_defaults: &HashMap<String, Value>,
+        config_defaults: &Map<String, Value>,
+    ) {
+        {
+            let mut guard = self.extension_defaults.write();
+            apply_extension_defaults_into(&mut guard, property_defaults, config_defaults);
+        }
+        self.recompute();
     }
 
     /// Monotonic revision counter bumped whenever configuration layers change.
@@ -584,7 +613,14 @@ impl ConfigurationService {
 
     /// Inspect a configuration key across defaults, user, workspace, and workspace folder layers.
     pub fn inspect(&self, path: &str, resource: Option<&Path>) -> ConfigurationInspection {
-        let default_value = lookup_in_layer(&self.defaults.read(), path);
+        let default_value = {
+            let mut effective_defaults = self.defaults.read().clone();
+            let ext_defs = self.extension_defaults.read();
+            if ext_defs.as_object().is_some_and(|m| !m.is_empty()) {
+                merge_json_values(&mut effective_defaults, &ext_defs);
+            }
+            lookup_in_layer(&effective_defaults, path)
+        };
         let global_value = lookup_in_layer(&self.user.read(), path);
         let workspace_value = lookup_in_layer(&self.workspace.read(), path);
         let workspace_folder_value = resource.and_then(|res| {
@@ -727,13 +763,14 @@ impl ConfigurationService {
         }
     }
 
-    /// Recompute merged view: defaults <- user <- workspace.
+    /// Recompute merged view: defaults <- extension_defaults <- user <- workspace.
     fn recompute(&self) {
         self.recompute_with_keys(vec!["*".to_string()]);
     }
 
     fn recompute_with_keys(&self, affected_keys: Vec<String>) {
         let defs = self.defaults.read().clone();
+        let ext_defs = self.extension_defaults.read().clone();
         let user = self.user.read().clone();
         let raw_ws = self.workspace.read().clone();
         let trusted = self.is_workspace_trusted();
@@ -742,6 +779,7 @@ impl ConfigurationService {
         drop(extra);
 
         let mut merged = defs;
+        merge_json_values(&mut merged, &ext_defs);
         merge_json_values(&mut merged, &user);
         merge_json_values(&mut merged, &ws);
 
@@ -904,7 +942,67 @@ fn flatten_settings_map(
 }
 
 fn is_dotted_setting_key(k: &str) -> bool {
-    k.contains('.') && !k.contains('*') && !k.contains('/') && !k.split('.').any(str::is_empty)
+    !(k.starts_with('[') && k.ends_with(']'))
+        && k.contains('.')
+        && !k.contains('*')
+        && !k.contains('/')
+        && !k.split('.').any(str::is_empty)
+}
+
+fn apply_extension_defaults_into(
+    target: &mut Value,
+    property_defaults: &HashMap<String, Value>,
+    config_defaults: &Map<String, Value>,
+) {
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    let Value::Object(target_map) = target else {
+        unreachable!();
+    };
+
+    let mut prop_entries: Vec<(&String, &Value)> = property_defaults.iter().collect();
+    prop_entries.sort_by_key(|(a, _)| *a);
+    for (key, val) in prop_entries {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_dotted_setting_key(trimmed) {
+            merge_nested_value(target_map, trimmed, val, trimmed);
+        } else {
+            let slot = target_map.entry(trimmed.to_string()).or_insert(Value::Null);
+            merge_json_values_at(slot, val, trimmed);
+        }
+    }
+
+    for (key, val) in config_defaults {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if let Value::Object(incoming_lang_map) = val {
+                let entry = target_map
+                    .entry(trimmed.to_string())
+                    .or_insert_with(|| Value::Object(Map::new()));
+                if let Value::Object(existing_lang_map) = entry {
+                    for (lk, lv) in incoming_lang_map {
+                        existing_lang_map.insert(lk.clone(), lv.clone());
+                    }
+                } else {
+                    *entry = val.clone();
+                }
+            } else {
+                target_map.insert(trimmed.to_string(), val.clone());
+            }
+        } else if is_dotted_setting_key(trimmed) {
+            merge_nested_value(target_map, trimmed, val, trimmed);
+        } else {
+            let slot = target_map.entry(trimmed.to_string()).or_insert(Value::Null);
+            merge_json_values_at(slot, val, trimmed);
+        }
+    }
 }
 
 /// Recursively merge `src` into `target`.
@@ -913,6 +1011,17 @@ fn merge_json_values(target: &mut Value, src: &Value) {
 }
 
 fn merge_json_values_at(target: &mut Value, src: &Value, current_path: &str) {
+    if current_path.starts_with('[') && current_path.ends_with(']') {
+        if let (Value::Object(target_map), Value::Object(src_map)) = (&mut *target, src) {
+            for (k, v) in src_map {
+                target_map.insert(k.clone(), v.clone());
+            }
+            return;
+        }
+        *target = src.clone();
+        return;
+    }
+
     if is_leaf_object_setting(current_path) {
         *target = src.clone();
         return;
@@ -2227,5 +2336,81 @@ mod tests {
         assert_eq!(parsed2, json!({ "b": 2 }));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extension_defaults_layering_inspect_and_user_override_priority() {
+        let cfg = ConfigurationService::new();
+
+        // User sets an override BEFORE extension defaults are registered
+        cfg.update("myExt.enabled", json!(false), ConfigurationTarget::User)
+            .unwrap();
+        cfg.update("editor.tabSize", json!(8), ConfigurationTarget::User)
+            .unwrap();
+
+        let mut props = HashMap::new();
+        props.insert("myExt.enabled".to_string(), json!(true));
+        props.insert("myExt.delayMs".to_string(), json!(250));
+        props.insert("myExt.nested.mode".to_string(), json!("strict"));
+
+        let mut defaults_map = Map::new();
+        defaults_map.insert("editor.tabSize".to_string(), json!(2));
+        defaults_map.insert("editor.wordWrap".to_string(), json!("on"));
+        defaults_map.insert(
+            "[markdown]".to_string(),
+            json!({ "editor.wordWrap": "on", "editor.quickSuggestions": false }),
+        );
+
+        cfg.set_extension_defaults(&props, &defaults_map);
+
+        // Extension defaults take effect where user hasn't overridden
+        assert_eq!(cfg.get::<u64>("myExt.delayMs"), Some(250));
+        assert_eq!(cfg.get::<String>("myExt.nested.mode").as_deref(), Some("strict"));
+        assert_eq!(cfg.get::<String>("editor.wordWrap").as_deref(), Some("on"));
+        assert_eq!(
+            cfg.get_value("[markdown]").unwrap()["editor.quickSuggestions"],
+            json!(false)
+        );
+
+        // User overrides STILL win over extension defaults
+        assert_eq!(cfg.get::<bool>("myExt.enabled"), Some(false));
+        assert_eq!(cfg.get::<u64>("editor.tabSize"), Some(8));
+
+        // inspect() reports extension default as default_value without clobbering user global_value
+        let insp_ext = cfg.inspect("myExt.enabled", None);
+        assert_eq!(insp_ext.default_value, Some(json!(true)));
+        assert_eq!(insp_ext.global_value, Some(json!(false)));
+
+        let insp_tab = cfg.inspect("editor.tabSize", None);
+        assert_eq!(insp_tab.default_value, Some(json!(2)));
+        assert_eq!(insp_tab.global_value, Some(json!(8)));
+
+        // Built-in defaults untouched for unrelated keys
+        assert_eq!(cfg.inspect("editor.fontSize", None).default_value, Some(json!(14)));
+
+        // Resetting user override falls back to extension default
+        cfg.reset("myExt.enabled", ConfigurationTarget::User);
+        assert_eq!(cfg.get::<bool>("myExt.enabled"), Some(true));
+
+        // register_extension_defaults merges into existing extension_defaults including `[lang]`
+        let mut props2 = HashMap::new();
+        props2.insert("otherExt.flag".to_string(), json!("yes"));
+        let mut defaults_map2 = Map::new();
+        defaults_map2.insert(
+            "[markdown]".to_string(),
+            json!({ "editor.tabSize": 2 }),
+        );
+        cfg.register_extension_defaults(&props2, &defaults_map2);
+        assert_eq!(cfg.get::<u64>("myExt.delayMs"), Some(250));
+        assert_eq!(cfg.get::<String>("otherExt.flag").as_deref(), Some("yes"));
+        let md_block = cfg.get_value("[markdown]").unwrap();
+        assert_eq!(md_block["editor.wordWrap"], json!("on"));
+        assert_eq!(md_block["editor.tabSize"], json!(2));
+
+        // set_extension_defaults replaces the previous extension_defaults cleanly
+        cfg.set_extension_defaults(&HashMap::new(), &Map::new());
+        assert_eq!(cfg.get::<u64>("myExt.delayMs"), None);
+        assert_eq!(cfg.get::<String>("editor.wordWrap").as_deref(), Some("off"));
+        assert_eq!(cfg.get::<u64>("editor.tabSize"), Some(8));
     }
 }

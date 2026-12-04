@@ -4,6 +4,7 @@ pub mod brackets;
 mod commands;
 pub mod comments;
 pub mod context_menu;
+pub mod decorations;
 pub mod lsp_widgets;
 pub mod minimap;
 pub mod sticky_scroll;
@@ -11,6 +12,9 @@ pub mod sticky_scroll;
 pub use brackets::{compute_visible_brackets, BracketColorConfig, BracketGuide, BracketSpan};
 pub use comments::{comment_config_for_language, CommentConfig};
 pub use context_menu::{ContextMenuAction, ContextMenuItem, EditorContextMenu};
+pub use decorations::{
+    DecorationAttachmentStyle, DecorationTypeOptions, EditorCommentThread, EditorDecorationItem,
+};
 pub use lsp_widgets::{
     hit_test_codelens, parse_markdown_hover, render_inline_annotations,
     render_inline_annotations_themed, render_markdown_hover_popover,
@@ -26,7 +30,7 @@ pub use sticky_scroll::{
 
 use crate::completion::{AutocompleteWidget, CompletionItem, CompletionItemKind};
 use crate::cursor::{CursorState, Position, Range, RangeEdit, Selection};
-use crate::document::TextDocument;
+use crate::document::{EndOfLine, TextDocument};
 use crate::find_replace::{FindReplaceClickTarget, FindReplaceFocus, FindReplaceWidget};
 use crate::folding::FoldingModel;
 use crate::language_config::{LanguageConfiguration, LanguageConfigurationRegistry};
@@ -55,7 +59,7 @@ use rustcode_platform::render::{
 #[cfg(test)]
 use rustcode_platform::render::StrokeStyle;
 use rustcode_platform::theme::ColorTheme;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
@@ -521,6 +525,10 @@ pub struct EditorView {
     /// `(before, after)` of each smart-select expansion, for shrinking.
     expand_history: Vec<(Vec<Selection>, Vec<Selection>)>,
     last_render_bounds: Mutex<Option<(Rect, FontMetrics)>>,
+    decoration_types: BTreeMap<String, DecorationTypeOptions>,
+    decorations: BTreeMap<String, Vec<EditorDecorationItem>>,
+    comment_threads: Vec<EditorCommentThread>,
+    eol: EndOfLine,
 }
 
 impl EditorView {
@@ -603,6 +611,10 @@ impl EditorView {
             cursor_undo_snapshots: Vec::new(),
             cursor_redo_snapshots: Vec::new(),
             last_render_bounds: Mutex::new(None),
+            decoration_types: BTreeMap::new(),
+            decorations: BTreeMap::new(),
+            comment_threads: Vec::new(),
+            eol: EndOfLine::Lf,
         };
         view.refresh_merge_conflicts();
         view
@@ -1279,13 +1291,14 @@ impl EditorView {
     }
 
     pub fn set_document(&mut self, doc: Arc<RwLock<TextDocument>>) {
-        let (buf_arc, lang_id) = {
+        let (buf_arc, lang_id, doc_eol) = {
             let d = doc.read();
-            (d.buffer.clone(), d.language_id.clone())
+            (d.buffer.clone(), d.language_id.clone(), d.eol)
         };
         self.buffer = buf_arc;
         self.document = Some(doc);
         self.language_id = Some(lang_id.clone());
+        self.eol = doc_eol;
         let buf = self.buffer.read();
         self.folding_model.compute_from_buffer(&buf, Some(&lang_id));
         drop(buf);
@@ -1461,6 +1474,213 @@ impl EditorView {
 
     pub fn set_blame_annotations(&mut self, annotations: HashMap<usize, String>) {
         self.blame_annotations = annotations;
+    }
+
+    pub fn set_decoration_type(&mut self, key: impl Into<String>, options: DecorationTypeOptions) {
+        self.decoration_types.insert(key.into(), options);
+    }
+
+    pub fn remove_decoration_type(&mut self, key: &str) {
+        self.decoration_types.remove(key);
+        self.decorations.remove(key);
+    }
+
+    pub fn set_decorations(&mut self, key: impl Into<String>, items: Vec<EditorDecorationItem>) {
+        let key = key.into();
+        if items.is_empty() {
+            self.decorations.remove(&key);
+        } else {
+            self.decorations.insert(key, items);
+        }
+    }
+
+    pub fn clear_all_decorations(&mut self) {
+        self.decorations.clear();
+    }
+
+    pub fn decorations_for_type(&self, key: &str) -> &[EditorDecorationItem] {
+        self.decorations.get(key).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn active_decoration_count(&self) -> usize {
+        self.decorations.values().map(Vec::len).sum()
+    }
+
+    pub fn set_comment_threads(&mut self, threads: Vec<EditorCommentThread>) {
+        self.comment_threads = threads;
+    }
+
+    pub fn comment_threads(&self) -> &[EditorCommentThread] {
+        &self.comment_threads
+    }
+
+    /// Reveal `range` in the editor viewport.
+    ///
+    /// `reveal_type` follows VS Code `TextEditorRevealType`:
+    /// - `0`: Default (minimal scroll)
+    /// - `1`: InCenter
+    /// - `2`: InCenterIfOutsideViewport
+    /// - `3`: AtTop
+    pub fn reveal_range(&mut self, range: Range, reveal_type: u8) {
+        let cached = self.last_render_bounds.lock().clone();
+        let (viewport_lines, viewport_cols, max_wrap_cols) = match cached {
+            Some((bounds, font))
+                if bounds.is_finite_positive()
+                    && font.is_finite()
+                    && font.line_height > 0.0
+                    && font.char_width > 0.0 =>
+            {
+                let gutter_w = self.gutter_width(&font);
+                let wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
+                let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
+                let code_area_w = mm_rect.map_or(
+                    (bounds.width() - gutter_w).max(0.0),
+                    |mm| (mm.min_x() - (bounds.min_x() + gutter_w)).max(0.0),
+                );
+                let vis_lines = (bounds.height() / font.line_height).max(1.0);
+                let vis_cols = ((code_area_w - 8.0).max(0.0) / font.char_width).max(1.0);
+                (vis_lines, vis_cols, wrap_cols)
+            }
+            _ => {
+                let wrap_cols = match self.word_wrap {
+                    WordWrapMode::WordWrapColumn => Some(self.word_wrap_column.max(1)),
+                    _ => None,
+                };
+                (30.0_f32, 80.0_f32, wrap_cols)
+            }
+        };
+
+        let (target_start_row, target_end_row, target_col, max_scroll_top) = {
+            let buf = self.buffer.read();
+            let s_raw = clamp_position_to_buffer(&buf, range.start);
+            let e_raw = clamp_position_to_buffer(&buf, range.end);
+            let (s_pos, e_pos) = if s_raw <= e_raw {
+                (s_raw, e_raw)
+            } else {
+                (e_raw, s_raw)
+            };
+            let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
+            let total_rows = visual.total_rows().max(1);
+            let max_st = total_rows.saturating_sub(1) as f32;
+            let (s_row, s_col) = visual.buffer_pos_to_visual(s_pos, &buf, &self.folding_model);
+            let (e_row, _) = visual.buffer_pos_to_visual(e_pos, &buf, &self.folding_model);
+            (s_row as f32, e_row as f32, s_col as f32, max_st)
+        };
+
+        let cur_top = if self.scroll_top.is_finite() {
+            self.scroll_top.clamp(0.0, max_scroll_top)
+        } else {
+            0.0
+        };
+        let target_mid = (target_start_row + target_end_row) * 0.5;
+        let is_outside =
+            target_start_row < cur_top || target_end_row >= cur_top + viewport_lines;
+
+        let next_top = match reveal_type {
+            1 => target_mid - viewport_lines * 0.5,
+            2 => {
+                if is_outside {
+                    target_mid - viewport_lines * 0.5
+                } else {
+                    cur_top
+                }
+            }
+            3 => target_start_row,
+            _ => {
+                if target_start_row < cur_top {
+                    target_start_row
+                } else if target_end_row >= cur_top + viewport_lines {
+                    (target_end_row - viewport_lines + 1.0)
+                        .max(0.0)
+                        .min(target_start_row)
+                } else {
+                    cur_top
+                }
+            }
+        };
+        self.scroll_top = next_top.clamp(0.0, max_scroll_top);
+        self.scroll_target = None;
+
+        if matches!(self.word_wrap, WordWrapMode::On | WordWrapMode::Bounded) {
+            self.scroll_left = 0.0;
+        } else {
+            let cur_left = if self.scroll_left.is_finite() {
+                self.scroll_left.max(0.0)
+            } else {
+                0.0
+            };
+            if target_col < cur_left {
+                self.scroll_left = target_col.max(0.0);
+            } else if target_col >= cur_left + viewport_cols {
+                self.scroll_left = (target_col - viewport_cols + 4.0).max(0.0);
+            }
+        }
+    }
+
+    /// Insert a snippet at an optional explicit range (clamped to buffer bounds),
+    /// or at the current primary selection when `location` is `None`.
+    pub fn insert_snippet_at(&mut self, template: &str, location: Option<Range>) -> bool {
+        if let Some(range) = location {
+            let (start, end) = {
+                let buf = self.buffer.read();
+                let s = clamp_position_to_buffer(&buf, range.start);
+                let e = clamp_position_to_buffer(&buf, range.end);
+                if s <= e {
+                    (s, e)
+                } else {
+                    (e, s)
+                }
+            };
+            self.cursor_state.clear_secondary_cursors();
+            *self.cursor_state.primary_mut() = Selection::new(start, end);
+        }
+        self.insert_snippet(template, None)
+    }
+
+    pub fn end_of_line(&self) -> EndOfLine {
+        self.document
+            .as_ref()
+            .map_or(self.eol, |doc| doc.read().eol)
+    }
+
+    /// Update the editor's end-of-line sequence (updating and dirtying the attached
+    /// `TextDocument` when present). Returns `true` when the EOL changed.
+    pub fn set_end_of_line(&mut self, eol: EndOfLine) -> bool {
+        let changed = if let Some(doc_arc) = &self.document {
+            let mut doc = doc_arc.write();
+            if doc.eol == eol {
+                false
+            } else {
+                doc.set_eol(eol);
+                doc.mark_edited();
+                true
+            }
+        } else {
+            self.eol != eol
+        };
+        self.eol = eol;
+        changed
+    }
+
+    /// Replace primary + secondary cursor selections, clamping each endpoint to buffer bounds.
+    pub fn set_selections_ranges(&mut self, ranges: Vec<(Position, Position)>) {
+        if ranges.is_empty() {
+            return;
+        }
+        let clamped: Vec<Selection> = {
+            let buf = self.buffer.read();
+            ranges
+                .into_iter()
+                .map(|(anchor, active)| {
+                    Selection::new(
+                        clamp_position_to_buffer(&buf, anchor),
+                        clamp_position_to_buffer(&buf, active),
+                    )
+                })
+                .collect()
+        };
+        self.cursor_state.selections = clamped;
+        self.cursor_state.normalize_and_merge();
     }
 
     pub fn refresh_merge_conflicts(&mut self) {
@@ -1685,7 +1905,9 @@ impl EditorView {
 
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(content: &str) -> Self {
-        Self::new(Arc::new(RwLock::new(PieceTable::from_str(content))))
+        let mut view = Self::new(Arc::new(RwLock::new(PieceTable::from_str(content))));
+        view.eol = EndOfLine::detect(content);
+        view
     }
 
     /// Construct an `EditorView` directly around an existing shared `TextDocument`.
@@ -4430,6 +4652,47 @@ impl View for EditorView {
                 );
             }
 
+            // Comment thread gutter badge indicator on anchored lines
+            if !self.comment_threads.is_empty() {
+                let mut anchored = 0usize;
+                let mut total_comments = 0usize;
+                for thread in &self.comment_threads {
+                    if thread.line == line_idx {
+                        anchored += 1;
+                        total_comments += thread.comment_count.max(1);
+                    }
+                }
+                if anchored > 0 {
+                    let badge_size = 12.0_f32.min(font.line_height.max(8.0));
+                    let badge_x = bounds.min_x()
+                        + if self.breakpoints.contains(&line_1based) {
+                            15.0
+                        } else {
+                            4.0
+                        };
+                    let badge_y = line_y + (font.line_height - badge_size) * 0.5;
+                    scene.push_finite_quad(
+                        Quad::new(Rect::from_xywh(badge_x, badge_y, badge_size, badge_size))
+                            .with_background(theme.editor_info_foreground)
+                            .with_corner_radius(3.0),
+                    );
+                    let badge_label = total_comments.to_string();
+                    let label_size = (font.font_size * 0.72).max(8.0);
+                    let lw = font.text_width_sized(&badge_label, label_size);
+                    let lx = badge_x + ((badge_size - lw) * 0.5).max(1.0);
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            badge_label,
+                            Point::new(lx, badge_y),
+                            Rect::from_xywh(lx, badge_y, lw.max(4.0), badge_size),
+                            Rgba::white(),
+                            label_size,
+                        )
+                        .with_font_metrics(font),
+                    );
+                }
+            }
+
             // Gutter line number (positioned left of the 16px fold indicator column)
             let line_num_str = line_1based.to_string();
             let num_w = font.text_width(&line_num_str);
@@ -4694,6 +4957,147 @@ impl View for EditorView {
                 }
             }
 
+            // 5b3. Extension / Editor Decoration backgrounds, borders, and text-style overrides
+            let mut line_decorations: Vec<(&EditorDecorationItem, DecorationTypeOptions)> =
+                Vec::new();
+            let mut dec_text_overrides: Vec<(usize, usize, Option<Rgba>, bool, bool)> = Vec::new();
+            if !self.decorations.is_empty() {
+                for (dec_key, items) in &self.decorations {
+                    let base_opts = self
+                        .decoration_types
+                        .get(dec_key)
+                        .cloned()
+                        .unwrap_or_default();
+                    for item in items {
+                        if line_idx < item.range.start.line || line_idx > item.range.end.line {
+                            continue;
+                        }
+                        let eff = match &item.render_options_override {
+                            Some(ovr) => base_opts.merge_override(ovr),
+                            None => base_opts.clone(),
+                        };
+
+                        if eff.background_color.is_some() || eff.border_color.is_some() {
+                            let maybe_span = if eff.is_whole_line {
+                                Some((bounds.min_x() + gutter_w, code_area_w))
+                            } else {
+                                let line_start_col = if line_idx == item.range.start.line {
+                                    item.range.start.column
+                                } else {
+                                    0
+                                };
+                                let line_end_col = if line_idx == item.range.end.line {
+                                    item.range.end.column
+                                } else {
+                                    line_utf16_len
+                                };
+                                let seg_d_start =
+                                    line_start_col.clamp(seg.utf16_start, seg.utf16_end);
+                                let seg_d_end = line_end_col.clamp(seg.utf16_start, seg.utf16_end);
+                                if seg_d_end > seg_d_start
+                                    || (seg_d_start == seg_d_end
+                                        && item.range.start == item.range.end
+                                        && line_idx == item.range.start.line
+                                        && seg_d_start >= seg.utf16_start
+                                        && (seg.is_last_segment || seg_d_start < seg.utf16_end))
+                                {
+                                    let start_x = font.line_utf16_col_x(
+                                        seg_text,
+                                        seg_d_start - seg.utf16_start,
+                                        self.tab_size,
+                                    );
+                                    let end_x = font.line_utf16_col_x(
+                                        seg_text,
+                                        seg_d_end - seg.utf16_start,
+                                        self.tab_size,
+                                    );
+                                    let w = if seg_d_end > seg_d_start {
+                                        (end_x - start_x).max(4.0)
+                                    } else {
+                                        font.char_width.max(4.0)
+                                    };
+                                    Some((seg_origin_x + start_x, w))
+                                } else {
+                                    None
+                                }
+                            };
+
+                            if let Some((dx, dw)) = maybe_span {
+                                if dx.is_finite()
+                                    && dw.is_finite()
+                                    && dw > 0.0
+                                    && dx + dw >= code_clip_rect.min_x()
+                                    && dx <= code_clip_rect.max_x()
+                                {
+                                    let mut quad = Quad::new(Rect::from_xywh(
+                                        dx,
+                                        line_y,
+                                        dw,
+                                        font.line_height,
+                                    ));
+                                    if let Some(bg) = eff.background_color {
+                                        quad = quad.with_background(decorations::apply_opacity(
+                                            bg,
+                                            eff.opacity,
+                                        ));
+                                    }
+                                    if let Some(bc) = eff.border_color {
+                                        quad = quad.with_border(
+                                            decorations::apply_opacity(bc, eff.opacity),
+                                            eff.border_width.max(1.0),
+                                        );
+                                    }
+                                    scene.push_finite_quad(quad);
+                                }
+                            }
+                        }
+
+                        if eff.color.is_some() || eff.text_decoration.is_some() {
+                            let (b_start, b_end) = if eff.is_whole_line {
+                                (seg.byte_start, seg.byte_end)
+                            } else {
+                                let line_start_col = if line_idx == item.range.start.line {
+                                    item.range.start.column
+                                } else {
+                                    0
+                                };
+                                let line_end_col = if line_idx == item.range.end.line {
+                                    item.range.end.column
+                                } else {
+                                    line_utf16_len
+                                };
+                                (
+                                    utf16_col_to_byte_offset(&line_content, line_start_col)
+                                        .clamp(seg.byte_start, seg.byte_end),
+                                    utf16_col_to_byte_offset(&line_content, line_end_col)
+                                        .clamp(seg.byte_start, seg.byte_end),
+                                )
+                            };
+                            if b_end > b_start {
+                                let td_lower = eff
+                                    .text_decoration
+                                    .as_deref()
+                                    .map(str::to_ascii_lowercase);
+                                let dec_u = td_lower
+                                    .as_deref()
+                                    .is_some_and(|t| t.contains("underline"));
+                                let dec_s = td_lower
+                                    .as_deref()
+                                    .is_some_and(|t| t.contains("line-through"));
+                                let dec_col = eff
+                                    .color
+                                    .map(|c| decorations::apply_opacity(c, eff.opacity));
+                                dec_text_overrides.push((b_start, b_end, dec_col, dec_u, dec_s));
+                            }
+                        }
+
+                        if eff.before.is_some() || eff.after.is_some() {
+                            line_decorations.push((item, eff));
+                        }
+                    }
+                }
+            }
+
             let active_preedit = self.ime_composition.as_ref().filter(|c| {
                 self.is_focused && !self.find_replace.is_visible && !c.text.is_empty()
             });
@@ -4739,65 +5143,151 @@ impl View for EditorView {
                                 self.tab_size,
                             )
                     };
-                    let emit_subrange =
-                        |scene: &mut Scene, s0: usize, s1: usize, extra_shift: f32| {
-                            if let Some(bg_color) = background {
-                                let x0 = base_x(s0) + extra_shift;
-                                let x1 = base_x(s1) + extra_shift;
-                                if x0.is_finite() && x1.is_finite() && x1 > x0 {
-                                    let clamped_x0 =
-                                        x0.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
-                                    let clamped_x1 =
-                                        x1.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
-                                    if clamped_x1 > clamped_x0 {
-                                        scene.push_finite_quad(
-                                            Quad::new(Rect::from_xywh(
-                                                clamped_x0,
-                                                line_y,
-                                                clamped_x1 - clamped_x0,
-                                                font.line_height,
-                                            ))
-                                            .with_background(bg_color),
-                                        );
-                                    }
+                    let emit_subrange = |scene: &mut Scene,
+                                         s0: usize,
+                                         s1: usize,
+                                         extra_shift: f32,
+                                         eff_color: Rgba,
+                                         eff_underline: bool,
+                                         eff_strikethrough: bool| {
+                        if let Some(bg_color) = background {
+                            let x0 = base_x(s0) + extra_shift;
+                            let x1 = base_x(s1) + extra_shift;
+                            if x0.is_finite() && x1.is_finite() && x1 > x0 {
+                                let clamped_x0 =
+                                    x0.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                                let clamped_x1 =
+                                    x1.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                                if clamped_x1 > clamped_x0 {
+                                    scene.push_finite_quad(
+                                        Quad::new(Rect::from_xywh(
+                                            clamped_x0,
+                                            line_y,
+                                            clamped_x1 - clamped_x0,
+                                            font.line_height,
+                                        ))
+                                        .with_background(bg_color),
+                                    );
                                 }
                             }
-                            let mut pos = s0;
-                            while pos < s1 {
-                                let slice = &line_content[pos..s1];
-                                if slice.starts_with('\t') {
-                                    pos += 1;
-                                    continue;
-                                }
-                                let end = slice.find('\t').map_or(s1, |rel| pos + rel);
-                                push_clipped_code_glyph_run(
-                                    scene,
-                                    &line_content[pos..end],
-                                    base_x(pos) + extra_shift,
-                                    line_y,
-                                    color,
-                                    font,
-                                    bold,
-                                    italic,
-                                    underline,
-                                    strikethrough,
-                                    code_clip_rect,
-                                    self.tab_size,
-                                );
-                                pos = end;
-                            }
-                        };
-                    if let Some((_, cb)) = caret_byte_for_ime {
-                        if b1 <= cb {
-                            emit_subrange(scene, b0, b1, 0.0);
-                        } else if b0 >= cb {
-                            emit_subrange(scene, b0, b1, ime_preedit_w);
-                        } else {
-                            emit_subrange(scene, b0, cb, 0.0);
-                            emit_subrange(scene, cb, b1, ime_preedit_w);
                         }
+                        let mut pos = s0;
+                        while pos < s1 {
+                            let slice = &line_content[pos..s1];
+                            if slice.starts_with('\t') {
+                                pos += 1;
+                                continue;
+                            }
+                            let end = slice.find('\t').map_or(s1, |rel| pos + rel);
+                            push_clipped_code_glyph_run(
+                                scene,
+                                &line_content[pos..end],
+                                base_x(pos) + extra_shift,
+                                line_y,
+                                eff_color,
+                                font,
+                                bold,
+                                italic,
+                                eff_underline,
+                                eff_strikethrough,
+                                code_clip_rect,
+                                self.tab_size,
+                            );
+                            pos = end;
+                        }
+                    };
+                    let emit_with_ime = |scene: &mut Scene,
+                                         r0: usize,
+                                         r1: usize,
+                                         eff_color: Rgba,
+                                         eff_underline: bool,
+                                         eff_strikethrough: bool| {
+                        if let Some((_, cb)) = caret_byte_for_ime {
+                            if r1 <= cb {
+                                emit_subrange(
+                                    scene,
+                                    r0,
+                                    r1,
+                                    0.0,
+                                    eff_color,
+                                    eff_underline,
+                                    eff_strikethrough,
+                                );
+                            } else if r0 >= cb {
+                                emit_subrange(
+                                    scene,
+                                    r0,
+                                    r1,
+                                    ime_preedit_w,
+                                    eff_color,
+                                    eff_underline,
+                                    eff_strikethrough,
+                                );
+                            } else {
+                                emit_subrange(
+                                    scene,
+                                    r0,
+                                    cb,
+                                    0.0,
+                                    eff_color,
+                                    eff_underline,
+                                    eff_strikethrough,
+                                );
+                                emit_subrange(
+                                    scene,
+                                    cb,
+                                    r1,
+                                    ime_preedit_w,
+                                    eff_color,
+                                    eff_underline,
+                                    eff_strikethrough,
+                                );
+                            }
+                        } else {
+                            emit_subrange(
+                                scene,
+                                r0,
+                                r1,
+                                0.0,
+                                eff_color,
+                                eff_underline,
+                                eff_strikethrough,
+                            );
+                        }
+                    };
+                    if dec_text_overrides.is_empty() {
+                        emit_with_ime(scene, b0, b1, color, underline, strikethrough);
                     } else {
-                        emit_subrange(scene, b0, b1, 0.0);
+                        let mut splits = vec![b0, b1];
+                        for &(ov_s, ov_e, _, _, _) in &dec_text_overrides {
+                            if ov_s > b0 && ov_s < b1 && line_content.is_char_boundary(ov_s) {
+                                splits.push(ov_s);
+                            }
+                            if ov_e > b0 && ov_e < b1 && line_content.is_char_boundary(ov_e) {
+                                splits.push(ov_e);
+                            }
+                        }
+                        splits.sort_unstable();
+                        splits.dedup();
+                        for pair in splits.windows(2) {
+                            let (p0, p1) = (pair[0], pair[1]);
+                            if p1 <= p0 {
+                                continue;
+                            }
+                            let mut eff_color = color;
+                            let mut eff_u = underline;
+                            let mut eff_s = strikethrough;
+                            for &(ov_s, ov_e, ov_col, ov_u, ov_st) in &dec_text_overrides {
+                                if ov_s <= p0 && p1 <= ov_e {
+                                    if let Some(c) = ov_col {
+                                        eff_color = c;
+                                    }
+                                    eff_u |= ov_u;
+                                    eff_s |= ov_st;
+                                }
+                            }
+                            emit_with_ime(scene, p0, p1, eff_color, eff_u, eff_s);
+                        }
                     }
                 };
 
@@ -5091,6 +5581,173 @@ impl View for EditorView {
                 }
             }
 
+            // 5d3. Decoration `before` / `after` inline virtual text attachments (e.g. Error Lens)
+            if !line_decorations.is_empty() {
+                let mut after_eol_x = seg_origin_x
+                    + font.line_full_width(seg_text, self.tab_size)
+                    + font.char_width * 2.0;
+                for (item, eff) in &line_decorations {
+                    if let Some(before) = &eff.before {
+                        let on_start_seg = line_idx == item.range.start.line
+                            && ((eff.is_whole_line && seg.is_first_segment)
+                                || (item.range.start.column >= seg.utf16_start
+                                    && (seg.is_last_segment
+                                        || item.range.start.column < seg.utf16_end)));
+                        if on_start_seg {
+                            if let Some(text) =
+                                before.content_text.as_deref().filter(|s| !s.is_empty())
+                            {
+                                let anchor_col = if eff.is_whole_line {
+                                    seg.utf16_start
+                                } else {
+                                    item.range
+                                        .start
+                                        .column
+                                        .clamp(seg.utf16_start, seg.utf16_end)
+                                };
+                                let margin_px = before.margin.as_deref().map_or(0.0, |m| {
+                                    decorations::parse_css_margin_left_px(m, font.font_size)
+                                });
+                                let bx = seg_origin_x
+                                    + font.line_utf16_col_x(
+                                        seg_text,
+                                        anchor_col - seg.utf16_start,
+                                        self.tab_size,
+                                    )
+                                    + margin_px;
+                                let tw = font.text_width(text).max(font.char_width);
+                                if bx.is_finite()
+                                    && tw.is_finite()
+                                    && bx < code_clip_rect.max_x()
+                                    && bx + tw > code_clip_rect.min_x()
+                                {
+                                    if let Some(bg) = before.background_color {
+                                        scene.push_finite_quad(
+                                            Quad::new(Rect::from_xywh(
+                                                bx - 2.0,
+                                                line_y,
+                                                tw + 4.0,
+                                                font.line_height,
+                                            ))
+                                            .with_background(decorations::apply_opacity(
+                                                bg,
+                                                eff.opacity,
+                                            ))
+                                            .with_corner_radius(2.0),
+                                        );
+                                    }
+                                    let fg = before
+                                        .color
+                                        .map(|c| decorations::apply_opacity(c, eff.opacity))
+                                        .unwrap_or(theme.editor_foreground);
+                                    let bold = before
+                                        .font_weight
+                                        .as_deref()
+                                        .is_some_and(decorations::is_bold_font_weight);
+                                    let italic = before
+                                        .font_style
+                                        .as_deref()
+                                        .is_some_and(|s| s.to_ascii_lowercase().contains("italic"));
+                                    scene.push_finite_text(
+                                        GlyphRun::new(
+                                            text.to_string(),
+                                            Point::new(bx, line_y),
+                                            Rect::from_xywh(bx, line_y, tw, font.line_height),
+                                            fg,
+                                            font.font_size,
+                                        )
+                                        .with_style(bold, italic, false)
+                                        .with_font_metrics(font),
+                                    );
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some(after) = &eff.after {
+                        let on_end_seg = line_idx == item.range.end.line
+                            && ((eff.is_whole_line && seg.is_last_segment)
+                                || (item.range.end.column >= seg.utf16_start
+                                    && (seg.is_last_segment
+                                        || item.range.end.column < seg.utf16_end)));
+                        if on_end_seg {
+                            if let Some(text) =
+                                after.content_text.as_deref().filter(|s| !s.is_empty())
+                            {
+                                let margin_px = after.margin.as_deref().map_or(0.0, |m| {
+                                    decorations::parse_css_margin_left_px(m, font.font_size)
+                                });
+                                let tw = font.text_width(text).max(font.char_width);
+                                let ax = if eff.is_whole_line
+                                    || item.range.end.column >= line_utf16_len
+                                {
+                                    let x = after_eol_x + margin_px;
+                                    after_eol_x = x + tw + font.char_width;
+                                    x
+                                } else {
+                                    let end_col = item
+                                        .range
+                                        .end
+                                        .column
+                                        .clamp(seg.utf16_start, seg.utf16_end);
+                                    seg_origin_x
+                                        + font.line_utf16_col_x(
+                                            seg_text,
+                                            end_col - seg.utf16_start,
+                                            self.tab_size,
+                                        )
+                                        + margin_px
+                                };
+                                if ax.is_finite()
+                                    && tw.is_finite()
+                                    && ax < code_clip_rect.max_x()
+                                    && ax + tw > code_clip_rect.min_x()
+                                {
+                                    if let Some(bg) = after.background_color {
+                                        scene.push_finite_quad(
+                                            Quad::new(Rect::from_xywh(
+                                                ax - 2.0,
+                                                line_y,
+                                                tw + 4.0,
+                                                font.line_height,
+                                            ))
+                                            .with_background(decorations::apply_opacity(
+                                                bg,
+                                                eff.opacity,
+                                            ))
+                                            .with_corner_radius(2.0),
+                                        );
+                                    }
+                                    let fg = after
+                                        .color
+                                        .map(|c| decorations::apply_opacity(c, eff.opacity))
+                                        .unwrap_or(theme.editor_foreground);
+                                    let bold = after
+                                        .font_weight
+                                        .as_deref()
+                                        .is_some_and(decorations::is_bold_font_weight);
+                                    let italic = after
+                                        .font_style
+                                        .as_deref()
+                                        .is_some_and(|s| s.to_ascii_lowercase().contains("italic"));
+                                    scene.push_finite_text(
+                                        GlyphRun::new(
+                                            text.to_string(),
+                                            Point::new(ax, line_y),
+                                            Rect::from_xywh(ax, line_y, tw, font.line_height),
+                                            fg,
+                                            font.font_size,
+                                        )
+                                        .with_style(bold, italic, false)
+                                        .with_font_metrics(font),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5e. Cursors on this visual segment
             if self.is_focused && self.cursor_blink_visible {
                 for sel in &self.cursor_state.selections {
@@ -5124,6 +5781,160 @@ impl View for EditorView {
                                 Quad::new(cursor_rect).with_background(theme.editor_cursor),
                             );
                         }
+                    }
+                }
+            }
+        }
+
+        // 5e2. Inline comment thread callout boxes for non-collapsed threads on visible lines
+        if !self.comment_threads.is_empty() && code_area_w > 32.0 {
+            for seg in &segments {
+                if !seg.is_last_segment {
+                    continue;
+                }
+                let line_idx = seg.buffer_line;
+                let line_y =
+                    bounds.min_y() + (seg.visual_row as f32 - scroll_top) * font.line_height;
+                if !line_y.is_finite() {
+                    continue;
+                }
+                let mut next_box_y = line_y + font.line_height + 2.0;
+                for thread in self
+                    .comment_threads
+                    .iter()
+                    .filter(|t| !t.collapsed && t.line == line_idx)
+                {
+                    let body_lines: Vec<&str> = thread.body.lines().take(4).collect();
+                    let body_row_count = body_lines.len().max(1);
+                    let header_h = font.line_height + 4.0;
+                    let body_h = (body_row_count as f32) * font.line_height + 6.0;
+                    let box_h = header_h + body_h + 6.0;
+                    let box_w = (code_area_w - 24.0)
+                        .min(560.0)
+                        .max(160.0_f32.min(code_area_w - 8.0).max(24.0));
+                    let box_x = code_clip_rect.min_x() + 12.0;
+                    let box_y = if next_box_y + box_h > bounds.max_y() - 4.0
+                        && line_y - box_h - 2.0 >= bounds.min_y()
+                    {
+                        line_y - box_h - 2.0
+                    } else {
+                        next_box_y.min((bounds.max_y() - box_h - 2.0).max(bounds.min_y()))
+                    };
+                    next_box_y = box_y + box_h + 4.0;
+
+                    let card_rect = Rect::from_xywh(box_x, box_y, box_w, box_h);
+                    if !card_rect.is_finite_positive() {
+                        continue;
+                    }
+                    scene.push_finite_quad(
+                        Quad::new(card_rect)
+                            .with_background(theme.command_palette_bg)
+                            .with_border(theme.panel_border, 1.0)
+                            .with_corner_radius(4.0),
+                    );
+                    scene.push_finite_quad(
+                        Quad::new(Rect::from_xywh(box_x, box_y, 3.0, box_h))
+                            .with_background(theme.editor_info_foreground)
+                            .with_corner_radius(2.0),
+                    );
+
+                    let header_y = box_y + 4.0;
+                    let header_size = (font.font_size * 0.9).max(9.0);
+                    let mut hx = box_x + 10.0;
+                    let author_text = if thread.author.is_empty() {
+                        "Comment"
+                    } else {
+                        thread.author.as_str()
+                    };
+                    let author_w =
+                        measure_label_width_styled(author_text, font, header_size, true, false);
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        author_text,
+                        Point::new(hx, header_y),
+                        Rect::from_xywh(hx, header_y, author_w, font.line_height),
+                        font,
+                        header_size,
+                        theme.editor_foreground,
+                        true,
+                        false,
+                        false,
+                    );
+                    hx += author_w + 8.0;
+
+                    if let Some(label) = thread.label.as_deref().filter(|s| !s.is_empty()) {
+                        let lbl_size = (font.font_size * 0.82).max(8.0);
+                        let lbl_w = measure_label_width(label, font, lbl_size);
+                        let pill_rect = Rect::from_xywh(
+                            hx,
+                            header_y + 1.0,
+                            lbl_w + 10.0,
+                            (font.line_height - 2.0).max(12.0),
+                        );
+                        if pill_rect.max_x() < box_x + box_w - 6.0 {
+                            scene.push_finite_quad(
+                                Quad::new(pill_rect)
+                                    .with_background(
+                                        theme.editor_info_foreground.with_alpha(0.2),
+                                    )
+                                    .with_corner_radius(3.0),
+                            );
+                            let _ = push_label_glyph_runs(
+                                scene,
+                                label,
+                                Point::new(hx + 5.0, header_y + 1.0),
+                                Rect::from_xywh(hx + 5.0, header_y + 1.0, lbl_w, font.line_height),
+                                font,
+                                lbl_size,
+                                theme.editor_info_foreground,
+                                false,
+                                false,
+                                false,
+                            );
+                            hx += lbl_w + 16.0;
+                        }
+                    }
+
+                    if thread.comment_count > 1 {
+                        let count_str = format!("({} comments)", thread.comment_count);
+                        let count_size = (font.font_size * 0.82).max(8.0);
+                        let cw = measure_label_width(&count_str, font, count_size);
+                        if hx + cw < box_x + box_w - 6.0 {
+                            let _ = push_label_glyph_runs(
+                                scene,
+                                &count_str,
+                                Point::new(hx, header_y + 1.0),
+                                Rect::from_xywh(hx, header_y + 1.0, cw, font.line_height),
+                                font,
+                                count_size,
+                                theme.editor_line_number,
+                                false,
+                                false,
+                                false,
+                            );
+                        }
+                    }
+
+                    let body_size = (font.font_size * 0.94).max(9.0);
+                    let body_max_w = (box_w - 18.0).max(16.0);
+                    for (idx, body_line) in body_lines.iter().enumerate() {
+                        if body_line.is_empty() {
+                            continue;
+                        }
+                        let by = box_y + header_h + 2.0 + (idx as f32) * font.line_height;
+                        let bw = measure_label_width(body_line, font, body_size).min(body_max_w);
+                        let _ = push_label_glyph_runs(
+                            scene,
+                            body_line,
+                            Point::new(box_x + 10.0, by),
+                            Rect::from_xywh(box_x + 10.0, by, bw.max(4.0), font.line_height),
+                            font,
+                            body_size,
+                            theme.editor_foreground,
+                            false,
+                            false,
+                            false,
+                        );
                     }
                 }
             }
@@ -5253,6 +6064,48 @@ impl View for EditorView {
                         ))
                         .with_background(tick_color),
                     );
+                }
+            }
+            // Overview ruler markers from active editor decorations
+            if !self.decorations.is_empty() {
+                let denom = line_count.max(1) as f32;
+                let inner_x = vtrack.min_x() + 1.0;
+                let inner_w = (vtrack.width() - 2.0).max(2.0);
+                let lane_w = (inner_w / 3.0).max(2.0);
+                for (dec_key, items) in &self.decorations {
+                    let base_opts = self.decoration_types.get(dec_key);
+                    for item in items {
+                        let ruler_color = item
+                            .render_options_override
+                            .as_ref()
+                            .and_then(|o| o.overview_ruler_color)
+                            .or_else(|| base_opts.and_then(|b| b.overview_ruler_color));
+                        let Some(color) = ruler_color else {
+                            continue;
+                        };
+                        let lane = item
+                            .render_options_override
+                            .as_ref()
+                            .and_then(|o| o.overview_ruler_lane)
+                            .or_else(|| base_opts.and_then(|b| b.overview_ruler_lane));
+                        let opacity = item
+                            .render_options_override
+                            .as_ref()
+                            .and_then(|o| o.opacity)
+                            .or_else(|| base_opts.and_then(|b| b.opacity));
+                        let (tick_x, tick_w) = match lane {
+                            Some(1) => (inner_x, lane_w),
+                            Some(2) => (inner_x + lane_w, lane_w),
+                            Some(4) => (inner_x + lane_w * 2.0, (inner_w - lane_w * 2.0).max(2.0)),
+                            _ => (inner_x, inner_w),
+                        };
+                        let frac = (item.range.start.line as f32 / denom).clamp(0.0, 1.0);
+                        let tick_y = vtrack.min_y() + frac * (vtrack.height() - 3.0).max(0.0);
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(tick_x, tick_y, tick_w, 3.0))
+                                .with_background(decorations::apply_opacity(color, opacity)),
+                        );
+                    }
                 }
             }
         }
@@ -11340,6 +12193,283 @@ mod tests {
         let mut scene_on = Scene::new();
         view.render(bounds, &theme, &font, &mut scene_on);
         assert!(scene_on.nodes().len() > scene_off.nodes().len());
+    }
+
+    #[test]
+    fn test_editor_decorations_live_rendering_and_lifecycle() {
+        let mut view = EditorView::from_str("let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n");
+        let bg_color = Rgba::new(0.9, 0.1, 0.1, 0.25);
+        let fg_color = Rgba::new(0.1, 0.85, 0.2, 1.0);
+        let border_color = Rgba::new(0.95, 0.55, 0.05, 1.0);
+        let before_bg = Rgba::new(0.2, 0.3, 0.9, 0.4);
+        let after_color = Rgba::new(1.0, 0.35, 0.35, 1.0);
+        let ruler_color = Rgba::new(0.8, 0.2, 0.9, 1.0);
+
+        view.set_decoration_type(
+            "error-lens",
+            DecorationTypeOptions {
+                background_color: Some(bg_color),
+                color: Some(fg_color),
+                border_color: Some(border_color),
+                border_width: 2.0,
+                is_whole_line: true,
+                overview_ruler_color: Some(ruler_color),
+                overview_ruler_lane: Some(7),
+                before: Some(DecorationAttachmentStyle {
+                    content_text: Some("[!]".to_string()),
+                    color: Some(Rgba::white()),
+                    background_color: Some(before_bg),
+                    ..Default::default()
+                }),
+                after: Some(DecorationAttachmentStyle {
+                    content_text: None,
+                    color: Some(after_color),
+                    background_color: None,
+                    margin: Some("0 0 0 1em".to_string()),
+                    font_style: Some("italic".to_string()),
+                    font_weight: None,
+                }),
+                opacity: None,
+                text_decoration: Some("underline".to_string()),
+            },
+        );
+
+        view.set_decorations(
+            "error-lens",
+            vec![EditorDecorationItem {
+                range: Range::new(Position::new(1, 4), Position::new(1, 8)),
+                hover_message: Some("unused variable".to_string()),
+                render_options_override: Some(DecorationTypeOptions {
+                    after: Some(DecorationAttachmentStyle {
+                        content_text: Some("unused variable: beta".to_string()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+            }],
+        );
+        assert_eq!(view.active_decoration_count(), 1);
+        assert_eq!(view.decorations_for_type("error-lens").len(), 1);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // 1. Background + border quad emitted
+        assert!(
+            scene.quads().iter().any(|q| {
+                q.background == Some(bg_color)
+                    && q.border_color == Some(border_color)
+                    && (q.border_width.top - 2.0).abs() < 1e-4
+            }),
+            "expected whole-line decoration background+border quad"
+        );
+        // 2. Foreground color override + underline applied on decorated line
+        assert!(
+            scene.glyph_runs().iter().any(|r| {
+                r.text.contains("let beta = 2;") && r.color == fg_color && r.underline
+            }),
+            "expected foreground color override and underline on decorated line"
+        );
+        // 3. Inline `before` virtual text and background pill emitted
+        assert!(
+            scene.quads().iter().any(|q| q.background == Some(before_bg)),
+            "expected before-attachment background quad"
+        );
+        assert!(
+            scene.glyph_runs().iter().any(|r| r.text == "[!]"),
+            "expected before-attachment GlyphRun"
+        );
+        // 4. Inline `after` virtual text (Error Lens style) inherits base color + italic
+        assert!(
+            scene.glyph_runs().iter().any(|r| {
+                r.text == "unused variable: beta" && r.color == after_color && r.italic
+            }),
+            "expected after-attachment GlyphRun with inherited color and italic style"
+        );
+        // 5. Overview ruler marker emitted on vertical scrollbar track
+        let vtrack = view.vertical_scrollbar_rect(bounds, view.gutter_width(&font)).unwrap();
+        assert!(
+            scene.quads().iter().any(|q| {
+                q.background == Some(ruler_color)
+                    && q.bounds.min_x() >= vtrack.min_x()
+                    && q.bounds.max_x() <= vtrack.max_x()
+            }),
+            "expected overview ruler tick quad inside vertical scrollbar track"
+        );
+
+        // Empty vec removes active decorations for key
+        view.set_decorations("error-lens", Vec::new());
+        assert_eq!(view.active_decoration_count(), 0);
+        assert!(view.decorations_for_type("error-lens").is_empty());
+
+        // Re-adding still uses stored decoration type; remove_decoration_type removes both
+        view.set_decorations(
+            "error-lens",
+            vec![EditorDecorationItem {
+                range: Range::new(Position::new(0, 0), Position::new(0, 3)),
+                hover_message: None,
+                render_options_override: None,
+            }],
+        );
+        assert_eq!(view.active_decoration_count(), 1);
+        view.remove_decoration_type("error-lens");
+        assert_eq!(view.active_decoration_count(), 0);
+
+        view.set_decorations(
+            "temp",
+            vec![EditorDecorationItem {
+                range: Range::new(Position::new(0, 0), Position::new(0, 1)),
+                hover_message: None,
+                render_options_override: None,
+            }],
+        );
+        assert_eq!(view.active_decoration_count(), 1);
+        view.clear_all_decorations();
+        assert_eq!(view.active_decoration_count(), 0);
+    }
+
+    #[test]
+    fn test_editor_comment_threads_rendering() {
+        let mut view = EditorView::from_str("fn main() {\n    println!(\"hi\");\n}\n");
+        view.set_comment_threads(vec![
+            EditorCommentThread {
+                id: "t1".to_string(),
+                controller_id: "pr-review".to_string(),
+                line: 1,
+                label: Some("Needs changes".to_string()),
+                author: "alice".to_string(),
+                body: "Consider using tracing::info! instead.".to_string(),
+                comment_count: 2,
+                collapsed: false,
+            },
+            EditorCommentThread {
+                id: "t2".to_string(),
+                controller_id: "pr-review".to_string(),
+                line: 0,
+                label: Some("Hidden label".to_string()),
+                author: "bob".to_string(),
+                body: "Collapsed body should not render.".to_string(),
+                comment_count: 3,
+                collapsed: true,
+            },
+        ]);
+        assert_eq!(view.comment_threads().len(), 2);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 320.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // Gutter badges rendered for both anchored lines (line 0 count=3, line 1 count=2)
+        let gutter_w = view.gutter_width(&font);
+        let gutter_badges: Vec<&GlyphRun> = scene
+            .glyph_runs()
+            .into_iter()
+            .filter(|r| r.origin.x < bounds.min_x() + gutter_w && r.color == Rgba::white())
+            .collect();
+        assert!(
+            gutter_badges.iter().any(|r| r.text == "2"),
+            "expected gutter badge for thread t1"
+        );
+        assert!(
+            gutter_badges.iter().any(|r| r.text == "3"),
+            "expected gutter badge for collapsed thread t2"
+        );
+
+        // Expanded thread renders author, label, and body in callout box
+        assert!(scene.glyph_runs().iter().any(|r| r.text.contains("alice")));
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.contains("Needs changes")));
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.contains("Consider using tracing::info! instead.")));
+
+        // Collapsed thread must NOT render its callout body or author
+        assert!(!scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.contains("Collapsed body should not render.")));
+        assert!(!scene.glyph_runs().iter().any(|r| r.text.contains("bob")));
+    }
+
+    #[test]
+    fn test_reveal_range_insert_snippet_at_eol_and_selections() {
+        // 1. reveal_range modes (0=Default, 1=InCenter, 2=InCenterIfOutsideViewport, 3=AtTop)
+        let many_lines: String = (0..100)
+            .map(|i| format!("line_{i:03}_content_{}", "x".repeat(120)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut view = EditorView::from_str(&many_lines);
+        // Without prior render, uses 30-line default viewport
+        view.reveal_range(Range::new(Position::new(50, 0), Position::new(50, 5)), 0);
+        assert!((view.scroll_top - 21.0).abs() < 1e-3, "got {}", view.scroll_top);
+
+        // InCenter (1)
+        view.reveal_range(Range::new(Position::new(50, 0), Position::new(50, 5)), 1);
+        assert!((view.scroll_top - 35.0).abs() < 1e-3, "got {}", view.scroll_top);
+
+        // InCenterIfOutsideViewport (2): line 42 is already inside [35, 65) -> unchanged
+        view.reveal_range(Range::new(Position::new(42, 0), Position::new(42, 5)), 2);
+        assert!((view.scroll_top - 35.0).abs() < 1e-3, "got {}", view.scroll_top);
+
+        // InCenterIfOutsideViewport (2): line 80 is outside -> centers around 80 (80 - 15 = 65)
+        view.reveal_range(Range::new(Position::new(80, 0), Position::new(80, 5)), 2);
+        assert!((view.scroll_top - 65.0).abs() < 1e-3, "got {}", view.scroll_top);
+
+        // AtTop (3) + horizontal scroll for far column
+        view.reveal_range(Range::new(Position::new(12, 110), Position::new(12, 115)), 3);
+        assert!((view.scroll_top - 12.0).abs() < 1e-3, "got {}", view.scroll_top);
+        assert!(view.scroll_left > 0.0, "expected horizontal scroll_left > 0");
+
+        // 2. insert_snippet_at with explicit range replacement and clamping
+        let mut snip_view = EditorView::from_str("hello world\nsecond line");
+        assert!(snip_view.insert_snippet_at(
+            "fn ${1:name}() {}",
+            Some(Range::new(Position::new(0, 6), Position::new(0, 11))),
+        ));
+        assert_eq!(snip_view.text(), "hello fn name() {}\nsecond line");
+        // Active tabstop selects "name"
+        assert_eq!(snip_view.cursor_state.primary().start(), Position::new(0, 9));
+        assert_eq!(snip_view.cursor_state.primary().end(), Position::new(0, 13));
+
+        // 3. set_end_of_line with and without attached TextDocument
+        let mut standalone = EditorView::from_str("a\nb\n");
+        assert_eq!(standalone.end_of_line(), EndOfLine::Lf);
+        assert!(!standalone.set_end_of_line(EndOfLine::Lf));
+        assert!(standalone.set_end_of_line(EndOfLine::Crlf));
+        assert_eq!(standalone.end_of_line(), EndOfLine::Crlf);
+        assert!(!standalone.set_end_of_line(EndOfLine::Crlf));
+
+        let doc = Arc::new(RwLock::new(TextDocument::new("a\nb\n", None, Some("plaintext"))));
+        let mut doc_view = EditorView::from_document(Arc::clone(&doc));
+        assert!(!doc.read().is_dirty);
+        assert!(doc_view.set_end_of_line(EndOfLine::Crlf));
+        assert_eq!(doc.read().eol, EndOfLine::Crlf);
+        assert!(doc.read().is_dirty);
+        assert!(!doc_view.set_end_of_line(EndOfLine::Crlf));
+
+        // 4. set_selections_ranges clamps out-of-bounds endpoints & keeps secondary cursors
+        let mut sel_view = EditorView::from_str("abc\ndefgh");
+        sel_view.set_selections_ranges(vec![
+            (Position::new(0, 1), Position::new(0, 99)),
+            (Position::new(99, 50), Position::new(1, 2)),
+        ]);
+        assert_eq!(sel_view.cursor_state.selections.len(), 2);
+        assert_eq!(
+            sel_view.cursor_state.selections[0],
+            Selection::new(Position::new(0, 1), Position::new(0, 3))
+        );
+        assert_eq!(
+            sel_view.cursor_state.selections[1],
+            Selection::new(Position::new(1, 5), Position::new(1, 2))
+        );
     }
 }
 

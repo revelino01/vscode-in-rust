@@ -475,6 +475,15 @@ impl WorkbenchWindow {
             "workbench.action.showWelcomePage" => {
                 let recent = self.storage_backend.recent_workspaces().unwrap_or_default();
                 self.view.editor_area.open_welcome(recent);
+                let resolved_theme = self.theme.resolved_theme_for_config(&self.config);
+                if let Some(welcome) = self
+                    .view
+                    .editor_area
+                    .welcome_views
+                    .get_mut(crate::welcome::WELCOME_URI)
+                {
+                    welcome.set_theme(resolved_theme);
+                }
                 self.view.focused_region = FocusedRegion::Editor;
             }
             "workbench.action.openRecent" => {
@@ -539,6 +548,9 @@ impl WorkbenchWindow {
                     "theme": "Default"
                 })];
                 for t in self.theme.registered_product_icon_themes() {
+                    if t.id.eq_ignore_ascii_case("Default") {
+                        continue;
+                    }
                     let label = if t.label.trim().is_empty() {
                         t.id.clone()
                     } else {
@@ -1357,5 +1369,41 @@ mod tests {
             window.view.editor_area.active_editor().unwrap().text(),
             "<!--   a -->\n<!-- \u{3000}b -->"
         );
+    }
+
+    #[test]
+    fn test_welcome_page_receives_theme_and_product_icon_picker_dedups_default() {
+        let mut window = WorkbenchWindow::default();
+
+        // Opening Welcome Page immediately wires the active resolved ColorTheme.
+        window.handle_builtin_command_effects("workbench.action.showWelcomePage");
+        let welcome = window
+            .view
+            .editor_area
+            .welcome_views
+            .get(crate::welcome::WELCOME_URI)
+            .expect("WelcomeView should be opened");
+        assert!(welcome.color_theme.is_some());
+
+        // Selecting Product Icon Theme does not duplicate "Default".
+        window.handle_builtin_command_effects("workbench.action.selectProductIconTheme");
+        let active = window
+            .view
+            .prompt_overlay
+            .active_prompt()
+            .expect("selectProductIconTheme should open quick pick");
+        let items = match active.kind {
+            crate::notifications::ActivePromptKind::QuickPick { items, .. } => items,
+            _ => panic!("expected QuickPick prompt"),
+        };
+        let default_count = items
+            .iter()
+            .filter(|item| {
+                item.get("theme")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("Default"))
+            })
+            .count();
+        assert_eq!(default_count, 1, "Default product icon theme must appear exactly once");
     }
 }

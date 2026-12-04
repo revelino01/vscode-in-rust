@@ -853,15 +853,26 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn decode_hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
-            let hex = &input[i + 1..i + 3];
-            if let Ok(v) = u8::from_str_radix(hex, 16) {
-                out.push(v);
+            if let (Some(hi), Some(lo)) = (
+                decode_hex_nibble(bytes[i + 1]),
+                decode_hex_nibble(bytes[i + 2]),
+            ) {
+                out.push((hi << 4) | lo);
                 i += 3;
                 continue;
             }
@@ -2642,5 +2653,32 @@ pub fn answer() -> i32 {
         state.record_render(short_bounds, scroll_res);
         assert!(state.scroll_by(-20.0));
         assert!(state.scroll_top < state.last_result.max_scroll);
+    }
+
+    #[test]
+    fn test_percent_decode_handles_utf8_after_percent_without_panic() {
+        // Multi-byte UTF-8 immediately after '%' must not panic on non-char boundaries.
+        assert_eq!(
+            String::from_utf8(percent_decode("100%—ok")).unwrap(),
+            "100%—ok"
+        );
+        assert_eq!(
+            String::from_utf8(percent_decode("%aé%20%2F")).unwrap(),
+            "%aé /"
+        );
+        // SVG data URI containing `width="100%"` followed by UTF-8 em-dash inside `<text>` renders safely.
+        let md = "![Utf8Svg](data:image/svg+xml;utf8,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2016%2016%22%3E%3Crect%20width%3D%22100%25%22%20height%3D%22100%25%22%20fill%3D%22%2300AAFF%22%2F%3E%3Ctitle%3E100%—%aé%3C%2Ftitle%3E%3C%2Fsvg%3E)";
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        let _ = render_markdown(
+            md,
+            Rect::from_xywh(0.0, 0.0, 200.0, 100.0),
+            &theme,
+            &font,
+            &MarkdownRenderOptions::default(),
+            &mut scene,
+        );
+        assert_eq!(scene.images().len(), 1);
     }
 }

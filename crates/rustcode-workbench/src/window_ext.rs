@@ -180,7 +180,7 @@ impl WorkbenchWindow {
                 return;
             }
         }
-        let _ = self.commands.execute(command, arg_val);
+        self.execute_command_from_dispatch_with_args(command, arg_val);
         self.handle_builtin_command_effects(command);
     }
 
@@ -1781,11 +1781,29 @@ impl WorkbenchWindow {
 
     // ── M2.4: Complete Manifest Contribution Wiring (Startup + Hot-Install) ─
 
-    /// Apply ALL contributions from a single `LoadedExtension` (e.g. on hot-install).
+    /// Apply ALL contributions from a single `LoadedExtension` (e.g. on hot-install),
+    /// incrementally merging `jsonValidation` rules instead of wiping previously loaded extensions.
     pub fn apply_loaded_extension_contributions(&mut self, ext: &LoadedExtension) {
         let mut reg = ExtensionContributionRegistry::new();
         reg.register_extension(ext);
-        self.apply_extension_contribution_registry(&reg);
+        self.apply_extension_contribution_registry_inner(&reg, false);
+
+        let ext_id = ext.id();
+        self.json_validation.remove_extension(&ext_id);
+        if let Some(jvs) = ext
+            .manifest
+            .contributes
+            .as_ref()
+            .and_then(|c| c.json_validation.as_ref())
+        {
+            for jv in jvs {
+                let _ = self.json_validation.register(&ext_id, &ext.root_dir, jv);
+            }
+        }
+        let open_uris: Vec<String> = self.view.editor_area.editors.keys().cloned().collect();
+        for uri in open_uris {
+            self.validate_json_document_if_applicable(&uri);
+        }
     }
 
     /// Consume EVERY contribution point from `ExtensionContributionRegistry` into live
@@ -1793,6 +1811,14 @@ impl WorkbenchWindow {
     pub fn apply_extension_contribution_registry(
         &mut self,
         registry: &ExtensionContributionRegistry,
+    ) {
+        self.apply_extension_contribution_registry_inner(registry, true);
+    }
+
+    fn apply_extension_contribution_registry_inner(
+        &mut self,
+        registry: &ExtensionContributionRegistry,
+        replace_json_validation: bool,
     ) {
         // 1. Commands metadata (enablement, icon, shortTitle)
         for item in registry.commands() {
@@ -2052,8 +2078,9 @@ impl WorkbenchWindow {
             }
         }
 
-        // 10. JSON Validation -> JsonValidationRegistry (and validate open JSON buffers)
-        if !registry.json_validation().is_empty() {
+        // 10. JSON Validation -> JsonValidationRegistry (full replace on startup sync only;
+        //     hot-install merges incrementally in `apply_loaded_extension_contributions`).
+        if replace_json_validation && !registry.json_validation().is_empty() {
             self.json_validation = registry.json_validation().clone();
         }
 
@@ -2289,7 +2316,8 @@ impl WorkbenchWindow {
                 return Some(lang.id.clone());
             }
         }
-        // 2. Extension match
+        // 2. Extension match (byte-slice suffix comparison to avoid UTF-8 char-boundary panics)
+        let fn_bytes = file_name.as_bytes();
         for lang in &self.contributed_languages {
             for ext in &lang.extensions {
                 let dot_ext = if ext.starts_with('.') {
@@ -2297,9 +2325,10 @@ impl WorkbenchWindow {
                 } else {
                     continue;
                 };
-                if file_name.len() > dot_ext.len()
-                    && file_name[file_name.len() - dot_ext.len()..]
-                        .eq_ignore_ascii_case(dot_ext)
+                let ext_bytes = dot_ext.as_bytes();
+                if fn_bytes.len() > ext_bytes.len()
+                    && fn_bytes[fn_bytes.len() - ext_bytes.len()..]
+                        .eq_ignore_ascii_case(ext_bytes)
                 {
                     return Some(lang.id.clone());
                 }

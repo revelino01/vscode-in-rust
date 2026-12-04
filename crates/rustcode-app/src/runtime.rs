@@ -42,7 +42,7 @@ use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::task::{Context, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
@@ -1163,6 +1163,13 @@ pub fn bootstrap_app(
 
 type PendingHeartbeatSlot = Arc<Mutex<Option<(Instant, Result<u64, String>)>>>;
 type PendingCommandActivations = Arc<Mutex<Vec<(String, Option<Value>)>>>;
+type CommandActivationRoute = (
+    Weak<rustcode_workbench::window::WindowCommandSink>,
+    PendingCommandActivations,
+);
+type CommandActivationRoutes = Arc<Mutex<Vec<CommandActivationRoute>>>;
+type ActiveCommandWindowSink =
+    Arc<Mutex<Option<Weak<rustcode_workbench::window::WindowCommandSink>>>>;
 type WakeCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// How often the remote is asked which ports are listening.
@@ -1200,6 +1207,8 @@ struct WindowExtHostState {
     activated_extension_ids: HashSet<String>,
     activating_extension_ids: Arc<Mutex<HashSet<String>>>,
     dispatched_activation_events: HashSet<String>,
+    /// Per-window queued `(command_id, optional_args)` waiting for `onCommand:<cmd>` activation + re-execution.
+    pending_command_activations: PendingCommandActivations,
     watchdog: ExtHostWatchdog,
     pending_heartbeat_result: PendingHeartbeatSlot,
     pending_recovery_outcome: Arc<Mutex<Option<WatchdogRecoveryOutcome>>>,
@@ -1240,6 +1249,7 @@ impl WindowExtHostState {
             activated_extension_ids: HashSet::new(),
             activating_extension_ids: Arc::new(Mutex::new(HashSet::new())),
             dispatched_activation_events: HashSet::new(),
+            pending_command_activations: Arc::new(Mutex::new(Vec::new())),
             watchdog,
             pending_heartbeat_result: Arc::new(Mutex::new(None)),
             pending_recovery_outcome: Arc::new(Mutex::new(None)),
@@ -1390,8 +1400,12 @@ pub struct RuntimeLoop {
     config: RuntimeLoopConfig,
     window_states: HashMap<usize, PerWindowRuntimeState>,
     ext_loader: Arc<RwLock<ExtensionLoader>>,
-    /// Queued `(command_id, optional_args)` from extension command stubs awaiting activation + re-execution.
-    pending_command_activations: PendingCommandActivations,
+    /// Per-window routing table mapping each live `WindowCommandSink` to its isolated
+    /// `PerWindowRuntimeState::ext_host.pending_command_activations` queue.
+    command_activation_routes: CommandActivationRoutes,
+    /// Currently focused/active window sink for direct programmatic `CommandRegistry::execute`
+    /// invocations outside an explicit window dispatch.
+    active_command_window_sink: ActiveCommandWindowSink,
     remote_session: Option<crate::remote::RemoteSession>,
     remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
     remote_was_connected: bool,
@@ -1435,7 +1449,8 @@ impl RuntimeLoop {
             config,
             window_states: HashMap::new(),
             ext_loader,
-            pending_command_activations: Arc::new(Mutex::new(Vec::new())),
+            command_activation_routes: Arc::new(Mutex::new(Vec::new())),
+            active_command_window_sink: Arc::new(Mutex::new(None)),
             remote_session: None,
             remote_ext_host_child: None,
             remote_was_connected: false,
@@ -1514,9 +1529,19 @@ impl RuntimeLoop {
         }
     }
 
+    /// Record which window should receive direct programmatic `CommandRegistry::execute`
+    /// command-stub activations when no window's `suppress_command` is active.
+    pub fn set_active_window(&self, window: &WorkbenchWindow) {
+        *self.active_command_window_sink.lock() = Some(Arc::downgrade(&window.command_sink));
+    }
+
     /// Dispose and gracefully shut down isolated watcher/autosave/trust/extension-host state for
     /// a closed window without disturbing any other open window's extension host.
     pub fn cleanup_window(&mut self, window: &WorkbenchWindow) {
+        let sink_ptr = Arc::as_ptr(&window.command_sink);
+        self.command_activation_routes
+            .lock()
+            .retain(|(weak, _)| weak.strong_count() > 0 && !std::ptr::eq(weak.as_ptr(), sink_ptr));
         if let Some(mut state) = self.window_states.remove(&window_runtime_key(window)) {
             if state.ext_host.bridge.is_none() {
                 state.ext_host.bridge = window.language_bridge.clone();
@@ -2212,15 +2237,69 @@ impl RuntimeLoop {
             }
         }
 
+        // Register this window's isolated per-window command activation queue in the routing table
+        // so commands invoked from this window NEVER leak into another window's extension host.
+        let win_queue = Arc::clone(&self.window_state_mut(window).ext_host.pending_command_activations);
+        let win_sink_weak = Arc::downgrade(&window.command_sink);
+        let win_sink_ptr = Arc::as_ptr(&window.command_sink);
+        {
+            let mut routes = self.command_activation_routes.lock();
+            routes.retain(|(w, _)| w.strong_count() > 0);
+            if !routes
+                .iter()
+                .any(|(w, _)| std::ptr::eq(w.as_ptr(), win_sink_ptr))
+            {
+                routes.push((win_sink_weak.clone(), Arc::clone(&win_queue)));
+            }
+        }
+        {
+            let mut active = self.active_command_window_sink.lock();
+            if active.as_ref().and_then(Weak::upgrade).is_none() {
+                *active = Some(win_sink_weak);
+            }
+        }
+
         for cmd_id in contributed_cmds {
             if window.commands.has_command(&cmd_id) {
                 continue;
             }
-            let queue = Arc::clone(&self.pending_command_activations);
+            let routes = Arc::clone(&self.command_activation_routes);
+            let active_sink = Arc::clone(&self.active_command_window_sink);
+            let fallback_queue = Arc::clone(&win_queue);
             let wake = Arc::clone(&self.wake_callback);
             let cmd_clone = cmd_id.clone();
             let disp = window.commands.register(&cmd_id, move |args| {
-                queue.lock().push((cmd_clone.clone(), args));
+                let target_queue = {
+                    let mut guard = routes.lock();
+                    guard.retain(|(w, _)| w.strong_count() > 0);
+                    // 1. Exact invoking window (its `suppress_command` matches this command).
+                    let invoking = guard.iter().find_map(|(w, q)| {
+                        let sink = w.upgrade()?;
+                        if sink
+                            .suppress_command
+                            .lock()
+                            .as_deref()
+                            .is_some_and(|s| s == cmd_clone)
+                        {
+                            Some(Arc::clone(q))
+                        } else {
+                            None
+                        }
+                    });
+                    // 2. Active focused window for direct programmatic `commands.execute`.
+                    invoking
+                        .or_else(|| {
+                            let active = active_sink.lock().as_ref().and_then(Weak::upgrade)?;
+                            let active_ptr = Arc::as_ptr(&active);
+                            guard.iter().find_map(|(w, q)| {
+                                std::ptr::eq(w.as_ptr(), active_ptr).then(|| Arc::clone(q))
+                            })
+                        })
+                        // 3. Most recently registered live window, falling back to registering window.
+                        .or_else(|| guard.last().map(|(_, q)| Arc::clone(q)))
+                        .unwrap_or_else(|| Arc::clone(&fallback_queue))
+                };
+                target_queue.lock().push((cmd_clone.clone(), args));
                 if let Some(cb) = wake.lock().as_ref().cloned() {
                     cb();
                 }
@@ -2489,6 +2568,7 @@ impl RuntimeLoop {
         let has_fs_events = win_state.is_some_and(|s| !s.fs_events.lock().is_empty());
         let has_activating = win_state.is_some_and(|s| {
             !s.ext_host.activating_extension_ids.lock().is_empty()
+                || !s.ext_host.pending_command_activations.lock().is_empty()
                 || s.ext_host.pending_heartbeat_result.lock().is_some()
                 || s.ext_host.pending_recovery_outcome.lock().is_some()
                 || s.ext_host.recovery_in_flight.load(Ordering::Acquire)
@@ -2497,7 +2577,6 @@ impl RuntimeLoop {
         let active_fast = has_fs_events
             || has_activating
             || window.has_pending_ext_lifecycle_work()
-            || !self.pending_command_activations.lock().is_empty()
             || self.pending_remote_connect.is_some()
             || self.port_detection.pending.is_some()
             || self.updater.is_checking()
@@ -3237,7 +3316,9 @@ impl RuntimeLoop {
             window.sync_extension_trust_state(&loader);
             drop(loader);
             for ev in deferred {
-                self.trigger_activation_event(window, &ev);
+                if ev != "workspaceContains" {
+                    self.trigger_activation_event(window, &ev);
+                }
             }
             self.trigger_activation_event(window, "*");
             self.trigger_activation_event(window, "onStartupFinished");
@@ -3709,10 +3790,11 @@ impl RuntimeLoop {
             changed = true;
         }
 
-        // "onCommand:<cmd>" from queued stub invocations — awaits activation and automatically
-        // re-executes the JS command with its original arguments!
+        // "onCommand:<cmd>" from THIS window's isolated queued stub invocations — awaits activation
+        // and automatically re-executes the JS command with its original arguments!
         let pending_cmds: Vec<(String, Option<Value>)> = {
-            let mut q = self.pending_command_activations.lock();
+            let state = self.window_state_mut(window);
+            let mut q = state.ext_host.pending_command_activations.lock();
             if q.is_empty() {
                 Vec::new()
             } else {
@@ -3894,11 +3976,18 @@ impl RuntimeLoop {
             return;
         }
 
-        let roots_owned = workspace_roots.to_vec();
+        // Defense-in-depth: keep bridge trust state synced with window trust, and activate ONLY
+        // the trust-filtered `to_track` IDs so untrusted extensions withheld in Restricted Mode
+        // can never be activated alongside an untrusted-safe workspaceContains extension.
+        bridge.set_workspace_trusted(is_trusted);
         let activating = Arc::clone(&self.window_state_mut(window).ext_host.activating_extension_ids);
         let wake = Arc::clone(&self.wake_callback);
         self.runtime.handle().spawn(async move {
-            let _ = bridge.activate_for_workspace(&roots_owned).await;
+            for id in &to_track {
+                let _ = bridge
+                    .activate_extension_for_event(id, Some("workspaceContains"))
+                    .await;
+            }
             {
                 let mut guard = activating.lock();
                 for id in &to_track {

@@ -1595,6 +1595,7 @@ impl DesktopApp {
         wb_window.set_pty_enabled(true);
         crate::crash_recovery::register_crash_backup_service(&wb_window.backup_service);
         self.context.set_active_window(&wb_window);
+        self.runtime_loop.set_active_window(&wb_window);
         wb_window.set_wake_callback(self.make_wake_callback());
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
@@ -1947,6 +1948,7 @@ impl DesktopApp {
             if let Some(winit_id) = self.logical_to_winit.get(&active_logical) {
                 if let Some(active_win) = self.windows.get(winit_id) {
                     self.context.set_active_window(&active_win.window);
+                    self.runtime_loop.set_active_window(&active_win.window);
                 }
             }
         }
@@ -2065,6 +2067,7 @@ impl DesktopApp {
                             self.window_manager.update_workspace_roots(window_id, roots);
                             self.window_manager.set_focused(window_id);
                             self.context.set_active_window(&win.window);
+                            self.runtime_loop.set_active_window(&win.window);
                             win.os_window.focus_window();
                             sync_native_window_state(win);
                             sync_accessibility_tree(win);
@@ -2798,6 +2801,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             self.window_manager.set_focused(logical_id);
             if let Some(win) = self.windows.get(&window_id) {
                 self.context.set_active_window(&win.window);
+                self.runtime_loop.set_active_window(&win.window);
             }
         }
         self.drain_window_spawn_or_close(event_loop);

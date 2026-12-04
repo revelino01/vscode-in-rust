@@ -7211,11 +7211,19 @@ impl WorkbenchWindow {
     }
 
     fn execute_command_from_dispatch(&self, cmd_id: &str) {
+        self.execute_command_from_dispatch_with_args(cmd_id, None);
+    }
+
+    pub(super) fn execute_command_from_dispatch_with_args(
+        &self,
+        cmd_id: &str,
+        args: Option<serde_json::Value>,
+    ) {
         *self.command_sink.suppress_command.lock() = Some(cmd_id.to_string());
         let _guard = SuppressCommandGuard {
             slot: &self.command_sink.suppress_command,
         };
-        let _ = self.commands.execute(cmd_id, None);
+        let _ = self.commands.execute(cmd_id, args);
     }
 
     /// Run a command chosen in a native menu, as a title bar menu entry would.
@@ -7574,13 +7582,13 @@ impl WorkbenchWindow {
                         } else {
                             let arg_val = (!arguments.is_empty())
                                 .then_some(serde_json::Value::Array(arguments));
-                            let _ = self.commands.execute(&command, arg_val);
+                            self.execute_command_from_dispatch_with_args(&command, arg_val);
                             self.handle_builtin_command_effects(&command);
                         }
                     } else {
                         let arg_val =
                             (!arguments.is_empty()).then_some(serde_json::Value::Array(arguments));
-                        let _ = self.commands.execute(&command, arg_val);
+                        self.execute_command_from_dispatch_with_args(&command, arg_val);
                         self.handle_builtin_command_effects(&command);
                     }
                 }
@@ -7599,7 +7607,7 @@ impl WorkbenchWindow {
                     self.trigger_type_hierarchy_at(pos, HierarchyMode::TypeSupertypes);
                 }
                 EditorAction::ExecuteCommand(cmd) => {
-                    let _ = self.commands.execute(&cmd, None);
+                    self.execute_command_from_dispatch(&cmd);
                     self.handle_builtin_command_effects(&cmd);
                 }
             }
@@ -8261,11 +8269,11 @@ impl WorkbenchWindow {
                                 });
                             }
                         } else {
-                            let _ = self.commands.execute(&command, arg_val);
+                            self.execute_command_from_dispatch_with_args(&command, arg_val);
                             self.handle_builtin_command_effects(&command);
                         }
                     } else {
-                        let _ = self.commands.execute(&command, arg_val);
+                        self.execute_command_from_dispatch_with_args(&command, arg_val);
                         self.handle_builtin_command_effects(&command);
                     }
                 }
@@ -9864,7 +9872,7 @@ impl WorkbenchWindow {
         }
         if let Some(cmd) = &action.command {
             let args = cmd.arguments.clone().map(serde_json::Value::Array);
-            let _ = self.commands.execute(&cmd.command, args);
+            self.execute_command_from_dispatch_with_args(&cmd.command, args);
             self.handle_builtin_command_effects(&cmd.command);
             executed = true;
         }

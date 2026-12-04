@@ -1392,3 +1392,361 @@ fn test_m2_4_all_manifest_contributions_and_theme_hot_install_non_overwrite() {
     );
     assert_eq!(window.theme.current().kind, ThemeKind::Light);
 }
+
+// =============================================================================
+// 7. Verifier regression tests (UTF-8 detection, Restricted Mode workspaceContains,
+//    per-window command activation isolation, incremental jsonValidation hot-install)
+// =============================================================================
+
+#[test]
+fn test_verifier_utf8_filename_language_detection_no_panic() {
+    let tmp = temp_dir("utf8_lang_detect");
+    let _guard = DirCleanup(tmp.clone());
+    let ext_dir = tmp.join("utf8-lang-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "utf8-lang-ext",
+            "publisher": "Phase2",
+            "version": "1.0.0",
+            "contributes": {
+                "languages": [
+                    { "id": "clang-custom", "extensions": [".clang"] },
+                    { "id": "c-custom", "extensions": [".c"] }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctx = RustCodeContext::new();
+    ctx.ext_loader.load_from_dir(&ext_dir).unwrap();
+    let window = ctx.create_window();
+
+    // "日本語.c" is 11 bytes: offset 11 - 6 = 5 lands inside the 3-byte UTF-8 char '本'.
+    // Byte-slice comparison must not panic and must match ".c".
+    assert_eq!(
+        window
+            .detect_contributed_language_for_file("日本語.c", None)
+            .as_deref(),
+        Some("c-custom")
+    );
+    assert_eq!(
+        window
+            .detect_contributed_language_for_file("/dir/🚀é.c", None)
+            .as_deref(),
+        Some("c-custom")
+    );
+    assert_eq!(
+        window
+            .detect_contributed_language_for_file("日本語.CLANG", None)
+            .as_deref(),
+        Some("clang-custom")
+    );
+}
+
+#[tokio::test]
+async fn test_verifier_workspace_contains_respects_restricted_mode_when_safe_ext_also_matches() {
+    let tmp = temp_dir("ws_contains_trust");
+    let _guard = DirCleanup(tmp.clone());
+    let ws_dir = tmp.join("untrusted-proj");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    let safe_dir = tmp.join("safe-ext");
+    std::fs::create_dir_all(&safe_dir).unwrap();
+    std::fs::write(
+        safe_dir.join("package.json"),
+        r#"{
+            "name": "safe-ws",
+            "publisher": "SafePub",
+            "version": "1.0.0",
+            "activationEvents": ["workspaceContains:Cargo.toml"],
+            "capabilities": { "untrustedWorkspaces": { "supported": true } }
+        }"#,
+    )
+    .unwrap();
+
+    let unsafe_dir = tmp.join("unsafe-ext");
+    std::fs::create_dir_all(&unsafe_dir).unwrap();
+    std::fs::write(
+        unsafe_dir.join("package.json"),
+        r#"{
+            "name": "unsafe-ws",
+            "publisher": "UnsafePub",
+            "version": "1.0.0",
+            "activationEvents": ["workspaceContains:Cargo.toml"],
+            "capabilities": { "untrustedWorkspaces": { "supported": false } }
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctx = RustCodeContext::new();
+    ctx.ext_loader.load_from_dir(&safe_dir).unwrap();
+    ctx.ext_loader.load_from_dir(&unsafe_dir).unwrap();
+    let shared_loader = Arc::new(parking_lot::RwLock::new(ctx.ext_loader.clone()));
+    ctx.language_bridge
+        .set_extension_loader(Arc::clone(&shared_loader));
+    ctx.set_shared_extension_loader(Arc::clone(&shared_loader));
+
+    let mut window = ctx.create_window();
+    // Enforce Restricted Mode (untrusted workspace)
+    let trust = rustcode_platform::trust::WorkspaceTrustService::in_memory();
+    window.set_trust_service(trust);
+    window.open_workspace(&ws_dir);
+    window.sync_workspace_trust();
+    assert!(!window.is_workspace_trusted());
+
+    let mut rt_loop = RuntimeLoop::new_with_shared_loader(
+        RuntimeLoopConfig {
+            disable_extensions: false,
+            ..Default::default()
+        },
+        Arc::clone(&shared_loader),
+    )
+    .unwrap();
+
+    rt_loop.tick(&mut window);
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        rt_loop.tick(&mut window);
+        if window
+            .language_bridge
+            .as_ref()
+            .unwrap()
+            .env_manager
+            .get_extension("SafePub.safe-ws")
+            .is_some_and(|s| s.is_active)
+        {
+            break;
+        }
+    }
+
+    let bridge = window.language_bridge.as_ref().unwrap().clone();
+    assert!(
+        bridge
+            .env_manager
+            .get_extension("SafePub.safe-ws")
+            .is_some_and(|s| s.is_active),
+        "untrusted-safe workspaceContains extension should activate in Restricted Mode"
+    );
+    assert!(
+        !bridge
+            .env_manager
+            .get_extension("UnsafePub.unsafe-ws")
+            .is_some_and(|s| s.is_active),
+        "untrusted workspaceContains extension MUST NOT activate in Restricted Mode even when a safe extension also matches"
+    );
+
+    // Grant trust -> previously withheld extension now activates automatically!
+    window.grant_workspace_trust().unwrap();
+    assert!(window.is_workspace_trusted());
+    rt_loop.tick(&mut window);
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        rt_loop.tick(&mut window);
+        if bridge
+            .env_manager
+            .get_extension("UnsafePub.unsafe-ws")
+            .is_some_and(|s| s.is_active)
+        {
+            break;
+        }
+    }
+    assert!(
+        bridge
+            .env_manager
+            .get_extension("UnsafePub.unsafe-ws")
+            .is_some_and(|s| s.is_active),
+        "withheld workspaceContains extension should activate once trust is granted"
+    );
+
+    rt_loop.shutdown_async(&mut window).await;
+}
+
+#[tokio::test]
+async fn test_verifier_cross_window_command_activation_isolation() {
+    let tmp = temp_dir("cross_win_cmd");
+    let _guard = DirCleanup(tmp.clone());
+    let ext_dir = tmp.join("cmd-ext");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("package.json"),
+        r#"{
+            "name": "cmd-iso",
+            "publisher": "Phase2",
+            "version": "1.0.0",
+            "activationEvents": ["onCommand:cmdIso.ping"],
+            "contributes": {
+                "commands": [
+                    { "command": "cmdIso.ping", "title": "Ping Isolated" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctx = RustCodeContext::new();
+    ctx.ext_loader.load_from_dir(&ext_dir).unwrap();
+    let shared_loader = Arc::new(parking_lot::RwLock::new(ctx.ext_loader.clone()));
+    ctx.language_bridge
+        .set_extension_loader(Arc::clone(&shared_loader));
+    ctx.set_shared_extension_loader(Arc::clone(&shared_loader));
+
+    let mut win_a = ctx.create_window();
+    let mut win_b = ctx.create_window();
+    let bridge_a = win_a.language_bridge.as_ref().unwrap().clone();
+    let bridge_b = win_b.language_bridge.as_ref().unwrap().clone();
+    assert!(!Arc::ptr_eq(&bridge_a, &bridge_b));
+
+    let mut rt_loop = RuntimeLoop::new_with_shared_loader(
+        RuntimeLoopConfig {
+            disable_extensions: false,
+            ..Default::default()
+        },
+        Arc::clone(&shared_loader),
+    )
+    .unwrap();
+
+    rt_loop.register_contributed_command_stubs(&mut win_a);
+    rt_loop.register_contributed_command_stubs(&mut win_b);
+    // Focus Window A as the active window so only Window B's explicit dispatch routes to B.
+    rt_loop.set_active_window(&win_a);
+
+    // Invoke contributed command in Window B!
+    win_b.run_menu_command("cmdIso.ping");
+
+    // Tick Window A FIRST — it must NEVER steal Window B's queued command activation!
+    rt_loop.tick(&mut win_a);
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    rt_loop.tick(&mut win_a);
+    assert!(
+        !bridge_a
+            .env_manager
+            .get_extension("Phase2.cmd-iso")
+            .is_some_and(|s| s.is_active),
+        "command invoked in Window B must NOT activate extension on Window A's host"
+    );
+
+    // Now tick Window B — it drains its own isolated queue and activates ONLY on Window B!
+    for _ in 0..30 {
+        rt_loop.tick(&mut win_b);
+        if bridge_b
+            .env_manager
+            .get_extension("Phase2.cmd-iso")
+            .is_some_and(|s| s.is_active)
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(
+        bridge_b
+            .env_manager
+            .get_extension("Phase2.cmd-iso")
+            .is_some_and(|s| s.is_active),
+        "command invoked in Window B must activate extension on Window B's host"
+    );
+    assert!(
+        !bridge_a
+            .env_manager
+            .get_extension("Phase2.cmd-iso")
+            .is_some_and(|s| s.is_active),
+        "Window A's extension host must remain unaffected"
+    );
+
+    rt_loop.shutdown_async(&mut win_a).await;
+    rt_loop.shutdown_async(&mut win_b).await;
+}
+
+#[test]
+fn test_verifier_hot_install_preserves_existing_json_validation_schemas() {
+    let tmp = temp_dir("json_val_merge");
+    let _guard = DirCleanup(tmp.clone());
+
+    let ext_a_dir = tmp.join("ext-a");
+    std::fs::create_dir_all(ext_a_dir.join("schemas")).unwrap();
+    std::fs::write(
+        ext_a_dir.join("schemas/alpha.schema.json"),
+        r#"{ "type": "object", "required": ["alphaKey"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_a_dir.join("package.json"),
+        r#"{
+            "name": "ext-a",
+            "publisher": "Phase2",
+            "version": "1.0.0",
+            "contributes": {
+                "jsonValidation": [
+                    { "fileMatch": "alpha.json", "url": "./schemas/alpha.schema.json" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let ext_b_dir = tmp.join("ext-b");
+    std::fs::create_dir_all(ext_b_dir.join("schemas")).unwrap();
+    std::fs::write(
+        ext_b_dir.join("schemas/beta.schema.json"),
+        r#"{ "type": "object", "required": ["betaKey"] }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ext_b_dir.join("package.json"),
+        r#"{
+            "name": "ext-b",
+            "publisher": "Phase2",
+            "version": "1.0.0",
+            "contributes": {
+                "jsonValidation": [
+                    { "fileMatch": "beta.json", "url": "./schemas/beta.schema.json" }
+                ]
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let mut ctx = RustCodeContext::new();
+    ctx.ext_loader.load_from_dir(&ext_a_dir).unwrap();
+    let mut window = ctx.create_window();
+
+    // Hot-install ext-b: MUST merge its jsonValidation schema without wiping ext-a's!
+    let mut hot_loader = ExtensionLoader::new();
+    let loaded_b = hot_loader.load_from_dir(&ext_b_dir).unwrap().clone();
+    window.apply_loaded_extension_contributions(&loaded_b);
+
+    let alpha_file = tmp.join("alpha.json");
+    let beta_file = tmp.join("beta.json");
+    std::fs::write(&alpha_file, "{}").unwrap();
+    std::fs::write(&beta_file, "{}").unwrap();
+    window.open_path(&alpha_file, false);
+    window.open_path(&beta_file, false);
+    let alpha_uri = window
+        .view
+        .editor_area
+        .find_open_tab_uri_for_path(&alpha_file)
+        .unwrap();
+    let beta_uri = window
+        .view
+        .editor_area
+        .find_open_tab_uri_for_path(&beta_file)
+        .unwrap();
+
+    window.validate_json_document_if_applicable(&alpha_uri);
+    window.validate_json_document_if_applicable(&beta_uri);
+
+    let dm = &window.language_bridge.as_ref().unwrap().diagnostic_manager;
+    let alpha_diags = dm.get_diagnostics_for_uri(&alpha_uri);
+    let beta_diags = dm.get_diagnostics_for_uri(&beta_uri);
+    assert!(
+        alpha_diags.iter().any(|d| d.message.contains("alphaKey")),
+        "existing extension A jsonValidation schema must survive hot-install of extension B; got {alpha_diags:?}"
+    );
+    assert!(
+        beta_diags.iter().any(|d| d.message.contains("betaKey")),
+        "hot-installed extension B jsonValidation schema must be active; got {beta_diags:?}"
+    );
+}

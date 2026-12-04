@@ -1706,7 +1706,10 @@ impl RuntimeLoop {
 
     /// Perform one non-blocking tick of all runtime subsystems.
     pub fn tick(&mut self, window: &mut WorkbenchWindow) {
+        use rustcode_workbench::window::report_slow;
+
         // 1. Ensure workspace folders are watched
+        let started = Instant::now();
         let ws_folders: Vec<PathBuf> = window
             .view
             .workspace
@@ -1717,24 +1720,32 @@ impl RuntimeLoop {
         for folder in ws_folders {
             let _ = self.watch_directory(&folder);
         }
+        report_slow("watching folders", started);
 
         // 2. Drain FileSystemWatcher events -> Explorer refresh + clean reload / dirty conflict
+        let started = Instant::now();
         self.process_fs_events(window);
+        report_slow("file changes", started);
 
         // 3. Sync AutoSaveService config, document edits, focus change, and timer ticks
+        let started = Instant::now();
         self.process_auto_save(window);
 
         // 3b. Sync hotExit setting, stage dirty buffers, and flush debounced backups
         window.sync_hot_exit_config();
         window.sync_backups();
         window.backup_service.flush_due();
+        report_slow("auto save and backups", started);
 
         // 4. Poll WorkbenchWindow runtime events (PTY, LSP, DAP, Webview IPC, commands)
         window.poll_runtime_events();
         self.start_notebook_runs(window);
 
         // 5. Drive NodeExtHostProcess auto-activation & bounded crash recovery
+        let started = Instant::now();
         self.process_ext_host(window);
+        report_slow("extension host", started);
+        let started = Instant::now();
 
         // 6. Remote requests from the UI, background connects, and tunnel health
         self.process_remote_requests(window);
@@ -1746,6 +1757,7 @@ impl RuntimeLoop {
 
         // 8. VS Code import requests and background extension installs
         self.process_migration(window);
+        report_slow("remote, updates and import", started);
 
         // F5: start the debug session outside any async context.
         if window.pending_debug_start && tokio::runtime::Handle::try_current().is_err() {
@@ -2117,7 +2129,6 @@ impl RuntimeLoop {
             latest_by_path.insert(cleaned, ev.change_type);
         }
 
-        let started = Instant::now();
         let changes_source_control = latest_by_path.keys().any(|path| {
             let relative = self
                 .watched_roots
@@ -2130,7 +2141,6 @@ impl RuntimeLoop {
             window.request_scm_refresh();
         }
         window.view.explorer.model.sync_paths(latest_by_path.keys());
-        rustcode_workbench::window::report_slow("file changes", started);
 
         for (path, change_type) in latest_by_path {
             let Some(uri) = window.view.editor_area.find_open_tab_uri_for_path(&path) else {

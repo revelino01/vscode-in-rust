@@ -1820,7 +1820,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                                 .pending_scene
                                 .take()
                                 .unwrap_or_else(|| win.window.build_scene(sz));
+                            let started = Instant::now();
                             surface.render_scene(&scene);
+                            rustcode_workbench::window::report_slow("drawing", started);
                             if surface.take_needs_recreate() {
                                 recreate_window_surface(win);
                                 if let Some(recovered) = &mut win.surface {

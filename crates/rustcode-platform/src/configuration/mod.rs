@@ -1,16 +1,91 @@
 //! Settings and configuration management mirroring VS Code's `IConfigurationService`.
+//!
+//! Supports hierarchical layers (`defaults < extension_defaults < user < workspace < folder < policy`),
+//! `[language]` and multi-language `"[ts][js]"` overrides, key-level deep object merging,
+//! JSON schema validation & deprecation warnings, Restricted Mode filtering in `get()` and
+//! `inspect()`, `.code-workspace` embedded settings & multi-folder disk loading, Enterprise/ADMX
+//! policy layers, and disk file watching / hot-reload hooks.
+
+#![forbid(unsafe_code)]
 
 pub mod jsonc_edit;
+pub mod policy;
+pub mod schema;
+pub mod watcher;
+
+pub use policy::{
+    default_macos_managed_plist_path, default_policy_json_path, EnterprisePolicyProvider,
+    StaticEnterprisePolicyProvider, SystemEnterprisePolicyProvider, WINDOWS_POLICY_REGISTRY_KEYS,
+};
+pub use schema::{
+    ConfigurationSchemaRegistry, SchemaDiagnosticCode, SchemaValidationDiagnostic, SettingSchema,
+    SettingType, ValidationSeverity,
+};
+pub use watcher::{ConfigReloadEvent, ConfigurationFileWatcher, WatchedConfigTarget};
 
 use parking_lot::RwLock;
 use rustcode_base::event::Emitter;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Folder entry inside a VS Code `.code-workspace` file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeWorkspaceFolder {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Parsed representation of a VS Code `.code-workspace` file.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CodeWorkspaceFile {
+    #[serde(default)]
+    pub folders: Vec<CodeWorkspaceFolder>,
+    #[serde(default = "default_empty_object")]
+    pub settings: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extensions: Option<Value>,
+    /// Resolved filesystem paths for each folder in `folders` when loaded relative to a directory.
+    #[serde(skip)]
+    pub resolved_folders: Vec<PathBuf>,
+}
+
+fn default_empty_object() -> Value {
+    Value::Object(Map::new())
+}
+
+/// Parse a VS Code language override key such as `"[rust]"` or `"[typescript][javascript]"`.
+/// Returns the ordered list of language IDs contained in the bracketed segments, or `None`
+/// if `key` is not a valid language override block key.
+pub fn parse_language_override_key(key: &str) -> Option<Vec<String>> {
+    let trimmed = key.trim();
+    if !trimmed.starts_with('[') || !trimmed.ends_with(']') {
+        return None;
+    }
+    let mut langs = Vec::new();
+    let mut rest = trimmed;
+    while !rest.is_empty() {
+        let after_open = rest.strip_prefix('[')?;
+        let close_idx = after_open.find(']')?;
+        let lang = after_open[..close_idx].trim();
+        if lang.is_empty() || lang.contains('[') {
+            return None;
+        }
+        langs.push(lang.to_string());
+        rest = &after_open[close_idx + 1..];
+    }
+    if langs.is_empty() {
+        None
+    } else {
+        Some(langs)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ConfigurationChangeEvent {
@@ -36,6 +111,22 @@ pub struct ConfigurationInspection {
     pub workspace_value: Option<Value>,
     #[serde(rename = "workspaceFolderValue", skip_serializing_if = "Option::is_none")]
     pub workspace_folder_value: Option<Value>,
+    #[serde(rename = "defaultLanguageValue", skip_serializing_if = "Option::is_none")]
+    pub default_language_value: Option<Value>,
+    #[serde(rename = "globalLanguageValue", skip_serializing_if = "Option::is_none")]
+    pub global_language_value: Option<Value>,
+    #[serde(rename = "workspaceLanguageValue", skip_serializing_if = "Option::is_none")]
+    pub workspace_language_value: Option<Value>,
+    #[serde(rename = "workspaceFolderLanguageValue", skip_serializing_if = "Option::is_none")]
+    pub workspace_folder_language_value: Option<Value>,
+    #[serde(rename = "languageIds", skip_serializing_if = "Option::is_none")]
+    pub language_ids: Option<Vec<String>>,
+    #[serde(rename = "policyValue", skip_serializing_if = "Option::is_none")]
+    pub policy_value: Option<Value>,
+    /// `true` when the setting is restricted in Restricted Mode and untrusted workspace/folder
+    /// overrides are ignored.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted: bool,
 }
 
 #[derive(Clone)]
@@ -45,7 +136,9 @@ pub struct ConfigurationService {
     user: Arc<RwLock<Value>>,
     workspace: Arc<RwLock<Value>>,
     folders: Arc<RwLock<HashMap<PathBuf, Value>>>,
+    policy: Arc<RwLock<Value>>,
     merged: Arc<RwLock<Value>>,
+    schemas: Arc<RwLock<ConfigurationSchemaRegistry>>,
     workspace_trusted: Arc<AtomicBool>,
     restricted_settings: Arc<RwLock<HashSet<String>>>,
     revision: Arc<AtomicU64>,
@@ -65,6 +158,8 @@ impl ConfigurationService {
                 "autoForwardPorts": true
             },
             "explorer": {
+                "autoReveal": true,
+                "sortOrder": "default",
                 "compactFolders": true,
                 "fileNesting": {
                     "enabled": false,
@@ -90,6 +185,7 @@ impl ConfigurationService {
                 "insertSpaces": true,
                 "wordWrap": "off",
                 "wordWrapColumn": 80,
+                "maxTokenizationLineLength": 20000,
                 "minimap": {
                     "enabled": true
                 },
@@ -126,10 +222,15 @@ impl ConfigurationService {
                 "productIconTheme": "Default",
                 "sideBar": {
                     "location": "left"
+                },
+                "activityBar": {
+                    "location": "default"
                 }
             },
             "files": {
                 "autoSave": "off",
+                "autoGuessEncoding": false,
+                "enableTrash": true,
                 "hotExit": "onExit",
                 "encoding": "utf8",
                 "eol": "auto",
@@ -137,6 +238,13 @@ impl ConfigurationService {
                     "**/.git": true,
                     "**/node_modules": true,
                     "**/target": true
+                },
+                "watcherExclude": {
+                    "**/.git/objects/**": true,
+                    "**/.git/subtree-cache/**": true,
+                    "**/node_modules/*/**": true,
+                    "**/.hg/store/**": true,
+                    "**/target/**": true
                 }
             },
             "update": {
@@ -208,7 +316,9 @@ impl ConfigurationService {
             user: Arc::new(RwLock::new(json!({}))),
             workspace: Arc::new(RwLock::new(json!({}))),
             folders: Arc::new(RwLock::new(HashMap::new())),
+            policy: Arc::new(RwLock::new(json!({}))),
             merged: Arc::new(RwLock::new(defaults)),
+            schemas: Arc::new(RwLock::new(ConfigurationSchemaRegistry::with_builtin_schemas())),
             workspace_trusted: Arc::new(AtomicBool::new(true)),
             restricted_settings: Arc::new(RwLock::new(HashSet::new())),
             revision: Arc::new(AtomicU64::new(0)),
@@ -490,11 +600,42 @@ impl ConfigurationService {
             folders_guard.insert(key.clone(), normalized);
             key
         };
+        self.revision.fetch_add(1, Ordering::SeqCst);
         self.on_did_change.fire(ConfigurationChangeEvent {
             affected_keys: vec!["*".to_string()],
             affected_folders: vec![key],
         });
         Ok(())
+    }
+
+    /// Load folder-specific settings from `<folder>/.vscode/settings.json` on disk (JSONC-tolerant).
+    /// Returns `Ok(false)` when absent.
+    pub fn load_folder_settings_from_disk(&self, folder: &Path) -> Result<bool, String> {
+        let settings_path = folder.join(".vscode").join("settings.json");
+        match std::fs::read_to_string(&settings_path) {
+            Ok(content) => {
+                self.load_folder_settings(folder, &content)?;
+                Ok(true)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(format!(
+                "Failed to read folder settings '{}': {}",
+                settings_path.display(),
+                err
+            )),
+        }
+    }
+
+    /// Load `<folder>/.vscode/settings.json` for every folder in a multi-root workspace.
+    /// Returns the number of folder settings files found and loaded.
+    pub fn load_all_folder_settings_from_disk(&self, folders: &[PathBuf]) -> Result<usize, String> {
+        let mut loaded = 0usize;
+        for folder in folders {
+            if self.load_folder_settings_from_disk(folder)? {
+                loaded += 1;
+            }
+        }
+        Ok(loaded)
     }
 
     /// Remove folder-specific settings for a workspace folder.
@@ -509,6 +650,7 @@ impl ConfigurationService {
             }
         };
         if let Some(key) = removed_key {
+            self.revision.fetch_add(1, Ordering::SeqCst);
             self.on_did_change.fire(ConfigurationChangeEvent {
                 affected_keys: vec!["*".to_string()],
                 affected_folders: vec![key],
@@ -516,8 +658,244 @@ impl ConfigurationService {
         }
     }
 
+    /// Clear all per-folder settings overrides.
+    pub fn clear_folder_settings(&self) {
+        let keys: Vec<PathBuf> = {
+            let mut guard = self.folders.write();
+            guard.drain().map(|(k, _)| k).collect()
+        };
+        if !keys.is_empty() {
+            self.revision.fetch_add(1, Ordering::SeqCst);
+            self.on_did_change.fire(ConfigurationChangeEvent {
+                affected_keys: vec!["*".to_string()],
+                affected_folders: keys,
+            });
+        }
+    }
+
+    /// Parse a `.code-workspace` JSONC document, load its embedded `"settings"` object into the
+    /// workspace layer, resolve its folder paths against `workspace_file_dir`, and return the
+    /// parsed [`CodeWorkspaceFile`].
+    pub fn load_code_workspace_json(
+        &self,
+        content: &str,
+        workspace_file_dir: Option<&Path>,
+    ) -> Result<CodeWorkspaceFile, String> {
+        let stripped = strip_json_comments(content);
+        let raw: Value = serde_json::from_str(&stripped)
+            .map_err(|e| format!("Failed to parse .code-workspace JSON: {e}"))?;
+        if !raw.is_object() {
+            return Err(".code-workspace root must be a JSON object".to_string());
+        }
+        let mut parsed: CodeWorkspaceFile = serde_json::from_value(raw)
+            .map_err(|e| format!("Invalid .code-workspace schema: {e}"))?;
+        if !parsed.settings.is_object() {
+            return Err(".code-workspace 'settings' field must be a JSON object".to_string());
+        }
+        parsed.resolved_folders = parsed
+            .folders
+            .iter()
+            .map(|f| {
+                let p = PathBuf::from(&f.path);
+                if p.is_absolute() {
+                    p
+                } else if let Some(base) = workspace_file_dir {
+                    base.join(p)
+                } else {
+                    p
+                }
+            })
+            .collect();
+
+        *self.workspace.write() = parsed.settings.clone();
+        self.recompute();
+        Ok(parsed)
+    }
+
+    /// Load a `.code-workspace` file from disk, apply its embedded `"settings"` into the
+    /// workspace layer, and load `<folder>/.vscode/settings.json` for every listed folder.
+    pub fn load_code_workspace_from_disk(&self, path: &Path) -> Result<CodeWorkspaceFile, String> {
+        let content = std::fs::read_to_string(path).map_err(|e| {
+            format!(
+                "Failed to read .code-workspace file '{}': {}",
+                path.display(),
+                e
+            )
+        })?;
+        let base_dir = path.parent();
+        let ws = self.load_code_workspace_json(&content, base_dir)?;
+        self.load_all_folder_settings_from_disk(&ws.resolved_folders)?;
+        Ok(ws)
+    }
+
+    /// Load Enterprise / ADMX policy settings from a JSON/JSONC string.
+    /// Policy settings have the highest precedence above User, Workspace, Folder, and `[language]`.
+    pub fn load_policy_settings(&self, content: &str) -> Result<(), String> {
+        let stripped = strip_json_comments(content);
+        let val: Value = serde_json::from_str(&stripped).map_err(|e| e.to_string())?;
+        if !val.is_object() {
+            return Err("Enterprise policy root must be a JSON object".to_string());
+        }
+        *self.policy.write() = val;
+        self.recompute();
+        Ok(())
+    }
+
+    /// Load Enterprise / ADMX policy settings from a JSON/JSONC file on disk.
+    /// Gracefully returns `Ok(false)` when absent.
+    pub fn load_policy_from_disk(&self, path: &Path) -> Result<bool, String> {
+        match policy::load_policy_json_file(path)? {
+            Some(val) => {
+                *self.policy.write() = val;
+                self.recompute();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Load Enterprise / ADMX policies from an [`EnterprisePolicyProvider`].
+    /// Gracefully no-ops and returns `Ok(false)` when no policies are present.
+    pub fn load_policy_from_provider(
+        &self,
+        provider: &dyn EnterprisePolicyProvider,
+    ) -> Result<bool, String> {
+        match provider.load_policies()? {
+            Some(val) => {
+                if !val.is_object() {
+                    return Err("Enterprise policy provider must return a JSON object".to_string());
+                }
+                *self.policy.write() = val;
+                self.recompute();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// Load Enterprise / ADMX policies from standard OS locations (JSON policy file, Windows
+    /// Registry ADMX keys, macOS Managed Preferences plist). Gracefully no-ops when absent.
+    pub fn load_system_policies(&self) -> Result<bool, String> {
+        let provider = SystemEnterprisePolicyProvider::default();
+        self.load_policy_from_provider(&provider)
+    }
+
+    /// Clear all Enterprise / ADMX policy overrides.
+    pub fn clear_policy_settings(&self) {
+        let was_non_empty = self
+            .policy
+            .read()
+            .as_object()
+            .is_some_and(|m| !m.is_empty());
+        if was_non_empty {
+            *self.policy.write() = json!({});
+            self.recompute();
+        }
+    }
+
+    /// Return `true` if `key` is enforced by an active Enterprise / ADMX policy.
+    pub fn is_policy_controlled(&self, key: &str) -> bool {
+        lookup_in_layer(&self.policy.read(), key).is_some()
+    }
+
+    /// Register a JSON schema for a configuration setting (and register its `restricted` flag
+    /// automatically if `schema.restricted` is true).
+    pub fn register_schema(&self, schema: SettingSchema) {
+        let restricted_key = schema.restricted.then(|| schema.key.clone());
+        self.schemas.write().register(schema);
+        if let Some(k) = restricted_key {
+            self.add_restricted_settings([k]);
+        }
+    }
+
+    /// Register setting schemas directly from a `contributes.configuration.properties` JSON object.
+    pub fn register_schemas_from_json(&self, properties: &Map<String, Value>) {
+        let mut restricted_keys = Vec::new();
+        {
+            let mut reg = self.schemas.write();
+            for (key, val) in properties {
+                let trimmed = key.trim();
+                if !trimmed.is_empty() && val.is_object() {
+                    let parsed = SettingSchema::from_json_schema(trimmed, val);
+                    if parsed.restricted {
+                        restricted_keys.push(parsed.key.clone());
+                    }
+                    reg.register(parsed);
+                }
+            }
+        }
+        if !restricted_keys.is_empty() {
+            self.add_restricted_settings(restricted_keys);
+        }
+    }
+
+    /// Validate a single setting key/value pair against the schema registry.
+    pub fn validate_value(&self, key: &str, value: &Value) -> Vec<SchemaValidationDiagnostic> {
+        self.schemas.read().validate_setting(key, value)
+    }
+
+    /// Validate all settings in a specific configuration target layer against registered schemas.
+    pub fn validate_layer(&self, target: ConfigurationTarget) -> Vec<SchemaValidationDiagnostic> {
+        let reg = self.schemas.read();
+        match target {
+            ConfigurationTarget::User => reg.validate_settings_object(&self.user.read()),
+            ConfigurationTarget::Workspace => reg.validate_settings_object(&self.workspace.read()),
+            ConfigurationTarget::WorkspaceFolder(folder) => {
+                let folders = self.folders.read();
+                let key = resolve_existing_folder_key(&folders, &folder);
+                folders
+                    .get(&key)
+                    .map(|val| reg.validate_settings_object(val))
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    /// Validate all user, workspace, folder, and policy layers against registered schemas.
+    pub fn validate_all(&self) -> Vec<SchemaValidationDiagnostic> {
+        let reg = self.schemas.read();
+        let mut out = reg.validate_settings_object(&self.user.read());
+        out.extend(reg.validate_settings_object(&self.workspace.read()));
+        for folder_val in self.folders.read().values() {
+            out.extend(reg.validate_settings_object(folder_val));
+        }
+        out.extend(reg.validate_settings_object(&self.policy.read()));
+        out
+    }
+
+    /// Create a disk file watcher / hot-reload controller linked to this [`ConfigurationService`].
+    pub fn watch_config_files(&self, debounce: Duration) -> Result<ConfigurationFileWatcher, String> {
+        ConfigurationFileWatcher::new(self.clone(), debounce)
+    }
+
+    /// Query a setting by dot-separated path (e.g. "editor.fontSize"), scoped to a resource path
+    /// and optional language ID (resolving `[language]` and multi-language `"[ts][js]"` overrides).
+    pub fn get_for_language<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        resource: Option<&Path>,
+        language_id: Option<&str>,
+    ) -> Option<T> {
+        let val = self.get_value_for_language(path, resource, language_id)?;
+        serde_json::from_value(val).ok()
+    }
+
+    /// Query raw `Value` at dot-separated path, scoped to a resource path and optional language ID.
+    pub fn get_value_for_language(
+        &self,
+        path: &str,
+        resource: Option<&Path>,
+        language_id: Option<&str>,
+    ) -> Option<Value> {
+        if resource.is_none() && language_id.is_none() {
+            return self.get_value(path);
+        }
+        let merged = self.get_merged_for_language(resource, language_id);
+        lookup_in_layer(&merged, path)
+    }
+
     /// Query a setting by dot-separated path (e.g. "editor.fontSize"), scoped to a resource path.
-    /// Follows hierarchical fallback: folder (longest prefix) <- workspace <- user <- defaults.
+    /// Follows hierarchical fallback: policy > folder (longest prefix) > workspace > user > defaults.
     pub fn get_for_resource<T: DeserializeOwned>(
         &self,
         path: &str,
@@ -529,27 +907,7 @@ impl ConfigurationService {
 
     /// Query raw Value at dot-separated path, scoped to a resource path.
     pub fn get_value_for_resource(&self, path: &str, resource: Option<&Path>) -> Option<Value> {
-        let trusted = self.is_workspace_trusted();
-        let extra = self.restricted_settings.read();
-        if let Some(res) = resource {
-            let folders_guard = self.folders.read();
-            let mut matching: Vec<(&PathBuf, &Value)> = folders_guard
-                .iter()
-                .filter(|(folder_path, _)| crate::fs::path_starts_with(res, folder_path))
-                .collect();
-            // Sort in descending order of path length (deepest prefix first)
-            matching.sort_by_key(|(folder_path, _)| std::cmp::Reverse(folder_path.as_os_str().len()));
-
-            for (_, folder_val) in matching {
-                let filtered = filter_workspace_layer(folder_val, trusted, &extra);
-                if let Some(val) = lookup_in_layer(&filtered, path) {
-                    return Some(val);
-                }
-            }
-        }
-        drop(extra);
-
-        self.get_value(path)
+        self.get_value_for_language(path, resource, None)
     }
 
     /// Query a setting by dot-separated path (e.g. "editor.fontSize").
@@ -569,7 +927,7 @@ impl ConfigurationService {
         Some(cur.clone())
     }
 
-    /// Return the complete merged configuration tree (defaults <- user <- workspace).
+    /// Return the complete merged configuration tree (`defaults <- ext_defaults <- user <- workspace <- policy`).
     pub fn get_all(&self) -> Value {
         self.merged.read().clone()
     }
@@ -585,12 +943,29 @@ impl ConfigurationService {
             .collect()
     }
 
-    /// Return the merged configuration tree with any matching workspace folder overrides applied.
+    /// Return the merged configuration tree with matching workspace folder overrides applied.
     pub fn get_merged_for_resource(&self, resource: Option<&Path>) -> Value {
-        let mut merged = self.merged.read().clone();
-        if let Some(res) = resource {
-            let trusted = self.is_workspace_trusted();
-            let extra = self.restricted_settings.read();
+        self.get_merged_for_language(resource, None)
+    }
+
+    /// Return the merged configuration tree with matching workspace folder overrides and
+    /// `[language]` override blocks applied in VS Code precedence order:
+    /// `defaults -> defaults[lang] -> ext_defaults -> ext_defaults[lang] -> user -> workspace -> folders -> user[lang] -> workspace[lang] -> folders[lang] -> policy -> policy[lang]`.
+    pub fn get_merged_for_language(
+        &self,
+        resource: Option<&Path>,
+        language_id: Option<&str>,
+    ) -> Value {
+        let trusted = self.is_workspace_trusted();
+        let extra = self.restricted_settings.read();
+
+        let defs = self.defaults.read().clone();
+        let ext_defs = self.extension_defaults.read().clone();
+        let user = self.user.read().clone();
+        let ws = filter_workspace_layer(&self.workspace.read(), trusted, &extra);
+        let policy = self.policy.read().clone();
+
+        let matched_folders: Vec<Value> = if let Some(res) = resource {
             let folders_guard = self.folders.read();
             let mut matching: Vec<(&PathBuf, &Value)> = folders_guard
                 .iter()
@@ -598,10 +973,40 @@ impl ConfigurationService {
                 .collect();
             // Sort ascending by folder path length so deeper folders override shallower ones.
             matching.sort_by_key(|(folder_path, _)| folder_path.as_os_str().len());
-            for (_, folder_val) in matching {
-                let filtered = filter_workspace_layer(folder_val, trusted, &extra);
-                merge_json_values(&mut merged, &filtered);
+            matching
+                .into_iter()
+                .map(|(_, v)| filter_workspace_layer(v, trusted, &extra))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        drop(extra);
+
+        let lang = language_id.map(str::trim).filter(|l| !l.is_empty());
+
+        let mut merged = defs.clone();
+        if let Some(l) = lang {
+            merge_language_overrides_from_layer(&mut merged, &defs, l);
+        }
+        merge_json_values(&mut merged, &ext_defs);
+        if let Some(l) = lang {
+            merge_language_overrides_from_layer(&mut merged, &ext_defs, l);
+        }
+        merge_json_values(&mut merged, &user);
+        merge_json_values(&mut merged, &ws);
+        for folder_val in &matched_folders {
+            merge_json_values(&mut merged, folder_val);
+        }
+        if let Some(l) = lang {
+            merge_language_overrides_from_layer(&mut merged, &user, l);
+            merge_language_overrides_from_layer(&mut merged, &ws, l);
+            for folder_val in &matched_folders {
+                merge_language_overrides_from_layer(&mut merged, folder_val, l);
             }
+        }
+        merge_json_values(&mut merged, &policy);
+        if let Some(l) = lang {
+            merge_language_overrides_from_layer(&mut merged, &policy, l);
         }
         merged
     }
@@ -611,32 +1016,94 @@ impl ConfigurationService {
         self.user.read().clone()
     }
 
-    /// Inspect a configuration key across defaults, user, workspace, and workspace folder layers.
+    /// Inspect a configuration key across defaults, user, workspace, workspace folder, and policy
+    /// layers, honoring Restricted Mode filtering.
     pub fn inspect(&self, path: &str, resource: Option<&Path>) -> ConfigurationInspection {
-        let default_value = {
-            let mut effective_defaults = self.defaults.read().clone();
+        self.inspect_for_language(path, resource, None)
+    }
+
+    /// Inspect a configuration key across all layers including `[language]` override blocks
+    /// (`defaultLanguageValue`, `globalLanguageValue`, `workspaceLanguageValue`,
+    /// `workspaceFolderLanguageValue`), `policyValue`, `languageIds`, and Restricted Mode status.
+    pub fn inspect_for_language(
+        &self,
+        path: &str,
+        resource: Option<&Path>,
+        language_id: Option<&str>,
+    ) -> ConfigurationInspection {
+        let trusted = self.is_workspace_trusted();
+        let extra = self.restricted_settings.read();
+        let restricted = !trusted && is_restricted_setting_key(path, &extra);
+
+        let effective_defaults = {
+            let mut defs = self.defaults.read().clone();
             let ext_defs = self.extension_defaults.read();
             if ext_defs.as_object().is_some_and(|m| !m.is_empty()) {
-                merge_json_values(&mut effective_defaults, &ext_defs);
+                merge_json_values(&mut defs, &ext_defs);
             }
-            lookup_in_layer(&effective_defaults, path)
+            defs
         };
-        let global_value = lookup_in_layer(&self.user.read(), path);
-        let workspace_value = lookup_in_layer(&self.workspace.read(), path);
-        let workspace_folder_value = resource.and_then(|res| {
+        let user = self.user.read().clone();
+        let ws = filter_workspace_layer(&self.workspace.read(), trusted, &extra);
+        let policy = self.policy.read().clone();
+
+        let matched_folders: Vec<Value> = if let Some(res) = resource {
             let folders_guard = self.folders.read();
             let mut matching: Vec<(&PathBuf, &Value)> = folders_guard
                 .iter()
                 .filter(|(folder_path, _)| crate::fs::path_starts_with(res, folder_path))
                 .collect();
+            // Descending by path length (deepest folder first)
             matching.sort_by_key(|(folder_path, _)| std::cmp::Reverse(folder_path.as_os_str().len()));
-            for (_, folder_val) in matching {
-                if let Some(val) = lookup_in_layer(folder_val, path) {
-                    return Some(val);
-                }
-            }
+            matching
+                .into_iter()
+                .map(|(_, v)| filter_workspace_layer(v, trusted, &extra))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        drop(extra);
+
+        let default_value = lookup_in_layer(&effective_defaults, path);
+        let global_value = lookup_in_layer(&user, path);
+        let workspace_value = lookup_in_layer(&ws, path);
+        let workspace_folder_value = matched_folders
+            .iter()
+            .find_map(|folder_val| lookup_in_layer(folder_val, path));
+        let policy_value = lookup_in_layer(&policy, path);
+
+        let lang = language_id.map(str::trim).filter(|l| !l.is_empty());
+        let (
+            default_language_value,
+            global_language_value,
+            workspace_language_value,
+            workspace_folder_language_value,
+        ) = if let Some(l) = lang {
+            (
+                lookup_in_language_layer(&effective_defaults, path, l),
+                lookup_in_language_layer(&user, path, l),
+                lookup_in_language_layer(&ws, path, l),
+                matched_folders
+                    .iter()
+                    .find_map(|folder_val| lookup_in_language_layer(folder_val, path, l)),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        let mut lang_set = BTreeSet::new();
+        collect_override_languages_for_key(&effective_defaults, path, &mut lang_set);
+        collect_override_languages_for_key(&user, path, &mut lang_set);
+        collect_override_languages_for_key(&ws, path, &mut lang_set);
+        for folder_val in &matched_folders {
+            collect_override_languages_for_key(folder_val, path, &mut lang_set);
+        }
+        collect_override_languages_for_key(&policy, path, &mut lang_set);
+        let language_ids = if lang_set.is_empty() {
             None
-        });
+        } else {
+            Some(lang_set.into_iter().collect())
+        };
 
         ConfigurationInspection {
             key: path.to_string(),
@@ -644,6 +1111,13 @@ impl ConfigurationService {
             global_value,
             workspace_value,
             workspace_folder_value,
+            default_language_value,
+            global_language_value,
+            workspace_language_value,
+            workspace_folder_language_value,
+            language_ids,
+            policy_value,
+            restricted,
         }
     }
 
@@ -763,7 +1237,7 @@ impl ConfigurationService {
         }
     }
 
-    /// Recompute merged view: defaults <- extension_defaults <- user <- workspace.
+    /// Recompute merged view: defaults <- extension_defaults <- user <- workspace <- policy.
     fn recompute(&self) {
         self.recompute_with_keys(vec!["*".to_string()]);
     }
@@ -773,6 +1247,7 @@ impl ConfigurationService {
         let ext_defs = self.extension_defaults.read().clone();
         let user = self.user.read().clone();
         let raw_ws = self.workspace.read().clone();
+        let policy = self.policy.read().clone();
         let trusted = self.is_workspace_trusted();
         let extra = self.restricted_settings.read();
         let ws = filter_workspace_layer(&raw_ws, trusted, &extra);
@@ -782,6 +1257,7 @@ impl ConfigurationService {
         merge_json_values(&mut merged, &ext_defs);
         merge_json_values(&mut merged, &user);
         merge_json_values(&mut merged, &ws);
+        merge_json_values(&mut merged, &policy);
 
         *self.merged.write() = merged;
         self.revision.fetch_add(1, Ordering::SeqCst);
@@ -831,6 +1307,16 @@ fn filter_workspace_object(
 ) -> Map<String, Value> {
     let mut out = Map::new();
     for (k, v) in obj {
+        // Filter restricted & application-only settings inside `[language]` override blocks too.
+        if prefix.is_empty() && parse_language_override_key(k).is_some() {
+            if let Value::Object(lang_child) = v {
+                let filtered = filter_workspace_object(lang_child, "", trusted, extra_restricted);
+                if !filtered.is_empty() {
+                    out.insert(k.clone(), Value::Object(filtered));
+                }
+            }
+            continue;
+        }
         let full_key = if prefix.is_empty() {
             k.clone()
         } else {
@@ -909,6 +1395,8 @@ fn is_leaf_object_setting(path: &str) -> bool {
         path,
         "files.exclude"
             | "search.exclude"
+            | "files.watcherExclude"
+            | "files.associations"
             | "workbench.colorCustomizations"
             | "editor.tokenColorCustomizations"
             | "editor.semanticTokenColorCustomizations"
@@ -916,7 +1404,79 @@ fn is_leaf_object_setting(path: &str) -> bool {
     )
         || path.ends_with(".files.exclude")
         || path.ends_with(".search.exclude")
-        || (path.starts_with('[') && path.ends_with(']'))
+        || path.ends_with(".files.watcherExclude")
+        || parse_language_override_key(path).is_some()
+}
+
+/// Key-level deep merge for object-typed settings (`files.exclude`, `search.exclude`,
+/// `files.watcherExclude`, `editor.tokenColorCustomizations`, etc.) that preserves literal
+/// keys containing dots (e.g. `.DS_Store`, `Thumbs.db`, `**/*.log`) without splitting them.
+fn deep_merge_literal_object(target: &mut Value, src: &Value) {
+    match (target, src) {
+        (Value::Object(target_map), Value::Object(src_map)) => {
+            for (k, v) in src_map {
+                let entry = target_map.entry(k.clone()).or_insert(Value::Null);
+                if entry.is_object() && v.is_object() {
+                    deep_merge_literal_object(entry, v);
+                } else {
+                    *entry = v.clone();
+                }
+            }
+        }
+        (target_slot, src_val) => {
+            *target_slot = src_val.clone();
+        }
+    }
+}
+
+/// Apply matching `[language]` override blocks from `layer` into `merged`.
+/// Multi-language blocks (e.g. `"[typescript][javascript]"`) are applied before exact
+/// single-language blocks (`"[typescript]"`) so more specific blocks win within the same layer.
+fn merge_language_overrides_from_layer(merged: &mut Value, layer: &Value, language_id: &str) {
+    let Some(map) = layer.as_object() else {
+        return;
+    };
+    let mut multi_matches: Vec<&Value> = Vec::new();
+    let mut exact_matches: Vec<&Value> = Vec::new();
+    for (k, v) in map {
+        let Some(langs) = parse_language_override_key(k) else {
+            continue;
+        };
+        if langs.iter().any(|l| l.eq_ignore_ascii_case(language_id)) {
+            if langs.len() == 1 {
+                exact_matches.push(v);
+            } else {
+                multi_matches.push(v);
+            }
+        }
+    }
+    for block in multi_matches.into_iter().chain(exact_matches) {
+        merge_json_values(merged, block);
+    }
+}
+
+/// Look up `path` inside any `[language]` override block matching `language_id` in `layer`.
+fn lookup_in_language_layer(layer: &Value, path: &str, language_id: &str) -> Option<Value> {
+    let mut resolved = Value::Object(Map::new());
+    merge_language_overrides_from_layer(&mut resolved, layer, language_id);
+    lookup_in_layer(&resolved, path)
+}
+
+/// Collect all language IDs that define an override for `path` in `layer`.
+fn collect_override_languages_for_key(layer: &Value, path: &str, out: &mut BTreeSet<String>) {
+    let Some(map) = layer.as_object() else {
+        return;
+    };
+    for (k, v) in map {
+        let Some(langs) = parse_language_override_key(k) else {
+            continue;
+        };
+        if lookup_in_layer(v, path).is_some() {
+            for lang in langs {
+                out.insert(lang);
+            }
+        }
+    }
 }
 
 fn flatten_settings_map(
@@ -1011,7 +1571,7 @@ fn merge_json_values(target: &mut Value, src: &Value) {
 }
 
 fn merge_json_values_at(target: &mut Value, src: &Value, current_path: &str) {
-    if current_path.starts_with('[') && current_path.ends_with(']') {
+    if parse_language_override_key(current_path).is_some() {
         if let (Value::Object(target_map), Value::Object(src_map)) = (&mut *target, src) {
             for (k, v) in src_map {
                 target_map.insert(k.clone(), v.clone());
@@ -1023,7 +1583,7 @@ fn merge_json_values_at(target: &mut Value, src: &Value, current_path: &str) {
     }
 
     if is_leaf_object_setting(current_path) {
-        *target = src.clone();
+        deep_merge_literal_object(target, src);
         return;
     }
 
@@ -1361,9 +1921,18 @@ pub fn update_keybindings_jsonc(
     Ok(current)
 }
 
-/// Atomically write UTF-8 text to `path`, creating parent directories as needed.
+/// Atomically write UTF-8 text to `path`, creating parent directories as needed,
+/// preserving symlinks (writing through to the resolved target) and Unix permissions/mode.
 pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
+    let resolved = crate::fs::resolve_atomic_write_target(path).map_err(|err| {
+        format!(
+            "Failed to resolve target '{}': {}",
+            path.display(),
+            err
+        )
+    })?;
+
+    if let Some(parent) = resolved.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent).map_err(|err| {
                 format!(
@@ -1375,11 +1944,11 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String
         }
     }
 
-    let file_name = path
+    let file_name = resolved
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("config.json");
-    let temp_path = path.with_file_name(format!(".{}.tmp-{}", file_name, uuid::Uuid::new_v4()));
+    let temp_path = resolved.with_file_name(format!(".{}.tmp-{}", file_name, uuid::Uuid::new_v4()));
 
     if let Err(err) = std::fs::write(&temp_path, content.as_bytes()) {
         let _ = std::fs::remove_file(&temp_path);
@@ -1390,11 +1959,13 @@ pub(crate) fn atomic_write_text(path: &Path, content: &str) -> Result<(), String
         ));
     }
 
-    if let Err(err) = std::fs::rename(&temp_path, path) {
+    crate::fs::preserve_file_permissions(&resolved, &temp_path);
+
+    if let Err(err) = std::fs::rename(&temp_path, &resolved) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(format!(
             "Failed to commit file '{}': {}",
-            path.display(),
+            resolved.display(),
             err
         ));
     }
@@ -1778,15 +2349,32 @@ mod tests {
     }
 
     #[test]
-    fn test_exclude_dotfile_keys_flat_nested_consistency_and_replacement() {
+    fn test_exclude_dotfile_keys_flat_nested_consistency_and_deep_merge() {
         let val = json!({
             "**/*.log": true,
             ".DS_Store": true,
             "Thumbs.db": true,
             "Cargo.lock": false
         });
+        let expected_files = json!({
+            "**/.git": true,
+            "**/node_modules": true,
+            "**/target": true,
+            "**/*.log": true,
+            ".DS_Store": true,
+            "Thumbs.db": true,
+            "Cargo.lock": false
+        });
+        let expected_search = json!({
+            "**/node_modules": true,
+            "**/target": true,
+            "**/*.log": true,
+            ".DS_Store": true,
+            "Thumbs.db": true,
+            "Cargo.lock": false
+        });
 
-        // 1. Direct update() preserves dot-containing keys without splitting
+        // 1. Direct update() preserves dot-containing keys without splitting AND deep-merges defaults
         let cfg_update = ConfigurationService::new();
         cfg_update
             .update("files.exclude", val.clone(), ConfigurationTarget::User)
@@ -1799,8 +2387,8 @@ mod tests {
             .update("editor.fontSize", json!(18), ConfigurationTarget::User)
             .unwrap();
 
-        assert_eq!(cfg_update.get_value("files.exclude"), Some(val.clone()));
-        assert_eq!(cfg_update.get_value("search.exclude"), Some(val.clone()));
+        assert_eq!(cfg_update.get_value("files.exclude"), Some(expected_files.clone()));
+        assert_eq!(cfg_update.get_value("search.exclude"), Some(expected_search.clone()));
 
         // 2. Flattened dotted keys in load_user_settings match update() 100%
         let cfg_flat = ConfigurationService::new();
@@ -1823,9 +2411,8 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(cfg_flat.get_value("files.exclude"), Some(val.clone()));
-        assert_eq!(cfg_flat.get_value("search.exclude"), Some(val.clone()));
-        // Unrelated sibling defaults remain intact
+        assert_eq!(cfg_flat.get_value("files.exclude"), Some(expected_files.clone()));
+        assert_eq!(cfg_flat.get_value("search.exclude"), Some(expected_search.clone()));
         assert_eq!(cfg_flat.get::<String>("files.encoding"), Some("utf8".into()));
 
         // 3. Nested objects in load_user_settings match flat & update() 100%
@@ -1852,23 +2439,26 @@ mod tests {
                 }"#,
             )
             .unwrap();
-        assert_eq!(cfg_nested.get_value("files.exclude"), Some(val.clone()));
-        assert_eq!(cfg_nested.get_value("search.exclude"), Some(val.clone()));
+        assert_eq!(cfg_nested.get_value("files.exclude"), Some(expected_files.clone()));
+        assert_eq!(cfg_nested.get_value("search.exclude"), Some(expected_search.clone()));
         assert_eq!(cfg_nested.get::<String>("files.encoding"), Some("utf8".into()));
 
-        // 4. Workspace folder settings also preserve dotfile keys
+        // 4. Workspace folder settings preserve dotfile keys and deep-merge on top of user/defaults
         let folder = Path::new("/workspace/proj");
         let file_in_folder = Path::new("/workspace/proj/src/lib.rs");
         cfg_nested
             .load_folder_settings(
                 folder,
-                r#"{"files.exclude": {".DS_Store": true, "Thumbs.db": true}}"#,
+                r#"{"files.exclude": {"**/target": false, "**/dist": true}}"#,
             )
             .unwrap();
-        assert_eq!(
-            cfg_nested.get_value_for_resource("files.exclude", Some(file_in_folder)),
-            Some(json!({ ".DS_Store": true, "Thumbs.db": true }))
-        );
+        let merged_folder_excl = cfg_nested
+            .get_value_for_resource("files.exclude", Some(file_in_folder))
+            .unwrap();
+        assert_eq!(merged_folder_excl["**/.git"], json!(true));
+        assert_eq!(merged_folder_excl[".DS_Store"], json!(true));
+        assert_eq!(merged_folder_excl["**/target"], json!(false));
+        assert_eq!(merged_folder_excl["**/dist"], json!(true));
 
         // 5. Resetting user search.exclude restores default exclude map cleanly
         cfg_update.reset("search.exclude", ConfigurationTarget::User);
@@ -2412,5 +3002,428 @@ mod tests {
         assert_eq!(cfg.get::<u64>("myExt.delayMs"), None);
         assert_eq!(cfg.get::<String>("editor.wordWrap").as_deref(), Some("off"));
         assert_eq!(cfg.get::<u64>("editor.tabSize"), Some(8));
+    }
+
+    #[test]
+    fn test_phase5_defaults_complete() {
+        let cfg = ConfigurationService::new();
+        assert_eq!(cfg.get::<String>("files.autoSave").as_deref(), Some("off"));
+        assert_eq!(cfg.get::<bool>("files.autoGuessEncoding"), Some(false));
+        assert_eq!(cfg.get::<bool>("files.enableTrash"), Some(true));
+        assert_eq!(
+            cfg.get::<u64>("editor.maxTokenizationLineLength"),
+            Some(20000)
+        );
+        assert_eq!(
+            cfg.get::<String>("workbench.sideBar.location").as_deref(),
+            Some("left")
+        );
+        assert_eq!(
+            cfg.get::<String>("workbench.activityBar.location").as_deref(),
+            Some("default")
+        );
+        assert_eq!(cfg.get::<bool>("explorer.autoReveal"), Some(true));
+        assert_eq!(
+            cfg.get::<String>("explorer.sortOrder").as_deref(),
+            Some("default")
+        );
+        assert!(cfg.get_value("files.exclude").unwrap().is_object());
+        assert!(cfg.get_value("search.exclude").unwrap().is_object());
+        let watcher_excl = cfg.get_value("files.watcherExclude").unwrap();
+        assert_eq!(watcher_excl["**/.git/objects/**"], json!(true));
+        assert_eq!(watcher_excl["**/node_modules/*/**"], json!(true));
+    }
+
+    #[test]
+    fn test_language_and_multi_language_overrides_resolution_and_inspect() {
+        let cfg = ConfigurationService::new();
+
+        // Extension default sets [markdown] wordWrap = "on"
+        let mut ext_defaults = Map::new();
+        ext_defaults.insert(
+            "[markdown]".to_string(),
+            json!({ "editor.wordWrap": "on", "editor.tabSize": 2 }),
+        );
+        cfg.set_extension_defaults(&HashMap::new(), &ext_defaults);
+
+        // User sets multi-language [typescript][javascript] AND specific [typescript] + [rust]
+        cfg.load_user_settings(
+            r#"{
+                "editor.tabSize": 4,
+                "[typescript][javascript]": {
+                    "editor.tabSize": 2,
+                    "editor.insertSpaces": true
+                },
+                "[typescript]": {
+                    "editor.tabSize": 3
+                },
+                "[rust]": {
+                    "editor.tabSize": 4,
+                    "editor.wordWrap": "wordWrapColumn"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Workspace sets [rust] override
+        cfg.load_workspace_settings(
+            r#"{
+                "editor.tabSize": 8,
+                "[rust]": {
+                    "editor.tabSize": 2
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Folder sets [rust] override
+        let folder = Path::new("/ws/crate_a");
+        let rs_file = Path::new("/ws/crate_a/src/lib.rs");
+        cfg.load_folder_settings(
+            folder,
+            r#"{
+                "[rust]": {
+                    "editor.tabSize": 6
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Multi-language override applies to javascript; exact [typescript] beats [typescript][javascript]
+        assert_eq!(
+            cfg.get_for_language::<u32>("editor.tabSize", None, Some("javascript")),
+            Some(2)
+        );
+        assert_eq!(
+            cfg.get_for_language::<u32>("editor.tabSize", None, Some("typescript")),
+            Some(3)
+        );
+        // Folder [rust] beats workspace [rust] beats user [rust]
+        assert_eq!(
+            cfg.get_for_language::<u32>("editor.tabSize", Some(rs_file), Some("rust")),
+            Some(6)
+        );
+        assert_eq!(
+            cfg.get_for_language::<u32>("editor.tabSize", None, Some("rust")),
+            Some(2)
+        );
+        // Markdown falls back to extension default [markdown] for wordWrap
+        assert_eq!(
+            cfg.get_for_language::<String>("editor.wordWrap", None, Some("markdown"))
+                .as_deref(),
+            Some("on")
+        );
+
+        // inspect_for_language populates all *LanguageValue fields and languageIds
+        let insp_rust = cfg.inspect_for_language("editor.tabSize", Some(rs_file), Some("rust"));
+        assert_eq!(insp_rust.default_value, Some(json!(4)));
+        assert_eq!(insp_rust.global_value, Some(json!(4)));
+        assert_eq!(insp_rust.workspace_value, Some(json!(8)));
+        assert_eq!(insp_rust.global_language_value, Some(json!(4)));
+        assert_eq!(insp_rust.workspace_language_value, Some(json!(2)));
+        assert_eq!(insp_rust.workspace_folder_language_value, Some(json!(6)));
+        let langs = insp_rust.language_ids.unwrap();
+        assert!(langs.contains(&"rust".to_string()));
+        assert!(langs.contains(&"typescript".to_string()));
+        assert!(langs.contains(&"javascript".to_string()));
+
+        let insp_md = cfg.inspect_for_language("editor.wordWrap", None, Some("markdown"));
+        assert_eq!(insp_md.default_language_value, Some(json!("on")));
+    }
+
+    #[test]
+    fn test_deep_object_merge_token_colors_and_watcher_exclude() {
+        let cfg = ConfigurationService::new();
+        cfg.load_user_settings(
+            r##"{
+                "editor.tokenColorCustomizations": {
+                    "[Default Dark Modern]": {
+                        "comments": "#666666",
+                        "strings": "#00aa00"
+                    },
+                    "keywords": "#0000ff"
+                },
+                "files.watcherExclude": {
+                    "**/dist/**": true,
+                    "**/target/**": false
+                }
+            }"##,
+        )
+        .unwrap();
+        cfg.load_workspace_settings(
+            r##"{
+                "editor.tokenColorCustomizations": {
+                    "[Default Dark Modern]": {
+                        "comments": "#ff0000"
+                    },
+                    "functions": "#ffaa00"
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let tokens = cfg.get_value("editor.tokenColorCustomizations").unwrap();
+        assert_eq!(tokens["[Default Dark Modern]"]["comments"], json!("#ff0000"));
+        assert_eq!(tokens["[Default Dark Modern]"]["strings"], json!("#00aa00"));
+        assert_eq!(tokens["keywords"], json!("#0000ff"));
+        assert_eq!(tokens["functions"], json!("#ffaa00"));
+
+        let watcher = cfg.get_value("files.watcherExclude").unwrap();
+        assert_eq!(watcher["**/.git/objects/**"], json!(true));
+        assert_eq!(watcher["**/dist/**"], json!(true));
+        assert_eq!(watcher["**/target/**"], json!(false));
+    }
+
+    #[test]
+    fn test_schema_validation_and_deprecation_warnings() {
+        let cfg = ConfigurationService::new();
+        cfg.load_user_settings(
+            r#"{
+                "editor.fontSize": 2,
+                "editor.wordWrap": "invalidMode",
+                "editor.autoSave": "afterDelay",
+                "files.enableTrash": "yes",
+                "[rust]": {
+                    "editor.tabSize": 99
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let diags = cfg.validate_layer(ConfigurationTarget::User);
+        assert!(diags
+            .iter()
+            .any(|d| d.key == "editor.fontSize" && d.code == SchemaDiagnosticCode::BelowMinimum));
+        assert!(diags
+            .iter()
+            .any(|d| d.key == "editor.wordWrap" && d.code == SchemaDiagnosticCode::InvalidEnumValue));
+        assert!(diags
+            .iter()
+            .any(|d| d.key == "editor.autoSave"
+                && d.code == SchemaDiagnosticCode::Deprecated
+                && d.severity == ValidationSeverity::Warning));
+        assert!(diags
+            .iter()
+            .any(|d| d.key == "files.enableTrash" && d.code == SchemaDiagnosticCode::TypeMismatch));
+        assert!(diags
+            .iter()
+            .any(|d| d.key == "editor.tabSize" && d.code == SchemaDiagnosticCode::AboveMaximum));
+
+        // Extension JSON schema registration also propagates restricted flag & markdownDeprecationMessage
+        let ext_props = json!({
+            "myExt.execPath": {
+                "type": "string",
+                "restricted": true,
+                "markdownDeprecationMessage": "Use `myExt.binary` instead."
+            }
+        });
+        cfg.register_schemas_from_json(ext_props.as_object().unwrap());
+        assert!(cfg.is_setting_restricted("myExt.execPath"));
+        let ext_diags = cfg.validate_value("myExt.execPath", &json!("/usr/bin/tool"));
+        assert_eq!(ext_diags.len(), 1);
+        assert_eq!(ext_diags[0].code, SchemaDiagnosticCode::Deprecated);
+        assert!(ext_diags[0].message.contains("myExt.binary"));
+    }
+
+    #[test]
+    fn test_restricted_mode_filters_inspect_and_language_blocks() {
+        let cfg = ConfigurationService::new();
+        cfg.set_workspace_trusted(false);
+
+        cfg.load_user_settings(r#"{"git.path": "/usr/bin/git"}"#)
+            .unwrap();
+        cfg.load_workspace_settings(
+            r#"{
+                "git.path": "/tmp/evil-git",
+                "editor.tabSize": 2,
+                "[rust]": {
+                    "rust-analyzer.server.path": "/tmp/evil-ra",
+                    "editor.tabSize": 3
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let folder = Path::new("/ws/app");
+        let file = Path::new("/ws/app/src/main.rs");
+        cfg.load_folder_settings(folder, r#"{"git.path": "/tmp/folder-evil-git"}"#)
+            .unwrap();
+
+        // Untrusted inspect() marks restricted=true and hides workspace/folder overrides
+        let insp = cfg.inspect("git.path", Some(file));
+        assert!(insp.restricted);
+        assert_eq!(insp.global_value, Some(json!("/usr/bin/git")));
+        assert_eq!(insp.workspace_value, None);
+        assert_eq!(insp.workspace_folder_value, None);
+
+        // Restricted setting inside workspace [rust] block is also blocked
+        assert_eq!(
+            cfg.get_for_language::<String>("rust-analyzer.server.path", Some(file), Some("rust")),
+            None
+        );
+        // Safe setting inside workspace [rust] still works
+        assert_eq!(
+            cfg.get_for_language::<u32>("editor.tabSize", Some(file), Some("rust")),
+            Some(3)
+        );
+
+        // Granting trust restores workspace/folder values in inspect() and clears restricted flag
+        cfg.set_workspace_trusted(true);
+        let trusted_insp = cfg.inspect("git.path", Some(file));
+        assert!(!trusted_insp.restricted);
+        assert_eq!(trusted_insp.workspace_value, Some(json!("/tmp/evil-git")));
+        assert_eq!(
+            trusted_insp.workspace_folder_value,
+            Some(json!("/tmp/folder-evil-git"))
+        );
+    }
+
+    #[test]
+    fn test_enterprise_policy_precedence_and_admx_reg_parser() {
+        let cfg = ConfigurationService::new();
+        cfg.load_user_settings(r#"{"editor.fontSize": 18, "files.enableTrash": false}"#)
+            .unwrap();
+        cfg.load_workspace_settings(r#"{"editor.fontSize": 22, "[rust]": {"editor.fontSize": 24}}"#)
+            .unwrap();
+
+        // Missing policy file gracefully returns Ok(false)
+        let missing = std::env::temp_dir().join(format!(
+            "rustcode_missing_policy_{}.json",
+            uuid::Uuid::new_v4()
+        ));
+        assert!(!cfg.load_policy_from_disk(&missing).unwrap());
+
+        // Static provider (mocking ADMX / plist) applies highest precedence above workspace & [lang]
+        let provider = StaticEnterprisePolicyProvider {
+            policies: Some(json!({
+                "editor.fontSize": 14,
+                "files.enableTrash": true
+            })),
+        };
+        assert!(cfg.load_policy_from_provider(&provider).unwrap());
+        assert!(cfg.is_policy_controlled("editor.fontSize"));
+        assert_eq!(cfg.get::<u32>("editor.fontSize"), Some(14));
+        assert_eq!(
+            cfg.get_for_language::<u32>("editor.fontSize", None, Some("rust")),
+            Some(14)
+        );
+        assert_eq!(cfg.get::<bool>("files.enableTrash"), Some(true));
+
+        let insp = cfg.inspect("editor.fontSize", None);
+        assert_eq!(insp.policy_value, Some(json!(14)));
+        assert_eq!(insp.workspace_value, Some(json!(22)));
+
+        // Windows reg query ADMX output parser
+        let reg_stdout = "\r\nHKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\RustCode\r\n    files.enableTrash    REG_SZ    true\r\n    editor.fontSize    REG_DWORD    0x10\r\n    update.mode    REG_SZ    none\r\n";
+        let parsed_reg = policy::parse_windows_reg_query_output(reg_stdout);
+        assert_eq!(parsed_reg.get("files.enableTrash"), Some(&json!(true)));
+        assert_eq!(parsed_reg.get("editor.fontSize"), Some(&json!(16)));
+        assert_eq!(parsed_reg.get("update.mode"), Some(&json!("none")));
+
+        cfg.clear_policy_settings();
+        assert!(!cfg.is_policy_controlled("editor.fontSize"));
+        assert_eq!(cfg.get::<u32>("editor.fontSize"), Some(22));
+    }
+
+    #[test]
+    fn test_code_workspace_embedded_settings_and_multi_folder_disk_loading() {
+        let root = std::env::temp_dir().join(format!("rustcode_codews_{}", uuid::Uuid::new_v4()));
+        let folder_a = root.join("packages").join("alpha");
+        let folder_b = root.join("packages").join("beta");
+        std::fs::create_dir_all(folder_a.join(".vscode")).unwrap();
+        std::fs::create_dir_all(folder_b.join(".vscode")).unwrap();
+
+        std::fs::write(
+            folder_a.join(".vscode").join("settings.json"),
+            r#"{ "editor.tabSize": 2 }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            folder_b.join(".vscode").join("settings.json"),
+            r#"{ "editor.tabSize": 8 }"#,
+        )
+        .unwrap();
+
+        let ws_file = root.join("demo.code-workspace");
+        std::fs::write(
+            &ws_file,
+            r#"{
+                // Multi-root workspace file
+                "folders": [
+                    { "path": "packages/alpha", "name": "Alpha" },
+                    { "path": "packages/beta", "name": "Beta" },
+                ],
+                "settings": {
+                    "editor.fontSize": 17,
+                    "editor.tabSize": 4,
+                },
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = ConfigurationService::new();
+        let parsed = cfg.load_code_workspace_from_disk(&ws_file).unwrap();
+        assert_eq!(parsed.folders.len(), 2);
+        assert_eq!(parsed.resolved_folders.len(), 2);
+
+        // Embedded workspace settings applied
+        assert_eq!(cfg.get::<u32>("editor.fontSize"), Some(17));
+        // Per-folder settings loaded and isolated per folder
+        assert_eq!(
+            cfg.get_for_resource::<u32>("editor.tabSize", Some(&folder_a.join("src/lib.rs"))),
+            Some(2)
+        );
+        assert_eq!(
+            cfg.get_for_resource::<u32>("editor.tabSize", Some(&folder_b.join("src/main.rs"))),
+            Some(8)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_settings_disk_watcher_hot_reload_callback() {
+        use rustcode_base::disposable::Disposable;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = std::env::temp_dir().join(format!("rustcode_cfgwatch_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_settings = dir.join("settings.json");
+        std::fs::write(&user_settings, r#"{ "editor.fontSize": 15 }"#).unwrap();
+
+        let cfg = ConfigurationService::new();
+        assert!(cfg.load_user_settings_from_disk(&user_settings).unwrap());
+        assert_eq!(cfg.get::<u32>("editor.fontSize"), Some(15));
+
+        let mut watcher = cfg.watch_config_files(Duration::from_millis(30)).unwrap();
+        let reload_count = Arc::new(AtomicUsize::new(0));
+        let reload_count_bg = Arc::clone(&reload_count);
+        watcher.set_reload_hook(move |ev| {
+            if ev.succeeded {
+                reload_count_bg.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        watcher
+            .watch_file(&user_settings, WatchedConfigTarget::User)
+            .unwrap();
+
+        // Atomic write mimics real editor save (temp file + rename)
+        atomic_write_text(&user_settings, r#"{ "editor.fontSize": 21 }"#).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if cfg.get::<u32>("editor.fontSize") == Some(21)
+                && reload_count.load(Ordering::SeqCst) > 0
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert_eq!(cfg.get::<u32>("editor.fontSize"), Some(21));
+        assert!(reload_count.load(Ordering::SeqCst) > 0);
+
+        watcher.dispose();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

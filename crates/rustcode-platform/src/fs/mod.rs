@@ -1,13 +1,26 @@
-//! File system abstraction, atomic file persistence, conflict detection, and file watching.
+//! File system abstraction, atomic file persistence (preserving symlinks & Unix permissions),
+//! conflict detection, RFC 8089 `file://` URI encoding/decoding, OS Trash / Recycle Bin support,
+//! and filtered/debounced file watching with polling fallback.
+
+pub mod glob;
+pub mod trash;
+
+pub use glob::{extract_enabled_globs, glob_matches, normalize_glob_path, path_matches_any_glob};
+pub use trash::{
+    format_freedesktop_trashinfo, permanent_delete, MockTrashBackend, OsTrashBackend, TrashBackend,
+};
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use parking_lot::RwLock;
 use rustcode_base::disposable::Disposable;
 use rustcode_base::event::Emitter;
 use std::collections::hash_map::DefaultHasher;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant, SystemTime};
 
 use thiserror::Error;
 use tokio::io::AsyncWriteExt;
@@ -84,6 +97,46 @@ fn percent_decode(input: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// RFC 3986 / RFC 8089 percent-encoding for URI path segments.
+/// Preserves unreserved (`A-Za-z0-9-._~`), sub-delims (`!$&'()*+,;=`), `pchar` (`:@`), and `/`,
+/// and percent-encodes spaces (`%20`), `#` (`%23`), `?` (`%3F`), `%` (`%25`), brackets,
+/// control characters, and all non-ASCII UTF-8 bytes as uppercase `%XX`.
+pub(crate) fn percent_encode_uri_path(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+                    | b'@'
+                    | b'/'
+            );
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
 }
 
 /// Returns `true` if `uri` begins with the `file://` scheme (case-insensitive).
@@ -211,13 +264,6 @@ pub fn paths_equivalent(a: &Path, b: &Path) -> bool {
     }
 }
 
-fn percent_encode_uri_path(input: &str) -> String {
-    if !input.contains('%') {
-        return input.to_string();
-    }
-    input.replace('%', "%25")
-}
-
 #[cfg(windows)]
 fn normalize_windows_drive_str(raw: &str) -> PathBuf {
     let converted = raw.replace('/', "\\");
@@ -236,9 +282,9 @@ fn is_windows_drive_prefix(bytes: &[u8]) -> bool {
         && (bytes.len() == 2 || bytes[2] == b'/' || bytes[2] == b'\\')
 }
 
-/// Convert a `file://` URI (including RFC 8089 `file:///C:/...`, `file://localhost/...`,
-/// Windows UNC `file://server/share/...`, and percent-encoded paths) or a plain filesystem path
-/// into a `PathBuf`.
+/// Convert a `file://` URI (including RFC 8089 `file:///C:/...`, `file:///c%3A/...`,
+/// `file://localhost/...`, Windows UNC `file://server/share/...`, and percent-encoded paths)
+/// or a plain filesystem path into a `PathBuf`.
 pub fn file_uri_to_path(uri_or_path: &str) -> PathBuf {
     if !is_file_uri(uri_or_path) {
         return PathBuf::from(uri_or_path);
@@ -288,7 +334,7 @@ pub fn file_uri_to_path(uri_or_path: &str) -> PathBuf {
     PathBuf::from(decoded)
 }
 
-/// Convert a filesystem `Path` into an RFC 8089 `file://` URI string.
+/// Convert a filesystem `Path` into an RFC 8089 `file://` URI string with full percent-encoding.
 pub fn path_to_file_uri(path: &Path) -> String {
     if let Some(s) = path.to_str() {
         if is_file_uri(s) {
@@ -329,11 +375,61 @@ pub fn path_to_file_uri(path: &Path) -> String {
     }
 }
 
+/// Follow symlink chains (up to 40 hops, guarding against cycles) so atomic saves write
+/// through a symlink to its destination target rather than replacing the symlink itself
+/// with a regular file. Works for both existing targets and dangling symlinks.
+pub(crate) fn resolve_atomic_write_target(target: &Path) -> Result<PathBuf, std::io::Error> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    let mut current = target.to_path_buf();
+    for _ in 0..MAX_SYMLINK_HOPS {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let link_target = std::fs::read_link(&current)?;
+                current = if link_target.is_absolute() {
+                    link_target
+                } else {
+                    current
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join(link_target)
+                };
+            }
+            Ok(_) => return Ok(current),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        format!(
+            "Too many levels of symbolic links while resolving '{}'",
+            target.display()
+        ),
+    ))
+}
+
+/// Preserve existing file permissions/mode from `existing` onto `temp_path` before atomic rename.
+#[cfg(unix)]
+pub(crate) fn preserve_file_permissions(existing: &Path, temp_path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::metadata(existing) {
+        let mode = meta.permissions().mode();
+        let _ = std::fs::set_permissions(temp_path, std::fs::Permissions::from_mode(mode));
+    }
+}
+
+/// Preserve existing file permissions from `existing` onto `temp_path` on non-Unix platforms.
+#[cfg(not(unix))]
+pub(crate) fn preserve_file_permissions(_existing: &Path, _temp_path: &Path) {}
+
 /// File system service offering async and sync file operations,
-/// atomic disk writes (temp file + atomic rename), and conflict checks.
+/// symlink- & permission-preserving atomic disk writes, conflict checks,
+/// and OS Trash / Recycle Bin deletion (`files.enableTrash`).
 #[derive(Clone)]
 pub struct FileSystemService {
     pub on_did_change: Emitter<FileChangeEvent>,
+    trash_backend: Arc<dyn TrashBackend>,
 }
 
 impl Default for FileSystemService {
@@ -346,6 +442,16 @@ impl FileSystemService {
     pub fn new() -> Self {
         Self {
             on_did_change: Emitter::new(),
+            trash_backend: Arc::new(OsTrashBackend),
+        }
+    }
+
+    /// Construct a [`FileSystemService`] with a custom [`TrashBackend`] (e.g. [`MockTrashBackend`]
+    /// for deterministic headless testing).
+    pub fn with_trash_backend(trash_backend: Arc<dyn TrashBackend>) -> Self {
+        Self {
+            on_did_change: Emitter::new(),
+            trash_backend,
         }
     }
 
@@ -381,9 +487,8 @@ impl FileSystemService {
         Ok(content)
     }
 
-    /// Save content atomically using async `tokio::fs`.
-    /// Writes to a temporary file in the same directory, flushes to disk,
-    /// and atomically renames over the destination path.
+    /// Save content atomically using async `tokio::fs`, preserving symlinks (writing through
+    /// to the resolved symlink target) and Unix file permissions/mode.
     pub async fn write_atomic<P: AsRef<Path>>(
         &self,
         path: P,
@@ -393,7 +498,8 @@ impl FileSystemService {
         if crate::workspace_fs::is_mounted_path(target) {
             return self.write_atomic_sync(target, content);
         }
-        let parent = match target.parent() {
+        let resolved_target = resolve_atomic_write_target(target)?;
+        let parent = match resolved_target.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
@@ -401,14 +507,13 @@ impl FileSystemService {
             tokio::fs::create_dir_all(parent).await?;
         }
 
-        let file_stem = target
+        let file_stem = resolved_target
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("document");
         let temp_file_name = format!(".{}.tmp.{}", file_stem, uuid::Uuid::new_v4().simple());
         let temp_path = parent.join(temp_file_name);
 
-        // Write and sync to temporary file
         let write_result: Result<(), std::io::Error> = async {
             let mut file = tokio::fs::OpenOptions::new()
                 .write(true)
@@ -427,8 +532,9 @@ impl FileSystemService {
             return Err(FileSystemError::Io(e));
         }
 
-        // Atomic rename
-        if let Err(e) = tokio::fs::rename(&temp_path, target).await {
+        preserve_file_permissions(&resolved_target, &temp_path);
+
+        if let Err(e) = tokio::fs::rename(&temp_path, &resolved_target).await {
             let _ = tokio::fs::remove_file(&temp_path).await;
             return Err(FileSystemError::Io(e));
         }
@@ -442,7 +548,8 @@ impl FileSystemService {
         Ok(metadata)
     }
 
-    /// Save content atomically using synchronous `std::fs`.
+    /// Save content atomically using synchronous `std::fs`, preserving symlinks (writing
+    /// through to the resolved symlink target) and Unix file permissions/mode.
     pub fn write_atomic_sync<P: AsRef<Path>>(
         &self,
         path: P,
@@ -452,7 +559,6 @@ impl FileSystemService {
 
         let target = path.as_ref();
         if crate::workspace_fs::is_mounted_path(target) {
-            // The remote server writes the file; the tunnel serializes the operation.
             crate::workspace_fs::write(target, content.as_bytes())?;
             let metadata = Self::compute_metadata(target, content)?;
             self.on_did_change.fire(FileChangeEvent {
@@ -461,7 +567,8 @@ impl FileSystemService {
             });
             return Ok(metadata);
         }
-        let parent = match target.parent() {
+        let resolved_target = resolve_atomic_write_target(target)?;
+        let parent = match resolved_target.parent() {
             Some(p) if !p.as_os_str().is_empty() => p,
             _ => Path::new("."),
         };
@@ -469,7 +576,7 @@ impl FileSystemService {
             std::fs::create_dir_all(parent)?;
         }
 
-        let file_stem = target
+        let file_stem = resolved_target
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("document");
@@ -492,7 +599,9 @@ impl FileSystemService {
             return Err(FileSystemError::Io(e));
         }
 
-        if let Err(e) = std::fs::rename(&temp_path, target) {
+        preserve_file_permissions(&resolved_target, &temp_path);
+
+        if let Err(e) = std::fs::rename(&temp_path, &resolved_target) {
             let _ = std::fs::remove_file(&temp_path);
             return Err(FileSystemError::Io(e));
         }
@@ -504,6 +613,83 @@ impl FileSystemService {
         });
 
         Ok(metadata)
+    }
+
+    /// Delete a file or directory, moving it to OS Trash / Recycle Bin when `use_trash` is `true`
+    /// or deleting permanently when `use_trash` is `false`.
+    pub fn delete_path<P: AsRef<Path>>(
+        &self,
+        path: P,
+        use_trash: bool,
+    ) -> Result<(), FileSystemError> {
+        let target = path.as_ref();
+        if crate::workspace_fs::is_mounted_path(target) {
+            let meta = crate::workspace_fs::metadata(target).map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    FileSystemError::NotFound(target.to_path_buf())
+                } else {
+                    FileSystemError::Io(e)
+                }
+            })?;
+            if meta.is_dir() {
+                crate::workspace_fs::remove_dir_all(target)?;
+            } else {
+                crate::workspace_fs::remove_file(target)?;
+            }
+            self.on_did_change.fire(FileChangeEvent {
+                path: target.to_path_buf(),
+                change_type: FileChangeType::Deleted,
+            });
+            return Ok(());
+        }
+
+        if use_trash {
+            self.trash_backend.move_to_trash(target)?;
+        } else {
+            trash::permanent_delete(target)?;
+        }
+
+        self.on_did_change.fire(FileChangeEvent {
+            path: target.to_path_buf(),
+            change_type: FileChangeType::Deleted,
+        });
+        Ok(())
+    }
+
+    /// Delete a file or directory using OS Trash when `use_trash` is `true`, gracefully falling
+    /// back to permanent delete if OS Trash fails (for example on an unsupported filesystem).
+    /// Returns `Ok(true)` if moved to trash, `Ok(false)` if permanently deleted.
+    pub fn delete_path_with_fallback<P: AsRef<Path>>(
+        &self,
+        path: P,
+        use_trash: bool,
+    ) -> Result<bool, FileSystemError> {
+        let target = path.as_ref();
+        if !use_trash || crate::workspace_fs::is_mounted_path(target) {
+            self.delete_path(target, false)?;
+            return Ok(false);
+        }
+        match self.delete_path(target, true) {
+            Ok(()) => Ok(true),
+            Err(FileSystemError::NotFound(p)) => Err(FileSystemError::NotFound(p)),
+            Err(_) => {
+                self.delete_path(target, false)?;
+                Ok(false)
+            }
+        }
+    }
+
+    /// Delete a file or directory respecting `files.enableTrash` from `config` (defaults to `true`).
+    pub fn delete_path_with_config<P: AsRef<Path>>(
+        &self,
+        path: P,
+        config: &crate::configuration::ConfigurationService,
+    ) -> Result<(), FileSystemError> {
+        let target = path.as_ref();
+        let enable_trash = config
+            .get_for_resource::<bool>("files.enableTrash", Some(target))
+            .unwrap_or(true);
+        self.delete_path(target, enable_trash)
     }
 
     /// Compute file metadata (path, mtime, size, content hash).
@@ -544,7 +730,6 @@ impl FileSystemService {
         let disk_mtime = meta.modified.unwrap_or(SystemTime::UNIX_EPOCH);
         let disk_size = meta.len;
 
-        // If size or mtime differs, read content and check hash
         if disk_mtime != expected.mtime || disk_size != expected.size {
             let disk_content = crate::workspace_fs::read_to_string(target)?;
             let disk_hash = hash_content(&disk_content);
@@ -562,10 +747,101 @@ impl FileSystemService {
     }
 }
 
-/// Filesystem watcher backed by `notify::RecommendedWatcher`.
+/// Configuration for [`FileSystemWatcher`] controlling debouncing, `files.watcherExclude`
+/// glob filtering, and polling fallback behavior.
+#[derive(Debug, Clone)]
+pub struct FileSystemWatcherConfig {
+    /// Event coalescing / debounce window.
+    pub debounce: Duration,
+    /// Scan interval when operating in polling fallback mode.
+    pub poll_interval: Duration,
+    /// When `true`, skip OS native watcher and start directly in polling fallback mode.
+    pub force_polling: bool,
+    /// Active `files.watcherExclude` glob patterns.
+    pub exclude_patterns: Vec<String>,
+}
+
+impl Default for FileSystemWatcherConfig {
+    fn default() -> Self {
+        Self {
+            debounce: Duration::from_millis(40),
+            poll_interval: Duration::from_millis(250),
+            force_polling: false,
+            exclude_patterns: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PollEntryMeta {
+    mtime: Option<SystemTime>,
+    len: u64,
+    is_dir: bool,
+}
+
+fn coalesce_change(prev: FileChangeType, next: FileChangeType) -> Option<FileChangeType> {
+    match (prev, next) {
+        (FileChangeType::Created, FileChangeType::Changed) => Some(FileChangeType::Created),
+        (FileChangeType::Created, FileChangeType::Deleted) => None,
+        (FileChangeType::Deleted, FileChangeType::Created) => Some(FileChangeType::Changed),
+        (_, other) => Some(other),
+    }
+}
+
+fn snapshot_watched_roots(
+    roots: &[(PathBuf, bool)],
+    exclude_patterns: &[String],
+) -> HashMap<PathBuf, PollEntryMeta> {
+    let mut out = HashMap::new();
+    let root_refs: Vec<&Path> = roots.iter().map(|(p, _)| p.as_path()).collect();
+    for (root, recursive) in roots {
+        scan_poll_dir(root, *recursive, &root_refs, exclude_patterns, &mut out);
+    }
+    out
+}
+
+fn scan_poll_dir(
+    dir: &Path,
+    recursive: bool,
+    roots: &[&Path],
+    exclude_patterns: &[String],
+    out: &mut HashMap<PathBuf, PollEntryMeta>,
+) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path_matches_any_glob(&path, roots, exclude_patterns) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        let is_dir = meta.is_dir();
+        out.insert(
+            path.clone(),
+            PollEntryMeta {
+                mtime: meta.modified().ok(),
+                len: meta.len(),
+                is_dir,
+            },
+        );
+        if is_dir && recursive {
+            scan_poll_dir(&path, true, roots, exclude_patterns, out);
+        }
+    }
+}
+
+/// Filesystem watcher backed by `notify::RecommendedWatcher` with `files.watcherExclude`
+/// glob filtering, event debouncing/coalescing, and automatic directory-pruning polling fallback.
 /// Emits granular VS Code-style `on_did_create`, `on_did_change`, `on_did_delete` events.
 pub struct FileSystemWatcher {
     watcher: Option<RecommendedWatcher>,
+    watched_roots: Arc<RwLock<Vec<(PathBuf, bool)>>>,
+    exclude_patterns: Arc<RwLock<Vec<String>>>,
+    using_polling: Arc<AtomicBool>,
+    stop_flag: Arc<AtomicBool>,
     pub on_did_create: Emitter<PathBuf>,
     pub on_did_change: Emitter<PathBuf>,
     pub on_did_delete: Emitter<PathBuf>,
@@ -575,15 +851,36 @@ pub struct FileSystemWatcher {
 
 impl FileSystemWatcher {
     pub fn new() -> Result<Self, FileSystemError> {
-        let (tx, rx) = mpsc::channel();
+        Self::with_config(FileSystemWatcherConfig::default())
+    }
 
-        let watcher = RecommendedWatcher::new(
-            move |res| {
-                let _ = tx.send(res);
-            },
-            notify::Config::default(),
-        )
-        .map_err(|e| FileSystemError::WatcherError(e.to_string()))?;
+    /// Create a [`FileSystemWatcher`] configured with custom debounce, `files.watcherExclude`
+    /// globs, and polling fallback settings. Automatically degrades to polling mode if the
+    /// native OS watcher cannot be initialized.
+    pub fn with_config(config: FileSystemWatcherConfig) -> Result<Self, FileSystemError> {
+        let (tx, rx) = mpsc::channel();
+        let watched_roots: Arc<RwLock<Vec<(PathBuf, bool)>>> = Arc::new(RwLock::new(Vec::new()));
+        let exclude_patterns: Arc<RwLock<Vec<String>>> =
+            Arc::new(RwLock::new(config.exclude_patterns));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let (watcher, initial_polling) = if config.force_polling {
+            (None, true)
+        } else {
+            let tx_clone = tx.clone();
+            match RecommendedWatcher::new(
+                move |res| {
+                    let _ = tx_clone.send(res);
+                },
+                notify::Config::default(),
+            ) {
+                Ok(w) => (Some(w), false),
+                Err(_) => (None, true),
+            }
+        };
+        drop(tx);
+
+        let using_polling = Arc::new(AtomicBool::new(initial_polling));
 
         let on_did_create = Emitter::new();
         let on_did_change = Emitter::new();
@@ -594,40 +891,157 @@ impl FileSystemWatcher {
         let change_emitter = on_did_change.clone();
         let delete_emitter = on_did_delete.clone();
         let any_emitter = on_any_event.clone();
+        let roots_bg = Arc::clone(&watched_roots);
+        let excludes_bg = Arc::clone(&exclude_patterns);
+        let polling_bg = Arc::clone(&using_polling);
+        let stop_bg = Arc::clone(&stop_flag);
+        let debounce = config.debounce;
+        let poll_interval = config.poll_interval.max(Duration::from_millis(20));
 
         let worker = std::thread::Builder::new()
             .name("rustcode-fs-watcher".to_string())
             .spawn(move || {
-                while let Ok(event_res) = rx.recv() {
-                    if let Ok(event) = event_res {
-                        for path in event.paths {
-                            let change_type = match event.kind {
-                                EventKind::Create(_) => {
-                                    create_emitter.fire(path.clone());
-                                    FileChangeType::Created
-                                }
-                                EventKind::Modify(_) => {
-                                    change_emitter.fire(path.clone());
-                                    FileChangeType::Changed
-                                }
-                                EventKind::Remove(_) => {
-                                    delete_emitter.fire(path.clone());
-                                    FileChangeType::Deleted
-                                }
-                                _ => continue,
-                            };
-                            any_emitter.fire(FileChangeEvent {
-                                path,
-                                change_type,
-                            });
+                let mut pending: HashMap<PathBuf, (FileChangeType, Instant)> = HashMap::new();
+                let mut last_poll_snapshot: Option<HashMap<PathBuf, PollEntryMeta>> = None;
+                let mut last_poll_at = Instant::now();
+                let tick = debounce
+                    .min(poll_interval)
+                    .min(Duration::from_millis(20))
+                    .max(Duration::from_millis(5));
+
+                let enqueue_event = |path: PathBuf,
+                                         change_type: FileChangeType,
+                                         pending: &mut HashMap<PathBuf, (FileChangeType, Instant)>| {
+                    let excludes = excludes_bg.read();
+                    let roots = roots_bg.read();
+                    let root_refs: Vec<&Path> = roots.iter().map(|(p, _)| p.as_path()).collect();
+                    if path_matches_any_glob(&path, &root_refs, &excludes) {
+                        return;
+                    }
+                    drop(roots);
+                    drop(excludes);
+
+                    let now = Instant::now();
+                    if let Some((existing_kind, _)) = pending.get(&path).copied() {
+                        match coalesce_change(existing_kind, change_type) {
+                            Some(merged) => {
+                                pending.insert(path, (merged, now));
+                            }
+                            None => {
+                                pending.remove(&path);
+                            }
                         }
+                    } else {
+                        pending.insert(path, (change_type, now));
+                    }
+                };
+
+                loop {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+
+                    match rx.recv_timeout(tick) {
+                        Ok(Ok(event)) => {
+                            let kind = match event.kind {
+                                EventKind::Create(_) => Some(FileChangeType::Created),
+                                EventKind::Modify(_) => Some(FileChangeType::Changed),
+                                EventKind::Remove(_) => Some(FileChangeType::Deleted),
+                                _ => None,
+                            };
+                            if let Some(change_type) = kind {
+                                for path in event.paths {
+                                    enqueue_event(path, change_type, &mut pending);
+                                }
+                            }
+                        }
+                        Ok(Err(_)) => {}
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            if !polling_bg.load(Ordering::SeqCst) {
+                                break;
+                            }
+                            std::thread::sleep(tick);
+                        }
+                    }
+
+                    // Polling fallback loop when native OS watcher is unavailable or disabled.
+                    if polling_bg.load(Ordering::SeqCst) {
+                        let now = Instant::now();
+                        if last_poll_snapshot.is_none() {
+                            let roots = roots_bg.read().clone();
+                            let excludes = excludes_bg.read().clone();
+                            if !roots.is_empty() {
+                                last_poll_snapshot =
+                                    Some(snapshot_watched_roots(&roots, &excludes));
+                                last_poll_at = now;
+                            }
+                        } else if now.duration_since(last_poll_at) >= poll_interval {
+                            let roots = roots_bg.read().clone();
+                            let excludes = excludes_bg.read().clone();
+                            let next_snap = snapshot_watched_roots(&roots, &excludes);
+                            if let Some(ref prev_snap) = last_poll_snapshot {
+                                for (p, meta) in &next_snap {
+                                    match prev_snap.get(p) {
+                                        None => {
+                                            enqueue_event(
+                                                p.clone(),
+                                                FileChangeType::Created,
+                                                &mut pending,
+                                            );
+                                        }
+                                        Some(old_meta) if old_meta != meta => {
+                                            enqueue_event(
+                                                p.clone(),
+                                                FileChangeType::Changed,
+                                                &mut pending,
+                                            );
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                for p in prev_snap.keys() {
+                                    if !next_snap.contains_key(p) {
+                                        enqueue_event(
+                                            p.clone(),
+                                            FileChangeType::Deleted,
+                                            &mut pending,
+                                        );
+                                    }
+                                }
+                            }
+                            last_poll_snapshot = Some(next_snap);
+                            last_poll_at = now;
+                        }
+                    }
+
+                    // Flush debounced events whose quiet window has elapsed.
+                    let now = Instant::now();
+                    let ready: Vec<(PathBuf, FileChangeType)> = pending
+                        .iter()
+                        .filter(|(_, (_, ts))| now.duration_since(*ts) >= debounce)
+                        .map(|(path, (kind, _))| (path.clone(), *kind))
+                        .collect();
+
+                    for (path, change_type) in ready {
+                        pending.remove(&path);
+                        match change_type {
+                            FileChangeType::Created => create_emitter.fire(path.clone()),
+                            FileChangeType::Changed => change_emitter.fire(path.clone()),
+                            FileChangeType::Deleted => delete_emitter.fire(path.clone()),
+                        }
+                        any_emitter.fire(FileChangeEvent { path, change_type });
                     }
                 }
             })
             .map_err(|e| FileSystemError::WatcherError(e.to_string()))?;
 
         Ok(Self {
-            watcher: Some(watcher),
+            watcher,
+            watched_roots,
+            exclude_patterns,
+            using_polling,
+            stop_flag,
             on_did_create,
             on_did_change,
             on_did_delete,
@@ -636,30 +1050,80 @@ impl FileSystemWatcher {
         })
     }
 
+    /// Update active `files.watcherExclude` glob patterns dynamically.
+    pub fn set_exclude_patterns(&self, patterns: Vec<String>) {
+        *self.exclude_patterns.write() = patterns;
+    }
+
+    /// Read active `files.watcherExclude` glob patterns from [`ConfigurationService`].
+    pub fn set_exclude_from_config(&self, config: &crate::configuration::ConfigurationService) {
+        let patterns = config
+            .get_value("files.watcherExclude")
+            .map(|v| extract_enabled_globs(&v))
+            .unwrap_or_default();
+        self.set_exclude_patterns(patterns);
+    }
+
+    /// Check whether `path` is currently filtered out by `files.watcherExclude`.
+    pub fn is_excluded(&self, path: &Path) -> bool {
+        let excludes = self.exclude_patterns.read();
+        let roots = self.watched_roots.read();
+        let root_refs: Vec<&Path> = roots.iter().map(|(p, _)| p.as_path()).collect();
+        path_matches_any_glob(path, &root_refs, &excludes)
+    }
+
+    /// Return `true` when this watcher is running in polling fallback mode.
+    pub fn is_using_polling(&self) -> bool {
+        self.using_polling.load(Ordering::SeqCst)
+    }
+
+    /// Explicitly switch to polling fallback mode (dropping any native OS watcher handles).
+    pub fn enable_polling_fallback(&mut self) {
+        self.watcher.take();
+        self.using_polling.store(true, Ordering::SeqCst);
+    }
+
     pub fn watch<P: AsRef<Path>>(&mut self, path: P, recursive: bool) -> Result<(), FileSystemError> {
+        let p = path.as_ref().to_path_buf();
         let mode = if recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
         if let Some(w) = self.watcher.as_mut() {
-            w.watch(path.as_ref(), mode)
-                .map_err(|e| FileSystemError::WatcherError(e.to_string()))?;
+            if let Err(err) = w.watch(&p, mode) {
+                // If native watch fails (e.g. inotify ENOSPC / unsupported network share) on an
+                // existing path, seamlessly degrade to polling fallback instead of failing hard.
+                if p.exists() {
+                    self.watcher.take();
+                    self.using_polling.store(true, Ordering::SeqCst);
+                } else {
+                    return Err(FileSystemError::WatcherError(err.to_string()));
+                }
+            }
         }
+        let mut roots = self.watched_roots.write();
+        roots.retain(|(existing, _)| !paths_equivalent(existing, &p));
+        roots.push((p, recursive));
         Ok(())
     }
 
     pub fn unwatch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), FileSystemError> {
+        let p = path.as_ref();
         if let Some(w) = self.watcher.as_mut() {
-            w.unwatch(path.as_ref())
+            w.unwatch(p)
                 .map_err(|e| FileSystemError::WatcherError(e.to_string()))?;
         }
+        self.watched_roots
+            .write()
+            .retain(|(existing, _)| !paths_equivalent(existing, p));
         Ok(())
     }
 }
 
 impl Disposable for FileSystemWatcher {
     fn dispose(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
         self.watcher.take();
         if let Some(handle) = self._worker_thread.take() {
             let _ = handle.join();
@@ -667,16 +1131,21 @@ impl Disposable for FileSystemWatcher {
     }
 }
 
+impl Drop for FileSystemWatcher {
+    fn drop(&mut self) {
+        self.dispose();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
-
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_sync_atomic_write_and_read() {
-        let tmp_dir = std::env::temp_dir().join(format!("rustcode_test_{}", uuid::Uuid::new_v4().simple()));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rustcode_test_{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let file_path = tmp_dir.join("sample.txt");
 
@@ -688,20 +1157,19 @@ mod tests {
         assert_eq!(meta.size, text.len() as u64);
         assert_eq!(meta.hash, hash_content(text));
 
-        // Read back
         let read = FileSystemService::read_to_string_sync(&file_path).unwrap();
         assert_eq!(read, text);
 
-        // Check conflict (none when clean)
         let conflict = fs.check_conflict(&file_path, &meta).unwrap();
         assert_eq!(conflict, None);
 
-        // External modification causes conflict
         std::fs::write(&file_path, "Modified outside editor!").unwrap();
         let conflict2 = fs.check_conflict(&file_path, &meta).unwrap();
-        assert!(matches!(conflict2, Some(FileConflict::ModifiedOnDisk { .. })));
+        assert!(matches!(
+            conflict2,
+            Some(FileConflict::ModifiedOnDisk { .. })
+        ));
 
-        // Deletion causes conflict
         std::fs::remove_file(&file_path).unwrap();
         let conflict3 = fs.check_conflict(&file_path, &meta).unwrap();
         assert_eq!(conflict3, Some(FileConflict::DeletedOnDisk));
@@ -711,7 +1179,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_async_atomic_write_and_read() {
-        let tmp_dir = std::env::temp_dir().join(format!("rustcode_async_test_{}", uuid::Uuid::new_v4().simple()));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_async_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         tokio::fs::create_dir_all(&tmp_dir).await.unwrap();
         let file_path = tmp_dir.join("async_sample.rs");
 
@@ -729,7 +1200,10 @@ mod tests {
 
     #[test]
     fn test_filesystem_watcher_events() {
-        let tmp_dir = std::env::temp_dir().join(format!("rustcode_watch_test_{}", uuid::Uuid::new_v4().simple()));
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_watch_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let test_file = tmp_dir.join("watched.txt");
 
@@ -743,7 +1217,6 @@ mod tests {
             count_clone.fetch_add(1, Ordering::SeqCst);
         });
 
-        // Trigger filesystem writes
         std::fs::write(&test_file, "init").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(150));
 
@@ -759,27 +1232,231 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[test]
+    fn test_watcher_exclude_globs_debounce_and_polling_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_poll_watch_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let ignored_dir = tmp_dir.join("node_modules").join("pkg");
+        let src_dir = tmp_dir.join("src");
+        std::fs::create_dir_all(&ignored_dir).unwrap();
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let cfg = crate::configuration::ConfigurationService::new();
+        let mut watcher = FileSystemWatcher::with_config(FileSystemWatcherConfig {
+            debounce: Duration::from_millis(30),
+            poll_interval: Duration::from_millis(40),
+            force_polling: true,
+            exclude_patterns: Vec::new(),
+        })
+        .unwrap();
+        assert!(watcher.is_using_polling());
+        watcher.set_exclude_from_config(&cfg);
+        watcher.watch(&tmp_dir, true).unwrap();
+
+        // Glob exclusion checks
+        assert!(watcher.is_excluded(&ignored_dir.join("index.js")));
+        assert!(watcher.is_excluded(&tmp_dir.join("target").join("debug").join("app")));
+        assert!(!watcher.is_excluded(&src_dir.join("main.rs")));
+
+        let events = Arc::new(parking_lot::Mutex::new(Vec::<FileChangeEvent>::new()));
+        let events_bg = Arc::clone(&events);
+        let _sub = watcher.on_any_event.event().attach(move |ev| {
+            events_bg.lock().push(ev.clone());
+        });
+
+        // Allow initial polling snapshot to settle
+        std::thread::sleep(Duration::from_millis(80));
+
+        // Write inside excluded node_modules -> must NOT fire
+        std::fs::write(ignored_dir.join("ignored.js"), "ignored").unwrap();
+        // Write inside watched src -> MUST fire
+        let src_file = src_dir.join("main.rs");
+        std::fs::write(&src_file, "fn main() {}").unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if events
+                .lock()
+                .iter()
+                .any(|e| paths_equivalent(&e.path, &src_file))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let captured = events.lock().clone();
+        assert!(
+            captured
+                .iter()
+                .any(|e| paths_equivalent(&e.path, &src_file)
+                    && e.change_type == FileChangeType::Created),
+            "expected polling fallback to report Created for src/main.rs, got: {captured:?}"
+        );
+        assert!(
+            !captured
+                .iter()
+                .any(|e| e.path.to_string_lossy().contains("ignored.js")),
+            "excluded node_modules file should not emit watcher events: {captured:?}"
+        );
+
+        watcher.dispose();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_glob_matcher_patterns() {
+        assert!(glob_matches("**/.git/objects/**", "/ws/.git/objects/ab/1234"));
+        assert!(glob_matches("**/node_modules/*/**", "node_modules/lodash/index.js"));
+        assert!(glob_matches("**/*.{tmp,bak,swp}", "dir/file.swp"));
+        assert!(!glob_matches("**/*.{tmp,bak,swp}", "dir/file.rs"));
+        assert!(glob_matches("src/file_[0-9].rs", "src/file_4.rs"));
+        assert!(!glob_matches("src/file_[!0-9].rs", "src/file_4.rs"));
+        assert!(glob_matches("**/target/**", "C:\\proj\\target\\debug\\bin.exe"));
+    }
+
+    #[test]
+    fn test_trash_backend_enable_trash_and_fallback() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_trash_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sandbox = tmp_dir.join("mock_recycle_bin");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let mock_trash = Arc::new(MockTrashBackend::with_sandbox_dir(sandbox.clone()));
+        let fs = FileSystemService::with_trash_backend(mock_trash.clone());
+
+        // 1. files.enableTrash = true (default) sends file to trash backend
+        let cfg = crate::configuration::ConfigurationService::new();
+        let f1 = tmp_dir.join("trash_me.txt");
+        std::fs::write(&f1, "recoverable").unwrap();
+        fs.delete_path_with_config(&f1, &cfg).unwrap();
+        assert!(!f1.exists());
+        assert_eq!(mock_trash.trashed_paths(), vec![f1.clone()]);
+        assert!(sandbox.join("trash_me.txt").is_file());
+
+        // 2. files.enableTrash = false permanently deletes without touching trash backend
+        cfg.update(
+            "files.enableTrash",
+            serde_json::json!(false),
+            crate::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        let f2 = tmp_dir.join("perm_delete.txt");
+        std::fs::write(&f2, "gone").unwrap();
+        fs.delete_path_with_config(&f2, &cfg).unwrap();
+        assert!(!f2.exists());
+        assert_eq!(mock_trash.trashed_paths().len(), 1);
+
+        // 3. Fallback to permanent delete when trash backend fails
+        mock_trash.set_failure(Some("unsupported filesystem".to_string()));
+        let f3 = tmp_dir.join("fallback.txt");
+        std::fs::write(&f3, "fallback").unwrap();
+        let used_trash = fs.delete_path_with_fallback(&f3, true).unwrap();
+        assert!(!used_trash);
+        assert!(!f3.exists());
+
+        // 4. Freedesktop .trashinfo RFC-3986 formatting
+        let info = format_freedesktop_trashinfo(
+            Path::new("/home/dev/my file #1?.rs"),
+            "2026-12-04T22:00:00",
+        );
+        assert!(info.contains("[Trash Info]\n"));
+        assert!(info.contains("Path=/home/dev/my%20file%20%231%3F.rs\n"));
+        assert!(info.contains("DeletionDate=2026-12-04T22:00:00\n"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_atomic_save_preserves_symlink_and_unix_permissions() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_sym_perm_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let real_file = tmp_dir.join("real_target.sh");
+        let link_file = tmp_dir.join("link_target.sh");
+        std::fs::write(&real_file, "#!/bin/sh\necho old\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real_file, std::fs::Permissions::from_mode(0o751)).unwrap();
+        }
+
+        let fs = FileSystemService::new();
+
+        // Try creating a symlink (on Windows without Developer Mode / admin privilege this may
+        // return PermissionDenied; when supported, verify symlink preservation end-to-end).
+        #[cfg(unix)]
+        let symlink_res = std::os::unix::fs::symlink(&real_file, &link_file);
+        #[cfg(windows)]
+        let symlink_res = std::os::windows::fs::symlink_file(&real_file, &link_file);
+
+        if symlink_res.is_ok() {
+            fs.write_atomic_sync(&link_file, "#!/bin/sh\necho new\n")
+                .unwrap();
+            // Symlink MUST still be a symlink, and the underlying real file MUST have new content!
+            assert!(
+                std::fs::symlink_metadata(&link_file)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink(),
+                "atomic save must preserve symlink instead of replacing it with a regular file"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&real_file).unwrap(),
+                "#!/bin/sh\necho new\n"
+            );
+        } else {
+            // Even without OS symlink privilege, atomic save on real file still preserves permissions
+            fs.write_atomic_sync(&real_file, "#!/bin/sh\necho new\n")
+                .unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&real_file).unwrap(),
+                "#!/bin/sh\necho new\n"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&real_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o751, "Unix mode bits must be preserved on atomic save");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
     #[tokio::test]
     async fn test_atomic_write_relative_paths() {
         let fs = FileSystemService::new();
         let filename = format!(".test_rel_{}.txt", uuid::Uuid::new_v4().simple());
         let content = "Relative file atomic persistence";
 
-        // Sync write
         let meta_sync = fs.write_atomic_sync(&filename, content).unwrap();
         assert_eq!(meta_sync.size, content.len() as u64);
-        assert_eq!(FileSystemService::read_to_string_sync(&filename).unwrap(), content);
+        assert_eq!(
+            FileSystemService::read_to_string_sync(&filename).unwrap(),
+            content
+        );
         let _ = std::fs::remove_file(&filename);
 
-        // Async write
         let meta_async = fs.write_atomic(&filename, content).await.unwrap();
         assert_eq!(meta_async.size, content.len() as u64);
-        assert_eq!(FileSystemService::read_to_string(&filename).await.unwrap(), content);
+        assert_eq!(
+            FileSystemService::read_to_string(&filename).await.unwrap(),
+            content
+        );
         let _ = tokio::fs::remove_file(&filename).await;
     }
 
     #[test]
-    fn test_file_uri_to_path_cross_platform() {
+    fn test_file_uri_to_path_cross_platform_and_rfc8089_percent_encoding() {
         assert_eq!(
             file_uri_to_path("file:///workspace/my%20file.rs"),
             PathBuf::from("/workspace/my file.rs")
@@ -792,18 +1469,34 @@ mod tests {
             file_uri_to_path("FILE://LOCALHOST/tmp/demo.txt"),
             PathBuf::from("/tmp/demo.txt")
         );
-        // Raw non-URI paths preserve literal percent sequences
         assert_eq!(
             file_uri_to_path("relative/100%20literal.txt"),
             PathBuf::from("relative/100%20literal.txt")
         );
-        // Round-trip Unix path including literal '%'
-        let literal_pct = Path::new("/workspace/100%20literal.rs");
-        assert_eq!(path_to_file_uri(literal_pct), "file:///workspace/100%2520literal.rs");
-        assert_eq!(file_uri_to_path(&path_to_file_uri(literal_pct)), literal_pct);
-        assert_eq!(path_to_file_uri(Path::new("/workspace/main.rs")), "file:///workspace/main.rs");
 
-        // Hostname starting with "localhost" must NOT be stripped as "localhost"
+        // RFC 8089 percent-encoding: spaces, #, ?, %, non-ASCII UTF-8 bytes
+        let literal_pct = Path::new("/workspace/100%20literal.rs");
+        assert_eq!(
+            path_to_file_uri(literal_pct),
+            "file:///workspace/100%2520literal.rs"
+        );
+        assert_eq!(
+            file_uri_to_path(&path_to_file_uri(literal_pct)),
+            literal_pct
+        );
+        assert_eq!(
+            path_to_file_uri(Path::new("/workspace/main.rs")),
+            "file:///workspace/main.rs"
+        );
+
+        let special_unix = Path::new("/workspace/my dir/file #1?v=2 100% café 日本語.rs");
+        let special_uri = path_to_file_uri(special_unix);
+        assert_eq!(
+            special_uri,
+            "file:///workspace/my%20dir/file%20%231%3Fv=2%20100%25%20caf%C3%A9%20%E6%97%A5%E6%9C%AC%E8%AA%9E.rs"
+        );
+        assert_eq!(file_uri_to_path(&special_uri), special_unix);
+
         let lh_path = file_uri_to_path("file://localhostname/share/file.txt");
         assert!(!lh_path.to_string_lossy().starts_with("name/"));
 
@@ -812,10 +1505,6 @@ mod tests {
             assert_eq!(
                 file_uri_to_path("file:///C:/Users/dev/main.rs"),
                 PathBuf::from(r"C:\Users\dev\main.rs")
-            );
-            assert_eq!(
-                file_uri_to_path("file:///C:/Users/dev/main.rs").to_string_lossy(),
-                r"C:\Users\dev\main.rs"
             );
             assert_eq!(
                 file_uri_to_path("file:///c%3A/Users/dev/my%20app.rs"),
@@ -833,12 +1522,14 @@ mod tests {
                 file_uri_to_path(r"file://C:\Users\dev\main.rs"),
                 PathBuf::from(r"C:\Users\dev\main.rs")
             );
-            // Bare drive root URI becomes absolute C:\ (not drive-relative C:)
             let bare_drive = file_uri_to_path("file:///C:");
-            assert!(bare_drive.is_absolute(), "expected absolute drive root, got {:?}", bare_drive);
+            assert!(
+                bare_drive.is_absolute(),
+                "expected absolute drive root, got {:?}",
+                bare_drive
+            );
             assert_eq!(bare_drive, PathBuf::from(r"C:\"));
 
-            // UNC file:// URIs (2-slash RFC 8089, 4-slash, and localhostname host)
             assert_eq!(
                 file_uri_to_path("file://server/share/dir/my%20file.txt"),
                 PathBuf::from(r"\\server\share\dir\my file.txt")
@@ -852,7 +1543,6 @@ mod tests {
                 PathBuf::from(r"\\localhostname\share\file.txt")
             );
 
-            // path_to_file_uri on Windows drive, verbatim, and UNC paths
             assert_eq!(
                 path_to_file_uri(Path::new(r"C:\Users\dev\main.rs")),
                 "file:///C:/Users/dev/main.rs"
@@ -866,7 +1556,23 @@ mod tests {
                 "file://server/share/dir/main.rs"
             );
 
-            // Case-insensitive & verbatim-normalized prefix/equality helpers
+            // RFC 8089 percent-encoding on Windows drive & UNC paths with spaces, #, ?, %, UTF-8
+            let win_special = Path::new(r"C:\Users\dev\my file #1?q=1 50% café.rs");
+            let win_uri = path_to_file_uri(win_special);
+            assert_eq!(
+                win_uri,
+                "file:///C:/Users/dev/my%20file%20%231%3Fq=1%2050%25%20caf%C3%A9.rs"
+            );
+            assert_eq!(file_uri_to_path(&win_uri), win_special);
+
+            let unc_special = Path::new(r"\\server\share\my folder\doc #2?.txt");
+            let unc_uri = path_to_file_uri(unc_special);
+            assert_eq!(
+                unc_uri,
+                "file://server/share/my%20folder/doc%20%232%3F.txt"
+            );
+            assert_eq!(file_uri_to_path(&unc_uri), unc_special);
+
             assert!(path_starts_with(
                 Path::new(r"\\?\C:\Users\Dev\Proj\src\lib.rs"),
                 Path::new(r"c:\users\dev\proj")

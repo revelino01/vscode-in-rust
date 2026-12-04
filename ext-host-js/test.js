@@ -3285,6 +3285,30 @@ exec.end(true, 200);
     assert(tcWithNew instanceof vscode.ThemeColor && tcWithNew.id === 'editor.background', 'ThemeColor with new failed');
     const tiNoNew = vscode.ThemeIcon('bug');
     assert(tiNoNew instanceof vscode.ThemeIcon && tiNoNew.id === 'bug', 'ThemeIcon without new failed');
+
+    // 6. Security regression (CWE-1321): config default expansion & deepMergeConfig must block prototype pollution
+    vscode.workspace._registerExtensionConfigDefaults({
+      contributes: {
+        configuration: {
+          properties: {
+            '__proto__.polluted': { type: 'boolean', default: true },
+            'foo.__proto__.polluted': { type: 'boolean', default: true },
+            'constructor.prototype.polluted': { type: 'boolean', default: true },
+            'safeProtoTest.ok': { type: 'boolean', default: true },
+          },
+        },
+        configurationDefaults: JSON.parse('{"__proto__":{"polluted":true},"nested":{"__proto__":{"polluted2":true}}}'),
+      },
+    });
+    rpc.dispatchNotification('workspace.onDidChangeConfiguration', {
+      config: JSON.parse('{"__proto__":{"polluted":true},"constructor":{"prototype":{"polluted":true}},"__proto__.polluted":true,"safeProtoTest.fromHost":7}'),
+      defaults: JSON.parse('{"__proto__":{"polluted":true},"constructor.prototype.polluted":true}'),
+      affectedKeys: ['*'],
+    });
+    assert(({}).polluted === undefined && Object.prototype.polluted === undefined, 'Object.prototype.polluted must remain undefined');
+    assert(({}).polluted2 === undefined && Object.prototype.polluted2 === undefined, 'Object.prototype.polluted2 must remain undefined');
+    const safeCfg = vscode.workspace.getConfiguration('safeProtoTest');
+    assert(safeCfg.ok === true && safeCfg.fromHost === 7, 'Legitimate config keys must still merge cleanly after filtering unsafe keys');
   }
 
   console.log('All JavaScript extension host tests passed successfully!');

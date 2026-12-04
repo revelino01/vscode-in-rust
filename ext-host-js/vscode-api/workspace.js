@@ -135,15 +135,22 @@ function traverseConfigSection(root, section) {
   return undefined;
 }
 
+function isUnsafeConfigKey(key) {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
 function setNestedConfigValue(root, path, value) {
   if (!root || typeof root !== 'object' || !path) {
     return;
   }
   const parts = path.split('.');
+  if (parts.some(isUnsafeConfigKey)) {
+    return;
+  }
   let cur = root;
   for (let i = 0; i < parts.length - 1; i++) {
     const k = parts[i];
-    if (!cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) {
+    if (!hasOwn(cur, k) || !cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) {
       cur[k] = {};
     }
     cur = cur[k];
@@ -155,15 +162,22 @@ function deleteNestedConfigValue(root, path) {
   if (!root || typeof root !== 'object' || !path) {
     return;
   }
-  delete root[path];
   const parts = path.split('.');
+  if (isUnsafeConfigKey(path) || parts.some(isUnsafeConfigKey)) {
+    return;
+  }
+  if (hasOwn(root, path)) {
+    delete root[path];
+  }
   let cur = root;
   for (let i = 0; i < parts.length - 1; i++) {
-    if (!cur || typeof cur !== 'object') return;
-    cur = cur[parts[i]];
+    const k = parts[i];
+    if (!cur || typeof cur !== 'object' || !hasOwn(cur, k)) return;
+    cur = cur[k];
   }
-  if (cur && typeof cur === 'object') {
-    delete cur[parts[parts.length - 1]];
+  const leaf = parts[parts.length - 1];
+  if (cur && typeof cur === 'object' && hasOwn(cur, leaf)) {
+    delete cur[leaf];
   }
 }
 
@@ -171,11 +185,25 @@ function deepMergeConfig(target, src) {
   if (!src || typeof src !== 'object' || Array.isArray(src)) {
     return src;
   }
-  const out = target && typeof target === 'object' && !Array.isArray(target) ? { ...target } : {};
+  const out = {};
+  if (target && typeof target === 'object' && !Array.isArray(target)) {
+    for (const key of Object.keys(target)) {
+      if (isUnsafeConfigKey(key)) {
+        continue;
+      }
+      out[key] = target[key];
+    }
+  }
   for (const key of Object.keys(src)) {
+    if (isUnsafeConfigKey(key)) {
+      continue;
+    }
     const val = src[key];
-    if (val && typeof val === 'object' && !Array.isArray(val) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) {
-      out[key] = deepMergeConfig(out[key], val);
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const existing = hasOwn(out, key) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])
+        ? out[key]
+        : {};
+      out[key] = deepMergeConfig(existing, val);
     } else {
       out[key] = val;
     }
@@ -189,9 +217,12 @@ function expandDottedConfigObject(raw) {
   }
   const out = {};
   for (const [key, val] of Object.entries(raw)) {
+    if (isUnsafeConfigKey(key)) {
+      continue;
+    }
     if (key.startsWith('[') && key.endsWith(']') && val && typeof val === 'object' && !Array.isArray(val)) {
       const expandedBlock = expandDottedConfigObject(val);
-      out[key] = out[key] && typeof out[key] === 'object'
+      out[key] = hasOwn(out, key) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])
         ? deepMergeConfig(out[key], expandedBlock)
         : expandedBlock;
       continue;
@@ -201,10 +232,13 @@ function expandDottedConfigObject(raw) {
       : val;
     if (key.indexOf('.') !== -1) {
       const parts = key.split('.');
+      if (parts.some(isUnsafeConfigKey)) {
+        continue;
+      }
       let cur = out;
       for (let i = 0; i < parts.length - 1; i++) {
         const seg = parts[i];
-        if (!cur[seg] || typeof cur[seg] !== 'object' || Array.isArray(cur[seg])) {
+        if (!hasOwn(cur, seg) || !cur[seg] || typeof cur[seg] !== 'object' || Array.isArray(cur[seg])) {
           cur[seg] = {};
         }
         cur = cur[seg];
@@ -214,6 +248,7 @@ function expandDottedConfigObject(raw) {
         normalizedVal &&
         typeof normalizedVal === 'object' &&
         !Array.isArray(normalizedVal) &&
+        hasOwn(cur, leaf) &&
         cur[leaf] &&
         typeof cur[leaf] === 'object' &&
         !Array.isArray(cur[leaf])
@@ -226,6 +261,7 @@ function expandDottedConfigObject(raw) {
       normalizedVal &&
       typeof normalizedVal === 'object' &&
       !Array.isArray(normalizedVal) &&
+      hasOwn(out, key) &&
       out[key] &&
       typeof out[key] === 'object' &&
       !Array.isArray(out[key])
@@ -246,7 +282,7 @@ function registerExtensionConfigDefaults(packageJSON) {
   if (!contributes || typeof contributes !== 'object') {
     return;
   }
-  const extracted = {};
+  const extracted = Object.create(null);
   const cfg = contributes.configuration;
   const schemas = Array.isArray(cfg) ? cfg : (cfg && typeof cfg === 'object' ? [cfg] : []);
   for (const schema of schemas) {
@@ -254,6 +290,9 @@ function registerExtensionConfigDefaults(packageJSON) {
       continue;
     }
     for (const [propKey, propDef] of Object.entries(schema.properties)) {
+      if (isUnsafeConfigKey(propKey) || propKey.split('.').some(isUnsafeConfigKey)) {
+        continue;
+      }
       if (propDef && typeof propDef === 'object' && hasOwn(propDef, 'default')) {
         extracted[propKey] = propDef.default;
       }
@@ -261,6 +300,9 @@ function registerExtensionConfigDefaults(packageJSON) {
   }
   if (contributes.configurationDefaults && typeof contributes.configurationDefaults === 'object') {
     for (const [k, v] of Object.entries(contributes.configurationDefaults)) {
+      if (isUnsafeConfigKey(k) || k.split('.').some(isUnsafeConfigKey)) {
+        continue;
+      }
       extracted[k] = v;
     }
   }

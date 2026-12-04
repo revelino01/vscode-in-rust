@@ -613,11 +613,13 @@ impl WorkbenchWindow {
         detail_view.pre_release = pre_release;
         detail_view.installing = self.view.extensions_view.is_installing(id);
         detail_view.available_update = available_update;
+        detail_view.color_theme = Some(self.theme.resolved_theme_for_config(&self.config));
 
         if let Some(meta) = &cached_meta {
             detail_view.apply_metadata(meta);
         }
         if let Some(ext) = &installed_ext {
+            detail_view.base_dir = Some(ext.root_dir.clone());
             detail_view.apply_manifest(ext.manifest.clone());
             if readme_md.is_none() {
                 detail_view.readme_md = read_local_extension_doc(&ext.root_dir, README_CANDIDATES);
@@ -684,6 +686,7 @@ impl WorkbenchWindow {
             .get(&extension_id.trim().to_ascii_lowercase())
             .cloned();
         if let Some(ext) = installed_ext {
+            detail.base_dir = Some(ext.root_dir.clone());
             detail.version = ext.manifest.version.clone();
             if detail.readme_md.is_none() {
                 detail.readme_md = read_local_extension_doc(&ext.root_dir, README_CANDIDATES);
@@ -1513,15 +1516,15 @@ mod tests {
         let pending = window.take_pending_installed_extensions();
         assert_eq!(pending.len(), 1);
         assert_eq!(pending[0].id(), "localpub.local-demo");
-        assert!(
-            window
-                .view
-                .editor_area
-                .extension_detail_views
-                .get("extension-detail:localpub.local-demo")
-                .unwrap()
-                .installed
-        );
+        let detail = window
+            .view
+            .editor_area
+            .extension_detail_views
+            .get("extension-detail:localpub.local-demo")
+            .unwrap();
+        assert!(detail.installed);
+        assert!(detail.color_theme.is_some());
+        assert!(detail.base_dir.is_some());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

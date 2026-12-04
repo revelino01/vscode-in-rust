@@ -1771,13 +1771,18 @@ impl ScmView {
             }
         }
 
-        // Status badge: M / A / D / U / R / C
+        // Status badge: M / A / D / U / R / C (using theme `gitDecoration.*` tokens)
         let badge = entry.status.badge_str();
-        let badge_color = match entry.status {
-            GitStatusKind::Modified => theme.editor_warning_foreground,
-            GitStatusKind::Added | GitStatusKind::Untracked => theme.editor_info_foreground,
-            GitStatusKind::Deleted | GitStatusKind::Conflicted => theme.editor_error_foreground,
-            GitStatusKind::Renamed => theme.editor_info_foreground,
+        let badge_color = match (entry.status, entry.is_staged) {
+            (GitStatusKind::Modified, true) => theme.git.stage_modified,
+            (GitStatusKind::Modified, false) => theme.git.modified,
+            (GitStatusKind::Added, _) => theme.git.added,
+            (GitStatusKind::Untracked, _) => theme.git.untracked,
+            (GitStatusKind::Deleted, true) => theme.git.stage_deleted,
+            (GitStatusKind::Deleted, false) => theme.git.deleted,
+            (GitStatusKind::Conflicted, _) => theme.git.conflicting,
+            (GitStatusKind::Renamed, true) => theme.git.stage_renamed,
+            (GitStatusKind::Renamed, false) => theme.git.renamed,
         };
         scene.push_text(
             GlyphRun::new(

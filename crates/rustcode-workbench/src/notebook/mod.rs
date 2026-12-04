@@ -3,8 +3,9 @@
 use parking_lot::RwLock;
 use rustcode_editor::{GrammarRegistry, GrammarState, SyntaxHighlighter};
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent, MouseButton, Point,
-    Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    measure_markdown, render_markdown, Edges, EventResult, FontMetrics, GlyphRun, InputEvent,
+    KeyCode, KeyEvent, MarkdownRenderOptions, MouseButton, Point, Quad, Rect, Scene, View,
+    WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::{ColorTheme, ThemeService};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -1776,10 +1777,17 @@ impl NotebookEditorView {
         }
     }
 
+    pub fn set_theme(&mut self, theme: ColorTheme) {
+        self.theme = theme;
+    }
+
     pub fn execute_cell(&mut self, index: usize) {
         let Some(kind) = self.document.cells.get(index).map(|cell| cell.kind) else {
             return;
         };
+        if kind == CellKind::Markdown && self.active_cell_index == Some(index) {
+            self.editing_cell = false;
+        }
         if kind == CellKind::Code {
             if self.external_kernel.is_some() {
                 self.request_execution(vec![index]);
@@ -1934,18 +1942,59 @@ impl NotebookEditorView {
         lines
     }
 
-    fn measure_cell_height(&self, cell: &NotebookCell, font: &FontMetrics) -> f32 {
+    fn markdown_render_options(&self, theme: &WorkbenchThemeStyles) -> MarkdownRenderOptions<'_> {
+        MarkdownRenderOptions {
+            scroll_top: 0.0,
+            padding: 8.0,
+            scale_factor: 1.0,
+            base_dir: self.document.path.as_deref().and_then(|p| p.parent()),
+            color_theme: Some(&self.theme),
+            monospace_font: None,
+            hovered_point: None,
+            default_foreground: Some(theme.editor_foreground),
+            draw_scrollbar: false,
+            clip_to_bounds: true,
+        }
+    }
+
+    fn measure_cell_source_height(
+        &self,
+        cell: &NotebookCell,
+        is_editing: bool,
+        src_w: f32,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+    ) -> f32 {
+        let line_h = font.line_height.max(16.0);
+        if cell.kind == CellKind::Markdown && !is_editing {
+            if cell.source.trim().is_empty() {
+                return line_h + 12.0;
+            }
+            let opts = self.markdown_render_options(theme);
+            return measure_markdown(&cell.source, src_w, theme, font, &opts).max(line_h + 12.0);
+        }
+        let src_lines = Self::cell_source_lines(&cell.source).len().max(1) as f32;
+        src_lines * line_h + 12.0
+    }
+
+    fn measure_cell_height(
+        &self,
+        cell: &NotebookCell,
+        is_editing: bool,
+        src_w: f32,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+    ) -> (f32, f32) {
         let header_h = 26.0;
         let line_h = font.line_height.max(16.0);
-        let src_lines = Self::cell_source_lines(&cell.source).len().max(1) as f32;
-        let src_box_h = src_lines * line_h + 12.0;
+        let src_box_h = self.measure_cell_source_height(cell, is_editing, src_w, theme, font);
         let out_lines = Self::cell_output_lines(cell);
         let out_h = if out_lines.is_empty() {
             0.0
         } else {
             (out_lines.len() as f32 * line_h + 14.0) + 6.0
         };
-        header_h + src_box_h + out_h + 12.0
+        (src_box_h, header_h + src_box_h + out_h + 12.0)
     }
 }
 
@@ -2054,12 +2103,17 @@ impl View for NotebookEditorView {
         let pad_x = 12.0f32;
         let pad_y = 10.0f32;
 
+        let card_x = body_rect.min_x() + pad_x;
+        let card_w = (body_rect.width() - pad_x * 2.0).max(60.0);
+        let src_w = (card_w - 16.0).max(20.0);
+
         let mut total_h = pad_y;
         let mut cell_heights = Vec::with_capacity(self.document.cells.len());
-        for cell in &self.document.cells {
-            let h = self.measure_cell_height(cell, font);
-            cell_heights.push(h);
-            total_h += h + cell_gap;
+        for (idx, cell) in self.document.cells.iter().enumerate() {
+            let is_editing = self.active_cell_index == Some(idx) && self.editing_cell;
+            let (src_h, card_h) = self.measure_cell_height(cell, is_editing, src_w, theme, font);
+            cell_heights.push((src_h, card_h));
+            total_h += card_h + cell_gap;
         }
         total_h += pad_y;
 
@@ -2089,11 +2143,9 @@ impl View for NotebookEditorView {
             .unwrap_or_else(|| raw_grammar.clone());
 
         let mut cur_y = body_rect.min_y() + pad_y - clamped_scroll;
-        let card_x = body_rect.min_x() + pad_x;
-        let card_w = (body_rect.width() - pad_x * 2.0).max(60.0);
 
         for (idx, cell) in self.document.cells.iter().enumerate() {
-            let card_h = cell_heights[idx];
+            let (src_box_h, card_h) = cell_heights[idx];
             let card_rect = Rect::from_xywh(card_x, cur_y, card_w, card_h);
 
             // Skip cells completely outside viewport
@@ -2209,12 +2261,10 @@ impl View for NotebookEditorView {
                 }
 
                 // Source area
-                let src_lines = Self::cell_source_lines(&cell.source);
-                let src_box_h = src_lines.len().max(1) as f32 * line_h + 12.0;
                 let src_rect = Rect::from_xywh(
                     card_x + 8.0,
                     cur_y + header_h + 4.0,
-                    (card_w - 16.0).max(20.0),
+                    src_w,
                     src_box_h,
                 );
                 scene.push_quad(
@@ -2224,90 +2274,124 @@ impl View for NotebookEditorView {
                         .with_corner_radius(3.0),
                 );
 
-                let grammar = match cell.kind {
-                    CellKind::Code => &code_grammar,
-                    CellKind::Markdown => &md_grammar,
-                    CellKind::Raw => &raw_grammar,
-                };
-                let mut grammar_state: Option<GrammarState> = None;
-
-                for (line_idx, line) in src_lines.iter().enumerate() {
-                    let ly = src_rect.min_y() + 6.0 + line_idx as f32 * line_h;
-                    let lx = src_rect.min_x() + 8.0;
-                    let (spans, next_state) =
-                        grammar.tokenize_line(line, grammar_state.as_ref());
-                    grammar_state = next_state;
-
-                    if spans.is_empty() {
+                if cell.kind == CellKind::Markdown && !(is_active && self.editing_cell) {
+                    if cell.source.trim().is_empty() {
                         scene.push_text(GlyphRun::new(
-                            (*line).to_string(),
-                            Point::new(lx, ly),
-                            Rect::from_xywh(lx, ly, (src_rect.width() - 16.0).max(10.0), line_h),
-                            theme.editor_foreground,
+                            "Click or press Enter to edit Markdown".to_string(),
+                            Point::new(src_rect.min_x() + 8.0, src_rect.min_y() + 6.0),
+                            Rect::from_xywh(
+                                src_rect.min_x() + 8.0,
+                                src_rect.min_y() + 6.0,
+                                (src_rect.width() - 16.0).max(10.0),
+                                line_h,
+                            ),
+                            theme.chrome.description_fg,
                             font.font_size,
                         ));
                     } else {
-                        let mut last_byte = 0usize;
-                        let mut cur_tx = lx;
-                        for span in &spans {
-                            let start = span.start.min(line.len());
-                            let end = span.end.min(line.len());
-                            if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
-                                continue;
+                        let md_opts = self.markdown_render_options(theme);
+                        let _ = render_markdown(
+                            &cell.source,
+                            src_rect,
+                            theme,
+                            font,
+                            &md_opts,
+                            scene,
+                        );
+                    }
+                } else {
+                    let src_lines = Self::cell_source_lines(&cell.source);
+                    let grammar = match cell.kind {
+                        CellKind::Code => &code_grammar,
+                        CellKind::Markdown => &md_grammar,
+                        CellKind::Raw => &raw_grammar,
+                    };
+                    let mut grammar_state: Option<GrammarState> = None;
+
+                    for (line_idx, line) in src_lines.iter().enumerate() {
+                        let ly = src_rect.min_y() + 6.0 + line_idx as f32 * line_h;
+                        let lx = src_rect.min_x() + 8.0;
+                        let (spans, next_state) =
+                            grammar.tokenize_line(line, grammar_state.as_ref());
+                        grammar_state = next_state;
+
+                        if spans.is_empty() {
+                            scene.push_text(GlyphRun::new(
+                                (*line).to_string(),
+                                Point::new(lx, ly),
+                                Rect::from_xywh(
+                                    lx,
+                                    ly,
+                                    (src_rect.width() - 16.0).max(10.0),
+                                    line_h,
+                                ),
+                                theme.editor_foreground,
+                                font.font_size,
+                            ));
+                        } else {
+                            let mut last_byte = 0usize;
+                            let mut cur_tx = lx;
+                            for span in &spans {
+                                let start = span.start.min(line.len());
+                                let end = span.end.min(line.len());
+                                if !line.is_char_boundary(start) || !line.is_char_boundary(end) {
+                                    continue;
+                                }
+                                if start > last_byte && line.is_char_boundary(last_byte) {
+                                    let gap = &line[last_byte..start];
+                                    let w = font.text_width(gap);
+                                    scene.push_text(GlyphRun::new(
+                                        gap.to_string(),
+                                        Point::new(cur_tx, ly),
+                                        Rect::from_xywh(cur_tx, ly, w.max(1.0), line_h),
+                                        theme.editor_foreground,
+                                        font.font_size,
+                                    ));
+                                    cur_tx += w;
+                                }
+                                if end > start {
+                                    let tok_str = &line[start..end];
+                                    let w = font.text_width(tok_str);
+                                    let color =
+                                        SyntaxHighlighter::resolve_color(&self.theme, span.scope);
+                                    let mut run = GlyphRun::new(
+                                        tok_str.to_string(),
+                                        Point::new(cur_tx, ly),
+                                        Rect::from_xywh(cur_tx, ly, w.max(1.0), line_h),
+                                        color,
+                                        font.font_size,
+                                    );
+                                    run = run.with_style(
+                                        span.metadata.is_bold(),
+                                        span.metadata.is_italic(),
+                                        span.metadata.is_underline(),
+                                    );
+                                    scene.push_text(run);
+                                    cur_tx += w;
+                                }
+                                last_byte = end;
                             }
-                            if start > last_byte && line.is_char_boundary(last_byte) {
-                                let gap = &line[last_byte..start];
-                                let w = font.text_width(gap);
+                            if last_byte < line.len() && line.is_char_boundary(last_byte) {
+                                let tail = &line[last_byte..];
+                                let w = font.text_width(tail);
                                 scene.push_text(GlyphRun::new(
-                                    gap.to_string(),
+                                    tail.to_string(),
                                     Point::new(cur_tx, ly),
                                     Rect::from_xywh(cur_tx, ly, w.max(1.0), line_h),
                                     theme.editor_foreground,
                                     font.font_size,
                                 ));
-                                cur_tx += w;
                             }
-                            if end > start {
-                                let tok_str = &line[start..end];
-                                let w = font.text_width(tok_str);
-                                let color = SyntaxHighlighter::resolve_color(&self.theme, span.scope);
-                                let mut run = GlyphRun::new(
-                                    tok_str.to_string(),
-                                    Point::new(cur_tx, ly),
-                                    Rect::from_xywh(cur_tx, ly, w.max(1.0), line_h),
-                                    color,
-                                    font.font_size,
-                                );
-                                run = run.with_style(
-                                    span.metadata.is_bold(),
-                                    span.metadata.is_italic(),
-                                    span.metadata.is_underline(),
-                                );
-                                scene.push_text(run);
-                                cur_tx += w;
-                            }
-                            last_byte = end;
                         }
-                        if last_byte < line.len() && line.is_char_boundary(last_byte) {
-                            let tail = &line[last_byte..];
-                            let w = font.text_width(tail);
-                            scene.push_text(GlyphRun::new(
-                                tail.to_string(),
-                                Point::new(cur_tx, ly),
-                                Rect::from_xywh(cur_tx, ly, w.max(1.0), line_h),
-                                theme.editor_foreground,
-                                font.font_size,
-                            ));
-                        }
-                    }
 
-                    // Cursor bar at end of last line when editing this cell
-                    if is_active && self.editing_cell && line_idx + 1 == src_lines.len() {
-                        let cursor_x = lx + font.text_width(line);
-                        scene.push_quad(
-                            Quad::new(Rect::from_xywh(cursor_x, ly + 1.0, 2.0, line_h - 2.0))
-                                .with_background(theme.editor_cursor),
-                        );
+                        // Cursor bar at end of last line when editing this cell
+                        if is_active && self.editing_cell && line_idx + 1 == src_lines.len() {
+                            let cursor_x = lx + font.text_width(line);
+                            scene.push_quad(
+                                Quad::new(Rect::from_xywh(cursor_x, ly + 1.0, 2.0, line_h - 2.0))
+                                    .with_background(theme.editor_cursor),
+                            );
+                        }
                     }
                 }
 
@@ -3048,5 +3132,46 @@ mod tests {
         let mut after_scene = Scene::new();
         view.render(valid_bounds, &theme, &font, &mut after_scene);
         assert!(after_scene.contains_text("Code"));
+    }
+
+    #[test]
+    fn test_notebook_markdown_cell_renders_rich_markdown_and_edits_raw_source() {
+        let mut doc = NotebookDocument::new("file:///tmp/rich_md.ipynb");
+        doc.cells = vec![NotebookCell::markdown(
+            concat!(
+                "# Analysis Summary\n\n",
+                "Uses **bold**, *italic*, ~~old~~, and `fn eval()`.\n\n",
+                "| Metric | Value |\n",
+                "| :--- | ---: |\n",
+                "| Latency | 1.2ms |\n\n",
+                "```rust\nlet total = 42;\n```\n"
+            ),
+        )];
+        let mut view = NotebookEditorView::new(doc);
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 500.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+
+        // Preview mode renders rich Markdown (bold heading, strikethrough, table, code block).
+        let mut rendered = Scene::new();
+        view.render(bounds, &theme, &font, &mut rendered);
+        assert!(rendered.contains_text("Analysis Summary"));
+        assert!(rendered.glyph_runs().iter().any(|r| r.text.contains("bold") && r.bold));
+        assert!(rendered.glyph_runs().iter().any(|r| r.text.contains("italic") && r.italic));
+        assert!(rendered.glyph_runs().iter().any(|r| r.text.contains("old") && r.strikethrough));
+        assert!(rendered.contains_text("Latency"));
+        assert!(rendered.contains_text("1.2ms"));
+        assert!(!rendered.contains_text("# Analysis Summary"));
+
+        // Entering edit mode exposes raw Markdown source for editing.
+        view.active_cell_index = Some(0);
+        view.editing_cell = true;
+        let mut editing = Scene::new();
+        view.render(bounds, &theme, &font, &mut editing);
+        assert!(editing.contains_text("# Analysis Summary"));
+
+        // Running the Markdown cell returns to rich rendered preview.
+        view.execute_cell(0);
+        assert!(!view.editing_cell);
     }
 }

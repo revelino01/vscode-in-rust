@@ -68,9 +68,10 @@ use rustcode_platform::os_ux::{
 use rustcode_platform::profiles::ProfileManager;
 use rustcode_platform::render::{
     default_monospace_font_family, default_ui_font_family, headless_text_measurer,
-    parse_font_ligatures_value, parse_font_weight_value, EventResult, FontLigatures, FontMetrics,
-    InputEvent, Rect, RenderSurface, Scene, SharedTextMeasurer, Size, View, WorkbenchThemeStyles,
-    EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT, FileIcons,
+    parse_font_ligatures_value, parse_font_weight_value, set_active_product_icon_theme,
+    EventResult, FileIcons, FontLigatures, FontMetrics, IconThemeRenderer, InputEvent, Rect,
+    RenderSurface, Scene, SharedTextMeasurer, Size, View, WorkbenchThemeStyles,
+    EDITOR_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT,
 };
 use rustcode_platform::storage::{InMemoryStorageBackend, StorageBackend};
 use rustcode_platform::theme::ThemeService;
@@ -370,7 +371,8 @@ enum PendingTrustAction {
 }
 
 /// `(workbench.colorTheme, window.autoDetectHighContrast, preferred HC theme,
-/// preferred HC light theme, window.autoDetectColorScheme, preferred dark, preferred light)`
+/// preferred HC light theme, window.autoDetectColorScheme, preferred dark, preferred light,
+/// workbench.iconTheme, workbench.productIconTheme, tokenColorCustomizations, semanticTokenColorCustomizations)`
 type ThemeSyncKey = (
     Option<String>,
     Option<bool>,
@@ -379,6 +381,10 @@ type ThemeSyncKey = (
     Option<bool>,
     Option<String>,
     Option<String>,
+    Option<serde_json::Value>,
+    Option<String>,
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
 );
 
 /// Context values substituted into VS Code `window.title` templates.
@@ -518,6 +524,10 @@ impl WorkbenchWindow {
             config.get::<bool>("window.autoDetectColorScheme"),
             config.get::<String>("workbench.preferredDarkColorTheme"),
             config.get::<String>("workbench.preferredLightColorTheme"),
+            config.get_value("workbench.iconTheme"),
+            config.get::<String>("workbench.productIconTheme"),
+            config.get_value("editor.tokenColorCustomizations"),
+            config.get_value("editor.semanticTokenColorCustomizations"),
         ));
 
         let mut win = Self {
@@ -1719,6 +1729,10 @@ impl WorkbenchWindow {
                 .get::<String>("workbench.preferredDarkColorTheme"),
             self.config
                 .get::<String>("workbench.preferredLightColorTheme"),
+            self.config.get_value("workbench.iconTheme"),
+            self.config.get::<String>("workbench.productIconTheme"),
+            self.config.get_value("editor.tokenColorCustomizations"),
+            self.config.get_value("editor.semanticTokenColorCustomizations"),
         )
     }
 
@@ -1928,10 +1942,34 @@ impl WorkbenchWindow {
             .collect()
     }
 
-    /// Apply `workbench.iconTheme` to every view that draws file icons.
+    /// Apply `workbench.iconTheme` and `workbench.productIconTheme` to every view that draws
+    /// file/folder icons and Codicon product glyphs.
     fn sync_file_icons(&mut self) {
-        let id = self.config.get::<String>("workbench.iconTheme");
-        let icons = FileIcons::for_theme(id.as_deref(), self.theme.current().kind.is_light());
+        match self.config.get_value("workbench.iconTheme") {
+            Some(serde_json::Value::Null) => {
+                self.theme.clear_icon_theme();
+            }
+            Some(serde_json::Value::String(id)) if !id.trim().is_empty() => {
+                let _ = self.theme.set_icon_theme(&id);
+            }
+            _ => {}
+        }
+        if let Some(prod_id) = self.config.get::<String>("workbench.productIconTheme") {
+            if prod_id.eq_ignore_ascii_case("Default") || prod_id.trim().is_empty() {
+                set_active_product_icon_theme(None);
+            } else {
+                let _ = self.theme.set_product_icon_theme(&prod_id);
+                set_active_product_icon_theme(
+                    self.theme.active_product_icon_theme().cloned().map(Arc::new),
+                );
+            }
+        } else {
+            set_active_product_icon_theme(
+                self.theme.active_product_icon_theme().cloned().map(Arc::new),
+            );
+        }
+
+        let icons: FileIcons = IconThemeRenderer::from_theme_service(&self.theme, 1.0);
         self.view.explorer.file_icons = icons.clone();
         self.view.search_view.file_icons = icons.clone();
         self.view.editor_area.file_icons = icons.clone();
@@ -1954,19 +1992,13 @@ impl WorkbenchWindow {
         let theme_key = Some(self.current_theme_sync_key());
         if theme_key != self.last_synced_theme_key {
             self.last_synced_theme_key = theme_key;
-            if matches!(
-                self.theme.sync_with_configuration_and_os_appearance(
-                    &self.config,
-                    rustcode_platform::detect_os_high_contrast(),
-                    self.os_is_dark,
-                ),
-                Ok(true)
-            ) {
-                let active_theme = self.theme.current().clone();
-                self.view.editor_area.for_each_editor_mut(|_, editor| {
-                    editor.set_theme(active_theme.clone());
-                });
-            }
+            let _ = self.theme.sync_with_configuration_and_os_appearance(
+                &self.config,
+                rustcode_platform::detect_os_high_contrast(),
+                self.os_is_dark,
+            );
+            let active_theme = self.theme.resolved_theme_for_config(&self.config);
+            self.view.editor_area.set_theme_on_all_views(&active_theme);
         }
         self.sync_file_icons();
         self.view.explorer.file_nesting = self.nesting_patterns();
@@ -8990,10 +9022,8 @@ impl WorkbenchWindow {
             }
             "workbench.action.toggleHighContrast" => {
                 if let Ok(new_theme_name) = self.theme.toggle_high_contrast(&self.config) {
-                    let active_theme = self.theme.current().clone();
-                    self.view.editor_area.for_each_editor_mut(|_, editor| {
-                        editor.set_theme(active_theme.clone());
-                    });
+                    let active_theme = self.theme.resolved_theme_for_config(&self.config);
+                    self.view.editor_area.set_theme_on_all_views(&active_theme);
                     self.last_synced_theme_key = Some(self.current_theme_sync_key());
                     self.view
                         .announce_live(format!("Color theme switched to {}", new_theme_name));
@@ -9335,6 +9365,9 @@ impl WorkbenchWindow {
             self.view
                 .editor_area
                 .open_file(uri, title, content, is_preview);
+            if let Some(preview) = self.view.editor_area.markdown_previews.get_mut(uri) {
+                preview.set_theme(self.theme.resolved_theme_for_config(&self.config));
+            }
             self.sync_closed_webview_panels();
         }
         self.view.focused_region = crate::workbench_view::FocusedRegion::Editor;

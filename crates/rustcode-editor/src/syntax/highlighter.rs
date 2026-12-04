@@ -1,4 +1,5 @@
-//! Incremental syntax highlighter with TextMate/VS Code theme token color resolution and line caching.
+//! Incremental syntax highlighter with spec-compliant VS Code TextMate & Semantic Token
+//! scope resolution (`scope_matcher.rs`) and bounded line caching.
 
 use crate::syntax::registry::GrammarRegistry;
 use crate::syntax::scope::{Grammar, GrammarState, SyntaxScope, TokenSpan};
@@ -7,7 +8,9 @@ use crate::syntax::semantic::{overlay_semantic_tokens, SemanticTokenOverlay};
 use crate::syntax::treesitter::TreeSitterDocument;
 use rustcode_platform::fs::hash_content;
 use rustcode_platform::render::Rgba;
-use rustcode_platform::theme::ColorTheme;
+use rustcode_platform::theme::{
+    ColorTheme, FontStyle, SemanticTokenMatcher, TextMateThemeMatcher,
+};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -23,6 +26,8 @@ struct LineCacheEntry {
 pub struct SyntaxHighlighter {
     grammar: Arc<dyn Grammar>,
     theme: ColorTheme,
+    tm_matcher: TextMateThemeMatcher,
+    sem_matcher: SemanticTokenMatcher,
     cache: BTreeMap<usize, LineCacheEntry>,
     semantic_overlay: Option<SemanticTokenOverlay>,
     #[cfg(feature = "desktop")]
@@ -34,9 +39,13 @@ impl SyntaxHighlighter {
     pub const MAX_LINE_CACHE_ENTRIES: usize = MAX_LINE_CACHE_ENTRIES;
 
     pub fn new(grammar: Arc<dyn Grammar>, theme: ColorTheme) -> Self {
+        let tm_matcher = theme.build_textmate_matcher();
+        let sem_matcher = theme.build_semantic_matcher();
         Self {
             grammar,
             theme,
+            tm_matcher,
+            sem_matcher,
             cache: BTreeMap::new(),
             semantic_overlay: None,
             #[cfg(feature = "desktop")]
@@ -114,12 +123,22 @@ impl SyntaxHighlighter {
         &self.theme
     }
 
-    /// Update theme and re-resolve foreground colors on already-cached tokens without re-parsing.
+    /// Update theme, recompile TextMate/semantic matchers, and re-resolve foreground, background,
+    /// and font styles on already-cached tokens without re-parsing.
     pub fn set_theme(&mut self, theme: ColorTheme) {
+        self.tm_matcher = theme.build_textmate_matcher();
+        self.sem_matcher = theme.build_semantic_matcher();
         self.theme = theme;
+        let lang_id = self.grammar.language_id();
         for entry in self.cache.values_mut() {
             for span in &mut entry.tokens {
-                span.color = Some(Self::resolve_span_color(&self.theme, span));
+                Self::apply_span_theme_style(
+                    &self.theme,
+                    &self.tm_matcher,
+                    &self.sem_matcher,
+                    lang_id,
+                    span,
+                );
             }
         }
     }
@@ -205,9 +224,16 @@ impl SyntaxHighlighter {
             }
         }
 
-        // Resolve colors for each token span using active theme
+        // Resolve foreground, background, and fontStyle for each token span via scope_matcher
+        let lang_id = self.grammar.language_id();
         for span in &mut tokens {
-            span.color = Some(Self::resolve_span_color(&self.theme, span));
+            Self::apply_span_theme_style(
+                &self.theme,
+                &self.tm_matcher,
+                &self.sem_matcher,
+                lang_id,
+                span,
+            );
         }
 
         // Bound cache capacity for 100 MB+ files by evicting the farthest cached line
@@ -236,60 +262,143 @@ impl SyntaxHighlighter {
         &self.cache[&line_idx].tokens
     }
 
-    /// Resolve a `TokenSpan`'s foreground color using its exact TextMate scope (if present)
-    /// and falling back to `SyntaxScope`.
-    pub fn resolve_span_color(theme: &ColorTheme, span: &TokenSpan) -> Rgba {
+    fn build_scope_stack(lang_id: &str, span: &TokenSpan) -> Vec<String> {
+        let mut stack = Vec::with_capacity(4);
         if let Some(tm_scope) = &span.tm_scope {
-            let mut best_score = 0;
-            let mut best_color_hex: Option<&str> = None;
-            for tok_part in tm_scope.split_whitespace() {
-                for rule in &theme.token_colors {
-                    if let Some(hex) = &rule.foreground {
-                        for rule_scope in &rule.scope {
-                            let score = compute_scope_match_score(tok_part, rule_scope);
-                            if score > best_score {
-                                best_score = score;
-                                best_color_hex = Some(hex);
-                            }
-                        }
-                    }
-                }
+            let parts: Vec<&str> = tm_scope.split_whitespace().collect();
+            let has_root = parts
+                .first()
+                .is_some_and(|p| p.starts_with("source.") || p.starts_with("text."));
+            if !has_root && !lang_id.is_empty() && lang_id != "plaintext" {
+                stack.push(format!("source.{lang_id}"));
             }
-            if let Some(hex) = best_color_hex {
-                if let Some(color) = Rgba::from_hex(hex) {
-                    return color;
-                }
+            for part in parts {
+                stack.push(part.to_string());
+            }
+        } else {
+            if !lang_id.is_empty() && lang_id != "plaintext" {
+                stack.push(format!("source.{lang_id}"));
+            }
+            let base = span.scope.as_scope_str();
+            if base != "text" {
+                stack.push(base.to_string());
             }
         }
-        Self::resolve_color(theme, span.scope)
+        stack
     }
 
-    /// Resolve a `SyntaxScope` to an `Rgba` foreground color using the theme's `token_colors` rules.
-    pub fn resolve_color(theme: &ColorTheme, scope: SyntaxScope) -> Rgba {
-        let scope_str = scope.as_scope_str();
+    fn apply_span_theme_style(
+        theme: &ColorTheme,
+        tm_matcher: &TextMateThemeMatcher,
+        sem_matcher: &SemanticTokenMatcher,
+        lang_id: &str,
+        span: &mut TokenSpan,
+    ) {
+        let scope_stack = Self::build_scope_stack(lang_id, span);
+        let tm_without_defaults = tm_matcher.match_scope_stack_without_defaults(&scope_stack);
+        let mut resolved = tm_matcher.match_scope_stack(&scope_stack);
+        let mut matched_theme_fg = tm_without_defaults.foreground.is_some();
+        let mut matched_theme_fs = tm_without_defaults.font_style.is_some();
 
-        let mut best_score = 0;
-        let mut best_color_hex: Option<&str> = None;
-
-        for rule in &theme.token_colors {
-            if let Some(hex) = &rule.foreground {
-                for rule_scope in &rule.scope {
-                    let score = compute_scope_match_score(scope_str, rule_scope);
-                    if score > best_score {
-                        best_score = score;
-                        best_color_hex = Some(hex);
+        if let Some((ref token_type, ref modifiers)) = span.semantic_token {
+            if theme.is_semantic_highlighting_enabled() || !theme.semantic_token_colors.is_empty() {
+                let mut explicit = sem_matcher.match_token(token_type, modifiers, lang_id);
+                let explicit_matched =
+                    explicit.foreground.is_some() || explicit.to_font_style().is_some();
+                if explicit_matched {
+                    if explicit.foreground.is_none() && !matched_theme_fg {
+                        let probed = sem_matcher.match_token_with_textmate_fallback(
+                            token_type,
+                            modifiers,
+                            lang_id,
+                            tm_matcher,
+                        );
+                        explicit.foreground = probed.foreground;
                     }
+                    if explicit.foreground.is_some() {
+                        matched_theme_fg = true;
+                    }
+                    if explicit.to_font_style().is_some() {
+                        matched_theme_fs = true;
+                    }
+                    resolved = explicit.apply_over(&resolved);
+                } else {
+                    let probed = sem_matcher.match_token_with_textmate_fallback(
+                        token_type,
+                        modifiers,
+                        lang_id,
+                        tm_matcher,
+                    );
+                    if probed.foreground.is_some() {
+                        matched_theme_fg = true;
+                    }
+                    if probed.to_font_style().is_some() {
+                        matched_theme_fs = true;
+                    }
+                    resolved = probed.apply_over(&resolved);
                 }
             }
         }
 
-        if let Some(hex) = best_color_hex {
+        // Foreground color: prefer matched theme token color, then editor.foreground for Plain,
+        // or VS Code fallback palette when theme has no matching token rule.
+        let fg = if matched_theme_fg {
+            resolved
+                .foreground
+                .as_deref()
+                .and_then(Rgba::from_hex)
+                .unwrap_or_else(|| Self::fallback_palette_color(span.scope))
+        } else if span.scope == SyntaxScope::Plain {
+            resolved
+                .foreground
+                .as_deref()
+                .and_then(Rgba::from_hex)
+                .unwrap_or_else(|| Self::fallback_palette_color(SyntaxScope::Plain))
+        } else {
+            Self::fallback_palette_color(span.scope)
+        };
+        span.color = Some(fg);
+
+        // Token background: only apply when explicitly set by a tokenColor rule (not editor.background)
+        span.background = tm_without_defaults
+            .background
+            .as_deref()
+            .and_then(Rgba::from_hex);
+
+        // FontStyle: honor explicit theme reset (`fontStyle: ""` -> FontStyle::NONE) vs inherit
+        if matched_theme_fs {
+            let fs = resolved.font_style.unwrap_or(FontStyle::NONE);
+            span.metadata = span
+                .metadata
+                .with_font_style(fs.bold, fs.italic, fs.underline, fs.strikethrough);
+        }
+    }
+
+    /// Resolve a `TokenSpan`'s foreground color using `TextMateThemeMatcher` & `SemanticTokenMatcher`.
+    pub fn resolve_span_color(theme: &ColorTheme, span: &TokenSpan) -> Rgba {
+        let tm_matcher = theme.build_textmate_matcher();
+        let sem_matcher = theme.build_semantic_matcher();
+        let mut copy = span.clone();
+        Self::apply_span_theme_style(theme, &tm_matcher, &sem_matcher, "", &mut copy);
+        copy.color
+            .unwrap_or_else(|| Self::fallback_palette_color(span.scope))
+    }
+
+    /// Resolve a `SyntaxScope` to an `Rgba` foreground color using `TextMateThemeMatcher`.
+    pub fn resolve_color(theme: &ColorTheme, scope: SyntaxScope) -> Rgba {
+        let matcher = theme.build_textmate_matcher();
+        let scope_str = scope.as_scope_str();
+        let matched = matcher.match_scope_stack_without_defaults(&[scope_str]);
+        if let Some(hex) = matched.foreground.as_deref() {
             if let Some(color) = Rgba::from_hex(hex) {
                 return color;
             }
         }
+        Self::fallback_palette_color(scope)
+    }
 
-        // VS Code default fallback palette
+    fn fallback_palette_color(scope: SyntaxScope) -> Rgba {
+        // VS Code Dark+ default fallback palette
         match scope {
             SyntaxScope::Comment
             | SyntaxScope::CommentLine
@@ -339,34 +448,11 @@ impl SyntaxHighlighter {
     }
 }
 
-/// Compute hierarchical matching score between token scope and rule scope.
-/// Returns score > 0 on match, where higher means closer match.
-fn compute_scope_match_score(token_scope: &str, rule_scope: &str) -> usize {
-    if token_scope == rule_scope {
-        return 1000 + token_scope.len();
-    }
-
-    if let Some(remainder) = token_scope.strip_prefix(rule_scope) {
-        if remainder.starts_with('.') {
-            return 500 + rule_scope.len();
-        }
-    }
-
-    // Reverse prefix match (e.g. rule specifies "storage" and token is "storage.type")
-    if let Some(remainder) = rule_scope.strip_prefix(token_scope) {
-        if remainder.starts_with('.') {
-            return 200 + token_scope.len();
-        }
-    }
-
-
-    0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::syntax::rust::RustGrammar;
+    use crate::syntax::semantic::SemanticTokenSpan;
     use rustcode_platform::theme::ThemeService;
 
     #[test]
@@ -418,5 +504,81 @@ mod tests {
         let t2 = highlighter.get_line_tokens(2, line2);
         assert_eq!(t2[0].scope, SyntaxScope::CommentBlock);
         assert!(t2.iter().any(|t| t.scope == SyntaxScope::Keyword));
+    }
+
+    #[test]
+    fn test_syntax_highlighter_scope_matcher_font_style_background_and_semantic_tokens() {
+        let theme = ThemeService::parse_theme_json(
+            r##"{
+                "name": "Rich Scope Test",
+                "type": "dark",
+                "semanticHighlighting": true,
+                "colors": {
+                    "editor.foreground": "#D4D4D4",
+                    "editor.background": "#1E1E1E"
+                },
+                "tokenColors": [
+                    {
+                        "scope": "source.rust comment",
+                        "settings": { "foreground": "#6A9955", "fontStyle": "italic" }
+                    },
+                    {
+                        "scope": "string - string.template",
+                        "settings": { "foreground": "#CE9178", "background": "#2A1E1A" }
+                    },
+                    {
+                        "scope": "keyword",
+                        "settings": { "foreground": "#569CD6", "fontStyle": "bold" }
+                    }
+                ],
+                "semanticTokenColors": {
+                    "function.deprecated:rust": {
+                        "foreground": "#FF4444",
+                        "strikethrough": true,
+                        "bold": false
+                    }
+                }
+            }"##,
+        )
+        .unwrap();
+
+        let grammar = Arc::new(RustGrammar);
+        let mut highlighter = SyntaxHighlighter::new(grammar, theme);
+        highlighter.set_semantic_tokens(SemanticTokenOverlay::from_spans(vec![SemanticTokenSpan {
+            line: 0,
+            start_utf16: 3,
+            length_utf16: 6,
+            token_type: "function".to_string(),
+            modifiers: vec!["deprecated".to_string()],
+        }]));
+
+        let line = "fn old_fn() { let s = \"hi\"; } // note";
+        let tokens = highlighter.get_line_tokens(0, line);
+
+        let fn_kw = tokens.iter().find(|t| &line[t.start..t.end] == "fn").unwrap();
+        assert_eq!(fn_kw.color, Some(Rgba::from_hex("#569CD6").unwrap()));
+        assert!(fn_kw.metadata.is_bold());
+
+        let old_fn = tokens
+            .iter()
+            .find(|t| &line[t.start..t.end] == "old_fn")
+            .unwrap();
+        assert_eq!(old_fn.color, Some(Rgba::from_hex("#FF4444").unwrap()));
+        assert!(old_fn.metadata.is_strikethrough());
+        assert!(!old_fn.metadata.is_bold());
+
+        let str_tok = tokens
+            .iter()
+            .find(|t| &line[t.start..t.end] == "\"hi\"")
+            .unwrap();
+        assert_eq!(str_tok.color, Some(Rgba::from_hex("#CE9178").unwrap()));
+        assert_eq!(str_tok.background, Some(Rgba::from_hex("#2A1E1A").unwrap()));
+
+        let comment_tok = tokens
+            .iter()
+            .find(|t| line[t.start..t.end].contains("// note"))
+            .unwrap();
+        assert_eq!(comment_tok.color, Some(Rgba::from_hex("#6A9955").unwrap()));
+        assert!(comment_tok.metadata.is_italic());
     }
 }

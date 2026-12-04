@@ -10,9 +10,12 @@ use parking_lot::RwLock;
 use rustcode_ext_host::manifest::ExtensionManifest;
 use rustcode_ext_host::marketplace::ExtensionMetadata;
 use rustcode_platform::render::{
-    push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent,
-    MouseButton, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
+    push_label_glyph_runs, render_markdown, CursorShape, Edges, EventResult, FontMetrics, GlyphRun,
+    InputEvent, MarkdownRenderOptions, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
+    WorkbenchThemeStyles,
 };
+use rustcode_platform::theme::ColorTheme;
+use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExtensionDetailTab {
@@ -182,6 +185,9 @@ pub struct ExtensionDetailView {
     pub active_tab: ExtensionDetailTab,
     pub scroll_top: f32,
     pub last_action: Option<ExtensionDetailAction>,
+    pub color_theme: Option<ColorTheme>,
+    pub base_dir: Option<PathBuf>,
+    hovered_point: Option<Point>,
     click_targets: RwLock<Vec<(Rect, DetailClickTarget)>>,
     last_content_height: RwLock<f32>,
     last_body_height: RwLock<f32>,
@@ -246,6 +252,9 @@ impl ExtensionDetailView {
             active_tab: ExtensionDetailTab::Details,
             scroll_top: 0.0,
             last_action: None,
+            color_theme: None,
+            base_dir: None,
+            hovered_point: None,
             click_targets: RwLock::new(Vec::new()),
             last_content_height: RwLock::new(0.0),
             last_body_height: RwLock::new(0.0),
@@ -367,196 +376,45 @@ impl ExtensionDetailView {
         Some(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn render_markdown_body(
         &self,
         markdown: &str,
-        origin: Point,
-        col_w: f32,
+        main_rect: Rect,
+        pad_x: f32,
+        safe_scroll: f32,
         ctx: &DetailBodyCtx<'_>,
         scene: &mut Scene,
+        targets: &mut Vec<(Rect, DetailClickTarget)>,
     ) -> f32 {
-        let start_x = origin.x;
-        let mut y = origin.y;
-        let clip_rect = ctx.clip_rect;
-        let theme = ctx.theme;
-        let font = ctx.font;
-        let blocks = parse_markdown_blocks(markdown);
-        let body_size = font.font_size;
-        let line_h = (font.line_height * 1.18).max(18.0);
-
-        for block in blocks {
-            match block {
-                MdBlock::Heading { level, text } => {
-                    let (scale, extra_top, divider) = match level {
-                        1 => (1.55, 8.0, true),
-                        2 => (1.28, 12.0, true),
-                        _ => (1.1, 8.0, false),
-                    };
-                    y += extra_top;
-                    let sz = (font.font_size * scale).max(1.0);
-                    let h_line = (font.line_height * scale * 1.1).max(20.0);
-                    for wrapped in wrap_text_lines(&text, col_w, font, sz) {
-                        if y + h_line > clip_rect.min_y() && y < clip_rect.max_y() {
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    wrapped,
-                                    Point::new(start_x, y),
-                                    Rect::from_xywh(start_x, y, col_w, h_line),
-                                    theme.editor_foreground,
-                                    sz,
-                                )
-                                .with_font_metrics(font)
-                                .with_style(true, false, false),
-                            );
-                        }
-                        y += h_line;
-                    }
-                    if divider {
-                        y += 4.0;
-                        if y + 1.0 > clip_rect.min_y() && y < clip_rect.max_y() {
-                            scene.push_finite_quad(
-                                Quad::new(Rect::from_xywh(start_x, y, col_w, 1.0))
-                                    .with_background(theme.panel_border),
-                            );
-                        }
-                        y += 8.0;
-                    } else {
-                        y += 4.0;
-                    }
-                }
-                MdBlock::Paragraph(text) => {
-                    for wrapped in wrap_text_lines(&text, col_w, font, body_size) {
-                        if y + line_h > clip_rect.min_y() && y < clip_rect.max_y() {
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    wrapped,
-                                    Point::new(start_x, y),
-                                    Rect::from_xywh(start_x, y, col_w, line_h),
-                                    theme.editor_foreground,
-                                    body_size,
-                                )
-                                .with_font_metrics(font),
-                            );
-                        }
-                        y += line_h;
-                    }
-                    y += 8.0;
-                }
-                MdBlock::ListItem(text) => {
-                    let indent = 16.0;
-                    let item_w = (col_w - indent).max(60.0);
-                    let wrapped = wrap_text_lines(&text, item_w, font, body_size);
-                    for (idx, line) in wrapped.into_iter().enumerate() {
-                        if y + line_h > clip_rect.min_y() && y < clip_rect.max_y() {
-                            if idx == 0 {
-                                scene.push_finite_text(
-                                    GlyphRun::new(
-                                        "•".to_string(),
-                                        Point::new(start_x + 4.0, y),
-                                        Rect::from_xywh(start_x + 4.0, y, 12.0, line_h),
-                                        theme.chrome.link_fg,
-                                        body_size,
-                                    )
-                                    .with_font_metrics(font),
-                                );
-                            }
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    line,
-                                    Point::new(start_x + indent, y),
-                                    Rect::from_xywh(start_x + indent, y, item_w, line_h),
-                                    theme.editor_foreground,
-                                    body_size,
-                                )
-                                .with_font_metrics(font),
-                            );
-                        }
-                        y += line_h;
-                    }
-                    y += 2.0;
-                }
-                MdBlock::Blockquote(text) => {
-                    let indent = 14.0;
-                    let q_w = (col_w - indent).max(60.0);
-                    let wrapped = wrap_text_lines(&text, q_w, font, body_size);
-                    let block_h = (wrapped.len() as f32 * line_h).max(line_h);
-                    if y + block_h > clip_rect.min_y() && y < clip_rect.max_y() {
-                        scene.push_finite_quad(
-                            Quad::new(Rect::from_xywh(start_x, y, 3.0, block_h))
-                                .with_background(theme.activity_bar_active_border),
-                        );
-                    }
-                    for line in wrapped {
-                        if y + line_h > clip_rect.min_y() && y < clip_rect.max_y() {
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    line,
-                                    Point::new(start_x + indent, y),
-                                    Rect::from_xywh(start_x + indent, y, q_w, line_h),
-                                    theme.chrome.description_fg,
-                                    body_size,
-                                )
-                                .with_font_metrics(font)
-                                .with_style(false, true, false),
-                            );
-                        }
-                        y += line_h;
-                    }
-                    y += 8.0;
-                }
-                MdBlock::CodeBlock(lines) => {
-                    let code_size = (font.font_size * 0.88).max(1.0);
-                    let code_line_h = (font.line_height * 1.05).max(16.0);
-                    let pad = 10.0;
-                    let block_h = (lines.len().max(1) as f32 * code_line_h + pad * 2.0).max(32.0);
-                    if y + block_h > clip_rect.min_y() && y < clip_rect.max_y() {
-                        scene.push_finite_quad(
-                            Quad::new(Rect::from_xywh(start_x, y, col_w, block_h))
-                                .with_background(theme.panel_bg)
-                                .with_border(theme.panel_border, 1.0)
-                                .with_corner_radius(4.0),
-                        );
-                        for (idx, line) in lines.iter().enumerate() {
-                            let ly = y + pad + idx as f32 * code_line_h;
-                            if ly + code_line_h > clip_rect.min_y() && ly < clip_rect.max_y() {
-                                let clipped = font.truncate_text_to_width(
-                                    line,
-                                    (col_w - pad * 2.0).max(20.0),
-                                    code_size,
-                                );
-                                scene.push_finite_text(
-                                    GlyphRun::new(
-                                        clipped,
-                                        Point::new(start_x + pad, ly),
-                                        Rect::from_xywh(
-                                            start_x + pad,
-                                            ly,
-                                            (col_w - pad * 2.0).max(20.0),
-                                            code_line_h,
-                                        ),
-                                        theme.editor_foreground,
-                                        code_size,
-                                    )
-                                    .with_font_metrics(font),
-                                );
-                            }
-                        }
-                    }
-                    y += block_h + 10.0;
-                }
-                MdBlock::HorizontalRule => {
-                    y += 6.0;
-                    if y + 1.0 > clip_rect.min_y() && y < clip_rect.max_y() {
-                        scene.push_finite_quad(
-                            Quad::new(Rect::from_xywh(start_x, y, col_w, 1.0))
-                                .with_background(theme.panel_border),
-                        );
-                    }
-                    y += 10.0;
-                }
+        let md_rect = Rect::from_xywh(
+            main_rect.min_x() + pad_x,
+            main_rect.min_y(),
+            (main_rect.width() - pad_x * 2.0).max(80.0),
+            main_rect.height(),
+        );
+        let opts = MarkdownRenderOptions {
+            scroll_top: safe_scroll,
+            padding: 12.0,
+            scale_factor: 1.0,
+            base_dir: self.base_dir.as_deref(),
+            color_theme: self.color_theme.as_ref(),
+            monospace_font: None,
+            hovered_point: self.hovered_point,
+            default_foreground: Some(ctx.theme.editor_foreground),
+            draw_scrollbar: false,
+            clip_to_bounds: false,
+        };
+        let result = render_markdown(markdown, md_rect, ctx.theme, ctx.font, &opts, scene);
+        for hit in result.link_hits {
+            if let Some(clipped) = hit.rect.intersect(&main_rect) {
+                targets.push((
+                    clipped,
+                    DetailClickTarget::Action(ExtensionDetailAction::OpenExternalUrl(hit.url)),
+                ));
             }
         }
-        y
+        result.content_height
     }
 
     fn render_features_body(
@@ -1403,10 +1261,18 @@ impl View for ExtensionDetailView {
             theme,
             font,
         };
-        let end_y = match self.active_tab {
+        let total_content_h = match self.active_tab {
             ExtensionDetailTab::Details => {
                 if let Some(md) = self.readme_md.as_deref().filter(|s| !s.trim().is_empty()) {
-                    self.render_markdown_body(md, content_origin, content_w, &body_ctx, scene)
+                    self.render_markdown_body(
+                        md,
+                        main_rect,
+                        pad_x,
+                        safe_scroll,
+                        &body_ctx,
+                        scene,
+                        &mut targets,
+                    ) + 24.0
                 } else if self.is_loading_details {
                     let msg_rect = Rect::from_xywh(content_x, content_start_y, content_w, font.line_height);
                     let _ = push_label_glyph_runs(
@@ -1421,21 +1287,38 @@ impl View for ExtensionDetailView {
                         false,
                         false,
                     );
-                    content_start_y + font.line_height + 24.0
+                    font.line_height + 60.0
                 } else {
                     let fallback = format!(
                         "# {}\n\n{}\n\nIdentifier: `{}`",
                         self.display_name, self.description, self.extension_id
                     );
-                    self.render_markdown_body(&fallback, content_origin, content_w, &body_ctx, scene)
+                    self.render_markdown_body(
+                        &fallback,
+                        main_rect,
+                        pad_x,
+                        safe_scroll,
+                        &body_ctx,
+                        scene,
+                        &mut targets,
+                    ) + 24.0
                 }
             }
             ExtensionDetailTab::Features => {
-                self.render_features_body(content_origin, content_w, &body_ctx, scene)
+                let end_y = self.render_features_body(content_origin, content_w, &body_ctx, scene);
+                ((end_y - content_start_y) + 36.0).max(0.0)
             }
             ExtensionDetailTab::Changelog => {
                 if let Some(md) = self.changelog_md.as_deref().filter(|s| !s.trim().is_empty()) {
-                    self.render_markdown_body(md, content_origin, content_w, &body_ctx, scene)
+                    self.render_markdown_body(
+                        md,
+                        main_rect,
+                        pad_x,
+                        safe_scroll,
+                        &body_ctx,
+                        scene,
+                        &mut targets,
+                    ) + 24.0
                 } else if self.is_loading_details {
                     let msg_rect = Rect::from_xywh(content_x, content_start_y, content_w, font.line_height);
                     let _ = push_label_glyph_runs(
@@ -1450,7 +1333,7 @@ impl View for ExtensionDetailView {
                         false,
                         false,
                     );
-                    content_start_y + font.line_height + 24.0
+                    font.line_height + 60.0
                 } else {
                     scene.push_finite_text(
                         GlyphRun::new(
@@ -1462,13 +1345,12 @@ impl View for ExtensionDetailView {
                         )
                         .with_font_metrics(font),
                     );
-                    content_start_y + font.line_height + 24.0
+                    font.line_height + 60.0
                 }
             }
         };
 
-        let total_content_h = ((end_y - content_start_y) + 36.0).max(0.0);
-        *self.last_content_height.write() = total_content_h;
+        *self.last_content_height.write() = total_content_h.max(0.0);
         *self.last_body_height.write() = body_h;
         theme.push_scrollbar(scene, main_rect, total_content_h, safe_scroll);
         scene.pop_clip();
@@ -1513,6 +1395,10 @@ impl View for ExtensionDetailView {
                     None => EventResult::Consumed,
                 }
             }
+            InputEvent::MouseMove(mouse) => {
+                self.hovered_point = bounds.contains(mouse.position).then_some(mouse.position);
+                EventResult::Ignored
+            }
             InputEvent::ScrollWheel(scroll) => {
                 if !bounds.contains(scroll.position) || !scroll.delta_y.is_finite() {
                     return EventResult::Ignored;
@@ -1530,184 +1416,6 @@ impl View for ExtensionDetailView {
             }
             _ => EventResult::Ignored,
         }
-    }
-}
-
-#[derive(Debug, Clone)]
-enum MdBlock {
-    Heading { level: u8, text: String },
-    Paragraph(String),
-    ListItem(String),
-    Blockquote(String),
-    CodeBlock(Vec<String>),
-    HorizontalRule,
-}
-
-fn clean_inline_markdown(raw: &str) -> String {
-    // Strip HTML tags like <img ...>, <a ...>, </a>, <br>, etc.
-    let mut no_html = String::with_capacity(raw.len());
-    let mut in_tag = false;
-    for ch in raw.chars() {
-        if ch == '<' {
-            in_tag = true;
-        } else if ch == '>' && in_tag {
-            in_tag = false;
-        } else if !in_tag {
-            no_html.push(ch);
-        }
-    }
-
-    // Simplify markdown images `![alt](url)` and links `[label](url)` -> `label`
-    let mut out = String::with_capacity(no_html.len());
-    let bytes = no_html.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let is_img = bytes[i] == b'!' && i + 1 < bytes.len() && bytes[i + 1] == b'[';
-        if is_img || bytes[i] == b'[' {
-            let bracket_start = if is_img { i + 1 } else { i };
-            if let Some(close_br) = no_html[bracket_start + 1..].find(']') {
-                let abs_close = bracket_start + 1 + close_br;
-                if bytes.get(abs_close + 1) == Some(&b'(') {
-                    if let Some(close_paren) = no_html[abs_close + 2..].find(')') {
-                        let label = &no_html[bracket_start + 1..abs_close];
-                        if !is_img || (!label.trim().is_empty() && !label.contains("http")) {
-                            out.push_str(label);
-                        }
-                        i = abs_close + 2 + close_paren + 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        let ch = no_html[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    // Remove emphasis markers (`**`, `__`, `` ` ``) cleanly
-    let cleaned = out
-        .replace("**", "")
-        .replace("__", "")
-        .replace('`', "")
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&nbsp;", " ");
-    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn parse_markdown_blocks(markdown: &str) -> Vec<MdBlock> {
-    let mut blocks = Vec::new();
-    let mut in_code = false;
-    let mut code_lines: Vec<String> = Vec::new();
-    let mut para_buf: Vec<String> = Vec::new();
-
-    let flush_para = |buf: &mut Vec<String>, out: &mut Vec<MdBlock>| {
-        if !buf.is_empty() {
-            let joined = clean_inline_markdown(&buf.join(" "));
-            buf.clear();
-            if !joined.is_empty() {
-                out.push(MdBlock::Paragraph(joined));
-            }
-        }
-    };
-
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let trimmed = line.trim();
-
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            flush_para(&mut para_buf, &mut blocks);
-            if in_code {
-                blocks.push(MdBlock::CodeBlock(std::mem::take(&mut code_lines)));
-                in_code = false;
-            } else {
-                in_code = true;
-            }
-            continue;
-        }
-        if in_code {
-            code_lines.push(line.to_string());
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            flush_para(&mut para_buf, &mut blocks);
-            continue;
-        }
-
-        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
-            flush_para(&mut para_buf, &mut blocks);
-            blocks.push(MdBlock::HorizontalRule);
-            continue;
-        }
-
-        if let Some(rest) = trimmed.strip_prefix("### ") {
-            flush_para(&mut para_buf, &mut blocks);
-            let txt = clean_inline_markdown(rest);
-            if !txt.is_empty() {
-                blocks.push(MdBlock::Heading { level: 3, text: txt });
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("## ") {
-            flush_para(&mut para_buf, &mut blocks);
-            let txt = clean_inline_markdown(rest);
-            if !txt.is_empty() {
-                blocks.push(MdBlock::Heading { level: 2, text: txt });
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("# ") {
-            flush_para(&mut para_buf, &mut blocks);
-            let txt = clean_inline_markdown(rest);
-            if !txt.is_empty() {
-                blocks.push(MdBlock::Heading { level: 1, text: txt });
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("> ") {
-            flush_para(&mut para_buf, &mut blocks);
-            let txt = clean_inline_markdown(rest);
-            if !txt.is_empty() {
-                blocks.push(MdBlock::Blockquote(txt));
-            }
-        } else if let Some(rest) = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("+ "))
-        {
-            flush_para(&mut para_buf, &mut blocks);
-            let txt = clean_inline_markdown(rest);
-            if !txt.is_empty() {
-                blocks.push(MdBlock::ListItem(txt));
-            }
-        } else if let Some(rest) = strip_ordered_list_prefix(trimmed) {
-            flush_para(&mut para_buf, &mut blocks);
-            let txt = clean_inline_markdown(rest);
-            if !txt.is_empty() {
-                blocks.push(MdBlock::ListItem(txt));
-            }
-        } else if trimmed.starts_with("<img ")
-            || trimmed.starts_with("<!--")
-            || (trimmed.starts_with('<') && trimmed.ends_with('>') && clean_inline_markdown(trimmed).is_empty())
-        {
-            // Skip pure HTML badge/comment lines cleanly
-            continue;
-        } else {
-            para_buf.push(trimmed.to_string());
-        }
-    }
-
-    if in_code && !code_lines.is_empty() {
-        blocks.push(MdBlock::CodeBlock(code_lines));
-    }
-    flush_para(&mut para_buf, &mut blocks);
-    blocks
-}
-
-fn strip_ordered_list_prefix(s: &str) -> Option<&str> {
-    let dot = s.find(". ")?;
-    if dot > 0 && dot <= 3 && s[..dot].bytes().all(|b| b.is_ascii_digit()) {
-        Some(&s[dot + 2..])
-    } else {
-        None
     }
 }
 
@@ -1907,5 +1615,68 @@ mod tests {
             bounds,
         );
         assert!(view.scroll_top.is_finite());
+    }
+
+    #[test]
+    fn test_extension_detail_rich_markdown_readme_links_tables_and_strikethrough() {
+        let mut view = ExtensionDetailView::new(
+            "demo.rich-md",
+            "Rich Markdown Demo",
+            "demo",
+            "1.0.0",
+            "Demo extension",
+        );
+        view.readme_md = Some(
+            concat!(
+                "# Rich README\n\n",
+                "Supports **bold**, *italic*, ~~legacy~~, `inline()`, and [Docs](https://example.com/docs).\n\n",
+                "| Feature | Status |\n",
+                "| :--- | ---: |\n",
+                "| Tables | Ready |\n\n",
+                "> Styled blockquote\n\n",
+                "```rust\nfn main() {}\n```\n"
+            )
+            .to_string(),
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 960.0, 720.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        assert!(scene.glyph_runs().iter().any(|r| r.text.contains("bold") && r.bold));
+        assert!(scene.glyph_runs().iter().any(|r| r.text.contains("italic") && r.italic));
+        assert!(scene.glyph_runs().iter().any(|r| r.text.contains("legacy") && r.strikethrough));
+        assert!(scene.contains_text("Feature"));
+        assert!(scene.contains_text("Ready"));
+        assert!(scene.contains_text("Styled blockquote"));
+
+        let link_rect = view
+            .click_targets
+            .read()
+            .iter()
+            .find_map(|(r, t)| match t {
+                DetailClickTarget::Action(ExtensionDetailAction::OpenExternalUrl(url))
+                    if url == "https://example.com/docs" =>
+                {
+                    Some(*r)
+                }
+                _ => None,
+            })
+            .expect("README link should register clickable hit target");
+        let res = view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(link_rect.min_x() + 2.0, link_rect.min_y() + 2.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(res, EventResult::Consumed);
+        assert_eq!(
+            view.take_last_action(),
+            Some(ExtensionDetailAction::OpenExternalUrl(
+                "https://example.com/docs".to_string()
+            ))
+        );
     }
 }

@@ -366,8 +366,8 @@ pub fn render_minimap(
         let d_line = diag.range.start.line.min(layout.line_count.saturating_sub(1));
         let dy = layout.line_y(d_line);
         let color = match diag.severity {
-            DiagnosticSeverity::Error => theme.editor_error_foreground,
-            DiagnosticSeverity::Warning => theme.editor_warning_foreground,
+            DiagnosticSeverity::Error => theme.interactive.minimap_error_highlight,
+            DiagnosticSeverity::Warning => theme.interactive.minimap_warning_highlight,
             DiagnosticSeverity::Information => theme.editor_info_foreground,
             DiagnosticSeverity::Hint => theme.editor_hint_foreground,
         };

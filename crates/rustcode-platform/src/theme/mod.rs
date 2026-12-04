@@ -1,5 +1,12 @@
 //! Theme service loading VS Code theme JSON files.
 
+pub mod scope_matcher;
+
+pub use scope_matcher::{
+    FontStyle, ResolvedSemanticStyle, ResolvedTokenStyle, SemanticTokenMatcher, SemanticTokenRule,
+    SemanticTokenSelector, SemanticTokenStyle, TextMateRule, TextMateThemeMatcher,
+};
+
 use crate::configuration::{ConfigurationService, ConfigurationTarget};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -656,6 +663,117 @@ impl ColorTheme {
         }
         theme
     }
+
+    /// Compile this theme's `tokenColors` into a spec-compliant VS Code / `vscode-textmate`
+    /// [`TextMateThemeMatcher`] trie seeded with `editor.foreground` and `editor.background`.
+    pub fn build_textmate_matcher(&self) -> TextMateThemeMatcher {
+        let rules: Vec<TextMateRule> = self
+            .token_colors
+            .iter()
+            .map(|r| TextMateRule {
+                scopes: r.scope.clone(),
+                foreground: r.foreground.clone(),
+                background: r.background.clone(),
+                font_style: r.font_style.clone(),
+            })
+            .collect();
+        let default_fg = self.colors.get("editor.foreground").map(String::as_str);
+        let default_bg = self.colors.get("editor.background").map(String::as_str);
+        TextMateThemeMatcher::with_defaults(&rules, default_fg, default_bg)
+    }
+
+    /// Compile this theme's `semanticTokenColors` into a VS Code [`SemanticTokenMatcher`].
+    pub fn build_semantic_matcher(&self) -> SemanticTokenMatcher {
+        let mut entries: Vec<(&String, &SemanticTokenColorRule)> =
+            self.semantic_token_colors.iter().collect();
+        // Deterministic ordering so equal-specificity rules resolve identically across runs.
+        entries.sort_by_key(|(a, _)| *a);
+        let rules: Vec<SemanticTokenRule> = entries
+            .into_iter()
+            .map(|(selector, rule)| SemanticTokenRule {
+                selector: selector.clone(),
+                style: SemanticTokenStyle {
+                    foreground: rule.foreground.clone(),
+                    font_style: rule.font_style.clone(),
+                    bold: rule.bold,
+                    italic: rule.italic,
+                    underline: rule.underline,
+                    strikethrough: rule.strikethrough,
+                },
+            })
+            .collect();
+        SemanticTokenMatcher::new(&rules)
+    }
+
+    /// Match an outermost-to-innermost TextMate scope stack using spec-compliant specificity,
+    /// descendant chains, `-` exclusions, last-wins tie-breaking, `background`, and `fontStyle`.
+    pub fn match_token_scopes<S: AsRef<str>>(&self, scope_stack: &[S]) -> ResolvedTokenStyle {
+        self.build_textmate_matcher().match_scope_stack(scope_stack)
+    }
+
+    /// Match a scope stack without seeding from theme/editor defaults (for semantic fallback probing).
+    pub fn match_token_scopes_without_defaults<S: AsRef<str>>(
+        &self,
+        scope_stack: &[S],
+    ) -> ResolvedTokenStyle {
+        self.build_textmate_matcher()
+            .match_scope_stack_without_defaults(scope_stack)
+    }
+
+    /// Match a whitespace-separated TextMate scope stack string.
+    pub fn match_token_scope_str(&self, scopes: &str) -> ResolvedTokenStyle {
+        self.build_textmate_matcher().match_scope_str(scopes)
+    }
+
+    /// Resolve a semantic token `(token_type, modifiers, language)` using `semanticTokenColors`
+    /// with automatic fallback to TextMate `scopesToProbe` via `match_scope_stack_without_defaults`.
+    pub fn match_semantic_token<S: AsRef<str>>(
+        &self,
+        token_type: &str,
+        modifiers: &[S],
+        language: &str,
+    ) -> ResolvedSemanticStyle {
+        let tm_matcher = self.build_textmate_matcher();
+        let sem_matcher = self.build_semantic_matcher();
+        sem_matcher.match_token_with_textmate_fallback(token_type, modifiers, language, &tm_matcher)
+    }
+
+    /// Resolve a semantic token overlaid on top of a base TextMate scope stack, preserving
+    /// contextual TextMate foreground/background/fontStyle for properties not set by semantic rules
+    /// and probing VS Code's `scopesToProbe` fallback when no explicit semantic rule (or no
+    /// contextual TextMate foreground) matched.
+    pub fn match_semantic_token_over_textmate<S: AsRef<str>, B: AsRef<str>>(
+        &self,
+        token_type: &str,
+        modifiers: &[S],
+        language: &str,
+        base_scopes: &[B],
+    ) -> ResolvedTokenStyle {
+        let tm_matcher = self.build_textmate_matcher();
+        let base = tm_matcher.match_scope_stack(base_scopes);
+        if !self.is_semantic_highlighting_enabled() && self.semantic_token_colors.is_empty() {
+            return base;
+        }
+        let sem_matcher = self.build_semantic_matcher();
+        let mut explicit = sem_matcher.match_token(token_type, modifiers, language);
+        let explicit_matched = explicit.foreground.is_some() || explicit.to_font_style().is_some();
+        if !explicit_matched {
+            let probed = sem_matcher
+                .match_token_with_textmate_fallback(token_type, modifiers, language, &tm_matcher);
+            return probed.apply_over(&base);
+        }
+        if explicit.foreground.is_none()
+            && tm_matcher
+                .match_scope_stack_without_defaults(base_scopes)
+                .foreground
+                .is_none()
+        {
+            let probed = sem_matcher
+                .match_token_with_textmate_fallback(token_type, modifiers, language, &tm_matcher);
+            explicit.foreground = probed.foreground;
+        }
+        explicit.apply_over(&base)
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -716,6 +834,32 @@ struct RawTokenSettings {
     font_style: Option<String>,
 }
 
+/// Font source entry inside a VS Code icon theme's `"fonts"` declaration.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconFontSource {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub format: Option<String>,
+}
+
+/// Custom icon font declaration inside a File Icon Theme or Product Icon Theme JSON.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconFontDefinition {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub src: Vec<IconFontSource>,
+    #[serde(default)]
+    pub weight: Option<String>,
+    #[serde(default)]
+    pub style: Option<String>,
+    #[serde(default)]
+    pub size: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct IconDefinition {
@@ -725,30 +869,33 @@ pub struct IconDefinition {
     pub font_character: Option<String>,
     #[serde(default)]
     pub font_color: Option<String>,
+    #[serde(default)]
+    pub font_id: Option<String>,
+    #[serde(default)]
+    pub font_size: Option<String>,
 }
 
 impl IconDefinition {
     /// Decode `fontCharacter` (either a literal character or a `\\E023` escape).
     pub fn glyph(&self) -> Option<char> {
-        let raw = self.font_character.as_deref()?;
-        match raw.strip_prefix('\\') {
-            Some(hex) => u32::from_str_radix(hex, 16).ok().and_then(char::from_u32),
-            None => raw.chars().next(),
-        }
+        decode_font_character(self.font_character.as_deref()?)
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Decode a VS Code `fontCharacter` string (e.g. `"\\E023"`, `"\\eb01"`, or a literal char).
+pub fn decode_font_character(raw: &str) -> Option<char> {
+    match raw.strip_prefix('\\') {
+        Some(hex) => u32::from_str_radix(hex.trim(), 16)
+            .ok()
+            .and_then(char::from_u32),
+        None => raw.chars().next(),
+    }
+}
+
+/// Theme-kind specific association overrides (`"light"` and `"highContrast"` blocks in `iconTheme.json`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct IconTheme {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub label: String,
-    #[serde(default)]
-    pub base_dir: Option<String>,
-    #[serde(default)]
-    pub icon_definitions: HashMap<String, IconDefinition>,
+pub struct IconThemeOverrides {
     #[serde(default)]
     pub file: Option<String>,
     #[serde(default)]
@@ -771,6 +918,114 @@ pub struct IconTheme {
     pub language_ids: HashMap<String, String>,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconTheme {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub base_dir: Option<String>,
+    #[serde(default)]
+    pub fonts: Vec<IconFontDefinition>,
+    #[serde(default)]
+    pub icon_definitions: HashMap<String, IconDefinition>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub folder: Option<String>,
+    #[serde(default)]
+    pub folder_expanded: Option<String>,
+    #[serde(default)]
+    pub root_folder: Option<String>,
+    #[serde(default)]
+    pub root_folder_expanded: Option<String>,
+    #[serde(default)]
+    pub file_extensions: HashMap<String, String>,
+    #[serde(default)]
+    pub file_names: HashMap<String, String>,
+    #[serde(default)]
+    pub folder_names: HashMap<String, String>,
+    #[serde(default)]
+    pub folder_names_expanded: HashMap<String, String>,
+    #[serde(default)]
+    pub language_ids: HashMap<String, String>,
+    #[serde(default)]
+    pub light: Option<IconThemeOverrides>,
+    #[serde(default)]
+    pub high_contrast: Option<IconThemeOverrides>,
+    #[serde(default)]
+    pub hides_explorer_arrows: bool,
+    #[serde(default)]
+    pub show_language_mode_icons: Option<bool>,
+}
+
+fn lookup_file_extension(
+    file_extensions: &HashMap<String, String>,
+    lower_name: &str,
+) -> Option<String> {
+    let mut rest = lower_name;
+    while let Some((_, tail)) = rest.split_once('.') {
+        if let Some(id) = file_extensions.get(tail) {
+            return Some(id.clone());
+        }
+        rest = tail;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lookup_folder_in_maps(
+    folder_names: &HashMap<String, String>,
+    folder_names_expanded: &HashMap<String, String>,
+    folder: Option<&String>,
+    folder_expanded: Option<&String>,
+    root_folder: Option<&String>,
+    root_folder_expanded: Option<&String>,
+    base_name: &str,
+    lower: &str,
+    expanded: bool,
+    is_root: bool,
+) -> Option<String> {
+    if is_root {
+        if expanded {
+            folder_names_expanded
+                .get(base_name)
+                .or_else(|| folder_names_expanded.get(lower))
+                .or_else(|| folder_names.get(base_name))
+                .or_else(|| folder_names.get(lower))
+                .or(root_folder_expanded)
+                .or(root_folder)
+                .or(folder_expanded)
+                .or(folder)
+                .cloned()
+        } else {
+            folder_names
+                .get(base_name)
+                .or_else(|| folder_names.get(lower))
+                .or(root_folder)
+                .or(folder)
+                .cloned()
+        }
+    } else if expanded {
+        folder_names_expanded
+            .get(base_name)
+            .or_else(|| folder_names_expanded.get(lower))
+            .or_else(|| folder_names.get(base_name))
+            .or_else(|| folder_names.get(lower))
+            .or(folder_expanded)
+            .or(folder)
+            .cloned()
+    } else {
+        folder_names
+            .get(base_name)
+            .or_else(|| folder_names.get(lower))
+            .or(folder)
+            .cloned()
+    }
+}
+
 impl IconTheme {
     /// The built-in `vs-seti` theme (glyphs from the bundled `seti` font).
     pub fn builtin_seti() -> IconTheme {
@@ -783,12 +1038,180 @@ impl IconTheme {
         .unwrap_or_default()
     }
 
-    /// Icon id and definition for a file: file name, then longest extension, then language id
-    /// (derived from the extension when not given), then the theme default.
+    /// The built-in `vs-minimal` theme (minimal monochrome SVG file and folder icons with
+    /// dark/light/highContrast overrides, matching VS Code's Minimal icon theme).
+    pub fn builtin_minimal() -> IconTheme {
+        let mut defs = HashMap::new();
+        defs.insert(
+            "_file_dark".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://file-dark.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_file_light".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://file-light.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_file_hc".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://file-hc.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_folder_dark".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://folder-dark.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_folder_open_dark".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://folder-open-dark.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_folder_light".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://folder-light.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_folder_open_light".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://folder-open-light.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_root_folder_dark".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://root-folder-dark.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_root_folder_open_dark".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://root-folder-open-dark.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_root_folder_light".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://root-folder-light.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        defs.insert(
+            "_root_folder_open_light".to_string(),
+            IconDefinition {
+                icon_path: Some("minimal://root-folder-open-light.svg".to_string()),
+                ..Default::default()
+            },
+        );
+        IconTheme {
+            id: "vs-minimal".to_string(),
+            label: "Minimal (Visual Studio Code)".to_string(),
+            base_dir: None,
+            fonts: Vec::new(),
+            icon_definitions: defs,
+            file: Some("_file_dark".to_string()),
+            folder: Some("_folder_dark".to_string()),
+            folder_expanded: Some("_folder_open_dark".to_string()),
+            root_folder: Some("_root_folder_dark".to_string()),
+            root_folder_expanded: Some("_root_folder_open_dark".to_string()),
+            file_extensions: HashMap::new(),
+            file_names: HashMap::new(),
+            folder_names: HashMap::new(),
+            folder_names_expanded: HashMap::new(),
+            language_ids: HashMap::new(),
+            light: Some(IconThemeOverrides {
+                file: Some("_file_light".to_string()),
+                folder: Some("_folder_light".to_string()),
+                folder_expanded: Some("_folder_open_light".to_string()),
+                root_folder: Some("_root_folder_light".to_string()),
+                root_folder_expanded: Some("_root_folder_open_light".to_string()),
+                ..Default::default()
+            }),
+            high_contrast: Some(IconThemeOverrides {
+                file: Some("_file_hc".to_string()),
+                ..Default::default()
+            }),
+            hides_explorer_arrows: false,
+            show_language_mode_icons: None,
+        }
+    }
+
+    /// Returns `true` when this icon theme defines any folder or root-folder icons.
+    pub fn has_folder_icons(&self) -> bool {
+        let base = self.folder.is_some()
+            || self.folder_expanded.is_some()
+            || self.root_folder.is_some()
+            || self.root_folder_expanded.is_some()
+            || !self.folder_names.is_empty()
+            || !self.folder_names_expanded.is_empty();
+        let in_override = |ov: &IconThemeOverrides| {
+            ov.folder.is_some()
+                || ov.folder_expanded.is_some()
+                || ov.root_folder.is_some()
+                || ov.root_folder_expanded.is_some()
+                || !ov.folder_names.is_empty()
+                || !ov.folder_names_expanded.is_empty()
+        };
+        base || self.light.as_ref().is_some_and(in_override)
+            || self.high_contrast.as_ref().is_some_and(in_override)
+    }
+
+    /// Look up a font definition declared in `"fonts"` by optional `font_id` (falling back
+    /// to the first declared font when `font_id` is `None`, matching VS Code's icon theme spec).
+    pub fn font_definition(&self, font_id: Option<&str>) -> Option<&IconFontDefinition> {
+        match font_id {
+            Some(id) => self
+                .fonts
+                .iter()
+                .find(|f| f.id.eq_ignore_ascii_case(id))
+                .or_else(|| self.fonts.first()),
+            None => self.fonts.first(),
+        }
+    }
+
+    /// Safely resolve a relative `iconPath` (or font `src.path`) against `self.base_dir`.
+    /// Rejects rooted/absolute paths to prevent untrusted themes from reading arbitrary files.
+    pub fn resolve_asset_path(&self, rel_path: &str) -> Option<PathBuf> {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() || !ThemeService::is_safe_relative_include(trimmed) {
+            return None;
+        }
+        let base = self.base_dir.as_deref()?;
+        Some(Path::new(base).join(trimmed))
+    }
+
+    /// Icon id and definition for a file using default (Dark) associations:
+    /// file name, then longest extension, then language id, then theme default.
     pub fn resolve_file(
         &self,
         file_name: &str,
         language_id: Option<&str>,
+    ) -> Option<(String, Option<&IconDefinition>)> {
+        self.resolve_file_for_kind(file_name, language_id, ThemeKind::Dark)
+    }
+
+    /// Icon id and definition for a file honoring `light` and `highContrast` overrides for `kind`.
+    pub fn resolve_file_for_kind(
+        &self,
+        file_name: &str,
+        language_id: Option<&str>,
+        kind: ThemeKind,
     ) -> Option<(String, Option<&IconDefinition>)> {
         let base_name = Path::new(file_name)
             .file_name()
@@ -798,29 +1221,191 @@ impl IconTheme {
         let derived = lower
             .rsplit_once('.')
             .map(|(_, ext)| rustcode_base::map_ext_to_lang_id(ext));
+        let eff_lang = language_id.or(derived.as_deref());
 
-        let icon_id = self
-            .file_names
-            .get(base_name)
-            .or_else(|| self.file_names.get(&lower))
-            .or_else(|| {
-                // Match longest multi-part extension first (e.g. `d.ts` before `ts`).
-                let mut rest = lower.as_str();
-                while let Some((_, tail)) = rest.split_once('.') {
-                    if let Some(id) = self.file_extensions.get(tail) {
-                        return Some(id);
-                    }
-                    rest = tail;
+        let mut layers: Vec<&IconThemeOverrides> = Vec::with_capacity(2);
+        match kind {
+            ThemeKind::HighContrast => {
+                if let Some(hc) = &self.high_contrast {
+                    layers.push(hc);
                 }
-                None
+            }
+            ThemeKind::HighContrastLight => {
+                if let Some(hc) = &self.high_contrast {
+                    layers.push(hc);
+                }
+                if let Some(light) = &self.light {
+                    layers.push(light);
+                }
+            }
+            ThemeKind::Light => {
+                if let Some(light) = &self.light {
+                    layers.push(light);
+                }
+            }
+            ThemeKind::Dark => {}
+        }
+
+        // Check in VS Code precedence order across active override layers then base:
+        // 1. fileNames, 2. longest fileExtensions, 3. languageIds, 4. default `file`.
+        let icon_id = layers
+            .iter()
+            .find_map(|ov| {
+                ov.file_names
+                    .get(base_name)
+                    .or_else(|| ov.file_names.get(&lower))
+                    .cloned()
             })
             .or_else(|| {
-                language_id
-                    .or(derived.as_deref())
-                    .and_then(|lang| self.language_ids.get(lang))
+                self.file_names
+                    .get(base_name)
+                    .or_else(|| self.file_names.get(&lower))
+                    .cloned()
             })
-            .or(self.file.as_ref())?
-            .clone();
+            .or_else(|| {
+                layers
+                    .iter()
+                    .find_map(|ov| lookup_file_extension(&ov.file_extensions, &lower))
+            })
+            .or_else(|| lookup_file_extension(&self.file_extensions, &lower))
+            .or_else(|| {
+                eff_lang.and_then(|lang| {
+                    layers
+                        .iter()
+                        .find_map(|ov| ov.language_ids.get(lang).cloned())
+                        .or_else(|| self.language_ids.get(lang).cloned())
+                })
+            })
+            .or_else(|| layers.iter().find_map(|ov| ov.file.clone()))
+            .or_else(|| self.file.clone())?;
+
+        let def = if kind.is_light() && !icon_id.ends_with("_light") {
+            self.icon_definitions
+                .get(&format!("{icon_id}_light"))
+                .or_else(|| self.icon_definitions.get(&icon_id))
+        } else {
+            self.icon_definitions.get(&icon_id)
+        };
+        Some((icon_id, def))
+    }
+
+    /// Icon id and definition for a folder (regular or root, collapsed or expanded), honoring
+    /// `light` and `highContrast` overrides for `kind`.
+    pub fn resolve_folder_for_kind(
+        &self,
+        folder_name: &str,
+        expanded: bool,
+        is_root: bool,
+        kind: ThemeKind,
+    ) -> Option<(String, Option<&IconDefinition>)> {
+        let base_name = Path::new(folder_name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(folder_name);
+        let lower = base_name.to_ascii_lowercase();
+
+        let mut layers: Vec<&IconThemeOverrides> = Vec::with_capacity(2);
+        match kind {
+            ThemeKind::HighContrast => {
+                if let Some(hc) = &self.high_contrast {
+                    layers.push(hc);
+                }
+            }
+            ThemeKind::HighContrastLight => {
+                if let Some(hc) = &self.high_contrast {
+                    layers.push(hc);
+                }
+                if let Some(light) = &self.light {
+                    layers.push(light);
+                }
+            }
+            ThemeKind::Light => {
+                if let Some(light) = &self.light {
+                    layers.push(light);
+                }
+            }
+            ThemeKind::Dark => {}
+        }
+
+        // Named folder matches take precedence across layers before generic folder defaults.
+        let named_id = if expanded {
+            layers
+                .iter()
+                .find_map(|ov| {
+                    ov.folder_names_expanded
+                        .get(base_name)
+                        .or_else(|| ov.folder_names_expanded.get(&lower))
+                        .cloned()
+                })
+                .or_else(|| {
+                    self.folder_names_expanded
+                        .get(base_name)
+                        .or_else(|| self.folder_names_expanded.get(&lower))
+                        .cloned()
+                })
+                .or_else(|| {
+                    layers.iter().find_map(|ov| {
+                        ov.folder_names
+                            .get(base_name)
+                            .or_else(|| ov.folder_names.get(&lower))
+                            .cloned()
+                    })
+                })
+                .or_else(|| {
+                    self.folder_names
+                        .get(base_name)
+                        .or_else(|| self.folder_names.get(&lower))
+                        .cloned()
+                })
+        } else {
+            layers
+                .iter()
+                .find_map(|ov| {
+                    ov.folder_names
+                        .get(base_name)
+                        .or_else(|| ov.folder_names.get(&lower))
+                        .cloned()
+                })
+                .or_else(|| {
+                    self.folder_names
+                        .get(base_name)
+                        .or_else(|| self.folder_names.get(&lower))
+                        .cloned()
+                })
+        };
+
+        let icon_id = named_id.or_else(|| {
+            layers
+                .iter()
+                .find_map(|ov| {
+                    lookup_folder_in_maps(
+                        &ov.folder_names,
+                        &ov.folder_names_expanded,
+                        ov.folder.as_ref(),
+                        ov.folder_expanded.as_ref(),
+                        ov.root_folder.as_ref(),
+                        ov.root_folder_expanded.as_ref(),
+                        base_name,
+                        &lower,
+                        expanded,
+                        is_root,
+                    )
+                })
+                .or_else(|| {
+                    lookup_folder_in_maps(
+                        &self.folder_names,
+                        &self.folder_names_expanded,
+                        self.folder.as_ref(),
+                        self.folder_expanded.as_ref(),
+                        self.root_folder.as_ref(),
+                        self.root_folder_expanded.as_ref(),
+                        base_name,
+                        &lower,
+                        expanded,
+                        is_root,
+                    )
+                })
+        })?;
 
         let def = self.icon_definitions.get(&icon_id);
         Some((icon_id, def))
@@ -832,6 +1417,15 @@ impl IconTheme {
 pub struct ProductIconDefinition {
     #[serde(default)]
     pub font_character: Option<String>,
+    #[serde(default)]
+    pub font_id: Option<String>,
+}
+
+impl ProductIconDefinition {
+    /// Decode `fontCharacter` (either a literal character or a `\\E023` escape).
+    pub fn glyph(&self) -> Option<char> {
+        decode_font_character(self.font_character.as_deref()?)
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -842,7 +1436,46 @@ pub struct ProductIconTheme {
     #[serde(default)]
     pub label: String,
     #[serde(default)]
+    pub base_dir: Option<String>,
+    #[serde(default)]
+    pub fonts: Vec<IconFontDefinition>,
+    #[serde(default)]
     pub icon_definitions: HashMap<String, ProductIconDefinition>,
+}
+
+impl ProductIconTheme {
+    /// Look up a declared product icon font definition by optional `font_id`.
+    pub fn font_definition(&self, font_id: Option<&str>) -> Option<&IconFontDefinition> {
+        match font_id {
+            Some(id) => self
+                .fonts
+                .iter()
+                .find(|f| f.id.eq_ignore_ascii_case(id))
+                .or_else(|| self.fonts.first()),
+            None => self.fonts.first(),
+        }
+    }
+
+    /// Resolve a product icon override for `icon_id`, returning `(glyph, optional_custom_font_id)`.
+    pub fn resolve_glyph(&self, icon_id: &str) -> Option<(char, Option<String>)> {
+        let def = self.icon_definitions.get(icon_id)?;
+        let glyph = def.glyph()?;
+        let font_id = def
+            .font_id
+            .clone()
+            .or_else(|| self.fonts.first().map(|f| f.id.clone()).filter(|s| !s.is_empty()));
+        Some((glyph, font_id))
+    }
+
+    /// Safely resolve a relative font file path declared in `fonts` against `self.base_dir`.
+    pub fn resolve_font_asset_path(&self, rel_path: &str) -> Option<PathBuf> {
+        let trimmed = rel_path.trim();
+        if trimmed.is_empty() || !ThemeService::is_safe_relative_include(trimmed) {
+            return None;
+        }
+        let base = self.base_dir.as_deref()?;
+        Some(Path::new(base).join(trimmed))
+    }
 }
 
 #[derive(Clone)]
@@ -882,10 +1515,13 @@ impl ThemeService {
 
     fn register_builtin_icon_themes(&mut self) {
         self.register_icon_theme(IconTheme::builtin_seti());
+        self.register_icon_theme(IconTheme::builtin_minimal());
 
         let mut default_product = ProductIconTheme {
             id: "Default".to_string(),
             label: "Default".to_string(),
+            base_dir: None,
+            fonts: Vec::new(),
             icon_definitions: HashMap::new(),
         };
         for (id, ch) in [
@@ -899,10 +1535,37 @@ impl ThemeService {
                 id.to_string(),
                 ProductIconDefinition {
                     font_character: Some(ch.to_string()),
+                    font_id: None,
                 },
             );
         }
         self.register_product_icon_theme(default_product);
+    }
+
+    /// Compile a [`TextMateThemeMatcher`] for the currently active color theme.
+    pub fn textmate_matcher(&self) -> TextMateThemeMatcher {
+        self.current_theme.build_textmate_matcher()
+    }
+
+    /// Compile a [`SemanticTokenMatcher`] for the currently active color theme.
+    pub fn semantic_matcher(&self) -> SemanticTokenMatcher {
+        self.current_theme.build_semantic_matcher()
+    }
+
+    /// Resolve a TextMate scope stack against the currently active color theme.
+    pub fn resolve_token_style<S: AsRef<str>>(&self, scope_stack: &[S]) -> ResolvedTokenStyle {
+        self.current_theme.match_token_scopes(scope_stack)
+    }
+
+    /// Resolve a semantic token against the currently active color theme (with TextMate fallback).
+    pub fn resolve_semantic_token_style<S: AsRef<str>>(
+        &self,
+        token_type: &str,
+        modifiers: &[S],
+        language: &str,
+    ) -> ResolvedSemanticStyle {
+        self.current_theme
+            .match_semantic_token(token_type, modifiers, language)
     }
 
     pub fn current(&self) -> &ColorTheme {
@@ -1040,11 +1703,19 @@ impl ThemeService {
             }
             self.set_theme_by_name(&base_theme_name)?;
         }
-        if let Some(icon_theme) = config.get::<String>("workbench.iconTheme") {
-            let norm = normalize_theme_key(&icon_theme);
-            if self.icon_themes.contains_key(&norm) {
-                self.active_icon_theme_id = Some(norm);
+        match config.get_value("workbench.iconTheme") {
+            Some(serde_json::Value::Null) => {
+                self.active_icon_theme_id = None;
             }
+            Some(serde_json::Value::String(icon_theme)) => {
+                let norm = normalize_theme_key(&icon_theme);
+                if norm.is_empty() {
+                    self.active_icon_theme_id = None;
+                } else if self.icon_themes.contains_key(&norm) {
+                    self.active_icon_theme_id = Some(norm);
+                }
+            }
+            _ => {}
         }
         if let Some(prod_theme) = config.get::<String>("workbench.productIconTheme") {
             let norm = normalize_theme_key(&prod_theme);
@@ -1118,8 +1789,38 @@ impl ThemeService {
         Ok(self.icon_themes.get(&key).expect("verified key"))
     }
 
+    pub fn clear_icon_theme(&mut self) {
+        self.active_icon_theme_id = None;
+    }
+
+    pub fn get_icon_theme(&self, id: &str) -> Option<&IconTheme> {
+        self.icon_themes.get(&normalize_theme_key(id))
+    }
+
     pub fn registered_icon_theme_ids(&self) -> Vec<String> {
         let mut ids: Vec<String> = self.icon_themes.values().map(|t| t.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    pub fn registered_icon_themes(&self) -> Vec<&IconTheme> {
+        let mut list: Vec<&IconTheme> = self.icon_themes.values().collect();
+        list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        list
+    }
+
+    pub fn registered_product_icon_themes(&self) -> Vec<&ProductIconTheme> {
+        let mut list: Vec<&ProductIconTheme> = self.product_icon_themes.values().collect();
+        list.sort_by(|a, b| a.label.cmp(&b.label).then_with(|| a.id.cmp(&b.id)));
+        list
+    }
+
+    pub fn registered_product_icon_theme_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .product_icon_themes
+            .values()
+            .map(|t| t.id.clone())
+            .collect();
         ids.sort();
         ids
     }
@@ -1161,7 +1862,8 @@ impl ThemeService {
         file_name: &str,
         language_id: Option<&str>,
     ) -> Option<(String, Option<&IconDefinition>)> {
-        self.active_icon_theme()?.resolve_file(file_name, language_id)
+        self.active_icon_theme()?
+            .resolve_file_for_kind(file_name, language_id, self.current_theme.kind)
     }
 
     pub fn resolve_folder_icon(
@@ -1169,34 +1871,21 @@ impl ThemeService {
         folder_name: &str,
         expanded: bool,
     ) -> Option<(String, Option<&IconDefinition>)> {
-        let theme = self.active_icon_theme()?;
-        let base_name = Path::new(folder_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(folder_name);
-        let lower = base_name.to_ascii_lowercase();
+        self.resolve_folder_icon_for_root(folder_name, expanded, false)
+    }
 
-        let icon_id = if expanded {
-            theme
-                .folder_names_expanded
-                .get(base_name)
-                .or_else(|| theme.folder_names_expanded.get(&lower))
-                .or_else(|| theme.folder_names.get(base_name))
-                .or_else(|| theme.folder_names.get(&lower))
-                .or(theme.folder_expanded.as_ref())
-                .or(theme.folder.as_ref())?
-                .clone()
-        } else {
-            theme
-                .folder_names
-                .get(base_name)
-                .or_else(|| theme.folder_names.get(&lower))
-                .or(theme.folder.as_ref())?
-                .clone()
-        };
-
-        let def = theme.icon_definitions.get(&icon_id);
-        Some((icon_id, def))
+    pub fn resolve_folder_icon_for_root(
+        &self,
+        folder_name: &str,
+        expanded: bool,
+        is_root: bool,
+    ) -> Option<(String, Option<&IconDefinition>)> {
+        self.active_icon_theme()?.resolve_folder_for_kind(
+            folder_name,
+            expanded,
+            is_root,
+            self.current_theme.kind,
+        )
     }
 
     pub fn register_product_icon_theme(&mut self, theme: ProductIconTheme) {
@@ -1224,11 +1913,21 @@ impl ThemeService {
         label: impl Into<String>,
         json_str: &str,
     ) -> Result<ProductIconTheme, String> {
+        Self::parse_product_icon_theme_json_with_base_dir(id, label, None, json_str)
+    }
+
+    pub fn parse_product_icon_theme_json_with_base_dir(
+        id: impl Into<String>,
+        label: impl Into<String>,
+        base_dir: Option<&Path>,
+        json_str: &str,
+    ) -> Result<ProductIconTheme, String> {
         let stripped = crate::configuration::strip_json_comments(json_str);
         let mut theme: ProductIconTheme =
             serde_json::from_str(&stripped).map_err(|e| e.to_string())?;
         theme.id = id.into();
         theme.label = label.into();
+        theme.base_dir = base_dir.map(|p| p.to_string_lossy().to_string());
         Ok(theme)
     }
 
@@ -1245,7 +1944,12 @@ impl ThemeService {
                 err
             )
         })?;
-        let theme = Self::parse_product_icon_theme_json(id, label, &content)?;
+        let theme = Self::parse_product_icon_theme_json_with_base_dir(
+            id,
+            label,
+            path.parent(),
+            &content,
+        )?;
         self.register_product_icon_theme(theme.clone());
         Ok(theme)
     }
@@ -2366,5 +3070,217 @@ mod tests {
         assert!(!parse_freedesktop_contrast_output("(<<uint32 10>>,)"));
         assert!(!parse_freedesktop_contrast_output("serial=1 variant uint32 0"));
         assert!(!parse_freedesktop_contrast_output(""));
+    }
+
+    #[test]
+    fn test_scope_matcher_wired_into_color_theme_and_theme_service() {
+        let theme = ThemeService::parse_theme_json(
+            r##"{
+                "name": "Scope Matcher Integration",
+                "type": "dark",
+                "semanticHighlighting": true,
+                "colors": {
+                    "editor.foreground": "#D4D4D4",
+                    "editor.background": "#1E1E1E"
+                },
+                "tokenColors": [
+                    {
+                        "scope": "string",
+                        "settings": { "foreground": "#CE9178", "fontStyle": "italic" }
+                    },
+                    {
+                        "scope": "string - string.interpolated",
+                        "settings": { "foreground": "#11AA22", "background": "#002211" }
+                    },
+                    {
+                        "scope": "source.rust meta.function entity.name.function",
+                        "settings": { "foreground": "#DCDCAA", "fontStyle": "bold underline" }
+                    },
+                    {
+                        "scope": "entity.name.function",
+                        "settings": { "foreground": "#AAAAAA", "fontStyle": "" }
+                    },
+                    {
+                        "scope": "comment",
+                        "settings": { "foreground": "#6A9955" }
+                    },
+                    {
+                        "scope": "comment.line",
+                        "settings": { "foreground": "#555555", "fontStyle": "italic" }
+                    },
+                    {
+                        "scope": "comment.line",
+                        "settings": { "foreground": "#6A9955", "fontStyle": "strikethrough" }
+                    }
+                ],
+                "semanticTokenColors": {
+                    "function.deprecated:rust": { "foreground": "#FF5555", "strikethrough": true, "bold": false }
+                }
+            }"##,
+        )
+        .unwrap();
+
+        // 1. Multi-scope descendant chain beats plain scope and applies bold + underline
+        let fn_in_rust = theme.match_token_scopes(&[
+            "source.rust",
+            "meta.function.rust",
+            "entity.name.function.rust",
+        ]);
+        assert_eq!(fn_in_rust.foreground.as_deref(), Some("#DCDCAA"));
+        assert_eq!(
+            fn_in_rust.font_style,
+            Some(FontStyle {
+                bold: true,
+                italic: false,
+                underline: true,
+                strikethrough: false,
+            })
+        );
+
+        // 2. Explicit `fontStyle: ""` resets to FontStyle::NONE
+        let plain_fn = theme.match_token_scopes(&["source.js", "entity.name.function.js"]);
+        assert_eq!(plain_fn.foreground.as_deref(), Some("#AAAAAA"));
+        assert_eq!(plain_fn.font_style, Some(FontStyle::NONE));
+
+        // 3. `-` exclusion rule applies background when not excluded, skipped when excluded
+        let regular_str = theme.match_token_scopes(&["source.ts", "string.quoted.double"]);
+        assert_eq!(regular_str.foreground.as_deref(), Some("#11AA22"));
+        assert_eq!(regular_str.background.as_deref(), Some("#002211"));
+        let interp_str =
+            theme.match_token_scopes(&["source.ts", "string.quoted.double", "string.interpolated"]);
+        assert_eq!(interp_str.foreground.as_deref(), Some("#CE9178"));
+        assert_ne!(interp_str.background.as_deref(), Some("#002211"));
+
+        // 4. Last-wins tie-breaking on equal specificity
+        let comment = theme.match_token_scopes(&["source.rust", "comment.line.double-slash"]);
+        assert_eq!(comment.foreground.as_deref(), Some("#6A9955"));
+        assert_eq!(
+            comment.font_style,
+            Some(FontStyle {
+                strikethrough: true,
+                ..FontStyle::NONE
+            })
+        );
+
+        // 5. Semantic token rule overlays TextMate style & resets bold=false while enabling strikethrough
+        let sem_over = theme.match_semantic_token_over_textmate(
+            "function",
+            &["deprecated"],
+            "rust",
+            &["source.rust", "meta.function.rust", "entity.name.function.rust"],
+        );
+        assert_eq!(sem_over.foreground.as_deref(), Some("#FF5555"));
+        let fs = sem_over.font_style.unwrap();
+        assert!(!fs.bold);
+        assert!(fs.underline); // inherited from TextMate base!
+        assert!(fs.strikethrough);
+
+        // 6. Semantic token fallback via TextMate `scopesToProbe` (no explicit rule for `comment`)
+        let sem_comment = theme.match_semantic_token("comment", &[] as &[&str], "rust");
+        assert_eq!(sem_comment.foreground.as_deref(), Some("#6A9955"));
+
+        // 7. ThemeService convenience delegates match active theme
+        let mut svc = ThemeService::new();
+        svc.set_theme(theme);
+        assert_eq!(
+            svc.resolve_token_style(&["source.rust", "comment.line"]).foreground.as_deref(),
+            Some("#6A9955")
+        );
+        assert_eq!(
+            svc.resolve_semantic_token_style("function", &["deprecated"], "rust")
+                .foreground
+                .as_deref(),
+            Some("#FF5555")
+        );
+    }
+
+    #[test]
+    fn test_icon_theme_overrides_root_folders_hides_arrows_and_vs_minimal() {
+        let svc = ThemeService::new();
+        assert!(svc.get_icon_theme("vs-minimal").is_some());
+        assert!(svc.get_icon_theme("vs-seti").is_some());
+
+        let minimal = IconTheme::builtin_minimal();
+        assert!(minimal.has_folder_icons());
+        assert_eq!(
+            minimal.resolve_file_for_kind("a.txt", None, ThemeKind::Dark).unwrap().0,
+            "_file_dark"
+        );
+        assert_eq!(
+            minimal.resolve_file_for_kind("a.txt", None, ThemeKind::Light).unwrap().0,
+            "_file_light"
+        );
+        assert_eq!(
+            minimal
+                .resolve_file_for_kind("a.txt", None, ThemeKind::HighContrast)
+                .unwrap()
+                .0,
+            "_file_hc"
+        );
+        assert_eq!(
+            minimal
+                .resolve_folder_for_kind("workspace", true, true, ThemeKind::Dark)
+                .unwrap()
+                .0,
+            "_root_folder_open_dark"
+        );
+
+        let material = ThemeService::parse_icon_theme_json(
+            "material",
+            "Material Icon Theme",
+            Some(Path::new("/ext/material")),
+            r##"{
+                "hidesExplorerArrows": true,
+                "fonts": [{ "id": "matfont", "src": [{ "path": "./mat.ttf", "format": "truetype" }] }],
+                "iconDefinitions": {
+                    "_file": { "iconPath": "./icons/file.svg" },
+                    "_file_light": { "iconPath": "./icons/file-light.svg" },
+                    "_file_hc": { "iconPath": "./icons/file-hc.svg" },
+                    "_rust": { "iconPath": "./icons/rust.svg" },
+                    "_folder": { "iconPath": "./icons/folder.svg" },
+                    "_folder_open": { "iconPath": "./icons/folder-open.svg" },
+                    "_root": { "iconPath": "./icons/root.svg" },
+                    "_root_open": { "iconPath": "./icons/root-open.svg" },
+                    "_src": { "iconPath": "./icons/folder-src.svg" },
+                    "_src_open": { "iconPath": "./icons/folder-src-open.svg" }
+                },
+                "file": "_file",
+                "folder": "_folder",
+                "folderExpanded": "_folder_open",
+                "rootFolder": "_root",
+                "rootFolderExpanded": "_root_open",
+                "fileExtensions": { "rs": "_rust" },
+                "folderNames": { "src": "_src" },
+                "folderNamesExpanded": { "src": "_src_open" },
+                "light": { "file": "_file_light" },
+                "highContrast": { "file": "_file_hc" }
+            }"##,
+        )
+        .unwrap();
+
+        assert!(material.hides_explorer_arrows);
+        assert_eq!(material.font_definition(None).unwrap().id, "matfont");
+        assert_eq!(
+            material.resolve_folder_for_kind("my-app", false, true, ThemeKind::Dark).unwrap().0,
+            "_root"
+        );
+        assert_eq!(
+            material.resolve_folder_for_kind("my-app", true, true, ThemeKind::Dark).unwrap().0,
+            "_root_open"
+        );
+        assert_eq!(
+            material.resolve_folder_for_kind("src", true, false, ThemeKind::Dark).unwrap().0,
+            "_src_open"
+        );
+        assert_eq!(
+            material.resolve_file_for_kind("unknown.xyz", None, ThemeKind::Light).unwrap().0,
+            "_file_light"
+        );
+        assert_eq!(
+            material.resolve_file_for_kind("unknown.xyz", None, ThemeKind::HighContrast).unwrap().0,
+            "_file_hc"
+        );
+        assert!(material.resolve_asset_path("/etc/passwd").is_none());
+        assert!(material.resolve_asset_path("./icons/rust.svg").is_some());
     }
 }

@@ -2,11 +2,12 @@
 //! Peek References/Implementations, Inline Rename, Inlay Hints, CodeLens, and Document Links.
 
 use crate::cursor::{Position, Range};
-use crate::syntax::{GrammarRegistry, SyntaxHighlighter};
+use crate::syntax::GrammarRegistry;
 use parking_lot::Mutex;
 use rustcode_platform::render::{
-    measure_label_width, measure_label_width_styled, push_label_glyph_runs, Edges, FontMetrics,
-    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow,
+    measure_label_width, measure_markdown, push_label_glyph_runs, render_markdown, Edges,
+    FontMetrics, GlyphRun, InputEvent, KeyCode, MarkdownRenderOptions, MarkdownRenderResult,
+    MarkdownSurfaceState, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow,
     WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
@@ -168,33 +169,6 @@ pub fn parse_markdown_hover(markdown: &str) -> Vec<MarkdownBlock> {
     blocks
 }
 
-fn measure_markdown_spans_width(
-    spans: &[MarkdownSpan],
-    font: &FontMetrics,
-    force_bold: bool,
-) -> f32 {
-    spans
-        .iter()
-        .map(|s| match s {
-            MarkdownSpan::Plain(t) => {
-                measure_label_width_styled(t, font, font.font_size, force_bold, false)
-            }
-            MarkdownSpan::Bold(t) => {
-                measure_label_width_styled(t, font, font.font_size, true, false)
-            }
-            MarkdownSpan::Italic(t) => {
-                measure_label_width_styled(t, font, font.font_size, force_bold, true)
-            }
-            MarkdownSpan::InlineCode(t) => {
-                measure_label_width_styled(t, font, font.font_size, force_bold, false)
-            }
-            MarkdownSpan::Link { label, .. } => {
-                measure_label_width_styled(label, font, font.font_size, force_bold, false)
-            }
-        })
-        .sum()
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn render_markdown_hover_popover(
     markdown: &str,
@@ -237,55 +211,81 @@ pub fn render_markdown_hover_popover_on_line(
     bounds: Rect,
     theme: &WorkbenchThemeStyles,
     font: &FontMetrics,
-    registry: &GrammarRegistry,
+    _registry: &GrammarRegistry,
     color_theme: &ColorTheme,
     tab_size: usize,
     scene: &mut Scene,
 ) {
-    if !bounds.is_finite_positive() || !font.is_finite() {
-        return;
-    }
-    let blocks = parse_markdown_hover(markdown);
-    if blocks.is_empty() {
-        return;
+    let mut scratch = MarkdownSurfaceState::default();
+    let _ = render_markdown_hover_popover_interactive(
+        markdown,
+        anchor_pos,
+        anchor_line,
+        scroll_left,
+        scroll_top,
+        gutter_w,
+        bounds,
+        theme,
+        font,
+        color_theme,
+        tab_size,
+        None,
+        &mut scratch,
+        scene,
+    );
+}
+
+/// Render a wrapped, scrollable, clickable-link rich Markdown hover popover backed by the
+/// shared [`rustcode_platform::render::markdown::render_markdown`] surface, updating `surface_state`
+/// with card bounds, scroll bounds, and link hit rects.
+#[allow(clippy::too_many_arguments)]
+pub fn render_markdown_hover_popover_interactive(
+    markdown: &str,
+    anchor_pos: Position,
+    anchor_line: Option<&str>,
+    scroll_left: f32,
+    scroll_top: f32,
+    gutter_w: f32,
+    bounds: Rect,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    color_theme: &ColorTheme,
+    tab_size: usize,
+    base_dir: Option<&std::path::Path>,
+    surface_state: &mut MarkdownSurfaceState,
+    scene: &mut Scene,
+) -> Option<(Rect, MarkdownRenderResult)> {
+    if markdown.trim().is_empty() || !bounds.is_finite_positive() || !font.is_finite() {
+        return None;
     }
 
-    let mut max_line_w = (20.0 * font.char_width).max(font.font_size * 12.0);
-    let mut est_height = 12.0_f32;
-    for b in &blocks {
-        match b {
-            MarkdownBlock::Heading { spans, .. } => {
-                max_line_w = max_line_w.max(measure_markdown_spans_width(spans, font, true));
-                est_height += font.line_height + 4.0;
-            }
-            MarkdownBlock::Paragraph(spans) => {
-                max_line_w = max_line_w.max(measure_markdown_spans_width(spans, font, false));
-                est_height += font.line_height + 4.0;
-            }
-            MarkdownBlock::ListItem(spans) => {
-                max_line_w = max_line_w
-                    .max(measure_markdown_spans_width(spans, font, false) + font.char_width * 2.0);
-                est_height += font.line_height + 2.0;
-            }
-            MarkdownBlock::HorizontalRule => {
-                est_height += 8.0;
-            }
-            MarkdownBlock::CodeBlock { code, .. } => {
-                let code_font_size = font.font_size * 0.92;
-                for l in code.lines() {
-                    let lw = font.text_width_sized(l, code_font_size) + 12.0;
-                    max_line_w = max_line_w.max(lw);
-                    est_height += font.line_height;
-                }
-                est_height += 10.0;
-            }
-        }
+    let max_card_w = (bounds.width() - 24.0).clamp(160.0, 560.0);
+    // Estimate natural single-line width so short hovers stay compact while long paragraphs wrap cleanly
+    let longest_line_w = markdown
+        .lines()
+        .map(|l| measure_label_width(l, font, font.font_size))
+        .fold(0.0_f32, f32::max);
+    let card_w = (longest_line_w + 36.0).clamp(200.0, max_card_w);
+
+    let measure_opts = MarkdownRenderOptions {
+        scroll_top: 0.0,
+        padding: 10.0,
+        scale_factor: 1.0,
+        base_dir,
+        color_theme: Some(color_theme),
+        monospace_font: Some(font),
+        hovered_point: surface_state.hovered_point,
+        default_foreground: Some(theme.interactive.hover_widget_fg),
+        draw_scrollbar: true,
+        clip_to_bounds: true,
+    };
+    let content_h = measure_markdown(markdown, card_w, theme, font, &measure_opts);
+    if content_h <= 0.0 {
+        return None;
     }
 
-    let max_card_w = (bounds.width() - 24.0).max(160.0);
-    let card_w = (max_line_w + 24.0).clamp(180.0, max_card_w);
-    let max_card_h = (bounds.height() - 16.0).max(font.line_height + 16.0);
-    let card_h = est_height.min(max_card_h);
+    let max_card_h = ((bounds.height() - 16.0).min(340.0)).max(font.line_height + 24.0);
+    let card_h = content_h.clamp(font.line_height + 20.0, max_card_h);
 
     let anchor_col_x = match anchor_line {
         Some(line) => font.line_utf16_col_x(line, anchor_pos.column, tab_size),
@@ -304,16 +304,19 @@ pub fn render_markdown_hover_popover_on_line(
     };
     let card_rect = Rect::from_xywh(card_x, card_y, card_w, card_h);
     if !card_rect.is_finite_positive() {
-        return;
+        return None;
     }
 
-    scene.push_finite_shadow(Shadow {
-        bounds: card_rect,
-        offset: Point::new(0.0, 4.0),
-        blur: 10.0,
-        spread: 0.0,
-        color: Rgba::new(0.0, 0.0, 0.0, 0.35),
-    });
+    scene.push_rounded_shadow(
+        Shadow {
+            bounds: card_rect,
+            offset: Point::new(0.0, 4.0),
+            blur: 10.0,
+            spread: 0.0,
+            color: theme.widgets.widget_shadow,
+        }
+        .with_corner_radius(4.0),
+    );
     scene.push_finite_quad(
         Quad::new(card_rect)
             .with_background(theme.widgets.hover_bg)
@@ -321,200 +324,21 @@ pub fn render_markdown_hover_popover_on_line(
             .with_corner_radius(4.0),
     );
 
-    let mut cur_y = card_y + 6.0;
-    let max_y = card_rect.max_y() - 4.0;
-    let inner_x = card_x + 10.0;
-    let inner_w = (card_w - 20.0).max(20.0);
-
-    for block in blocks {
-        if cur_y >= max_y {
-            break;
-        }
-        match block {
-            MarkdownBlock::HorizontalRule => {
-                scene.push_finite_quad(
-                    Quad::new(Rect::from_xywh(inner_x, cur_y + 3.0, inner_w, 1.0))
-                        .with_background(theme.panel_border),
-                );
-                cur_y += 8.0;
-            }
-            MarkdownBlock::Heading { spans, .. } => {
-                render_markdown_spans(
-                    &spans,
-                    inner_x,
-                    cur_y,
-                    inner_w,
-                    Rgba::new(0.35, 0.72, 0.98, 1.0),
-                    true,
-                    font,
-                    scene,
-                );
-                cur_y += font.line_height + 4.0;
-            }
-            MarkdownBlock::Paragraph(spans) => {
-                render_markdown_spans(
-                    &spans,
-                    inner_x,
-                    cur_y,
-                    inner_w,
-                    theme.editor_foreground,
-                    false,
-                    font,
-                    scene,
-                );
-                cur_y += font.line_height + 3.0;
-            }
-            MarkdownBlock::ListItem(spans) => {
-                scene.push_finite_text(
-                    GlyphRun::new(
-                        "•".to_string(),
-                        Point::new(inner_x, cur_y),
-                        Rect::from_xywh(inner_x, cur_y, font.char_width, font.line_height),
-                        theme.editor_line_number,
-                        font.font_size,
-                    )
-                    .with_font_metrics(font),
-                );
-                render_markdown_spans(
-                    &spans,
-                    inner_x + font.char_width * 2.0,
-                    cur_y,
-                    (inner_w - font.char_width * 2.0).max(10.0),
-                    theme.editor_foreground,
-                    false,
-                    font,
-                    scene,
-                );
-                cur_y += font.line_height + 2.0;
-            }
-            MarkdownBlock::CodeBlock { lang, code } => {
-                let code_lines: Vec<&str> = code.lines().collect();
-                let block_h = (code_lines.len().max(1) as f32 * font.line_height + 8.0)
-                    .min((max_y - cur_y).max(0.0));
-                if block_h > 4.0 {
-                    scene.push_finite_quad(
-                        Quad::new(Rect::from_xywh(inner_x - 2.0, cur_y, inner_w + 4.0, block_h))
-                            .with_background(Rgba::new(0.08, 0.09, 0.11, 0.85))
-                            .with_corner_radius(3.0),
-                    );
-                }
-                let mut highlighter = SyntaxHighlighter::for_language(
-                    lang.as_deref().unwrap_or("plaintext"),
-                    color_theme.clone(),
-                    registry,
-                );
-                cur_y += 4.0;
-                let code_font_size = font.font_size * 0.92;
-                for (line_idx, line_str) in code_lines.iter().enumerate() {
-                    if cur_y + font.line_height > max_y {
-                        break;
-                    }
-                    let tokens = highlighter.get_line_tokens(line_idx, line_str);
-                    if tokens.is_empty() {
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                (*line_str).to_string(),
-                                Point::new(inner_x + 4.0, cur_y),
-                                Rect::from_xywh(
-                                    inner_x + 4.0,
-                                    cur_y,
-                                    inner_w - 8.0,
-                                    font.line_height,
-                                ),
-                                theme.editor_foreground,
-                                code_font_size,
-                            )
-                            .with_font_metrics(font),
-                        );
-                    } else {
-                        let mut x = inner_x + 4.0;
-                        for tok in tokens {
-                            if tok.start < tok.end && tok.end <= line_str.len() {
-                                let txt = &line_str[tok.start..tok.end];
-                                let w = font.text_width_sized(txt, code_font_size);
-                                scene.push_finite_text(
-                                    GlyphRun::new(
-                                        txt.to_string(),
-                                        Point::new(x, cur_y),
-                                        Rect::from_xywh(x, cur_y, w, font.line_height),
-                                        tok.color.unwrap_or(theme.editor_foreground),
-                                        code_font_size,
-                                    )
-                                    .with_font_metrics(font)
-                                    .with_style(
-                                        tok.metadata.is_bold(),
-                                        tok.metadata.is_italic(),
-                                        tok.metadata.is_underline(),
-                                    ),
-                                );
-                                x += w;
-                            }
-                        }
-                    }
-                    cur_y += font.line_height;
-                }
-                cur_y += 6.0;
-            }
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_markdown_spans(
-    spans: &[MarkdownSpan],
-    start_x: f32,
-    y: f32,
-    max_w: f32,
-    default_fg: Rgba,
-    force_bold: bool,
-    font: &FontMetrics,
-    scene: &mut Scene,
-) {
-    let mut x = start_x;
-    let right_limit = start_x + max_w;
-    for span in spans {
-        if x >= right_limit {
-            break;
-        }
-        let (text, fg, bold, italic, underline) = match span {
-            MarkdownSpan::Plain(t) => (t.as_str(), default_fg, force_bold, false, false),
-            MarkdownSpan::Bold(t) => (t.as_str(), default_fg, true, false, false),
-            MarkdownSpan::Italic(t) => (t.as_str(), default_fg, force_bold, true, false),
-            MarkdownSpan::InlineCode(t) => (
-                t.as_str(),
-                Rgba::new(0.84, 0.72, 0.52, 1.0),
-                force_bold,
-                false,
-                false,
-            ),
-            MarkdownSpan::Link { label, .. } => (
-                label.as_str(),
-                Rgba::new(0.28, 0.65, 0.98, 1.0),
-                force_bold,
-                false,
-                true,
-            ),
-        };
-        let avail = (right_limit - x).max(0.0);
-        let measured = measure_label_width_styled(text, font, font.font_size, bold, italic);
-        let w = measured.min(avail);
-        if w > 0.0 {
-            let clip_box = Rect::from_xywh(x, y, avail, font.line_height);
-            let _ = push_label_glyph_runs(
-                scene,
-                text,
-                Point::new(x, y),
-                clip_box,
-                font,
-                font.font_size,
-                fg,
-                bold,
-                italic,
-                underline,
-            );
-            x += w;
-        }
-    }
+    let render_opts = MarkdownRenderOptions {
+        scroll_top: surface_state.scroll_top,
+        padding: 10.0,
+        scale_factor: 1.0,
+        base_dir,
+        color_theme: Some(color_theme),
+        monospace_font: Some(font),
+        hovered_point: surface_state.hovered_point,
+        default_foreground: Some(theme.interactive.hover_widget_fg),
+        draw_scrollbar: content_h > card_h,
+        clip_to_bounds: true,
+    };
+    let result = render_markdown(markdown, card_rect, theme, font, &render_opts, scene);
+    surface_state.record_render(card_rect, result.clone());
+    Some((card_rect, result))
 }
 
 // ---------------------------------------------------------------------------
@@ -851,6 +675,38 @@ pub fn render_inline_annotations(
     font: &FontMetrics,
     scene: &mut Scene,
 ) {
+    let default_theme = WorkbenchThemeStyles::dark_default();
+    render_inline_annotations_themed(
+        line_idx,
+        line_content,
+        line_y,
+        text_area_x,
+        scroll_left,
+        code_clip_rect,
+        inlay_hints,
+        code_lenses,
+        document_links,
+        &default_theme,
+        font,
+        scene,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn render_inline_annotations_themed(
+    line_idx: usize,
+    line_content: &str,
+    line_y: f32,
+    text_area_x: f32,
+    scroll_left: f32,
+    code_clip_rect: Rect,
+    inlay_hints: &[EditorInlayHint],
+    code_lenses: &[EditorCodeLens],
+    document_links: &[EditorDocumentLink],
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) {
     let line_origin_x = text_area_x - scroll_left * font.char_width;
     let badge_font_size = font.font_size * 0.85;
 
@@ -868,11 +724,18 @@ pub fn render_inline_annotations(
             && rect.min_x() <= code_clip_rect.max_x()
             && rect.is_finite_positive()
         {
-            scene.push_finite_quad(
-                Quad::new(rect)
-                    .with_background(Rgba::new(0.22, 0.25, 0.30, 0.55))
-                    .with_corner_radius(3.0),
-            );
+            let (bg, fg) = if hint.is_type {
+                (
+                    theme.editor_extra.inlay_hint_type_bg,
+                    theme.editor_extra.inlay_hint_type_fg,
+                )
+            } else {
+                (
+                    theme.editor_extra.inlay_hint_parameter_bg,
+                    theme.editor_extra.inlay_hint_parameter_fg,
+                )
+            };
+            scene.push_finite_quad(Quad::new(rect).with_background(bg).with_corner_radius(3.0));
             let _ = push_label_glyph_runs(
                 scene,
                 &hint.label,
@@ -880,7 +743,7 @@ pub fn render_inline_annotations(
                 rect,
                 font,
                 badge_font_size,
-                Rgba::new(0.60, 0.66, 0.74, 0.95),
+                fg,
                 false,
                 false,
                 false,
@@ -904,7 +767,7 @@ pub fn render_inline_annotations(
                     rect,
                     font,
                     badge_font_size,
-                    Rgba::new(0.55, 0.65, 0.82, 0.92),
+                    theme.editor_extra.codelens_fg,
                     false,
                     false,
                     false,
@@ -928,7 +791,7 @@ pub fn render_inline_annotations(
         let ul_rect = Rect::from_xywh(x, line_y + font.line_height - 2.0, w, 1.0);
         if ul_rect.is_finite_positive() {
             scene.push_finite_quad(
-                Quad::new(ul_rect).with_background(Rgba::new(0.28, 0.66, 0.98, 0.9)),
+                Quad::new(ul_rect).with_background(theme.editor_extra.link_active_fg),
             );
         }
     }
@@ -1487,6 +1350,36 @@ mod tests {
             .glyph_runs()
             .iter()
             .any(|r| r.font_family == rustcode_platform::render::CODICON_FONT_FAMILY));
+
+        // Interactive hover records clickable links, scrolls long content, and syntax highlights code blocks
+        let long_md = (0..25)
+            .map(|i| format!("- Item {i} with ~~old~~ and [docs {i}](https://rustcode.dev/{i})"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut hover_state = MarkdownSurfaceState::default();
+        let mut scroll_scene = Scene::new();
+        let (_card_rect, res) = render_markdown_hover_popover_interactive(
+            &long_md,
+            Position::new(0, 2),
+            None,
+            0.0,
+            0.0,
+            40.0,
+            Rect::from_xywh(0.0, 0.0, 500.0, 260.0),
+            &theme,
+            &font,
+            &color_theme,
+            4,
+            None,
+            &mut hover_state,
+            &mut scroll_scene,
+        )
+        .expect("interactive hover renders");
+        assert!(res.max_scroll > 0.0);
+        assert!(!res.link_hits.is_empty());
+        assert!(res.link_hits[0].url.starts_with("https://rustcode.dev/"));
+        assert!(scroll_scene.glyph_runs().iter().any(|r| r.strikethrough));
+        assert!(hover_state.scroll_by(40.0));
     }
 
     #[test]

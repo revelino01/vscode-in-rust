@@ -903,6 +903,13 @@ mod tests {
                         assert!(g.origin.x.is_finite() && g.origin.y.is_finite());
                         assert!(g.bounds.is_finite());
                     }
+                    SceneNode::RoundedShadow(rs) => assert!(rs.shadow.bounds.is_finite()),
+                    SceneNode::Image(img) => assert!(img.bounds.is_finite()),
+                    SceneNode::Path(p) => {
+                        assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                    }
+                    SceneNode::PushTransform(t) => assert!(t.m.iter().all(|v| v.is_finite())),
+                    SceneNode::PopTransform => {}
                 }
             }
         }

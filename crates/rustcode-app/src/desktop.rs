@@ -16,6 +16,7 @@ use crate::RustCodeContext;
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use rustcode_platform::accessibility::AccessKitBridge;
+use rustcode_platform::backups::BackupService;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
@@ -772,7 +773,7 @@ fn apply_dropped_path(win: &mut ManagedDesktopWindow, path: &Path) -> bool {
     let mut roots_changed = false;
     if path.is_dir() {
         if win.window.view.workspace.folders().is_empty() {
-            win.window.open_workspace(path);
+            win.window.open_workspace_restoring(path);
         } else {
             let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
             win.window.view.workspace.add_folder(cleaned, None);
@@ -1256,25 +1257,86 @@ impl DesktopApp {
         Ok(winit_id)
     }
 
-    fn create_window_for_request(
-        &mut self,
-        event_loop: &ActiveEventLoop,
-        req: Option<&OpenRequest>,
-    ) {
-        let mut wb_win = self
+    /// A window beside the first one, wired up as the desktop needs it.
+    fn new_secondary_window(&mut self) -> WorkbenchWindow {
+        let mut window = self
             .context
             .create_window()
             .with_storage_backend(Arc::clone(&self.storage_backend))
             .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
             .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
-        self.runtime_loop.register_contributed_command_stubs(&mut wb_win);
-        wb_win.background_git = true;
-        wb_win.confirm_dirty_close = true;
+        self.runtime_loop.register_contributed_command_stubs(&mut window);
+        window.background_git = true;
+        window.confirm_dirty_close = true;
+        window
+    }
+
+    fn backups_root(&self) -> Option<PathBuf> {
+        self.runtime_loop
+            .app_paths
+            .as_ref()
+            .map(|paths| paths.backups_dir())
+    }
+
+    fn create_window_for_request(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        req: Option<&OpenRequest>,
+    ) {
+        let mut wb_win = self.new_secondary_window();
+        // Two windows on one folder would overwrite each other's backups, so the second
+        // keeps its own in memory and asks before closing.
+        let folder_open_already = req.is_some_and(|req| {
+            req.paths.iter().filter(|p| p.is_dir()).any(|path| {
+                self.windows.values().any(|win| {
+                    let folders = win.window.view.workspace.folders();
+                    folders
+                        .iter()
+                        .any(|f| rustcode_platform::paths_equivalent(&f.path, path))
+                })
+            })
+        });
+        if !folder_open_already {
+            if let Some(root) = self.backups_root() {
+                wb_win.set_backup_service(Arc::new(BackupService::for_new_window(root)));
+            }
+        }
         if let Some(open_req) = req {
             apply_open_request(&mut wb_win, open_req);
+            if !wb_win.view.workspace.folders().is_empty() {
+                wb_win.restore_workspace_backups();
+            }
         }
         if let Err(err) = self.spawn_os_window(event_loop, wb_win) {
             eprintln!("Failed spawning secondary window: {err}");
+        }
+    }
+
+    /// Open a window for each set of backups left behind, as VS Code does at startup.
+    /// `restored` is the directory the first window already looked after.
+    fn reopen_backed_up_windows(&mut self, event_loop: &ActiveEventLoop, restored: Option<PathBuf>) {
+        let Some(root) = self.backups_root() else {
+            return;
+        };
+        for stored in BackupService::stored_windows(&root) {
+            if restored.as_ref() == Some(&root.join(&stored.dir)) {
+                continue;
+            }
+            let mut window = self.new_secondary_window();
+            if let Some(folder) = &stored.folder {
+                // A folder that is gone keeps its backups until it is back.
+                if !folder.is_dir() {
+                    continue;
+                }
+                window.open_workspace(folder);
+            }
+            window.set_backup_service(Arc::new(BackupService::reopen(root.clone(), &stored)));
+            if window.restore_workspace_backups() == 0 {
+                continue;
+            }
+            if let Err(err) = self.spawn_os_window(event_loop, window) {
+                eprintln!("Failed reopening a window with unsaved files: {err}");
+            }
         }
     }
 
@@ -1386,7 +1448,11 @@ impl DesktopApp {
                 WindowRouteDecision::OpenInExisting { window_id, request } => {
                     if let Some(&winit_id) = self.logical_to_winit.get(&window_id) {
                         if let Some(win) = self.windows.get_mut(&winit_id) {
+                            let had_folder = !win.window.view.workspace.folders().is_empty();
                             apply_open_request(&mut win.window, &request);
+                            if !had_folder && !win.window.view.workspace.folders().is_empty() {
+                                win.window.restore_workspace_backups();
+                            }
                             let roots = win
                                 .window
                                 .view
@@ -1470,6 +1536,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(mut initial) = self.initial_window.take() {
             initial.show_startup_editor();
+            let restored = initial.backup_service.workspace_dir();
             if let Err(err) = self.spawn_os_window(event_loop, initial) {
                 eprintln!("{err}");
                 self.perform_global_shutdown();
@@ -1478,6 +1545,10 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
             if self.smoke.is_some() {
                 smoke_trace("window created");
+            }
+            // Automated runs open exactly the window they asked for.
+            if self.smoke.is_none() && self.driver.is_none() {
+                self.reopen_backed_up_windows(event_loop, restored);
             }
         }
 

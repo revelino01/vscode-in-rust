@@ -88,14 +88,17 @@ impl WorkbenchWindow {
                 self.save_tab(group_id, &uri);
             }
         }
-        // Hot exit only backs up text editors, and only in a window whose backups reach
-        // the disk. Anything else still has to be asked about.
+        // Hot exit backs up text editors and notebooks, and only in a window whose backups
+        // reach the disk. Anything else still has to be asked about.
         let backs_up =
             self.backs_up_on_close(app_exiting) && self.backup_service.workspace_dir().is_some();
+        let area = &self.view.editor_area;
+        let backed_up =
+            |uri: &str| area.editors.contains_key(uri) || area.notebooks.contains_key(uri);
         let unsaved: Vec<(usize, String)> = self
             .unsaved_tabs()
             .into_iter()
-            .filter(|(_, uri)| !(backs_up && self.view.editor_area.editors.contains_key(uri)))
+            .filter(|(_, uri)| !(backs_up && backed_up(uri)))
             .collect();
         if unsaved.is_empty() {
             return true;

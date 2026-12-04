@@ -27,9 +27,20 @@ fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
     format!("{}...", &text[..end_byte])
 }
 
-/// Ids starting with this are confirmation dialogs: their text wraps, and the keyboard
-/// moves between the buttons and presses them, as in VS Code.
+/// Ids starting with this are confirmation dialogs about unsaved files.
 pub const CONFIRM_DIALOG_PREFIX: &str = "builtin:confirm:";
+/// The startup question about trusting a folder. As in VS Code it has to be answered:
+/// it has no close button and Escape leaves it open.
+pub const TRUST_PROMPT_ID: &str = "builtin:workspaceTrustPrompt";
+
+/// VS Code's Alt shortcuts for the buttons of its save dialogs.
+fn button_mnemonic(title: &str) -> Option<char> {
+    match title {
+        "Save" | "Save All" => Some('s'),
+        "Don't Save" => Some('n'),
+        _ => None,
+    }
+}
 
 /// Split `text` into lines no wider than `width`, keeping its own line breaks.
 fn wrap_lines(text: &str, width: f32, font: &FontMetrics, size: f32) -> String {
@@ -227,15 +238,14 @@ impl NotificationsOverlay {
         }
     }
 
-    /// Keys for the topmost confirmation dialog.
-    fn handle_confirm_key(&mut self, key: &KeyEvent) {
+    /// Keys for the buttons of the topmost modal dialog.
+    fn handle_dialog_key(&mut self, key: &KeyEvent) {
         let Some((id, titles)) = self
             .notifications
             .read()
             .iter()
             .rev()
             .find(|n| n.modal)
-            .filter(|n| n.id.starts_with(CONFIRM_DIALOG_PREFIX))
             .map(|n| {
                 let titles: Vec<String> = n.items.iter().map(|i| i.title.clone()).collect();
                 (n.id.clone(), titles)
@@ -243,20 +253,32 @@ impl NotificationsOverlay {
         else {
             return;
         };
-        if titles.is_empty() || key.modifiers.ctrl || key.modifiers.alt || key.modifiers.meta {
+        if titles.is_empty() || key.modifiers.ctrl || key.modifiers.meta {
             return;
         }
         let count = titles.len();
         let current = self.focused_button(&id).min(count - 1);
-        let next = match key.key {
-            KeyCode::Enter | KeyCode::Space => {
-                self.remove_local(&id);
-                self.last_action = Some(NotificationUiAction::SelectAction {
-                    id,
-                    action_title: titles[current].clone(),
-                });
-                return;
+        // Alt is only for the shortcuts: a bare letter must never discard changes.
+        let pressed = match key.key {
+            KeyCode::Char(c) if key.modifiers.alt && id.starts_with(CONFIRM_DIALOG_PREFIX) => {
+                let c = c.to_ascii_lowercase();
+                titles.iter().position(|t| button_mnemonic(t) == Some(c))
             }
+            KeyCode::Enter | KeyCode::Space if !key.modifiers.alt => Some(current),
+            _ => None,
+        };
+        if let Some(index) = pressed {
+            self.remove_local(&id);
+            self.last_action = Some(NotificationUiAction::SelectAction {
+                id,
+                action_title: titles[index].clone(),
+            });
+            return;
+        }
+        if key.modifiers.alt {
+            return;
+        }
+        let next = match key.key {
             KeyCode::Tab if key.modifiers.shift => (current + count - 1) % count,
             KeyCode::ArrowLeft => (current + count - 1) % count,
             KeyCode::Tab | KeyCode::ArrowRight => (current + 1) % count,
@@ -359,28 +381,24 @@ impl NotificationsOverlay {
 
         // Modal dialog (latest modal notification rendered centered on top)
         if let Some(modal) = list.iter().rev().find(|n| n.modal) {
-            let modal_w = (440.0f32).min((bounds.width() - 24.0).max(bounds.width().min(160.0)));
+            let button_width = |title: &str| {
+                (measure_label_width(title, font, font.font_size * 0.9) + 18.0).max(44.0)
+            };
+            let buttons_w: f32 = modal.items.iter().map(|i| button_width(&i.title) + 8.0).sum();
+            let modal_w = (440.0f32)
+                .max(buttons_w + pad * 2.0)
+                .min((bounds.width() - 24.0).max(bounds.width().min(160.0)));
             let has_detail = modal.detail.as_deref().is_some_and(|d| !d.is_empty());
-            let confirm = modal.id.starts_with(CONFIRM_DIALOG_PREFIX);
-            let (message, detail) = if confirm {
-                let text_w = (modal_w - pad * 2.0 - 26.0).max(0.0);
-                (
-                    wrap_lines(&modal.message, text_w, font, font.font_size),
-                    modal
-                        .detail
-                        .as_deref()
-                        .map(|d| wrap_lines(d, text_w, font, font.font_size * 0.9)),
-                )
-            } else {
-                (
-                    truncate_utf8_chars(&modal.message, 200),
-                    modal.detail.as_ref().map(|d| truncate_utf8_chars(d, 200)),
-                )
+            let text_w = (modal_w - pad * 2.0 - 26.0).max(0.0);
+            let wrap = |text: &str, size: f32| {
+                wrap_lines(&truncate_utf8_chars(text, 2000), text_w, font, size)
             };
-            let height_of = |text: &str| {
-                let lines = if confirm { text.split('\n').count() } else { 1 };
-                lines as f32 * line_h
-            };
+            let message = wrap(&modal.message, font.font_size);
+            let detail = modal
+                .detail
+                .as_deref()
+                .map(|d| wrap(d, font.font_size * 0.9));
+            let height_of = |text: &str| text.split('\n').count() as f32 * line_h;
             let message_h = height_of(&message);
             let detail_h = detail.as_deref().map_or(line_h, height_of);
             let raw_modal_h = pad
@@ -395,7 +413,7 @@ impl NotificationsOverlay {
             let card_rect = Rect::from_xywh(modal_x, modal_y, modal_w, modal_h).clamp_to_bounds(bounds);
 
             let dismiss_size = 20.0f32.min(card_rect.width()).min(card_rect.height());
-            let dismiss_rect = Rect::from_xywh(
+            let mut dismiss_rect = Rect::from_xywh(
                 (card_rect.max_x() - dismiss_size - 6.0).max(card_rect.min_x()),
                 card_rect.min_y() + 6.0f32.min(card_rect.height() * 0.2),
                 dismiss_size,
@@ -435,8 +453,7 @@ impl NotificationsOverlay {
             if actual_btn_h > 0.0 {
                 let mut cur_bx = card_rect.min_x() + pad;
                 for item in &modal.items {
-                    let bw = (measure_label_width(&item.title, font, font.font_size * 0.9) + 18.0)
-                        .max(44.0)
+                    let bw = button_width(&item.title)
                         .min((card_rect.max_x() - cur_bx - 4.0).max(0.0));
                     if bw <= 4.0 {
                         break;
@@ -446,6 +463,11 @@ impl NotificationsOverlay {
                     action_buttons.push((item.title.clone(), br));
                     cur_bx = br.max_x() + 8.0;
                 }
+            }
+
+            // No close button; the text above was still laid out around its place.
+            if modal.id == TRUST_PROMPT_ID {
+                dismiss_rect = Rect::zero();
             }
 
             layouts.push(NotificationCardLayout {
@@ -482,7 +504,7 @@ impl NotificationsOverlay {
                     });
                 }
             }
-            if card.dismiss_rect.contains(pos) {
+            if card.dismiss_rect.width() > 0.0 && card.dismiss_rect.contains(pos) {
                 return Some(NotificationHitTarget::Dismiss {
                     id: card.id.clone(),
                 });
@@ -544,15 +566,17 @@ impl NotificationsOverlay {
                 );
             }
 
-            container.add_child(
-                AccessibleNode::new(
-                    format!("{}.dismiss", node_id),
-                    AccessibleRole::Button,
-                    "Close Notification",
-                    card.dismiss_rect,
-                )
-                .with_action("press"),
-            );
+            if card.dismiss_rect.width() > 0.0 {
+                container.add_child(
+                    AccessibleNode::new(
+                        format!("{}.dismiss", node_id),
+                        AccessibleRole::Button,
+                        "Close Notification",
+                        card.dismiss_rect,
+                    )
+                    .with_action("press"),
+                );
+            }
 
             nodes.push(container);
         }
@@ -625,8 +649,7 @@ impl View for NotificationsOverlay {
             .clamp_to_bounds(card.card_rect);
             scene.push_finite_quad(Quad::new(stripe_rect).with_background(accent));
 
-            let confirm = card.id.starts_with(CONFIRM_DIALOG_PREFIX);
-            if confirm {
+            if card.modal {
                 let line_h = font.line_height.max(12.0);
                 let texts = [
                     (
@@ -660,7 +683,7 @@ impl View for NotificationsOverlay {
             }
 
             // Message
-            if !confirm && card.message_rect.width() > 0.0 && card.message_rect.height() > 0.0 {
+            if !card.modal && card.message_rect.width() > 0.0 && card.message_rect.height() > 0.0 {
                 let _ = push_label_glyph_runs(
                     scene,
                     &card.message,
@@ -676,7 +699,9 @@ impl View for NotificationsOverlay {
             }
 
             // Modal detail
-            if let (Some(detail), Some(d_rect), false) = (&card.detail, card.detail_rect, confirm) {
+            if let (Some(detail), Some(d_rect), false) =
+                (&card.detail, card.detail_rect, card.modal)
+            {
                 if d_rect.width() > 0.0 && d_rect.height() > 0.0 {
                     let _ = push_label_glyph_runs(
                         scene,
@@ -710,7 +735,7 @@ impl View for NotificationsOverlay {
             }
 
             // Action buttons
-            let focused = confirm.then(|| self.focused_button(&card.id));
+            let focused = card.modal.then(|| self.focused_button(&card.id));
             for (index, (title, btn_rect)) in card.action_buttons.iter().enumerate() {
                 if btn_rect.width() <= 0.0 || btn_rect.height() <= 0.0 {
                     continue;
@@ -784,12 +809,12 @@ impl View for NotificationsOverlay {
                             .rev()
                             .find(|n| n.modal)
                             .map(|n| n.id.clone());
-                        if let Some(id) = modal_id {
+                        if let Some(id) = modal_id.filter(|id| id != TRUST_PROMPT_ID) {
                             self.remove_local(&id);
                             self.last_action = Some(NotificationUiAction::Dismiss { id });
                         }
                     } else {
-                        self.handle_confirm_key(key);
+                        self.handle_dialog_key(key);
                     }
                     EventResult::Consumed
                 } else {

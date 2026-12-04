@@ -14,6 +14,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_BACKUP_DEBOUNCE: Duration = Duration::from_secs(1);
 const EMPTY_WORKSPACE_SENTINEL: &str = "__empty_workspace__";
+/// File beside the backups naming their folder (empty for a window without one), so that
+/// the window can be opened again; the directory name alone cannot be turned back.
+const WINDOW_META_FILE: &str = "window.meta";
 static BACKUP_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// VS Code `files.hotExit` behavior modes.
@@ -106,6 +109,15 @@ impl BackupFingerprint {
     }
 }
 
+/// Backups a window left behind.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBackups {
+    /// Directory name under the backups root.
+    pub dir: String,
+    /// Folder the window had open.
+    pub folder: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone)]
 struct PendingBackup {
     last_edited_at: Instant,
@@ -116,6 +128,10 @@ struct PendingBackup {
 struct BackupInner {
     backups_root: Option<PathBuf>,
     workspace_hash: String,
+    workspace_root: Option<PathBuf>,
+    /// Directory used while no folder is open. Every extra empty window has its own, so
+    /// that two windows never overwrite each other's untitled files.
+    empty_hash: String,
     debounce_delay: Duration,
     hot_exit_mode: HotExitMode,
     pending: HashMap<String, PendingBackup>,
@@ -141,6 +157,8 @@ impl BackupService {
             inner: Arc::new(Mutex::new(BackupInner {
                 backups_root: Some(backups_root),
                 workspace_hash: workspace_backup_hash(workspace_root),
+                workspace_root: workspace_root.map(Path::to_path_buf),
+                empty_hash: workspace_backup_hash(None),
                 debounce_delay: DEFAULT_BACKUP_DEBOUNCE,
                 hot_exit_mode: HotExitMode::OnExit,
                 pending: HashMap::new(),
@@ -154,11 +172,63 @@ impl BackupService {
         Self::new(app_paths.backups_dir(), workspace_root)
     }
 
+    /// Service for a window opened beside the first one.
+    pub fn for_new_window(backups_root: PathBuf) -> Self {
+        let service = Self::new(backups_root, None);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos());
+        let count = BACKUP_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        service.use_empty_dir(format!("empty-{nanos:x}-{count}"));
+        service
+    }
+
+    /// Service that carries on with the backups found by [`Self::stored_windows`].
+    pub fn reopen(backups_root: PathBuf, stored: &StoredBackups) -> Self {
+        let service = Self::new(backups_root, stored.folder.as_deref());
+        if stored.folder.is_none() {
+            service.use_empty_dir(stored.dir.clone());
+        }
+        service
+    }
+
+    fn use_empty_dir(&self, dir: String) {
+        let mut g = self.inner.lock();
+        g.workspace_hash = dir.clone();
+        g.empty_hash = dir;
+    }
+
+    /// Every window that left backups behind.
+    pub fn stored_windows(backups_root: &Path) -> Vec<StoredBackups> {
+        let Ok(read_dir) = fs::read_dir(backups_root) else {
+            return Vec::new();
+        };
+        let mut windows: Vec<StoredBackups> = read_dir
+            .flatten()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let meta = fs::read_to_string(path.join(WINDOW_META_FILE)).ok()?;
+                if load_backups_from_dir(&path).is_empty() {
+                    return None;
+                }
+                let folder = meta.trim_end_matches(['\r', '\n']);
+                Some(StoredBackups {
+                    dir: entry.file_name().into_string().ok()?,
+                    folder: (!folder.is_empty()).then(|| PathBuf::from(folder)),
+                })
+            })
+            .collect();
+        windows.sort_by(|a, b| a.dir.cmp(&b.dir));
+        windows
+    }
+
     pub fn in_memory() -> Self {
         Self {
             inner: Arc::new(Mutex::new(BackupInner {
                 backups_root: None,
                 workspace_hash: workspace_backup_hash(None),
+                workspace_root: None,
+                empty_hash: workspace_backup_hash(None),
                 debounce_delay: DEFAULT_BACKUP_DEBOUNCE,
                 hot_exit_mode: HotExitMode::OnExit,
                 pending: HashMap::new(),
@@ -185,15 +255,31 @@ impl BackupService {
         self.inner.lock().backups_root = root;
     }
 
+    /// Follow the window to another folder. Its editors stay open, so their backups move
+    /// along rather than being left behind to open a second time.
     pub fn set_workspace_root(&self, workspace_root: Option<&Path>) {
-        let next_hash = workspace_backup_hash(workspace_root);
+        let workspace_root = workspace_root.filter(|p| !p.as_os_str().is_empty());
         let mut g = self.inner.lock();
-        if g.workspace_hash != next_hash {
-            g.workspace_hash = next_hash;
-            g.pending.clear();
-            g.staged_fingerprints.clear();
-            g.persisted_uris.clear();
+        let next_hash = match workspace_root {
+            Some(root) => workspace_backup_hash(Some(root)),
+            None => g.empty_hash.clone(),
+        };
+        g.workspace_root = workspace_root.map(Path::to_path_buf);
+        if g.workspace_hash == next_hash {
+            return;
         }
+        if let Some(root) = g.backups_root.clone() {
+            let from = root.join(&g.workspace_hash);
+            let to = root.join(&next_hash);
+            let moved = !g.persisted_uris.is_empty() && fs::create_dir_all(&to).is_ok();
+            if moved {
+                for uri in &g.persisted_uris {
+                    let _ = fs::rename(backup_file_path(&from, uri), backup_file_path(&to, uri));
+                }
+                write_window_meta(&to, workspace_root);
+            }
+        }
+        g.workspace_hash = next_hash;
     }
 
     pub fn set_debounce_delay(&self, delay: Duration) {
@@ -318,6 +404,7 @@ impl BackupService {
             return 0;
         };
         let entries: Vec<BackupEntry> = g.pending.values().map(|p| p.entry.clone()).collect();
+        let folder = g.workspace_root.clone();
         drop(g);
 
         let mut written = 0usize;
@@ -325,6 +412,9 @@ impl BackupService {
             if write_backup_entry_atomic(&ws_dir, &entry).is_ok() {
                 written += 1;
             }
+        }
+        if written > 0 {
+            write_window_meta(&ws_dir, folder.as_deref());
         }
         written
     }
@@ -346,6 +436,10 @@ impl BackupService {
             if write_backup_entry_atomic(dir, &entry).is_ok() {
                 flushed_uris.push((entry.uri, entry.version, fnv1a_128(entry.content.as_bytes())));
             }
+        }
+        if !flushed_uris.is_empty() {
+            let folder = self.inner.lock().workspace_root.clone();
+            write_window_meta(dir, folder.as_deref());
         }
         if lock_state && !flushed_uris.is_empty() {
             let mut g = self.inner.lock();
@@ -384,6 +478,23 @@ impl BackupService {
         }
     }
 
+    /// Delete the backups this service made or restored. Another window may keep its own
+    /// in the same directory, and backups never restored must survive.
+    pub fn clear_tracked_backups(&self) {
+        let uris: HashSet<String> = {
+            let g = self.inner.lock();
+            g.pending
+                .keys()
+                .chain(g.staged_fingerprints.keys())
+                .chain(g.persisted_uris.iter())
+                .cloned()
+                .collect()
+        };
+        for uri in uris {
+            self.remove_backup(&uri);
+        }
+    }
+
     /// Load all persisted backup entries for the active workspace, sorted deterministically.
     pub fn load_workspace_backups(&self) -> Vec<BackupEntry> {
         let Some(dir) = self.workspace_dir() else {
@@ -416,6 +527,11 @@ pub fn workspace_backup_hash(workspace_root: Option<&Path>) -> String {
         }
         _ => format!("{:032x}", fnv1a_128(EMPTY_WORKSPACE_SENTINEL.as_bytes())),
     }
+}
+
+fn write_window_meta(dir: &Path, folder: Option<&Path>) {
+    let folder = folder.map_or_else(String::new, |p| p.to_string_lossy().into_owned());
+    let _ = fs::write(dir.join(WINDOW_META_FILE), folder);
 }
 
 fn load_backups_from_dir(dir: &Path) -> Vec<BackupEntry> {

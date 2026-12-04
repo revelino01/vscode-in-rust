@@ -192,9 +192,12 @@ mod git_jobs;
 mod notebooks;
 mod remote_views;
 pub use notebooks::NotebookRun;
-use crate::notifications::CONFIRM_DIALOG_PREFIX;
+use crate::notifications::{CONFIRM_DIALOG_PREFIX, TRUST_PROMPT_ID};
 use close_editors::{PendingCloses, SaveAllPrompt};
 use git_jobs::{disk_stamp, load_blame, take_finished, BlameKey, CachedFileBlame, GitJob, GitJobs};
+
+/// The button of the startup trust prompt that grants trust.
+const TRUST_YES: &str = "Yes, I trust the authors";
 
 /// Print UI-thread steps long enough to be felt, so a stall can be traced from the console.
 pub fn report_slow(step: &str, started: std::time::Instant) {
@@ -791,11 +794,74 @@ impl WorkbenchWindow {
                 updated_at_epoch_secs: 0,
             });
         }
+        for (uri, notebook) in &self.view.editor_area.notebooks {
+            if !notebook.document.is_dirty && self.backup_service.is_tracked(uri) {
+                self.backup_service.remove_backup(uri);
+            }
+        }
+    }
+
+    /// Notebooks are written out only on close: serialising them, outputs and all, is too
+    /// slow for every tick.
+    fn stage_notebook_backups(&self) {
+        let area = &self.view.editor_area;
+        for (uri, notebook) in &area.notebooks {
+            if !notebook.document.is_dirty {
+                continue;
+            }
+            let Ok(content) = notebook.document.to_ipynb_json() else {
+                continue;
+            };
+            let file_path = notebook
+                .document
+                .path
+                .clone()
+                .map(rustcode_platform::strip_windows_verbatim_prefix);
+            let title = area
+                .model
+                .groups
+                .iter()
+                .flat_map(|g| g.tabs.iter())
+                .find(|tab| &tab.uri == uri)
+                .map_or_else(|| "Untitled".to_string(), |tab| tab.title.clone());
+            self.backup_service.stage_dirty(BackupEntry {
+                uri: uri.clone(),
+                title,
+                is_untitled: uri.starts_with("untitled:") || file_path.is_none(),
+                file_path,
+                encoding: TextEncoding::Utf8.label().to_string(),
+                eol: EndOfLine::detect(&content).label().to_string(),
+                version: 1,
+                content,
+                updated_at_epoch_secs: 0,
+            });
+        }
     }
 
     pub fn flush_backups(&self) -> usize {
         self.sync_backups();
+        self.stage_notebook_backups();
         self.backup_service.flush_all()
+    }
+
+    /// Bring a notebook back with the unsaved cells of its backup.
+    fn restore_notebook_backup(&mut self, entry: &BackupEntry, title: &str) {
+        self.open_file(&entry.uri, title, &entry.content, false);
+        let registry = Arc::clone(&self.view.editor_area.grammar_registry);
+        // A tab already showing the file holds what is on disk, so the view is replaced.
+        let mut notebook =
+            crate::notebook::NotebookEditorView::from_ipynb_str(&entry.uri, &entry.content)
+                .with_grammar_registry(registry);
+        notebook.document.path = if entry.is_untitled {
+            None
+        } else {
+            entry.file_path.clone()
+        };
+        notebook.document.is_dirty = true;
+        self.view
+            .editor_area
+            .notebooks
+            .insert(entry.uri.clone(), notebook);
     }
 
     pub fn handle_notification_action(&mut self, act: NotificationUiAction) {
@@ -805,12 +871,15 @@ impl WorkbenchWindow {
                 ref action_title,
             } if id == "builtin:workspaceTrustPrompt" || id == "builtin:trustRequired" => {
                 self.view.notifications.dismiss_local(id);
-                if action_title.eq_ignore_ascii_case("Trust Folder")
+                if action_title == TRUST_YES
+                    || action_title.eq_ignore_ascii_case("Trust Folder")
                     || action_title.eq_ignore_ascii_case("Trust")
                 {
                     let _ = self.grant_workspace_trust();
                 } else if action_title.eq_ignore_ascii_case("Manage Trust") {
                     self.open_trust_manager();
+                } else {
+                    self.pending_trust_action = None;
                 }
             }
             NotificationUiAction::Dismiss { ref id }
@@ -917,6 +986,24 @@ impl WorkbenchWindow {
                     .unwrap_or("Untitled")
                     .to_string()
             };
+
+            // A buffer that holds unsaved changes already is newer than its backup.
+            let area = &self.view.editor_area;
+            let holds_changes = area
+                .any_editor_for_uri(&entry.uri)
+                .is_some_and(|editor| editor.is_dirty())
+                || area
+                    .notebooks
+                    .get(&entry.uri)
+                    .is_some_and(|notebook| notebook.document.is_dirty);
+            if holds_changes {
+                continue;
+            }
+            if crate::editor_area::EditorAreaView::is_notebook_uri(&entry.uri) {
+                self.restore_notebook_backup(&entry, &title);
+                self.backup_service.stage_dirty(entry);
+                continue;
+            }
 
             let already_open = self
                 .view
@@ -1028,12 +1115,27 @@ impl WorkbenchWindow {
         if !self.trust_service.should_show_startup_prompt() {
             return false;
         }
+        let folders = self.view.workspace.folders();
+        let kind = if folders.len() > 1 {
+            "workspace"
+        } else {
+            "folder"
+        };
+        let location = folders
+            .first()
+            .map(|f| f.path.display().to_string())
+            .unwrap_or_default();
+        let detail = format!(
+            "RustCode provides features that may automatically execute files in this {kind}.\n\n\
+             If you don't trust the authors of these files, we recommend to continue in \
+             restricted mode as the files may be malicious.\n\n{location}"
+        );
         self.view.notifications.push_builtin_modal(
-            "builtin:workspaceTrustPrompt",
+            TRUST_PROMPT_ID,
             rustcode_ext_host::window::NotificationSeverity::Info,
-            "Do you trust the authors of the files in this folder?",
-            Some("RustCode provides features that may automatically execute files in this folder. If you don't trust the authors of these files, continue in Restricted Mode."),
-            &["Trust Folder", "Restricted Mode", "Manage Trust"],
+            &format!("Do you trust the authors of the files in this {kind}?"),
+            Some(&detail),
+            &[TRUST_YES, "No, I don't trust the authors"],
         );
         self.trust_service.mark_startup_prompt_shown();
         true
@@ -3656,6 +3758,14 @@ impl WorkbenchWindow {
         }
     }
 
+    /// Open a folder the user picked. As in VS Code, unsaved files backed up for it come back.
+    pub fn open_workspace_restoring(&mut self, root: &Path) {
+        self.open_workspace(root);
+        if self.confirm_dirty_close {
+            self.restore_workspace_backups();
+        }
+    }
+
     pub fn open_workspace(&mut self, root: &Path) {
         let root_buf = rustcode_platform::strip_windows_verbatim_prefix(root.to_path_buf());
         self.view.workspace = crate::workspace::Workspace::from_folder(root_buf.clone());
@@ -3778,7 +3888,7 @@ impl WorkbenchWindow {
             ..Default::default()
         };
         if let Some(path) = self.file_dialog_backend.pick_open_folder(&opts) {
-            self.open_workspace(&path);
+            self.open_workspace_restoring(&path);
             true
         } else {
             false
@@ -6326,7 +6436,7 @@ impl WorkbenchWindow {
                 self.sync_focus_context_keys();
             }
             WorkbenchAction::SidebarToggled(_) => {}
-            WorkbenchAction::OpenRecentFolder(path) => self.open_workspace(&path),
+            WorkbenchAction::OpenRecentFolder(path) => self.open_workspace_restoring(&path),
             WorkbenchAction::KeybindingsAction(act) => self.handle_keybindings_action(act),
             WorkbenchAction::RemoteViewAction(act) => self.handle_remote_view_action(act),
             WorkbenchAction::SecondarySidebarToggled(_) => {}

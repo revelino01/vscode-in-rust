@@ -822,7 +822,7 @@ pub fn finalize_window_hot_exit(window: &mut WorkbenchWindow, app_exiting: bool)
     if window.backs_up_on_close(app_exiting) {
         window.flush_backups();
     } else {
-        window.backup_service.clear_workspace_backups();
+        window.backup_service.clear_tracked_backups();
     }
 }
 

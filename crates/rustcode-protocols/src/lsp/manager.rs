@@ -1,13 +1,21 @@
 //! LSP Client Manager orchestrating multiple language server processes.
 
+use super::builtin_languages::{
+    default_language_server_configs, discover_standard_servers, resolve_server_binary,
+    BuiltinLanguageService, DiscoveredServerStatus,
+};
 use super::client::{LspClient, LspError};
 use super::types::*;
 use parking_lot::RwLock;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+
+/// Callback invoked when any managed LSP server emits a `stderr` line `(language_id, line)`.
+pub type ManagerStderrListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 /// Future returned by [`LspServerLauncher::launch`].
 pub type LspLaunchFuture = Pin<Box<dyn Future<Output = Result<LspClient, LspError>> + Send>>;
@@ -48,6 +56,10 @@ pub struct LspClientManager {
     failed_languages: RwLock<HashMap<String, String>>,
     start_lock: tokio::sync::Mutex<()>,
     launcher: RwLock<Option<Arc<dyn LspServerLauncher>>>,
+    managed_server_dirs: RwLock<Vec<PathBuf>>,
+    stderr_listeners: RwLock<Vec<ManagerStderrListener>>,
+    builtin: Arc<BuiltinLanguageService>,
+    document_texts: RwLock<HashMap<String, String>>,
 }
 
 impl Default for LspClientManager {
@@ -59,67 +71,9 @@ impl Default for LspClientManager {
 impl LspClientManager {
     pub fn new() -> Self {
         let mut configs = HashMap::new();
-
-        // Standard default configurations
-        configs.insert(
-            "rust".to_string(),
-            LspServerConfig {
-                language_id: "rust".to_string(),
-                command: "rust-analyzer".to_string(),
-                args: Vec::new(),
-                trigger_characters: vec!['.', ':'],
-            },
-        );
-
-        configs.insert(
-            "typescript".to_string(),
-            LspServerConfig {
-                language_id: "typescript".to_string(),
-                command: "typescript-language-server".to_string(),
-                args: vec!["--stdio".to_string()],
-                trigger_characters: vec!['.', '/', '@', '<'],
-            },
-        );
-
-        configs.insert(
-            "javascript".to_string(),
-            LspServerConfig {
-                language_id: "javascript".to_string(),
-                command: "typescript-language-server".to_string(),
-                args: vec!["--stdio".to_string()],
-                trigger_characters: vec!['.', '/', '@'],
-            },
-        );
-
-        configs.insert(
-            "python".to_string(),
-            LspServerConfig {
-                language_id: "python".to_string(),
-                command: "pyright-langserver".to_string(),
-                args: vec!["--stdio".to_string()],
-                trigger_characters: vec!['.', '@'],
-            },
-        );
-
-        configs.insert(
-            "json".to_string(),
-            LspServerConfig {
-                language_id: "json".to_string(),
-                command: "vscode-json-language-server".to_string(),
-                args: vec!["--stdio".to_string()],
-                trigger_characters: vec!['"', ':'],
-            },
-        );
-
-        configs.insert(
-            "go".to_string(),
-            LspServerConfig {
-                language_id: "go".to_string(),
-                command: "gopls".to_string(),
-                args: Vec::new(),
-                trigger_characters: vec!['.'],
-            },
-        );
+        for cfg in default_language_server_configs() {
+            configs.insert(cfg.language_id.clone(), cfg);
+        }
 
         Self {
             configs: RwLock::new(configs),
@@ -127,7 +81,36 @@ impl LspClientManager {
             failed_languages: RwLock::new(HashMap::new()),
             start_lock: tokio::sync::Mutex::new(()),
             launcher: RwLock::new(None),
+            managed_server_dirs: RwLock::new(Vec::new()),
+            stderr_listeners: RwLock::new(Vec::new()),
+            builtin: Arc::new(BuiltinLanguageService::new()),
+            document_texts: RwLock::new(HashMap::new()),
         }
+    }
+
+    /// Returns a reference to the built-in offline core language intelligence service
+    /// (TS/JS, HTML, CSS, JSON, Markdown, Emmet).
+    pub fn builtin_service(&self) -> &Arc<BuiltinLanguageService> {
+        &self.builtin
+    }
+
+    /// Registers an additional managed search directory for language server auto-discovery.
+    pub fn add_managed_server_dir(&self, dir: PathBuf) {
+        self.managed_server_dirs.write().push(dir);
+    }
+
+    /// Discovers availability of all standard language servers for `workspace_root`.
+    pub fn discover_servers(&self, workspace_root: Option<&Path>) -> Vec<DiscoveredServerStatus> {
+        let dirs = self.managed_server_dirs.read().clone();
+        discover_standard_servers(workspace_root, &dirs)
+    }
+
+    /// Subscribes an Output channel callback to `stderr` lines from all managed LSP servers.
+    pub fn on_server_stderr<F>(&self, listener: F)
+    where
+        F: Fn(&str, &str) + Send + Sync + 'static,
+    {
+        self.stderr_listeners.write().push(Arc::new(listener));
     }
 
     /// Install (or clear) the launcher used for new language servers. Running servers are
@@ -278,15 +261,32 @@ impl LspClientManager {
         let client = match launcher {
             Some(launcher) => launcher.launch(&config, cwd).await?,
             None => {
+                let managed_dirs = self.managed_server_dirs.read().clone();
+                let resolved_cmd =
+                    resolve_server_binary(&config.command, cwd.as_deref(), &managed_dirs)
+                        .map(|r| r.path.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| config.command.clone());
                 let args_refs: Vec<&str> = config.args.iter().map(|s| s.as_str()).collect();
-                LspClient::spawn_process(&config.command, &args_refs, cwd)?
+                LspClient::spawn_process(&resolved_cmd, &args_refs, cwd)?
             }
         };
         let arc_client = Arc::new(client);
 
+        // Forward server stderr into manager Output-channel listeners
+        let lang_for_stderr = language_id.to_string();
+        let listeners_snapshot = self.stderr_listeners.read().clone();
+        if !listeners_snapshot.is_empty() {
+            arc_client.on_stderr(move |line| {
+                for listener in &listeners_snapshot {
+                    listener(&lang_for_stderr, line);
+                }
+            });
+        }
+
         let init_params = InitializeParams {
+            process_id: Some(std::process::id()),
             root_uri,
-            capabilities: ClientCapabilities::default_phase9(),
+            capabilities: ClientCapabilities::default_lsp_3_17(),
             ..Default::default()
         };
         arc_client.initialize(init_params).await?;
@@ -305,6 +305,12 @@ impl LspClientManager {
         version: i32,
         text: &str,
     ) -> Result<(), LspError> {
+        self.document_texts
+            .write()
+            .insert(uri.to_string(), text.to_string());
+        if BuiltinLanguageService::supports_language(language_id) {
+            self.builtin.open_document(uri, language_id, text);
+        }
         if let Some(client) = self.get_client(language_id) {
             client.did_open(uri, language_id, version, text).await?;
         }
@@ -318,8 +324,76 @@ impl LspClientManager {
         version: i32,
         text: &str,
     ) -> Result<(), LspError> {
+        let prev = self
+            .document_texts
+            .write()
+            .insert(uri.to_string(), text.to_string());
+        if BuiltinLanguageService::supports_language(language_id) {
+            self.builtin.update_document(uri, text);
+        }
         if let Some(client) = self.get_client(language_id) {
-            client.did_change_full(uri, version, text).await?;
+            let sync_kind = client
+                .server_capabilities()
+                .map(|c| c.text_document_sync_kind())
+                .unwrap_or(TextDocumentSyncKind::Full);
+            if sync_kind == TextDocumentSyncKind::Incremental {
+                if let Some(old_text) = prev {
+                    if let Some(delta) = compute_incremental_change(&old_text, text) {
+                        client
+                            .did_change_incremental_batch(uri, version, vec![delta])
+                            .await?;
+                        return Ok(());
+                    }
+                    return Ok(());
+                }
+            }
+            if sync_kind != TextDocumentSyncKind::None {
+                client.did_change_full(uri, version, text).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sends explicit incremental deltas when the server supports `TextDocumentSyncKind::Incremental`,
+    /// falling back to `full_text` if the server only supports full sync.
+    pub async fn did_change_document_incremental(
+        &self,
+        uri: &str,
+        language_id: &str,
+        version: i32,
+        changes: Vec<TextDocumentContentChangeEvent>,
+        full_text: &str,
+    ) -> Result<(), LspError> {
+        self.document_texts
+            .write()
+            .insert(uri.to_string(), full_text.to_string());
+        if BuiltinLanguageService::supports_language(language_id) {
+            self.builtin.update_document(uri, full_text);
+        }
+        if let Some(client) = self.get_client(language_id) {
+            client
+                .did_change_smart(uri, version, changes, full_text)
+                .await?;
+        }
+        Ok(())
+    }
+
+    pub async fn did_save_document(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: Option<&str>,
+    ) -> Result<(), LspError> {
+        if let Some(t) = text {
+            self.document_texts
+                .write()
+                .insert(uri.to_string(), t.to_string());
+            if BuiltinLanguageService::supports_language(language_id) {
+                self.builtin.update_document(uri, t);
+            }
+        }
+        if let Some(client) = self.get_client(language_id) {
+            client.did_save(uri, text).await?;
         }
         Ok(())
     }
@@ -329,13 +403,15 @@ impl LspClientManager {
         uri: &str,
         language_id: &str,
     ) -> Result<(), LspError> {
+        self.document_texts.write().remove(uri);
+        self.builtin.close_document(uri);
         if let Some(client) = self.get_client(language_id) {
             client.did_close(uri).await?;
         }
         Ok(())
     }
 
-    // --- High-Level Request Routing ---
+    // --- High-Level Request Routing (External Server + Built-in Core Fallback) ---
 
     pub async fn request_completions(
         &self,
@@ -346,6 +422,10 @@ impl LspClientManager {
     ) -> Result<Vec<LspCompletionItem>, LspError> {
         if let Some(client) = self.get_client(language_id) {
             client.completion(uri, position, context).await
+        } else if BuiltinLanguageService::supports_language(language_id)
+            && self.builtin.get_document_text(uri).is_some()
+        {
+            Ok(self.builtin.completions(uri, language_id, position))
         } else {
             Ok(Vec::new())
         }
@@ -359,6 +439,8 @@ impl LspClientManager {
     ) -> Result<Option<Hover>, LspError> {
         if let Some(client) = self.get_client(language_id) {
             client.hover(uri, position).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.hover(uri, language_id, position))
         } else {
             Ok(None)
         }
@@ -385,6 +467,37 @@ impl LspClientManager {
     ) -> Result<Vec<LspTextEdit>, LspError> {
         if let Some(client) = self.get_client(language_id) {
             client.formatting(uri, options).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.formatting(uri, language_id, &options))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_range_formatting(
+        &self,
+        uri: &str,
+        language_id: &str,
+        range: LspRange,
+        options: FormattingOptions,
+    ) -> Result<Vec<LspTextEdit>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.range_formatting(uri, range, options).await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_on_type_formatting(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+        ch: &str,
+        options: FormattingOptions,
+    ) -> Result<Vec<LspTextEdit>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.on_type_formatting(uri, position, ch, options).await
         } else {
             Ok(Vec::new())
         }
@@ -425,9 +538,153 @@ impl LspClientManager {
     ) -> Result<Vec<SymbolInformation>, LspError> {
         if let Some(client) = self.get_client(language_id) {
             client.document_symbol(uri).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.document_symbols(uri, language_id))
         } else {
             Ok(Vec::new())
         }
+    }
+
+    pub async fn request_folding_ranges(
+        &self,
+        uri: &str,
+        language_id: &str,
+    ) -> Result<Vec<FoldingRange>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.folding_range(uri).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.folding_ranges(uri, language_id))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_selection_ranges(
+        &self,
+        uri: &str,
+        language_id: &str,
+        positions: Vec<LspPosition>,
+    ) -> Result<Vec<SelectionRange>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.selection_range(uri, positions).await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_document_highlights(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Result<Vec<DocumentHighlight>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.document_highlight(uri, position).await
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_linked_editing_range(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Result<Option<LinkedEditingRanges>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.linked_editing_range(uri, position).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self
+                .builtin
+                .linked_editing_range(uri, language_id, position))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn request_document_colors(
+        &self,
+        uri: &str,
+        language_id: &str,
+    ) -> Result<Vec<ColorInformation>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.document_color(uri).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.document_colors(uri, language_id))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_color_presentations(
+        &self,
+        uri: &str,
+        language_id: &str,
+        color: LspColor,
+        range: LspRange,
+    ) -> Result<Vec<ColorPresentation>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.color_presentation(uri, color, range).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.color_presentations(color, range))
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    pub async fn request_document_diagnostic(
+        &self,
+        uri: &str,
+        language_id: &str,
+        identifier: Option<&str>,
+        previous_result_id: Option<&str>,
+    ) -> Result<Option<DocumentDiagnosticReport>, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client
+                .document_diagnostic(uri, identifier, previous_result_id)
+                .await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            let items = self.builtin.diagnostics(uri);
+            Ok(Some(DocumentDiagnosticReport::Full {
+                result_id: None,
+                items,
+                related_documents: None,
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub async fn request_execute_command(
+        &self,
+        language_id: &str,
+        command: &str,
+        arguments: Option<Vec<Value>>,
+    ) -> Result<Value, LspError> {
+        if let Some(client) = self.get_client(language_id) {
+            client.execute_command(command, arguments).await
+        } else {
+            Ok(Value::Null)
+        }
+    }
+
+    pub async fn notify_did_change_configuration(&self, settings: Value) -> Result<(), LspError> {
+        let clients: Vec<Arc<LspClient>> = self.clients.read().values().cloned().collect();
+        for client in clients {
+            let _ = client.did_change_configuration(settings.clone()).await;
+        }
+        Ok(())
+    }
+
+    pub async fn notify_did_change_watched_files(
+        &self,
+        changes: Vec<FileEvent>,
+    ) -> Result<(), LspError> {
+        let clients: Vec<Arc<LspClient>> = self.clients.read().values().cloned().collect();
+        for client in clients {
+            let _ = client.did_change_watched_files(changes.clone()).await;
+        }
+        Ok(())
     }
 
     pub fn semantic_tokens_legend(&self, language_id: &str) -> Option<SemanticTokensLegend> {
@@ -585,6 +842,8 @@ impl LspClientManager {
     ) -> Result<Vec<DocumentLink>, LspError> {
         if let Some(client) = self.get_client(language_id) {
             client.document_links(uri).await
+        } else if BuiltinLanguageService::supports_language(language_id) {
+            Ok(self.builtin.document_links(uri, language_id))
         } else {
             Ok(Vec::new())
         }
@@ -792,11 +1051,11 @@ mod tests {
 
         // Unconfigured language returns Ok(None) without failing
         let unconfigured = manager
-            .ensure_server_for_language("markdown", &workspace)
+            .ensure_server_for_language("unconfigured-custom-lang", &workspace)
             .await
             .unwrap();
         assert!(unconfigured.is_none());
-        assert!(!manager.is_language_failed("markdown"));
+        assert!(!manager.is_language_failed("unconfigured-custom-lang"));
 
         // First open with missing binary fails non-fatally and caches the failure
         let first = manager

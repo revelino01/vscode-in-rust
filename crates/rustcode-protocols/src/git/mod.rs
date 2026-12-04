@@ -1,4 +1,22 @@
-//! Git SCM repository model, `GitBackend` trait, `InMemoryGitBackend`, and real `GitCliBackend`.
+//! Git SCM repository model, `GitBackend` trait, `InMemoryGitBackend`, real `GitCliBackend`,
+//! unified diff/patch builder, and full Git workflow operations.
+
+pub mod ops;
+pub mod patch;
+
+pub use ops::{
+    clone_repo, clone_repo_with_git_binary, discover_repos, parse_ahead_behind,
+    parse_git_clone_progress_line, parse_git_commit_graph, parse_git_remotes,
+    parse_git_submodules, parse_git_worktrees, GitAheadBehind, GitAskPassCredentials,
+    GitAskPassGuard, GitCloneOptions, GitCloneProgress, GitCommitOptions, GitFetchOptions,
+    GitGraphCommit, GitMergeOptions, GitPullOptions, GitPushOptions, GitRebaseOptions, GitRemote,
+    GitResetMode, GitSubmoduleEntry, GitSubmoduleStatus, GitWorktreeEntry,
+};
+pub use patch::{
+    build_selected_lines_patch, build_single_hunk_patch, extract_gutter_changes,
+    parse_unified_diff, GitDiffFile, GitDiffHunk, GitDiffLine, GitDiffLineKind, GitGutterChange,
+    GitGutterChangeKind,
+};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -216,6 +234,319 @@ pub trait GitBackend: Send + Sync {
     fn file_history(&self, path: &Path, limit: usize) -> Result<Vec<CommitInfo>, GitError>;
     fn show_stage(&self, path: &Path, stage: u8) -> Result<Option<String>, GitError>;
     fn show_at_revision(&self, rev: &str, path: &Path) -> Result<Option<String>, GitError>;
+
+    // --- Extended M6.3 Git Workflow Operations (defaulted for backwards compatibility) ---
+
+    fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
+        Ok(Vec::new())
+    }
+    fn add_remote(&self, _name: &str, _url: &str) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git remote add".to_string(),
+            code: Some(1),
+            stderr: "remote operations not supported by this backend".to_string(),
+        })
+    }
+    fn remove_remote(&self, _name: &str) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git remote remove".to_string(),
+            code: Some(1),
+            stderr: "remote operations not supported by this backend".to_string(),
+        })
+    }
+    fn set_remote_url(&self, _name: &str, _url: &str, _push: bool) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git remote set-url".to_string(),
+            code: Some(1),
+            stderr: "remote operations not supported by this backend".to_string(),
+        })
+    }
+    fn push(&self, _opts: &GitPushOptions) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git push".to_string(),
+            code: Some(1),
+            stderr: "push not supported by this backend".to_string(),
+        })
+    }
+    fn pull(&self, _opts: &GitPullOptions) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git pull".to_string(),
+            code: Some(1),
+            stderr: "pull not supported by this backend".to_string(),
+        })
+    }
+    fn fetch(&self, _opts: &GitFetchOptions) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git fetch".to_string(),
+            code: Some(1),
+            stderr: "fetch not supported by this backend".to_string(),
+        })
+    }
+    fn sync(
+        &self,
+        rebase: bool,
+        askpass: Option<&GitAskPassCredentials>,
+    ) -> Result<(), GitError> {
+        self.pull(&GitPullOptions {
+            rebase,
+            askpass: askpass.cloned(),
+            ..Default::default()
+        })?;
+        self.push(&GitPushOptions {
+            askpass: askpass.cloned(),
+            ..Default::default()
+        })?;
+        Ok(())
+    }
+    fn publish(
+        &self,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        askpass: Option<&GitAskPassCredentials>,
+    ) -> Result<String, GitError> {
+        let br = match branch {
+            Some(b) => b.to_string(),
+            None => self.current_branch()?.name,
+        };
+        self.push(&GitPushOptions {
+            remote: Some(remote.unwrap_or("origin").to_string()),
+            branch: Some(br),
+            set_upstream: true,
+            askpass: askpass.cloned(),
+            ..Default::default()
+        })
+    }
+    fn commit_with_options(
+        &self,
+        message: &str,
+        _options: &GitCommitOptions,
+    ) -> Result<CommitInfo, GitError> {
+        self.commit(message)
+    }
+    fn undo_last_commit(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git reset --soft HEAD~1".to_string(),
+            code: Some(1),
+            stderr: "undo_last_commit not supported by this backend".to_string(),
+        })
+    }
+    fn merge(&self, _branch: &str, _opts: &GitMergeOptions) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git merge".to_string(),
+            code: Some(1),
+            stderr: "merge not supported by this backend".to_string(),
+        })
+    }
+    fn merge_abort(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git merge --abort".to_string(),
+            code: Some(1),
+            stderr: "merge --abort not supported by this backend".to_string(),
+        })
+    }
+    fn merge_continue(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git merge --continue".to_string(),
+            code: Some(1),
+            stderr: "merge --continue not supported by this backend".to_string(),
+        })
+    }
+    fn rebase(&self, _upstream: &str, _opts: &GitRebaseOptions) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git rebase".to_string(),
+            code: Some(1),
+            stderr: "rebase not supported by this backend".to_string(),
+        })
+    }
+    fn rebase_abort(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git rebase --abort".to_string(),
+            code: Some(1),
+            stderr: "rebase --abort not supported by this backend".to_string(),
+        })
+    }
+    fn rebase_continue(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git rebase --continue".to_string(),
+            code: Some(1),
+            stderr: "rebase --continue not supported by this backend".to_string(),
+        })
+    }
+    fn rebase_skip(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git rebase --skip".to_string(),
+            code: Some(1),
+            stderr: "rebase --skip not supported by this backend".to_string(),
+        })
+    }
+    fn cherry_pick(&self, _commit: &str) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git cherry-pick".to_string(),
+            code: Some(1),
+            stderr: "cherry-pick not supported by this backend".to_string(),
+        })
+    }
+    fn cherry_pick_abort(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git cherry-pick --abort".to_string(),
+            code: Some(1),
+            stderr: "cherry-pick --abort not supported by this backend".to_string(),
+        })
+    }
+    fn cherry_pick_continue(&self) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git cherry-pick --continue".to_string(),
+            code: Some(1),
+            stderr: "cherry-pick --continue not supported by this backend".to_string(),
+        })
+    }
+    fn revert(&self, _commit: &str, _no_commit: bool) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git revert".to_string(),
+            code: Some(1),
+            stderr: "revert not supported by this backend".to_string(),
+        })
+    }
+    fn reset(&self, _target: &str, _mode: GitResetMode) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git reset".to_string(),
+            code: Some(1),
+            stderr: "reset not supported by this backend".to_string(),
+        })
+    }
+    fn bisect_start(&self, _bad: Option<&str>, _good: &[&str]) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git bisect start".to_string(),
+            code: Some(1),
+            stderr: "bisect not supported by this backend".to_string(),
+        })
+    }
+    fn bisect_good(&self, _rev: Option<&str>) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git bisect good".to_string(),
+            code: Some(1),
+            stderr: "bisect not supported by this backend".to_string(),
+        })
+    }
+    fn bisect_bad(&self, _rev: Option<&str>) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git bisect bad".to_string(),
+            code: Some(1),
+            stderr: "bisect not supported by this backend".to_string(),
+        })
+    }
+    fn bisect_reset(&self) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git bisect reset".to_string(),
+            code: Some(1),
+            stderr: "bisect not supported by this backend".to_string(),
+        })
+    }
+    fn bisect_log(&self) -> Result<String, GitError> {
+        Err(GitError::CommandFailed {
+            command: "git bisect log".to_string(),
+            code: Some(1),
+            stderr: "bisect not supported by this backend".to_string(),
+        })
+    }
+    fn diff_hunks(&self, path: &Path, staged: bool) -> Result<Vec<GitDiffHunk>, GitError> {
+        let raw = self.diff(path, staged)?;
+        Ok(parse_unified_diff(&raw)
+            .into_iter()
+            .next()
+            .map(|f| f.hunks)
+            .unwrap_or_default())
+    }
+    fn gutter_diff(&self, path: &Path) -> Result<Vec<GitGutterChange>, GitError> {
+        let raw = self.diff(path, false)?;
+        Ok(extract_gutter_changes(&raw))
+    }
+    fn stage_hunk(&self, _path: &Path, _hunk_index: usize) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "stage_hunk".to_string(),
+            code: Some(1),
+            stderr: "stage_hunk not supported by this backend".to_string(),
+        })
+    }
+    fn unstage_hunk(&self, _path: &Path, _hunk_index: usize) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "unstage_hunk".to_string(),
+            code: Some(1),
+            stderr: "unstage_hunk not supported by this backend".to_string(),
+        })
+    }
+    fn stage_lines(&self, _path: &Path, _selected_lines: &[usize]) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "stage_lines".to_string(),
+            code: Some(1),
+            stderr: "stage_lines not supported by this backend".to_string(),
+        })
+    }
+    fn unstage_lines(&self, _path: &Path, _selected_lines: &[usize]) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "unstage_lines".to_string(),
+            code: Some(1),
+            stderr: "unstage_lines not supported by this backend".to_string(),
+        })
+    }
+    fn discard_tracked(&self, path: &Path) -> Result<(), GitError> {
+        self.discard(path)
+    }
+    fn discard_untracked(&self, _path: &Path) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "discard_untracked".to_string(),
+            code: Some(1),
+            stderr: "discard_untracked not supported by this backend".to_string(),
+        })
+    }
+    fn list_submodules(&self) -> Result<Vec<GitSubmoduleEntry>, GitError> {
+        Ok(Vec::new())
+    }
+    fn submodule_update(&self, _init: bool, _recursive: bool) -> Result<(), GitError> {
+        Ok(())
+    }
+    fn list_worktrees(&self) -> Result<Vec<GitWorktreeEntry>, GitError> {
+        Ok(Vec::new())
+    }
+    fn add_worktree(
+        &self,
+        _path: &Path,
+        _branch_or_ref: &str,
+        _create_branch: bool,
+    ) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git worktree add".to_string(),
+            code: Some(1),
+            stderr: "worktrees not supported by this backend".to_string(),
+        })
+    }
+    fn remove_worktree(&self, _path: &Path, _force: bool) -> Result<(), GitError> {
+        Err(GitError::CommandFailed {
+            command: "git worktree remove".to_string(),
+            code: Some(1),
+            stderr: "worktrees not supported by this backend".to_string(),
+        })
+    }
+    fn ahead_behind(
+        &self,
+        _local_rev: Option<&str>,
+        _remote_rev: Option<&str>,
+    ) -> Result<GitAheadBehind, GitError> {
+        Ok(GitAheadBehind::default())
+    }
+    fn incoming_commits(&self, _limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        Ok(Vec::new())
+    }
+    fn outgoing_commits(&self, _limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        Ok(Vec::new())
+    }
+    fn commit_graph(
+        &self,
+        _limit: usize,
+        _all_refs: bool,
+    ) -> Result<Vec<GitGraphCommit>, GitError> {
+        Ok(Vec::new())
+    }
 }
 
 /// SCM repository tracking working tree, staged index, branches, and commit operations.
@@ -1627,6 +1958,212 @@ impl GitBackend for GitCliBackend {
             code: out.status.code(),
             stderr,
         })
+    }
+
+    fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
+        GitCliBackend::list_remotes(self)
+    }
+
+    fn add_remote(&self, name: &str, url: &str) -> Result<(), GitError> {
+        GitCliBackend::add_remote(self, name, url)
+    }
+
+    fn remove_remote(&self, name: &str) -> Result<(), GitError> {
+        GitCliBackend::remove_remote(self, name)
+    }
+
+    fn set_remote_url(&self, name: &str, url: &str, push: bool) -> Result<(), GitError> {
+        GitCliBackend::set_remote_url(self, name, url, push)
+    }
+
+    fn push(&self, opts: &GitPushOptions) -> Result<String, GitError> {
+        GitCliBackend::push(self, opts)
+    }
+
+    fn pull(&self, opts: &GitPullOptions) -> Result<String, GitError> {
+        GitCliBackend::pull(self, opts)
+    }
+
+    fn fetch(&self, opts: &GitFetchOptions) -> Result<String, GitError> {
+        GitCliBackend::fetch(self, opts)
+    }
+
+    fn sync(
+        &self,
+        rebase: bool,
+        askpass: Option<&GitAskPassCredentials>,
+    ) -> Result<(), GitError> {
+        GitCliBackend::sync(self, rebase, askpass)
+    }
+
+    fn publish(
+        &self,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        askpass: Option<&GitAskPassCredentials>,
+    ) -> Result<String, GitError> {
+        GitCliBackend::publish(self, remote, branch, askpass)
+    }
+
+    fn commit_with_options(
+        &self,
+        message: &str,
+        options: &GitCommitOptions,
+    ) -> Result<CommitInfo, GitError> {
+        GitCliBackend::commit_with_options(self, message, options)
+    }
+
+    fn undo_last_commit(&self) -> Result<(), GitError> {
+        GitCliBackend::undo_last_commit(self)
+    }
+
+    fn merge(&self, branch: &str, opts: &GitMergeOptions) -> Result<(), GitError> {
+        GitCliBackend::merge(self, branch, opts)
+    }
+
+    fn merge_abort(&self) -> Result<(), GitError> {
+        GitCliBackend::merge_abort(self)
+    }
+
+    fn merge_continue(&self) -> Result<(), GitError> {
+        GitCliBackend::merge_continue(self)
+    }
+
+    fn rebase(&self, upstream: &str, opts: &GitRebaseOptions) -> Result<(), GitError> {
+        GitCliBackend::rebase(self, upstream, opts)
+    }
+
+    fn rebase_abort(&self) -> Result<(), GitError> {
+        GitCliBackend::rebase_abort(self)
+    }
+
+    fn rebase_continue(&self) -> Result<(), GitError> {
+        GitCliBackend::rebase_continue(self)
+    }
+
+    fn rebase_skip(&self) -> Result<(), GitError> {
+        GitCliBackend::rebase_skip(self)
+    }
+
+    fn cherry_pick(&self, commit: &str) -> Result<(), GitError> {
+        GitCliBackend::cherry_pick(self, commit)
+    }
+
+    fn cherry_pick_abort(&self) -> Result<(), GitError> {
+        GitCliBackend::cherry_pick_abort(self)
+    }
+
+    fn cherry_pick_continue(&self) -> Result<(), GitError> {
+        GitCliBackend::cherry_pick_continue(self)
+    }
+
+    fn revert(&self, commit: &str, no_commit: bool) -> Result<(), GitError> {
+        GitCliBackend::revert(self, commit, no_commit)
+    }
+
+    fn reset(&self, target: &str, mode: GitResetMode) -> Result<(), GitError> {
+        GitCliBackend::reset(self, target, mode)
+    }
+
+    fn bisect_start(&self, bad: Option<&str>, good: &[&str]) -> Result<String, GitError> {
+        GitCliBackend::bisect_start(self, bad, good)
+    }
+
+    fn bisect_good(&self, rev: Option<&str>) -> Result<String, GitError> {
+        GitCliBackend::bisect_good(self, rev)
+    }
+
+    fn bisect_bad(&self, rev: Option<&str>) -> Result<String, GitError> {
+        GitCliBackend::bisect_bad(self, rev)
+    }
+
+    fn bisect_reset(&self) -> Result<String, GitError> {
+        GitCliBackend::bisect_reset(self)
+    }
+
+    fn bisect_log(&self) -> Result<String, GitError> {
+        GitCliBackend::bisect_log(self)
+    }
+
+    fn diff_hunks(&self, path: &Path, staged: bool) -> Result<Vec<GitDiffHunk>, GitError> {
+        GitCliBackend::diff_hunks(self, path, staged)
+    }
+
+    fn gutter_diff(&self, path: &Path) -> Result<Vec<GitGutterChange>, GitError> {
+        GitCliBackend::gutter_diff(self, path)
+    }
+
+    fn stage_hunk(&self, path: &Path, hunk_index: usize) -> Result<(), GitError> {
+        GitCliBackend::stage_hunk(self, path, hunk_index)
+    }
+
+    fn unstage_hunk(&self, path: &Path, hunk_index: usize) -> Result<(), GitError> {
+        GitCliBackend::unstage_hunk(self, path, hunk_index)
+    }
+
+    fn stage_lines(&self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
+        GitCliBackend::stage_lines(self, path, selected_lines)
+    }
+
+    fn unstage_lines(&self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
+        GitCliBackend::unstage_lines(self, path, selected_lines)
+    }
+
+    fn discard_tracked(&self, path: &Path) -> Result<(), GitError> {
+        GitCliBackend::discard_tracked(self, path)
+    }
+
+    fn discard_untracked(&self, path: &Path) -> Result<(), GitError> {
+        GitCliBackend::discard_untracked(self, path)
+    }
+
+    fn list_submodules(&self) -> Result<Vec<GitSubmoduleEntry>, GitError> {
+        GitCliBackend::list_submodules(self)
+    }
+
+    fn submodule_update(&self, init: bool, recursive: bool) -> Result<(), GitError> {
+        GitCliBackend::submodule_update(self, init, recursive)
+    }
+
+    fn list_worktrees(&self) -> Result<Vec<GitWorktreeEntry>, GitError> {
+        GitCliBackend::list_worktrees(self)
+    }
+
+    fn add_worktree(
+        &self,
+        path: &Path,
+        branch_or_ref: &str,
+        create_branch: bool,
+    ) -> Result<(), GitError> {
+        GitCliBackend::add_worktree(self, path, branch_or_ref, create_branch)
+    }
+
+    fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), GitError> {
+        GitCliBackend::remove_worktree(self, path, force)
+    }
+
+    fn ahead_behind(
+        &self,
+        local_rev: Option<&str>,
+        remote_rev: Option<&str>,
+    ) -> Result<GitAheadBehind, GitError> {
+        GitCliBackend::ahead_behind(self, local_rev, remote_rev)
+    }
+
+    fn incoming_commits(&self, limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        GitCliBackend::incoming_commits(self, limit)
+    }
+
+    fn outgoing_commits(&self, limit: usize) -> Result<Vec<CommitInfo>, GitError> {
+        GitCliBackend::outgoing_commits(self, limit)
+    }
+
+    fn commit_graph(
+        &self,
+        limit: usize,
+        all_refs: bool,
+    ) -> Result<Vec<GitGraphCommit>, GitError> {
+        GitCliBackend::commit_graph(self, limit, all_refs)
     }
 }
 

@@ -192,12 +192,28 @@ fn test_end_to_end_gpui_presentation_layer() {
             bounds,
         );
     }
-    // Filtered results should rank toggleSidebar first (other commands may fuzzy-match too)
+    // Filtered results should rank a sidebar toggle/focus command first (including canonical toggleSidebarVisibility)
     let palette = window.view.command_palette.as_ref().unwrap();
     assert!(!palette.model.results().is_empty());
-    assert_eq!(
-        palette.model.selected_item().unwrap().command_id,
-        "workbench.action.toggleSidebar"
+    assert!(palette
+        .model
+        .results()
+        .iter()
+        .any(|r| r.command_id == "workbench.action.toggleSidebar"));
+    assert!(palette
+        .model
+        .results()
+        .iter()
+        .any(|r| r.command_id == "workbench.action.toggleSidebarVisibility"));
+    let top_cmd = palette.model.selected_item().unwrap().command_id.as_str();
+    assert!(
+        matches!(
+            top_cmd,
+            "workbench.action.toggleSidebar"
+                | "workbench.action.toggleSidebarVisibility"
+                | "workbench.action.focusSideBar"
+        ),
+        "expected sidebar command at top of 'side' results, got '{top_cmd}'"
     );
 
     // Press Enter to execute command and close palette

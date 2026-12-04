@@ -81,8 +81,10 @@ fn check_golden(name: &str, theme: &str, command: Option<&str>) {
     let (width, height, expected) = read_png_rgba(&golden).expect("read golden");
     assert_eq!((width, height), (WIDTH, HEIGHT), "golden {name} has another size");
     let differing = actual
-        .chunks_exact(4)
-        .zip(expected.chunks_exact(4))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0.iter())
         .filter(|(a, e)| {
             a.iter()
                 .zip(e.iter())

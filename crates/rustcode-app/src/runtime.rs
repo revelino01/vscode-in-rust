@@ -847,7 +847,15 @@ fn affects_source_control(relative: &Path) -> bool {
 
 /// Apply CLI positional `[path...]` and `--goto <file:line[:col]>` arguments to `window`.
 pub fn apply_cli_targets(window: &mut WorkbenchWindow, opts: &CliOptions, restore_saved: bool) {
-    apply_paths_and_goto(window, &opts.paths, &opts.goto, restore_saved, opts.gui);
+    let allow_empty_restore =
+        !opts.headless && opts.smoke_screenshot.is_none() && opts.test_driver.is_none();
+    apply_paths_and_goto(
+        window,
+        &opts.paths,
+        &opts.goto,
+        restore_saved,
+        allow_empty_restore,
+    );
 }
 
 /// Apply an IPC [`crate::multi_window::OpenRequest`] to an existing or newly opened window.
@@ -950,6 +958,22 @@ pub fn bootstrap_app(
     ));
     context.background_marketplace = use_os_backends;
 
+    let runtime_cfg = RuntimeLoopConfig {
+        disable_extensions: opts.disable_extensions,
+        ..RuntimeLoopConfig::default()
+    };
+    let mut runtime_loop =
+        RuntimeLoop::new_with_shared_loader(runtime_cfg, Arc::clone(&shared_ext_loader))?;
+    runtime_loop
+        .updater
+        .set_updates_dir(app_paths.user_data_dir.join("updates"));
+    runtime_loop.app_paths = Some(app_paths.clone());
+
+    // Enter the Tokio runtime guard during startup window initialization so CLI-opened files
+    // immediately have `Handle::try_current()` available for LSP/DAP/TreeView attachment.
+    let rt_handle = runtime_loop.tokio_handle().clone();
+    let _rt_guard = rt_handle.enter();
+
     let mut window = context
         .create_window()
         .with_argv_path(app_paths.argv_file())
@@ -961,9 +985,26 @@ pub fn bootstrap_app(
         .with_clipboard_backend(clipboard_backend)
         .with_file_dialog_backend(file_dialog_backend);
 
-    // Real OS backends mean a desktop window, whose tick loop collects the answers.
+    // Real OS backends mean a desktop window: enable live background git and real local PTYs.
     window.background_git = use_os_backends;
-    apply_cli_targets(&mut window, opts, true);
+    if use_os_backends {
+        window
+            .view
+            .terminal_panel
+            .manager
+            .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
+        // MERGE-WIRE: window.set_pty_enabled(use_os_backends);
+    }
+
+    let interactive_desktop =
+        use_os_backends && opts.smoke_screenshot.is_none() && opts.test_driver.is_none();
+    apply_paths_and_goto(
+        &mut window,
+        &opts.paths,
+        &opts.goto,
+        true,
+        interactive_desktop,
+    );
     window.sync_workspace_backup_root();
     let prior_crashes =
         crate::crash_recovery::detect_unacknowledged_crashes(&app_paths.crashes_dir());
@@ -998,22 +1039,12 @@ pub fn bootstrap_app(
     window.sync_backups();
     window.sync_workspace_trust();
     window.sync_extension_trust_state(&shared_ext_loader.read());
-    if opts.gui {
+    if interactive_desktop {
         let _ = window.maybe_show_startup_trust_prompt();
     }
 
-    let runtime_cfg = RuntimeLoopConfig {
-        disable_extensions: opts.disable_extensions,
-        ..RuntimeLoopConfig::default()
-    };
-    let mut runtime_loop =
-        RuntimeLoop::new_with_shared_loader(runtime_cfg, shared_ext_loader)?;
-    runtime_loop
-        .updater
-        .set_updates_dir(app_paths.user_data_dir.join("updates"));
-    runtime_loop.app_paths = Some(app_paths.clone());
     // First run: offer to import from VS Code when it is installed and RustCode has no settings.
-    if opts.gui && !app_paths.settings_file.exists() {
+    if interactive_desktop && !app_paths.settings_file.exists() {
         let installs = crate::migration::discover_installs(&crate::migration::HostEnv::from_process());
         if let Some(install) = installs.first() {
             window.view.notifications.push_builtin_info(
@@ -1031,6 +1062,8 @@ pub fn bootstrap_app(
     if let Some(target) = crate::remote::remote_target(opts)? {
         runtime_loop.connect_remote(&mut window, &target.authority, &target.paths)?;
     }
+
+    drop(_rt_guard);
 
     Ok(BootstrappedApp {
         context,
@@ -1056,11 +1089,15 @@ struct PortDetection {
     forwarded: HashSet<u16>,
 }
 
-/// Live Tokio runtime loop driving `FileSystemWatcher`, `AutoSaveService`,
-/// `NodeExtHostProcess` auto-activation/crash recovery, and `WorkbenchWindow::poll_runtime_events()`.
-pub struct RuntimeLoop {
-    runtime: RuntimeHandle,
-    config: RuntimeLoopConfig,
+const DEFAULT_WINDOW_STATE_KEY: usize = 0;
+
+fn window_runtime_key(window: &WorkbenchWindow) -> usize {
+    Arc::as_ptr(&window.command_sink) as usize
+}
+
+/// Isolated per-window file watcher, auto-save, trust, and config revision state so multiple
+/// desktop windows never steal each other's FS events, thrash trust, or cross-save buffers.
+struct PerWindowRuntimeState {
     watcher: Option<FileSystemWatcher>,
     watched_roots: HashSet<PathBuf>,
     fs_events: Arc<Mutex<Vec<FileChangeEvent>>>,
@@ -1069,68 +1106,22 @@ pub struct RuntimeLoop {
     tracked_doc_versions: HashMap<PathBuf, u64>,
     last_focused_doc_path: Option<PathBuf>,
     last_focused_region: FocusedRegion,
-    ext_loader: Arc<RwLock<ExtensionLoader>>,
-    ext_host_process: Option<NodeExtHostProcess>,
-    ext_host_shutting_down: bool,
-    ext_host_spawn_failed_permanently: bool,
-    ext_host_restart_count: usize,
-    ext_host_next_restart_at: Option<Instant>,
-    ext_host_last_healthy_at: Option<Instant>,
-    activated_extension_ids: HashSet<String>,
-    activating_extension_ids: Arc<Mutex<HashSet<String>>>,
-    dispatched_activation_events: HashSet<String>,
-    pending_command_activations: Arc<Mutex<Vec<String>>>,
     conflict_notified_paths: HashSet<PathBuf>,
     last_auto_save_setting: Option<(String, u64)>,
-    watchdog: ExtHostWatchdog,
-    pending_heartbeat_result: PendingHeartbeatSlot,
-    watchdog_warning_shown: bool,
-    remote_session: Option<crate::remote::RemoteSession>,
-    remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
-    remote_was_connected: bool,
-    pending_remote_connect: Option<PendingRemoteConnect>,
-    /// Local listeners of the ports forwarded from the connected remote.
-    port_forwards: Vec<rustcode_remote::PortForward>,
-    /// Detection of ports that start listening on the remote.
-    port_detection: PortDetection,
-    deferred_trust_events: Vec<String>,
-    last_known_trusted: Option<bool>,
-    /// Signed delta auto-updater (`update.*` commands and timed checks).
-    pub updater: crate::updater::UpdateController,
-    /// User data paths for the VS Code import (set by `bootstrap_app`).
-    pub app_paths: Option<AppPaths>,
-    /// Background Open VSX installs started by the VS Code import.
-    migration_installs: Option<std::sync::mpsc::Receiver<(Vec<String>, Vec<(String, String)>)>>,
-    /// Optional event-loop wake callback notified when OS file changes or async work completes.
-    wake_callback: WakeCallbackSlot,
     last_auto_save_config_rev: u64,
     last_hot_exit_config_rev: u64,
-    last_update_settings: Option<(u64, crate::updater::UpdateMode, crate::updater::UpdateChannel, String)>,
+    deferred_trust_events: Vec<String>,
+    last_known_trusted: Option<bool>,
+    attempted_pty_upgrade_ids: HashSet<String>,
 }
 
-/// A remote connect running in the background.
-struct PendingRemoteConnect {
-    authority: rustcode_remote::RemoteAuthority,
-    paths: Vec<String>,
-    rx: std::sync::mpsc::Receiver<Result<rustcode_remote::RemoteConnection, String>>,
-}
-
-impl RuntimeLoop {
-    pub fn new(config: RuntimeLoopConfig) -> Result<Self, String> {
-        Self::new_with_shared_loader(config, Arc::new(RwLock::new(ExtensionLoader::new())))
-    }
-
-    pub fn new_with_shared_loader(
-        config: RuntimeLoopConfig,
-        ext_loader: Arc<RwLock<ExtensionLoader>>,
-    ) -> Result<Self, String> {
-        let runtime = RuntimeHandle::acquire()?;
+impl PerWindowRuntimeState {
+    fn new(wake_callback: &WakeCallbackSlot) -> Self {
         let fs_events: Arc<Mutex<Vec<FileChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
-        let wake_callback: WakeCallbackSlot = Arc::new(Mutex::new(None));
         let (watcher, fs_sub) = match FileSystemWatcher::new() {
             Ok(w) => {
                 let q = Arc::clone(&fs_events);
-                let wake = Arc::clone(&wake_callback);
+                let wake = Arc::clone(wake_callback);
                 let sub = w.on_any_event.event().attach(move |ev| {
                     let was_empty = {
                         let mut guard = q.lock();
@@ -1152,9 +1143,7 @@ impl RuntimeLoop {
             }
         };
 
-        Ok(Self {
-            runtime,
-            config,
+        Self {
             watcher,
             watched_roots: HashSet::new(),
             fs_events,
@@ -1163,6 +1152,102 @@ impl RuntimeLoop {
             tracked_doc_versions: HashMap::new(),
             last_focused_doc_path: None,
             last_focused_region: FocusedRegion::Editor,
+            conflict_notified_paths: HashSet::new(),
+            last_auto_save_setting: None,
+            last_auto_save_config_rev: u64::MAX,
+            last_hot_exit_config_rev: u64::MAX,
+            deferred_trust_events: Vec::new(),
+            last_known_trusted: None,
+            attempted_pty_upgrade_ids: HashSet::new(),
+        }
+    }
+
+    fn watch_directory(&mut self, dir: &Path) -> Result<(), String> {
+        let cleaned = strip_windows_verbatim_prefix(dir.to_path_buf());
+        if !cleaned.is_dir() || self.watched_roots.contains(&cleaned) {
+            return Ok(());
+        }
+        if let Some(watcher) = &mut self.watcher {
+            watcher
+                .watch(&cleaned, true)
+                .map_err(|e| format!("Failed to watch '{}': {e}", cleaned.display()))?;
+            self.watched_roots.insert(cleaned);
+        }
+        Ok(())
+    }
+
+    fn dispose(&mut self) {
+        if let Some(mut watcher) = self.watcher.take() {
+            watcher.dispose();
+        }
+        self._fs_sub = None;
+    }
+}
+
+type MigrationInstallOutcome = (Vec<String>, Vec<(String, String)>);
+
+/// Live Tokio runtime loop driving `FileSystemWatcher`, `AutoSaveService`,
+/// `NodeExtHostProcess` auto-activation/crash recovery, and `WorkbenchWindow::poll_runtime_events()`.
+pub struct RuntimeLoop {
+    runtime: RuntimeHandle,
+    config: RuntimeLoopConfig,
+    window_states: HashMap<usize, PerWindowRuntimeState>,
+    ext_loader: Arc<RwLock<ExtensionLoader>>,
+    ext_host_process: Option<NodeExtHostProcess>,
+    ext_host_shutting_down: bool,
+    ext_host_spawn_failed_permanently: bool,
+    ext_host_restart_count: usize,
+    ext_host_next_restart_at: Option<Instant>,
+    ext_host_last_healthy_at: Option<Instant>,
+    activated_extension_ids: HashSet<String>,
+    activating_extension_ids: Arc<Mutex<HashSet<String>>>,
+    dispatched_activation_events: HashSet<String>,
+    pending_command_activations: Arc<Mutex<Vec<String>>>,
+    watchdog: ExtHostWatchdog,
+    pending_heartbeat_result: PendingHeartbeatSlot,
+    watchdog_warning_shown: bool,
+    remote_session: Option<crate::remote::RemoteSession>,
+    remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
+    remote_was_connected: bool,
+    pending_remote_connect: Option<PendingRemoteConnect>,
+    /// Local listeners of the ports forwarded from the connected remote.
+    port_forwards: Vec<rustcode_remote::PortForward>,
+    /// Detection of ports that start listening on the remote.
+    port_detection: PortDetection,
+    /// Signed delta auto-updater (`update.*` commands and timed checks).
+    pub updater: crate::updater::UpdateController,
+    /// User data paths for the VS Code import and settings persistence (set by `bootstrap_app`).
+    pub app_paths: Option<AppPaths>,
+    /// Background Open VSX installs started by the VS Code import.
+    migration_installs: Option<std::sync::mpsc::Receiver<MigrationInstallOutcome>>,
+    /// Optional event-loop wake callback notified when OS file changes or async work completes.
+    wake_callback: WakeCallbackSlot,
+    last_update_settings: Option<(u64, crate::updater::UpdateMode, crate::updater::UpdateChannel, String)>,
+}
+
+/// A remote connect running in the background.
+struct PendingRemoteConnect {
+    authority: rustcode_remote::RemoteAuthority,
+    paths: Vec<String>,
+    rx: std::sync::mpsc::Receiver<Result<rustcode_remote::RemoteConnection, String>>,
+}
+
+impl RuntimeLoop {
+    pub fn new(config: RuntimeLoopConfig) -> Result<Self, String> {
+        Self::new_with_shared_loader(config, Arc::new(RwLock::new(ExtensionLoader::new())))
+    }
+
+    pub fn new_with_shared_loader(
+        config: RuntimeLoopConfig,
+        ext_loader: Arc<RwLock<ExtensionLoader>>,
+    ) -> Result<Self, String> {
+        let runtime = RuntimeHandle::acquire()?;
+        let wake_callback: WakeCallbackSlot = Arc::new(Mutex::new(None));
+
+        Ok(Self {
+            runtime,
+            config,
+            window_states: HashMap::new(),
             ext_loader,
             ext_host_process: None,
             ext_host_shutting_down: false,
@@ -1174,8 +1259,6 @@ impl RuntimeLoop {
             activating_extension_ids: Arc::new(Mutex::new(HashSet::new())),
             dispatched_activation_events: HashSet::new(),
             pending_command_activations: Arc::new(Mutex::new(Vec::new())),
-            conflict_notified_paths: HashSet::new(),
-            last_auto_save_setting: None,
             watchdog: ExtHostWatchdog::default(),
             pending_heartbeat_result: Arc::new(Mutex::new(None)),
             watchdog_warning_shown: false,
@@ -1185,16 +1268,31 @@ impl RuntimeLoop {
             pending_remote_connect: None,
             port_forwards: Vec::new(),
             port_detection: PortDetection::default(),
-            deferred_trust_events: Vec::new(),
-            last_known_trusted: None,
             updater: crate::updater::UpdateController::new(),
             app_paths: None,
             migration_installs: None,
             wake_callback,
-            last_auto_save_config_rev: u64::MAX,
-            last_hot_exit_config_rev: u64::MAX,
             last_update_settings: None,
         })
+    }
+
+    fn window_state_mut(&mut self, window: &WorkbenchWindow) -> &mut PerWindowRuntimeState {
+        let key = window_runtime_key(window);
+        let wake = &self.wake_callback;
+        self.window_states
+            .entry(key)
+            .or_insert_with(|| PerWindowRuntimeState::new(wake))
+    }
+
+    fn window_state(&self, window: &WorkbenchWindow) -> Option<&PerWindowRuntimeState> {
+        self.window_states.get(&window_runtime_key(window))
+    }
+
+    /// Dispose and remove isolated watcher/autosave/trust state for a closed window.
+    pub fn cleanup_window(&mut self, window: &WorkbenchWindow) {
+        if let Some(mut state) = self.window_states.remove(&window_runtime_key(window)) {
+            state.dispose();
+        }
     }
 
     /// Install a callback invoked from background threads (e.g. `FileSystemWatcher` or async tasks)
@@ -1613,7 +1711,7 @@ impl RuntimeLoop {
     pub fn restart_ext_host(&mut self, window: &mut WorkbenchWindow) -> bool {
         if let Some(mut proc) = self.ext_host_process.take() {
             if let RuntimeHandle::Owned(ref rt) = self.runtime {
-                let _ = rt.block_on(proc.shutdown());
+                let _ = tokio::task::block_in_place(|| rt.block_on(proc.shutdown()));
             } else {
                 drop(proc);
             }
@@ -1671,19 +1769,23 @@ impl RuntimeLoop {
         self.ext_host_shutting_down = false;
     }
 
-    /// Watch a directory recursively via `FileSystemWatcher`.
+    /// Watch a directory recursively via `FileSystemWatcher` (fallback default watcher).
     pub fn watch_directory(&mut self, dir: &Path) -> Result<(), String> {
-        let cleaned = strip_windows_verbatim_prefix(dir.to_path_buf());
-        if !cleaned.is_dir() || self.watched_roots.contains(&cleaned) {
-            return Ok(());
-        }
-        if let Some(watcher) = &mut self.watcher {
-            watcher
-                .watch(&cleaned, true)
-                .map_err(|e| format!("Failed to watch '{}': {e}", cleaned.display()))?;
-            self.watched_roots.insert(cleaned);
-        }
-        Ok(())
+        let wake = &self.wake_callback;
+        let state = self
+            .window_states
+            .entry(DEFAULT_WINDOW_STATE_KEY)
+            .or_insert_with(|| PerWindowRuntimeState::new(wake));
+        state.watch_directory(dir)
+    }
+
+    /// Watch a directory recursively on `window`'s isolated `FileSystemWatcher`.
+    pub fn watch_directory_for_window(
+        &mut self,
+        window: &WorkbenchWindow,
+        dir: &Path,
+    ) -> Result<(), String> {
+        self.window_state_mut(window).watch_directory(dir)
     }
 
     /// Register non-blocking stub handlers for extension-contributed commands that trigger
@@ -1744,12 +1846,110 @@ impl RuntimeLoop {
         self.trigger_activation_event(window, &event);
     }
 
-    /// Notify `AutoSaveService` that the application window lost OS focus (`onWindowChange`).
+    /// Notify `window`'s isolated `AutoSaveService` that the window lost OS focus (`onWindowChange`).
     pub fn on_window_blur(&mut self, window: &mut WorkbenchWindow) {
+        let rt_handle = self.runtime.handle().clone();
+        let _rt_guard = rt_handle.enter();
         self.sync_auto_save_config(window);
         self.register_open_documents(window);
-        let results = self.auto_save.on_window_blur(&window.file_system);
+        let results = self
+            .window_state_mut(window)
+            .auto_save
+            .on_window_blur(&window.file_system);
         self.handle_auto_save_results(window, results);
+    }
+
+    /// Flush any pending `SettingsUiView::state.pending_writes` edits to `ConfigurationService`
+    /// and persist `settings.json` to disk when `app_paths` is configured.
+    pub fn flush_pending_settings_writes(&self, window: &mut WorkbenchWindow) -> bool {
+        let mut pending: Vec<(String, Value)> = Vec::new();
+        for settings_view in window.view.editor_area.settings_views.values_mut() {
+            if !settings_view.state.pending_writes.is_empty() {
+                for (key, value) in settings_view.state.pending_writes.drain() {
+                    pending.push((key, value));
+                }
+            }
+        }
+        if pending.is_empty() {
+            // MERGE-WIRE: return window.flush_pending_settings_writes().unwrap_or(0) > 0;
+            return false;
+        }
+        let mut any_updated = false;
+        for (key, value) in &pending {
+            if window
+                .config
+                .update(
+                    key,
+                    value.clone(),
+                    rustcode_platform::configuration::ConfigurationTarget::User,
+                )
+                .is_ok()
+            {
+                any_updated = true;
+            }
+        }
+        if any_updated {
+            window.sync_configuration();
+            if let Some(app_paths) = &self.app_paths {
+                // MERGE-WIRE: call comment-preserving `window.config.save_setting_to_disk(&app_paths.settings_file, key, Some(value))`
+                if let Err(err) = window
+                    .config
+                    .save_user_settings_to_disk(&app_paths.settings_file)
+                {
+                    window.view.notifications.push_builtin_info(
+                        "builtin:settingsWrite",
+                        &format!("Failed to save settings: {err}"),
+                        &[],
+                    );
+                }
+            }
+        }
+        any_updated
+    }
+
+    /// Upgrade any non-exited terminals in an open terminal panel to real PTYs when a spawner is set.
+    fn ensure_window_terminals_have_pty(&mut self, window: &mut WorkbenchWindow) -> bool {
+        if !window.view.terminal_panel.manager.has_pty_spawner() {
+            return false;
+        }
+        if !window.view.layout.panel_visible || window.view.layout.active_panel_tab != "terminal" {
+            return false;
+        }
+        let state = self.window_state_mut(window);
+        let missing: Vec<(String, u16, u16)> = window
+            .view
+            .terminal_panel
+            .manager
+            .terminals()
+            .iter()
+            .filter(|t| !t.has_pty() && !t.exited && !state.attempted_pty_upgrade_ids.contains(&t.id))
+            .map(|t| (t.id.clone(), t.rows.max(1), t.cols.max(1)))
+            .collect();
+        if missing.is_empty() {
+            return false;
+        }
+        let mut upgraded = false;
+        for (id, rows, cols) in missing {
+            self.window_state_mut(window)
+                .attempted_pty_upgrade_ids
+                .insert(id.clone());
+            match window
+                .view
+                .terminal_panel
+                .manager
+                .ensure_pty_for_terminal(&id, rows, cols)
+            {
+                Ok(true) => upgraded = true,
+                Ok(false) => {}
+                Err(err) => {
+                    if let Some(term) = window.view.terminal_panel.manager.terminal_mut(&id) {
+                        term.write_output(&format!("[PTY unavailable: {err}]"));
+                    }
+                    upgraded = true;
+                }
+            }
+        }
+        upgraded
     }
 
     /// Perform one non-blocking tick of all runtime subsystems.
@@ -1761,14 +1961,20 @@ impl RuntimeLoop {
     /// visible workbench state may have changed (so idle ticks never force redraws).
     pub fn tick_reporting_change(&mut self, window: &mut WorkbenchWindow) -> bool {
         use rustcode_workbench::window::report_slow;
+        // Ensure `tokio::runtime::Handle::try_current()` is active for every LSP/DAP/TreeView call.
+        let rt_handle = self.runtime.handle().clone();
+        let _rt_guard = rt_handle.enter();
         let mut changed = false;
 
-        // 1. Ensure workspace folders are watched (avoid Vec alloc when already watched)
+        // 1. Ensure workspace folders are watched on this window's isolated watcher
         let started = Instant::now();
-        let needs_watch = window.view.workspace.folders().iter().any(|f| {
-            let cleaned = strip_windows_verbatim_prefix(f.path.clone());
-            cleaned.is_dir() && !self.watched_roots.contains(&cleaned)
-        });
+        let needs_watch = {
+            let state = self.window_state_mut(window);
+            window.view.workspace.folders().iter().any(|f| {
+                let cleaned = strip_windows_verbatim_prefix(f.path.clone());
+                cleaned.is_dir() && !state.watched_roots.contains(&cleaned)
+            })
+        };
         if needs_watch {
             let ws_folders: Vec<PathBuf> = window
                 .view
@@ -1778,19 +1984,19 @@ impl RuntimeLoop {
                 .map(|f| f.path.clone())
                 .collect();
             for folder in ws_folders {
-                let _ = self.watch_directory(&folder);
+                let _ = self.watch_directory_for_window(window, &folder);
             }
         }
         report_slow("watching folders", started);
 
-        // 2. Drain FileSystemWatcher events -> Explorer refresh + clean reload / dirty conflict
+        // 2. Drain this window's isolated FileSystemWatcher events -> Explorer refresh + reload/conflict
         let started = Instant::now();
         if self.process_fs_events(window) {
             changed = true;
         }
         report_slow("file changes", started);
 
-        // 3. Sync AutoSaveService config, document edits, focus change, and timer ticks
+        // 3. Sync this window's isolated AutoSaveService config, edits, focus change, and timer ticks
         let started = Instant::now();
         if self.process_auto_save(window) {
             changed = true;
@@ -1798,13 +2004,24 @@ impl RuntimeLoop {
 
         // 3b. Sync hotExit setting (only on config change), stage dirty buffers, flush debounced backups
         let cfg_rev = window.config.revision();
-        if cfg_rev != self.last_hot_exit_config_rev {
+        let hot_exit_stale = self.window_state_mut(window).last_hot_exit_config_rev != cfg_rev;
+        if hot_exit_stale {
             window.sync_hot_exit_config();
-            self.last_hot_exit_config_rev = cfg_rev;
+            self.window_state_mut(window).last_hot_exit_config_rev = cfg_rev;
         }
         window.sync_backups();
         window.backup_service.flush_due();
         report_slow("auto save and backups", started);
+
+        // 3c. Flush any pending Settings UI edits to settings.json on disk
+        if self.flush_pending_settings_writes(window) {
+            changed = true;
+        }
+
+        // 3d. Ensure desktop terminal sessions have real PTYs attached when visible
+        if self.ensure_window_terminals_have_pty(window) {
+            changed = true;
+        }
 
         // 4. Poll WorkbenchWindow runtime events (PTY, LSP, DAP, Webview IPC, commands)
         if window.poll_runtime_events_reporting_change() {
@@ -1841,19 +2058,25 @@ impl RuntimeLoop {
         }
         report_slow("remote, updates and import", started);
 
-        // F5: start the debug session outside any async context.
-        if window.pending_debug_start && tokio::runtime::Handle::try_current().is_err() {
-            window.pending_debug_start = false;
-            changed = true;
-            if let Err(err) = self
-                .runtime
-                .handle()
-                .block_on(window.start_debug_session(None))
-            {
-                window
-                    .view
-                    .notifications
-                    .push_builtin_info("builtin:debugStart", &err, &[]);
+        // F5: start the debug session whenever we can safely block on the multi-thread runtime
+        // (including when the UI thread holds `Handle::enter()`).
+        if window.pending_debug_start {
+            let can_block = matches!(self.runtime, RuntimeHandle::Owned(_))
+                || self.runtime.handle().runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread;
+            if can_block {
+                window.pending_debug_start = false;
+                changed = true;
+                let handle = self.runtime.handle().clone();
+                let res = tokio::task::block_in_place(|| {
+                    handle.block_on(window.start_debug_session(None))
+                });
+                if let Err(err) = res {
+                    window
+                        .view
+                        .notifications
+                        .push_builtin_info("builtin:debugStart", &err, &[]);
+                }
             }
         }
         changed
@@ -1871,7 +2094,10 @@ impl RuntimeLoop {
             });
         };
 
-        let active_fast = !self.fs_events.lock().is_empty()
+        let win_state = self.window_state(window);
+        let has_fs_events = win_state.is_some_and(|s| !s.fs_events.lock().is_empty());
+
+        let active_fast = has_fs_events
             || !self.pending_command_activations.lock().is_empty()
             || !self.activating_extension_ids.lock().is_empty()
             || self.pending_heartbeat_result.lock().is_some()
@@ -1888,7 +2114,7 @@ impl RuntimeLoop {
         if let Some(due) = window.next_wake_deadline() {
             consider(due);
         }
-        if let Some(due) = self.auto_save.next_deadline() {
+        if let Some(due) = win_state.and_then(|s| s.auto_save.next_deadline()) {
             consider(due);
         }
         if let Some(due) = window.backup_service.next_flush_deadline() {
@@ -2308,7 +2534,8 @@ impl RuntimeLoop {
 
     fn process_fs_events(&mut self, window: &mut WorkbenchWindow) -> bool {
         let raw_events = {
-            let mut guard = self.fs_events.lock();
+            let state = self.window_state_mut(window);
+            let mut guard = state.fs_events.lock();
             if guard.is_empty() {
                 return false;
             }
@@ -2321,14 +2548,17 @@ impl RuntimeLoop {
             latest_by_path.insert(cleaned, ev.change_type);
         }
 
-        let changes_source_control = latest_by_path.keys().any(|path| {
-            let relative = self
-                .watched_roots
-                .iter()
-                .find_map(|root| path.strip_prefix(root).ok())
-                .unwrap_or(path);
-            affects_source_control(relative)
-        });
+        let changes_source_control = {
+            let state = self.window_state_mut(window);
+            latest_by_path.keys().any(|path| {
+                let relative = state
+                    .watched_roots
+                    .iter()
+                    .find_map(|root| path.strip_prefix(root).ok())
+                    .unwrap_or(path);
+                affects_source_control(relative)
+            })
+        };
         if changes_source_control {
             window.request_scm_refresh();
         }
@@ -2345,7 +2575,11 @@ impl RuntimeLoop {
                 .is_some_and(|ed| ed.is_dirty());
 
             if is_dirty {
-                if self.conflict_notified_paths.insert(path.clone()) {
+                if self
+                    .window_state_mut(window)
+                    .conflict_notified_paths
+                    .insert(path.clone())
+                {
                     push_warning_notification(
                         window,
                         format!(
@@ -2360,20 +2594,26 @@ impl RuntimeLoop {
             match change_type {
                 FileChangeType::Created | FileChangeType::Changed => {
                     if window.refresh_open_file_from_disk(&path) {
-                        self.conflict_notified_paths.remove(&path);
+                        let state = self.window_state_mut(window);
+                        state.conflict_notified_paths.remove(&path);
                         if let Some(doc_lock) = window
                             .view
                             .editor_area
                             .any_editor_for_uri(&uri)
                             .and_then(|ed| ed.document.clone())
                         {
-                            self.tracked_doc_versions
+                            state
+                                .tracked_doc_versions
                                 .insert(path.clone(), doc_lock.read().version_id);
                         }
                     }
                 }
                 FileChangeType::Deleted => {
-                    if self.conflict_notified_paths.insert(path.clone()) {
+                    if self
+                        .window_state_mut(window)
+                        .conflict_notified_paths
+                        .insert(path.clone())
+                    {
                         push_warning_notification(
                             window,
                             format!("File '{}' was deleted on disk.", path.display()),
@@ -2387,10 +2627,6 @@ impl RuntimeLoop {
 
     fn sync_auto_save_config(&mut self, window: &WorkbenchWindow) {
         let cfg_rev = window.config.revision();
-        if cfg_rev == self.last_auto_save_config_rev {
-            return;
-        }
-        self.last_auto_save_config_rev = cfg_rev;
         let mode_str = window
             .config
             .get::<String>("files.autoSave")
@@ -2402,7 +2638,13 @@ impl RuntimeLoop {
             .unwrap_or(1000)
             .max(10);
 
-        if self
+        let state = self.window_state_mut(window);
+        if cfg_rev == state.last_auto_save_config_rev {
+            return;
+        }
+        state.last_auto_save_config_rev = cfg_rev;
+
+        if state
             .last_auto_save_setting
             .as_ref()
             .is_some_and(|(m, d)| m == &mode_str && *d == delay_ms)
@@ -2417,14 +2659,15 @@ impl RuntimeLoop {
             _ => AutoSaveMode::Off,
         };
 
-        self.auto_save.set_config(AutoSaveConfig {
+        state.auto_save.set_config(AutoSaveConfig {
             mode,
             delay: Duration::from_millis(delay_ms),
         });
-        self.last_auto_save_setting = Some((mode_str, delay_ms));
+        state.last_auto_save_setting = Some((mode_str, delay_ms));
     }
 
     fn register_open_documents(&mut self, window: &WorkbenchWindow) {
+        let state = self.window_state_mut(window);
         for editor in window.view.editor_area.editors.values() {
             let Some(doc_lock) = &editor.document else {
                 continue;
@@ -2437,21 +2680,21 @@ impl RuntimeLoop {
                 continue;
             };
             let cleaned = strip_windows_verbatim_prefix(path);
-            if !self.tracked_doc_versions.contains_key(&cleaned) {
-                self.auto_save.register(Arc::clone(doc_lock));
-                self.tracked_doc_versions.insert(cleaned.clone(), version_id);
+            if !state.tracked_doc_versions.contains_key(&cleaned) {
+                state.auto_save.register(Arc::clone(doc_lock));
+                state.tracked_doc_versions.insert(cleaned.clone(), version_id);
                 if is_dirty {
-                    self.auto_save.on_document_content_changed(&cleaned);
+                    state.auto_save.on_document_content_changed(&cleaned);
                 }
-            } else if self.tracked_doc_versions.get(&cleaned).copied() != Some(version_id) {
-                self.tracked_doc_versions.insert(cleaned.clone(), version_id);
+            } else if state.tracked_doc_versions.get(&cleaned).copied() != Some(version_id) {
+                state.tracked_doc_versions.insert(cleaned.clone(), version_id);
                 if is_dirty {
-                    self.auto_save.on_document_content_changed(&cleaned);
+                    state.auto_save.on_document_content_changed(&cleaned);
                 } else {
-                    self.conflict_notified_paths.remove(&cleaned);
+                    state.conflict_notified_paths.remove(&cleaned);
                 }
             } else if !is_dirty {
-                self.conflict_notified_paths.remove(&cleaned);
+                state.conflict_notified_paths.remove(&cleaned);
             }
         }
     }
@@ -2470,8 +2713,9 @@ impl RuntimeLoop {
         if any_saved {
             window.view.editor_area.sync_dirty_states();
             window.sync_document_lifecycle();
+            let state = self.window_state_mut(window);
             for p in saved_paths {
-                self.conflict_notified_paths.remove(&p);
+                state.conflict_notified_paths.remove(&p);
                 if let Some(bridge) = &window.language_bridge {
                     let uri = window
                         .view
@@ -2499,24 +2743,37 @@ impl RuntimeLoop {
             .map(strip_windows_verbatim_prefix);
         let current_focus = window.view.focused_region;
 
-        let lost_editor_focus = self.last_focused_doc_path.as_ref().is_some_and(|prev| {
-            current_active_path.as_ref() != Some(prev)
-                || (self.last_focused_region == FocusedRegion::Editor
-                    && current_focus != FocusedRegion::Editor)
-        });
+        let lost_prev_path = {
+            let state = self.window_state_mut(window);
+            let lost = state.last_focused_doc_path.as_ref().is_some_and(|prev| {
+                current_active_path.as_ref() != Some(prev)
+                    || (state.last_focused_region == FocusedRegion::Editor
+                        && current_focus != FocusedRegion::Editor)
+            });
+            let prev = if lost {
+                state.last_focused_doc_path.clone()
+            } else {
+                None
+            };
+            state.last_focused_doc_path = current_active_path;
+            state.last_focused_region = current_focus;
+            prev
+        };
 
-        if lost_editor_focus {
-            if let Some(prev) = self.last_focused_doc_path.clone() {
-                if let Some(res) = self.auto_save.on_focus_lost(&prev, &window.file_system) {
-                    changed |= self.handle_auto_save_results(window, vec![res]);
-                }
+        if let Some(prev) = lost_prev_path {
+            if let Some(res) = self
+                .window_state_mut(window)
+                .auto_save
+                .on_focus_lost(&prev, &window.file_system)
+            {
+                changed |= self.handle_auto_save_results(window, vec![res]);
             }
         }
 
-        self.last_focused_doc_path = current_active_path;
-        self.last_focused_region = current_focus;
-
-        let tick_results = self.auto_save.tick(&window.file_system);
+        let tick_results = self
+            .window_state_mut(window)
+            .auto_save
+            .tick(&window.file_system);
         if !tick_results.is_empty() {
             changed |= self.handle_auto_save_results(window, tick_results);
         }
@@ -2526,14 +2783,22 @@ impl RuntimeLoop {
     fn process_ext_host(&mut self, window: &mut WorkbenchWindow) -> bool {
         let mut changed = false;
         let is_trusted = window.is_workspace_trusted();
-        let became_trusted = self.last_known_trusted == Some(false) && is_trusted;
-        self.last_known_trusted = Some(is_trusted);
+        let (became_trusted, deferred) = {
+            let state = self.window_state_mut(window);
+            let became = state.last_known_trusted == Some(false) && is_trusted;
+            state.last_known_trusted = Some(is_trusted);
+            let def = if became {
+                std::mem::take(&mut state.deferred_trust_events)
+            } else {
+                Vec::new()
+            };
+            (became, def)
+        };
         if became_trusted {
             changed = true;
             let loader = self.ext_loader.read();
             window.sync_extension_trust_state(&loader);
             drop(loader);
-            let deferred = std::mem::take(&mut self.deferred_trust_events);
             for ev in deferred {
                 self.trigger_activation_event(window, &ev);
             }
@@ -2809,10 +3074,11 @@ impl RuntimeLoop {
             (eligible, withheld)
         };
 
-        if any_withheld_by_trust
-            && !self.deferred_trust_events.iter().any(|e| e == event)
-        {
-            self.deferred_trust_events.push(event.to_string());
+        if any_withheld_by_trust {
+            let state = self.window_state_mut(window);
+            if !state.deferred_trust_events.iter().any(|e| e == event) {
+                state.deferred_trust_events.push(event.to_string());
+            }
         }
 
         if matching_ids.is_empty() {
@@ -2858,15 +3124,16 @@ impl RuntimeLoop {
     /// Gracefully shut down watcher and child processes synchronously.
     pub fn shutdown(&mut self, window: &mut WorkbenchWindow) {
         self.ext_host_shutting_down = true;
+        let _ = self.flush_pending_settings_writes(window);
         finalize_window_hot_exit(window, true);
         let _ = save_workbench_state(window);
         crate::crash_recovery::clear_panic_hook_target();
-        if let Some(mut watcher) = self.watcher.take() {
-            watcher.dispose();
+        for mut state in self.window_states.drain().map(|(_, s)| s) {
+            state.dispose();
         }
         if let Some(mut proc) = self.ext_host_process.take() {
             if let RuntimeHandle::Owned(ref rt) = self.runtime {
-                let _ = rt.block_on(proc.shutdown());
+                let _ = tokio::task::block_in_place(|| rt.block_on(proc.shutdown()));
             } else {
                 drop(proc);
             }
@@ -2877,9 +3144,10 @@ impl RuntimeLoop {
     /// Gracefully shut down watcher and child processes from an async context.
     pub async fn shutdown_async(&mut self, window: &mut WorkbenchWindow) {
         self.ext_host_shutting_down = true;
+        let _ = self.flush_pending_settings_writes(window);
         let _ = save_workbench_state(window);
-        if let Some(mut watcher) = self.watcher.take() {
-            watcher.dispose();
+        for mut state in self.window_states.drain().map(|(_, s)| s) {
+            state.dispose();
         }
         if let Some(mut proc) = self.ext_host_process.take() {
             let _ = proc.shutdown().await;
@@ -3772,9 +4040,10 @@ exports.activate = (context) => {
             !app.window.has_active_lsp_clients(),
             "plaintext window should not have active LSP clients"
         );
-        assert_eq!(app.runtime_loop.auto_save.next_deadline(), None);
+        let win_state = app.runtime_loop.window_state(&app.window).unwrap();
+        assert_eq!(win_state.auto_save.next_deadline(), None);
         assert_eq!(app.window.backup_service.next_flush_deadline(), None);
-        assert!(app.runtime_loop.fs_events.lock().is_empty());
+        assert!(win_state.fs_events.lock().is_empty());
         assert!(!app.runtime_loop.updater.is_checking());
         // Completely idle with clean buffer and auto-updates off -> None (ControlFlow::Wait)
         assert_eq!(
@@ -4074,5 +4343,192 @@ exports.activate = (context) => {
 
         app.runtime_loop.shutdown(&mut app.window);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_m1_1_tokio_runtime_guard_active_during_tick_and_debug_start() {
+        let tmp = TempDirGuard::new("rustcode_m1_1_tokio_guard");
+        let opts = CliOptions {
+            user_data_dir: Some(tmp.path.join("user-data")),
+            extensions_dir: Some(tmp.path.join("exts")),
+            disable_extensions: true,
+            ..CliOptions::default()
+        };
+        let mut app = bootstrap_app(&opts, false).unwrap();
+
+        // Enter the RuntimeLoop's Tokio handle just like the desktop UI thread does.
+        let handle = app.runtime_loop.tokio_handle().clone();
+        let _guard = handle.enter();
+        assert!(tokio::runtime::Handle::try_current().is_ok());
+
+        // `block_in_place` + `handle.block_on` works cleanly under `Handle::enter()`.
+        let h2 = handle.clone();
+        let val = tokio::task::block_in_place(|| h2.block_on(async { 42usize }));
+        assert_eq!(val, 42);
+
+        // F5 `pending_debug_start` MUST run even while `Handle::enter()` is active on the UI thread!
+        app.window.pending_debug_start = true;
+        let changed = app.runtime_loop.tick_reporting_change(&mut app.window);
+        assert!(changed);
+        assert!(
+            !app.window.pending_debug_start,
+            "pending_debug_start must be processed even when Tokio Handle::enter() is active"
+        );
+
+        app.runtime_loop.shutdown(&mut app.window);
+    }
+
+    #[test]
+    fn test_m1_2_use_os_backends_without_gui_flag_enables_trust_prompt_and_local_pty() {
+        let tmp = TempDirGuard::new("rustcode_m1_2_no_gui_flag");
+        let user_data = tmp.path.join("user-data");
+        let exts = tmp.path.join("exts");
+        let ws = tmp.path.join("untrusted_proj");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&exts).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        // Pre-create settings.json so host VS Code migration probe doesn't interfere
+        std::fs::write(user_data.join("settings.json"), "{}\n").unwrap();
+
+        // Normal launch `rustcode <workspace>` WITHOUT `--gui` flag!
+        let opts = CliOptions {
+            paths: vec![ws.clone()],
+            user_data_dir: Some(user_data),
+            extensions_dir: Some(exts),
+            disable_extensions: true,
+            gui: false,
+            ..CliOptions::default()
+        };
+        let mut app = bootstrap_app(&opts, true).unwrap();
+        assert!(
+            app.window.view.terminal_panel.manager.has_default_pty_spawner(),
+            "desktop bootstrap (use_os_backends=true) must install LocalPtySpawner"
+        );
+        assert!(
+            app.window.view.notifications.has_modal(),
+            "normal desktop launch without --gui must trigger Workspace Trust startup prompt"
+        );
+        app.runtime_loop.shutdown(&mut app.window);
+    }
+
+    #[test]
+    fn test_m1_2_runtime_loop_isolates_per_window_autosave_watcher_and_trust() {
+        let tmp = TempDirGuard::new("rustcode_m1_2_win_iso");
+        let ws_a = tmp.path.join("ws_a");
+        let ws_b = tmp.path.join("ws_b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let file_a = ws_a.join("a.rs");
+        let file_b = ws_b.join("b.rs");
+        std::fs::write(&file_a, "initial_a\n").unwrap();
+        std::fs::write(&file_b, "initial_b\n").unwrap();
+
+        let ctx = RustCodeContext::new();
+        ctx.config
+            .update("files.autoSave", json!("onWindowChange"), ConfigurationTarget::User)
+            .unwrap();
+
+        let trust_a = WorkspaceTrustService::in_memory();
+        trust_a.trust_folder(&ws_a.to_string_lossy()).unwrap();
+        let trust_b = trust_a.for_new_window();
+
+        let mut win_a = ctx.create_window().with_trust_service(trust_a);
+        win_a.open_workspace(&ws_a);
+        win_a.open_path(&file_a, false);
+        assert!(win_a.is_workspace_trusted());
+
+        let mut win_b = ctx.create_window().with_trust_service(trust_b);
+        win_b.open_workspace(&ws_b);
+        win_b.open_path(&file_b, false);
+        assert!(!win_b.is_workspace_trusted());
+
+        let mut rt_loop = RuntimeLoop::new(RuntimeLoopConfig {
+            disable_extensions: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        // Settle initial ticks for both windows
+        let _ = rt_loop.tick_reporting_change(&mut win_a);
+        let _ = rt_loop.tick_reporting_change(&mut win_b);
+        // Second idle tick on trusted win_a after untrusted win_b must NOT thrash trust state!
+        assert!(
+            !rt_loop.tick_reporting_change(&mut win_a),
+            "trusted window A must not thrash trust/redraw state after untrusted window B ticks"
+        );
+        assert!(
+            !rt_loop.tick_reporting_change(&mut win_b),
+            "untrusted window B must remain idle after trusted window A ticks"
+        );
+
+        // Edit both windows' files; blurring ONLY win_a must auto-save ONLY file_a, NOT file_b!
+        if let Some(ed) = win_a.view.editor_area.active_editor_mut() {
+            ed.insert_text("// edited_a\n");
+        }
+        if let Some(ed) = win_b.view.editor_area.active_editor_mut() {
+            ed.insert_text("// edited_b\n");
+        }
+        win_a.view.editor_area.sync_dirty_states();
+        win_b.view.editor_area.sync_dirty_states();
+
+        rt_loop.on_window_blur(&mut win_a);
+        assert!(
+            std::fs::read_to_string(&file_a)
+                .unwrap()
+                .contains("// edited_a"),
+            "blurring win_a must auto-save file_a"
+        );
+        assert!(
+            !std::fs::read_to_string(&file_b)
+                .unwrap()
+                .contains("// edited_b"),
+            "blurring win_a must NOT auto-save win_b's dirty file_b"
+        );
+
+        rt_loop.cleanup_window(&win_b);
+        rt_loop.shutdown(&mut win_a);
+    }
+
+    #[test]
+    fn test_m1_3_runtime_loop_flushes_settings_ui_pending_writes_to_disk() {
+        let tmp = TempDirGuard::new("rustcode_m1_3_settings_flush");
+        let user_data = tmp.path.join("user-data");
+        let exts = tmp.path.join("exts");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&exts).unwrap();
+
+        let opts = CliOptions {
+            user_data_dir: Some(user_data.clone()),
+            extensions_dir: Some(exts),
+            disable_extensions: true,
+            ..CliOptions::default()
+        };
+        let mut app = bootstrap_app(&opts, false).unwrap();
+        app.window.open_settings();
+
+        // Simulate a pending write in SettingsUiView
+        if let Some(sv) = app
+            .window
+            .view
+            .editor_area
+            .settings_views
+            .values_mut()
+            .next()
+        {
+            sv.state.update_value("editor.fontSize", json!(19));
+            assert!(sv.state.pending_writes.contains_key("editor.fontSize"));
+        } else {
+            panic!("expected open SettingsUiView");
+        }
+
+        assert!(app.runtime_loop.tick_reporting_change(&mut app.window));
+        assert_eq!(app.window.config.get::<u32>("editor.fontSize"), Some(19));
+
+        let saved_raw = std::fs::read_to_string(user_data.join("settings.json"))
+            .expect("settings.json should be written to disk");
+        let parsed: Value = serde_json::from_str(&saved_raw).unwrap();
+        assert_eq!(parsed["editor"]["fontSize"], json!(19));
+
+        app.runtime_loop.shutdown(&mut app.window);
     }
 }

@@ -1258,6 +1258,71 @@ pub trait PtySpawner: Send + Sync {
     }
 }
 
+/// Production local PTY spawner backed by [`PortablePtyBackend`].
+///
+/// Leaves [`PtySpawner::label`] as `None` so remote-terminal detection (`pty_spawner_label().is_some()`)
+/// remains reserved for remote spawners such as `RemotePtySpawner`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LocalPtySpawner;
+
+impl LocalPtySpawner {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+impl PtySpawner for LocalPtySpawner {
+    fn spawn_pty(
+        &self,
+        shell: Option<&str>,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Box<dyn PtyBackend>, String> {
+        let backend = PortablePtyBackend::spawn_shell(shell, Some(cwd), env, rows, cols)?;
+        Ok(Box::new(backend))
+    }
+}
+
+/// Deterministic in-memory PTY spawner backed by [`HeadlessPtyBackend`] for tests/headless CI.
+#[derive(Debug, Clone, Copy)]
+pub struct HeadlessPtySpawner {
+    echo: bool,
+}
+
+impl Default for HeadlessPtySpawner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HeadlessPtySpawner {
+    pub const fn new() -> Self {
+        Self { echo: false }
+    }
+
+    pub const fn with_echo(mut self, echo: bool) -> Self {
+        self.echo = echo;
+        self
+    }
+}
+
+impl PtySpawner for HeadlessPtySpawner {
+    fn spawn_pty(
+        &self,
+        _shell: Option<&str>,
+        _cwd: &Path,
+        _env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Box<dyn PtyBackend>, String> {
+        Ok(Box::new(
+            HeadlessPtyBackend::new(rows, cols).with_echo(self.echo),
+        ))
+    }
+}
+
 pub struct TerminalManager {
     terminals: Vec<TerminalInstance>,
     active_index: Option<usize>,
@@ -1265,6 +1330,7 @@ pub struct TerminalManager {
     tabs: Vec<TerminalTab>,
     active_tab_index: Option<usize>,
     next_tab_id: u32,
+    default_pty_spawner: Option<Arc<dyn PtySpawner>>,
     pty_spawner: Option<Arc<dyn PtySpawner>>,
 }
 
@@ -1283,23 +1349,49 @@ impl TerminalManager {
             tabs: Vec::new(),
             active_tab_index: None,
             next_tab_id: 1,
+            default_pty_spawner: None,
             pty_spawner: None,
         }
     }
 
-    /// Install (or clear) the spawner used for new PTY terminals.
+    /// Install (or clear) the default PTY spawner used when no override spawner (such as
+    /// `RemotePtySpawner`) is active. Desktop windows install [`LocalPtySpawner`] here so
+    /// disconnecting a remote session cleanly restores local OS PTYs.
+    pub fn set_default_pty_spawner(&mut self, spawner: Option<Arc<dyn PtySpawner>>) {
+        self.default_pty_spawner = spawner;
+    }
+
+    /// Returns `true` when a default PTY spawner (e.g. [`LocalPtySpawner`]) is installed.
+    pub fn has_default_pty_spawner(&self) -> bool {
+        self.default_pty_spawner.is_some()
+    }
+
+    /// Install (or clear) the override PTY spawner used for new PTY terminals (e.g. remote).
     pub fn set_pty_spawner(&mut self, spawner: Option<Arc<dyn PtySpawner>>) {
         self.pty_spawner = spawner;
     }
 
-    /// Label of the installed PTY spawner (e.g. the remote authority), if any.
-    pub fn pty_spawner_label(&self) -> Option<String> {
-        self.pty_spawner.as_ref().and_then(|s| s.label())
+    /// Returns the effective PTY spawner (`pty_spawner` override taking precedence over
+    /// `default_pty_spawner`).
+    pub fn active_pty_spawner(&self) -> Option<&Arc<dyn PtySpawner>> {
+        self.pty_spawner
+            .as_ref()
+            .or(self.default_pty_spawner.as_ref())
     }
 
-    /// Spawn a shell PTY for an existing terminal, honoring the installed spawner.
+    /// Returns `true` when either an override or default PTY spawner is installed.
+    pub fn has_pty_spawner(&self) -> bool {
+        self.active_pty_spawner().is_some()
+    }
+
+    /// Label of the active PTY spawner (e.g. the remote authority), if any.
+    pub fn pty_spawner_label(&self) -> Option<String> {
+        self.active_pty_spawner().and_then(|s| s.label())
+    }
+
+    /// Spawn a shell PTY for an existing terminal, honoring the active spawner.
     pub fn spawn_pty_for_terminal(&mut self, id: &str, rows: u16, cols: u16) -> Result<(), String> {
-        let spawner = self.pty_spawner.clone();
+        let spawner = self.active_pty_spawner().cloned();
         let inst = self
             .terminal_mut(id)
             .ok_or_else(|| format!("Terminal '{id}' missing"))?;
@@ -1316,6 +1408,27 @@ impl TerminalManager {
                 Ok(())
             }
         }
+    }
+
+    /// Upgrade an existing non-PTY terminal to a live PTY if a spawner is configured.
+    /// Returns `Ok(true)` if a PTY was spawned, `Ok(false)` if already attached or no spawner.
+    pub fn ensure_pty_for_terminal(
+        &mut self,
+        id: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<bool, String> {
+        if !self.has_pty_spawner() {
+            return Ok(false);
+        }
+        let Some(inst) = self.terminal(id) else {
+            return Err(format!("Terminal '{id}' missing"));
+        };
+        if inst.has_pty() || inst.exited {
+            return Ok(false);
+        }
+        self.spawn_pty_for_terminal(id, rows, cols)?;
+        Ok(true)
     }
 
     pub fn create_terminal(
@@ -1356,9 +1469,20 @@ impl TerminalManager {
         rows: u16,
         cols: u16,
     ) -> Result<&TerminalInstance, String> {
+        self.create_pty_terminal_with_env(title, shell, cwd, BTreeMap::new(), rows, cols)
+    }
+
+    pub fn create_pty_terminal_with_env(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        cwd: Option<PathBuf>,
+        env: BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<&TerminalInstance, String> {
         let resolved_cwd = cwd.unwrap_or_else(|| PathBuf::from("."));
-        let env = BTreeMap::new();
-        let backend: Box<dyn PtyBackend> = match &self.pty_spawner {
+        let backend: Box<dyn PtyBackend> = match self.active_pty_spawner() {
             Some(spawner) => spawner.spawn_pty(shell, &resolved_cwd, &env, rows, cols)?,
             None => Box::new(PortablePtyBackend::spawn_shell(
                 shell,
@@ -1379,6 +1503,7 @@ impl TerminalManager {
         let shell_str = shell.unwrap_or(&default_sh);
 
         let mut inst = TerminalInstance::new(&id, title, shell_str, resolved_cwd);
+        inst.env_vars = env;
         let _ = inst.resize(rows, cols);
         inst.attach_pty(backend);
 
@@ -1395,6 +1520,51 @@ impl TerminalManager {
         self.active_tab_index = Some(self.tabs.len() - 1);
 
         Ok(self.terminals.last().unwrap())
+    }
+
+    /// Create a terminal using the active PTY spawner when configured; falls back cleanly to a
+    /// non-PTY terminal (preserving error diagnostics) if no spawner is installed or spawning fails.
+    pub fn create_configured_terminal(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        cwd: Option<PathBuf>,
+        rows: u16,
+        cols: u16,
+    ) -> &TerminalInstance {
+        if self.has_pty_spawner() {
+            match self.create_pty_terminal(title, shell, cwd.clone(), rows, cols) {
+                Ok(_) => return self.terminals.last().unwrap(),
+                Err(err) => {
+                    let id = self.create_terminal(title, shell, cwd).id.clone();
+                    if let Some(term) = self.terminal_mut(&id) {
+                        term.write_output(&format!("[PTY unavailable: {err}]"));
+                    }
+                    return self.terminals.last().unwrap();
+                }
+            }
+        }
+        self.create_terminal(title, shell, cwd)
+    }
+
+    /// Split the active terminal, spawning a real PTY for the new pane when a PTY spawner is configured.
+    pub fn split_configured_terminal(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        cwd: Option<PathBuf>,
+        rows: u16,
+        cols: u16,
+    ) -> &TerminalInstance {
+        let id = self.split_active_terminal(title, shell, cwd).id.clone();
+        if self.has_pty_spawner() {
+            if let Err(err) = self.spawn_pty_for_terminal(&id, rows, cols) {
+                if let Some(term) = self.terminal_mut(&id) {
+                    term.write_output(&format!("[PTY unavailable: {err}]"));
+                }
+            }
+        }
+        self.terminals.last().unwrap()
     }
 
     pub fn poll_all_ptys(&mut self) -> Vec<String> {
@@ -2243,5 +2413,85 @@ mod tests {
         assert!(term.exited, "expected PTY shell to exit");
         assert_eq!(term.exit_code, Some(7));
         assert_eq!(term.last_exit_code, Some(7));
+    }
+
+    #[test]
+    fn test_local_headless_and_override_pty_spawner_factories() {
+        struct LabeledSpawner(&'static str);
+        impl PtySpawner for LabeledSpawner {
+            fn spawn_pty(
+                &self,
+                _shell: Option<&str>,
+                _cwd: &Path,
+                _env: &BTreeMap<String, String>,
+                rows: u16,
+                cols: u16,
+            ) -> Result<Box<dyn PtyBackend>, String> {
+                Ok(Box::new(HeadlessPtyBackend::new(rows, cols).with_echo(true)))
+            }
+
+            fn label(&self) -> Option<String> {
+                Some(self.0.to_string())
+            }
+        }
+
+        let mut mgr = TerminalManager::new();
+        assert!(!mgr.has_pty_spawner());
+        assert!(!mgr.has_default_pty_spawner());
+        assert_eq!(mgr.pty_spawner_label(), None);
+
+        // Without spawner, create_configured_terminal creates a non-PTY terminal
+        let plain_id = mgr
+            .create_configured_terminal(Some("plain"), None, None, 24, 80)
+            .id
+            .clone();
+        assert!(!mgr.terminal(&plain_id).unwrap().has_pty());
+
+        // Install default headless spawner (no label -> local-like semantics)
+        mgr.set_default_pty_spawner(Some(Arc::new(HeadlessPtySpawner::new().with_echo(true))));
+        assert!(mgr.has_pty_spawner());
+        assert!(mgr.has_default_pty_spawner());
+        assert_eq!(mgr.pty_spawner_label(), None);
+
+        // Upgrading existing non-PTY terminal attaches PTY via default spawner
+        assert!(mgr.ensure_pty_for_terminal(&plain_id, 20, 70).unwrap());
+        assert!(mgr.terminal(&plain_id).unwrap().has_pty());
+        // Second ensure is a no-op
+        assert!(!mgr.ensure_pty_for_terminal(&plain_id, 20, 70).unwrap());
+
+        // Creating and splitting configured terminals attach PTYs automatically
+        let t2_id = mgr
+            .create_configured_terminal(Some("pty"), None, None, 24, 80)
+            .id
+            .clone();
+        assert!(mgr.terminal(&t2_id).unwrap().has_pty());
+
+        let split_id = mgr
+            .split_configured_terminal(Some("split"), None, None, 24, 40)
+            .id
+            .clone();
+        assert!(mgr.terminal(&split_id).unwrap().has_pty());
+
+        // Override spawner (simulating RemotePtySpawner) takes precedence and restores default on clear
+        mgr.set_pty_spawner(Some(Arc::new(LabeledSpawner("SSH: build-box"))));
+        assert_eq!(mgr.pty_spawner_label().as_deref(), Some("SSH: build-box"));
+        mgr.set_pty_spawner(None);
+        assert!(mgr.has_pty_spawner());
+        assert_eq!(mgr.pty_spawner_label(), None);
+
+        // LocalPtySpawner creates a real OS PTY without setting a remote label
+        let local = LocalPtySpawner::new();
+        assert_eq!(local.label(), None);
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut real_mgr = TerminalManager::new();
+        real_mgr.set_default_pty_spawner(Some(Arc::new(local)));
+        let real_id = real_mgr
+            .create_configured_terminal(Some("local-os"), None, Some(cwd), 24, 80)
+            .id
+            .clone();
+        assert!(
+            real_mgr.terminal(&real_id).unwrap().has_pty(),
+            "LocalPtySpawner must attach a real OS PortablePtyBackend"
+        );
     }
 }

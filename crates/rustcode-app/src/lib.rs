@@ -54,6 +54,7 @@ pub struct RustCodeContext {
     pub localizer: Localizer,
     pub disposables: Arc<Mutex<DisposableStore>>,
     window_sinks: Arc<Mutex<Vec<Weak<WindowCommandSink>>>>,
+    active_window_sink: Arc<Mutex<Option<Weak<WindowCommandSink>>>>,
 }
 
 impl Default for RustCodeContext {
@@ -64,6 +65,7 @@ impl Default for RustCodeContext {
 
 fn dispatch_to_sinks(
     sinks: &Arc<Mutex<Vec<Weak<WindowCommandSink>>>>,
+    active_sink: &Arc<Mutex<Option<Weak<WindowCommandSink>>>>,
     cmd_id: &str,
     mut f: impl FnMut(&WindowCommandSink),
 ) {
@@ -72,15 +74,33 @@ fn dispatch_to_sinks(
         guard.retain(|w| w.strong_count() > 0);
         guard.iter().filter_map(Weak::upgrade).collect()
     };
-    for sink in active {
-        let suppressed = sink
-            .suppress_command
+    // When a window executes a command directly through `execute_command_from_dispatch`,
+    // its sink has `suppress_command == Some(cmd_id)` and that window immediately applies
+    // `handle_builtin_command_effects` itself. Never broadcast the command to other windows.
+    let invoked_by_window = active.iter().any(|sink| {
+        sink.suppress_command
             .lock()
             .as_deref()
-            .is_some_and(|s| s == cmd_id);
-        if !suppressed {
-            f(&sink);
+            .is_some_and(|s| s == cmd_id)
+    });
+    if invoked_by_window {
+        return;
+    }
+
+    // Direct/programmatic/extension `commands.execute`: target ONLY the currently active
+    // window sink (falling back to the most recently created live window).
+    let target = {
+        let mut guard = active_sink.lock();
+        match guard.as_ref().and_then(Weak::upgrade) {
+            Some(sink) => Some(sink),
+            None => {
+                *guard = None;
+                active.last().cloned()
+            }
         }
+    };
+    if let Some(sink) = target {
+        f(&sink);
     }
 }
 
@@ -131,6 +151,7 @@ impl RustCodeContext {
         let localizer = Localizer::default();
         let disposables = Arc::new(Mutex::new(DisposableStore::new()));
         let window_sinks = Arc::new(Mutex::new(Vec::new()));
+        let active_window_sink = Arc::new(Mutex::new(None));
 
         let ctx = Self {
             config,
@@ -155,9 +176,21 @@ impl RustCodeContext {
             localizer,
             disposables,
             window_sinks,
+            active_window_sink,
         };
         ctx.register_builtin_commands();
         ctx
+    }
+
+    /// Record which window should receive direct/programmatic `CommandRegistry::execute`
+    /// invocations (e.g. from extensions or IPC) without leaking to unfocused windows.
+    pub fn set_active_window_sink(&self, sink: &Arc<WindowCommandSink>) {
+        *self.active_window_sink.lock() = Some(Arc::downgrade(sink));
+    }
+
+    /// Mark `window` as the active window target for `CommandRegistry::execute`.
+    pub fn set_active_window(&self, window: &WorkbenchWindow) {
+        self.set_active_window_sink(&window.command_sink);
     }
 
     fn register_queue_command(
@@ -167,8 +200,9 @@ impl RustCodeContext {
         payload: serde_json::Value,
     ) {
         let sinks = Arc::clone(&self.window_sinks);
+        let active_sink = Arc::clone(&self.active_window_sink);
         store.add_boxed(self.commands.register(cmd_id, move |_| {
-            dispatch_to_sinks(&sinks, cmd_id, |s| {
+            dispatch_to_sinks(&sinks, &active_sink, cmd_id, |s| {
                 s.pending_commands.lock().push(cmd_id.to_string());
             });
             Ok(payload.clone())
@@ -184,13 +218,14 @@ impl RustCodeContext {
         payload: serde_json::Value,
     ) {
         let sinks = Arc::clone(&self.window_sinks);
+        let active_sink = Arc::clone(&self.active_window_sink);
         let layout_handle = app_layout.clone();
         store.add_boxed(self.commands.register(cmd_id, move |_| {
             layout_handle.update(|l| {
                 l.active_sidebar_view = view_id.to_string();
                 l.sidebar_visible = true;
             });
-            dispatch_to_sinks(&sinks, cmd_id, |s| {
+            dispatch_to_sinks(&sinks, &active_sink, cmd_id, |s| {
                 s.layout.update(|l| {
                     l.active_sidebar_view = view_id.to_string();
                     l.sidebar_visible = true;
@@ -205,12 +240,16 @@ impl RustCodeContext {
         let mut store = self.disposables.lock();
         let app_layout = self.layout.handle();
 
-        {
+        for cmd_id in [
+            "workbench.action.toggleSidebar",
+            "workbench.action.toggleSidebarVisibility",
+        ] {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
-            store.add_boxed(self.commands.register("workbench.action.toggleSidebar", move |_| {
+            store.add_boxed(self.commands.register(cmd_id, move |_| {
                 layout_handle.update(|l| l.toggle_sidebar());
-                dispatch_to_sinks(&sinks, "workbench.action.toggleSidebar", |s| {
+                dispatch_to_sinks(&sinks, &active_sink, cmd_id, |s| {
                     s.layout.update(|l| l.toggle_sidebar());
                 });
                 Ok(json!({ "toggled": true }))
@@ -219,10 +258,27 @@ impl RustCodeContext {
 
         {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
+            let layout_handle = app_layout.clone();
+            store.add_boxed(self.commands.register("workbench.action.focusSideBar", move |_| {
+                layout_handle.update(|l| l.sidebar_visible = true);
+                dispatch_to_sinks(&sinks, &active_sink, "workbench.action.focusSideBar", |s| {
+                    s.layout.update(|l| l.sidebar_visible = true);
+                    s.pending_commands
+                        .lock()
+                        .push("workbench.action.focusSideBar".to_string());
+                });
+                Ok(json!({ "focused": "sidebar" }))
+            }));
+        }
+
+        {
+            let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
             store.add_boxed(self.commands.register("workbench.action.togglePanel", move |_| {
                 layout_handle.update(|l| l.toggle_panel());
-                dispatch_to_sinks(&sinks, "workbench.action.togglePanel", |s| {
+                dispatch_to_sinks(&sinks, &active_sink, "workbench.action.togglePanel", |s| {
                     s.layout.update(|l| l.toggle_panel());
                 });
                 Ok(json!({ "panel_toggled": true }))
@@ -231,13 +287,14 @@ impl RustCodeContext {
 
         {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
             store.add_boxed(self.commands.register("workbench.action.problems.focus", move |_| {
                 layout_handle.update(|l| {
                     l.panel_visible = true;
                     l.set_panel_tab("problems");
                 });
-                dispatch_to_sinks(&sinks, "workbench.action.problems.focus", |s| {
+                dispatch_to_sinks(&sinks, &active_sink, "workbench.action.problems.focus", |s| {
                     s.layout.update(|l| {
                         l.panel_visible = true;
                         l.set_panel_tab("problems");
@@ -252,6 +309,7 @@ impl RustCodeContext {
 
         {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
             store.add_boxed(
                 self.commands
@@ -265,6 +323,7 @@ impl RustCodeContext {
                         });
                         dispatch_to_sinks(
                             &sinks,
+                            &active_sink,
                             "workbench.action.terminal.toggleTerminal",
                             |s| {
                                 let opened = s.layout.update(|l| {
@@ -305,17 +364,23 @@ impl RustCodeContext {
         );
         {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
             store.add_boxed(
                 self.commands
                     .register("workbench.action.terminal.focus", move |_| {
                         layout_handle.update(|l| l.set_panel_tab("terminal"));
-                        dispatch_to_sinks(&sinks, "workbench.action.terminal.focus", |s| {
-                            s.layout.update(|l| l.set_panel_tab("terminal"));
-                            s.pending_commands
-                                .lock()
-                                .push("workbench.action.terminal.focus".to_string());
-                        });
+                        dispatch_to_sinks(
+                            &sinks,
+                            &active_sink,
+                            "workbench.action.terminal.focus",
+                            |s| {
+                                s.layout.update(|l| l.set_panel_tab("terminal"));
+                                s.pending_commands
+                                    .lock()
+                                    .push("workbench.action.terminal.focus".to_string());
+                            },
+                        );
                         Ok(json!({ "focused": "terminal" }))
                     }),
             );
@@ -323,6 +388,7 @@ impl RustCodeContext {
 
         {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
             store.add_boxed(
                 self.commands
@@ -334,15 +400,20 @@ impl RustCodeContext {
                                 l.set_panel_tab("output");
                             }
                         });
-                        dispatch_to_sinks(&sinks, "workbench.action.output.toggleOutput", |s| {
-                            s.layout.update(|l| {
-                                if l.panel_visible && l.active_panel_tab == "output" {
-                                    l.panel_visible = false;
-                                } else {
-                                    l.set_panel_tab("output");
-                                }
-                            });
-                        });
+                        dispatch_to_sinks(
+                            &sinks,
+                            &active_sink,
+                            "workbench.action.output.toggleOutput",
+                            |s| {
+                                s.layout.update(|l| {
+                                    if l.panel_visible && l.active_panel_tab == "output" {
+                                        l.panel_visible = false;
+                                    } else {
+                                        l.set_panel_tab("output");
+                                    }
+                                });
+                            },
+                        );
                         Ok(json!({ "output_toggled": true }))
                     }),
             );
@@ -356,8 +427,9 @@ impl RustCodeContext {
 
         {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             store.add_boxed(self.commands.register("workbench.action.openSettings", move |_| {
-                dispatch_to_sinks(&sinks, "workbench.action.openSettings", |s| {
+                dispatch_to_sinks(&sinks, &active_sink, "workbench.action.openSettings", |s| {
                     s.pending_settings_open.store(true, Ordering::SeqCst);
                     s.pending_commands
                         .lock()
@@ -499,6 +571,13 @@ impl RustCodeContext {
             "workbench.action.findInFiles",
             "search",
             json!({ "view": "search" }),
+        );
+        self.register_sidebar_view_command(
+            &mut store,
+            &app_layout,
+            "workbench.action.replaceInFiles",
+            "search",
+            json!({ "view": "search", "replace": true }),
         );
         self.register_sidebar_view_command(
             &mut store,
@@ -713,6 +792,8 @@ impl RustCodeContext {
             "editor.action.outdentLines",
             "editor.action.marker.next",
             "editor.action.marker.prev",
+            "editor.action.marker.nextInFiles",
+            "editor.action.marker.prevInFiles",
             "workbench.action.navigateBack",
             "workbench.action.navigateForward",
             "workbench.action.reopenClosedEditor",
@@ -727,6 +808,50 @@ impl RustCodeContext {
             "workbench.action.selectIconTheme",
             "workbench.action.debug.start",
             "workbench.action.debug.stop",
+            // M1.3: previously unregistered handled commands (18 remaining; replaceInFiles above)
+            "editor.action.commentLine",
+            "editor.action.revealDefinition",
+            "explorer.delete",
+            "explorer.newFile",
+            "explorer.newFolder",
+            "explorer.rename",
+            "explorer.view.toggleFolders",
+            "explorer.view.toggleOpenEditors",
+            "explorer.view.toggleTimeline",
+            "workbench.action.closeUnmodifiedEditors",
+            "workbench.action.configureEditors",
+            "workbench.action.files.openFile",
+            "workbench.action.files.openFolder",
+            "workbench.action.openFile",
+            "workbench.action.openFolder",
+            "workbench.action.quickOpenWithModes",
+            "workbench.action.saveAs",
+            "workbench.action.toggleEnablePreview",
+            // M1.3: newly handled Title Bar / native menu / canonical VS Code commands
+            "editor.action.undo",
+            "editor.action.redo",
+            "editor.action.copyLinesDownAction",
+            "editor.action.copyLinesUpAction",
+            "editor.action.moveLinesUpAction",
+            "editor.action.moveLinesDownAction",
+            "editor.action.goToReferences",
+            "editor.action.addCommentLine",
+            "editor.action.removeCommentLine",
+            "editor.action.peekDefinition",
+            "workbench.action.debug.continue",
+            "debug.continue",
+            "workbench.action.debug.stepOver",
+            "debug.stepOver",
+            "workbench.action.debug.stepInto",
+            "debug.stepInto",
+            "workbench.action.debug.stepOut",
+            "debug.stepOut",
+            "workbench.action.debug.pause",
+            "debug.pause",
+            "workbench.action.debug.restart",
+            "debug.restart",
+            "renameFile",
+            "deleteFile",
         ] {
             self.register_queue_command(&mut store, cmd_id, json!({ "command": cmd_id }));
         }
@@ -790,10 +915,11 @@ impl RustCodeContext {
                                  mutator: fn(&mut rustcode_workbench::layout::WorkbenchLayout),
                                  payload: serde_json::Value| {
             let sinks = Arc::clone(&self.window_sinks);
+            let active_sink = Arc::clone(&self.active_window_sink);
             let layout_handle = app_layout.clone();
             store.add_boxed(self.commands.register(cmd_id, move |_| {
                 layout_handle.update(mutator);
-                dispatch_to_sinks(&sinks, cmd_id, |s| {
+                dispatch_to_sinks(&sinks, &active_sink, cmd_id, |s| {
                     s.layout.update(mutator);
                 });
                 Ok(payload.clone())
@@ -946,7 +1072,9 @@ impl RustCodeContext {
         }
 
         window.sync_extension_trust_state(&self.ext_loader);
-        self.window_sinks.lock().push(Arc::downgrade(&window.command_sink));
+        let weak_sink = Arc::downgrade(&window.command_sink);
+        self.window_sinks.lock().push(weak_sink.clone());
+        *self.active_window_sink.lock() = Some(weak_sink);
         window
     }
 
@@ -1106,5 +1234,134 @@ mod tests {
         assert!(window.render(&mut surface).contains_text("Demo Outline"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_m1_2_multi_window_command_dispatch_is_isolated_to_active_or_invoking_window() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent, Rect};
+
+        let app = RustCodeContext::new();
+        let mut win_a = app.create_window();
+        let win_b = app.create_window();
+        // Most recently created window (win_b) starts active; switch focus to win_a.
+        app.set_active_window(&win_a);
+
+        assert!(win_a.view.layout.sidebar_visible);
+        assert!(win_b.view.layout.sidebar_visible);
+        assert!(!win_a.view.layout.panel_visible);
+        assert!(!win_b.view.layout.panel_visible);
+
+        // 1. Direct `commands.execute` mutates ONLY the active window (win_a), NEVER win_b.
+        app.commands
+            .execute("workbench.action.togglePanel", None)
+            .unwrap();
+        assert!(win_a.view.layout.panel_visible);
+        assert!(
+            !win_b.view.layout.panel_visible,
+            "unfocused window B must not receive commands executed for active window A"
+        );
+
+        // 2. Switching active window to win_b routes direct execution ONLY to win_b.
+        app.set_active_window(&win_b);
+        app.commands
+            .execute("workbench.action.toggleSidebarVisibility", None)
+            .unwrap();
+        assert!(win_a.view.layout.sidebar_visible);
+        assert!(!win_b.view.layout.sidebar_visible);
+
+        // 3. Keybinding dispatch in win_a (`Ctrl+B` -> suppress_command on win_a) must NOT leak
+        //    to win_b (even though win_b is marked active in RustCodeContext).
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let ctrl_b = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('b'),
+            Modifiers {
+                ctrl: true,
+                shift: false,
+                alt: false,
+                meta: false,
+            },
+        ));
+        let b_sidebar_before = win_b.view.layout.sidebar_visible;
+        win_a.dispatch_event(&ctrl_b, bounds);
+        assert!(!win_a.view.layout.sidebar_visible);
+        assert_eq!(
+            win_b.view.layout.sidebar_visible, b_sidebar_before,
+            "keybinding command invoked in win_a must not leak to win_b"
+        );
+        assert!(
+            win_b.command_sink.pending_commands.lock().is_empty(),
+            "win_b must not receive queued commands from win_a"
+        );
+
+        // 4. Dropping the active window falls back cleanly to the remaining live window (win_a).
+        drop(win_b);
+        let a_panel_before = win_a.view.layout.panel_visible;
+        app.commands
+            .execute("workbench.action.togglePanel", None)
+            .unwrap();
+        assert_ne!(win_a.view.layout.panel_visible, a_panel_before);
+    }
+
+    #[test]
+    fn test_m1_3_all_previously_unregistered_and_canonical_commands_registered() {
+        let app = RustCodeContext::new();
+        let required_commands = [
+            // 19 previously unregistered handled commands
+            "editor.action.commentLine",
+            "editor.action.revealDefinition",
+            "explorer.delete",
+            "explorer.newFile",
+            "explorer.newFolder",
+            "explorer.rename",
+            "explorer.view.toggleFolders",
+            "explorer.view.toggleOpenEditors",
+            "explorer.view.toggleTimeline",
+            "workbench.action.closeUnmodifiedEditors",
+            "workbench.action.configureEditors",
+            "workbench.action.files.openFile",
+            "workbench.action.files.openFolder",
+            "workbench.action.openFile",
+            "workbench.action.openFolder",
+            "workbench.action.quickOpenWithModes",
+            "workbench.action.replaceInFiles",
+            "workbench.action.saveAs",
+            "workbench.action.toggleEnablePreview",
+            // Newly handled dead / canonical VS Code commands
+            "editor.action.undo",
+            "editor.action.redo",
+            "editor.action.copyLinesDownAction",
+            "editor.action.copyLinesUpAction",
+            "editor.action.moveLinesUpAction",
+            "editor.action.moveLinesDownAction",
+            "editor.action.goToReferences",
+            "editor.action.addCommentLine",
+            "editor.action.removeCommentLine",
+            "editor.action.peekDefinition",
+            "workbench.action.debug.continue",
+            "debug.continue",
+            "workbench.action.debug.stepOver",
+            "debug.stepOver",
+            "workbench.action.debug.stepInto",
+            "debug.stepInto",
+            "workbench.action.debug.stepOut",
+            "debug.stepOut",
+            "workbench.action.debug.pause",
+            "debug.pause",
+            "workbench.action.debug.restart",
+            "debug.restart",
+            "workbench.action.toggleSidebarVisibility",
+            "workbench.action.focusSideBar",
+            "renameFile",
+            "deleteFile",
+            "editor.action.marker.nextInFiles",
+            "editor.action.marker.prevInFiles",
+        ];
+        for cmd in required_commands {
+            assert!(
+                app.commands.has_command(cmd),
+                "expected command '{cmd}' to be registered in CommandRegistry"
+            );
+        }
     }
 }

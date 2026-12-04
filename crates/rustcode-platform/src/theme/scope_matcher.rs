@@ -304,9 +304,40 @@ impl TextMateThemeMatcher {
     /// Match a scope stack ordered outermost-to-innermost, e.g.
     /// `&["source.rust", "meta.function.rust", "entity.name.function.rust"]`.
     pub fn match_scope_stack<S: AsRef<str>>(&self, scope_stack: &[S]) -> ResolvedTokenStyle {
-        let mut font_style = self.default_font_style;
-        let mut foreground = self.default_foreground;
-        let mut background = self.default_background;
+        self.resolve_scope_stack(scope_stack, true)
+    }
+
+    /// Match a scope stack without seeding from theme/editor defaults or scope-less default rules.
+    ///
+    /// Used by VS Code's semantic-to-TextMate fallback probing (`scopesToProbe`) so unmatched
+    /// probes return `None` instead of short-circuiting on editor defaults.
+    pub fn match_scope_stack_without_defaults<S: AsRef<str>>(
+        &self,
+        scope_stack: &[S],
+    ) -> ResolvedTokenStyle {
+        self.resolve_scope_stack(scope_stack, false)
+    }
+
+    fn resolve_scope_stack<S: AsRef<str>>(
+        &self,
+        scope_stack: &[S],
+        use_defaults: bool,
+    ) -> ResolvedTokenStyle {
+        let mut font_style = if use_defaults {
+            self.default_font_style
+        } else {
+            FONT_STYLE_NOT_SET
+        };
+        let mut foreground = if use_defaults {
+            self.default_foreground
+        } else {
+            0
+        };
+        let mut background = if use_defaults {
+            self.default_background
+        } else {
+            0
+        };
 
         for i in 0..scope_stack.len() {
             if let Some((fs, fg, bg)) = self.match_single_level(scope_stack, i) {
@@ -761,7 +792,7 @@ impl SemanticTokenMatcher {
                     continue;
                 }
                 for &probe_scopes in probes {
-                    let res = tm_matcher.match_scope_stack(probe_scopes);
+                    let res = tm_matcher.match_scope_stack_without_defaults(probe_scopes);
                     if res.foreground.is_some() || res.font_style.is_some() {
                         let probed = ResolvedSemanticStyle {
                             foreground: res.foreground,
@@ -2445,5 +2476,54 @@ mod tests {
         assert_eq!(norm.italic, Some(true));
         assert_eq!(norm.underline, Some(true));
         assert_eq!(norm.strikethrough, Some(true));
+    }
+
+    #[test]
+    fn test_semantic_fallback_ignores_editor_and_scopeless_defaults() {
+        let no_mods: &[&str] = &[];
+        let sem = SemanticTokenMatcher::new(&[]);
+
+        // Case 1: TextMateThemeMatcher constructed with editor defaults via `with_defaults(...)`
+        let tm_with_editor_defaults = TextMateThemeMatcher::with_defaults(
+            &[tm_rule(&["support.type"], Some("#4EC9B0"), None, None)],
+            Some("#D4D4D4"),
+            Some("#1E1E1E"),
+        );
+        // `type` probes `["entity.name.type"]` first (no rule), MUST fall through to `["support.type"]`
+        let ty = sem.match_token_with_textmate_fallback(
+            "type",
+            no_mods,
+            "typescript",
+            &tm_with_editor_defaults,
+        );
+        assert_eq!(ty.foreground.as_deref(), Some("#4EC9B0"));
+
+        // `macro` probes `["entity.name.function.preprocessor"]` (no rule), MUST stay `None`
+        // so `apply_over` does NOT clobber base TextMate highlighting with editor default color
+        let mac = sem.match_token_with_textmate_fallback(
+            "macro",
+            no_mods,
+            "rust",
+            &tm_with_editor_defaults,
+        );
+        assert_eq!(mac, ResolvedSemanticStyle::default());
+
+        // Case 2: Theme containing an explicit scope-less default rule (e.g. Monokai/Solarized)
+        let tm_with_scopeless = TextMateThemeMatcher::new(&[
+            tm_rule(&[], Some("#F8F8F2"), Some("#272822"), Some("italic")),
+            tm_rule(&["support.type"], Some("#66D9EF"), None, None),
+        ]);
+        let ty2 = sem.match_token_with_textmate_fallback(
+            "type",
+            no_mods,
+            "typescript",
+            &tm_with_scopeless,
+        );
+        assert_eq!(ty2.foreground.as_deref(), Some("#66D9EF"));
+        assert_eq!(ty2.italic, None);
+
+        let mac2 =
+            sem.match_token_with_textmate_fallback("macro", no_mods, "rust", &tm_with_scopeless);
+        assert_eq!(mac2, ResolvedSemanticStyle::default());
     }
 }

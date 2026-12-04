@@ -1,4 +1,4 @@
-# Builds the Windows desktop app, uploads it and checks that it opens.
+# Builds the Windows desktop app and the universal macOS DMG, and uploads them.
 # Tests run on demand in full-tests.yml.
 name: CI
 
@@ -63,3 +63,91 @@ jobs:
           name: windows-build-screenshot
           path: dist/smoke/
           if-no-files-found: warn
+
+  macos-build:
+    name: macOS universal desktop build
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-universal
+
+      - name: Ensure SVG rasterizer for app icon
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1 && ! command -v magick >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+
+      - name: Build release binaries (arm64 and x86_64)
+        run: |
+          cargo build --release -j 4 --target aarch64-apple-darwin --features rustcode-app/desktop --bin rustcode --bin rustcode-server
+          cargo build --release -j 4 --target x86_64-apple-darwin --features rustcode-app/desktop --bin rustcode --bin rustcode-server
+
+      - name: Package universal macOS DMG
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          RUSTCODE_RELEASE_DIR="target/aarch64-apple-darwin/release" RUSTCODE_PACKAGE_ARCH="arm64" \
+            bash scripts/package.sh
+          RUSTCODE_RELEASE_DIR="target/x86_64-apple-darwin/release" RUSTCODE_PACKAGE_ARCH="x86_64" \
+            bash scripts/package.sh
+          arm64_bundle="$(find dist -maxdepth 1 -type d -name 'rustcode-*-darwin-arm64' | head -n 1)"
+          x64_bundle="$(find dist -maxdepth 1 -type d -name 'rustcode-*-darwin-x86_64' | head -n 1)"
+          if [ -z "${arm64_bundle}" ] || [ -z "${x64_bundle}" ]; then
+            echo "Error: expected both arm64 and x86_64 bundles in dist/" >&2
+            exit 1
+          fi
+          bash scripts/package-installers.sh --formats dmg \
+            --bundle-dir "${arm64_bundle}" \
+            --lipo-with "${x64_bundle}"
+
+      - name: Verify universal DMG contents
+        run: |
+          dmg="$(find dist/installers -maxdepth 1 -type f -name 'RustCode-*-macos-universal.dmg' | head -n 1)"
+          if [ -z "${dmg}" ]; then
+            echo "Error: expected universal .dmg in dist/installers/" >&2
+            exit 1
+          fi
+          mount_dir="$(mktemp -d "${RUNNER_TEMP}/rustcode-dmg.XXXXXX")"
+          trap 'hdiutil detach "${mount_dir}" -force >/dev/null 2>&1 || true; rm -rf "${mount_dir}"' EXIT
+          hdiutil attach "${dmg}" -nobrowse -readonly -mountpoint "${mount_dir}"
+          app="${mount_dir}/RustCode.app"
+          test -d "${app}"
+          test -L "${mount_dir}/Applications"
+          test -f "${app}/Contents/Info.plist"
+          test -f "${app}/Contents/Resources/rustcode.icns"
+          test -f "${app}/Contents/Resources/ext-host-js/rpc-bridge.js"
+          test -x "${app}/Contents/Resources/bin/rustcode"
+          for bin in rustcode rustcode-server; do
+            archs="$(lipo -archs "${app}/Contents/MacOS/${bin}")"
+            echo "${bin} architectures: ${archs}"
+            [[ " ${archs} " == *" arm64 "* ]]
+            [[ " ${archs} " == *" x86_64 "* ]]
+          done
+          codesign --verify --deep --strict "${app}"
+
+      - name: Upload macOS DMG
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustcode-macos-universal
+          path: dist/installers/*.dmg
+          if-no-files-found: error

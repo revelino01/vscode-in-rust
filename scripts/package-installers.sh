@@ -57,7 +57,7 @@ if [ -z "${VERSION}" ]; then
     exit 1
 fi
 
-ARCH="$(uname -m)"
+ARCH="${RUSTCODE_PACKAGE_ARCH:-$(uname -m)}"
 case "$(uname -s)" in
     Linux) OS="linux" ;;
     Darwin) OS="darwin" ;;
@@ -277,7 +277,11 @@ build_app() {
         if [ ! -f "${BUNDLE_DIR}/bin/${bin}" ]; then
             continue
         fi
-        if [ -n "${LIPO_WITH}" ] && [ -f "${LIPO_WITH}/bin/${bin}" ]; then
+        if [ -n "${LIPO_WITH}" ]; then
+            if [ ! -f "${LIPO_WITH}/bin/${bin}" ]; then
+                echo "Error: --lipo-with bundle is missing bin/${bin}: ${LIPO_WITH}/bin/${bin}" >&2
+                exit 1
+            fi
             lipo -create "${BUNDLE_DIR}/bin/${bin}" "${LIPO_WITH}/bin/${bin}" -output "${APP_DIR}/Contents/MacOS/${bin}"
         else
             cp "${BUNDLE_DIR}/bin/${bin}" "${APP_DIR}/Contents/MacOS/${bin}"
@@ -309,10 +313,12 @@ build_app() {
     fi
     codesign --verify --deep --strict "${APP_DIR}"
 
-    local out="${OUT_DIR}/RustCode-${VERSION}-macos-${ARCH}.app.zip"
-    if [ -n "${LIPO_WITH}" ]; then out="${OUT_DIR}/RustCode-${VERSION}-macos-universal.app.zip"; fi
-    ditto -c -k --keepParent "${APP_DIR}" "${out}"
-    PRODUCED+=("${out}")
+    if want app; then
+        local out="${OUT_DIR}/RustCode-${VERSION}-macos-${ARCH}.app.zip"
+        if [ -n "${LIPO_WITH}" ]; then out="${OUT_DIR}/RustCode-${VERSION}-macos-universal.app.zip"; fi
+        ditto -c -k --keepParent "${APP_DIR}" "${out}"
+        PRODUCED+=("${out}")
+    fi
 }
 
 build_dmg() {

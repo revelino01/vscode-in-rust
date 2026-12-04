@@ -11,6 +11,7 @@ use rustcode_platform::render::{
 };
 use serde_json::Value;
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 // ── Value type ──────────────────────────────────────────────────────────────
 
@@ -609,8 +610,11 @@ pub struct SettingsUiState {
     /// Indices into `all_items` that pass the current filter.
     pub filtered_items: Vec<usize>,
     pub is_open: bool,
-    /// Pending user edits not yet written to disk (key → value).
+    /// Pending user edits not yet synced to `ConfigurationService` (key → value).
     pub pending_writes: HashMap<String, Value>,
+    /// Pending user edits and resets not yet flushed to `settings.json` on disk
+    /// (`Some(v)` = set/update key, `None` = remove/reset key).
+    pub pending_disk_writes: HashMap<String, Option<Value>>,
 }
 
 impl Default for SettingsUiState {
@@ -631,6 +635,7 @@ impl SettingsUiState {
             filtered_items: filtered,
             is_open: false,
             pending_writes: HashMap::new(),
+            pending_disk_writes: HashMap::new(),
         }
     }
 
@@ -711,19 +716,21 @@ impl SettingsUiState {
         self.filtered_items.iter().map(|&i| &self.all_items[i]).collect()
     }
 
-    /// Update the current value of a setting (does not write to disk).
+    /// Update the current value of a setting (queues both in-memory and disk writes).
     pub fn update_value(&mut self, key: &str, val: Value) {
         if let Some(item) = self.all_items.iter_mut().find(|i| i.key == key) {
             item.current_value = val.clone();
-            self.pending_writes.insert(key.to_owned(), val);
+            self.pending_writes.insert(key.to_owned(), val.clone());
+            self.pending_disk_writes.insert(key.to_owned(), Some(val));
         }
     }
 
-    /// Reset a setting back to its default value.
+    /// Reset a setting back to its default value (queues removal on disk).
     pub fn reset_to_default(&mut self, key: &str) {
         if let Some(item) = self.all_items.iter_mut().find(|i| i.key == key) {
             item.current_value = item.default_value.clone();
             self.pending_writes.remove(key);
+            self.pending_disk_writes.insert(key.to_owned(), None);
         }
     }
 }
@@ -734,6 +741,8 @@ impl SettingsUiState {
 pub struct SettingsUiView {
     pub state: SettingsUiState,
     pub config: Option<ConfigurationService>,
+    /// Optional `settings.json` path for immediate comment-preserving disk persistence.
+    pub settings_path: Option<PathBuf>,
     pub scroll_top: f32,
     pub focus: SettingsFocus,
     pub editing_buffer: String,
@@ -754,6 +763,7 @@ impl SettingsUiView {
         Self {
             state,
             config: None,
+            settings_path: None,
             scroll_top: 0.0,
             focus: SettingsFocus::None,
             editing_buffer: String::new(),
@@ -769,6 +779,15 @@ impl SettingsUiView {
         self
     }
 
+    pub fn with_settings_path(mut self, path: PathBuf) -> Self {
+        self.settings_path = Some(path);
+        self
+    }
+
+    pub fn set_settings_path(&mut self, path: Option<PathBuf>) {
+        self.settings_path = path;
+    }
+
     pub fn set_config(&mut self, config: ConfigurationService) {
         self.sync_from_config(&config);
         self.config = Some(config);
@@ -782,6 +801,40 @@ impl SettingsUiView {
                 .unwrap_or_else(|| item.default_value.clone());
         }
         self.state.pending_writes.clear();
+        self.state.pending_disk_writes.clear();
+    }
+
+    /// Returns `true` when there are pending UI changes waiting to be written to `settings.json`.
+    pub fn has_pending_writes(&self) -> bool {
+        !self.state.pending_writes.is_empty() || !self.state.pending_disk_writes.is_empty()
+    }
+
+    /// Drain all pending setting updates (`Some(val)`) and resets (`None`) in deterministic key order.
+    pub fn take_pending_disk_writes(&mut self) -> Vec<(String, Option<Value>)> {
+        let mut combined = std::mem::take(&mut self.state.pending_disk_writes);
+        for (k, v) in std::mem::take(&mut self.state.pending_writes) {
+            combined.insert(k, Some(v));
+        }
+        let mut out: Vec<(String, Option<Value>)> = combined.into_iter().collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Flush all pending UI setting changes to `path` (`settings.json`) using comment-preserving JSONC.
+    /// Returns the number of settings written/removed.
+    pub fn flush_pending_writes(&mut self, path: &Path) -> Result<usize, String> {
+        let updates = self.take_pending_disk_writes();
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let count = updates.len();
+        if let Some(cfg) = &self.config {
+            cfg.save_settings_batch_to_disk(path, &updates)?;
+        } else {
+            let tmp_cfg = ConfigurationService::new();
+            tmp_cfg.save_settings_batch_to_disk(path, &updates)?;
+        }
+        Ok(count)
     }
 
     fn update_and_sync_value(&mut self, key: &str, val: Value) {
@@ -795,6 +848,9 @@ impl SettingsUiView {
                     }
                 }
             }
+        }
+        if let Some(path) = self.settings_path.clone() {
+            let _ = self.flush_pending_writes(&path);
         }
     }
 
@@ -890,6 +946,9 @@ impl SettingsUiView {
                             .filter(|v| !v.is_null())
                             .unwrap_or_else(|| item.default_value.clone());
                     }
+                }
+                if let Some(path) = self.settings_path.clone() {
+                    let _ = self.flush_pending_writes(&path);
                 }
             }
         }
@@ -1810,7 +1869,7 @@ mod tests {
                 .iter()
                 .map(|i| i.key.as_str())
                 .collect::<Vec<_>>(),
-            vec!["editor.cursorStyle"]
+            vec!["editor.cursorStyle", "editor.cursorBlinking"]
         );
 
         view.handle_action(SettingsUiAction::SelectCategory("editor.minimap".into()));
@@ -2083,7 +2142,7 @@ mod tests {
             Value::from(18)
         );
 
-        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 2200.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 5000.0);
         let theme = WorkbenchThemeStyles::dark_default();
         let font = FontMetrics::default_monospace();
         let mut scene = Scene::new();
@@ -2479,10 +2538,11 @@ mod tests {
         let mut view = SettingsUiView::default();
         view.handle_action(SettingsUiAction::Open);
 
-        // Initial render populates last_content_height for all 28 items (2240.0)
+        // Initial render populates last_content_height for all items
+        let total_items = view.state.all_items.len() as f32;
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        assert_eq!(*view.last_content_height.read(), 28.0 * 80.0);
+        assert_eq!(*view.last_content_height.read(), total_items * 80.0);
 
         // Filter down to 1 item and scroll BEFORE calling render() again
         view.handle_action(SettingsUiAction::Search("minimap".into()));
@@ -2495,14 +2555,15 @@ mod tests {
         assert_eq!(res, EventResult::Consumed);
         assert_eq!(view.scroll_top, 0.0);
 
-        // Also verify SelectCategory("editor") clamps to 12 items (960 - 660 = 300) before render()
+        // Also verify SelectCategory("editor") clamps to editor item count before render()
         view.handle_action(SettingsUiAction::Search(String::new()));
         view.handle_action(SettingsUiAction::SelectCategory("editor".into()));
+        let editor_count = view.state.get_filtered().len() as f32;
         view.handle_event(
             &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(500.0, 300.0), 0.0, -10000.0)),
             bounds,
         );
-        assert_eq!(view.scroll_top, 12.0 * 80.0 - 660.0);
+        assert_eq!(view.scroll_top, editor_count * 80.0 - 660.0);
     }
 
     #[test]
@@ -2538,5 +2599,55 @@ mod tests {
         let mut after_scene = Scene::new();
         view.render(valid_bounds, &theme, &font, &mut after_scene);
         assert!(after_scene.contains_text("Font Size"));
+    }
+
+    #[test]
+    fn test_settings_ui_flushes_pending_writes_preserving_jsonc_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_settings_ui_flush_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            "{\n  // Keep my comment\n  \"editor.fontSize\": 14, // inline\n  \"editor.wordWrap\": \"off\"\n}\n",
+        )
+        .unwrap();
+
+        let config = ConfigurationService::new();
+        config.load_user_settings_from_disk(&path).unwrap();
+
+        let mut view = SettingsUiView::default().with_config(config.clone());
+        view.handle_action(SettingsUiAction::Open);
+        view.handle_action(SettingsUiAction::SetNumber("editor.fontSize".into(), 20.0));
+        view.handle_action(SettingsUiAction::ToggleBool(
+            "editor.minimap.enabled".into(),
+            false,
+        ));
+        assert!(view.has_pending_writes());
+
+        let flushed = view.flush_pending_writes(&path).unwrap();
+        assert_eq!(flushed, 2);
+        assert!(!view.has_pending_writes());
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("// Keep my comment"));
+        assert!(raw.contains("// inline"));
+        let reloaded = ConfigurationService::new();
+        reloaded.load_user_settings_from_disk(&path).unwrap();
+        assert_eq!(reloaded.get::<u32>("editor.fontSize"), Some(20));
+        assert_eq!(reloaded.get::<bool>("editor.minimap.enabled"), Some(false));
+
+        // Reset removes the key on disk while preserving comments
+        view.handle_action(SettingsUiAction::ResetToDefault("editor.fontSize".into()));
+        assert_eq!(view.flush_pending_writes(&path).unwrap(), 1);
+        let raw_after_reset = std::fs::read_to_string(&path).unwrap();
+        assert!(raw_after_reset.contains("// Keep my comment"));
+        let reloaded2 = ConfigurationService::new();
+        reloaded2.load_user_settings_from_disk(&path).unwrap();
+        assert_eq!(reloaded2.get::<u32>("editor.fontSize"), Some(14));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

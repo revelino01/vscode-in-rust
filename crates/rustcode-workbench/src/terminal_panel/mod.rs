@@ -7,9 +7,10 @@ use rustcode_platform::render::{
     GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, View,
     WorkbenchThemeStyles,
 };
-use rustcode_terminal::{TerminalGridSnapshot, TerminalManager};
+use rustcode_terminal::{PtySpawnConfig, PtySpawner, TerminalGridSnapshot, TerminalManager};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -73,6 +74,11 @@ pub struct TerminalPanelView {
     pub click_targets: RwLock<Vec<(Rect, TerminalClickTarget)>>,
     pub ime_composition: Option<ImeComposition>,
     pub ime_enabled: bool,
+    /// When `true` (or when a `PtySpawner` is installed), newly created and default terminals
+    /// automatically spawn a real PTY backend (`RemotePtySpawner` remotely, `PortablePtyBackend` locally).
+    /// Defaults to `false` so headless unit tests stay deterministic without spawning OS shells.
+    pub pty_mode: bool,
+    has_custom_spawner: bool,
     last_font: RwLock<FontMetrics>,
     last_ui_font: RwLock<FontMetrics>,
     last_body_height: RwLock<f32>,
@@ -105,6 +111,8 @@ impl TerminalPanelView {
             click_targets: RwLock::new(Vec::new()),
             ime_composition: None,
             ime_enabled: false,
+            pty_mode: false,
+            has_custom_spawner: false,
             last_font: RwLock::new(FontMetrics::default_monospace()),
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
@@ -172,15 +180,136 @@ impl TerminalPanelView {
         self
     }
 
+    pub fn with_pty_mode(mut self, enabled: bool) -> Self {
+        self.set_pty_mode(enabled);
+        self
+    }
+
+    /// Enable or disable automatic PTY spawning for newly created and default terminals.
+    /// When enabled while only the untouched initial startup placeholder terminal exists,
+    /// the placeholder is cleared so the first terminal open spawns a real PTY in the
+    /// workspace's `default_cwd` using the configured shell.
+    pub fn set_pty_mode(&mut self, enabled: bool) {
+        self.pty_mode = enabled;
+        if enabled {
+            self.clear_untouched_headless_placeholder();
+        }
+    }
+
+    /// Install (or clear) a `PtySpawner` factory (e.g. `RemotePtySpawner` or a mock factory
+    /// returning `HeadlessPtyBackend` in tests). Installing a spawner activates PTY creation.
+    pub fn set_pty_spawner(&mut self, spawner: Option<Arc<dyn PtySpawner>>) {
+        self.has_custom_spawner = spawner.is_some();
+        self.manager.set_pty_spawner(spawner);
+        if self.has_custom_spawner {
+            self.clear_untouched_headless_placeholder();
+        }
+    }
+
+    /// Returns `true` when terminal creation should attach a real/factory PTY backend rather
+    /// than leaving `pty: None`.
+    pub fn should_spawn_pty(&self) -> bool {
+        self.pty_mode || self.has_custom_spawner || self.manager.pty_spawner_label().is_some()
+    }
+
+    fn is_untouched_headless_placeholder(term: &rustcode_terminal::TerminalInstance) -> bool {
+        !term.has_pty()
+            && term.lines.is_empty()
+            && term.input_buffer.is_empty()
+            && !term.exited
+    }
+
+    fn clear_untouched_headless_placeholder(&mut self) {
+        if self.manager.terminals().len() != 1 {
+            return;
+        }
+        let placeholder_id = self
+            .manager
+            .terminals()
+            .first()
+            .filter(|t| Self::is_untouched_headless_placeholder(t))
+            .map(|t| t.id.clone());
+        if let Some(id) = placeholder_id {
+            self.manager.close_terminal(&id);
+            self.scroll_offsets.remove(&id);
+            self.auto_scroll.remove(&id);
+        }
+    }
+
+    fn current_grid_size(&self, pane_id: Option<&str>) -> (u16, u16) {
+        let font = self.last_font.read().clone();
+        if let Some(bounds) = *self.last_layout_bounds.read() {
+            let layout = self.compute_layout(bounds, &font);
+            let rect = pane_id
+                .and_then(|pid| {
+                    layout
+                        .pane_rects
+                        .iter()
+                        .find(|(id, _)| id == pid)
+                        .map(|(_, r)| *r)
+                })
+                .unwrap_or(layout.body_rect);
+            Self::compute_grid_size(rect, &font)
+        } else {
+            (
+                rustcode_terminal::DEFAULT_TERMINAL_ROWS,
+                rustcode_terminal::DEFAULT_TERMINAL_COLS,
+            )
+        }
+    }
+
     pub fn has_active_terminal(&self) -> bool {
         self.manager.active_terminal().is_some()
     }
 
     pub fn ensure_default_terminal(&mut self, cwd: Option<PathBuf>) -> String {
-        if let Some(active) = self.manager.active_terminal() {
-            return active.id.clone();
-        }
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
+        if let Some(active) = self.manager.active_terminal() {
+            let id = active.id.clone();
+            let needs_pty_upgrade =
+                self.should_spawn_pty() && Self::is_untouched_headless_placeholder(active);
+            if needs_pty_upgrade {
+                let (rows, cols) = self.current_grid_size(Some(&id));
+                if let Some(term) = self.manager.terminal_mut(&id) {
+                    if let Some(dir) = resolved_cwd {
+                        term.cwd = dir;
+                    }
+                    if let Some(shell) = &self.default_shell {
+                        term.shell = shell.clone();
+                    }
+                }
+                if let Err(err) = self.manager.spawn_pty_for_terminal(&id, rows, cols) {
+                    if let Some(term) = self.manager.terminal_mut(&id) {
+                        term.write_output(&format!("[Failed to start PTY: {err}]"));
+                    }
+                }
+            }
+            return id;
+        }
+        if self.should_spawn_pty() {
+            let shell = self.default_shell.clone();
+            let id = match self.spawn_pty_shell_inner(
+                Some("sh"),
+                shell.as_deref(),
+                resolved_cwd.clone(),
+                false,
+            ) {
+                Ok(id) => id,
+                Err(err) => {
+                    let id = self
+                        .manager
+                        .create_terminal(Some("sh"), shell.as_deref(), resolved_cwd)
+                        .id
+                        .clone();
+                    if let Some(term) = self.manager.terminal_mut(&id) {
+                        term.write_output(&format!("[Failed to start PTY: {err}]"));
+                    }
+                    id
+                }
+            };
+            self.auto_scroll.insert(id.clone(), true);
+            return id;
+        }
         let shell = self.default_shell.as_deref();
         let id = self
             .manager
@@ -192,8 +321,65 @@ impl TerminalPanelView {
     }
 
     pub fn create_terminal(&mut self, title: Option<&str>, shell: Option<&str>, cwd: Option<PathBuf>) -> String {
+        self.create_terminal_with_args(title, shell, &[], cwd)
+    }
+
+    pub fn create_terminal_with_args(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        shell_args: &[String],
+        cwd: Option<PathBuf>,
+    ) -> String {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
-        let resolved_shell = shell.or(self.default_shell.as_deref());
+        let resolved_shell_owned = shell.map(str::to_string).or_else(|| self.default_shell.clone());
+        let resolved_shell = resolved_shell_owned.as_deref();
+        if self.should_spawn_pty() {
+            let id = if !shell_args.is_empty()
+                && !self.has_custom_spawner
+                && self.manager.pty_spawner_label().is_none()
+            {
+                let (rows, cols) = self.current_grid_size(None);
+                let id = self
+                    .manager
+                    .create_terminal(title.or(Some("sh")), resolved_shell, resolved_cwd.clone())
+                    .id
+                    .clone();
+                let program = rustcode_terminal::resolve_shell_program(resolved_shell.unwrap_or(""));
+                let mut config = PtySpawnConfig::new(program)
+                    .with_args(shell_args.iter().cloned())
+                    .with_size(rows, cols);
+                if let Some(dir) = resolved_cwd {
+                    config = config.with_cwd(dir);
+                }
+                if let Some(term) = self.manager.terminal_mut(&id) {
+                    if let Err(err) = term.spawn_pty_command(config) {
+                        term.write_output(&format!("[Failed to start PTY: {err}]"));
+                    }
+                }
+                id
+            } else {
+                match self.spawn_pty_shell_inner(title, resolved_shell, resolved_cwd.clone(), false)
+                {
+                    Ok(id) => id,
+                    Err(err) => {
+                        let id = self
+                            .manager
+                            .create_terminal(title.or(Some("sh")), resolved_shell, resolved_cwd)
+                            .id
+                            .clone();
+                        if let Some(term) = self.manager.terminal_mut(&id) {
+                            term.write_output(&format!("[Failed to start PTY: {err}]"));
+                        }
+                        id
+                    }
+                }
+            };
+            self.auto_scroll.insert(id.clone(), true);
+            self.is_focused = true;
+            self.last_action = Some(TerminalAction::NewTerminal { id: id.clone() });
+            return id;
+        }
         let id = self
             .manager
             .create_terminal(title.or(Some("sh")), resolved_shell, resolved_cwd)
@@ -206,6 +392,27 @@ impl TerminalPanelView {
     }
 
     pub fn split_active_terminal(&mut self) -> String {
+        if self.should_spawn_pty() {
+            return match self.split_pty_terminal() {
+                Ok(id) => id,
+                Err(err) => {
+                    let resolved_cwd = self.default_cwd.clone();
+                    let resolved_shell = self.default_shell.as_deref();
+                    let id = self
+                        .manager
+                        .split_active_terminal(Some("sh"), resolved_shell, resolved_cwd)
+                        .id
+                        .clone();
+                    if let Some(term) = self.manager.terminal_mut(&id) {
+                        term.write_output(&format!("[Failed to start PTY: {err}]"));
+                    }
+                    self.auto_scroll.insert(id.clone(), true);
+                    self.is_focused = true;
+                    self.last_action = Some(TerminalAction::SplitTerminal { id: id.clone() });
+                    id
+                }
+            };
+        }
         let resolved_cwd = self.default_cwd.clone();
         let resolved_shell = self.default_shell.as_deref();
         let id = self
@@ -253,18 +460,19 @@ impl TerminalPanelView {
         shell: Option<&str>,
         cwd: Option<PathBuf>,
     ) -> Result<String, String> {
+        self.spawn_pty_shell_inner(title, shell, cwd, true)
+    }
+
+    fn spawn_pty_shell_inner(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        cwd: Option<PathBuf>,
+        record_action: bool,
+    ) -> Result<String, String> {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
         let resolved_shell = shell.or(self.default_shell.as_deref());
-        let font = self.last_font.read().clone();
-        let (rows, cols) = if let Some(bounds) = *self.last_layout_bounds.read() {
-            let layout = self.compute_layout(bounds, &font);
-            Self::compute_grid_size(layout.body_rect, &font)
-        } else {
-            (
-                rustcode_terminal::DEFAULT_TERMINAL_ROWS,
-                rustcode_terminal::DEFAULT_TERMINAL_COLS,
-            )
-        };
+        let (rows, cols) = self.current_grid_size(None);
         let id = self
             .manager
             .create_pty_terminal(
@@ -277,8 +485,10 @@ impl TerminalPanelView {
             .id
             .clone();
         self.auto_scroll.insert(id.clone(), true);
-        self.is_focused = true;
-        self.last_action = Some(TerminalAction::NewTerminal { id: id.clone() });
+        if record_action {
+            self.is_focused = true;
+            self.last_action = Some(TerminalAction::NewTerminal { id: id.clone() });
+        }
         Ok(id)
     }
 
@@ -2107,5 +2317,79 @@ mod tests {
         assert_eq!(panel.close_terminal(), Some(split_id));
         assert!(panel.switch_tab(1));
         assert_eq!(panel.close_terminal(), Some(second_id));
+    }
+
+    #[test]
+    fn test_pty_mode_and_spawner_wire_all_terminal_creation_paths() {
+        use rustcode_terminal::pty::{HeadlessPtyBackend, PtyBackend};
+        use std::collections::BTreeMap;
+        use std::path::Path;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingHeadlessSpawner {
+            spawns: AtomicUsize,
+            label: Option<String>,
+        }
+
+        impl PtySpawner for CountingHeadlessSpawner {
+            fn spawn_pty(
+                &self,
+                _shell: Option<&str>,
+                _cwd: &Path,
+                _env: &BTreeMap<String, String>,
+                rows: u16,
+                cols: u16,
+            ) -> Result<Box<dyn PtyBackend>, String> {
+                self.spawns.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(HeadlessPtyBackend::new(rows, cols).with_echo(true)))
+            }
+
+            fn label(&self) -> Option<String> {
+                self.label.clone()
+            }
+        }
+
+        // Default TerminalPanelView stays headless for deterministic unit tests
+        let headless = TerminalPanelView::new();
+        assert!(!headless.should_spawn_pty());
+        assert!(!headless.manager.active_terminal().unwrap().has_pty());
+
+        // Installing a PtySpawner clears the untouched placeholder and spawns real PTYs
+        let spawner = Arc::new(CountingHeadlessSpawner {
+            spawns: AtomicUsize::new(0),
+            label: None,
+        });
+        let mut panel = TerminalPanelView::new();
+        panel.set_pty_spawner(Some(spawner.clone()));
+        assert!(panel.should_spawn_pty());
+        assert_eq!(panel.manager.terminal_count(), 0);
+
+        let default_id = panel.ensure_default_terminal(Some(PathBuf::from(".")));
+        assert!(panel.manager.terminal(&default_id).unwrap().has_pty());
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 1);
+
+        // create_terminal and split_active_terminal both attach PTYs through the spawner
+        let second_id = panel.create_terminal(Some("custom"), None, None);
+        assert!(panel.manager.terminal(&second_id).unwrap().has_pty());
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 2);
+
+        let split_id = panel.split_active_terminal();
+        assert!(panel.manager.terminal(&split_id).unwrap().has_pty());
+        assert_eq!(spawner.spawns.load(Ordering::SeqCst), 3);
+
+        // RemotePtySpawner installed directly on manager (with label) also activates PTY wiring
+        let remote_spawner = Arc::new(CountingHeadlessSpawner {
+            spawns: AtomicUsize::new(0),
+            label: Some("SSH: devbox".to_string()),
+        });
+        let mut remote_panel = TerminalPanelView::new();
+        remote_panel
+            .manager
+            .set_pty_spawner(Some(remote_spawner.clone()));
+        assert!(remote_panel.should_spawn_pty());
+        // Calling ensure_default_terminal upgrades the untouched initial placeholder to a PTY
+        let upgraded_id = remote_panel.ensure_default_terminal(Some(PathBuf::from("/remote")));
+        assert!(remote_panel.manager.terminal(&upgraded_id).unwrap().has_pty());
+        assert_eq!(remote_spawner.spawns.load(Ordering::SeqCst), 1);
     }
 }

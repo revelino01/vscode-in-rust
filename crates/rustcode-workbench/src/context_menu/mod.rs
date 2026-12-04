@@ -232,7 +232,7 @@ impl ContextMenuRegistry {
         );
         self.push_builtin(
             "explorer/context",
-            "explorer.rename",
+            "renameFile",
             "Rename",
             Some("F2"),
             Some("explorerResourceSelected"),
@@ -240,7 +240,7 @@ impl ContextMenuRegistry {
         );
         self.push_builtin(
             "explorer/context",
-            "explorer.delete",
+            "deleteFile",
             "Delete",
             Some("Delete"),
             Some("explorerResourceSelected"),

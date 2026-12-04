@@ -3,9 +3,9 @@
 use super::*;
 use crate::keybindings_ui::{KeybindingRow, KeybindingsUiAction, KEYBINDINGS_URI};
 use crate::navigation::NavLocation;
-use rustcode_editor::{EditorView, Position};
+use rustcode_editor::{EditorView, Position, Range, RangeEdit};
 use rustcode_platform::configuration::{strip_json_comments, ConfigurationTarget};
-use rustcode_platform::keybindings::{KeyChord, ResolvedKeybinding};
+use rustcode_platform::keybindings::{KeyChord, KeybindingService, ResolvedKeybinding};
 use serde_json::{json, Value};
 
 const COMMAND_CENTER_PICK: &str = "builtin:commandCenter";
@@ -31,6 +31,16 @@ pub(super) const KEYBINDING_INPUT: &str = "local:keybindingChord";
 pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
     Some(match command_id {
         "editor.action.deleteLines" => "Delete Line",
+        "editor.action.copyLinesDownAction" => "Copy Line Down",
+        "editor.action.copyLinesUpAction" => "Copy Line Up",
+        "editor.action.moveLinesUpAction" => "Move Line Up",
+        "editor.action.moveLinesDownAction" => "Move Line Down",
+        "editor.action.addCommentLine" => "Add Line Comment",
+        "editor.action.removeCommentLine" => "Remove Line Comment",
+        "editor.action.undo" => "Undo",
+        "editor.action.redo" => "Redo",
+        "editor.action.goToReferences" => "Go to References",
+        "editor.action.peekDefinition" => "Peek Definition",
         "editor.action.selectHighlights" => "Select All Occurrences of Find Match",
         "editor.action.smartSelect.expand" => "Expand Selection",
         "editor.action.smartSelect.shrink" => "Shrink Selection",
@@ -39,6 +49,12 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.outdentLines" => "Outdent Line",
         "editor.action.marker.next" => "Go to Next Problem",
         "editor.action.marker.prev" => "Go to Previous Problem",
+        "editor.action.marker.nextInFiles" => "Go to Next Problem in Files (Error, Warning, Info)",
+        "editor.action.marker.prevInFiles" => "Go to Previous Problem in Files (Error, Warning, Info)",
+        "workbench.action.toggleSidebarVisibility" => "View: Toggle Primary Side Bar Visibility",
+        "workbench.action.focusSideBar" => "View: Focus Primary Side Bar",
+        "renameFile" => "File: Rename",
+        "deleteFile" => "File: Delete",
         "workbench.action.navigateBack" => "Go Back",
         "workbench.action.navigateForward" => "Go Forward",
         "workbench.action.reopenClosedEditor" => "View: Reopen Closed Editor",
@@ -54,6 +70,12 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         "workbench.action.openGlobalKeybindings" => "Preferences: Open Keyboard Shortcuts",
         "workbench.action.selectIconTheme" => "Preferences: File Icon Theme",
         "workbench.action.debug.start" => "Debug: Start Debugging",
+        "workbench.action.debug.continue" | "debug.continue" => "Debug: Continue",
+        "workbench.action.debug.stepOver" | "debug.stepOver" => "Debug: Step Over",
+        "workbench.action.debug.stepInto" | "debug.stepInto" => "Debug: Step Into",
+        "workbench.action.debug.stepOut" | "debug.stepOut" => "Debug: Step Out",
+        "workbench.action.debug.pause" | "debug.pause" => "Debug: Pause",
+        "workbench.action.debug.restart" | "debug.restart" => "Debug: Restart",
         "workbench.action.debug.stop" => "Debug: Stop",
         _ => return None,
     })
@@ -230,9 +252,9 @@ impl WorkbenchWindow {
         }
     }
 
-    /// Set a user setting and write `settings.json`, unless writing would drop its comments.
+    /// Set a user setting and persist it to `settings.json` while preserving JSONC comments.
     pub(super) fn persist_user_setting(&mut self, key: &str, value: Value) {
-        if let Err(err) = self.config.update(key, value, ConfigurationTarget::User) {
+        if let Err(err) = self.config.update(key, value.clone(), ConfigurationTarget::User) {
             self.view
                 .notifications
                 .push_builtin_info("builtin:settingsWrite", &err, &[]);
@@ -242,26 +264,113 @@ impl WorkbenchWindow {
         let Some(path) = self.user_settings_path.clone() else {
             return;
         };
-        let commented = std::fs::read_to_string(&path)
-            .is_ok_and(|text| strip_json_comments(&text).trim() != text.trim());
-        let result = if commented {
-            Err(format!(
-                "{key} applies to this session only: settings.json has comments, edit it by hand."
-            ))
-        } else {
-            self.config.save_user_settings_to_disk(&path)
-        };
-        if let Err(message) = result {
+        if let Err(message) = self.config.save_setting_to_disk(&path, key, Some(&value)) {
             self.view
                 .notifications
                 .push_builtin_info("builtin:settingsWrite", &message, &[]);
         }
     }
 
+    /// Jump to the next/previous problem across ALL files in `problems_panel` (and active editor),
+    /// matching VS Code's `F8` (`editor.action.marker.nextInFiles`) / `Shift+F8` (`prevInFiles`).
+    pub(super) fn goto_marker_in_files(&mut self, forward: bool) -> bool {
+        let mut entries: Vec<(String, usize, usize)> = Vec::new();
+        for (uri, diags) in &self.view.problems_panel.files {
+            for d in diags {
+                entries.push((uri.clone(), d.range.start.line, d.range.start.column));
+            }
+        }
+        let active_uri = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone());
+        if let (Some(uri), Some(ed)) = (&active_uri, self.view.editor_area.active_editor()) {
+            if !self.view.problems_panel.files.contains_key(uri) {
+                for d in &ed.diagnostics {
+                    entries.push((uri.clone(), d.range.start.line, d.range.start.column));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return false;
+        }
+        entries.sort();
+        entries.dedup();
+
+        let current_pos = self
+            .view
+            .editor_area
+            .active_editor()
+            .map(EditorView::primary_position)
+            .unwrap_or_else(|| Position::new(0, 0));
+
+        let target = if let Some(cur_uri) = active_uri {
+            let cursor_key = (cur_uri, current_pos.line, current_pos.column);
+            if forward {
+                entries
+                    .iter()
+                    .find(|item| *item > &cursor_key)
+                    .or_else(|| entries.first())
+            } else {
+                entries
+                    .iter()
+                    .rev()
+                    .find(|item| *item < &cursor_key)
+                    .or_else(|| entries.last())
+            }
+        } else if forward {
+            entries.first()
+        } else {
+            entries.last()
+        };
+
+        let Some((uri, line, col)) = target.cloned() else {
+            return false;
+        };
+
+        let opened = if self.activate_uri(&uri) {
+            true
+        } else {
+            let path = rustcode_platform::file_uri_to_path(&uri);
+            let title = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("untitled");
+            let content = std::fs::read_to_string(&path).unwrap_or_default();
+            self.open_file(&uri, title, &content, false);
+            true
+        };
+        if !opened {
+            return false;
+        }
+        if let Some(ed) = self.view.editor_area.active_editor_mut() {
+            if let Some(diags) = self.view.problems_panel.files.get(&uri) {
+                ed.set_diagnostics(diags.clone());
+            }
+            ed.jump_to_position_and_unfold(Position::new(line, col));
+        }
+        self.view
+            .editor_area
+            .sync_breadcrumbs(Some(&self.view.workspace));
+        self.view.focused_region = FocusedRegion::Editor;
+        self.sync_focus_context_keys();
+        true
+    }
+
     /// Returns `true` when `command_id` is one of the commands handled here.
     pub(super) fn handle_workbench_command(&mut self, command_id: &str) -> bool {
         match command_id {
             "editor.action.deleteLines" => self.edit_active(EditorView::delete_lines),
+            "editor.action.copyLinesDownAction" => self.edit_active(EditorView::duplicate_lines_down),
+            "editor.action.copyLinesUpAction" => self.edit_active(EditorView::duplicate_lines_up),
+            "editor.action.moveLinesUpAction" => self.edit_active(EditorView::move_lines_up),
+            "editor.action.moveLinesDownAction" => self.edit_active(EditorView::move_lines_down),
+            "editor.action.addCommentLine" => self.edit_active(add_line_comment_to_editor),
+            "editor.action.removeCommentLine" => self.edit_active(remove_line_comment_from_editor),
             "editor.action.indentLines" => self.edit_active(EditorView::indent_lines),
             "editor.action.outdentLines" => self.edit_active(EditorView::outdent_selection),
             "editor.action.selectHighlights" => self.edit_active(|e| {
@@ -288,6 +397,17 @@ impl WorkbenchWindow {
                 e.goto_marker(false);
                 false
             }),
+            "editor.action.marker.nextInFiles" => {
+                self.goto_marker_in_files(true);
+            }
+            "editor.action.marker.prevInFiles" => {
+                self.goto_marker_in_files(false);
+            }
+            "workbench.action.focusSideBar" => {
+                self.view.layout.mutate(|l| l.sidebar_visible = true);
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.sync_focus_context_keys();
+            }
             "workbench.action.navigateBack" => {
                 self.observe_navigation();
                 if let Some(location) = self.navigation.go_back() {
@@ -425,6 +545,28 @@ impl WorkbenchWindow {
                     self.pending_debug_start = true;
                 }
             }
+            "workbench.action.debug.continue" | "debug.continue" => {
+                if self.view.debug_sidebar.session.is_active {
+                    self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
+                } else {
+                    self.pending_debug_start = true;
+                }
+            }
+            "workbench.action.debug.stepOver" | "debug.stepOver" => {
+                self.handle_debug_toolbar_action(&DebugToolbarAction::StepOver);
+            }
+            "workbench.action.debug.stepInto" | "debug.stepInto" => {
+                self.handle_debug_toolbar_action(&DebugToolbarAction::StepInto);
+            }
+            "workbench.action.debug.stepOut" | "debug.stepOut" => {
+                self.handle_debug_toolbar_action(&DebugToolbarAction::StepOut);
+            }
+            "workbench.action.debug.pause" | "debug.pause" => {
+                self.handle_debug_toolbar_action(&DebugToolbarAction::Pause);
+            }
+            "workbench.action.debug.restart" | "debug.restart" => {
+                self.handle_debug_toolbar_action(&DebugToolbarAction::Restart);
+            }
             "workbench.action.debug.stop" => {
                 self.handle_debug_toolbar_action(&DebugToolbarAction::Stop);
             }
@@ -549,26 +691,8 @@ impl WorkbenchWindow {
         let Some(path) = self.user_keybindings_path.as_ref() else {
             return Ok(());
         };
-        let text = std::fs::read_to_string(path).unwrap_or_default();
-        let stripped = strip_json_comments(&text);
-        if stripped.trim() != text.trim() {
-            return Err("keybindings.json has comments; edit it by hand.".to_string());
-        }
-        let mut entries: Vec<Value> = if stripped.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(&stripped).map_err(|e| format!("keybindings.json: {e}"))?
-        };
-        entries.retain(|e| e.get("command").and_then(Value::as_str) != Some(command));
-        if !chord.is_empty() {
-            entries.push(json!({ "key": chord, "command": command }));
-        }
-        let mut output = serde_json::to_string_pretty(&entries).map_err(|e| e.to_string())?;
-        output.push('\n');
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        std::fs::write(path, output).map_err(|e| format!("Cannot write keybindings.json: {e}"))
+        KeybindingService::save_user_keybinding_to_disk(path, command, chord)
+            .map_err(|e| format!("Cannot write keybindings.json: {e}"))
     }
 
     /// Show a theme while it is highlighted in the picker, without saving it.
@@ -655,6 +779,211 @@ impl WorkbenchWindow {
     }
 }
 
+fn editor_comment_config(editor: &EditorView) -> rustcode_editor::CommentConfig {
+    if let Some(cfg) = editor
+        .language_config
+        .as_ref()
+        .and_then(|lc| lc.to_comment_config())
+    {
+        return cfg;
+    }
+    let lang = editor
+        .document
+        .as_ref()
+        .map(|d| d.read().language_id.clone())
+        .unwrap_or_default();
+    rustcode_editor::view::comment_config_for_language(&lang)
+}
+
+fn selected_line_bounds(editor: &EditorView) -> (usize, usize) {
+    let sel = editor.cursor_state.primary();
+    let start = sel.start();
+    let end = sel.end();
+    let end_line = if end.line > start.line && end.column == 0 {
+        end.line - 1
+    } else {
+        end.line
+    };
+    (start.line, end_line)
+}
+
+/// `editor.action.addCommentLine` (`Ctrl+K Ctrl+C` / `Cmd+K Cmd+C`): always adds comments
+/// to selected lines without uncommenting already-commented lines.
+fn add_line_comment_to_editor(editor: &mut EditorView) -> bool {
+    let (start_line, end_line) = selected_line_bounds(editor);
+    let cfg = editor_comment_config(editor);
+    let edits: Vec<RangeEdit> = {
+        let buf = editor.buffer.read();
+        let line_count = buf.line_count();
+        if line_count == 0 || start_line >= line_count {
+            return false;
+        }
+        let clamped_end = end_line.min(line_count - 1).max(start_line);
+        let lines: Vec<(usize, String)> = (start_line..=clamped_end)
+            .map(|l| (l, buf.get_line_content(l).unwrap_or_default()))
+            .collect();
+        let non_empty: Vec<&(usize, String)> = lines
+            .iter()
+            .filter(|(_, s)| !s.trim().is_empty())
+            .collect();
+
+        if let Some(prefix) = &cfg.line_comment {
+            if non_empty.is_empty() {
+                let (line_idx, content) = &lines[0];
+                let col: usize = content.chars().map(char::len_utf16).sum();
+                let pos = Position::new(*line_idx, col);
+                vec![RangeEdit::new(Range::new(pos, pos), format!("{prefix} "))]
+            } else {
+                let common_indent_bytes = non_empty
+                    .iter()
+                    .map(|(_, s)| s.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+                    .min()
+                    .unwrap_or(0);
+                non_empty
+                    .iter()
+                    .map(|(line_idx, content)| {
+                        let col: usize = content[..common_indent_bytes]
+                            .chars()
+                            .map(char::len_utf16)
+                            .sum();
+                        let pos = Position::new(*line_idx, col);
+                        RangeEdit::new(Range::new(pos, pos), format!("{prefix} "))
+                    })
+                    .collect()
+            }
+        } else if let Some((open, close)) = &cfg.block_comment {
+            if non_empty.is_empty() {
+                let (line_idx, content) = &lines[0];
+                let col: usize = content.chars().map(char::len_utf16).sum();
+                let pos = Position::new(*line_idx, col);
+                vec![RangeEdit::new(
+                    Range::new(pos, pos),
+                    format!("{open}  {close}"),
+                )]
+            } else {
+                let common_indent_bytes = non_empty
+                    .iter()
+                    .map(|(_, s)| s.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+                    .min()
+                    .unwrap_or(0);
+                let mut out = Vec::with_capacity(non_empty.len() * 2);
+                for (line_idx, content) in &non_empty {
+                    let line_idx = *line_idx;
+                    let start_col: usize = content[..common_indent_bytes]
+                        .chars()
+                        .map(char::len_utf16)
+                        .sum();
+                    let end_col: usize = content.trim_end().chars().map(char::len_utf16).sum();
+                    out.push(RangeEdit::new(
+                        Range::new(
+                            Position::new(line_idx, start_col),
+                            Position::new(line_idx, start_col),
+                        ),
+                        format!("{open} "),
+                    ));
+                    out.push(RangeEdit::new(
+                        Range::new(
+                            Position::new(line_idx, end_col),
+                            Position::new(line_idx, end_col),
+                        ),
+                        format!(" {close}"),
+                    ));
+                }
+                out
+            }
+        } else {
+            Vec::new()
+        }
+    };
+    if edits.is_empty() {
+        return false;
+    }
+    editor.apply_text_edits(&edits)
+}
+
+/// `editor.action.removeCommentLine` (`Ctrl+K Ctrl+U` / `Cmd+K Cmd+U`): removes leading
+/// line comments (or enclosing block comments for block-only languages) from selected lines.
+fn remove_line_comment_from_editor(editor: &mut EditorView) -> bool {
+    let (start_line, end_line) = selected_line_bounds(editor);
+    let cfg = editor_comment_config(editor);
+    let edits: Vec<RangeEdit> = {
+        let buf = editor.buffer.read();
+        let line_count = buf.line_count();
+        if line_count == 0 || start_line >= line_count {
+            return false;
+        }
+        let clamped_end = end_line.min(line_count - 1).max(start_line);
+        let mut out = Vec::new();
+        for line_idx in start_line..=clamped_end {
+            let content = buf.get_line_content(line_idx).unwrap_or_default();
+            if content.trim().is_empty() {
+                continue;
+            }
+            let indent = content.len() - content.trim_start().len();
+            if let Some(prefix) = &cfg.line_comment {
+                if content[indent..].starts_with(prefix.as_str()) {
+                    let after_prefix = indent + prefix.len();
+                    let del_end = if content[after_prefix..].starts_with(' ') {
+                        after_prefix + 1
+                    } else {
+                        after_prefix
+                    };
+                    let start_col: usize = content[..indent].chars().map(char::len_utf16).sum();
+                    let end_col: usize = content[..del_end].chars().map(char::len_utf16).sum();
+                    out.push(RangeEdit::new(
+                        Range::new(
+                            Position::new(line_idx, start_col),
+                            Position::new(line_idx, end_col),
+                        ),
+                        String::new(),
+                    ));
+                }
+            } else if let Some((open, close)) = &cfg.block_comment {
+                let trimmed = content.trim();
+                if trimmed.starts_with(open.as_str())
+                    && trimmed.ends_with(close.as_str())
+                    && trimmed.len() >= open.len() + close.len()
+                {
+                    let open_end = indent + open.len();
+                    let open_del_end = if content[open_end..].starts_with(' ') {
+                        open_end + 1
+                    } else {
+                        open_end
+                    };
+                    let trimmed_end = content.trim_end().len();
+                    let close_start = trimmed_end - close.len();
+                    let close_del_start = if close_start > open_del_end
+                        && content[..close_start].ends_with(' ')
+                    {
+                        close_start - 1
+                    } else {
+                        close_start
+                    };
+                    let s1: usize = content[..indent].chars().map(char::len_utf16).sum();
+                    let e1: usize = content[..open_del_end].chars().map(char::len_utf16).sum();
+                    out.push(RangeEdit::new(
+                        Range::new(Position::new(line_idx, s1), Position::new(line_idx, e1)),
+                        String::new(),
+                    ));
+                    if close_del_start >= open_del_end {
+                        let s2: usize = content[..close_del_start].chars().map(char::len_utf16).sum();
+                        let e2: usize = content[..trimmed_end].chars().map(char::len_utf16).sum();
+                        out.push(RangeEdit::new(
+                            Range::new(Position::new(line_idx, s2), Position::new(line_idx, e2)),
+                            String::new(),
+                        ));
+                    }
+                }
+            }
+        }
+        out
+    };
+    if edits.is_empty() {
+        return false;
+    }
+    editor.apply_text_edits(&edits)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -724,5 +1053,229 @@ mod tests {
 
         window.handle_builtin_command_effects("workbench.action.navigateBack");
         assert_eq!(active(&window).as_deref(), Some("a.rs"));
+    }
+
+    #[test]
+    fn test_formerly_dead_menu_and_keymap_commands_execute() {
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///edit/demo.rs", "demo.rs", "alpha\nbeta\ngamma", false);
+
+        // 1. Copy Line Down (`editor.action.copyLinesDownAction`)
+        window.handle_builtin_command_effects("editor.action.copyLinesDownAction");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "alpha\nalpha\nbeta\ngamma"
+        );
+
+        // 2. Undo / Redo via Title Bar command IDs (`editor.action.undo` / `editor.action.redo`)
+        window.handle_builtin_command_effects("editor.action.undo");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "alpha\nbeta\ngamma"
+        );
+        window.handle_builtin_command_effects("editor.action.redo");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "alpha\nalpha\nbeta\ngamma"
+        );
+        window.handle_builtin_command_effects("editor.action.undo");
+
+        // 3. Move Line Down / Up (`editor.action.moveLinesDownAction` / `moveLinesUpAction`)
+        if let Some(ed) = window.view.editor_area.active_editor_mut() {
+            ed.set_primary_position(Position::new(0, 0));
+        }
+        window.handle_builtin_command_effects("editor.action.moveLinesDownAction");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "beta\nalpha\ngamma"
+        );
+        window.handle_builtin_command_effects("editor.action.moveLinesUpAction");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "alpha\nbeta\ngamma"
+        );
+
+        // 4. Add Line Comment (`editor.action.addCommentLine`) always adds (never toggles off)
+        if let Some(ed) = window.view.editor_area.active_editor_mut() {
+            ed.set_primary_position(Position::new(0, 0));
+        }
+        window.handle_builtin_command_effects("editor.action.addCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "// alpha\nbeta\ngamma"
+        );
+        window.handle_builtin_command_effects("editor.action.addCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "// // alpha\nbeta\ngamma"
+        );
+        window.handle_builtin_command_effects("editor.action.removeCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "// alpha\nbeta\ngamma"
+        );
+
+        // 5. Debug Continue (when inactive starts session; when active resumes paused state)
+        window.handle_builtin_command_effects("workbench.action.debug.continue");
+        assert!(window.pending_debug_start);
+        window.pending_debug_start = false;
+        window.handle_builtin_command_effects("debug.continue");
+        assert!(window.pending_debug_start);
+
+        // 6. Canonical sidebar visibility toggle + focusSideBar + renameFile/deleteFile
+        let before_sb = window.view.layout.sidebar_visible;
+        window.handle_builtin_command_effects("workbench.action.toggleSidebarVisibility");
+        assert_ne!(window.view.layout.sidebar_visible, before_sb);
+        window.handle_builtin_command_effects("workbench.action.focusSideBar");
+        assert!(window.view.layout.sidebar_visible);
+        assert_eq!(window.view.focused_region, FocusedRegion::Sidebar);
+    }
+
+    #[test]
+    fn test_cross_file_marker_navigation_f8_and_shift_f8() {
+        use rustcode_editor::{DiagnosticSeverity, EditorDiagnostic};
+
+        let mut window = WorkbenchWindow::default();
+        window.open_file("file:///ws/a.rs", "a.rs", "fn a() {}\nlet x = 1;", false);
+        window.open_file("file:///ws/b.rs", "b.rs", "fn b() {}\nlet y = 2;", false);
+        window.activate_uri("file:///ws/a.rs");
+
+        window.view.update_problems(
+            "file:///ws/a.rs",
+            vec![EditorDiagnostic {
+                range: Range::new(Position::new(1, 4), Position::new(1, 5)),
+                severity: DiagnosticSeverity::Error,
+                message: "err a".to_string(),
+                source: None,
+                code: None,
+            }],
+        );
+        window.view.update_problems(
+            "file:///ws/b.rs",
+            vec![EditorDiagnostic {
+                range: Range::new(Position::new(1, 4), Position::new(1, 5)),
+                severity: DiagnosticSeverity::Warning,
+                message: "warn b".to_string(),
+                source: None,
+                code: None,
+            }],
+        );
+
+        // First F8 lands on a.rs:1:4, second F8 crosses into b.rs:1:4!
+        window.handle_builtin_command_effects("editor.action.marker.nextInFiles");
+        assert_eq!(
+            window
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| t.uri.as_str()),
+            Some("file:///ws/a.rs")
+        );
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().primary_position(),
+            Position::new(1, 4)
+        );
+
+        window.handle_builtin_command_effects("editor.action.marker.nextInFiles");
+        assert_eq!(
+            window
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| t.uri.as_str()),
+            Some("file:///ws/b.rs")
+        );
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().primary_position(),
+            Position::new(1, 4)
+        );
+
+        // Shift+F8 crosses back to a.rs:1:4!
+        window.handle_builtin_command_effects("editor.action.marker.prevInFiles");
+        assert_eq!(
+            window
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .map(|t| t.uri.as_str()),
+            Some("file:///ws/a.rs")
+        );
+    }
+
+    #[test]
+    fn test_persist_user_setting_and_keybinding_preserve_jsonc_comments() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_jsonc_wb_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        let kb_path = dir.join("keybindings.json");
+        std::fs::write(
+            &settings_path,
+            "{\n  // Keep settings comment\n  \"editor.fontSize\": 14\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &kb_path,
+            "[\n  // Keep keybindings comment\n  { \"key\": \"ctrl+alt+1\", \"command\": \"actions.find\" }\n]\n",
+        )
+        .unwrap();
+
+        let mut window = WorkbenchWindow::default()
+            .with_user_settings_path(settings_path.clone())
+            .with_user_keybindings_path(kb_path.clone());
+        window.persist_user_setting("workbench.colorTheme", json!("Default Light Modern"));
+        let settings_text = std::fs::read_to_string(&settings_path).unwrap();
+        assert!(settings_text.contains("// Keep settings comment"));
+        assert!(settings_text.contains("\"Default Light Modern\""));
+
+        window.pending_keybinding_command = Some("editor.action.deleteLines".to_string());
+        window.apply_keybinding("ctrl+k ctrl+x");
+        let kb_text = std::fs::read_to_string(&kb_path).unwrap();
+        assert!(kb_text.contains("// Keep keybindings comment"));
+        assert!(kb_text.contains("ctrl+k ctrl+x"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_add_comment_line_unicode_whitespace_does_not_panic() {
+        let mut window = WorkbenchWindow::default();
+
+        // Line-comment language (Rust): ASCII spaces on line 0 + U+3000 (3-byte ideographic space) on line 1
+        window.open_file("file:///ws/unicode.rs", "unicode.rs", "  a\n\u{3000}b", false);
+        if let Some(ed) = window.view.editor_area.active_editor_mut() {
+            *ed.cursor_state.primary_mut() =
+                rustcode_editor::Selection::new(Position::new(0, 0), Position::new(1, 2));
+        }
+        window.handle_builtin_command_effects("editor.action.addCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "//   a\n// \u{3000}b"
+        );
+
+        // Block-comment-only language (HTML): same multi-byte Unicode whitespace selection
+        window.open_file(
+            "file:///ws/unicode.html",
+            "unicode.html",
+            "  a\n\u{3000}b",
+            false,
+        );
+        if let Some(ed) = window.view.editor_area.active_editor_mut() {
+            *ed.cursor_state.primary_mut() =
+                rustcode_editor::Selection::new(Position::new(0, 0), Position::new(1, 2));
+        }
+        window.handle_builtin_command_effects("editor.action.addCommentLine");
+        assert_eq!(
+            window.view.editor_area.active_editor().unwrap().text(),
+            "<!--   a -->\n<!-- \u{3000}b -->"
+        );
     }
 }

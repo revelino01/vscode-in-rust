@@ -142,6 +142,15 @@ enum PendingLspResult {
         title: String,
         locations: Vec<LspLocation>,
     },
+    PeekDefinition {
+        uri: String,
+        anchor_line: usize,
+        locations: Vec<LspLocation>,
+    },
+    CodeActions {
+        uri: String,
+        actions: Vec<CodeAction>,
+    },
     PrepareRename {
         uri: String,
         position: Position,
@@ -298,6 +307,9 @@ pub struct WorkbenchWindow {
     search_job: Option<SearchJob>,
     /// Optional override for running workspace search off the UI thread; defaults to `background_git`.
     pub background_search: Option<bool>,
+    /// Optional override for spawning real OS PTYs on terminal creation; defaults to `background_git`
+    /// so desktop windows automatically spawn real PTYs while headless unit tests stay deterministic.
+    pty_enabled_override: Option<bool>,
     marketplace_jobs: MarketplaceJobs,
     /// Run Marketplace searches, detail fetches, and VSIX installs off the UI thread.
     pub background_marketplace: bool,
@@ -466,12 +478,15 @@ enum PendingLocalPrompt {
 
 impl Default for WorkbenchWindow {
     fn default() -> Self {
-        Self::new(
+        let mut win = Self::new(
             ThemeService::new(),
             KeybindingService::new(),
             CommandRegistry::new(),
             ContextKeyService::new(),
-        )
+        );
+        win.last_synced_theme_key = None;
+        win.sync_configuration();
+        win
     }
 }
 
@@ -579,6 +594,7 @@ impl WorkbenchWindow {
             background_git: false,
             search_job: None,
             background_search: None,
+            pty_enabled_override: None,
             marketplace_jobs: MarketplaceJobs::default(),
             background_marketplace: false,
             pending_installed_extensions: Vec::new(),
@@ -1062,7 +1078,7 @@ impl WorkbenchWindow {
             return 0;
         }
         let count = entries.len();
-        for entry in entries {
+        for mut entry in entries {
             let title = if !entry.title.is_empty() {
                 entry.title.clone()
             } else if let Some(path) = &entry.file_path {
@@ -1125,6 +1141,7 @@ impl WorkbenchWindow {
                 entry.file_path.clone()
             };
 
+            let mut restored_version = entry.version;
             self.view
                 .editor_area
                 .for_each_editor_for_uri_mut(&entry.uri, |ed| {
@@ -1136,6 +1153,7 @@ impl WorkbenchWindow {
                             d.eol = eol;
                             d.version_id =
                                 entry.version.max(d.saved_version_id.saturating_add(1));
+                            restored_version = d.version_id;
                             d.is_dirty = true;
                             d.language_id.clone()
                         };
@@ -1144,6 +1162,7 @@ impl WorkbenchWindow {
                     ed.recompute_folding();
                 });
 
+            entry.version = restored_version;
             self.backup_service.stage_dirty(entry);
         }
 
@@ -1152,6 +1171,7 @@ impl WorkbenchWindow {
             .editor_area
             .sync_breadcrumbs(Some(&self.view.workspace));
         self.sync_hot_exit_config();
+        self.backup_service.flush_all();
         self.sync_document_lifecycle();
         self.wire_clipboard_on_open_editors();
         count
@@ -1482,6 +1502,66 @@ impl WorkbenchWindow {
     pub fn with_argv_path(mut self, path: PathBuf) -> Self {
         self.argv_path = Some(path);
         self
+    }
+
+    /// Enable or disable automatic real PTY spawning on terminal creation.
+    /// Desktop launches enable this (`use_os_backends = true`); headless unit tests keep it `false`.
+    pub fn with_pty_enabled(mut self, enabled: bool) -> Self {
+        self.set_pty_enabled(enabled);
+        self
+    }
+
+    /// Enable or disable automatic real PTY spawning on terminal creation.
+    pub fn set_pty_enabled(&mut self, enabled: bool) {
+        self.pty_enabled_override = Some(enabled);
+        self.view.terminal_panel.set_pty_mode(enabled);
+    }
+
+    /// Install (or clear) a custom `PtySpawner` (e.g. `RemotePtySpawner` or test factory)
+    /// for all terminals created in this window.
+    pub fn set_pty_spawner(&mut self, spawner: Option<Arc<dyn rustcode_terminal::PtySpawner>>) {
+        self.view.terminal_panel.set_pty_spawner(spawner);
+    }
+
+    fn sync_terminal_pty_mode(&mut self) {
+        let desired = self.pty_enabled_override.unwrap_or(self.background_git);
+        if self.view.terminal_panel.pty_mode != desired {
+            self.view.terminal_panel.set_pty_mode(desired);
+        }
+    }
+
+    /// Flush any pending visual Settings UI edits/resets to `settings.json` on disk
+    /// using comment-preserving JSONC editing. Returns the number of settings flushed.
+    pub fn flush_pending_settings_writes(&mut self) -> Result<usize, String> {
+        let Some(path) = self.user_settings_path.clone() else {
+            return Ok(0);
+        };
+        let mut total = 0usize;
+        let uris: Vec<String> = self
+            .view
+            .editor_area
+            .settings_views
+            .keys()
+            .cloned()
+            .collect();
+        for uri in uris {
+            if let Some(sv) = self.view.editor_area.settings_views.get_mut(&uri) {
+                if sv.has_pending_writes() {
+                    match sv.flush_pending_writes(&path) {
+                        Ok(n) => total += n,
+                        Err(err) => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:settingsWrite",
+                                &err,
+                                &[],
+                            );
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(total)
     }
 
     pub fn is_editable_focused(&self) -> bool {
@@ -2218,6 +2298,14 @@ impl WorkbenchWindow {
 
     pub fn open_settings(&mut self) {
         self.view.open_settings(Some(self.config.clone()));
+        if let Some(sv) = self
+            .view
+            .editor_area
+            .settings_views
+            .get_mut("rustcode://settings")
+        {
+            sv.set_settings_path(self.user_settings_path.clone());
+        }
         self.sync_focus_context_keys();
         self.sync_configuration();
     }
@@ -2448,12 +2536,14 @@ impl WorkbenchWindow {
                     id,
                     name,
                     shell_path,
+                    shell_args,
                     cwd,
-                    ..
                 } => {
-                    let local_id = self.view.terminal_panel.create_terminal(
+                    self.sync_terminal_pty_mode();
+                    let local_id = self.view.terminal_panel.create_terminal_with_args(
                         Some(&name),
                         shell_path.as_deref(),
+                        &shell_args,
                         cwd.map(PathBuf::from),
                     );
                     if let Some(ext_state) = bridge.terminal_manager.get_terminal(&id) {
@@ -3746,6 +3836,8 @@ impl WorkbenchWindow {
     /// extension bridge, background git). Returns `true` only when visible state may have changed.
     pub fn poll_runtime_events_reporting_change(&mut self) -> bool {
         let started = std::time::Instant::now();
+        self.sync_terminal_pty_mode();
+        let _ = self.flush_pending_settings_writes();
         let mut changed = !self.poll_terminal_ptys().is_empty();
         let nb_active_before = self.notebook_runs.is_active();
         if !self.view.editor_area.notebooks.is_empty() || nb_active_before {
@@ -4163,6 +4255,12 @@ impl WorkbenchWindow {
             .expanded_paths
             .insert(root_buf.clone());
         self.view.terminal_panel.default_cwd = Some(root_buf.clone());
+        if let Some(term) = self.view.terminal_panel.manager.active_terminal_mut() {
+            if !term.has_pty() && term.lines.is_empty() && term.input_buffer.is_empty() && !term.exited
+            {
+                term.cwd = root_buf.clone();
+            }
+        }
         if let Some(bridge) = &self.language_bridge {
             bridge.set_workspace_folders(vec![rustcode_ext_host::ExtWorkspaceFolder::from_path(
                 0,
@@ -5890,6 +5988,7 @@ impl WorkbenchWindow {
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
         handle.spawn(async move {
             let locations = bridge
                 .request_definition(
@@ -5902,8 +6001,98 @@ impl WorkbenchWindow {
                 queue
                     .lock()
                     .push(PendingLspResult::Definition { locations });
+                if let Some(cb) = wake {
+                    cb();
+                }
             }
         });
+    }
+
+    pub fn trigger_peek_definition_at(&self, pos: Position) {
+        let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
+            return;
+        };
+        let Some(bridge) = self.language_bridge.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
+        handle.spawn(async move {
+            let locations = bridge
+                .request_definition(
+                    &uri,
+                    &lang_id,
+                    LspPosition::new(pos.line as u32, pos.column as u32),
+                )
+                .await;
+            if !locations.is_empty() {
+                queue.lock().push(PendingLspResult::PeekDefinition {
+                    uri,
+                    anchor_line: pos.line,
+                    locations,
+                });
+                if let Some(cb) = wake {
+                    cb();
+                }
+            }
+        });
+    }
+
+    /// Trigger code actions / quick fixes (`Ctrl+.` / `Cmd+.` / Context Menu) asynchronously
+    /// via LSP & extension providers, falling back to already-loaded `pending_code_actions`
+    /// when offline or outside a Tokio runtime.
+    pub fn trigger_quick_fixes(&mut self) {
+        let Some(tab) = self.view.editor_area.model.current_group_ref().active_tab() else {
+            let _ = self.show_quick_fixes_palette();
+            return;
+        };
+        let uri = tab.uri.clone();
+        let (lang_id, range) = if let Some(ed) = self.view.editor_area.active_editor() {
+            let lang = ed
+                .document
+                .as_ref()
+                .map(|doc| doc.read().language_id.clone())
+                .unwrap_or_else(|| "*".to_string());
+            let sel = ed.cursor_state.primary();
+            let start = sel.anchor.min(sel.active);
+            let end = sel.anchor.max(sel.active);
+            let range = LspRange::new(
+                LspPosition::new(start.line as u32, start.column as u32),
+                LspPosition::new(end.line as u32, end.column as u32),
+            );
+            (lang, range)
+        } else {
+            (
+                "*".to_string(),
+                LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)),
+            )
+        };
+
+        if let Some(bridge) = self.language_bridge.clone() {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let queue = Arc::clone(&self.pending_lsp_results);
+                let wake = self.wake_callback.clone();
+                handle.spawn(async move {
+                    let diags = bridge.get_diagnostics(&uri);
+                    let context = CodeActionContext::new(diags);
+                    let actions = bridge
+                        .request_code_actions(&uri, &lang_id, range, context)
+                        .await;
+                    queue
+                        .lock()
+                        .push(PendingLspResult::CodeActions { uri, actions });
+                    if let Some(cb) = wake {
+                        cb();
+                    }
+                });
+                return;
+            }
+        }
+
+        let _ = self.show_quick_fixes_palette();
     }
 
     pub fn trigger_signature_help_at(&self, pos: Position) {
@@ -6494,6 +6683,47 @@ impl WorkbenchWindow {
                         });
                     }
                 }
+                PendingLspResult::PeekDefinition {
+                    uri,
+                    anchor_line,
+                    locations,
+                } => {
+                    let items = self.build_peek_items(&locations);
+                    let title = format!("Definitions ({})", locations.len());
+                    self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed| {
+                        ed.open_peek_view(
+                            PeekKind::References,
+                            title.clone(),
+                            anchor_line,
+                            items.clone(),
+                        );
+                    });
+                }
+                PendingLspResult::CodeActions { uri, actions } => {
+                    let active_matches = self
+                        .view
+                        .editor_area
+                        .model
+                        .current_group_ref()
+                        .active_tab()
+                        .map(|t| t.uri == uri)
+                        .unwrap_or(false);
+                    if !active_matches {
+                        continue;
+                    }
+                    if !actions.is_empty() {
+                        self.pending_code_actions = actions;
+                        let _ = self.show_quick_fixes_palette();
+                    } else if !self.pending_code_actions.is_empty() {
+                        let _ = self.show_quick_fixes_palette();
+                    } else {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:quickFix",
+                            "No code actions available.",
+                            &[],
+                        );
+                    }
+                }
                 PendingLspResult::PrepareRename {
                     uri,
                     position,
@@ -6957,7 +7187,9 @@ impl WorkbenchWindow {
         }
 
         // 2. Route event to workbench view hierarchy
+        self.sync_terminal_pty_mode();
         let mut res = self.view.handle_event(event, bounds);
+        let _ = self.flush_pending_settings_writes();
 
         // Preserve sidebar visibility if a sidebar view command was just drained on the same click
         if just_activated_sidebar_cmd
@@ -7981,8 +8213,9 @@ impl WorkbenchWindow {
     }
 
     pub fn handle_builtin_command_effects(&mut self, command_id: &str) {
+        self.sync_terminal_pty_mode();
         match command_id {
-            "workbench.action.toggleSidebar" => {
+            "workbench.action.toggleSidebar" | "workbench.action.toggleSidebarVisibility" => {
                 self.view.toggle_sidebar();
             }
             "workbench.action.togglePanel" => {
@@ -8348,14 +8581,14 @@ impl WorkbenchWindow {
                 self.view.focused_region = FocusedRegion::Editor;
                 self.close_editors(tabs, None);
             }
-            "undo" => {
+            "undo" | "editor.action.undo" => {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.undo();
                 }
                 self.view.editor_area.sync_dirty_states();
                 self.sync_document_lifecycle();
             }
-            "redo" => {
+            "redo" | "editor.action.redo" => {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.redo();
                 }
@@ -8431,7 +8664,7 @@ impl WorkbenchWindow {
                 self.trigger_format_active_document(false);
             }
             "editor.action.quickFix" => {
-                self.show_quick_fixes_palette();
+                self.trigger_quick_fixes();
             }
             "editor.action.triggerParameterHints" => {
                 if let Some(pos) = self
@@ -8443,7 +8676,7 @@ impl WorkbenchWindow {
                     self.trigger_signature_help_at(pos);
                 }
             }
-            "editor.action.referenceSearch.trigger" => {
+            "editor.action.referenceSearch.trigger" | "editor.action.goToReferences" => {
                 if let Some(pos) = self
                     .view
                     .editor_area
@@ -8451,6 +8684,16 @@ impl WorkbenchWindow {
                     .map(|ed| ed.primary_position())
                 {
                     self.trigger_references_at(pos);
+                }
+            }
+            "editor.action.peekDefinition" => {
+                if let Some(pos) = self
+                    .view
+                    .editor_area
+                    .active_editor()
+                    .map(|ed| ed.primary_position())
+                {
+                    self.trigger_peek_definition_at(pos);
                 }
             }
             "editor.action.goToImplementation" => {
@@ -8582,11 +8825,11 @@ impl WorkbenchWindow {
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.explorer.start_new_folder();
             }
-            "explorer.rename" => {
+            "explorer.rename" | "renameFile" => {
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.explorer.start_rename();
             }
-            "explorer.delete" => {
+            "explorer.delete" | "deleteFile" => {
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.explorer.start_delete();
             }
@@ -14707,5 +14950,185 @@ mod tests {
             .open_command_palette(CommandPaletteView::new(CommandPalette::new()));
         win.sync_webview_presentation(bounds, true, false);
         assert!(!win.view.editor_area.webviews.get("wv://panel1").unwrap().is_visible());
+    }
+
+    #[tokio::test]
+    async fn test_quickfix_and_peek_definition_commands_trigger_live_lsp_and_open_ui() {
+        use rustcode_ext_host::provider::{ProviderRegistration, ProviderRegistry, ProviderType};
+        use rustcode_ext_host::rpc::RpcBridge;
+        use rustcode_protocols::lsp::LspClientManager;
+
+        let provider_registry = Arc::new(ProviderRegistry::new());
+        let rpc = Arc::new(RpcBridge::new());
+        let lsp = Arc::new(LspClientManager::new());
+        provider_registry.register(ProviderRegistration {
+            id: "js-qf".to_string(),
+            provider_type: ProviderType::CodeAction,
+            language_selector: Some("rust".to_string()),
+        });
+        provider_registry.register(ProviderRegistration {
+            id: "js-def".to_string(),
+            provider_type: ProviderType::Definition,
+            language_selector: Some("rust".to_string()),
+        });
+        let bridge = Arc::new(LanguageFeatureBridge::new(
+            Arc::clone(&provider_registry),
+            Arc::clone(&rpc),
+            Arc::clone(&lsp),
+        ));
+
+        let mut win = WorkbenchWindow::default().with_language_bridge(Arc::clone(&bridge));
+        win.open_file("file:///qf/main.rs", "main.rs", "let x = 1;\n", false);
+
+        // 1. Trigger `editor.action.quickFix` via command dispatch (non-blocking) and reply via RPC
+        let rpc_qf = Arc::clone(&rpc);
+        let qf_responder = tokio::spawn(async move {
+            for _ in 0..40 {
+                if rpc_qf.pending_count() > 0 {
+                    rpc_qf.handle_incoming_response(
+                        1,
+                        Some(serde_json::json!([{
+                            "title": "Add mut to x",
+                            "kind": "quickfix"
+                        }])),
+                        None,
+                    );
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        });
+        win.handle_builtin_command_effects("editor.action.quickFix");
+        assert!(qf_responder.await.unwrap());
+        for _ in 0..40 {
+            win.poll_runtime_events();
+            if win.view.is_command_palette_open {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(win.view.is_command_palette_open);
+        assert_eq!(win.pending_code_actions.len(), 1);
+        assert_eq!(win.pending_code_actions[0].title, "Add mut to x");
+
+        // 2. Trigger `editor.action.peekDefinition` and verify inline peek opens even for 1 location
+        win.view.close_command_palette();
+        let rpc_def = Arc::clone(&rpc);
+        let def_responder = tokio::spawn(async move {
+            for _ in 0..40 {
+                if rpc_def.pending_count() > 0 {
+                    rpc_def.handle_incoming_response(
+                        2,
+                        Some(serde_json::json!([{
+                            "uri": "file:///qf/main.rs",
+                            "range": {
+                                "start": { "line": 0, "character": 4 },
+                                "end": { "line": 0, "character": 5 }
+                            }
+                        }])),
+                        None,
+                    );
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        });
+        win.handle_builtin_command_effects("editor.action.peekDefinition");
+        assert!(def_responder.await.unwrap());
+        for _ in 0..40 {
+            win.poll_runtime_events();
+            if win
+                .view
+                .editor_area
+                .active_editor()
+                .is_some_and(|e| e.peek_view.is_visible)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert!(ed.peek_view.is_visible);
+        assert!(ed.peek_view.title.starts_with("Definitions"));
+    }
+
+    #[test]
+    fn test_window_settings_ui_edit_flushes_to_commented_settings_json() {
+        use crate::settings_ui::SettingsUiAction;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_win_settings_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(
+            &path,
+            "{\n  // Preserved user note\n  \"editor.fontSize\": 14\n}\n",
+        )
+        .unwrap();
+
+        let mut win = WorkbenchWindow::default().with_user_settings_path(path.clone());
+        win.config.load_user_settings_from_disk(&path).unwrap();
+        win.open_settings();
+
+        win.view
+            .editor_area
+            .settings_views
+            .get_mut("rustcode://settings")
+            .unwrap()
+            .handle_action(SettingsUiAction::SetNumber("editor.fontSize".into(), 22.0));
+        let _ = win.flush_pending_settings_writes().unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.contains("// Preserved user note"));
+        assert!(raw.contains("22"));
+
+        let reloaded = ConfigurationService::new();
+        reloaded.load_user_settings_from_disk(&path).unwrap();
+        assert_eq!(reloaded.get::<u32>("editor.fontSize"), Some(22));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_window_pty_enabled_spawns_pty_on_new_split_and_ext_terminal() {
+        use rustcode_terminal::pty::{HeadlessPtyBackend, PtyBackend};
+        use rustcode_terminal::PtySpawner;
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct MockFactory(AtomicUsize);
+        impl PtySpawner for MockFactory {
+            fn spawn_pty(
+                &self,
+                _shell: Option<&str>,
+                _cwd: &Path,
+                _env: &BTreeMap<String, String>,
+                rows: u16,
+                cols: u16,
+            ) -> Result<Box<dyn PtyBackend>, String> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(HeadlessPtyBackend::new(rows, cols)))
+            }
+        }
+
+        let factory = Arc::new(MockFactory(AtomicUsize::new(0)));
+        let mut win = WorkbenchWindow::default().with_pty_enabled(true);
+        win.set_pty_spawner(Some(factory.clone()));
+
+        win.handle_builtin_command_effects("workbench.action.terminal.toggleTerminal");
+        assert!(win.view.terminal_panel.manager.active_terminal().unwrap().has_pty());
+        assert_eq!(factory.0.load(Ordering::SeqCst), 1);
+
+        win.handle_builtin_command_effects("workbench.action.terminal.new");
+        assert!(win.view.terminal_panel.manager.active_terminal().unwrap().has_pty());
+        assert_eq!(factory.0.load(Ordering::SeqCst), 2);
+
+        win.handle_builtin_command_effects("workbench.action.terminal.split");
+        assert!(win.view.terminal_panel.manager.active_terminal().unwrap().has_pty());
+        assert_eq!(factory.0.load(Ordering::SeqCst), 3);
     }
 }

@@ -27,8 +27,18 @@ const NAMED_KEYS = new Set([
   'enter', 'escape', 'backspace', 'tab', 'space', 'delete', 'up', 'down', 'left', 'right',
   'home', 'end', 'pageup', 'pagedown',
   ...Array.from({ length: 12 }, (_, i) => `f${i + 1}`),
+  ...Array.from({ length: 10 }, (_, i) => `numpad${i}`),
+  'numpad_add', 'numpad_subtract', 'numpad_multiply', 'numpad_divide', 'numpad_decimal',
 ]);
-const MODIFIERS = new Set(['ctrl', 'shift', 'alt', 'cmd', 'meta', 'win']);
+const MODIFIERS = new Set(['ctrl', 'control', 'shift', 'alt', 'opt', 'option', 'cmd', 'command', 'meta', 'win']);
+const MODIFIER_ALIASES = {
+  control: 'ctrl',
+  opt: 'alt',
+  option: 'alt',
+  command: 'cmd',
+  meta: 'cmd',
+  win: 'cmd',
+};
 
 /** Strip comments and trailing commas outside strings, then parse. */
 function parseJsonc(text) {
@@ -99,10 +109,21 @@ const FOCUS = /(?<![!\w.])(editorTextFocus|editorFocus|textInputFocus|terminalFo
 /** Context keys a clause reads (quoted values are not keys). */
 const identifiers = (when) => when.replace(/'[^']*'/g, '').match(/[A-Za-z_][\w.:-]*/g) || [];
 
-const normalize = (chord) => chord.toLowerCase().split(' ').map((combo) => {
-  const parts = combo.split('+');
-  const key = parts.pop();
-  return [...parts.sort(), key].join('+');
+/** Canonicalize modifier order and aliases across single-key and two-key chords (handles `ctrl++`). */
+const normalize = (chord) => chord.toLowerCase().trim().split(/\s+/).map((combo) => {
+  if (combo === '+') return '+';
+  let key;
+  let mods;
+  if (combo.endsWith('++')) {
+    key = '+';
+    mods = combo.slice(0, -2).split('+').filter(Boolean);
+  } else {
+    const parts = combo.split('+');
+    key = parts.pop();
+    mods = parts.filter(Boolean);
+  }
+  const canonicalMods = [...new Set(mods.map((m) => MODIFIER_ALIASES[m] || m))].sort();
+  return [...canonicalMods, key].join('+');
 }).join(' ');
 
 /**
@@ -110,6 +131,12 @@ const normalize = (chord) => chord.toLowerCase().split(' ').map((combo) => {
  * Plain Ctrl+letter keys also yield to the terminal, as VS Code's shell skip list does.
  */
 function carryWhen(entry, entries, dump) {
+  // VS Code splits open (`workbench.panel.output`) and close (`toggleOutput` when active);
+  // RustCode uses `toggleOutput` for both opening and closing, so never make it close-only.
+  if (entry.command === 'workbench.action.output.toggleOutput') {
+    delete entry.when;
+    return 'toggleOutput opens and closes Output without a separate focus binding';
+  }
   const theirs = dump.filter((d) => d.command === entry.command
     && normalize(d.key) === normalize(entry.key));
   if (theirs.length === 0 || theirs.some((d) => !d.when)) return null;
@@ -120,7 +147,7 @@ function carryWhen(entry, entries, dump) {
   if (entries.some((e) => e.command !== entry.command && normalize(e.key) === normalize(entry.key))) {
     return 'key shared with another RustCode binding';
   }
-  const ctrlLetter = /^ctrl\+[a-z]$/.test(entry.key);
+  const ctrlLetter = /^ctrl\+[a-z]$/.test(normalize(entry.key));
   entry.when = disjuncts
     .map((d) => (ctrlLetter && !FOCUS.test(d) ? `${d} && !terminalFocus` : d))
     .join(' || ');
@@ -151,36 +178,58 @@ for (const os of ['windows', 'linux', 'macos']) {
   const dump = parseJsonc(fs.readFileSync(path.join(dumpDir, `${os}.keybindings.json`), 'utf8'));
   const kept = [...bases[os]];
   const boundCommands = new Set(kept.map((e) => e.command));
-  const takenKeys = new Set(kept.map((e) => e.key.toLowerCase()));
+  const takenKeys = new Set(kept.map((e) => normalize(e.key)));
   const added = [];
   const parity = [];
   for (const { key, command } of dump) {
     if (!registered.has(command) || !isTypable(key)) continue;
     // A chord starting with Escape would delay every Escape press.
     if (key.startsWith('escape ')) continue;
-    if (!parity.some((e) => e.key === key && e.command === command)) {
-      const clauses = dump.filter((d) => d.key === key && d.command === command)
+    const normKey = normalize(key);
+    if (!parity.some((e) => normalize(e.key) === normKey && e.command === command)) {
+      const clauses = dump.filter((d) => normalize(d.key) === normKey && d.command === command)
         .map((d) => d.when);
       const when = clauses.every(Boolean) ? [...new Set(clauses)].join(' || ') : undefined;
       parity.push(when ? { key, command, when } : { key, command });
     }
-    if (SKIPPED_COMMANDS.has(command) || boundCommands.has(command) || takenKeys.has(key)) continue;
-    if (added.some((e) => e.key === key)) continue;
+    if (SKIPPED_COMMANDS.has(command) || boundCommands.has(command) || takenKeys.has(normKey)) continue;
+    if (added.some((e) => normalize(e.key) === normKey)) continue;
     const entry = { key, command };
     if (command.startsWith('editor.') || command === 'cursorUndo') entry.when = 'editorTextFocus';
     // Plain Ctrl+letter keys belong to the shell while the terminal has focus.
-    else if (/^ctrl\+[a-z]$/.test(key)) entry.when = '!terminalFocus';
+    else if (/^ctrl\+[a-z]$/.test(normKey)) entry.when = '!terminalFocus';
     added.push(entry);
   }
   const entries = [...kept, ...added];
+  // Ensure unconditional bindings never appear after conditional ones for the same normalized key
+  // (KeybindingService resolves later entries first).
+  const byNorm = new Map();
+  for (const e of entries) {
+    const nk = normalize(e.key);
+    if (!byNorm.has(nk)) byNorm.set(nk, []);
+    byNorm.get(nk).push(e);
+  }
+  for (const group of byNorm.values()) {
+    if (group.length > 1) {
+      group.sort((a, b) => (a.when ? 1 : 0) - (b.when ? 1 : 0));
+    }
+  }
+  const ordered = [];
+  const cursors = new Map();
+  for (const e of entries) {
+    const nk = normalize(e.key);
+    const idx = cursors.get(nk) || 0;
+    ordered.push(byNorm.get(nk)[idx]);
+    cursors.set(nk, idx + 1);
+  }
   // macOS layers its bindings over the Linux file, so both decide whether a key is shared.
-  const layered = os === 'macos' ? [...bases.linux, ...entries] : entries;
+  const layered = os === 'macos' ? [...bases.linux, ...ordered] : ordered;
   whenDifferences[os] = {};
-  for (const entry of entries) {
+  for (const entry of ordered) {
     const reason = carryWhen(entry, layered, dump);
     if (reason) whenDifferences[os][`${entry.key} ${entry.command}`] = reason;
   }
-  fs.writeFileSync(path.join(keymapDir, `${os}.json`), render(entries));
+  fs.writeFileSync(path.join(keymapDir, `${os}.json`), render(ordered));
   fs.writeFileSync(path.join(fixtureDir, `vscode-keybindings-${os}.json`), render(parity));
   console.log(`${os}: ${kept.length} kept, ${added.length} added, ${parity.length} VS Code bindings in fixture`);
   console.log('  added: ' + added.map((e) => `${e.key}=${e.command}`).join(', '));

@@ -1,5 +1,6 @@
-# Builds the Windows desktop app and the universal macOS DMG, and uploads them.
-# Tests run on demand in full-tests.yml.
+# Automated CI gate on every push/PR: workspace unit tests (default + desktop),
+# Node.js extension host tests, clippy -D warnings (default + desktop), Linux/Windows/macOS
+# desktop builds, and GUI smoke screenshot checks. Extended E2E/benchmarks run in full-tests.yml.
 name: CI
 
 on:
@@ -19,6 +20,143 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
+  test-and-lint:
+    name: Test & Clippy (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux desktop system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libssl-dev \
+            xvfb \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri \
+            fonts-dejavu-core
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Run workspace tests (default headless)
+        run: cargo test -j 2 --workspace
+
+      - name: Run workspace tests (--features desktop, Linux)
+        if: runner.os == 'Linux'
+        run: xvfb-run -a cargo test -j 2 --workspace --features desktop
+
+      - name: Run workspace tests (--features desktop, Windows/macOS)
+        if: runner.os != 'Linux'
+        run: cargo test -j 2 --workspace --features desktop
+
+      - name: Run Node.js extension host tests
+        run: node ext-host-js/test.js
+
+      - name: Run default keymap parity checks
+        run: node tests/phase13-e2e/js/tier1_keymap_parity.test.js
+
+      - name: Run Clippy (default features)
+        run: cargo clippy -j 2 --workspace --all-targets -- -D warnings
+
+      - name: Run Clippy (--features desktop)
+        run: cargo clippy -j 2 --workspace --all-targets --features desktop -- -D warnings
+
+  linux-build:
+    name: Linux desktop build & GUI smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Install Linux desktop system dependencies and software GPU drivers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libssl-dev \
+            xvfb \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri \
+            fonts-dejavu-core
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build and package Linux desktop app
+        run: bash scripts/package.sh --build --desktop --jobs 4
+
+      - name: Upload Linux build
+        uses: actions/upload-artifact@v6
+        with:
+          name: rustcode-linux-x64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+      - name: Check that the packaged Linux app opens (GUI smoke)
+        timeout-minutes: 5
+        run: |
+          bundle="$(find dist -maxdepth 1 -type d -name 'rustcode-*-linux-*' | head -n 1)"
+          if [ -z "${bundle}" ]; then
+            echo "Error: expected Linux bundle directory in dist/" >&2
+            exit 1
+          fi
+          mkdir -p dist/smoke
+          xvfb-run -a -s "-screen 0 1920x1080x24" \
+            "${bundle}/bin/rustcode" --disable-extensions \
+            --user-data-dir "${RUNNER_TEMP}/rustcode-data" \
+            --extensions-dir "${RUNNER_TEMP}/rustcode-extensions" \
+            --smoke-screenshot "dist/smoke/linux.png" . README.md
+
+      - name: Upload Linux screenshot
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: linux-build-screenshot
+          path: dist/smoke/
+          if-no-files-found: error
+
   windows-build:
     name: Windows desktop build
     runs-on: windows-latest
@@ -144,6 +282,24 @@ jobs:
             [[ " ${archs} " == *" x86_64 "* ]]
           done
           codesign --verify --deep --strict "${app}"
+
+      - name: Check that the packaged macOS app opens (GUI smoke)
+        timeout-minutes: 5
+        run: |
+          arm64_bundle="$(find dist -maxdepth 1 -type d -name 'rustcode-*-darwin-arm64' | head -n 1)"
+          mkdir -p dist/smoke
+          "${arm64_bundle}/bin/rustcode" --disable-extensions \
+            --user-data-dir "${RUNNER_TEMP}/rustcode-data" \
+            --extensions-dir "${RUNNER_TEMP}/rustcode-extensions" \
+            --smoke-screenshot "dist/smoke/macos.png" . README.md
+
+      - name: Upload macOS screenshot
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: macos-build-screenshot
+          path: dist/smoke/
+          if-no-files-found: warn
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v6

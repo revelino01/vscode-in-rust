@@ -193,7 +193,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          pwsh -File scripts/package.ps1 -Build -Jobs 2
+          pwsh -File scripts/package.ps1 -Build -Desktop -Jobs 2
           $zip = Get-ChildItem -Path dist -Filter "rustcode-*-windows-*.zip" | Select-Object -First 1
           if (-not $zip) { throw "Expected Windows distribution zip in dist/" }
           Write-Host "Verified package artifact: $($zip.FullName) ($($zip.Length) bytes)"
@@ -213,7 +213,7 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
-          bash scripts/package.sh --build --jobs 2
+          bash scripts/package.sh --build --desktop --jobs 2
           tarball="$(find dist -maxdepth 1 -name 'rustcode-*-linux-*.tar.gz' | head -n 1)"
           if [ -z "${tarball}" ]; then
             echo "Expected Linux distribution tarball in dist/" >&2
@@ -231,7 +231,7 @@ jobs:
         if: runner.os == 'macOS'
         shell: bash
         run: |
-          bash scripts/package.sh --build --jobs 2
+          bash scripts/package.sh --build --desktop --jobs 2
           tarball="$(find dist -maxdepth 1 -name 'rustcode-*-darwin-*.tar.gz' | head -n 1)"
           if [ -z "${tarball}" ]; then
             echo "Expected macOS distribution tarball in dist/" >&2

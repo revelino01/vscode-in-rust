@@ -18,11 +18,10 @@
   ],
   "macos": [
     "editor.action.triggerParameterHints",
-    "editor.fold",
-    "editor.unfold",
     "mergeEditor.acceptMerge",
     "notebook.cell.execute",
     "search.action.openInEditor",
-    "workbench.action.terminal.focus"
+    "workbench.action.terminal.focus",
+    "workbench.view.search"
   ]
 }

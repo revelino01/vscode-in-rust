@@ -1,6 +1,7 @@
 {
   "windows": {
-    "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active"
+    "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active",
+    "ctrl+shift+u workbench.action.output.toggleOutput": "toggleOutput opens and closes Output without a separate focus binding"
   },
   "linux": {
     "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active"
@@ -8,8 +9,7 @@
   "macos": {
     "ctrl+` workbench.action.terminal.toggleTerminal": "RustCode does not publish terminal.active",
     "cmd+\\ workbench.action.terminal.split": "key shared with another RustCode binding",
-    "cmd+shift+f workbench.action.findInFiles": "key shared with another RustCode binding",
-    "ctrl+- workbench.action.navigateBack": "key shared with another RustCode binding",
-    "shift+cmd+f workbench.view.search": "RustCode does not publish neverMatch, doesNotMatch"
+    "cmd+shift+u workbench.action.output.toggleOutput": "toggleOutput opens and closes Output without a separate focus binding",
+    "ctrl+- workbench.action.navigateBack": "key shared with another RustCode binding"
   }
 }

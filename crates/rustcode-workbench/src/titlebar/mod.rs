@@ -209,7 +209,7 @@ impl TitleBarView {
                 label: "View".into(),
                 items: vec![
                     entry("Command Palette...", "workbench.action.showCommands", "Ctrl+Shift+P"),
-                    entry("Toggle Primary Side Bar", "workbench.action.toggleSidebar", "Ctrl+B"),
+                    entry("Toggle Primary Side Bar", "workbench.action.toggleSidebarVisibility", "Ctrl+B"),
                     entry("Toggle Secondary Side Bar", "workbench.action.toggleAuxiliaryBar", "Ctrl+Alt+B"),
                     entry("Toggle Panel", "workbench.action.togglePanel", "Ctrl+J"),
                     entry("Zen Mode", "workbench.action.toggleZenMode", "Ctrl+K Z"),

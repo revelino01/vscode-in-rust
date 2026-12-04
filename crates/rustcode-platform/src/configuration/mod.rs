@@ -1,5 +1,9 @@
 //! Settings and configuration management mirroring VS Code's `IConfigurationService`.
 
+// MERGE-WIRE(ra-jsonc): once `jsonc_edit.rs` lands, expose `pub mod jsonc_edit;` and delegate
+// `jsonc_save` calls to `jsonc_edit::{FormattingOptions, JsonPathSegment, modify_jsonc, insert_jsonc_array_element, set_jsonc_property}`.
+pub mod jsonc_save;
+
 use parking_lot::RwLock;
 use rustcode_base::event::Emitter;
 use serde::de::DeserializeOwned;
@@ -317,53 +321,95 @@ impl ConfigurationService {
         }
     }
 
-    /// Persist the current user settings layer to disk as pretty-printed JSON.
+    /// Persist a single setting update (`Some(value)`) or removal (`None`) into a JSONC
+    /// `settings.json` file on disk while preserving all existing comments and formatting.
+    pub fn save_setting_to_disk(
+        &self,
+        path: &Path,
+        key: &str,
+        value: Option<&Value>,
+    ) -> Result<(), String> {
+        self.save_settings_batch_to_disk(path, &[(key.to_string(), value.cloned())])
+    }
+
+    /// Persist a batch of setting updates (`Some(value)`) and removals (`None`) into a JSONC
+    /// `settings.json` file on disk while preserving all existing comments and formatting.
+    pub fn save_settings_batch_to_disk(
+        &self,
+        path: &Path,
+        updates: &[(String, Option<Value>)],
+    ) -> Result<(), String> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        let existing = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(err) => {
+                return Err(format!(
+                    "Failed to read settings '{}': {}",
+                    path.display(),
+                    err
+                ));
+            }
+        };
+
+        // If the file doesn't exist and all updates are removals, nothing to write.
+        if existing.trim().is_empty() && updates.iter().all(|(_, v)| v.is_none()) {
+            return Ok(());
+        }
+
+        let mut text = existing;
+        let eol = jsonc_save::FormattingOptions::detect(&text).eol;
+        for (key, value) in updates {
+            text = jsonc_save::set_jsonc_property(&text, key, value.as_ref())?;
+        }
+        if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
+            text.push_str(&eol);
+        }
+
+        jsonc_save::atomic_write_text(path, &text)
+    }
+
+    /// Persist the current user settings layer to disk, preserving existing JSONC comments
+    /// and formatting when `path` already exists.
     pub fn save_user_settings_to_disk(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                std::fs::create_dir_all(parent).map_err(|err| {
-                    format!(
-                        "Failed to create settings directory '{}': {}",
-                        parent.display(),
-                        err
-                    )
-                })?;
+        let snapshot = self.user.read().clone();
+
+        if let Ok(existing) = std::fs::read_to_string(path) {
+            if !existing.trim().is_empty() {
+                let stripped = strip_json_comments(&existing);
+                if let Ok(Value::Object(existing_obj)) = serde_json::from_str::<Value>(&stripped) {
+                    if let Value::Object(desired_obj) = &snapshot {
+                        let mut existing_flat = std::collections::BTreeMap::new();
+                        flatten_settings_map(&existing_obj, "", &mut existing_flat);
+                        let mut desired_flat = std::collections::BTreeMap::new();
+                        flatten_settings_map(desired_obj, "", &mut desired_flat);
+
+                        let mut text = existing;
+                        let eol = jsonc_save::FormattingOptions::detect(&text).eol;
+                        for key in existing_flat.keys() {
+                            if !desired_flat.contains_key(key) {
+                                text = jsonc_save::set_jsonc_property(&text, key, None)?;
+                            }
+                        }
+                        for (key, val) in &desired_flat {
+                            if existing_flat.get(key) != Some(val) {
+                                text = jsonc_save::set_jsonc_property(&text, key, Some(val))?;
+                            }
+                        }
+                        if !text.is_empty() && !text.ends_with('\n') && !text.ends_with('\r') {
+                            text.push_str(&eol);
+                        }
+                        return jsonc_save::atomic_write_text(path, &text);
+                    }
+                }
             }
         }
 
-        let snapshot = self.user.read().clone();
         let mut serialized = serde_json::to_string_pretty(&snapshot).map_err(|e| e.to_string())?;
         serialized.push('\n');
-
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("settings.json");
-        let temp_path = path.with_file_name(format!(
-            ".{}.tmp-{}",
-            file_name,
-            uuid::Uuid::new_v4()
-        ));
-
-        if let Err(err) = std::fs::write(&temp_path, serialized.as_bytes()) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(format!(
-                "Failed to write temporary user settings '{}': {}",
-                temp_path.display(),
-                err
-            ));
-        }
-
-        if let Err(err) = std::fs::rename(&temp_path, path) {
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(format!(
-                "Failed to commit user settings '{}': {}",
-                path.display(),
-                err
-            ));
-        }
-
-        Ok(())
+        jsonc_save::atomic_write_text(path, &serialized)
     }
 
     /// Load workspace settings from JSON or JSONC string.
@@ -828,10 +874,35 @@ fn is_leaf_object_setting(path: &str) -> bool {
         "files.exclude"
             | "search.exclude"
             | "workbench.colorCustomizations"
+            | "editor.tokenColorCustomizations"
+            | "editor.semanticTokenColorCustomizations"
             | "explorer.fileNesting.patterns"
     )
         || path.ends_with(".files.exclude")
         || path.ends_with(".search.exclude")
+        || (path.starts_with('[') && path.ends_with(']'))
+}
+
+fn flatten_settings_map(
+    obj: &Map<String, Value>,
+    prefix: &str,
+    out: &mut std::collections::BTreeMap<String, Value>,
+) {
+    for (k, v) in obj {
+        let full = if prefix.is_empty() {
+            k.clone()
+        } else {
+            format!("{prefix}.{k}")
+        };
+        match v {
+            Value::Object(child) if !is_leaf_object_setting(&full) && !child.is_empty() => {
+                flatten_settings_map(child, &full, out);
+            }
+            other => {
+                out.insert(full, other.clone());
+            }
+        }
+    }
 }
 
 fn is_dotted_setting_key(k: &str) -> bool {
@@ -1722,6 +1793,13 @@ mod tests {
             .unwrap();
         cfg.save_user_settings_to_disk(&user_settings_path).unwrap();
 
+        // Comments in the original settings.json must survive save_user_settings_to_disk!
+        let saved_raw = std::fs::read_to_string(&user_settings_path).unwrap();
+        assert!(
+            saved_raw.contains("// User overrides"),
+            "expected comments to be preserved, got:\n{saved_raw}"
+        );
+
         let reloaded = ConfigurationService::new();
         assert!(reloaded
             .load_user_settings_from_disk(&user_settings_path)
@@ -1731,6 +1809,20 @@ mod tests {
             reloaded.get::<String>("workbench.colorTheme"),
             Some("Light+ (default light)".to_string())
         );
+
+        // Single-key save_setting_to_disk updates and deletes while preserving comments
+        cfg.save_setting_to_disk(&user_settings_path, "editor.fontSize", Some(&json!(20)))
+            .unwrap();
+        cfg.save_setting_to_disk(&user_settings_path, "editor.tabSize", None)
+            .unwrap();
+        let after_single = std::fs::read_to_string(&user_settings_path).unwrap();
+        assert!(after_single.contains("// User overrides"));
+        let reloaded2 = ConfigurationService::new();
+        assert!(reloaded2
+            .load_user_settings_from_disk(&user_settings_path)
+            .unwrap());
+        assert_eq!(reloaded2.get::<u32>("editor.fontSize"), Some(20));
+        assert_eq!(reloaded2.get::<u32>("editor.tabSize"), Some(4)); // reset to default
 
         // Malformed JSONC on disk surfaces structured Err
         let malformed_path = root.join("bad_settings.json");

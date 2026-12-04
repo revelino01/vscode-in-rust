@@ -521,12 +521,11 @@ impl DiffEditorView {
         let (del_start, del_len) = if end > start {
             (start, end - start)
         } else if start > 0 {
-            let full = buf.to_string();
-            let mut prev = start - 1;
-            while prev > 0 && !full.is_char_boundary(prev) {
-                prev -= 1;
-            }
-            if prev > 0 && full.as_bytes().get(prev) == Some(&b'\n') && full.as_bytes().get(prev - 1) == Some(&b'\r') {
+            let mut prev = buf.prev_char_boundary(start);
+            if prev > 0
+                && buf.get_byte(prev) == Some(b'\n')
+                && buf.get_byte(prev - 1) == Some(b'\r')
+            {
                 prev -= 1;
             }
             (prev, start - prev)
@@ -554,12 +553,10 @@ impl DiffEditorView {
         let (del_start, del_len) = if end > start {
             (start, end - start)
         } else if start < buf.len() {
-            let full = buf.to_string();
-            let next = if full[start..].starts_with("\r\n") {
-                start + 2
-            } else {
-                start + full[start..].chars().next().map_or(1, char::len_utf8)
-            };
+            let mut next = buf.next_char_boundary(start);
+            if buf.get_byte(start) == Some(b'\r') && buf.get_byte(next) == Some(b'\n') {
+                next = buf.next_char_boundary(next);
+            }
             (start, next - start)
         } else {
             return false;
@@ -944,21 +941,30 @@ impl DiffEditorView {
 
         let next = match key {
             KeyCode::ArrowLeft => {
-                if cur.column > 0 {
-                    Position::new(cur.line, cur.column - 1)
-                } else if cur.line > 0 {
-                    let prev_l = cur.line - 1;
-                    Position::new(prev_l, line_len_utf16(prev_l))
+                let off = buf.position_to_offset(cur.line, cur.column);
+                if off > 0 {
+                    let mut prev = buf.prev_char_boundary(off);
+                    if prev > 0
+                        && buf.get_byte(prev) == Some(b'\n')
+                        && buf.get_byte(prev - 1) == Some(b'\r')
+                    {
+                        prev -= 1;
+                    }
+                    let (nl, nc) = buf.offset_to_position(prev);
+                    Position::new(nl, nc)
                 } else {
                     cur
                 }
             }
             KeyCode::ArrowRight => {
-                let max_c = line_len_utf16(cur.line);
-                if cur.column < max_c {
-                    Position::new(cur.line, cur.column + 1)
-                } else if cur.line + 1 < line_count {
-                    Position::new(cur.line + 1, 0)
+                let off = buf.position_to_offset(cur.line, cur.column);
+                if off < buf.len() {
+                    let mut next_off = buf.next_char_boundary(off);
+                    if buf.get_byte(off) == Some(b'\r') && buf.get_byte(next_off) == Some(b'\n') {
+                        next_off = buf.next_char_boundary(next_off);
+                    }
+                    let (nl, nc) = buf.offset_to_position(next_off);
+                    Position::new(nl, nc)
                 } else {
                     cur
                 }
@@ -966,7 +972,9 @@ impl DiffEditorView {
             KeyCode::ArrowUp => {
                 if cur.line > 0 {
                     let nl = cur.line - 1;
-                    Position::new(nl, cur.column.min(line_len_utf16(nl)))
+                    let off = buf.position_to_offset(nl, cur.column.min(line_len_utf16(nl)));
+                    let (sl, sc) = buf.offset_to_position(off);
+                    Position::new(sl, sc)
                 } else {
                     Position::new(0, 0)
                 }
@@ -974,7 +982,9 @@ impl DiffEditorView {
             KeyCode::ArrowDown => {
                 if cur.line + 1 < line_count {
                     let nl = cur.line + 1;
-                    Position::new(nl, cur.column.min(line_len_utf16(nl)))
+                    let off = buf.position_to_offset(nl, cur.column.min(line_len_utf16(nl)));
+                    let (sl, sc) = buf.offset_to_position(off);
+                    Position::new(sl, sc)
                 } else {
                     let last = line_count - 1;
                     Position::new(last, line_len_utf16(last))
@@ -1744,6 +1754,7 @@ impl DiffEditorView {
         let gutter_added_bg = theme.diff.gutter_inserted_line_bg;
         let gutter_deleted_bg = theme.diff.gutter_removed_line_bg;
 
+        let mut orig_hl = self.orig_highlighter.lock();
         let mut mod_hl = self.mod_highlighter.lock();
 
         for (disp_idx, item) in display
@@ -1860,21 +1871,39 @@ impl DiffEditorView {
 
                     let text_x = bounds.min_x() + total_gutter_w + 6.0;
                     let text_w = (bounds.width() - total_gutter_w - 12.0).max(0.0);
-                    let line_0 = row
-                        .new_line
-                        .or(row.old_line)
-                        .map_or(0, |n| n.saturating_sub(1));
-                    render_highlighted_line(
-                        scene,
-                        &row.text,
-                        line_0,
-                        text_x,
-                        row_y,
-                        text_w,
-                        mod_hl.as_mut(),
-                        theme.editor_foreground,
-                        font,
-                    );
+                    if row.kind == DiffOpKind::Delete {
+                        let line_0 = row.old_line.map_or(0, |n| n.saturating_sub(1));
+                        render_highlighted_line(
+                            scene,
+                            &row.text,
+                            line_0,
+                            text_x,
+                            row_y,
+                            text_w,
+                            orig_hl.as_mut(),
+                            theme.editor_foreground,
+                            font,
+                        );
+                    } else {
+                        if let (Some(hl), Some(old_n)) = (orig_hl.as_mut(), row.old_line) {
+                            let _ = hl.get_line_tokens(old_n.saturating_sub(1), &row.text);
+                        }
+                        let line_0 = row
+                            .new_line
+                            .or(row.old_line)
+                            .map_or(0, |n| n.saturating_sub(1));
+                        render_highlighted_line(
+                            scene,
+                            &row.text,
+                            line_0,
+                            text_x,
+                            row_y,
+                            text_w,
+                            mod_hl.as_mut(),
+                            theme.editor_foreground,
+                            font,
+                        );
+                    }
 
                     if self.modified_editable
                         && self.active_pane == DiffPane::Modified
@@ -2370,5 +2399,73 @@ fn alpha() {
         let before_hunks = diff.hunk_count();
         assert!(diff.revert_hunk(0));
         assert!(diff.hunk_count() < before_hunks || diff.modified_text != modi);
+    }
+
+    #[test]
+    fn test_diff_editor_emoji_cursor_backspace_and_inline_delete_highlighter_isolation() {
+        // Emoji UTF-16 surrogate pair navigation & Backspace/Delete must never land mid-surrogate
+        let mut diff = DiffEditorView::new("emoji.rs", "🚀a\r\nb", "🚀a\r\nb");
+        diff.modified_cursor.set_primary(Position::new(0, 0));
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 400.0);
+        let font = FontMetrics::default_monospace();
+
+        // ArrowRight over "🚀" (2 UTF-16 code units) must jump straight from col 0 to col 2
+        diff.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(diff.modified_cursor.primary().active, Position::new(0, 2));
+
+        // ArrowRight over 'a' -> col 3, then over CRLF -> line 1 col 0
+        diff.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(diff.modified_cursor.primary().active, Position::new(0, 3));
+        diff.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(diff.modified_cursor.primary().active, Position::new(1, 0));
+
+        // ArrowLeft across CRLF -> (0, 3), then over 'a' -> (0, 2), then over "🚀" -> (0, 0)
+        diff.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(diff.modified_cursor.primary().active, Position::new(0, 3));
+        diff.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(diff.modified_cursor.primary().active, Position::new(0, 2));
+        // Backspace at col 2 deletes the entire 4-byte emoji cleanly
+        assert!(diff.backspace());
+        assert_eq!(diff.modified_text, "a\r\nb");
+        assert_eq!(diff.modified_cursor.primary().active, Position::new(0, 0));
+
+        // Delete forward across CRLF deletes both `\r\n` bytes together
+        diff.modified_cursor.set_primary(Position::new(0, 1));
+        assert!(diff.delete_forward());
+        assert_eq!(diff.modified_text, "ab");
+
+        // Inline diff Delete row opening a block comment must NOT poison mod_highlighter state!
+        let orig_rust = "/* unclosed in deleted line\nlet old = 1;\n*/\nlet kept = 2;\n";
+        let mod_rust = "let kept = 2;\n";
+        let mut inline_diff = DiffEditorView::new("lib.rs", orig_rust, mod_rust);
+        inline_diff.set_mode(DiffViewMode::Inline);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        inline_diff.render(bounds, &theme, &font, &mut scene);
+
+        // Verify `mod_highlighter` still tokenizes line 0 (`let kept = 2;`) as Rust code,
+        // NOT as a block comment leaked from the deleted original line `/* ...`.
+        let mut mod_hl_guard = inline_diff.mod_highlighter.lock();
+        let mod_hl = mod_hl_guard.as_mut().expect("rust highlighter");
+        let tokens = mod_hl.get_line_tokens(0, "let kept = 2;");
+        assert!(
+            tokens.len() >= 2,
+            "modified line should be tokenized as Rust code, not a single leaked block comment"
+        );
     }
 }

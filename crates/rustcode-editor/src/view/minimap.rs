@@ -69,6 +69,10 @@ pub struct MinimapMarkers {
     pub find_matches: Vec<(usize, bool)>,
     /// `(start_line, end_line)` inclusive active selection line spans.
     pub selections: Vec<(usize, usize)>,
+    /// Optional precomputed `MARK:` section headers (recommended on large files to avoid
+    /// scanning lines per frame; when `None`, `render_minimap_extended` reuses only the
+    /// already-sampled minimap rows in O(minimap_height) with zero extra buffer reads).
+    pub section_headers: Option<Vec<MinimapSectionHeader>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -183,7 +187,8 @@ pub fn parse_mark_section_header(line: &str) -> Option<(String, bool)> {
     }
 }
 
-/// Scans `buf` for all `MARK:` section headers (capped for huge files to keep rendering O(1)).
+/// Scans `buf` for all `MARK:` section headers (intended to be called on edit / precomputed into
+/// `MinimapMarkers::section_headers`; capped for huge files to stay bounded).
 pub fn scan_section_headers(buf: &PieceTable) -> Vec<MinimapSectionHeader> {
     let line_count = buf.line_count();
     if buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
@@ -191,8 +196,20 @@ pub fn scan_section_headers(buf: &PieceTable) -> Vec<MinimapSectionHeader> {
     {
         return Vec::new();
     }
+    scan_section_headers_in_range(buf, 0, line_count)
+}
+
+/// Scans half-open line range `[start_line, end_line)` in `buf` for `MARK:` section headers.
+pub fn scan_section_headers_in_range(
+    buf: &PieceTable,
+    start_line: usize,
+    end_line: usize,
+) -> Vec<MinimapSectionHeader> {
+    let line_count = buf.line_count();
+    let start = start_line.min(line_count);
+    let end = end_line.min(line_count);
     let mut headers = Vec::new();
-    for line_idx in 0..line_count {
+    for line_idx in start..end {
         if let Some(line) = buf.get_line_content(line_idx) {
             if let Some((label, has_separator)) = parse_mark_section_header(&line) {
                 headers.push(MinimapSectionHeader {
@@ -516,6 +533,11 @@ pub fn render_minimap_extended(
         2.0
     };
 
+    let mut sampled_headers: Vec<MinimapSectionHeader> = Vec::new();
+    let collect_sampled_headers = state.show_section_headers
+        && markers.section_headers.is_none()
+        && font.is_some_and(FontMetrics::is_finite);
+
     if content_x.is_finite()
         && max_content_x.is_finite()
         && col_scale.is_finite()
@@ -540,6 +562,15 @@ pub fn render_minimap_extended(
             let line_content = buf.get_line_content(line_idx).unwrap_or_default();
             if line_content.trim().is_empty() {
                 continue;
+            }
+            if collect_sampled_headers {
+                if let Some((label, has_separator)) = parse_mark_section_header(&line_content) {
+                    sampled_headers.push(MinimapSectionHeader {
+                        line: line_idx,
+                        label,
+                        has_separator,
+                    });
+                }
             }
             let ry = layout.line_y(line_idx);
             if !ry.is_finite() || !(ry + block_h).is_finite() {
@@ -626,11 +657,15 @@ pub fn render_minimap_extended(
         }
     }
 
-    // 4. `MARK:` Section headers overlay
+    // 4. `MARK:` Section headers overlay (uses precomputed headers if provided, otherwise
+    // reuses only the already-sampled minimap rows — zero full-file per-frame scan).
     if state.show_section_headers {
         if let Some(fm) = font {
             if fm.is_finite() {
-                let headers = scan_section_headers(buf);
+                let headers: &[MinimapSectionHeader] = match &markers.section_headers {
+                    Some(precomputed) => precomputed.as_slice(),
+                    None => sampled_headers.as_slice(),
+                };
                 let header_font_size = (fm.font_size * 0.65).clamp(7.0, 11.0);
                 let header_h = header_font_size + 3.0;
                 let mut last_drawn_bottom = f32::NEG_INFINITY;
@@ -664,7 +699,7 @@ pub fn render_minimap_extended(
                         );
                         scene.push_finite_text(
                             GlyphRun::new(
-                                hdr.label,
+                                hdr.label.clone(),
                                 Point::new(bg_rect.min_x() + 2.0, hy + 1.0),
                                 bg_rect,
                                 theme.editor_foreground.with_alpha(0.9),
@@ -1128,6 +1163,7 @@ mod tests {
             git_changes: vec![(1, MinimapGitChangeKind::Added), (5, MinimapGitChangeKind::Modified)],
             find_matches: vec![(2, true), (5, false)],
             selections: vec![(1, 3)],
+            section_headers: None,
         };
         let theme = WorkbenchThemeStyles::dark_default();
         let font = FontMetrics::default_monospace();
@@ -1146,5 +1182,70 @@ mod tests {
         assert!(scene.glyph_runs().iter().any(|r| r.text.contains("Initialization")));
         assert!(scene.glyph_runs().iter().any(|r| r.text.contains("fn init")));
         assert!(scene.quads().len() >= 6);
+    }
+
+    #[test]
+    fn test_minimap_precomputed_and_bounded_section_headers() {
+        // Large 5,000-line file with a MARK header deep in the file
+        let mut text = String::with_capacity(5000 * 24);
+        for i in 0..5000 {
+            if i == 4500 {
+                text.push_str("// MARK: - Deep Section\n");
+            } else {
+                text.push_str("let v = 42;\n");
+            }
+        }
+        let buf = PieceTable::from_str(&text);
+        let state = MinimapState {
+            enabled: true,
+            show_section_headers: true,
+            ..MinimapState::default()
+        };
+        let rect = Rect::from_xywh(700.0, 0.0, 84.0, 400.0);
+        let layout = MinimapLayout::compute(rect, buf.line_count(), 0.0, 400.0, 20.0);
+        let sh = Mutex::new(None);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+
+        // Precomputed headers render the exact deep header with zero per-frame full-file scan
+        let precomputed = scan_section_headers(&buf);
+        assert_eq!(precomputed.len(), 1);
+        assert_eq!(precomputed[0].line, 4500);
+        let markers_cached = MinimapMarkers {
+            section_headers: Some(precomputed),
+            ..MinimapMarkers::default()
+        };
+        let mut scene_cached = Scene::new();
+        render_minimap_extended(
+            &layout,
+            &buf,
+            &sh,
+            &markers_cached,
+            0,
+            &state,
+            &theme,
+            Some(&font),
+            &mut scene_cached,
+        );
+        assert!(scene_cached
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == "Deep Section"));
+
+        // Without precomputed headers, rendering stays strictly O(minimap_height) bounded & safe
+        let markers_none = MinimapMarkers::default();
+        let mut scene_bounded = Scene::new();
+        render_minimap_extended(
+            &layout,
+            &buf,
+            &sh,
+            &markers_none,
+            0,
+            &state,
+            &theme,
+            Some(&font),
+            &mut scene_bounded,
+        );
+        assert!(!scene_bounded.quads().is_empty());
     }
 }

@@ -1148,18 +1148,25 @@ impl FindReplaceWidget {
         } else {
             (0, text.len())
         };
+        let mut scope_start = scope_start.min(text.len());
+        while scope_start > 0 && !text.is_char_boundary(scope_start) {
+            scope_start -= 1;
+        }
+        let mut scope_end = scope_end.min(text.len());
+        while scope_end > 0 && !text.is_char_boundary(scope_end) {
+            scope_end -= 1;
+        }
+        let scope_end = scope_end.max(scope_start);
+        let search_haystack = &text[..scope_end];
 
         let limit = self.max_matches.max(1);
         let mut pos = scope_start;
         while pos <= scope_end {
-            let Some(m) = re.find_at(&text, pos) else {
+            let Some(m) = re.find_at(search_haystack, pos) else {
                 break;
             };
             let start = m.start();
             let end = m.end();
-            if start > scope_end || end > scope_end {
-                break;
-            }
 
             if !self.whole_word || passes_whole_word(&text, start, end) {
                 if self.matches.len() >= limit {
@@ -2005,10 +2012,11 @@ pub fn expand_replace_template(
                             }
                         }
                     } else if i + 6 <= bytes.len()
-                        && template[i + 2..i + 6].bytes().all(|b| b.is_ascii_hexdigit())
+                        && bytes[i + 2..i + 6].iter().all(|b| b.is_ascii_hexdigit())
                     {
-                        if let Some(cp) = u32::from_str_radix(&template[i + 2..i + 6], 16)
+                        if let Some(cp) = std::str::from_utf8(&bytes[i + 2..i + 6])
                             .ok()
+                            .and_then(|hex| u32::from_str_radix(hex, 16).ok())
                             .and_then(char::from_u32)
                         {
                             let mut buf = [0u8; 4];
@@ -2526,5 +2534,30 @@ mod tests {
         };
         let sel_all = widget.handle_key_event(&KeyEvent::new(KeyCode::Enter, alt));
         assert_eq!(sel_all.action, Some(FindReplaceAction::SelectAllMatches));
+    }
+
+    #[test]
+    fn test_expand_replace_template_non_ascii_u_escape_and_find_in_selection_regex() {
+        // Non-ASCII bytes inside `\uXXXX` lookahead must NEVER panic on char boundaries
+        assert_eq!(expand_replace_template(r"\u12🚀", "x", None, true), "12🚀");
+        assert_eq!(expand_replace_template(r"\u123é", "x", None, true), "123é");
+        assert_eq!(expand_replace_template(r"\u0041🚀", "x", None, true), "A🚀");
+
+        // Find-in-Selection must match within scope_start..scope_end rather than breaking early
+        // when a greedy regex against the full buffer would overshoot `scope_end`.
+        let text = "foo aaa foobar zzz bar";
+        let buf = PieceTable::from_str(text);
+        let mut widget = FindReplaceWidget::new();
+        widget.is_regex = true;
+        widget.query = "foo.*bar".into();
+        // Selection covers `"foo aaa foobar"` (cols 0..14); full-text `foo.*bar` reaches col 22!
+        widget.set_find_in_selection(
+            true,
+            Some(Range::new(Position::new(0, 0), Position::new(0, 14))),
+        );
+        widget.compute_matches(&buf);
+        assert_eq!(widget.matches.len(), 1);
+        assert_eq!(widget.matches[0].start_offset, 0);
+        assert_eq!(widget.matches[0].end_offset, 14);
     }
 }

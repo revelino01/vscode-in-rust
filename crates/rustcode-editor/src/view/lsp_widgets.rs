@@ -789,9 +789,10 @@ impl InlayLineLayout {
         let mut cur_x = 0.0_f32;
 
         for (hint_idx, hint) in line_hints {
-            let target_utf16 = hint.position.column.min(line_utf16_len);
-            if target_utf16 > cur_utf16 {
-                let target_byte = utf16_col_to_byte_offset(line_content, target_utf16);
+            let requested_utf16 = hint.position.column.min(line_utf16_len);
+            let target_byte = utf16_col_to_byte_offset(line_content, requested_utf16);
+            let target_utf16 = byte_offset_to_utf16_col(line_content, target_byte);
+            if target_byte > cur_byte {
                 let slice = &line_content[cur_byte..target_byte];
                 let seg_w = font.line_full_width(slice, tab_size);
                 segments.push(InlayLineSegment::Text {
@@ -1729,10 +1730,19 @@ impl PeekViewWidget {
 
         match &key.key {
             KeyCode::ArrowLeft => {
-                let next = if cur.column > 0 {
-                    Position::new(cur.line, cur.column - 1)
-                } else if cur.line > 0 {
-                    Position::new(cur.line - 1, line_u16_len(cur.line - 1))
+                let off = self
+                    .preview_buffer
+                    .position_to_offset(cur.line, cur.column);
+                let next = if off > 0 {
+                    let mut prev = self.preview_buffer.prev_char_boundary(off);
+                    if prev > 0
+                        && self.preview_buffer.get_byte(prev) == Some(b'\n')
+                        && self.preview_buffer.get_byte(prev - 1) == Some(b'\r')
+                    {
+                        prev -= 1;
+                    }
+                    let (nl, nc) = self.preview_buffer.offset_to_position(prev);
+                    Position::new(nl, nc)
                 } else {
                     cur
                 };
@@ -1740,10 +1750,18 @@ impl PeekViewWidget {
                 true
             }
             KeyCode::ArrowRight => {
-                let next = if cur.column < line_u16_len(cur.line) {
-                    Position::new(cur.line, cur.column + 1)
-                } else if cur.line + 1 < line_count {
-                    Position::new(cur.line + 1, 0)
+                let off = self
+                    .preview_buffer
+                    .position_to_offset(cur.line, cur.column);
+                let next = if off < self.preview_buffer.len() {
+                    let mut next_off = self.preview_buffer.next_char_boundary(off);
+                    if self.preview_buffer.get_byte(off) == Some(b'\r')
+                        && self.preview_buffer.get_byte(next_off) == Some(b'\n')
+                    {
+                        next_off = self.preview_buffer.next_char_boundary(next_off);
+                    }
+                    let (nl, nc) = self.preview_buffer.offset_to_position(next_off);
+                    Position::new(nl, nc)
                 } else {
                     cur
                 };
@@ -1753,16 +1771,22 @@ impl PeekViewWidget {
             KeyCode::ArrowUp => {
                 if cur.line > 0 {
                     let nl = cur.line - 1;
-                    self.preview_cursor
-                        .set_primary(Position::new(nl, cur.column.min(line_u16_len(nl))));
+                    let off = self
+                        .preview_buffer
+                        .position_to_offset(nl, cur.column.min(line_u16_len(nl)));
+                    let (sl, sc) = self.preview_buffer.offset_to_position(off);
+                    self.preview_cursor.set_primary(Position::new(sl, sc));
                 }
                 true
             }
             KeyCode::ArrowDown => {
                 if cur.line + 1 < line_count {
                     let nl = cur.line + 1;
-                    self.preview_cursor
-                        .set_primary(Position::new(nl, cur.column.min(line_u16_len(nl))));
+                    let off = self
+                        .preview_buffer
+                        .position_to_offset(nl, cur.column.min(line_u16_len(nl)));
+                    let (sl, sc) = self.preview_buffer.offset_to_position(off);
+                    self.preview_cursor.set_primary(Position::new(sl, sc));
                 }
                 true
             }
@@ -1786,9 +1810,11 @@ impl PeekViewWidget {
                 let (del_s, del_len) = if end > start {
                     (start, end - start)
                 } else if start > 0 {
-                    let full = self.preview_buffer.to_string();
-                    let mut prev = start - 1;
-                    while prev > 0 && !full.is_char_boundary(prev) {
+                    let mut prev = self.preview_buffer.prev_char_boundary(start);
+                    if prev > 0
+                        && self.preview_buffer.get_byte(prev) == Some(b'\n')
+                        && self.preview_buffer.get_byte(prev - 1) == Some(b'\r')
+                    {
                         prev -= 1;
                     }
                     (prev, start - prev)
@@ -1817,9 +1843,13 @@ impl PeekViewWidget {
                 let (del_s, del_len) = if end > start {
                     (start, end - start)
                 } else if start < self.preview_buffer.len() {
-                    let full = self.preview_buffer.to_string();
-                    let step = full[start..].chars().next().map_or(1, char::len_utf8);
-                    (start, step)
+                    let mut next = self.preview_buffer.next_char_boundary(start);
+                    if self.preview_buffer.get_byte(start) == Some(b'\r')
+                        && self.preview_buffer.get_byte(next) == Some(b'\n')
+                    {
+                        next = self.preview_buffer.next_char_boundary(next);
+                    }
+                    (start, next - start)
                 } else {
                     return true;
                 };
@@ -2790,5 +2820,76 @@ mod tests {
             .glyph_runs()
             .iter()
             .any(|r| r.text.contains("cannot be empty")));
+    }
+
+    #[test]
+    fn test_peek_emoji_cursor_backspace_and_inlay_mid_surrogate_layout() {
+        // PeekViewWidget emoji navigation + O(log n) Backspace/Delete without mid-surrogate landing
+        let mut peek = PeekViewWidget::new();
+        peek.open(
+            PeekKind::Definitions,
+            "emoji.rs",
+            0,
+            vec![PeekLocationItem {
+                uri: "file:///emoji.rs".into(),
+                display_path: "emoji.rs".into(),
+                range: Range::new(Position::new(0, 0), Position::new(0, 3)),
+                preview_lines: vec![(0, "🚀a".into())],
+                preview_match_line: 0,
+            }],
+        );
+        peek.set_preview_focused(true);
+        peek.preview_cursor.set_primary(Position::new(0, 0));
+
+        assert!(peek.handle_preview_key(&KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())));
+        assert_eq!(peek.preview_cursor.primary().active, Position::new(0, 2));
+        assert!(peek.handle_preview_key(&KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())));
+        assert_eq!(peek.preview_cursor.primary().active, Position::new(0, 3));
+        assert!(peek.handle_preview_key(&KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none())));
+        assert_eq!(peek.preview_cursor.primary().active, Position::new(0, 2));
+        assert!(peek.handle_preview_key(&KeyEvent::new(KeyCode::Backspace, Modifiers::none())));
+        assert_eq!(peek.preview_text(), "a");
+        assert!(peek.handle_preview_key(&KeyEvent::new(KeyCode::Delete, Modifiers::none())));
+        assert_eq!(peek.preview_text(), "");
+
+        // InlayLineLayout with a mid-surrogate hint column (col 1 inside "🚀") must snap cleanly
+        // and keep all Text segment byte/utf16 ranges strictly synchronized.
+        let font = FontMetrics::default_monospace();
+        let line = "🚀a";
+        let hints = vec![
+            EditorInlayHint {
+                position: Position::new(0, 1), // mid-surrogate!
+                label: "bad_mid".into(),
+                is_type: true,
+                padding_left: true,
+                padding_right: true,
+                tooltip: None,
+            },
+            EditorInlayHint {
+                position: Position::new(0, 2), // after 🚀
+                label: ": char".into(),
+                is_type: true,
+                padding_left: true,
+                padding_right: false,
+                tooltip: None,
+            },
+        ];
+        let layout = InlayLineLayout::compute(0, line, &hints, &font, 4);
+        for seg in &layout.segments {
+            if let InlayLineSegment::Text {
+                byte_start,
+                byte_end,
+                utf16_start,
+                utf16_end,
+                ..
+            } = *seg
+            {
+                assert!(line.is_char_boundary(byte_start));
+                assert!(line.is_char_boundary(byte_end));
+                assert_eq!(byte_offset_to_utf16_col(line, byte_start), utf16_start);
+                assert_eq!(byte_offset_to_utf16_col(line, byte_end), utf16_end);
+            }
+        }
+        assert!(layout.utf16_col_to_x(line, 2, &font, 4) > layout.utf16_col_to_x(line, 0, &font, 4));
     }
 }

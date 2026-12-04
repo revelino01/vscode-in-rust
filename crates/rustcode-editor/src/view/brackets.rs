@@ -676,6 +676,90 @@ pub fn compute_visible_brackets_with_cursor(
         }
     }
 
+    // Bounded forward scan past `last_line` so enclosing blocks whose closing bracket lies
+    // below the viewport still resolve their exact closing pair and active guide.
+    if let Some(cur) = cursor {
+        if !stack.is_empty() && last_line + 1 < line_count {
+            let forward_end = last_line
+                .saturating_add(BRACKET_MATCH_MAX_LINE_WINDOW)
+                .min(line_count - 1);
+            for line_idx in (last_line + 1)..=forward_end {
+                if !stack
+                    .iter()
+                    .any(|e| Position::new(e.open_line, e.open_col) <= cur)
+                {
+                    break;
+                }
+                let Some(line) = buf.get_line_content(line_idx) else {
+                    continue;
+                };
+                let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let line_brackets = lex.scan_line_brackets(&line);
+                for (byte_idx, b) in line_brackets {
+                    let utf16_col = byte_offset_to_utf16_col(&line, byte_idx);
+                    if is_open_bracket(b) {
+                        let depth = stack.len();
+                        stack.push(StackEntry {
+                            open_byte: b,
+                            depth,
+                            open_line: line_idx,
+                            open_col: utf16_col,
+                            indent_col,
+                        });
+                    } else if let Some(expected_open) = matching_open(b) {
+                        let popped = if stack
+                            .last()
+                            .is_some_and(|entry| entry.open_byte == expected_open)
+                        {
+                            stack.pop()
+                        } else {
+                            None
+                        };
+                        if let Some(entry) = popped {
+                            if entry.open_line <= last_line {
+                                let color = cfg.palette[entry.depth % cfg.palette.len()];
+                                if entry.open_line >= start_line
+                                    && entry.open_col > entry.indent_col
+                                    && cfg.guides_enabled
+                                {
+                                    horizontal_guides.push(HorizontalBracketGuide {
+                                        line: entry.open_line,
+                                        start_col: entry.indent_col,
+                                        end_col: entry.open_col,
+                                        color: color.with_alpha(0.45),
+                                        is_active: false,
+                                    });
+                                }
+                                matched_pairs.push((
+                                    Position::new(entry.open_line, entry.open_col),
+                                    Position::new(line_idx, utf16_col),
+                                    entry.depth,
+                                    entry.indent_col,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            // If an enclosing block extends even further past `forward_end`, include the
+            // still-open stack entries so huge functions still highlight active guides.
+            if forward_end + 1 < line_count {
+                let fallback_close = Position::new(line_count - 1, 0).max(cur);
+                for entry in &stack {
+                    let open_pos = Position::new(entry.open_line, entry.open_col);
+                    if open_pos <= cur {
+                        matched_pairs.push((
+                            open_pos,
+                            fallback_close,
+                            entry.depth,
+                            entry.indent_col,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // Determine active bracket guide enclosing `cursor` (innermost matched pair containing cursor)
     let active_guide = cursor.and_then(|cur| {
         let innermost = matched_pairs
@@ -823,5 +907,35 @@ fn parse<'a, 'b>(input: &'a str) -> &'b str {
         assert!(!active.vertical_guides.is_empty());
         assert!(!active.horizontal_guides.is_empty());
         assert!(analysis.horizontal_guides.iter().any(|g| g.is_active));
+    }
+
+    #[test]
+    fn test_active_bracket_guide_when_closing_bracket_is_below_viewport() {
+        let mut src = String::from("fn large_fn() {\n");
+        for i in 1..119 {
+            src.push_str(&format!("    let x_{i} = {i};\n"));
+        }
+        src.push_str("}\n");
+        let buf = PieceTable::from_str(&src);
+        let cfg = BracketColorConfig::default();
+
+        // Viewport only shows lines 0..=25; closing `}` is way off-screen on line 119!
+        let analysis = compute_visible_brackets_with_cursor(
+            &buf,
+            0,
+            25,
+            Some(Position::new(10, 8)),
+            "rust",
+            &cfg,
+        );
+        let active = analysis
+            .active_guide
+            .expect("active guide must resolve when closing bracket is below viewport");
+        assert_eq!(active.open_pos, Position::new(0, 14));
+        assert_eq!(active.close_pos, Position::new(119, 0));
+        assert_eq!(active.vertical_guides.len(), 25); // lines 1..=25
+        assert_eq!(active.vertical_guides[0].line, 1);
+        assert_eq!(active.vertical_guides.last().unwrap().line, 25);
+        assert!(active.horizontal_guides.iter().any(|g| g.line == 0 && g.is_active));
     }
 }

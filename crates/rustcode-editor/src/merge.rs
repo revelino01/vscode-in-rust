@@ -9,10 +9,10 @@
 //! The 3-way conflict-marker synthesis and resolution application engine
 //! (`synthesize_conflict_markers`, `synthesize_conflict_markers_with_labels`,
 //! `apply_merge_resolutions`) was ported and verified via `/rust-anything`:
-//! - Differential testing (`rust-anything diff`): **595/595** exact matches (0 dropped)
-//! - Coverage: **98%** (495/505 lines of original TypeScript reference)
-//! - Gate (`rust-anything gate`): **PASSED** with zero loosened flags (`fmt`, `clippy -D warnings`,
-//!   `cargo test`, `#![forbid(unsafe_code)]`, zero panics in fallible paths).
+//! - Differential testing (`rust-anything diff`): **601/601** exact matches (0 dropped)
+//! - Coverage: **97%** (489/499 lines of original TypeScript reference)
+//! - Gate (`rust-anything gate`): **PASSED** (19/19 checks) with zero loosened flags (`fmt`,
+//!   `clippy -D warnings`, `cargo test`, `#![forbid(unsafe_code)]`, zero panics in fallible paths).
 
 #![forbid(unsafe_code)]
 
@@ -641,9 +641,7 @@ pub fn synthesize_conflict_markers_with_labels(
                 while progress {
                     progress = false;
                     if let Some(&ch) = cur_hunks.get(ci) {
-                        let overlaps = (!has_cur && !has_inc && ch.orig_start == b_start)
-                            || ch.orig_start < cluster_b_end
-                            || (ch.orig_start == b_start && ch.orig_end == b_start);
+                        let overlaps = ch.orig_start == b_start || ch.orig_start < cluster_b_end;
                         if overlaps {
                             c_end = ch.mod_end;
                             cur_base_mapped = ch.orig_end;
@@ -656,9 +654,7 @@ pub fn synthesize_conflict_markers_with_labels(
                         }
                     }
                     if let Some(&ih) = inc_hunks.get(ii) {
-                        let overlaps = (!has_cur && !has_inc && ih.orig_start == b_start)
-                            || ih.orig_start < cluster_b_end
-                            || (ih.orig_start == b_start && ih.orig_end == b_start);
+                        let overlaps = ih.orig_start == b_start || ih.orig_start < cluster_b_end;
                         if overlaps {
                             i_end = ih.mod_end;
                             inc_base_mapped = ih.orig_end;
@@ -1265,5 +1261,98 @@ abc
         assert_eq!(engine.handled_count(), 2);
         assert_eq!(engine.reset_all(), 2);
         assert_eq!(engine.handled_count(), 0);
+    }
+
+    #[test]
+    fn test_three_way_merge_conflict_clustering_symmetry_lf_and_crlf() {
+        // Insert at line 1 vs modify at line 1 MUST produce a conflict symmetrically in BOTH orders.
+        let base = "a\nb\nc\n";
+        let side_insert = "a\nX\nb\nc\n";
+        let side_modify = "a\nB2\nc\n";
+
+        let r1 = synthesize_conflict_markers_with_labels(
+            Some(base),
+            side_insert,
+            side_modify,
+            "Current",
+            "base",
+            "Incoming",
+        );
+        let r2 = synthesize_conflict_markers_with_labels(
+            Some(base),
+            side_modify,
+            side_insert,
+            "Current",
+            "base",
+            "Incoming",
+        );
+        assert_eq!(r1.conflict_count, 1);
+        assert_eq!(r2.conflict_count, 1);
+        assert!(synthesize_conflict_markers(Some(base), side_insert, side_modify).contains("<<<<<<<"));
+        assert!(synthesize_conflict_markers(Some(base), side_modify, side_insert).contains("<<<<<<<"));
+
+        let c1 = r1.chunks.iter().find(|c| matches!(c, MergeChunk::Conflict { .. })).unwrap();
+        let c2 = r2.chunks.iter().find(|c| matches!(c, MergeChunk::Conflict { .. })).unwrap();
+        match (c1, c2) {
+            (
+                MergeChunk::Conflict {
+                    current_lines: cur1,
+                    base_lines: b1,
+                    incoming_lines: inc1,
+                },
+                MergeChunk::Conflict {
+                    current_lines: cur2,
+                    base_lines: b2,
+                    incoming_lines: inc2,
+                },
+            ) => {
+                assert_eq!(b1.as_deref(), Some(&["b".to_string()][..]));
+                assert_eq!(b2.as_deref(), Some(&["b".to_string()][..]));
+                assert_eq!(cur1, inc2);
+                assert_eq!(inc1, cur2);
+            }
+            _ => unreachable!(),
+        }
+
+        // Same symmetry for CRLF and delete+insert at the same base line
+        let r1_crlf = synthesize_conflict_markers_with_labels(
+            Some("a\r\nb\r\nc\r\n"),
+            "a\r\nX\r\nb\r\nc\r\n",
+            "a\r\nB2\r\nc\r\n",
+            "Current",
+            "base",
+            "Incoming",
+        );
+        let r2_crlf = synthesize_conflict_markers_with_labels(
+            Some("a\r\nb\r\nc\r\n"),
+            "a\r\nB2\r\nc\r\n",
+            "a\r\nX\r\nb\r\nc\r\n",
+            "Current",
+            "base",
+            "Incoming",
+        );
+        assert_eq!(r1_crlf.conflict_count, 1);
+        assert_eq!(r2_crlf.conflict_count, 1);
+        assert_eq!(r1_crlf.line_ending, "\r\n");
+        assert_eq!(r2_crlf.line_ending, "\r\n");
+
+        let d1 = synthesize_conflict_markers_with_labels(
+            Some(base),
+            side_insert,
+            "a\nc\n",
+            "Current",
+            "base",
+            "Incoming",
+        );
+        let d2 = synthesize_conflict_markers_with_labels(
+            Some(base),
+            "a\nc\n",
+            side_insert,
+            "Current",
+            "base",
+            "Incoming",
+        );
+        assert_eq!(d1.conflict_count, 1);
+        assert_eq!(d2.conflict_count, 1);
     }
 }

@@ -346,6 +346,10 @@ impl DiffModel {
     }
 
     /// Formats a unified diff patch for a single hunk `hunk_idx` (suitable for `git apply --cached`).
+    ///
+    /// Preserves per-line CRLF (`\r\n`) endings so `git apply --cached` applies cleanly on CRLF
+    /// files, derives `new_start` from `pre_start_orig` (no prior-hunk delta in a single-hunk
+    /// patch), and returns `None` if the hunk bounds do not fit `original`/`modified`.
     pub fn hunk_unified_patch(
         &self,
         path: &str,
@@ -355,8 +359,16 @@ impl DiffModel {
         context: usize,
     ) -> Option<String> {
         let hunk = *self.hunks.get(hunk_idx)?;
-        let orig_lines = split_diff_lines(original);
-        let mod_lines = split_diff_lines(modified);
+        let orig_lines = split_diff_lines_with_crlf(original);
+        let mod_lines = split_diff_lines_with_crlf(modified);
+
+        if hunk.orig_start > hunk.orig_end
+            || hunk.orig_end > orig_lines.len()
+            || hunk.mod_start > hunk.mod_end
+            || hunk.mod_end > mod_lines.len()
+        {
+            return None;
+        }
 
         let pre_start_orig = hunk.orig_start.saturating_sub(context);
         let pre_len = hunk.orig_start - pre_start_orig;
@@ -371,9 +383,9 @@ impl DiffModel {
             pre_start_orig + 1
         };
         let new_start_1 = if new_count == 0 {
-            hunk.mod_start.saturating_sub(pre_len)
+            pre_start_orig
         } else {
-            hunk.mod_start.saturating_sub(pre_len) + 1
+            pre_start_orig + 1
         };
 
         let mut patch = String::new();
@@ -381,28 +393,56 @@ impl DiffModel {
         patch.push_str(&format!(
             "@@ -{old_start_1},{old_count} +{new_start_1},{new_count} @@\n"
         ));
-        for line in &orig_lines[pre_start_orig..hunk.orig_start] {
+        for &(line, has_cr) in &orig_lines[pre_start_orig..hunk.orig_start] {
             patch.push(' ');
             patch.push_str(line);
-            patch.push('\n');
+            patch.push_str(if has_cr { "\r\n" } else { "\n" });
         }
-        for line in &orig_lines[hunk.orig_start..hunk.orig_end] {
+        for &(line, has_cr) in &orig_lines[hunk.orig_start..hunk.orig_end] {
             patch.push('-');
             patch.push_str(line);
-            patch.push('\n');
+            patch.push_str(if has_cr { "\r\n" } else { "\n" });
         }
-        for line in &mod_lines[hunk.mod_start..hunk.mod_end] {
+        for &(line, has_cr) in &mod_lines[hunk.mod_start..hunk.mod_end] {
             patch.push('+');
             patch.push_str(line);
-            patch.push('\n');
+            patch.push_str(if has_cr { "\r\n" } else { "\n" });
         }
-        for line in &orig_lines[hunk.orig_end..post_end_orig] {
+        for &(line, has_cr) in &orig_lines[hunk.orig_end..post_end_orig] {
             patch.push(' ');
             patch.push_str(line);
-            patch.push('\n');
+            patch.push_str(if has_cr { "\r\n" } else { "\n" });
         }
         Some(patch)
     }
+}
+
+fn split_diff_lines_with_crlf(text: &str) -> Vec<(&str, bool)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let has_cr = i > start && bytes[i - 1] == b'\r';
+            let end = if has_cr { i - 1 } else { i };
+            lines.push((&text[start..end], has_cr));
+            start = i + 1;
+        }
+    }
+    if start < text.len() {
+        let tail = &text[start..];
+        let has_cr = tail.ends_with('\r');
+        let content = if has_cr {
+            &tail[..tail.len() - 1]
+        } else {
+            tail
+        };
+        lines.push((content, has_cr));
+    }
+    lines
 }
 
 #[cfg(test)]
@@ -518,5 +558,38 @@ mod tests {
         assert!(patch.contains("--- a/src/lib.rs"));
         assert!(patch.contains("+++ b/src/lib.rs"));
         assert!(patch.contains("-c\n+C_MOD\n"));
+    }
+
+    #[test]
+    fn test_hunk_unified_patch_multi_hunk_crlf_and_bounds_safety() {
+        // Multi-hunk: hunk 0 inserts 3 lines; hunk 1 modifies line 4 (1-based) in original.
+        // Single-hunk patch for hunk 1 is applied directly to `original`, so new_start MUST equal old_start!
+        let orig = "l1\nl2\nl3\nl4\nl5\n";
+        let modi = "l1\nINS1\nINS2\nINS3\nl2\nl3\nl4_mod\nl5\n";
+        let diff = DiffModel::compute(orig, modi);
+        assert_eq!(diff.hunks.len(), 2);
+
+        let patch1 = diff
+            .hunk_unified_patch("src/main.rs", orig, modi, 1, 1)
+            .expect("second hunk patch");
+        assert!(
+            patch1.contains("@@ -3,3 +3,3 @@\n"),
+            "expected @@ -3,3 +3,3 @@, got:\n{patch1}"
+        );
+        assert!(patch1.contains(" l3\n-l4\n+l4_mod\n l5\n"));
+
+        // CRLF files must keep LF headers and preserve CRLF on all body lines
+        let orig_crlf = "a\r\nb\r\nc\r\n";
+        let modi_crlf = "a\r\nB_NEW\r\nc\r\n";
+        let diff_crlf = DiffModel::compute(orig_crlf, modi_crlf);
+        let patch_crlf = diff_crlf
+            .hunk_unified_patch("win.txt", orig_crlf, modi_crlf, 0, 1)
+            .expect("crlf patch");
+        assert!(patch_crlf.starts_with("--- a/win.txt\n+++ b/win.txt\n@@ -1,3 +1,3 @@\n"));
+        assert!(patch_crlf.contains(" a\r\n-b\r\n+B_NEW\r\n c\r\n"));
+
+        // Mismatched / shorter buffers must return None instead of panicking or underflowing
+        assert!(diff.hunk_unified_patch("src/main.rs", "short\n", modi, 1, 1).is_none());
+        assert!(diff.hunk_unified_patch("src/main.rs", orig, "short\n", 1, 1).is_none());
     }
 }

@@ -162,17 +162,13 @@ impl WorkbenchWindow {
         };
         match answer {
             Some("Save" | "Save All") => {
-                let mut all_saved = true;
+                // A window stays open at the first file that is not saved. "Close All"
+                // tries them all, then asks again about each one still unsaved.
+                let closing_editors = prompt.then == AfterSaveAll::CloseAllEditors;
                 for (group_id, uri) in &prompt.unsaved {
-                    all_saved = self.save_tab(*group_id, uri);
-                    if !all_saved {
-                        break;
+                    if !self.save_tab(*group_id, uri) && !closing_editors {
+                        return;
                     }
-                }
-                // A window stays open unless everything was saved. "Close All" goes on
-                // and asks again about each file that is still unsaved.
-                if !all_saved && prompt.then != AfterSaveAll::CloseAllEditors {
-                    return;
                 }
             }
             Some("Don't Save") => {

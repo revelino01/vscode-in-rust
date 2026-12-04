@@ -338,6 +338,12 @@ pub struct TextMateStackFrame {
     pub end_pattern: Option<String>,
     pub while_pattern: Option<String>,
     pub content_scope: Option<String>,
+    /// Full TextMate scope stack for this rule's `name` (before `contentName` is pushed).
+    pub name_scopes: Vec<String>,
+    /// Full TextMate scope stack inside this rule's content (`name` + `contentName`).
+    pub content_scopes: Vec<String>,
+    /// Whether this frame's `begin` rule consumed the virtual trailing `\n`, enabling `\G` at col 0 on the next line.
+    pub begin_rule_captured_eol: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,9 +371,34 @@ pub trait Grammar: Send + Sync {
             .map(|s| (*s).to_string())
             .collect()
     }
+    /// Optional TextMate root `scopeName` (e.g. `"source.rust"`, `"text.html.basic"`).
+    fn scope_name(&self) -> Option<&str> {
+        None
+    }
+    /// Whether this grammar is backed by the TextMate rule engine.
+    fn is_textmate(&self) -> bool {
+        false
+    }
+    /// Whether this grammar should take highlighting precedence over bundled `tree-sitter`
+    /// (true for user/extension-contributed TextMate overrides, false for built-in defaults).
+    fn prefer_over_tree_sitter(&self) -> bool {
+        false
+    }
     fn tokenize_line(
         &self,
         line: &str,
         state: Option<&GrammarState>,
     ) -> (Vec<TokenSpan>, Option<GrammarState>);
+
+    /// Tokenize a line at a specific 0-based `line_idx` in the document.
+    /// Grammars sensitive to start-of-document anchors (such as TextMate `\A`) override
+    /// this so `\A` only matches on `line_idx == 0` even after the stack returns to root.
+    fn tokenize_line_at(
+        &self,
+        _line_idx: usize,
+        line: &str,
+        state: Option<&GrammarState>,
+    ) -> (Vec<TokenSpan>, Option<GrammarState>) {
+        self.tokenize_line(line, state)
+    }
 }

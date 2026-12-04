@@ -1,0 +1,100 @@
+{
+  "name": "Nix",
+  "scopeName": "source.nix",
+  "fileTypes": [
+    "nix"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "/\\*",
+      "end": "\\*/",
+      "name": "comment.block.nix"
+    },
+    {
+      "begin": "''",
+      "end": "''(?!['$])",
+      "name": "string.quoted.other.nix",
+      "patterns": [
+        {
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "name": "meta.embedded.nix",
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.nix",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.nix"
+        },
+        {
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "name": "meta.embedded.nix",
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "match": "\\b(let|in|with|rec|inherit|if|then|else|assert|or|import|builtins|throw|abort)\\b",
+      "name": "keyword.control.nix"
+    },
+    {
+      "match": "\\b(true|false|null)\\b",
+      "name": "constant.language.nix"
+    },
+    {
+      "match": "\\./[a-zA-Z0-9_./+-]+|<[a-zA-Z0-9_./+-]+>",
+      "name": "string.unquoted.path.nix"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.nix"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.nix"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.nix"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.nix"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.nix"
+        }
+      ]
+    }
+  }
+}

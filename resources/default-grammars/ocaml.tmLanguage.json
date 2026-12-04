@@ -1,0 +1,74 @@
+{
+  "name": "OCaml",
+  "scopeName": "source.ocaml",
+  "fileTypes": [
+    "ml",
+    "mli"
+  ],
+  "patterns": [
+    {
+      "begin": "\\(\\*",
+      "end": "\\*\\)",
+      "name": "comment.block.ocaml"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.ocaml",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.ocaml"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.ocaml",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.ocaml"
+        }
+      ]
+    },
+    {
+      "match": "\\b(let|rec|in|and|if|then|else|match|with|function|fun|for|to|downto|while|do|done|try|exception|raise|type|of|module|struct|sig|end|functor|open|include|val|mutable|when|as|begin|ref)\\b",
+      "name": "keyword.control.ocaml"
+    },
+    {
+      "match": "\\b(true|false|Some|None|Ok|Error)\\b",
+      "name": "constant.language.ocaml"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_']*)\\b",
+      "name": "entity.name.type.ocaml"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.ocaml"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.ocaml"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.ocaml"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.ocaml"
+        }
+      ]
+    }
+  }
+}

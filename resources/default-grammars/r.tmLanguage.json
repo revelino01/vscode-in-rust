@@ -1,0 +1,88 @@
+{
+  "name": "R",
+  "scopeName": "source.r",
+  "fileTypes": [
+    "r",
+    "rmd"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.r",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.r"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.r",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.r"
+        }
+      ]
+    },
+    {
+      "match": "\\b(if|else|repeat|while|for|in|next|break|return|function|library|require)\\b",
+      "name": "keyword.control.r"
+    },
+    {
+      "match": "\\b(TRUE|FALSE|T|F|NULL|NA|NA_integer_|NA_real_|NA_character_|Inf|NaN)\\b",
+      "name": "constant.language.r"
+    },
+    {
+      "match": "<-|->|<<-|%>%|\\|>",
+      "name": "keyword.operator.r"
+    },
+    {
+      "match": "\\b([a-zA-Z.][a-zA-Z0-9_.]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.r"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.r"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.r"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.r"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.r"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.r"
+        }
+      ]
+    }
+  }
+}

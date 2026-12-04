@@ -1,0 +1,82 @@
+{
+  "name": "Haskell",
+  "scopeName": "source.haskell",
+  "fileTypes": [
+    "hs",
+    "lhs"
+  ],
+  "patterns": [
+    {
+      "begin": "\\{-",
+      "end": "-\\}",
+      "name": "comment.block.haskell"
+    },
+    {
+      "match": "--.*$",
+      "name": "comment.line.double-dash.haskell"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.haskell",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.haskell"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.haskell",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.haskell"
+        }
+      ]
+    },
+    {
+      "match": "\\b(module|import|qualified|as|hiding|where|let|in|do|case|of|if|then|else|data|newtype|type|class|instance|deriving|default|infix|infixl|infixr|forall|foreign)\\b",
+      "name": "keyword.control.haskell"
+    },
+    {
+      "match": "\\b(True|False|Nothing|Just|Left|Right|EQ|LT|GT)\\b",
+      "name": "constant.language.haskell"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_']*)\\b",
+      "name": "entity.name.type.haskell"
+    },
+    {
+      "match": "::|->|<-|=>|\\\\",
+      "name": "keyword.operator.haskell"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.haskell"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.haskell"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.haskell"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.haskell"
+        }
+      ]
+    }
+  }
+}

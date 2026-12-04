@@ -1,0 +1,108 @@
+{
+  "name": "Ruby",
+  "scopeName": "source.ruby",
+  "fileTypes": [
+    "rb",
+    "rake",
+    "gemspec"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "=begin\\b",
+      "end": "^=end\\b",
+      "name": "comment.block.ruby"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.ruby",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.ruby"
+        },
+        {
+          "begin": "#\\{",
+          "end": "\\}",
+          "name": "meta.embedded.ruby",
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.ruby",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.ruby"
+        }
+      ]
+    },
+    {
+      "match": ":[a-zA-Z_][a-zA-Z0-9_]*[?!]?",
+      "name": "constant.other.symbol.ruby"
+    },
+    {
+      "match": "@@?[a-zA-Z_][a-zA-Z0-9_]*|\\$[a-zA-Z0-9_]+",
+      "name": "variable.other.ruby"
+    },
+    {
+      "match": "\\b(if|elsif|else|unless|case|when|while|until|for|in|do|end|begin|rescue|ensure|raise|return|yield|break|next|redo|retry|then|and|or|not|require|require_relative|include|extend|prepend)\\b",
+      "name": "keyword.control.ruby"
+    },
+    {
+      "match": "\\b(def|class|module|alias|undef|attr_reader|attr_writer|attr_accessor|private|protected|public|lambda|proc)\\b",
+      "name": "storage.type.ruby"
+    },
+    {
+      "match": "\\b(true|false|nil|self|super|__FILE__|__LINE__)\\b",
+      "name": "constant.language.ruby"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.ruby"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "#.*$",
+          "name": "comment.line.number-sign.ruby"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.ruby"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.ruby"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.ruby"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.ruby"
+        }
+      ]
+    }
+  }
+}

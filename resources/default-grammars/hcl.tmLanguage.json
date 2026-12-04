@@ -1,0 +1,111 @@
+{
+  "name": "HCL / Terraform",
+  "scopeName": "source.hcl",
+  "fileTypes": [
+    "tf",
+    "tfvars",
+    "hcl"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "match": "#.*$",
+      "name": "comment.line.number-sign.hcl"
+    },
+    {
+      "begin": "<<-?([A-Za-z_][A-Za-z0-9_]*)",
+      "end": "^\\s*\\1$",
+      "name": "string.unquoted.heredoc.hcl"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.hcl",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.hcl"
+        },
+        {
+          "begin": "\\$\\{",
+          "end": "\\}",
+          "name": "meta.interpolation.hcl",
+          "patterns": [
+            {
+              "include": "$self"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "match": "\\b(resource|data|variable|output|locals|module|provider|terraform|required_providers|backend|provisioner|lifecycle|dynamic|content|for|in|if)\\b",
+      "name": "keyword.control.hcl"
+    },
+    {
+      "match": "\\b(string|number|bool|list|set|map|object|tuple|any)\\b",
+      "name": "storage.type.hcl"
+    },
+    {
+      "match": "\\b(true|false|null)\\b",
+      "name": "constant.language.hcl"
+    },
+    {
+      "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "support.function.hcl"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.hcl"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.hcl"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.hcl"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.hcl"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.hcl"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.hcl"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.hcl"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.hcl"
+        }
+      ]
+    }
+  }
+}

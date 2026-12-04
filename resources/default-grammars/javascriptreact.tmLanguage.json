@@ -1,0 +1,155 @@
+{
+  "name": "JavaScript JSX",
+  "scopeName": "source.js.jsx",
+  "fileTypes": [
+    "jsx"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "include": "#strings"
+    },
+    {
+      "match": "(</?)([A-Z][A-Za-z0-9_.$]*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.tag.jsx"
+        },
+        "2": {
+          "name": "support.class.component.jsx"
+        }
+      }
+    },
+    {
+      "match": "(</?)([a-z][a-z0-9-]*)",
+      "captures": {
+        "1": {
+          "name": "punctuation.definition.tag.jsx"
+        },
+        "2": {
+          "name": "entity.name.tag.jsx"
+        }
+      }
+    },
+    {
+      "match": "/?>",
+      "name": "punctuation.definition.tag.jsx"
+    },
+    {
+      "match": "\\b(import|export|from|default|as|if|else|for|while|do|switch|case|break|continue|return|try|catch|finally|throw|await|yield|new|delete|typeof|instanceof|in|of)\\b",
+      "name": "keyword.control.jsx"
+    },
+    {
+      "match": "\\b(const|let|var|function|class|extends|static|async|get|set)\\b",
+      "name": "storage.type.jsx"
+    },
+    {
+      "match": "\\b(true|false|null|undefined|NaN|Infinity|this|super)\\b",
+      "name": "constant.language.jsx"
+    },
+    {
+      "match": "\\b([a-zA-Z_$][a-zA-Z0-9_$]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.jsx"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.jsx"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.jsx"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.jsx"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.jsx"
+        }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        {
+          "begin": "\"",
+          "end": "\"",
+          "name": "string.quoted.double.jsx",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.jsx"
+            }
+          ]
+        },
+        {
+          "begin": "'",
+          "end": "'",
+          "name": "string.quoted.single.jsx",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.jsx"
+            }
+          ]
+        },
+        {
+          "begin": "`",
+          "end": "`",
+          "name": "string.template.jsx",
+          "patterns": [
+            {
+              "match": "\\\\.",
+              "name": "constant.character.escape.jsx"
+            },
+            {
+              "begin": "\\$\\{",
+              "end": "\\}",
+              "name": "meta.template.expression.jsx",
+              "patterns": [
+                {
+                  "include": "$self"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.jsx"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.jsx"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.jsx"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.jsx"
+        }
+      ]
+    }
+  }
+}

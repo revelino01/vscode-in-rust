@@ -1,0 +1,101 @@
+{
+  "name": "Solidity",
+  "scopeName": "source.solidity",
+  "fileTypes": [
+    "sol"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.solidity",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.solidity"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.solidity",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.solidity"
+        }
+      ]
+    },
+    {
+      "match": "\\b(pragma|solidity|import|as|from|is|if|else|for|while|do|break|continue|return|try|catch|revert|require|assert|emit|new|delete|using|unchecked)\\b",
+      "name": "keyword.control.solidity"
+    },
+    {
+      "match": "\\b(contract|abstract|interface|library|struct|enum|function|constructor|fallback|receive|modifier|event|error|type|mapping|public|private|internal|external|pure|view|payable|virtual|override|constant|immutable|memory|storage|calldata|indexed|anonymous|returns)\\b",
+      "name": "storage.type.solidity"
+    },
+    {
+      "match": "\\b(address|bool|string|bytes[0-9]*|u?int[0-9]*)\\b",
+      "name": "support.type.solidity"
+    },
+    {
+      "match": "\\b(true|false|wei|gwei|ether|seconds|minutes|hours|days|weeks|msg|block|tx|this|super)\\b",
+      "name": "constant.language.solidity"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.solidity"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.solidity"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.solidity"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.solidity"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.solidity"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.solidity"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.solidity"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.solidity"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.solidity"
+        }
+      ]
+    }
+  }
+}

@@ -1,5 +1,6 @@
 //! Incremental syntax highlighting, grammar registry, tokenization pipeline, and scope resolution.
 
+pub mod builtin_grammars;
 pub mod c;
 pub mod cpp;
 pub mod css;
@@ -15,6 +16,7 @@ pub mod rust;
 pub mod scope;
 pub mod semantic;
 pub mod textmate;
+pub mod tm_engine;
 pub mod toml;
 #[cfg(feature = "desktop")]
 pub mod treesitter;
@@ -41,6 +43,10 @@ pub use semantic::{
 pub use textmate::{
     load_textmate_contribution, map_tm_scope_to_syntax_scope, GrammarContribution,
     TextMateGrammar,
+};
+pub use tm_engine::{
+    match_injection_selector, replace_scope_captures, substitute_backreferences,
+    transform_onig_pattern, TextMateRepository,
 };
 pub use toml::TomlGrammar;
 #[cfg(feature = "desktop")]

@@ -1,0 +1,64 @@
+{
+  "name": "Clojure",
+  "scopeName": "source.clojure",
+  "fileTypes": [
+    "clj",
+    "cljs",
+    "cljc",
+    "edn"
+  ],
+  "patterns": [
+    {
+      "match": ";.*$",
+      "name": "comment.line.semicolon.clojure"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.clojure",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.clojure"
+        }
+      ]
+    },
+    {
+      "match": "::?[a-zA-Z0-9_.*+!/?-]+",
+      "name": "constant.other.keyword.clojure"
+    },
+    {
+      "match": "\\b(ns|def|defn|defn-|defmacro|defmethod|defmulti|defprotocol|defrecord|deftype|let|fn|if|when|cond|case|do|loop|recur|try|catch|finally|throw|require|import|use)\\b",
+      "name": "keyword.control.clojure"
+    },
+    {
+      "match": "\\b(true|false|nil)\\b",
+      "name": "constant.language.clojure"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.clojure"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.clojure"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.clojure"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.clojure"
+        }
+      ]
+    }
+  }
+}

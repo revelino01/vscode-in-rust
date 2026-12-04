@@ -1,0 +1,87 @@
+{
+  "name": "SQL",
+  "scopeName": "source.sql",
+  "fileTypes": [
+    "sql",
+    "ddl",
+    "dml"
+  ],
+  "patterns": [
+    {
+      "match": "--.*$",
+      "name": "comment.line.double-dash.sql"
+    },
+    {
+      "begin": "/\\*",
+      "end": "\\*/",
+      "name": "comment.block.sql"
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.sql",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.sql"
+        }
+      ]
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.sql",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.sql"
+        }
+      ]
+    },
+    {
+      "match": "(?i)\\b(SELECT|DISTINCT|FROM|WHERE|JOIN|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|ON|GROUP|BY|HAVING|ORDER|ASC|DESC|LIMIT|OFFSET|UNION|ALL|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|DROP|TABLE|VIEW|INDEX|TRIGGER|FUNCTION|PROCEDURE|DATABASE|SCHEMA|PRIMARY|KEY|FOREIGN|REFERENCES|UNIQUE|CHECK|DEFAULT|CONSTRAINT|CASE|WHEN|THEN|ELSE|END|AS|AND|OR|NOT|IN|IS|EXISTS|BETWEEN|LIKE|ILIKE|WITH|RECURSIVE|RETURNING|BEGIN|COMMIT|ROLLBACK|TRANSACTION|EXPLAIN|ANALYZE)\\b",
+      "name": "keyword.control.sql"
+    },
+    {
+      "match": "(?i)\\b(INT|INTEGER|BIGINT|SMALLINT|TINYINT|SERIAL|BIGSERIAL|VARCHAR|CHAR|TEXT|BOOLEAN|BOOL|DATE|TIME|TIMESTAMP|TIMESTAMPTZ|NUMERIC|DECIMAL|REAL|FLOAT|DOUBLE|BLOB|BYTEA|JSON|JSONB|UUID)\\b",
+      "name": "storage.type.sql"
+    },
+    {
+      "match": "(?i)\\b(TRUE|FALSE|NULL)\\b",
+      "name": "constant.language.sql"
+    },
+    {
+      "match": "(?i)\\b(COUNT|SUM|AVG|MIN|MAX|COALESCE|NULLIF|CAST|NOW|CURRENT_TIMESTAMP|LOWER|UPPER|SUBSTRING|CONCAT)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "support.function.sql"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.sql"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.sql"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.sql"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.sql"
+        }
+      ]
+    }
+  }
+}

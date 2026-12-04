@@ -1,0 +1,108 @@
+{
+  "name": "Objective-C",
+  "scopeName": "source.objc",
+  "fileTypes": [
+    "m"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "match": "^\\s*#(import|include|define|ifdef|ifndef|endif|pragma)\\b.*$",
+      "name": "keyword.other.preprocessor.objc"
+    },
+    {
+      "begin": "@\"",
+      "end": "\"",
+      "name": "string.quoted.double.objc",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.objc"
+        }
+      ]
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.objc",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.objc"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.objc",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.objc"
+        }
+      ]
+    },
+    {
+      "match": "@(interface|implementation|protocol|end|property|synthesize|dynamic|selector|class|autoreleasepool|try|catch|finally|throw|synchronized|encode|available)\\b",
+      "name": "keyword.control.objc"
+    },
+    {
+      "match": "\\b(if|else|switch|case|default|for|in|while|do|break|continue|return|goto|sizeof|typedef|struct|enum|union|const|static|extern|volatile|inline|void|char|short|int|long|float|double|BOOL|NSInteger|NSUInteger|id|instancetype|Class|SEL|IMP)\\b",
+      "name": "storage.type.objc"
+    },
+    {
+      "match": "\\b(YES|NO|nil|Nil|NULL|self|super)\\b",
+      "name": "constant.language.objc"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.objc"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.objc"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.objc"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.objc"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.objc"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.objc"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.objc"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.objc"
+        }
+      ]
+    }
+  }
+}

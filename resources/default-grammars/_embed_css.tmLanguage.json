@@ -1,0 +1,57 @@
+{
+  "name": "CSS (Embedded)",
+  "scopeName": "source.css",
+  "fileTypes": [
+    "css"
+  ],
+  "patterns": [
+    {
+      "begin": "/\\*",
+      "end": "\\*/",
+      "name": "comment.block.css"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.css",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.css"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.css",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.css"
+        }
+      ]
+    },
+    {
+      "match": "@(media|import|keyframes|supports|layer|font-face|charset)\\b",
+      "name": "keyword.control.at-rule.css"
+    },
+    {
+      "match": "#[0-9a-fA-F]{3,8}\\b",
+      "name": "constant.other.color.css"
+    },
+    {
+      "match": "([a-z-]+)\\s*(?=:)",
+      "captures": {
+        "1": {
+          "name": "support.type.property-name.css"
+        }
+      }
+    },
+    {
+      "match": "\\b[0-9]+(\\.[0-9]+)?(px|em|rem|%|vh|vw|fr|deg|s|ms)?\\b",
+      "name": "constant.numeric.css"
+    }
+  ],
+  "repository": {}
+}

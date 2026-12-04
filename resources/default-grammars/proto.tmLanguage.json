@@ -1,0 +1,97 @@
+{
+  "name": "Protocol Buffers",
+  "scopeName": "source.proto",
+  "fileTypes": [
+    "proto"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.proto",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.proto"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.proto",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.proto"
+        }
+      ]
+    },
+    {
+      "match": "\\b(syntax|edition|package|import|public|weak|option|message|enum|service|rpc|returns|stream|oneof|map|extend|extensions|reserved|to|max|repeated|optional|required)\\b",
+      "name": "keyword.control.proto"
+    },
+    {
+      "match": "\\b(double|float|int32|int64|uint32|uint64|sint32|sint64|fixed32|fixed64|sfixed32|sfixed64|bool|string|bytes)\\b",
+      "name": "storage.type.proto"
+    },
+    {
+      "match": "\\b(true|false)\\b",
+      "name": "constant.language.proto"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.proto"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.proto"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.proto"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.proto"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.proto"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.proto"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.proto"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.proto"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.proto"
+        }
+      ]
+    }
+  }
+}

@@ -30,6 +30,10 @@ pub struct SyntaxHighlighter {
     sem_matcher: SemanticTokenMatcher,
     cache: BTreeMap<usize, LineCacheEntry>,
     semantic_overlay: Option<SemanticTokenOverlay>,
+    /// Optional explicit override for TextMate vs `tree-sitter` tokenization precedence.
+    /// `None` uses `self.grammar.prefer_over_tree_sitter()` (so extension/user TextMate grammars
+    /// take precedence over bundled `tree-sitter`, while built-in grammars allow `tree-sitter`).
+    prefer_textmate: Option<bool>,
     #[cfg(feature = "desktop")]
     tree_sitter: Option<TreeSitterDocument>,
 }
@@ -48,6 +52,7 @@ impl SyntaxHighlighter {
             sem_matcher,
             cache: BTreeMap::new(),
             semantic_overlay: None,
+            prefer_textmate: None,
             #[cfg(feature = "desktop")]
             tree_sitter: None,
         }
@@ -56,8 +61,24 @@ impl SyntaxHighlighter {
     pub fn for_language(lang_id: &str, theme: ColorTheme, registry: &GrammarRegistry) -> Self {
         let grammar = registry
             .get_by_id(lang_id)
-            .unwrap_or_else(|| registry.get_by_id("plaintext").unwrap());
+            .or_else(|| registry.get_by_id("plaintext"))
+            .unwrap_or_else(|| Arc::new(crate::syntax::registry::PlainTextGrammar));
         Self::new(grammar, theme)
+    }
+
+    /// Explicitly force TextMate (`Some(true)`), `tree-sitter` (`Some(false)`), or automatic
+    /// precedence (`None`: extension/user TextMate grammars override `tree-sitter`).
+    pub fn set_prefer_textmate(&mut self, prefer: Option<bool>) {
+        if self.prefer_textmate != prefer {
+            self.prefer_textmate = prefer;
+            self.cache.clear();
+        }
+    }
+
+    /// Returns `true` when line tokenization will use TextMate / `self.grammar` rather than `tree-sitter`.
+    pub fn uses_textmate_precedence(&self) -> bool {
+        self.prefer_textmate
+            .unwrap_or_else(|| self.grammar.prefer_over_tree_sitter())
     }
 
     #[cfg(feature = "desktop")]
@@ -191,18 +212,20 @@ impl SyntaxHighlighter {
         }
 
         #[cfg(feature = "desktop")]
-        let (mut tokens, end_state) = if let Some(ts) = &self.tree_sitter {
-            (ts.line_tokens(line_idx, line_text), None)
-        } else {
-            let prev_state = if line_idx > 0 {
-                self.cache
-                    .get(&(line_idx - 1))
-                    .and_then(|e| e.end_state.as_ref())
-            } else {
-                None
+        let (mut tokens, end_state) =
+            match (self.uses_textmate_precedence(), self.tree_sitter.as_ref()) {
+                (false, Some(ts)) => (ts.line_tokens(line_idx, line_text), None),
+                _ => {
+                    let prev_state = if line_idx > 0 {
+                        self.cache
+                            .get(&(line_idx - 1))
+                            .and_then(|e| e.end_state.as_ref())
+                    } else {
+                        None
+                    };
+                    self.grammar.tokenize_line_at(line_idx, line_text, prev_state)
+                }
             };
-            self.grammar.tokenize_line(line_text, prev_state)
-        };
 
         #[cfg(not(feature = "desktop"))]
         let (mut tokens, end_state) = {
@@ -213,7 +236,7 @@ impl SyntaxHighlighter {
             } else {
                 None
             };
-            self.grammar.tokenize_line(line_text, prev_state)
+            self.grammar.tokenize_line_at(line_idx, line_text, prev_state)
         };
 
         if let Some(overlay) = &self.semantic_overlay {
@@ -580,5 +603,94 @@ mod tests {
             .unwrap();
         assert_eq!(comment_tok.color, Some(Rgba::from_hex("#6A9955").unwrap()));
         assert!(comment_tok.metadata.is_italic());
+    }
+
+    #[test]
+    fn test_custom_textmate_grammar_precedence_and_full_scope_font_style() {
+        let theme = ThemeService::parse_theme_json(
+            r##"{
+                "name": "TM Precedence Theme",
+                "type": "dark",
+                "tokenColors": [
+                    {
+                        "scope": "source.rust.custom keyword.other.special",
+                        "settings": { "foreground": "#FF00AA", "fontStyle": "bold italic underline" }
+                    }
+                ]
+            }"##,
+        )
+        .unwrap();
+
+        let custom_rust = Arc::new(
+            crate::syntax::textmate::TextMateGrammar::from_json_str(
+                r##"{
+                    "scopeName": "source.rust.custom",
+                    "patterns": [
+                        { "match": "\\bmagic_kw\\b", "name": "keyword.other.special.rust" }
+                    ]
+                }"##,
+                "rust",
+                &["rs"],
+            )
+            .unwrap(),
+        );
+        let mut hl = SyntaxHighlighter::new(custom_rust, theme);
+        assert!(hl.uses_textmate_precedence());
+        #[cfg(feature = "desktop")]
+        {
+            assert!(hl.enable_tree_sitter("rust", "let magic_kw = 1;"));
+            // Even with tree-sitter enabled, custom TextMate override takes precedence!
+            assert!(hl.uses_textmate_precedence());
+        }
+        let line = "let magic_kw = 1;";
+        let toks = hl.get_line_tokens(0, line);
+        let kw = toks
+            .iter()
+            .find(|t| &line[t.start..t.end] == "magic_kw")
+            .expect("custom TextMate token should win over tree-sitter");
+        assert_eq!(kw.color, Some(Rgba::from_hex("#FF00AA").unwrap()));
+        assert!(kw.metadata.is_bold());
+        assert!(kw.metadata.is_italic());
+        assert!(kw.metadata.is_underline());
+    }
+
+    #[test]
+    fn test_highlighter_passes_line_idx_for_textmate_start_of_doc_anchor() {
+        let theme = ThemeService::default_dark_theme();
+        let tm = Arc::new(
+            crate::syntax::textmate::TextMateGrammar::from_json_str(
+                r##"{
+                    "scopeName": "source.shebanghl",
+                    "patterns": [
+                        { "match": "\\A#!.*$", "name": "comment.line.shebang" },
+                        { "match": "#.*$", "name": "comment.line.regular" }
+                    ]
+                }"##,
+                "shebanghl",
+                &["shhl"],
+            )
+            .unwrap(),
+        );
+        let mut hl = SyntaxHighlighter::new(tm, theme);
+        let line0 = hl.get_line_tokens(0, "#!/bin/bash").to_vec();
+        assert!(
+            line0
+                .iter()
+                .any(|t| t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.shebang"))),
+            "expected \\A shebang match on line 0, got {line0:?}"
+        );
+        let line1 = hl.get_line_tokens(1, "#!/bin/bash").to_vec();
+        assert!(
+            line1
+                .iter()
+                .all(|t| !t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.shebang"))),
+            "expected \\A shebang NOT to match on line 1, got {line1:?}"
+        );
+        assert!(
+            line1
+                .iter()
+                .any(|t| t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.regular"))),
+            "expected regular comment rule on line 1, got {line1:?}"
+        );
     }
 }

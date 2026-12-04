@@ -1,0 +1,118 @@
+{
+  "name": "PHP",
+  "scopeName": "source.php",
+  "fileTypes": [
+    "php",
+    "phtml"
+  ],
+  "patterns": [
+    {
+      "match": "<\\?(php)?|\\?>",
+      "name": "punctuation.section.embedded.php"
+    },
+    {
+      "include": "#comments"
+    },
+    {
+      "match": "#.*$",
+      "name": "comment.line.number-sign.php"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.php",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.php"
+        },
+        {
+          "match": "\\$[a-zA-Z_][a-zA-Z0-9_]*",
+          "name": "variable.other.php"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.php",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.php"
+        }
+      ]
+    },
+    {
+      "match": "\\$[a-zA-Z_][a-zA-Z0-9_]*",
+      "name": "variable.other.php"
+    },
+    {
+      "match": "\\b(if|elseif|else|endif|switch|case|default|endswitch|for|foreach|as|endfor|endforeach|while|endwhile|do|break|continue|return|yield|try|catch|finally|throw|match|include|include_once|require|require_once|echo|print|new|instanceof|clone)\\b",
+      "name": "keyword.control.php"
+    },
+    {
+      "match": "\\b(namespace|use|class|interface|trait|enum|extends|implements|function|fn|const|public|private|protected|static|final|abstract|readonly|var|array|string|int|float|bool|void|mixed|never|callable|iterable|object)\\b",
+      "name": "storage.type.php"
+    },
+    {
+      "match": "\\b(true|false|null|TRUE|FALSE|NULL|self|static|parent)\\b",
+      "name": "constant.language.php"
+    },
+    {
+      "match": "\\b([a-zA-Z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.php"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.php"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.php"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.php"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.php"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.php"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.php"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.php"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.php"
+        }
+      ]
+    }
+  }
+}

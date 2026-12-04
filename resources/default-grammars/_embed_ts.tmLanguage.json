@@ -1,0 +1,105 @@
+{
+  "name": "TypeScript (Embedded)",
+  "scopeName": "source.ts",
+  "fileTypes": [
+    "ts"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.ts",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.ts"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.ts",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.ts"
+        }
+      ]
+    },
+    {
+      "match": "\\b(import|export|from|default|as|if|else|for|while|do|switch|case|break|continue|return|try|catch|finally|throw|await|yield|new|typeof|instanceof|in|of|keyof|infer|satisfies)\\b",
+      "name": "keyword.control.ts"
+    },
+    {
+      "match": "\\b(const|let|var|function|class|interface|type|enum|namespace|declare|abstract|implements|extends|public|private|protected|readonly|override|static|async)\\b",
+      "name": "storage.type.ts"
+    },
+    {
+      "match": "\\b(true|false|null|undefined|this|super)\\b",
+      "name": "constant.language.ts"
+    },
+    {
+      "match": "\\b([A-Z][a-zA-Z0-9_]*)\\b",
+      "name": "entity.name.type.ts"
+    },
+    {
+      "match": "\\b([a-zA-Z_$][a-zA-Z0-9_$]*)\\s*(?=\\()",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.ts"
+        }
+      }
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.ts"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.ts"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.ts"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.ts"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.ts"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.ts"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.ts"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.ts"
+        }
+      ]
+    }
+  }
+}

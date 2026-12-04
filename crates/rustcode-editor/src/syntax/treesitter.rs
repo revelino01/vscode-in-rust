@@ -115,7 +115,20 @@ impl TreeSitterEngine {
     pub fn supports_language(lang_id: &str) -> bool {
         matches!(
             lang_id.to_ascii_lowercase().as_str(),
-            "rust" | "rs" | "javascript" | "js" | "jsx" | "typescript" | "ts" | "tsx" | "python" | "py" | "json" | "jsonc"
+            "rust"
+                | "rs"
+                | "javascript"
+                | "javascriptreact"
+                | "js"
+                | "jsx"
+                | "typescript"
+                | "typescriptreact"
+                | "ts"
+                | "tsx"
+                | "python"
+                | "py"
+                | "json"
+                | "jsonc"
         )
     }
 
@@ -130,7 +143,7 @@ impl TreeSitterEngine {
                 ),
                 1,
             ),
-            "javascript" | "js" | "jsx" => (
+            "javascript" | "javascriptreact" | "js" | "jsx" => (
                 tree_sitter_javascript::LANGUAGE.into(),
                 format!(
                     "{}\n{}",
@@ -151,7 +164,7 @@ impl TreeSitterEngine {
                     .ok()?;
                 return Some((lang, query, 3));
             }
-            "tsx" => {
+            "tsx" | "typescriptreact" => {
                 let lang: Language = tree_sitter_typescript::LANGUAGE_TSX.into();
                 let combined = format!(
                     "{}\n{}\n{}",
@@ -162,7 +175,7 @@ impl TreeSitterEngine {
                 let query = Query::new(&lang, &combined)
                     .or_else(|_| Query::new(&lang, tree_sitter_typescript::HIGHLIGHTS_QUERY))
                     .ok()?;
-                return Some((lang, query, 3));
+                return Some((lang, query, 15));
             }
             "python" | "py" => (
                 tree_sitter_python::LANGUAGE.into(),
@@ -509,11 +522,13 @@ mod tests {
         let line2_v3 = ts_doc.line_tokens(2, "    let x = 42;");
         assert!(line2_v3.iter().any(|t| t.scope == SyntaxScope::Keyword));
 
-        // JS, TS, TSX, Python, JSON
+        // JS, JSX (`javascriptreact`), TS, TSX (`typescriptreact`), Python, JSON
         for (lang, sample, expected_scope) in [
             ("javascript", "const a = 'hello';", SyntaxScope::String),
+            ("javascriptreact", "const el = <div className=\"a\" />;", SyntaxScope::String),
             ("typescript", "interface User { id: number; }", SyntaxScope::Keyword),
             ("tsx", "const el = <div className=\"a\" />;", SyntaxScope::String),
+            ("typescriptreact", "const el: JSX.Element = <div className=\"a\" />;", SyntaxScope::String),
             ("python", "def foo(x: int):\n    return x", SyntaxScope::Keyword),
             ("json", "{ \"key\": true }", SyntaxScope::ConstantLanguage),
         ] {

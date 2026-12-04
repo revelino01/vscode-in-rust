@@ -1,0 +1,84 @@
+{
+  "name": "Properties / Env",
+  "scopeName": "source.properties",
+  "fileTypes": [
+    "properties",
+    "env"
+  ],
+  "patterns": [
+    {
+      "match": "^\\s*[#!].*$",
+      "name": "comment.line.properties"
+    },
+    {
+      "match": "^\\s*(?:export\\s+)?([A-Za-z0-9_.-]+)\\s*([=:])",
+      "captures": {
+        "1": {
+          "name": "support.type.property-name.properties"
+        },
+        "2": {
+          "name": "punctuation.separator.key-value.properties"
+        }
+      }
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.properties",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.properties"
+        },
+        {
+          "match": "\\$\\{[^}]+\\}|\\$[A-Za-z_][A-Za-z0-9_]*",
+          "name": "variable.other.properties"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.properties",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.properties"
+        }
+      ]
+    },
+    {
+      "match": "\\$\\{[^}]+\\}|\\$[A-Za-z_][A-Za-z0-9_]*",
+      "name": "variable.other.properties"
+    },
+    {
+      "match": "(?i)\\b(true|false)\\b",
+      "name": "constant.language.properties"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.properties"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.properties"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.properties"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.properties"
+        }
+      ]
+    }
+  }
+}

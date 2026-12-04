@@ -1,0 +1,77 @@
+{
+  "name": "Erlang",
+  "scopeName": "source.erlang",
+  "fileTypes": [
+    "erl",
+    "hrl"
+  ],
+  "patterns": [
+    {
+      "match": "%.*$",
+      "name": "comment.line.percentage.erlang"
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.erlang",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.erlang"
+        }
+      ]
+    },
+    {
+      "begin": "'",
+      "end": "'",
+      "name": "string.quoted.single.erlang",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.erlang"
+        }
+      ]
+    },
+    {
+      "match": "^-(module|export|import|include|include_lib|define|record|type|opaque|spec|callback|behaviour|behavior|compile|ifdef|ifndef|else|endif)\\b",
+      "name": "keyword.other.directive.erlang"
+    },
+    {
+      "match": "\\b(after|and|andalso|band|begin|bnot|bor|bsl|bsr|bxor|case|catch|cond|div|end|fun|if|let|not|of|or|orelse|receive|rem|try|when|xor)\\b",
+      "name": "keyword.control.erlang"
+    },
+    {
+      "match": "\\b(true|false|ok|error|undefined)\\b",
+      "name": "constant.language.erlang"
+    },
+    {
+      "match": "\\b[A-Z_][a-zA-Z0-9_]*\\b",
+      "name": "variable.other.erlang"
+    },
+    {
+      "include": "#numbers"
+    }
+  ],
+  "repository": {
+    "numbers": {
+      "patterns": [
+        {
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b",
+          "name": "constant.numeric.hex.erlang"
+        },
+        {
+          "match": "\\b0[bB][01_]+\\b",
+          "name": "constant.numeric.binary.erlang"
+        },
+        {
+          "match": "\\b0[oO][0-7_]+\\b",
+          "name": "constant.numeric.octal.erlang"
+        },
+        {
+          "match": "\\b[0-9][0-9_]*(\\.[0-9_]+)?([eE][+-]?[0-9_]+)?\\b",
+          "name": "constant.numeric.decimal.erlang"
+        }
+      ]
+    }
+  }
+}

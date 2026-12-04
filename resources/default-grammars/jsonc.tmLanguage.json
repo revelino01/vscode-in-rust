@@ -1,0 +1,71 @@
+{
+  "name": "JSON with Comments",
+  "scopeName": "source.json.comments",
+  "fileTypes": [
+    "jsonc"
+  ],
+  "patterns": [
+    {
+      "include": "#comments"
+    },
+    {
+      "match": "(\"(?:\\\\.|[^\"\\\\])*\")\\s*(?=:)",
+      "captures": {
+        "1": {
+          "name": "support.type.property-name.jsonc"
+        }
+      }
+    },
+    {
+      "begin": "\"",
+      "end": "\"",
+      "name": "string.quoted.double.jsonc",
+      "patterns": [
+        {
+          "match": "\\\\.",
+          "name": "constant.character.escape.jsonc"
+        }
+      ]
+    },
+    {
+      "match": "\\b(true|false|null)\\b",
+      "name": "constant.language.jsonc"
+    },
+    {
+      "match": "-?(?:0|[1-9][0-9]*)(?:\\.[0-9]+)?(?:[eE][+-]?[0-9]+)?",
+      "name": "constant.numeric.jsonc"
+    },
+    {
+      "match": "[{}\\[\\]]",
+      "name": "punctuation.bracket.jsonc"
+    },
+    {
+      "match": "[:,]",
+      "name": "punctuation.delimiter.jsonc"
+    }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "match": "///.*$",
+          "name": "comment.line.documentation.jsonc"
+        },
+        {
+          "match": "//.*$",
+          "name": "comment.line.double-slash.jsonc"
+        },
+        {
+          "begin": "/\\*\\*(?!/)",
+          "end": "\\*/",
+          "name": "comment.block.documentation.jsonc"
+        },
+        {
+          "begin": "/\\*",
+          "end": "\\*/",
+          "name": "comment.block.jsonc"
+        }
+      ]
+    }
+  }
+}

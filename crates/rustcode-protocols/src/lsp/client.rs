@@ -1,16 +1,18 @@
-//! LSP client process lifecycle and request/notification routing.
+//! LSP 3.17 client process lifecycle, bidirectional JSON-RPC 2.0 routing, and stderr capture.
 
 use super::types::*;
 use crate::codec::{read_framed_message, write_framed_message, CodecError};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
+use tokio::sync::{broadcast, mpsc, oneshot};
+
+const MAX_STDERR_BUFFER_LINES: usize = 1000;
 
 #[derive(Debug, Error)]
 pub enum LspError {
@@ -33,6 +35,186 @@ pub enum LspError {
 type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>>;
 
 pub type DiagnosticsListener = Arc<dyn Fn(&str, &[LspDiagnostic]) + Send + Sync>;
+pub type StderrListener = Arc<dyn Fn(&str) + Send + Sync>;
+pub type ProgressListener = Arc<dyn Fn(&ProgressParams) + Send + Sync>;
+pub type ShowMessageListener = Arc<dyn Fn(&ShowMessageParams) + Send + Sync>;
+pub type LogMessageListener = Arc<dyn Fn(&LogMessageParams) + Send + Sync>;
+pub type RefreshListener = Arc<dyn Fn(LspRefreshKind) + Send + Sync>;
+pub type NotificationListener = Arc<dyn Fn(&str, &Value) + Send + Sync>;
+pub type ServerRequestHandler =
+    Arc<dyn Fn(Value) -> Result<Value, JsonRpcError> + Send + Sync>;
+pub type ConfigurationProvider =
+    Arc<dyn Fn(&ConfigurationParams) -> Vec<Value> + Send + Sync>;
+pub type ApplyEditHandler =
+    Arc<dyn Fn(&ApplyWorkspaceEditParams) -> ApplyWorkspaceEditResponse + Send + Sync>;
+pub type ShowMessageRequestHandler =
+    Arc<dyn Fn(&ShowMessageRequestParams) -> Option<MessageActionItem> + Send + Sync>;
+
+struct ServerDispatchState {
+    request_handlers: Mutex<HashMap<String, ServerRequestHandler>>,
+    config_provider: Mutex<Option<ConfigurationProvider>>,
+    config_sections: Mutex<HashMap<String, Value>>,
+    apply_edit_handler: Mutex<Option<ApplyEditHandler>>,
+    show_message_request_handler: Mutex<Option<ShowMessageRequestHandler>>,
+    dynamic_registrations: Mutex<HashMap<String, Registration>>,
+    active_progress: Mutex<HashMap<ProgressToken, WorkDoneProgressValue>>,
+    progress_listeners: Mutex<Vec<ProgressListener>>,
+    show_message_listeners: Mutex<Vec<ShowMessageListener>>,
+    log_message_listeners: Mutex<Vec<LogMessageListener>>,
+    refresh_listeners: Mutex<Vec<RefreshListener>>,
+    notification_listeners: Mutex<Vec<NotificationListener>>,
+}
+
+impl ServerDispatchState {
+    fn new() -> Self {
+        Self {
+            request_handlers: Mutex::new(HashMap::new()),
+            config_provider: Mutex::new(None),
+            config_sections: Mutex::new(HashMap::new()),
+            apply_edit_handler: Mutex::new(None),
+            show_message_request_handler: Mutex::new(None),
+            dynamic_registrations: Mutex::new(HashMap::new()),
+            active_progress: Mutex::new(HashMap::new()),
+            progress_listeners: Mutex::new(Vec::new()),
+            show_message_listeners: Mutex::new(Vec::new()),
+            log_message_listeners: Mutex::new(Vec::new()),
+            refresh_listeners: Mutex::new(Vec::new()),
+            notification_listeners: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn dispatch_server_request(&self, method: &str, params: Value) -> Result<Value, JsonRpcError> {
+        // 1. Custom registered handler overrides defaults
+        let custom = self.request_handlers.lock().get(method).cloned();
+        if let Some(handler) = custom {
+            return handler(params);
+        }
+
+        // 2. Spec-compliant LSP 3.17 built-in Server->Client handlers
+        match method {
+            "workspace/configuration" => {
+                let cfg_params: ConfigurationParams =
+                    serde_json::from_value(params).unwrap_or_default();
+                let provider = self.config_provider.lock().clone();
+                let results = if let Some(p) = provider {
+                    let mut vals = p(&cfg_params);
+                    vals.resize(cfg_params.items.len(), Value::Null);
+                    vals
+                } else {
+                    let sections = self.config_sections.lock();
+                    cfg_params
+                        .items
+                        .iter()
+                        .map(|item| {
+                            item.section
+                                .as_deref()
+                                .and_then(|s| sections.get(s).cloned())
+                                .unwrap_or(Value::Null)
+                        })
+                        .collect()
+                };
+                Ok(Value::Array(results))
+            }
+            "client/registerCapability" => {
+                let reg_params: RegistrationParams = serde_json::from_value(params)
+                    .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
+                let mut regs = self.dynamic_registrations.lock();
+                for reg in reg_params.registrations {
+                    regs.insert(reg.id.clone(), reg);
+                }
+                Ok(Value::Null)
+            }
+            "client/unregisterCapability" => {
+                let unreg_params: UnregistrationParams = serde_json::from_value(params)
+                    .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
+                let mut regs = self.dynamic_registrations.lock();
+                for unreg in unreg_params.unregisterations {
+                    regs.remove(&unreg.id);
+                }
+                Ok(Value::Null)
+            }
+            "window/workDoneProgress/create" => {
+                let create_params: WorkDoneProgressCreateParams = serde_json::from_value(params)
+                    .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
+                self.active_progress.lock().entry(create_params.token).or_insert_with(|| {
+                    WorkDoneProgressValue::Begin(WorkDoneProgressBegin {
+                        title: String::new(),
+                        cancellable: None,
+                        message: None,
+                        percentage: None,
+                    })
+                });
+                Ok(Value::Null)
+            }
+            "workspace/applyEdit" => {
+                let edit_params: ApplyWorkspaceEditParams = serde_json::from_value(params)
+                    .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
+                let handler = self.apply_edit_handler.lock().clone();
+                let resp = if let Some(h) = handler {
+                    h(&edit_params)
+                } else {
+                    ApplyWorkspaceEditResponse {
+                        applied: false,
+                        failure_reason: Some("No workspace/applyEdit handler registered".to_string()),
+                        failed_change: None,
+                    }
+                };
+                serde_json::to_value(resp)
+                    .map_err(|e| JsonRpcError::internal_error(e.to_string()))
+            }
+            "window/showMessageRequest" => {
+                let req_params: ShowMessageRequestParams = serde_json::from_value(params)
+                    .map_err(|e| JsonRpcError::invalid_params(e.to_string()))?;
+                let show_params = ShowMessageParams {
+                    typ: req_params.typ,
+                    message: req_params.message.clone(),
+                };
+                let show_listeners = self.show_message_listeners.lock().clone();
+                for listener in show_listeners {
+                    listener(&show_params);
+                }
+                let handler = self.show_message_request_handler.lock().clone();
+                if let Some(h) = handler {
+                    match h(&req_params) {
+                        Some(item) => serde_json::to_value(item)
+                            .map_err(|e| JsonRpcError::internal_error(e.to_string())),
+                        None => Ok(Value::Null),
+                    }
+                } else {
+                    Ok(Value::Null)
+                }
+            }
+            "workspace/semanticTokens/refresh" => {
+                self.emit_refresh(LspRefreshKind::SemanticTokens);
+                Ok(Value::Null)
+            }
+            "workspace/inlayHint/refresh" => {
+                self.emit_refresh(LspRefreshKind::InlayHint);
+                Ok(Value::Null)
+            }
+            "workspace/codeLens/refresh" => {
+                self.emit_refresh(LspRefreshKind::CodeLens);
+                Ok(Value::Null)
+            }
+            "workspace/diagnostic/refresh" => {
+                self.emit_refresh(LspRefreshKind::Diagnostic);
+                Ok(Value::Null)
+            }
+            "workspace/foldingRange/refresh" => {
+                self.emit_refresh(LspRefreshKind::FoldingRange);
+                Ok(Value::Null)
+            }
+            _ => Err(JsonRpcError::method_not_found(method)),
+        }
+    }
+
+    fn emit_refresh(&self, kind: LspRefreshKind) {
+        let listeners = self.refresh_listeners.lock().clone();
+        for listener in listeners {
+            listener(kind);
+        }
+    }
+}
 
 pub struct LspClient {
     next_id: AtomicU64,
@@ -42,12 +224,16 @@ pub struct LspClient {
     is_running: Arc<AtomicBool>,
     diagnostics: Arc<Mutex<HashMap<String, Vec<LspDiagnostic>>>>,
     diagnostics_listeners: Arc<Mutex<Vec<DiagnosticsListener>>>,
+    dispatch: Arc<ServerDispatchState>,
+    stderr_lines: Arc<Mutex<VecDeque<String>>>,
+    stderr_listeners: Arc<Mutex<Vec<StderrListener>>>,
+    stderr_tx: broadcast::Sender<String>,
     child: Arc<Mutex<Option<tokio::process::Child>>>,
 }
 
 impl LspClient {
     /// Spawns a language server process (e.g. `rust-analyzer`, `pyright`, etc.)
-    /// with stdio communication.
+    /// with stdio communication and continuous `stderr` capture.
     pub fn spawn_process(
         command: &str,
         args: &[&str],
@@ -57,8 +243,14 @@ impl LspClient {
         cmd.args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         if let Some(dir) = cwd {
             cmd.current_dir(dir);
@@ -73,25 +265,77 @@ impl LspClient {
             .stdin
             .take()
             .ok_or_else(|| std::io::Error::other("Failed to open child stdin"))?;
+        let stderr = child.stderr.take();
 
-        let client = Self::from_io(stdout, stdin);
+        let client = Self::from_io_with_stderr(stdout, stdin, stderr);
         *client.child.lock() = Some(child);
         Ok(client)
     }
 
     /// Creates an LSP client connected to custom async reader/writer streams.
     /// Ideal for unit tests using `tokio::io::duplex`.
-    pub fn from_io<R, W>(reader: R, mut writer: W) -> Self
+    pub fn from_io<R, W>(reader: R, writer: W) -> Self
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
+        Self::from_io_with_stderr::<R, W, tokio::io::Empty>(reader, writer, None)
+    }
+
+    /// Creates an LSP client connected to custom async reader/writer streams and an optional
+    /// async `stderr` stream drained continuously in the background.
+    pub fn from_io_with_stderr<R, W, E>(reader: R, mut writer: W, stderr: Option<E>) -> Self
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+        E: AsyncRead + Unpin + Send + 'static,
+    {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
-        let (tx_outbound, mut rx_outbound) = mpsc::channel::<Vec<u8>>(100);
+        let (tx_outbound, mut rx_outbound) = mpsc::channel::<Vec<u8>>(256);
         let capabilities = Arc::new(Mutex::new(None));
         let is_running = Arc::new(AtomicBool::new(true));
         let diagnostics = Arc::new(Mutex::new(HashMap::new()));
-        let diagnostics_listeners: Arc<Mutex<Vec<DiagnosticsListener>>> = Arc::new(Mutex::new(Vec::new()));
+        let diagnostics_listeners: Arc<Mutex<Vec<DiagnosticsListener>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let dispatch = Arc::new(ServerDispatchState::new());
+        let stderr_lines = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_listeners: Arc<Mutex<Vec<StderrListener>>> = Arc::new(Mutex::new(Vec::new()));
+        let (stderr_tx, _) = broadcast::channel::<String>(256);
+
+        // Continuous stderr drain task (prevents child stderr pipe deadlocks)
+        if let Some(err_stream) = stderr {
+            let err_lines = stderr_lines.clone();
+            let err_listeners = stderr_listeners.clone();
+            let err_tx = stderr_tx.clone();
+            tokio::spawn(async move {
+                let mut reader = BufReader::new(err_stream);
+                let mut raw = Vec::new();
+                loop {
+                    raw.clear();
+                    match reader.read_until(b'\n', &mut raw).await {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&raw)
+                                .trim_end_matches(['\r', '\n'])
+                                .to_string();
+                            {
+                                let mut buf = err_lines.lock();
+                                if buf.len() >= MAX_STDERR_BUFFER_LINES {
+                                    buf.pop_front();
+                                }
+                                buf.push_back(line.clone());
+                            }
+                            let _ = err_tx.send(line.clone());
+                            let listeners = err_listeners.lock().clone();
+                            for listener in listeners {
+                                listener(&line);
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+        }
 
         // Outbound writer loop
         let is_running_clone = is_running.clone();
@@ -104,11 +348,14 @@ impl LspClient {
             is_running_clone.store(false, Ordering::SeqCst);
         });
 
-        // Inbound reader loop
+        // Inbound reader loop (JSON-RPC 2.0 compliant: separates Server->Client requests
+        // from Client->Server responses so Server request IDs never collide with pending client IDs!)
         let pending_clone = pending.clone();
         let is_running_reader = is_running.clone();
         let diags_clone = diagnostics.clone();
         let listeners_clone = diagnostics_listeners.clone();
+        let dispatch_clone = dispatch.clone();
+        let tx_outbound_reader = tx_outbound.clone();
         tokio::spawn(async move {
             let mut reader = reader;
             let mut buf = Vec::new();
@@ -116,39 +363,149 @@ impl LspClient {
                 match read_framed_message(&mut reader, &mut buf).await {
                     Ok(Some(bytes)) => {
                         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-                            // Check if response
-                            if let Some(id) = val.get("id").and_then(|i| i.as_u64()) {
-                                let mut map = pending_clone.lock();
-                                if let Some(tx) = map.remove(&id) {
+                            let method_opt = val
+                                .get("method")
+                                .and_then(|m| m.as_str())
+                                .map(ToString::to_string);
+                            let id_val = val.get("id").filter(|v| !v.is_null());
+
+                            if let Some(method) = method_opt {
+                                let params = val.get("params").cloned().unwrap_or(Value::Null);
+                                if let Some(raw_id) = id_val {
+                                    // Server -> Client JSON-RPC Request (integer OR string id)
+                                    if let Ok(req_id) =
+                                        serde_json::from_value::<JsonRpcId>(raw_id.clone())
+                                    {
+                                        let disp = dispatch_clone.clone();
+                                        let tx = tx_outbound_reader.clone();
+                                        tokio::spawn(async move {
+                                            let response =
+                                                match disp.dispatch_server_request(&method, params)
+                                                {
+                                                    Ok(result) => json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": req_id,
+                                                        "result": result,
+                                                    }),
+                                                    Err(error) => json!({
+                                                        "jsonrpc": "2.0",
+                                                        "id": req_id,
+                                                        "error": error,
+                                                    }),
+                                                };
+                                            if let Ok(resp_bytes) = serde_json::to_vec(&response) {
+                                                let _ = tx.send(resp_bytes).await;
+                                            }
+                                        });
+                                    }
+                                } else {
+                                    // Server -> Client JSON-RPC Notification
+                                    match method.as_str() {
+                                        "textDocument/publishDiagnostics" => {
+                                            if let (Some(uri), Some(diags)) = (
+                                                params.get("uri").and_then(|u| u.as_str()),
+                                                params.get("diagnostics"),
+                                            ) {
+                                                if let Ok(parsed) =
+                                                    serde_json::from_value::<Vec<LspDiagnostic>>(
+                                                        diags.clone(),
+                                                    )
+                                                {
+                                                    diags_clone
+                                                        .lock()
+                                                        .insert(uri.to_string(), parsed.clone());
+                                                    let listeners = listeners_clone.lock().clone();
+                                                    for listener in listeners {
+                                                        listener(uri, &parsed);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        "$/progress" => {
+                                            if let Ok(progress) =
+                                                serde_json::from_value::<ProgressParams>(
+                                                    params.clone(),
+                                                )
+                                            {
+                                                {
+                                                    let mut map =
+                                                        dispatch_clone.active_progress.lock();
+                                                    match &progress.value {
+                                                        WorkDoneProgressValue::End(_) => {
+                                                            map.remove(&progress.token);
+                                                        }
+                                                        other => {
+                                                            map.insert(
+                                                                progress.token.clone(),
+                                                                other.clone(),
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                let listeners =
+                                                    dispatch_clone.progress_listeners.lock().clone();
+                                                for listener in listeners {
+                                                    listener(&progress);
+                                                }
+                                            }
+                                        }
+                                        "window/showMessage" => {
+                                            if let Ok(show) =
+                                                serde_json::from_value::<ShowMessageParams>(
+                                                    params.clone(),
+                                                )
+                                            {
+                                                let listeners = dispatch_clone
+                                                    .show_message_listeners
+                                                    .lock()
+                                                    .clone();
+                                                for listener in listeners {
+                                                    listener(&show);
+                                                }
+                                            }
+                                        }
+                                        "window/logMessage" => {
+                                            if let Ok(log) =
+                                                serde_json::from_value::<LogMessageParams>(
+                                                    params.clone(),
+                                                )
+                                            {
+                                                let listeners = dispatch_clone
+                                                    .log_message_listeners
+                                                    .lock()
+                                                    .clone();
+                                                for listener in listeners {
+                                                    listener(&log);
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+
+                                    let notif_listeners =
+                                        dispatch_clone.notification_listeners.lock().clone();
+                                    for listener in notif_listeners {
+                                        listener(&method, &params);
+                                    }
+                                }
+                            } else if let Some(id) = id_val.and_then(|i| i.as_u64()) {
+                                // Response to an outgoing Client -> Server request
+                                let tx_opt = pending_clone.lock().remove(&id);
+                                if let Some(tx) = tx_opt {
                                     if let Some(err) = val.get("error") {
-                                        let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
+                                        let code =
+                                            err.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
                                         let msg = err
                                             .get("message")
                                             .and_then(|m| m.as_str())
                                             .unwrap_or("unknown LSP error")
                                             .to_string();
-                                        let _ = tx.send(Err(LspError::ServerError { code, message: msg }));
+                                        let _ =
+                                            tx.send(Err(LspError::ServerError { code, message: msg }));
                                     } else {
-                                        let res = val.get("result").cloned().unwrap_or(Value::Null);
+                                        let res =
+                                            val.get("result").cloned().unwrap_or(Value::Null);
                                         let _ = tx.send(Ok(res));
-                                    }
-                                }
-                            } else if let Some(method) = val.get("method").and_then(|m| m.as_str()) {
-                                // Notification from server
-                                if method == "textDocument/publishDiagnostics" {
-                                    if let Some(params) = val.get("params") {
-                                        if let (Some(uri), Some(diags)) = (
-                                            params.get("uri").and_then(|u| u.as_str()),
-                                            params.get("diagnostics"),
-                                        ) {
-                                            if let Ok(parsed) = serde_json::from_value::<Vec<LspDiagnostic>>(diags.clone()) {
-                                                diags_clone.lock().insert(uri.to_string(), parsed.clone());
-                                                let listeners = listeners_clone.lock().clone();
-                                                for listener in listeners {
-                                                    listener(uri, &parsed);
-                                                }
-                                            }
-                                        }
                                     }
                                 }
                             }
@@ -175,6 +532,10 @@ impl LspClient {
             is_running,
             diagnostics,
             diagnostics_listeners,
+            dispatch,
+            stderr_lines,
+            stderr_listeners,
+            stderr_tx,
             child: Arc::new(Mutex::new(None)),
         }
     }
@@ -186,6 +547,141 @@ impl LspClient {
     pub fn server_capabilities(&self) -> Option<ServerCapabilities> {
         self.capabilities.lock().clone()
     }
+
+    // --- Server -> Client Handler & Event Registration ---
+
+    /// Register a custom handler for any Server -> Client JSON-RPC request method.
+    pub fn register_request_handler<F>(&self, method: impl Into<String>, handler: F)
+    where
+        F: Fn(Value) -> Result<Value, JsonRpcError> + Send + Sync + 'static,
+    {
+        self.dispatch
+            .request_handlers
+            .lock()
+            .insert(method.into(), Arc::new(handler));
+    }
+
+    /// Set a dynamic provider for `workspace/configuration` requests.
+    pub fn set_configuration_provider<F>(&self, provider: F)
+    where
+        F: Fn(&ConfigurationParams) -> Vec<Value> + Send + Sync + 'static,
+    {
+        *self.dispatch.config_provider.lock() = Some(Arc::new(provider));
+    }
+
+    /// Store a static configuration section returned to `workspace/configuration` requests.
+    pub fn set_configuration_section(&self, section: impl Into<String>, value: Value) {
+        self.dispatch
+            .config_sections
+            .lock()
+            .insert(section.into(), value);
+    }
+
+    /// Set the handler invoked when the server sends `workspace/applyEdit`.
+    pub fn on_apply_edit<F>(&self, handler: F)
+    where
+        F: Fn(&ApplyWorkspaceEditParams) -> ApplyWorkspaceEditResponse + Send + Sync + 'static,
+    {
+        *self.dispatch.apply_edit_handler.lock() = Some(Arc::new(handler));
+    }
+
+    /// Set the handler invoked when the server sends `window/showMessageRequest`.
+    pub fn on_show_message_request<F>(&self, handler: F)
+    where
+        F: Fn(&ShowMessageRequestParams) -> Option<MessageActionItem> + Send + Sync + 'static,
+    {
+        *self.dispatch.show_message_request_handler.lock() = Some(Arc::new(handler));
+    }
+
+    /// Subscribe to server-initiated `workspace/*/refresh` requests.
+    pub fn on_refresh<F>(&self, listener: F)
+    where
+        F: Fn(LspRefreshKind) + Send + Sync + 'static,
+    {
+        self.dispatch
+            .refresh_listeners
+            .lock()
+            .push(Arc::new(listener));
+    }
+
+    /// Subscribe to `$/progress` notifications.
+    pub fn on_progress<F>(&self, listener: F)
+    where
+        F: Fn(&ProgressParams) + Send + Sync + 'static,
+    {
+        self.dispatch
+            .progress_listeners
+            .lock()
+            .push(Arc::new(listener));
+    }
+
+    /// Subscribe to `window/showMessage` notifications (and `showMessageRequest` prompts).
+    pub fn on_show_message<F>(&self, listener: F)
+    where
+        F: Fn(&ShowMessageParams) + Send + Sync + 'static,
+    {
+        self.dispatch
+            .show_message_listeners
+            .lock()
+            .push(Arc::new(listener));
+    }
+
+    /// Subscribe to `window/logMessage` notifications.
+    pub fn on_log_message<F>(&self, listener: F)
+    where
+        F: Fn(&LogMessageParams) + Send + Sync + 'static,
+    {
+        self.dispatch
+            .log_message_listeners
+            .lock()
+            .push(Arc::new(listener));
+    }
+
+    /// Subscribe to any Server -> Client JSON-RPC notification.
+    pub fn on_notification<F>(&self, listener: F)
+    where
+        F: Fn(&str, &Value) + Send + Sync + 'static,
+    {
+        self.dispatch
+            .notification_listeners
+            .lock()
+            .push(Arc::new(listener));
+    }
+
+    /// Subscribe to lines emitted on the language server's `stderr`.
+    pub fn on_stderr<F>(&self, listener: F)
+    where
+        F: Fn(&str) + Send + Sync + 'static,
+    {
+        self.stderr_listeners.lock().push(Arc::new(listener));
+    }
+
+    /// Returns a broadcast receiver streaming captured `stderr` lines for Output channels.
+    pub fn subscribe_stderr(&self) -> broadcast::Receiver<String> {
+        self.stderr_tx.subscribe()
+    }
+
+    /// Returns recently captured `stderr` lines from the language server.
+    pub fn recent_stderr(&self) -> Vec<String> {
+        self.stderr_lines.lock().iter().cloned().collect()
+    }
+
+    /// Returns currently registered dynamic capabilities from `client/registerCapability`.
+    pub fn registered_capabilities(&self) -> Vec<Registration> {
+        self.dispatch
+            .dynamic_registrations
+            .lock()
+            .values()
+            .cloned()
+            .collect()
+    }
+
+    /// Returns active work-done progress entries tracked via `$/progress`.
+    pub fn active_progress(&self) -> HashMap<ProgressToken, WorkDoneProgressValue> {
+        self.dispatch.active_progress.lock().clone()
+    }
+
+    // --- Diagnostics State ---
 
     pub fn get_diagnostics(&self, uri: &str) -> Vec<LspDiagnostic> {
         self.diagnostics.lock().get(uri).cloned().unwrap_or_default()
@@ -229,8 +725,15 @@ impl LspClient {
         }
     }
 
-    /// Send a low-level JSON-RPC request and wait for the response.
-    pub async fn send_request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+    // --- Low-Level JSON-RPC 2.0 Transport ---
+
+    /// Sends a JSON-RPC request and returns both the assigned client request ID (for `$/cancelRequest`)
+    /// and a oneshot receiver awaiting the response.
+    pub async fn start_request(
+        &self,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, oneshot::Receiver<Result<Value, LspError>>), LspError> {
         if !self.is_running() {
             return Err(LspError::NotRunning);
         }
@@ -252,6 +755,12 @@ impl LspClient {
             return Err(LspError::ChannelClosed);
         }
 
+        Ok((id, rx))
+    }
+
+    /// Send a low-level JSON-RPC request and wait for the response.
+    pub async fn send_request(&self, method: &str, params: Value) -> Result<Value, LspError> {
+        let (_id, rx) = self.start_request(method, params).await?;
         rx.await.map_err(|_| LspError::ChannelClosed)?
     }
 
@@ -273,6 +782,13 @@ impl LspClient {
             .await
             .map_err(|_| LspError::ChannelClosed)?;
         Ok(())
+    }
+
+    /// Sends `$/cancelRequest` for an in-flight request ID.
+    pub async fn cancel_request(&self, id: impl Into<JsonRpcId>) -> Result<(), LspError> {
+        let params = CancelParams { id: id.into() };
+        self.send_notification("$/cancelRequest", serde_json::to_value(params)?)
+            .await
     }
 
     // --- Lifecycle Operations ---
@@ -344,14 +860,66 @@ impl LspClient {
         range: LspRange,
         text: &str,
     ) -> Result<(), LspError> {
+        self.did_change_incremental_batch(
+            uri,
+            version,
+            vec![TextDocumentContentChangeEvent::incremental(range, text)],
+        )
+        .await
+    }
+
+    /// Sends one or more incremental `TextDocumentContentChangeEvent` deltas in a single
+    /// `textDocument/didChange` notification.
+    pub async fn did_change_incremental_batch(
+        &self,
+        uri: &str,
+        version: i32,
+        changes: Vec<TextDocumentContentChangeEvent>,
+    ) -> Result<(), LspError> {
         let params = DidChangeTextDocumentParams {
             text_document: VersionedTextDocumentIdentifier {
                 uri: uri.to_string(),
                 version,
             },
-            content_changes: vec![TextDocumentContentChangeEvent::incremental(range, text)],
+            content_changes: changes,
         };
         self.send_notification("textDocument/didChange", serde_json::to_value(params)?)
+            .await
+    }
+
+    /// Synchronizes a document change according to the server's negotiated `TextDocumentSyncKind`:
+    /// sends incremental `range` + `text` deltas when `Incremental` is supported, full text when
+    /// `Full`, and skips sending when `None`.
+    pub async fn did_change_smart(
+        &self,
+        uri: &str,
+        version: i32,
+        incremental_changes: Vec<TextDocumentContentChangeEvent>,
+        full_text: &str,
+    ) -> Result<(), LspError> {
+        let sync_kind = self
+            .server_capabilities()
+            .map(|c| c.text_document_sync_kind())
+            .unwrap_or(TextDocumentSyncKind::Full);
+        match sync_kind {
+            TextDocumentSyncKind::None => Ok(()),
+            TextDocumentSyncKind::Incremental if !incremental_changes.is_empty() => {
+                self.did_change_incremental_batch(uri, version, incremental_changes)
+                    .await
+            }
+            _ => self.did_change_full(uri, version, full_text).await,
+        }
+    }
+
+    /// Sends `textDocument/didSave` with optional document text.
+    pub async fn did_save(&self, uri: &str, text: Option<&str>) -> Result<(), LspError> {
+        let params = DidSaveTextDocumentParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+            text: text.map(ToString::to_string),
+        };
+        self.send_notification("textDocument/didSave", serde_json::to_value(params)?)
             .await
     }
 
@@ -398,6 +966,16 @@ impl LspClient {
         }
     }
 
+    pub async fn completion_item_resolve(
+        &self,
+        item: &LspCompletionItem,
+    ) -> Result<LspCompletionItem, LspError> {
+        let res = self
+            .send_request("completionItem/resolve", serde_json::to_value(item)?)
+            .await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
     pub async fn hover(
         &self,
         uri: &str,
@@ -417,17 +995,45 @@ impl LspClient {
         Ok(hover)
     }
 
-    fn parse_locations(res: Value) -> Vec<LspLocation> {
+    fn parse_goto_response(res: Value) -> Option<GotoDefinitionResponse> {
         if res.is_null() {
-            return Vec::new();
+            return None;
         }
-        if let Ok(locs) = serde_json::from_value::<Vec<LspLocation>>(res.clone()) {
-            locs
-        } else if let Ok(single) = serde_json::from_value::<LspLocation>(res) {
-            vec![single]
-        } else {
-            Vec::new()
-        }
+        serde_json::from_value::<GotoDefinitionResponse>(res).ok()
+    }
+
+    fn parse_locations(res: Value) -> Vec<LspLocation> {
+        Self::parse_goto_response(res)
+            .map(GotoDefinitionResponse::into_locations)
+            .unwrap_or_default()
+    }
+
+    pub async fn declaration(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Vec<LspLocation>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self.send_request("textDocument/declaration", params).await?;
+        Ok(Self::parse_locations(res))
+    }
+
+    pub async fn declaration_links(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Vec<LocationLink>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self.send_request("textDocument/declaration", params).await?;
+        Ok(Self::parse_goto_response(res)
+            .map(GotoDefinitionResponse::into_location_links)
+            .unwrap_or_default())
     }
 
     pub async fn definition(
@@ -442,6 +1048,21 @@ impl LspClient {
 
         let res = self.send_request("textDocument/definition", params).await?;
         Ok(Self::parse_locations(res))
+    }
+
+    pub async fn definition_links(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Vec<LocationLink>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self.send_request("textDocument/definition", params).await?;
+        Ok(Self::parse_goto_response(res)
+            .map(GotoDefinitionResponse::into_location_links)
+            .unwrap_or_default())
     }
 
     pub async fn signature_help(
@@ -494,6 +1115,23 @@ impl LspClient {
         Ok(Self::parse_locations(res))
     }
 
+    pub async fn implementation_links(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Vec<LocationLink>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self
+            .send_request("textDocument/implementation", params)
+            .await?;
+        Ok(Self::parse_goto_response(res)
+            .map(GotoDefinitionResponse::into_location_links)
+            .unwrap_or_default())
+    }
+
     pub async fn type_definition(
         &self,
         uri: &str,
@@ -507,6 +1145,23 @@ impl LspClient {
             .send_request("textDocument/typeDefinition", params)
             .await?;
         Ok(Self::parse_locations(res))
+    }
+
+    pub async fn type_definition_links(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Vec<LocationLink>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self
+            .send_request("textDocument/typeDefinition", params)
+            .await?;
+        Ok(Self::parse_goto_response(res)
+            .map(GotoDefinitionResponse::into_location_links)
+            .unwrap_or_default())
     }
 
     pub async fn prepare_rename(
@@ -558,6 +1213,24 @@ impl LspClient {
         Ok(serde_json::from_value(res).ok())
     }
 
+    pub async fn semantic_tokens_full_delta(
+        &self,
+        uri: &str,
+        previous_result_id: &str,
+    ) -> Result<Option<Value>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "previousResultId": previous_result_id,
+        });
+        let res = self
+            .send_request("textDocument/semanticTokens/full/delta", params)
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(res))
+    }
+
     pub async fn semantic_tokens_range(
         &self,
         uri: &str,
@@ -594,6 +1267,13 @@ impl LspClient {
         Ok(serde_json::from_value(res).unwrap_or_default())
     }
 
+    pub async fn inlay_hint_resolve(&self, hint: &InlayHint) -> Result<InlayHint, LspError> {
+        let res = self
+            .send_request("inlayHint/resolve", serde_json::to_value(hint)?)
+            .await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
     pub async fn code_lens(&self, uri: &str) -> Result<Vec<CodeLens>, LspError> {
         let params = json!({
             "textDocument": { "uri": uri },
@@ -618,6 +1298,125 @@ impl LspClient {
         });
         let res = self
             .send_request("textDocument/documentLink", params)
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn document_link_resolve(
+        &self,
+        link: &DocumentLink,
+    ) -> Result<DocumentLink, LspError> {
+        let res = self
+            .send_request("documentLink/resolve", serde_json::to_value(link)?)
+            .await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
+    pub async fn folding_range(&self, uri: &str) -> Result<Vec<FoldingRange>, LspError> {
+        let params = FoldingRangeParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+        };
+        let res = self
+            .send_request("textDocument/foldingRange", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn selection_range(
+        &self,
+        uri: &str,
+        positions: Vec<LspPosition>,
+    ) -> Result<Vec<SelectionRange>, LspError> {
+        let params = SelectionRangeParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+            positions,
+        };
+        let res = self
+            .send_request("textDocument/selectionRange", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn document_highlight(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Vec<DocumentHighlight>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self
+            .send_request("textDocument/documentHighlight", params)
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn linked_editing_range(
+        &self,
+        uri: &str,
+        position: LspPosition,
+    ) -> Result<Option<LinkedEditingRanges>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+            "position": position,
+        });
+        let res = self
+            .send_request("textDocument/linkedEditingRange", params)
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(res).ok())
+    }
+
+    pub async fn document_color(&self, uri: &str) -> Result<Vec<ColorInformation>, LspError> {
+        let params = json!({
+            "textDocument": { "uri": uri },
+        });
+        let res = self
+            .send_request("textDocument/documentColor", params)
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn color_presentation(
+        &self,
+        uri: &str,
+        color: LspColor,
+        range: LspRange,
+    ) -> Result<Vec<ColorPresentation>, LspError> {
+        let params = ColorPresentationParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+            color,
+            range,
+        };
+        let res = self
+            .send_request(
+                "textDocument/colorPresentation",
+                serde_json::to_value(params)?,
+            )
             .await?;
         if res.is_null() {
             return Ok(Vec::new());
@@ -744,12 +1543,125 @@ impl LspClient {
         }
     }
 
+    pub async fn range_formatting(
+        &self,
+        uri: &str,
+        range: LspRange,
+        options: FormattingOptions,
+    ) -> Result<Vec<LspTextEdit>, LspError> {
+        let params = DocumentRangeFormattingParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+            range,
+            options,
+        };
+        let res = self
+            .send_request(
+                "textDocument/rangeFormatting",
+                serde_json::to_value(params)?,
+            )
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn on_type_formatting(
+        &self,
+        uri: &str,
+        position: LspPosition,
+        ch: &str,
+        options: FormattingOptions,
+    ) -> Result<Vec<LspTextEdit>, LspError> {
+        let params = DocumentOnTypeFormattingParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+            position,
+            ch: ch.to_string(),
+            options,
+        };
+        let res = self
+            .send_request(
+                "textDocument/onTypeFormatting",
+                serde_json::to_value(params)?,
+            )
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        Ok(serde_json::from_value(res).unwrap_or_default())
+    }
+
+    pub async fn document_diagnostic(
+        &self,
+        uri: &str,
+        identifier: Option<&str>,
+        previous_result_id: Option<&str>,
+    ) -> Result<Option<DocumentDiagnosticReport>, LspError> {
+        let params = DocumentDiagnosticParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+            identifier: identifier.map(ToString::to_string),
+            previous_result_id: previous_result_id.map(ToString::to_string),
+        };
+        let res = self
+            .send_request("textDocument/diagnostic", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        let report: DocumentDiagnosticReport = serde_json::from_value(res)?;
+        if let DocumentDiagnosticReport::Full { ref items, .. } = report {
+            self.set_diagnostics(uri, items.clone());
+        }
+        Ok(Some(report))
+    }
+
+    pub async fn workspace_diagnostic(
+        &self,
+        identifier: Option<&str>,
+        previous_result_ids: Vec<PreviousResultId>,
+    ) -> Result<WorkspaceDiagnosticReport, LspError> {
+        let params = WorkspaceDiagnosticParams {
+            identifier: identifier.map(ToString::to_string),
+            previous_result_ids,
+        };
+        let res = self
+            .send_request("workspace/diagnostic", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(WorkspaceDiagnosticReport::default());
+        }
+        let report: WorkspaceDiagnosticReport = serde_json::from_value(res)?;
+        for item in &report.items {
+            if let WorkspaceDocumentDiagnosticReport::Full { uri, items, .. } = item {
+                self.set_diagnostics(uri, items.clone());
+            }
+        }
+        Ok(report)
+    }
+
     pub async fn code_action(
         &self,
         uri: &str,
         range: LspRange,
         context: CodeActionContext,
     ) -> Result<Vec<CodeAction>, LspError> {
+        let actions = self.code_action_resolvable(uri, range, context).await?;
+        Ok(actions.into_iter().map(Into::into).collect())
+    }
+
+    /// Requests `textDocument/codeAction` preserving `data` for subsequent `codeAction/resolve`.
+    pub async fn code_action_resolvable(
+        &self,
+        uri: &str,
+        range: LspRange,
+        context: CodeActionContext,
+    ) -> Result<Vec<ResolvableCodeAction>, LspError> {
         let params = CodeActionParams {
             text_document: TextDocumentIdentifier {
                 uri: uri.to_string(),
@@ -766,18 +1678,19 @@ impl LspClient {
             return Ok(Vec::new());
         }
 
-        if let Ok(actions) = serde_json::from_value::<Vec<CodeAction>>(res.clone()) {
+        if let Ok(actions) = serde_json::from_value::<Vec<ResolvableCodeAction>>(res.clone()) {
             Ok(actions)
         } else if let Ok(commands) = serde_json::from_value::<Vec<LspCommand>>(res) {
             Ok(commands
                 .into_iter()
-                .map(|cmd| CodeAction {
+                .map(|cmd| ResolvableCodeAction {
                     title: cmd.title.clone(),
                     kind: Some(CodeActionKind::QUICKFIX.to_string()),
                     diagnostics: None,
                     is_preferred: None,
                     edit: None,
                     command: Some(cmd),
+                    data: None,
                 })
                 .collect())
         } else {
@@ -785,7 +1698,24 @@ impl LspClient {
         }
     }
 
-    // --- Symbols & Workspace Folders Routing ---
+    pub async fn code_action_resolve(&self, action: &CodeAction) -> Result<CodeAction, LspError> {
+        let res = self
+            .send_request("codeAction/resolve", serde_json::to_value(action)?)
+            .await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
+    pub async fn code_action_resolve_full(
+        &self,
+        action: &ResolvableCodeAction,
+    ) -> Result<ResolvableCodeAction, LspError> {
+        let res = self
+            .send_request("codeAction/resolve", serde_json::to_value(action)?)
+            .await?;
+        Ok(serde_json::from_value(res)?)
+    }
+
+    // --- Symbols, Workspace, File Operations & Notebooks ---
 
     pub async fn workspace_symbol(
         &self,
@@ -840,6 +1770,42 @@ impl LspClient {
         }
     }
 
+    pub async fn document_symbol_hierarchical(
+        &self,
+        uri: &str,
+    ) -> Result<Vec<DocumentSymbol>, LspError> {
+        let params = DocumentSymbolParams {
+            text_document: TextDocumentIdentifier {
+                uri: uri.to_string(),
+            },
+        };
+        let res = self
+            .send_request("textDocument/documentSymbol", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(Vec::new());
+        }
+        if let Ok(doc_symbols) = serde_json::from_value::<Vec<DocumentSymbol>>(res.clone()) {
+            Ok(doc_symbols)
+        } else if let Ok(infos) = serde_json::from_value::<Vec<SymbolInformation>>(res) {
+            Ok(infos
+                .into_iter()
+                .map(|i| DocumentSymbol {
+                    name: i.name,
+                    detail: i.container_name,
+                    kind: i.kind,
+                    tags: i.tags,
+                    deprecated: i.deprecated,
+                    range: i.location.range,
+                    selection_range: i.location.range,
+                    children: None,
+                })
+                .collect())
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
     fn flatten_document_symbols(
         symbols: &[DocumentSymbol],
         uri: &str,
@@ -877,6 +1843,134 @@ impl LspClient {
             serde_json::to_value(params)?,
         )
         .await
+    }
+
+    pub async fn did_change_configuration(&self, settings: Value) -> Result<(), LspError> {
+        let params = DidChangeConfigurationParams { settings };
+        self.send_notification(
+            "workspace/didChangeConfiguration",
+            serde_json::to_value(params)?,
+        )
+        .await
+    }
+
+    pub async fn did_change_watched_files(
+        &self,
+        changes: Vec<FileEvent>,
+    ) -> Result<(), LspError> {
+        let params = DidChangeWatchedFilesParams { changes };
+        self.send_notification(
+            "workspace/didChangeWatchedFiles",
+            serde_json::to_value(params)?,
+        )
+        .await
+    }
+
+    pub async fn execute_command(
+        &self,
+        command: &str,
+        arguments: Option<Vec<Value>>,
+    ) -> Result<Value, LspError> {
+        let params = ExecuteCommandParams {
+            command: command.to_string(),
+            arguments,
+        };
+        self.send_request("workspace/executeCommand", serde_json::to_value(params)?)
+            .await
+    }
+
+    pub async fn will_create_files(
+        &self,
+        files: Vec<FileCreate>,
+    ) -> Result<Option<WorkspaceEdit>, LspError> {
+        let params = CreateFilesParams { files };
+        let res = self
+            .send_request("workspace/willCreateFiles", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(res).ok())
+    }
+
+    pub async fn did_create_files(&self, files: Vec<FileCreate>) -> Result<(), LspError> {
+        let params = CreateFilesParams { files };
+        self.send_notification("workspace/didCreateFiles", serde_json::to_value(params)?)
+            .await
+    }
+
+    pub async fn will_rename_files(
+        &self,
+        files: Vec<FileRename>,
+    ) -> Result<Option<WorkspaceEdit>, LspError> {
+        let params = RenameFilesParams { files };
+        let res = self
+            .send_request("workspace/willRenameFiles", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(res).ok())
+    }
+
+    pub async fn did_rename_files(&self, files: Vec<FileRename>) -> Result<(), LspError> {
+        let params = RenameFilesParams { files };
+        self.send_notification("workspace/didRenameFiles", serde_json::to_value(params)?)
+            .await
+    }
+
+    pub async fn will_delete_files(
+        &self,
+        files: Vec<FileDelete>,
+    ) -> Result<Option<WorkspaceEdit>, LspError> {
+        let params = DeleteFilesParams { files };
+        let res = self
+            .send_request("workspace/willDeleteFiles", serde_json::to_value(params)?)
+            .await?;
+        if res.is_null() {
+            return Ok(None);
+        }
+        Ok(serde_json::from_value(res).ok())
+    }
+
+    pub async fn did_delete_files(&self, files: Vec<FileDelete>) -> Result<(), LspError> {
+        let params = DeleteFilesParams { files };
+        self.send_notification("workspace/didDeleteFiles", serde_json::to_value(params)?)
+            .await
+    }
+
+    // --- Notebook Document Synchronization (LSP 3.17) ---
+
+    pub async fn notebook_did_open(
+        &self,
+        params: DidOpenNotebookDocumentParams,
+    ) -> Result<(), LspError> {
+        self.send_notification("notebookDocument/didOpen", serde_json::to_value(params)?)
+            .await
+    }
+
+    pub async fn notebook_did_change(
+        &self,
+        params: DidChangeNotebookDocumentParams,
+    ) -> Result<(), LspError> {
+        self.send_notification("notebookDocument/didChange", serde_json::to_value(params)?)
+            .await
+    }
+
+    pub async fn notebook_did_save(
+        &self,
+        params: DidSaveNotebookDocumentParams,
+    ) -> Result<(), LspError> {
+        self.send_notification("notebookDocument/didSave", serde_json::to_value(params)?)
+            .await
+    }
+
+    pub async fn notebook_did_close(
+        &self,
+        params: DidCloseNotebookDocumentParams,
+    ) -> Result<(), LspError> {
+        self.send_notification("notebookDocument/didClose", serde_json::to_value(params)?)
+            .await
     }
 }
 

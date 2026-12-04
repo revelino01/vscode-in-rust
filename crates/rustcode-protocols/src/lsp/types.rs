@@ -84,12 +84,245 @@ impl LspRange {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A JSON-RPC 2.0 request identifier (integer or string).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    Integer(i64),
+    String(String),
+}
+
+impl From<u64> for JsonRpcId {
+    fn from(v: u64) -> Self {
+        Self::Integer(v as i64)
+    }
+}
+
+impl From<i64> for JsonRpcId {
+    fn from(v: i64) -> Self {
+        Self::Integer(v)
+    }
+}
+
+impl From<String> for JsonRpcId {
+    fn from(v: String) -> Self {
+        Self::String(v)
+    }
+}
+
+impl From<&str> for JsonRpcId {
+    fn from(v: &str) -> Self {
+        Self::String(v.to_string())
+    }
+}
+
+/// JSON-RPC 2.0 / LSP 3.17 error object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i64,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+impl JsonRpcError {
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const INVALID_PARAMS: i64 = -32602;
+    pub const INTERNAL_ERROR: i64 = -32603;
+    pub const SERVER_CANCELLED: i64 = -32802;
+    pub const CONTENT_MODIFIED: i64 = -32801;
+    pub const REQUEST_CANCELLED: i64 = -32800;
+
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            data: None,
+        }
+    }
+
+    pub fn method_not_found(method: &str) -> Self {
+        Self::new(
+            Self::METHOD_NOT_FOUND,
+            format!("Method not found: {}", method),
+        )
+    }
+
+    pub fn invalid_params(msg: impl Into<String>) -> Self {
+        Self::new(Self::INVALID_PARAMS, msg)
+    }
+
+    pub fn internal_error(msg: impl Into<String>) -> Self {
+        Self::new(Self::INTERNAL_ERROR, msg)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LspLocation {
-    #[serde(alias = "targetUri")]
     pub uri: String,
-    #[serde(alias = "targetSelectionRange", alias = "targetRange")]
     pub range: LspRange,
+}
+
+impl<'de> Deserialize<'de> for LspLocation {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        let Some(obj) = val.as_object() else {
+            return Err(serde::de::Error::custom("expected Location or LocationLink object"));
+        };
+
+        // Standard LSP Location: { uri, range }
+        if let (Some(uri), Some(range_val)) = (obj.get("uri").and_then(|u| u.as_str()), obj.get("range")) {
+            let range: LspRange =
+                serde_json::from_value(range_val.clone()).map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                uri: uri.to_string(),
+                range,
+            });
+        }
+
+        // LSP LocationLink: { targetUri, targetRange, targetSelectionRange, originSelectionRange? }
+        // Real servers send BOTH targetRange and targetSelectionRange; prefer targetSelectionRange.
+        if let Some(target_uri) = obj.get("targetUri").and_then(|u| u.as_str()) {
+            let range_val = obj
+                .get("targetSelectionRange")
+                .or_else(|| obj.get("targetRange"))
+                .ok_or_else(|| {
+                    serde::de::Error::custom(
+                        "LocationLink missing 'targetSelectionRange' or 'targetRange'",
+                    )
+                })?;
+            let range: LspRange =
+                serde_json::from_value(range_val.clone()).map_err(serde::de::Error::custom)?;
+            return Ok(Self {
+                uri: target_uri.to_string(),
+                range,
+            });
+        }
+
+        Err(serde::de::Error::custom(
+            "expected Location ({uri, range}) or LocationLink ({targetUri, targetRange/targetSelectionRange})",
+        ))
+    }
+}
+
+/// LSP 3.17 `LocationLink` representing a link between a source and target location.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocationLink {
+    #[serde(
+        rename = "originSelectionRange",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub origin_selection_range: Option<LspRange>,
+    #[serde(rename = "targetUri")]
+    pub target_uri: String,
+    #[serde(rename = "targetRange")]
+    pub target_range: LspRange,
+    #[serde(rename = "targetSelectionRange")]
+    pub target_selection_range: LspRange,
+}
+
+impl LocationLink {
+    pub fn to_location(&self) -> LspLocation {
+        LspLocation {
+            uri: self.target_uri.clone(),
+            range: self.target_selection_range,
+        }
+    }
+}
+
+/// LSP 3.17 `Location | Location[] | LocationLink[]` response union.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum GotoDefinitionResponse {
+    Scalar(LspLocation),
+    Array(Vec<LspLocation>),
+    Link(Vec<LocationLink>),
+}
+
+impl GotoDefinitionResponse {
+    pub fn into_locations(self) -> Vec<LspLocation> {
+        match self {
+            Self::Scalar(loc) => vec![loc],
+            Self::Array(locs) => locs,
+            Self::Link(links) => links.into_iter().map(|l| l.to_location()).collect(),
+        }
+    }
+
+    pub fn into_location_links(self) -> Vec<LocationLink> {
+        match self {
+            Self::Scalar(loc) => vec![LocationLink {
+                origin_selection_range: None,
+                target_uri: loc.uri,
+                target_range: loc.range,
+                target_selection_range: loc.range,
+            }],
+            Self::Array(locs) => locs
+                .into_iter()
+                .map(|loc| LocationLink {
+                    origin_selection_range: None,
+                    target_uri: loc.uri,
+                    target_range: loc.range,
+                    target_selection_range: loc.range,
+                })
+                .collect(),
+            Self::Link(links) => links,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for GotoDefinitionResponse {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        match &val {
+            serde_json::Value::Array(arr) => {
+                if arr.is_empty() {
+                    return Ok(Self::Array(Vec::new()));
+                }
+                // Detect LocationLink[] by checking for targetUri on first element
+                if arr.iter().all(|v| v.get("targetUri").is_some()) {
+                    let mut links = Vec::with_capacity(arr.len());
+                    for item in arr {
+                        if let Ok(link) = serde_json::from_value::<LocationLink>(item.clone()) {
+                            links.push(link);
+                        } else if let Ok(loc) = serde_json::from_value::<LspLocation>(item.clone()) {
+                            links.push(LocationLink {
+                                origin_selection_range: None,
+                                target_uri: loc.uri,
+                                target_range: loc.range,
+                                target_selection_range: loc.range,
+                            });
+                        }
+                    }
+                    return Ok(Self::Link(links));
+                }
+                let locs: Vec<LspLocation> =
+                    serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                Ok(Self::Array(locs))
+            }
+            serde_json::Value::Object(map) => {
+                if map.contains_key("targetUri") {
+                    if let Ok(link) = serde_json::from_value::<LocationLink>(val.clone()) {
+                        return Ok(Self::Link(vec![link]));
+                    }
+                }
+                let loc: LspLocation =
+                    serde_json::from_value(val).map_err(serde::de::Error::custom)?;
+                Ok(Self::Scalar(loc))
+            }
+            _ => Err(serde::de::Error::custom(
+                "expected Location, Location[], or LocationLink[]",
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -208,6 +441,38 @@ impl<'de> Deserialize<'de> for CompletionItemKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum InsertTextFormat {
+    PlainText = 1,
+    Snippet = 2,
+}
+
+impl Serialize for InsertTextFormat {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for InsertTextFormat {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match u8::deserialize(deserializer)? {
+            1 => Ok(Self::PlainText),
+            2 => Ok(Self::Snippet),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid InsertTextFormat: {}",
+                other
+            ))),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LspCompletionItem {
     pub label: String,
@@ -223,10 +488,20 @@ pub struct LspCompletionItem {
     pub documentation: Option<String>,
     #[serde(rename = "insertText", alias = "insert_text", skip_serializing_if = "Option::is_none")]
     pub insert_text: Option<String>,
+    #[serde(rename = "insertTextFormat", default, skip_serializing_if = "Option::is_none")]
+    pub insert_text_format: Option<InsertTextFormat>,
     #[serde(rename = "filterText", alias = "filter_text", skip_serializing_if = "Option::is_none")]
     pub filter_text: Option<String>,
     #[serde(rename = "sortText", alias = "sort_text", skip_serializing_if = "Option::is_none")]
     pub sort_text: Option<String>,
+    #[serde(rename = "textEdit", default, skip_serializing_if = "Option::is_none")]
+    pub text_edit: Option<LspTextEdit>,
+    #[serde(rename = "additionalTextEdits", default, skip_serializing_if = "Option::is_none")]
+    pub additional_text_edits: Option<Vec<LspTextEdit>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<LspCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 pub fn deserialize_documentation<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
@@ -506,32 +781,170 @@ pub struct DidCloseTextDocumentParams {
     pub text_document: TextDocumentIdentifier,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DidSaveTextDocumentParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// LSP 3.17 `TextDocumentSyncKind` integer enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum TextDocumentSyncKind {
+    None = 0,
+    #[default]
+    Full = 1,
+    Incremental = 2,
+}
+
+impl TextDocumentSyncKind {
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            0 => Some(Self::None),
+            1 => Some(Self::Full),
+            2 => Some(Self::Incremental),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for TextDocumentSyncKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for TextDocumentSyncKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = u8::deserialize(deserializer)?;
+        Self::from_u8(val).ok_or_else(|| {
+            serde::de::Error::custom(format!("invalid TextDocumentSyncKind: {}", val))
+        })
+    }
+}
+
+/// Computes a minimal incremental LSP `TextDocumentContentChangeEvent` (with UTF-16 code unit
+/// column offsets per LSP 3.17) between `old_text` and `new_text`.
+/// Returns `None` if both texts are identical.
+pub fn compute_incremental_change(
+    old_text: &str,
+    new_text: &str,
+) -> Option<TextDocumentContentChangeEvent> {
+    if old_text == new_text {
+        return None;
+    }
+
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+
+    // Common UTF-8 prefix on char boundaries
+    let mut prefix = 0usize;
+    let min_len = old_bytes.len().min(new_bytes.len());
+    while prefix < min_len && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old_text.is_char_boundary(prefix) || !new_text.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+
+    // Common UTF-8 suffix on char boundaries (not overlapping prefix)
+    let mut old_end = old_bytes.len();
+    let mut new_end = new_bytes.len();
+    while old_end > prefix && new_end > prefix && old_bytes[old_end - 1] == new_bytes[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    while old_end < old_bytes.len()
+        && (!old_text.is_char_boundary(old_end) || !new_text.is_char_boundary(new_end))
+    {
+        old_end += 1;
+        new_end += 1;
+    }
+
+    let start_pos = byte_offset_to_lsp_position(old_text, prefix);
+    let end_pos = byte_offset_to_lsp_position(old_text, old_end);
+    let inserted = &new_text[prefix..new_end];
+
+    Some(TextDocumentContentChangeEvent::incremental(
+        LspRange::new(start_pos, end_pos),
+        inserted,
+    ))
+}
+
+/// Converts a UTF-8 byte offset in `text` to an LSP `LspPosition` (0-based line, UTF-16 character).
+pub fn byte_offset_to_lsp_position(text: &str, byte_offset: usize) -> LspPosition {
+    let clamped = byte_offset.min(text.len());
+    let mut line = 0u32;
+    let mut col_utf16 = 0u32;
+    let mut idx = 0usize;
+    for ch in text.chars() {
+        if idx >= clamped {
+            break;
+        }
+        if ch == '\n' {
+            line += 1;
+            col_utf16 = 0;
+        } else {
+            col_utf16 += ch.len_utf16() as u32;
+        }
+        idx += ch.len_utf8();
+    }
+    LspPosition::new(line, col_utf16)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct ClientCapabilities {
     #[serde(rename = "textDocument", alias = "text_document", default)]
     pub text_document: Option<serde_json::Value>,
     #[serde(default)]
     pub workspace: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window: Option<serde_json::Value>,
+    #[serde(rename = "notebookDocument", default, skip_serializing_if = "Option::is_none")]
+    pub notebook_document: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub general: Option<serde_json::Value>,
 }
 
 impl ClientCapabilities {
     pub fn default_phase9() -> Self {
+        Self::default_lsp_3_17()
+    }
+
+    /// Full LSP 3.17 client capabilities advertisement.
+    pub fn default_lsp_3_17() -> Self {
         Self {
             text_document: Some(serde_json::json!({
                 "synchronization": {
+                    "dynamicRegistration": true,
                     "didSave": true,
-                    "willSave": false
+                    "willSave": false,
+                    "willSaveWaitUntil": false
                 },
                 "completion": {
+                    "dynamicRegistration": true,
                     "completionItem": {
                         "snippetSupport": true,
-                        "documentationFormat": ["markdown", "plaintext"]
+                        "documentationFormat": ["markdown", "plaintext"],
+                        "resolveSupport": {
+                            "properties": ["documentation", "detail", "additionalTextEdits"]
+                        }
                     }
                 },
                 "hover": {
+                    "dynamicRegistration": true,
                     "contentFormat": ["markdown", "plaintext"]
                 },
                 "signatureHelp": {
+                    "dynamicRegistration": true,
                     "signatureInformation": {
                         "documentationFormat": ["markdown", "plaintext"],
                         "parameterInformation": {
@@ -540,12 +953,43 @@ impl ClientCapabilities {
                         "activeParameterSupport": true
                     }
                 },
-                "definition": { "linkSupport": true },
-                "typeDefinition": { "linkSupport": true },
-                "implementation": { "linkSupport": true },
-                "references": {},
-                "rename": { "prepareSupport": true },
+                "declaration": { "dynamicRegistration": true, "linkSupport": true },
+                "definition": { "dynamicRegistration": true, "linkSupport": true },
+                "typeDefinition": { "dynamicRegistration": true, "linkSupport": true },
+                "implementation": { "dynamicRegistration": true, "linkSupport": true },
+                "references": { "dynamicRegistration": true },
+                "documentHighlight": { "dynamicRegistration": true },
+                "documentSymbol": {
+                    "dynamicRegistration": true,
+                    "hierarchicalDocumentSymbolSupport": true
+                },
+                "codeAction": {
+                    "dynamicRegistration": true,
+                    "isPreferredSupport": true,
+                    "dataSupport": true,
+                    "resolveSupport": { "properties": ["edit", "command"] },
+                    "codeActionLiteralSupport": {
+                        "codeActionKind": {
+                            "valueSet": [
+                                "", "quickfix", "refactor", "refactor.extract",
+                                "refactor.inline", "refactor.rewrite",
+                                "source", "source.organizeImports", "source.fixAll"
+                            ]
+                        }
+                    }
+                },
+                "codeLens": { "dynamicRegistration": true },
+                "documentLink": { "dynamicRegistration": true, "tooltipSupport": true },
+                "colorProvider": { "dynamicRegistration": true },
+                "formatting": { "dynamicRegistration": true },
+                "rangeFormatting": { "dynamicRegistration": true },
+                "onTypeFormatting": { "dynamicRegistration": true },
+                "rename": { "dynamicRegistration": true, "prepareSupport": true },
+                "foldingRange": { "dynamicRegistration": true, "lineFoldingOnly": false },
+                "selectionRange": { "dynamicRegistration": true },
+                "linkedEditingRange": { "dynamicRegistration": true },
                 "semanticTokens": {
+                    "dynamicRegistration": true,
                     "requests": {
                         "range": true,
                         "full": { "delta": true }
@@ -562,19 +1006,59 @@ impl ClientCapabilities {
                     ],
                     "formats": ["relative"]
                 },
-                "inlayHint": {},
-                "codeLens": {},
-                "documentLink": { "tooltipSupport": true },
-                "callHierarchy": {},
-                "typeHierarchy": {}
+                "inlayHint": {
+                    "dynamicRegistration": true,
+                    "resolveSupport": { "properties": ["tooltip", "textEdits", "label.tooltip", "label.location", "label.command"] }
+                },
+                "diagnostic": {
+                    "dynamicRegistration": true,
+                    "relatedDocumentSupport": true
+                },
+                "callHierarchy": { "dynamicRegistration": true },
+                "typeHierarchy": { "dynamicRegistration": true }
             })),
             workspace: Some(serde_json::json!({
+                "applyEdit": true,
+                "configuration": true,
+                "didChangeConfiguration": { "dynamicRegistration": true },
+                "didChangeWatchedFiles": { "dynamicRegistration": true },
+                "executeCommand": { "dynamicRegistration": true },
                 "workspaceEdit": {
                     "documentChanges": true,
                     "resourceOperations": ["create", "rename", "delete"]
                 },
                 "workspaceFolders": true,
-                "symbol": {}
+                "symbol": { "dynamicRegistration": true },
+                "semanticTokens": { "refreshSupport": true },
+                "inlayHint": { "refreshSupport": true },
+                "codeLens": { "refreshSupport": true },
+                "diagnostics": { "refreshSupport": true },
+                "foldingRange": { "refreshSupport": true },
+                "fileOperations": {
+                    "dynamicRegistration": true,
+                    "didCreate": true,
+                    "willCreate": true,
+                    "didRename": true,
+                    "willRename": true,
+                    "didDelete": true,
+                    "willDelete": true
+                }
+            })),
+            window: Some(serde_json::json!({
+                "workDoneProgress": true,
+                "showMessage": {
+                    "messageActionItem": { "additionalPropertiesSupport": true }
+                },
+                "showDocument": { "support": true }
+            })),
+            notebook_document: Some(serde_json::json!({
+                "synchronization": {
+                    "dynamicRegistration": true,
+                    "executionSummarySupport": true
+                }
+            })),
+            general: Some(serde_json::json!({
+                "positionEncodings": ["utf-16"]
             })),
         }
     }
@@ -839,12 +1323,77 @@ impl CodeActionKind {
     pub const SOURCE_FIX_ALL: &'static str = "source.fixAll";
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// LSP 3.17 `CodeActionTriggerKind` — serialized as JSON integer (`Invoked = 1`, `Automatic = 2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 pub enum CodeActionTriggerKind {
-    #[serde(rename = "invoked")]
     Invoked = 1,
-    #[serde(rename = "automatic")]
     Automatic = 2,
+}
+
+impl CodeActionTriggerKind {
+    pub const fn from_u8(val: u8) -> Option<Self> {
+        match val {
+            1 => Some(Self::Invoked),
+            2 => Some(Self::Automatic),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for CodeActionTriggerKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for CodeActionTriggerKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CodeActionTriggerKind;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("integer 1 (Invoked) or 2 (Automatic)")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match v {
+                    1 => Ok(CodeActionTriggerKind::Invoked),
+                    2 => Ok(CodeActionTriggerKind::Automatic),
+                    _ => Err(E::custom(format!("invalid CodeActionTriggerKind: {}", v))),
+                }
+            }
+
+            fn visit_i64<E>(self, v: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                self.visit_u64(v as u64)
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match v.to_ascii_lowercase().as_str() {
+                    "invoked" => Ok(CodeActionTriggerKind::Invoked),
+                    "automatic" => Ok(CodeActionTriggerKind::Automatic),
+                    _ => Err(E::custom(format!("invalid CodeActionTriggerKind: {}", v))),
+                }
+            }
+        }
+        deserializer.deserialize_any(Visitor)
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1270,6 +1819,8 @@ pub struct InlayHint {
     pub label: InlayHintLabel,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<InlayHintKind>,
+    #[serde(rename = "textEdits", default, skip_serializing_if = "Option::is_none")]
+    pub text_edits: Option<Vec<LspTextEdit>>,
     #[serde(rename = "paddingLeft", default, skip_serializing_if = "Option::is_none")]
     pub padding_left: Option<bool>,
     #[serde(rename = "paddingRight", default, skip_serializing_if = "Option::is_none")]
@@ -1280,6 +1831,8 @@ pub struct InlayHint {
         skip_serializing_if = "Option::is_none"
     )]
     pub tooltip: Option<MarkupContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1384,18 +1937,40 @@ pub struct ServerCapabilities {
     pub completion_provider: Option<serde_json::Value>,
     #[serde(rename = "hoverProvider", default)]
     pub hover_provider: Option<serde_json::Value>,
+    #[serde(rename = "declarationProvider", default)]
+    pub declaration_provider: Option<serde_json::Value>,
     #[serde(rename = "definitionProvider", default)]
     pub definition_provider: Option<serde_json::Value>,
     #[serde(rename = "signatureHelpProvider", default)]
     pub signature_help_provider: Option<serde_json::Value>,
     #[serde(rename = "referencesProvider", default)]
     pub references_provider: Option<serde_json::Value>,
+    #[serde(rename = "documentHighlightProvider", default)]
+    pub document_highlight_provider: Option<serde_json::Value>,
+    #[serde(rename = "documentSymbolProvider", default)]
+    pub document_symbol_provider: Option<serde_json::Value>,
+    #[serde(rename = "codeActionProvider", default)]
+    pub code_action_provider: Option<serde_json::Value>,
     #[serde(rename = "implementationProvider", default)]
     pub implementation_provider: Option<serde_json::Value>,
     #[serde(rename = "typeDefinitionProvider", default)]
     pub type_definition_provider: Option<serde_json::Value>,
     #[serde(rename = "renameProvider", default)]
     pub rename_provider: Option<serde_json::Value>,
+    #[serde(rename = "documentFormattingProvider", default)]
+    pub document_formatting_provider: Option<serde_json::Value>,
+    #[serde(rename = "documentRangeFormattingProvider", default)]
+    pub document_range_formatting_provider: Option<serde_json::Value>,
+    #[serde(rename = "documentOnTypeFormattingProvider", default)]
+    pub document_on_type_formatting_provider: Option<serde_json::Value>,
+    #[serde(rename = "foldingRangeProvider", default)]
+    pub folding_range_provider: Option<serde_json::Value>,
+    #[serde(rename = "selectionRangeProvider", default)]
+    pub selection_range_provider: Option<serde_json::Value>,
+    #[serde(rename = "linkedEditingRangeProvider", default)]
+    pub linked_editing_range_provider: Option<serde_json::Value>,
+    #[serde(rename = "colorProvider", default)]
+    pub color_provider: Option<serde_json::Value>,
     #[serde(rename = "semanticTokensProvider", default)]
     pub semantic_tokens_provider: Option<serde_json::Value>,
     #[serde(rename = "inlayHintProvider", default)]
@@ -1408,6 +1983,16 @@ pub struct ServerCapabilities {
     pub call_hierarchy_provider: Option<serde_json::Value>,
     #[serde(rename = "typeHierarchyProvider", default)]
     pub type_hierarchy_provider: Option<serde_json::Value>,
+    #[serde(rename = "diagnosticProvider", default)]
+    pub diagnostic_provider: Option<serde_json::Value>,
+    #[serde(rename = "workspaceSymbolProvider", default)]
+    pub workspace_symbol_provider: Option<serde_json::Value>,
+    #[serde(rename = "executeCommandProvider", default)]
+    pub execute_command_provider: Option<serde_json::Value>,
+    #[serde(rename = "notebookDocumentSync", default)]
+    pub notebook_document_sync: Option<serde_json::Value>,
+    #[serde(default)]
+    pub workspace: Option<serde_json::Value>,
 }
 
 impl ServerCapabilities {
@@ -1416,11 +2001,761 @@ impl ServerCapabilities {
         let legend_val = provider.get("legend")?;
         serde_json::from_value(legend_val.clone()).ok()
     }
+
+    /// Resolves the server's `TextDocumentSyncKind` from either integer `0|1|2` or
+    /// `TextDocumentSyncOptions { change: 0|1|2 }`.
+    pub fn text_document_sync_kind(&self) -> TextDocumentSyncKind {
+        let Some(sync) = self.text_document_sync.as_ref() else {
+            return TextDocumentSyncKind::Full;
+        };
+        if let Some(n) = sync.as_u64() {
+            return TextDocumentSyncKind::from_u8(n as u8).unwrap_or(TextDocumentSyncKind::Full);
+        }
+        if let Some(n) = sync.get("change").and_then(|c| c.as_u64()) {
+            return TextDocumentSyncKind::from_u8(n as u8).unwrap_or(TextDocumentSyncKind::Full);
+        }
+        TextDocumentSyncKind::Full
+    }
+
+    pub fn supports_incremental_sync(&self) -> bool {
+        self.text_document_sync_kind() == TextDocumentSyncKind::Incremental
+    }
+
+    pub fn save_include_text(&self) -> bool {
+        self.text_document_sync
+            .as_ref()
+            .and_then(|s| s.get("save"))
+            .and_then(|sv| sv.get("includeText"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn supports_pull_diagnostics(&self) -> bool {
+        self.diagnostic_provider
+            .as_ref()
+            .is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))
+    }
+
+    pub fn supports_completion_resolve(&self) -> bool {
+        self.completion_provider
+            .as_ref()
+            .and_then(|v| v.get("resolveProvider"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn supports_code_action_resolve(&self) -> bool {
+        self.code_action_provider
+            .as_ref()
+            .and_then(|v| v.get("resolveProvider"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    }
+
+    pub fn supports_inlay_hint_resolve(&self) -> bool {
+        self.inlay_hint_provider
+            .as_ref()
+            .and_then(|v| v.get("resolveProvider"))
+            .and_then(|b| b.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct InitializeResult {
     pub capabilities: ServerCapabilities,
+}
+
+// ============================================================================
+// LSP 3.17 Protocol Extensions: Cancellation, Progress, Messages, Server->Client
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelParams {
+    pub id: JsonRpcId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ProgressToken {
+    Integer(i64),
+    String(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkDoneProgressCreateParams {
+    pub token: ProgressToken,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkDoneProgressBegin {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkDoneProgressReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancellable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percentage: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkDoneProgressEnd {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkDoneProgressValue {
+    Begin(WorkDoneProgressBegin),
+    Report(WorkDoneProgressReport),
+    End(WorkDoneProgressEnd),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProgressParams {
+    pub token: ProgressToken,
+    pub value: WorkDoneProgressValue,
+}
+
+/// LSP 3.17 `MessageType` integer enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MessageType {
+    Error = 1,
+    Warning = 2,
+    Info = 3,
+    Log = 4,
+    Debug = 5,
+}
+
+impl MessageType {
+    pub const fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Error),
+            2 => Some(Self::Warning),
+            3 => Some(Self::Info),
+            4 => Some(Self::Log),
+            5 => Some(Self::Debug),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for MessageType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for MessageType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = u8::deserialize(deserializer)?;
+        Self::from_u8(val)
+            .ok_or_else(|| serde::de::Error::custom(format!("invalid MessageType: {}", val)))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowMessageParams {
+    #[serde(rename = "type")]
+    pub typ: MessageType,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LogMessageParams {
+    #[serde(rename = "type")]
+    pub typ: MessageType,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageActionItem {
+    pub title: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShowMessageRequestParams {
+    #[serde(rename = "type")]
+    pub typ: MessageType,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<MessageActionItem>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigurationItem {
+    #[serde(rename = "scopeUri", default, skip_serializing_if = "Option::is_none")]
+    pub scope_uri: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct ConfigurationParams {
+    #[serde(default)]
+    pub items: Vec<ConfigurationItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Registration {
+    pub id: String,
+    pub method: String,
+    #[serde(rename = "registerOptions", default, skip_serializing_if = "Option::is_none")]
+    pub register_options: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct RegistrationParams {
+    #[serde(default)]
+    pub registrations: Vec<Registration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unregistration {
+    pub id: String,
+    pub method: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct UnregistrationParams {
+    #[serde(default)]
+    pub unregisterations: Vec<Unregistration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ApplyWorkspaceEditParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub edit: WorkspaceEdit,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyWorkspaceEditResponse {
+    pub applied: bool,
+    #[serde(rename = "failureReason", default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
+    #[serde(rename = "failedChange", default, skip_serializing_if = "Option::is_none")]
+    pub failed_change: Option<u32>,
+}
+
+/// Server-initiated `workspace/*/refresh` notification kinds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum LspRefreshKind {
+    SemanticTokens,
+    InlayHint,
+    CodeLens,
+    Diagnostic,
+    FoldingRange,
+}
+
+// ============================================================================
+// LSP 3.17 Language Features: Folding, Selection, Highlights, Linked Editing,
+// Color, Range/OnType Formatting, Pull Diagnostics, Resolve, Workspace, FileOps, Notebooks
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldingRange {
+    #[serde(rename = "startLine")]
+    pub start_line: u32,
+    #[serde(rename = "startCharacter", default, skip_serializing_if = "Option::is_none")]
+    pub start_character: Option<u32>,
+    #[serde(rename = "endLine")]
+    pub end_line: u32,
+    #[serde(rename = "endCharacter", default, skip_serializing_if = "Option::is_none")]
+    pub end_character: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(rename = "collapsedText", default, skip_serializing_if = "Option::is_none")]
+    pub collapsed_text: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldingRangeParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRange {
+    pub range: LspRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<Box<SelectionRange>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelectionRangeParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+    pub positions: Vec<LspPosition>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum DocumentHighlightKind {
+    Text = 1,
+    Read = 2,
+    Write = 3,
+}
+
+impl Serialize for DocumentHighlightKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for DocumentHighlightKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match u8::deserialize(deserializer)? {
+            1 => Ok(Self::Text),
+            2 => Ok(Self::Read),
+            3 => Ok(Self::Write),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid DocumentHighlightKind: {}",
+                other
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentHighlight {
+    pub range: LspRange,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DocumentHighlightKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkedEditingRanges {
+    pub ranges: Vec<LspRange>,
+    #[serde(rename = "wordPattern", default, skip_serializing_if = "Option::is_none")]
+    pub word_pattern: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LspColor {
+    pub red: f64,
+    pub green: f64,
+    pub blue: f64,
+    pub alpha: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorInformation {
+    pub range: LspRange,
+    pub color: LspColor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColorPresentation {
+    pub label: String,
+    #[serde(rename = "textEdit", default, skip_serializing_if = "Option::is_none")]
+    pub text_edit: Option<LspTextEdit>,
+    #[serde(rename = "additionalTextEdits", default, skip_serializing_if = "Option::is_none")]
+    pub additional_text_edits: Option<Vec<LspTextEdit>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorPresentationParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+    pub color: LspColor,
+    pub range: LspRange,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentRangeFormattingParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+    pub range: LspRange,
+    pub options: FormattingOptions,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentOnTypeFormattingParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+    pub position: LspPosition,
+    pub ch: String,
+    pub options: FormattingOptions,
+}
+
+/// Full CodeAction representation preserving LSP 3.17 `data` for `codeAction/resolve`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ResolvableCodeAction {
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<Vec<LspDiagnostic>>,
+    #[serde(default, rename = "isPreferred", skip_serializing_if = "Option::is_none")]
+    pub is_preferred: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edit: Option<WorkspaceEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<LspCommand>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
+}
+
+impl From<CodeAction> for ResolvableCodeAction {
+    fn from(a: CodeAction) -> Self {
+        Self {
+            title: a.title,
+            kind: a.kind,
+            diagnostics: a.diagnostics,
+            is_preferred: a.is_preferred,
+            edit: a.edit,
+            command: a.command,
+            data: None,
+        }
+    }
+}
+
+impl From<ResolvableCodeAction> for CodeAction {
+    fn from(a: ResolvableCodeAction) -> Self {
+        Self {
+            title: a.title,
+            kind: a.kind,
+            diagnostics: a.diagnostics,
+            is_preferred: a.is_preferred,
+            edit: a.edit,
+            command: a.command,
+        }
+    }
+}
+
+// --- Pull Diagnostics (LSP 3.17) ---
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DocumentDiagnosticParams {
+    #[serde(rename = "textDocument")]
+    pub text_document: TextDocumentIdentifier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    #[serde(rename = "previousResultId", default, skip_serializing_if = "Option::is_none")]
+    pub previous_result_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum DocumentDiagnosticReport {
+    Full {
+        #[serde(rename = "resultId", default, skip_serializing_if = "Option::is_none")]
+        result_id: Option<String>,
+        #[serde(default)]
+        items: Vec<LspDiagnostic>,
+        #[serde(rename = "relatedDocuments", default, skip_serializing_if = "Option::is_none")]
+        related_documents: Option<HashMap<String, DocumentDiagnosticReport>>,
+    },
+    Unchanged {
+        #[serde(rename = "resultId")]
+        result_id: String,
+        #[serde(rename = "relatedDocuments", default, skip_serializing_if = "Option::is_none")]
+        related_documents: Option<HashMap<String, DocumentDiagnosticReport>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviousResultId {
+    pub uri: String,
+    pub value: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WorkspaceDiagnosticParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identifier: Option<String>,
+    #[serde(rename = "previousResultIds", default)]
+    pub previous_result_ids: Vec<PreviousResultId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum WorkspaceDocumentDiagnosticReport {
+    Full {
+        uri: String,
+        #[serde(default)]
+        version: Option<i64>,
+        #[serde(rename = "resultId", default, skip_serializing_if = "Option::is_none")]
+        result_id: Option<String>,
+        #[serde(default)]
+        items: Vec<LspDiagnostic>,
+    },
+    Unchanged {
+        uri: String,
+        #[serde(default)]
+        version: Option<i64>,
+        #[serde(rename = "resultId")]
+        result_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct WorkspaceDiagnosticReport {
+    #[serde(default)]
+    pub items: Vec<WorkspaceDocumentDiagnosticReport>,
+}
+
+// --- Workspace Configuration, Watched Files, ExecuteCommand, File Operations ---
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DidChangeConfigurationParams {
+    pub settings: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FileChangeType {
+    Created = 1,
+    Changed = 2,
+    Deleted = 3,
+}
+
+impl Serialize for FileChangeType {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for FileChangeType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match u8::deserialize(deserializer)? {
+            1 => Ok(Self::Created),
+            2 => Ok(Self::Changed),
+            3 => Ok(Self::Deleted),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid FileChangeType: {}",
+                other
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileEvent {
+    pub uri: String,
+    #[serde(rename = "type")]
+    pub typ: FileChangeType,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DidChangeWatchedFilesParams {
+    pub changes: Vec<FileEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExecuteCommandParams {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arguments: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCreate {
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFilesParams {
+    pub files: Vec<FileCreate>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileRename {
+    #[serde(rename = "oldUri")]
+    pub old_uri: String,
+    #[serde(rename = "newUri")]
+    pub new_uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RenameFilesParams {
+    pub files: Vec<FileRename>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDelete {
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeleteFilesParams {
+    pub files: Vec<FileDelete>,
+}
+
+// --- Notebook Document Synchronization (LSP 3.17) ---
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum NotebookCellKind {
+    Markup = 1,
+    Code = 2,
+}
+
+impl Serialize for NotebookCellKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_u8(*self as u8)
+    }
+}
+
+impl<'de> Deserialize<'de> for NotebookCellKind {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match u8::deserialize(deserializer)? {
+            1 => Ok(Self::Markup),
+            2 => Ok(Self::Code),
+            other => Err(serde::de::Error::custom(format!(
+                "invalid NotebookCellKind: {}",
+                other
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionSummary {
+    #[serde(rename = "executionOrder")]
+    pub execution_order: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub success: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotebookCell {
+    pub kind: NotebookCellKind,
+    pub document: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(rename = "executionSummary", default, skip_serializing_if = "Option::is_none")]
+    pub execution_summary: Option<ExecutionSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotebookDocument {
+    pub uri: String,
+    #[serde(rename = "notebookType")]
+    pub notebook_type: String,
+    pub version: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    pub cells: Vec<NotebookCell>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotebookDocumentIdentifier {
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionedNotebookDocumentIdentifier {
+    pub version: i32,
+    pub uri: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DidOpenNotebookDocumentParams {
+    #[serde(rename = "notebookDocument")]
+    pub notebook_document: NotebookDocument,
+    #[serde(rename = "cellTextDocuments")]
+    pub cell_text_documents: Vec<TextDocumentItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NotebookCellArrayChange {
+    pub start: u32,
+    #[serde(rename = "deleteCount")]
+    pub delete_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<Vec<NotebookCell>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookDocumentCellChangeStructure {
+    pub array: NotebookCellArrayChange,
+    #[serde(rename = "didOpen", default, skip_serializing_if = "Option::is_none")]
+    pub did_open: Option<Vec<TextDocumentItem>>,
+    #[serde(rename = "didClose", default, skip_serializing_if = "Option::is_none")]
+    pub did_close: Option<Vec<TextDocumentIdentifier>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NotebookCellTextContentChange {
+    pub document: VersionedTextDocumentIdentifier,
+    pub changes: Vec<TextDocumentContentChangeEvent>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NotebookDocumentCellChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure: Option<NotebookDocumentCellChangeStructure>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Vec<NotebookCell>>,
+    #[serde(rename = "textContent", default, skip_serializing_if = "Option::is_none")]
+    pub text_content: Option<Vec<NotebookCellTextContentChange>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct NotebookDocumentChangeEvent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cells: Option<NotebookDocumentCellChange>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DidChangeNotebookDocumentParams {
+    #[serde(rename = "notebookDocument")]
+    pub notebook_document: VersionedNotebookDocumentIdentifier,
+    pub change: NotebookDocumentChangeEvent,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DidSaveNotebookDocumentParams {
+    #[serde(rename = "notebookDocument")]
+    pub notebook_document: NotebookDocumentIdentifier,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DidCloseNotebookDocumentParams {
+    #[serde(rename = "notebookDocument")]
+    pub notebook_document: NotebookDocumentIdentifier,
+    #[serde(rename = "cellTextDocuments")]
+    pub cell_text_documents: Vec<TextDocumentIdentifier>,
 }
 
 #[cfg(test)]

@@ -1,0 +1,2591 @@
+//! Built-in core language intelligence (offline fallback) and managed LSP server discovery.
+//!
+//! Covers TypeScript/JavaScript, HTML, CSS/SCSS/Less, JSON/JSONC, Markdown, and Emmet
+//! alongside auto-discovery for standard open-source language servers:
+//! `typescript-language-server`, `vscode-html-language-server`, `vscode-css-language-server`,
+//! `vscode-json-language-server`, `marksman`, `rust-analyzer`, `pyright-langserver`,
+//! `gopls`, and `clangd`.
+
+use super::manager::LspServerConfig;
+use super::types::*;
+use crate::dap::launch::strip_jsonc;
+use parking_lot::RwLock;
+use serde_json::{json, Value};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+// ============================================================================
+// Auto-Discovery & Managed Language Server Resolution
+// ============================================================================
+
+/// Where a discovered language server binary was found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerBinarySource {
+    WorkspaceLocal,
+    ManagedDir,
+    PathEnv,
+    ToolchainBin,
+}
+
+/// A resolved language server executable on the local machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedServerBinary {
+    pub command: String,
+    pub path: PathBuf,
+    pub source: ServerBinarySource,
+}
+
+/// Availability status for a standard language server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredServerStatus {
+    pub language_id: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub resolved: Option<ResolvedServerBinary>,
+}
+
+/// Returns the standard built-in default `LspServerConfig` catalog covering core languages
+/// and major ecosystems.
+pub fn default_language_server_configs() -> Vec<LspServerConfig> {
+    vec![
+        LspServerConfig::new("rust", "rust-analyzer", Vec::new(), vec!['.', ':']),
+        LspServerConfig::new(
+            "typescript",
+            "typescript-language-server",
+            vec!["--stdio".to_string()],
+            vec!['.', '/', '@', '<'],
+        ),
+        LspServerConfig::new(
+            "typescriptreact",
+            "typescript-language-server",
+            vec!["--stdio".to_string()],
+            vec!['.', '/', '@', '<'],
+        ),
+        LspServerConfig::new(
+            "javascript",
+            "typescript-language-server",
+            vec!["--stdio".to_string()],
+            vec!['.', '/', '@'],
+        ),
+        LspServerConfig::new(
+            "javascriptreact",
+            "typescript-language-server",
+            vec!["--stdio".to_string()],
+            vec!['.', '/', '@', '<'],
+        ),
+        LspServerConfig::new(
+            "html",
+            "vscode-html-language-server",
+            vec!["--stdio".to_string()],
+            vec!['<', '/', '=', '"', '.'],
+        ),
+        LspServerConfig::new(
+            "css",
+            "vscode-css-language-server",
+            vec!["--stdio".to_string()],
+            vec![':', '.', '#', '@'],
+        ),
+        LspServerConfig::new(
+            "scss",
+            "vscode-css-language-server",
+            vec!["--stdio".to_string()],
+            vec![':', '.', '#', '@', '$'],
+        ),
+        LspServerConfig::new(
+            "less",
+            "vscode-css-language-server",
+            vec!["--stdio".to_string()],
+            vec![':', '.', '#', '@'],
+        ),
+        LspServerConfig::new(
+            "json",
+            "vscode-json-language-server",
+            vec!["--stdio".to_string()],
+            vec!['"', ':'],
+        ),
+        LspServerConfig::new(
+            "jsonc",
+            "vscode-json-language-server",
+            vec!["--stdio".to_string()],
+            vec!['"', ':'],
+        ),
+        LspServerConfig::new(
+            "markdown",
+            "marksman",
+            vec!["server".to_string()],
+            vec!['[', '#', '('],
+        ),
+        LspServerConfig::new(
+            "python",
+            "pyright-langserver",
+            vec!["--stdio".to_string()],
+            vec!['.', '@'],
+        ),
+        LspServerConfig::new("go", "gopls", Vec::new(), vec!['.']),
+        LspServerConfig::new("c", "clangd", Vec::new(), vec!['.', '>', ':']),
+        LspServerConfig::new("cpp", "clangd", Vec::new(), vec!['.', '>', ':']),
+    ]
+}
+
+fn candidate_executable_names(command: &str) -> Vec<String> {
+    let mut names = vec![command.to_string()];
+    #[cfg(windows)]
+    {
+        let lower = command.to_ascii_lowercase();
+        if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
+            names.push(format!("{}.exe", command));
+            names.push(format!("{}.cmd", command));
+            names.push(format!("{}.bat", command));
+        }
+    }
+    names
+}
+
+fn find_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {
+    for name in candidate_executable_names(command) {
+        let p = dir.join(&name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+}
+
+/// Resolves a language server command across workspace `node_modules/.bin`, managed server
+/// directories, `PATH`, and well-known language toolchain bin folders.
+pub fn resolve_server_binary(
+    command: &str,
+    workspace_root: Option<&Path>,
+    managed_dirs: &[PathBuf],
+) -> Option<ResolvedServerBinary> {
+    let cmd_path = Path::new(command);
+    if cmd_path.is_absolute() && cmd_path.is_file() {
+        return Some(ResolvedServerBinary {
+            command: command.to_string(),
+            path: cmd_path.to_path_buf(),
+            source: ServerBinarySource::PathEnv,
+        });
+    }
+
+    // 1. Workspace-local node_modules/.bin
+    if let Some(ws) = workspace_root {
+        let local_bin = ws.join("node_modules").join(".bin");
+        if let Some(found) = find_in_dir(&local_bin, command) {
+            return Some(ResolvedServerBinary {
+                command: command.to_string(),
+                path: found,
+                source: ServerBinarySource::WorkspaceLocal,
+            });
+        }
+    }
+
+    // 2. Managed / extension server directories
+    let mut search_managed = managed_dirs.to_vec();
+    if let Some(home) = user_home_dir() {
+        search_managed.push(home.join(".rustcode").join("lsp-servers"));
+        search_managed.push(home.join(".rustcode").join("lsp-servers").join("node_modules").join(".bin"));
+    }
+    for dir in &search_managed {
+        if let Some(found) = find_in_dir(dir, command) {
+            return Some(ResolvedServerBinary {
+                command: command.to_string(),
+                path: found,
+                source: ServerBinarySource::ManagedDir,
+            });
+        }
+    }
+
+    // 3. System PATH
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if let Some(found) = find_in_dir(&dir, command) {
+                return Some(ResolvedServerBinary {
+                    command: command.to_string(),
+                    path: found,
+                    source: ServerBinarySource::PathEnv,
+                });
+            }
+        }
+    }
+
+    // 4. Well-known toolchain bin directories (~/.cargo/bin, ~/go/bin, npm global bin)
+    let mut toolchain_dirs = Vec::new();
+    if let Some(home) = user_home_dir() {
+        toolchain_dirs.push(home.join(".cargo").join("bin"));
+        toolchain_dirs.push(home.join("go").join("bin"));
+        toolchain_dirs.push(home.join(".npm-global").join("bin"));
+        toolchain_dirs.push(home.join(".local").join("bin"));
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        toolchain_dirs.push(PathBuf::from(appdata).join("npm"));
+    }
+    for dir in &toolchain_dirs {
+        if let Some(found) = find_in_dir(dir, command) {
+            return Some(ResolvedServerBinary {
+                command: command.to_string(),
+                path: found,
+                source: ServerBinarySource::ToolchainBin,
+            });
+        }
+    }
+
+    None
+}
+
+/// Discovers availability of all standard language servers for a workspace.
+pub fn discover_standard_servers(
+    workspace_root: Option<&Path>,
+    managed_dirs: &[PathBuf],
+) -> Vec<DiscoveredServerStatus> {
+    default_language_server_configs()
+        .into_iter()
+        .map(|cfg| {
+            let resolved = resolve_server_binary(&cfg.command, workspace_root, managed_dirs);
+            DiscoveredServerStatus {
+                language_id: cfg.language_id,
+                command: cfg.command,
+                args: cfg.args,
+                resolved,
+            }
+        })
+        .collect()
+}
+
+// ============================================================================
+// Built-in Offline Core Language Service (JSON, HTML, CSS, Markdown, JS/TS, Emmet)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+struct TrackedDocument {
+    language_id: String,
+    text: String,
+}
+
+/// Lightweight offline language intelligence service for JSON, HTML, CSS, Markdown, JS/TS,
+/// and Emmet abbreviations when no external LSP server is running.
+pub struct BuiltinLanguageService {
+    documents: RwLock<HashMap<String, TrackedDocument>>,
+    json_schemas: RwLock<HashMap<String, Value>>,
+}
+
+impl Default for BuiltinLanguageService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl BuiltinLanguageService {
+    pub fn new() -> Self {
+        let mut schemas = HashMap::new();
+        schemas.insert("package.json".to_string(), builtin_package_json_schema());
+        schemas.insert("tsconfig.json".to_string(), builtin_tsconfig_json_schema());
+        schemas.insert("launch.json".to_string(), builtin_launch_json_schema());
+        schemas.insert("tasks.json".to_string(), builtin_tasks_json_schema());
+        schemas.insert("settings.json".to_string(), builtin_settings_json_schema());
+
+        Self {
+            documents: RwLock::new(HashMap::new()),
+            json_schemas: RwLock::new(schemas),
+        }
+    }
+
+    /// Registers a JSON Schema keyed by filename pattern (e.g. `"myconfig.json"`).
+    pub fn register_json_schema(&self, filename_suffix: impl Into<String>, schema: Value) {
+        self.json_schemas
+            .write()
+            .insert(filename_suffix.into().to_ascii_lowercase(), schema);
+    }
+
+    /// Returns `true` if `language_id` is handled by the built-in offline engine.
+    pub fn supports_language(language_id: &str) -> bool {
+        matches!(
+            language_id,
+            "json"
+                | "jsonc"
+                | "html"
+                | "css"
+                | "scss"
+                | "less"
+                | "markdown"
+                | "javascript"
+                | "typescript"
+                | "javascriptreact"
+                | "typescriptreact"
+        )
+    }
+
+    pub fn open_document(&self, uri: &str, language_id: &str, text: &str) {
+        self.documents.write().insert(
+            uri.to_string(),
+            TrackedDocument {
+                language_id: language_id.to_string(),
+                text: text.to_string(),
+            },
+        );
+    }
+
+    pub fn update_document(&self, uri: &str, text: &str) {
+        if let Some(doc) = self.documents.write().get_mut(uri) {
+            doc.text = text.to_string();
+        }
+    }
+
+    pub fn close_document(&self, uri: &str) {
+        self.documents.write().remove(uri);
+    }
+
+    pub fn get_document_text(&self, uri: &str) -> Option<String> {
+        self.documents.read().get(uri).map(|d| d.text.clone())
+    }
+
+    pub fn diagnostics(&self, uri: &str) -> Vec<LspDiagnostic> {
+        let Some(doc) = self.documents.read().get(uri).cloned() else {
+            return Vec::new();
+        };
+        self.diagnostics_for_text(uri, &doc.language_id, &doc.text)
+    }
+
+    pub fn diagnostics_for_text(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+    ) -> Vec<LspDiagnostic> {
+        match language_id {
+            "json" | "jsonc" => {
+                let schema = self.schema_for_uri(uri);
+                json_diagnostics(text, language_id == "jsonc", schema.as_ref())
+            }
+            "html" => html_diagnostics(text),
+            "css" | "scss" | "less" => css_diagnostics(text),
+            "javascript" | "typescript" | "javascriptreact" | "typescriptreact" => {
+                js_ts_diagnostics(text)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn completions(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Vec<LspCompletionItem> {
+        let text = self.get_document_text(uri).unwrap_or_default();
+        self.completions_for_text(uri, language_id, &text, position)
+    }
+
+    pub fn completions_for_text(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+        position: LspPosition,
+    ) -> Vec<LspCompletionItem> {
+        match language_id {
+            "json" | "jsonc" => {
+                let schema = self.schema_for_uri(uri);
+                json_completions(text, position, schema.as_ref())
+            }
+            "html" => html_completions(text, position),
+            "css" | "scss" | "less" => css_completions(text, position),
+            "markdown" => markdown_completions(text, position),
+            "javascript" | "typescript" | "javascriptreact" | "typescriptreact" => {
+                js_ts_completions(text, position, language_id.starts_with("typescript"))
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn hover(&self, uri: &str, language_id: &str, position: LspPosition) -> Option<Hover> {
+        let text = self.get_document_text(uri)?;
+        self.hover_for_text(uri, language_id, &text, position)
+    }
+
+    pub fn hover_for_text(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+        position: LspPosition,
+    ) -> Option<Hover> {
+        match language_id {
+            "json" | "jsonc" => {
+                let schema = self.schema_for_uri(uri)?;
+                json_hover(text, position, &schema)
+            }
+            "markdown" => markdown_hover(text, position),
+            "javascript" | "typescript" | "javascriptreact" | "typescriptreact" => {
+                js_ts_hover(text, position)
+            }
+            _ => None,
+        }
+    }
+
+    pub fn formatting(
+        &self,
+        uri: &str,
+        language_id: &str,
+        options: &FormattingOptions,
+    ) -> Vec<LspTextEdit> {
+        let Some(text) = self.get_document_text(uri) else {
+            return Vec::new();
+        };
+        self.formatting_for_text(language_id, &text, options)
+    }
+
+    pub fn formatting_for_text(
+        &self,
+        language_id: &str,
+        text: &str,
+        options: &FormattingOptions,
+    ) -> Vec<LspTextEdit> {
+        match language_id {
+            "json" | "jsonc" => format_json_document(text, language_id == "jsonc", options),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn document_symbols(&self, uri: &str, language_id: &str) -> Vec<SymbolInformation> {
+        let Some(text) = self.get_document_text(uri) else {
+            return Vec::new();
+        };
+        self.document_symbols_for_text(uri, language_id, &text)
+    }
+
+    pub fn document_symbols_for_text(
+        &self,
+        uri: &str,
+        language_id: &str,
+        text: &str,
+    ) -> Vec<SymbolInformation> {
+        match language_id {
+            "json" | "jsonc" => json_symbols(uri, text),
+            "html" => html_symbols(uri, text),
+            "css" | "scss" | "less" => css_symbols(uri, text),
+            "markdown" => markdown_symbols(uri, text),
+            "javascript" | "typescript" | "javascriptreact" | "typescriptreact" => {
+                js_ts_symbols(uri, text)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn folding_ranges(&self, uri: &str, language_id: &str) -> Vec<FoldingRange> {
+        let Some(text) = self.get_document_text(uri) else {
+            return Vec::new();
+        };
+        self.folding_ranges_for_text(language_id, &text)
+    }
+
+    pub fn folding_ranges_for_text(&self, language_id: &str, text: &str) -> Vec<FoldingRange> {
+        match language_id {
+            "json" | "jsonc" | "css" | "scss" | "less" | "javascript" | "typescript"
+            | "javascriptreact" | "typescriptreact" => brace_folding_ranges(text),
+            "html" => html_folding_ranges(text),
+            "markdown" => markdown_folding_ranges(text),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn document_links(&self, uri: &str, language_id: &str) -> Vec<DocumentLink> {
+        let Some(text) = self.get_document_text(uri) else {
+            return Vec::new();
+        };
+        self.document_links_for_text(language_id, &text)
+    }
+
+    pub fn document_links_for_text(&self, language_id: &str, text: &str) -> Vec<DocumentLink> {
+        match language_id {
+            "markdown" => markdown_links(text),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn document_colors(&self, uri: &str, language_id: &str) -> Vec<ColorInformation> {
+        let Some(text) = self.get_document_text(uri) else {
+            return Vec::new();
+        };
+        self.document_colors_for_text(language_id, &text)
+    }
+
+    pub fn document_colors_for_text(&self, language_id: &str, text: &str) -> Vec<ColorInformation> {
+        match language_id {
+            "css" | "scss" | "less" | "html" => css_extract_colors(text),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn color_presentations(&self, color: LspColor, range: LspRange) -> Vec<ColorPresentation> {
+        css_color_presentations(color, range)
+    }
+
+    pub fn linked_editing_range(
+        &self,
+        uri: &str,
+        language_id: &str,
+        position: LspPosition,
+    ) -> Option<LinkedEditingRanges> {
+        let text = self.get_document_text(uri)?;
+        self.linked_editing_range_for_text(language_id, &text, position)
+    }
+
+    pub fn linked_editing_range_for_text(
+        &self,
+        language_id: &str,
+        text: &str,
+        position: LspPosition,
+    ) -> Option<LinkedEditingRanges> {
+        match language_id {
+            "html" | "javascriptreact" | "typescriptreact" => {
+                html_linked_editing_range(text, position)
+            }
+            _ => None,
+        }
+    }
+
+    fn schema_for_uri(&self, uri: &str) -> Option<Value> {
+        let lower = uri.to_ascii_lowercase();
+        let schemas = self.json_schemas.read();
+        for (suffix, schema) in schemas.iter() {
+            if lower.ends_with(suffix) {
+                return Some(schema.clone());
+            }
+        }
+        None
+    }
+}
+
+// ============================================================================
+// Built-in JSON Schemas + Diagnostics + Formatting + Symbols
+// ============================================================================
+
+fn builtin_package_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "name": { "type": "string", "description": "Package name (lowercase, URL-safe)." },
+            "version": { "type": "string", "description": "SemVer package version." },
+            "description": { "type": "string", "description": "Package description." },
+            "main": { "type": "string", "description": "Primary entry point module." },
+            "type": { "type": "string", "enum": ["commonjs", "module"], "description": "Module format for .js files." },
+            "scripts": { "type": "object", "description": "NPM lifecycle and custom scripts." },
+            "dependencies": { "type": "object", "description": "Runtime package dependencies." },
+            "devDependencies": { "type": "object", "description": "Development-only package dependencies." },
+            "private": { "type": "boolean", "description": "Prevent accidental publishing to npm." },
+            "license": { "type": "string", "description": "SPDX license identifier." }
+        }
+    })
+}
+
+fn builtin_tsconfig_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "compilerOptions": { "type": "object", "description": "TypeScript compiler configuration options." },
+            "include": { "type": "array", "description": "Glob patterns of files to include." },
+            "exclude": { "type": "array", "description": "Glob patterns of files to exclude." },
+            "extends": { "type": "string", "description": "Path to a base tsconfig file to inherit from." },
+            "references": { "type": "array", "description": "Project references for composite builds." }
+        }
+    })
+}
+
+fn builtin_launch_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "version": { "type": "string", "description": "Schema version of launch.json (e.g. 0.2.0)." },
+            "configurations": { "type": "array", "description": "List of debug launch/attach configurations." },
+            "compounds": { "type": "array", "description": "Multi-target compound debug configurations." },
+            "inputs": { "type": "array", "description": "Interactive input variable definitions." }
+        }
+    })
+}
+
+fn builtin_tasks_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "version": { "type": "string", "description": "Task configuration version (2.0.0)." },
+            "tasks": { "type": "array", "description": "Configured workspace tasks." },
+            "inputs": { "type": "array", "description": "Interactive input variables for tasks." }
+        }
+    })
+}
+
+fn builtin_settings_json_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "editor.tabSize": { "type": "integer", "minimum": 1, "description": "Number of spaces a tab is equal to." },
+            "editor.insertSpaces": { "type": "boolean", "description": "Insert spaces when pressing Tab." },
+            "editor.fontSize": { "type": "number", "minimum": 6, "description": "Editor font size in pixels." },
+            "editor.wordWrap": { "type": "string", "enum": ["off", "on", "wordWrapColumn", "bounded"], "description": "Controls how lines should wrap." },
+            "files.autoSave": { "type": "string", "enum": ["off", "afterDelay", "onFocusChange", "onWindowChange"], "description": "Controls auto save of editors." },
+            "files.eol": { "type": "string", "enum": ["\n", "\r\n", "auto"], "description": "Default end of line character." }
+        }
+    })
+}
+
+pub fn json_diagnostics(text: &str, allow_jsonc: bool, schema: Option<&Value>) -> Vec<LspDiagnostic> {
+    let mut diags = Vec::new();
+    let parse_src = if allow_jsonc {
+        match strip_jsonc(text) {
+            Ok(clean) => clean,
+            Err(err) => {
+                diags.push(LspDiagnostic {
+                    range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 1)),
+                    severity: Some(DiagnosticSeverity::Error),
+                    message: err.to_string(),
+                    source: Some("rustcode-json".to_string()),
+                    code: Some(DiagnosticCode::String("jsonc-syntax".to_string())),
+                });
+                return diags;
+            }
+        }
+    } else {
+        text.to_string()
+    };
+
+    let parsed: Value = match serde_json::from_str(&parse_src) {
+        Ok(v) => v,
+        Err(err) => {
+            let line = err.line().saturating_sub(1) as u32;
+            let col = err.column().saturating_sub(1) as u32;
+            diags.push(LspDiagnostic {
+                range: LspRange::new(LspPosition::new(line, col), LspPosition::new(line, col + 1)),
+                severity: Some(DiagnosticSeverity::Error),
+                message: err.to_string(),
+                source: Some("rustcode-json".to_string()),
+                code: Some(DiagnosticCode::String("json-syntax".to_string())),
+            });
+            return diags;
+        }
+    };
+
+    // Detect duplicate top-level / line-level object keys
+    let mut seen_at_depth: Vec<HashSet<String>> = vec![HashSet::new()];
+    let mut depth = 0usize;
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") {
+            continue;
+        }
+        if let Some(key) = extract_json_key_on_line(trimmed) {
+            if let Some(set) = seen_at_depth.get_mut(depth) {
+                if !set.insert(key.clone()) {
+                    let col = line.find(&format!("\"{}\"", key)).unwrap_or(0) as u32;
+                    diags.push(LspDiagnostic {
+                        range: LspRange::new(
+                            LspPosition::new(line_idx as u32, col),
+                            LspPosition::new(line_idx as u32, col + key.len() as u32 + 2),
+                        ),
+                        severity: Some(DiagnosticSeverity::Warning),
+                        message: format!("Duplicate object key \"{}\"", key),
+                        source: Some("rustcode-json".to_string()),
+                        code: Some(DiagnosticCode::String("duplicate-key".to_string())),
+                    });
+                }
+            }
+        }
+        for ch in trimmed.chars() {
+            if ch == '{' {
+                depth += 1;
+                if seen_at_depth.len() <= depth {
+                    seen_at_depth.push(HashSet::new());
+                } else {
+                    seen_at_depth[depth].clear();
+                }
+            } else if ch == '}' && depth > 0 {
+                seen_at_depth[depth].clear();
+                depth -= 1;
+            }
+        }
+    }
+
+    // Validate against JSON schema if available
+    if let Some(sch) = schema {
+        validate_value_against_schema(&parsed, sch, text, "", &mut diags);
+    }
+
+    diags
+}
+
+fn validate_value_against_schema(
+    value: &Value,
+    schema: &Value,
+    raw_text: &str,
+    path: &str,
+    diags: &mut Vec<LspDiagnostic>,
+) {
+    if let Some(expected_type) = schema.get("type").and_then(|t| t.as_str()) {
+        let ok = match expected_type {
+            "object" => value.is_object(),
+            "array" => value.is_array(),
+            "string" => value.is_string(),
+            "boolean" => value.is_boolean(),
+            "integer" => value.as_i64().is_some() || value.as_u64().is_some(),
+            "number" => value.is_number(),
+            "null" => value.is_null(),
+            _ => true,
+        };
+        if !ok {
+            let range = find_key_range_in_text(raw_text, path);
+            diags.push(LspDiagnostic {
+                range,
+                severity: Some(DiagnosticSeverity::Warning),
+                message: format!(
+                    "Incorrect type for '{}': expected {}",
+                    if path.is_empty() { "$" } else { path },
+                    expected_type
+                ),
+                source: Some("rustcode-json-schema".to_string()),
+                code: Some(DiagnosticCode::String("schema-type".to_string())),
+            });
+            return;
+        }
+    }
+
+    if let Some(enum_vals) = schema.get("enum").and_then(|e| e.as_array()) {
+        if !enum_vals.contains(value) {
+            let range = find_key_range_in_text(raw_text, path);
+            diags.push(LspDiagnostic {
+                range,
+                severity: Some(DiagnosticSeverity::Warning),
+                message: format!(
+                    "Value for '{}' is not one of the allowed enum values",
+                    if path.is_empty() { "$" } else { path }
+                ),
+                source: Some("rustcode-json-schema".to_string()),
+                code: Some(DiagnosticCode::String("schema-enum".to_string())),
+            });
+        }
+    }
+
+    if let Some(min) = schema.get("minimum").and_then(|m| m.as_f64()) {
+        if let Some(num) = value.as_f64() {
+            if num < min {
+                diags.push(LspDiagnostic {
+                    range: find_key_range_in_text(raw_text, path),
+                    severity: Some(DiagnosticSeverity::Warning),
+                    message: format!("Value {} for '{}' is below minimum {}", num, path, min),
+                    source: Some("rustcode-json-schema".to_string()),
+                    code: Some(DiagnosticCode::String("schema-minimum".to_string())),
+                });
+            }
+        }
+    }
+
+    if let Some(max) = schema.get("maximum").and_then(|m| m.as_f64()) {
+        if let Some(num) = value.as_f64() {
+            if num > max {
+                diags.push(LspDiagnostic {
+                    range: find_key_range_in_text(raw_text, path),
+                    severity: Some(DiagnosticSeverity::Warning),
+                    message: format!("Value {} for '{}' exceeds maximum {}", num, path, max),
+                    source: Some("rustcode-json-schema".to_string()),
+                    code: Some(DiagnosticCode::String("schema-maximum".to_string())),
+                });
+            }
+        }
+    }
+
+    if let Some(obj) = value.as_object() {
+        if let Some(required) = schema.get("required").and_then(|r| r.as_array()) {
+            for req in required.iter().filter_map(|v| v.as_str()) {
+                if !obj.contains_key(req) {
+                    diags.push(LspDiagnostic {
+                        range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 1)),
+                        severity: Some(DiagnosticSeverity::Warning),
+                        message: format!("Missing required property \"{}\"", req),
+                        source: Some("rustcode-json-schema".to_string()),
+                        code: Some(DiagnosticCode::String("schema-required".to_string())),
+                    });
+                }
+            }
+        }
+
+        let props = schema.get("properties").and_then(|p| p.as_object());
+        let disallow_additional = schema
+            .get("additionalProperties")
+            .and_then(|a| a.as_bool())
+            == Some(false);
+
+        for (k, v) in obj {
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                validate_value_against_schema(v, prop_schema, raw_text, k, diags);
+            } else if disallow_additional {
+                diags.push(LspDiagnostic {
+                    range: find_key_range_in_text(raw_text, k),
+                    severity: Some(DiagnosticSeverity::Warning),
+                    message: format!("Property \"{}\" is not allowed by schema", k),
+                    source: Some("rustcode-json-schema".to_string()),
+                    code: Some(DiagnosticCode::String("schema-additional".to_string())),
+                });
+            }
+        }
+    }
+}
+
+fn find_key_range_in_text(text: &str, key: &str) -> LspRange {
+    if !key.is_empty() {
+        let needle = format!("\"{}\"", key);
+        for (idx, line) in text.lines().enumerate() {
+            if let Some(col) = line.find(&needle) {
+                return LspRange::new(
+                    LspPosition::new(idx as u32, col as u32),
+                    LspPosition::new(idx as u32, (col + needle.len()) as u32),
+                );
+            }
+        }
+    }
+    LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 1))
+}
+
+fn extract_json_key_on_line(trimmed: &str) -> Option<String> {
+    if !trimmed.starts_with('"') {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let end_quote = rest.find('"')?;
+    let after = rest[end_quote + 1..].trim_start();
+    if after.starts_with(':') {
+        Some(rest[..end_quote].to_string())
+    } else {
+        None
+    }
+}
+
+pub fn format_json_document(
+    text: &str,
+    allow_jsonc: bool,
+    options: &FormattingOptions,
+) -> Vec<LspTextEdit> {
+    let parse_src = if allow_jsonc {
+        match strip_jsonc(text) {
+            Ok(clean) => clean,
+            Err(_) => return Vec::new(),
+        }
+    } else {
+        text.to_string()
+    };
+
+    let Ok(val) = serde_json::from_str::<Value>(&parse_src) else {
+        return Vec::new();
+    };
+
+    let indent_unit = if options.insert_spaces {
+        " ".repeat(options.tab_size.max(1) as usize)
+    } else {
+        "\t".to_string()
+    };
+    let mut formatted = String::new();
+    format_json_value(&val, &indent_unit, 0, &mut formatted);
+    if options.insert_final_newline.unwrap_or(true) {
+        formatted.push('\n');
+    }
+
+    if formatted == text {
+        return Vec::new();
+    }
+
+    let end_pos = byte_offset_to_lsp_position(text, text.len());
+    vec![LspTextEdit::new(
+        LspRange::new(LspPosition::new(0, 0), end_pos),
+        formatted,
+    )]
+}
+
+fn format_json_value(val: &Value, indent: &str, level: usize, out: &mut String) {
+    match val {
+        Value::Object(map) => {
+            if map.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            for (i, (k, v)) in map.iter().enumerate() {
+                for _ in 0..=level {
+                    out.push_str(indent);
+                }
+                out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| format!("\"{}\"", k)));
+                out.push_str(": ");
+                format_json_value(v, indent, level + 1, out);
+                if i + 1 < map.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            for _ in 0..level {
+                out.push_str(indent);
+            }
+            out.push('}');
+        }
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            out.push_str("[\n");
+            for (i, item) in arr.iter().enumerate() {
+                for _ in 0..=level {
+                    out.push_str(indent);
+                }
+                format_json_value(item, indent, level + 1, out);
+                if i + 1 < arr.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            for _ in 0..level {
+                out.push_str(indent);
+            }
+            out.push(']');
+        }
+        other => {
+            out.push_str(&serde_json::to_string(other).unwrap_or_default());
+        }
+    }
+}
+
+fn json_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
+    let mut syms = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(key) = extract_json_key_on_line(trimmed) {
+            let after_colon = trimmed
+                .split_once(':')
+                .map(|(_, r)| r.trim_start())
+                .unwrap_or("");
+            let kind = if after_colon.starts_with('{') {
+                SymbolKind::Object
+            } else if after_colon.starts_with('[') {
+                SymbolKind::Array
+            } else if after_colon.starts_with('"') {
+                SymbolKind::String
+            } else if after_colon.starts_with("true") || after_colon.starts_with("false") {
+                SymbolKind::Boolean
+            } else if after_colon.starts_with("null") {
+                SymbolKind::Null
+            } else {
+                SymbolKind::Number
+            };
+            let col = line.find(&format!("\"{}\"", key)).unwrap_or(0) as u32;
+            syms.push(SymbolInformation {
+                name: key.clone(),
+                kind,
+                tags: None,
+                deprecated: None,
+                location: LspLocation {
+                    uri: uri.to_string(),
+                    range: LspRange::new(
+                        LspPosition::new(idx as u32, col),
+                        LspPosition::new(idx as u32, col + key.len() as u32 + 2),
+                    ),
+                },
+                container_name: None,
+            });
+        }
+    }
+    syms
+}
+
+fn json_completions(
+    _text: &str,
+    _position: LspPosition,
+    schema: Option<&Value>,
+) -> Vec<LspCompletionItem> {
+    let Some(props) = schema.and_then(|s| s.get("properties")).and_then(|p| p.as_object()) else {
+        return Vec::new();
+    };
+    props
+        .iter()
+        .map(|(k, v)| {
+            let detail = v
+                .get("type")
+                .and_then(|t| t.as_str())
+                .map(ToString::to_string);
+            let doc = v
+                .get("description")
+                .and_then(|d| d.as_str())
+                .map(ToString::to_string);
+            let insert = match v.get("type").and_then(|t| t.as_str()) {
+                Some("object") => format!("\"{}\": {{$0}}", k),
+                Some("array") => format!("\"{}\": [$0]", k),
+                Some("boolean") => format!("\"{}\": true", k),
+                Some("number") | Some("integer") => format!("\"{}\": 0", k),
+                _ => format!("\"{}\": \"$0\"", k),
+            };
+            let mut item = LspCompletionItem::new(k.clone())
+                .with_kind(CompletionItemKind::Property)
+                .with_insert_text(insert);
+            item.insert_text_format = Some(InsertTextFormat::Snippet);
+            if let Some(d) = detail {
+                item = item.with_detail(d);
+            }
+            if let Some(doc_str) = doc {
+                item = item.with_doc(doc_str);
+            }
+            item
+        })
+        .collect()
+}
+
+fn json_hover(text: &str, position: LspPosition, schema: &Value) -> Option<Hover> {
+    let line = text.lines().nth(position.line as usize)?;
+    let key = extract_json_key_on_line(line.trim())?;
+    let prop = schema.get("properties")?.get(&key)?;
+    let desc = prop.get("description").and_then(|d| d.as_str()).unwrap_or("");
+    let typ = prop.get("type").and_then(|t| t.as_str()).unwrap_or("any");
+    Some(Hover {
+        contents: MarkupContent::markdown(format!("**`{}`** (`{}`)\n\n{}", key, typ, desc)),
+        range: None,
+    })
+}
+
+// ============================================================================
+// Emmet HTML & CSS Abbreviation Expander
+// ============================================================================
+
+const HTML_VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
+    "track", "wbr",
+];
+
+#[derive(Debug, Clone)]
+struct EmmetNode {
+    tag: String,
+    id: Option<String>,
+    classes: Vec<String>,
+    attrs: Vec<(String, Option<String>)>,
+    text: Option<String>,
+    repeat: usize,
+    children: Vec<EmmetNode>,
+}
+
+/// Expands an Emmet HTML abbreviation such as `ul#nav>li.item*3>a[href="#"]{Item $}` or `!`.
+pub fn expand_emmet_html(abbr: &str) -> Option<String> {
+    let trimmed = abbr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed == "!" {
+        return Some(
+            "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"UTF-8\">\n  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1.0\">\n  <title>Document</title>\n</head>\n<body>\n  \n</body>\n</html>"
+                .to_string(),
+        );
+    }
+
+    // Must start with valid tag/id/class char and not already be raw HTML
+    let first = trimmed.chars().next()?;
+    if !(first.is_ascii_alphabetic() || first == '.' || first == '#') {
+        return None;
+    }
+    if trimmed.contains('<') || trimmed.contains(';') {
+        return None;
+    }
+
+    let roots = parse_emmet_tree(trimmed)?;
+    if roots.is_empty() {
+        return None;
+    }
+
+    let mut out = String::new();
+    for (idx, root) in roots.iter().enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        render_emmet_node(root, 1, 0, &mut out);
+    }
+    Some(out)
+}
+
+fn parse_emmet_tree(expr: &str) -> Option<Vec<EmmetNode>> {
+    // Tokenize into node specs and operators ('>', '+', '^') outside [...] and {...}
+    #[derive(Debug)]
+    enum Token {
+        Node(EmmetNode),
+        Child,
+        Sibling,
+        Climb,
+    }
+
+    let mut tokens = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    let mut start = 0usize;
+    let mut in_bracket = 0usize;
+    let mut in_brace = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'[' if in_brace == 0 => in_bracket += 1,
+            b']' if in_brace == 0 && in_bracket > 0 => in_bracket -= 1,
+            b'{' if in_bracket == 0 => in_brace += 1,
+            b'}' if in_bracket == 0 && in_brace > 0 => in_brace -= 1,
+            b'>' | b'+' | b'^' if in_bracket == 0 && in_brace == 0 => {
+                if i > start {
+                    tokens.push(Token::Node(parse_emmet_node(&expr[start..i])?));
+                }
+                tokens.push(match b {
+                    b'>' => Token::Child,
+                    b'+' => Token::Sibling,
+                    _ => Token::Climb,
+                });
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        tokens.push(Token::Node(parse_emmet_node(&expr[start..])?));
+    }
+    if in_bracket != 0 || in_brace != 0 {
+        return None;
+    }
+
+    // Build tree using an explicit parent path stack of indices into nested children
+    let mut roots: Vec<EmmetNode> = Vec::new();
+    let mut path: Vec<usize> = Vec::new();
+    let mut expect_child = false;
+
+    for tok in tokens {
+        match tok {
+            Token::Child => {
+                expect_child = true;
+            }
+            Token::Sibling => {
+                if !path.is_empty() {
+                    path.pop();
+                }
+                expect_child = false;
+            }
+            Token::Climb => {
+                if !path.is_empty() {
+                    path.pop();
+                }
+                if !path.is_empty() {
+                    path.pop();
+                }
+                expect_child = false;
+            }
+            Token::Node(node) => {
+                if !expect_child && !path.is_empty() {
+                    path.pop();
+                }
+                expect_child = false;
+
+                let parent_children = navigate_children_mut(&mut roots, &path);
+                let new_idx = parent_children.len();
+                parent_children.push(node);
+                path.push(new_idx);
+            }
+        }
+    }
+
+    Some(roots)
+}
+
+fn navigate_children_mut<'a>(
+    roots: &'a mut Vec<EmmetNode>,
+    path: &[usize],
+) -> &'a mut Vec<EmmetNode> {
+    let mut current = roots;
+    for &idx in path {
+        current = &mut current[idx].children;
+    }
+    current
+}
+
+fn parse_emmet_node(spec: &str) -> Option<EmmetNode> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let mut tag = String::new();
+    let mut id: Option<String> = None;
+    let mut classes = Vec::new();
+    let mut attrs = Vec::new();
+    let mut text: Option<String> = None;
+    let mut repeat = 1usize;
+
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0usize;
+
+    // Parse optional tag name at start
+    if i < chars.len() && chars[i].is_ascii_alphabetic() {
+        let start = i;
+        while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '-' || chars[i] == ':')
+        {
+            i += 1;
+        }
+        tag = chars[start..i].iter().collect();
+    }
+
+    while i < chars.len() {
+        match chars[i] {
+            '#' => {
+                i += 1;
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '-' | '_' | '$'))
+                {
+                    i += 1;
+                }
+                if i > start {
+                    id = Some(chars[start..i].iter().collect());
+                }
+            }
+            '.' => {
+                i += 1;
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(chars[i], '-' | '_' | '$'))
+                {
+                    i += 1;
+                }
+                if i > start {
+                    classes.push(chars[start..i].iter().collect());
+                }
+            }
+            '[' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != ']' {
+                    i += 1;
+                }
+                let inner: String = chars[start..i].iter().collect();
+                if i < chars.len() && chars[i] == ']' {
+                    i += 1;
+                }
+                for part in inner.split_whitespace() {
+                    if let Some((k, v)) = part.split_once('=') {
+                        let cleaned = v.trim_matches(|c| c == '"' || c == '\'').to_string();
+                        attrs.push((k.to_string(), Some(cleaned)));
+                    } else if !part.is_empty() {
+                        attrs.push((part.to_string(), None));
+                    }
+                }
+            }
+            '{' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i] != '}' {
+                    i += 1;
+                }
+                text = Some(chars[start..i].iter().collect());
+                if i < chars.len() && chars[i] == '}' {
+                    i += 1;
+                }
+            }
+            '*' => {
+                i += 1;
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let num_str: String = chars[start..i].iter().collect();
+                repeat = num_str.parse::<usize>().ok()?.clamp(1, 50);
+            }
+            _ => return None,
+        }
+    }
+
+    if tag.is_empty() {
+        tag = "div".to_string();
+    }
+
+    Some(EmmetNode {
+        tag,
+        id,
+        classes,
+        attrs,
+        text,
+        repeat,
+        children: Vec::new(),
+    })
+}
+
+fn expand_emmet_numbering(input: &str, index: usize) -> String {
+    let mut out = String::with_capacity(input.len());
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '$' {
+            let start = i;
+            while i < chars.len() && chars[i] == '$' {
+                i += 1;
+            }
+            let width = i - start;
+            out.push_str(&format!("{:0width$}", index, width = width));
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn render_emmet_node(node: &EmmetNode, parent_index: usize, depth: usize, out: &mut String) {
+    let count = node.repeat.max(1);
+    for r in 1..=count {
+        if r > 1 {
+            out.push('\n');
+        }
+        let num = if count > 1 { r } else { parent_index };
+        let indent = "  ".repeat(depth);
+        out.push_str(&indent);
+        out.push('<');
+        out.push_str(&node.tag);
+        if let Some(id) = &node.id {
+            out.push_str(&format!(" id=\"{}\"", expand_emmet_numbering(id, num)));
+        }
+        if !node.classes.is_empty() {
+            let cls: Vec<String> = node
+                .classes
+                .iter()
+                .map(|c| expand_emmet_numbering(c, num))
+                .collect();
+            out.push_str(&format!(" class=\"{}\"", cls.join(" ")));
+        }
+        for (k, v) in &node.attrs {
+            if let Some(val) = v {
+                out.push_str(&format!(" {}=\"{}\"", k, expand_emmet_numbering(val, num)));
+            } else {
+                out.push_str(&format!(" {}", k));
+            }
+        }
+        out.push('>');
+
+        if HTML_VOID_ELEMENTS.contains(&node.tag.to_ascii_lowercase().as_str()) {
+            continue;
+        }
+
+        if let Some(txt) = &node.text {
+            out.push_str(&expand_emmet_numbering(txt, num));
+        }
+
+        if !node.children.is_empty() {
+            out.push('\n');
+            for (ci, child) in node.children.iter().enumerate() {
+                if ci > 0 {
+                    out.push('\n');
+                }
+                render_emmet_node(child, num, depth + 1, out);
+            }
+            out.push('\n');
+            out.push_str(&indent);
+        }
+
+        out.push_str(&format!("</{}>", node.tag));
+    }
+}
+
+/// Expands common Emmet CSS abbreviations (e.g. `df`, `jcc`, `m10`, `p8-16`, `w100p`, `bgc`).
+pub fn expand_emmet_css(abbr: &str) -> Option<String> {
+    let trimmed = abbr.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let exact = match trimmed {
+        "df" => Some("display: flex;"),
+        "dg" => Some("display: grid;"),
+        "db" => Some("display: block;"),
+        "di" => Some("display: inline;"),
+        "dib" => Some("display: inline-block;"),
+        "dn" => Some("display: none;"),
+        "jcc" => Some("justify-content: center;"),
+        "jcsb" => Some("justify-content: space-between;"),
+        "jcsa" => Some("justify-content: space-around;"),
+        "jcfe" => Some("justify-content: flex-end;"),
+        "jcfs" => Some("justify-content: flex-start;"),
+        "aic" => Some("align-items: center;"),
+        "aifs" => Some("align-items: flex-start;"),
+        "aife" => Some("align-items: flex-end;"),
+        "fdc" => Some("flex-direction: column;"),
+        "fdr" => Some("flex-direction: row;"),
+        "fww" => Some("flex-wrap: wrap;"),
+        "posr" => Some("position: relative;"),
+        "posa" => Some("position: absolute;"),
+        "posf" => Some("position: fixed;"),
+        "poss" => Some("position: sticky;"),
+        "tac" => Some("text-align: center;"),
+        "tal" => Some("text-align: left;"),
+        "tar" => Some("text-align: right;"),
+        "tdn" => Some("text-decoration: none;"),
+        "oh" => Some("overflow: hidden;"),
+        "oa" => Some("overflow: auto;"),
+        "cp" => Some("cursor: pointer;"),
+        "bgc" => Some("background-color: #fff;"),
+        "bd" => Some("border: 1px solid #000;"),
+        _ => None,
+    };
+    if let Some(res) = exact {
+        return Some(res.to_string());
+    }
+
+    // Numeric shorthand patterns: m10, p8-16, w100p, h100vh, fz16, fw700, bdrs4, g12
+    let numeric_prefixes: &[(&str, &str)] = &[
+        ("bdrs", "border-radius"),
+        ("mt", "margin-top"),
+        ("mr", "margin-right"),
+        ("mb", "margin-bottom"),
+        ("ml", "margin-left"),
+        ("pt", "padding-top"),
+        ("pr", "padding-right"),
+        ("pb", "padding-bottom"),
+        ("pl", "padding-left"),
+        ("fz", "font-size"),
+        ("fw", "font-weight"),
+        ("lh", "line-height"),
+        ("z", "z-index"),
+        ("m", "margin"),
+        ("p", "padding"),
+        ("w", "width"),
+        ("h", "height"),
+        ("g", "gap"),
+    ];
+    for &(prefix, prop) in numeric_prefixes {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            if !rest.is_empty() && rest.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                let unitless = matches!(prop, "font-weight" | "z-index");
+                let values: Vec<String> = rest
+                    .split('-')
+                    .filter(|p| !p.is_empty())
+                    .map(|part| format_css_emmet_unit(part, unitless))
+                    .collect();
+                if !values.is_empty() {
+                    return Some(format!("{}: {};", prop, values.join(" ")));
+                }
+            }
+        }
+    }
+
+    None
+}
+
+fn format_css_emmet_unit(part: &str, unitless: bool) -> String {
+    if let Some(num) = part.strip_suffix('p') {
+        return format!("{}%", num);
+    }
+    if part.ends_with("vh")
+        || part.ends_with("vw")
+        || part.ends_with("rem")
+        || part.ends_with("em")
+        || part.ends_with("px")
+    {
+        return part.to_string();
+    }
+    if unitless || part == "0" {
+        part.to_string()
+    } else {
+        format!("{}px", part)
+    }
+}
+
+// ============================================================================
+// HTML Offline Provider
+// ============================================================================
+
+const HTML_TAGS: &[&str] = &[
+    "div", "span", "p", "a", "img", "ul", "ol", "li", "nav", "header", "footer", "main",
+    "section", "article", "aside", "h1", "h2", "h3", "h4", "h5", "h6", "button", "input", "form",
+    "label", "textarea", "select", "option", "table", "thead", "tbody", "tr", "th", "td",
+    "script", "style", "link", "meta", "canvas", "svg", "pre", "code",
+];
+
+fn html_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> {
+    let mut items = Vec::new();
+    let line = text.lines().nth(position.line as usize).unwrap_or("");
+    let prefix_chars = (position.character as usize).min(line.len());
+    let before = &line[..line.floor_char_boundary_compat(prefix_chars)];
+
+    // Check Emmet abbreviation token right before cursor
+    let token = before
+        .rsplit(|c: char| c.is_whitespace() || c == '<')
+        .next()
+        .unwrap_or("");
+    if !before.ends_with('<') && !token.is_empty() {
+        if let Some(expanded) = expand_emmet_html(token) {
+            let mut emmet_item = LspCompletionItem::new(token)
+                .with_kind(CompletionItemKind::Snippet)
+                .with_detail("Emmet Abbreviation")
+                .with_doc(format!("```html\n{}\n```", expanded))
+                .with_insert_text(expanded);
+            emmet_item.sort_text = Some(format!("0_{}", token));
+            items.push(emmet_item);
+        }
+    }
+
+    // Standard HTML tags
+    for &tag in HTML_TAGS {
+        let insert = if HTML_VOID_ELEMENTS.contains(&tag) {
+            format!("<{}>", tag)
+        } else {
+            format!("<{}>$0</{}>", tag, tag)
+        };
+        let mut item = LspCompletionItem::new(tag)
+            .with_kind(CompletionItemKind::Property)
+            .with_detail("HTML element")
+            .with_insert_text(insert);
+        item.insert_text_format = Some(InsertTextFormat::Snippet);
+        items.push(item);
+    }
+
+    items
+}
+
+fn html_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
+    let mut syms = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let mut rest = line;
+        let mut col = 0usize;
+        while let Some(pos) = rest.find('<') {
+            let after = &rest[pos + 1..];
+            if !after.starts_with('/') && !after.starts_with('!') && !after.starts_with('?') {
+                let tag: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                    .collect();
+                if !tag.is_empty() {
+                    let c = (col + pos) as u32;
+                    syms.push(SymbolInformation {
+                        name: format!("<{}>", tag),
+                        kind: SymbolKind::Property,
+                        tags: None,
+                        deprecated: None,
+                        location: LspLocation {
+                            uri: uri.to_string(),
+                            range: LspRange::new(
+                                LspPosition::new(idx as u32, c),
+                                LspPosition::new(idx as u32, c + tag.len() as u32 + 1),
+                            ),
+                        },
+                        container_name: None,
+                    });
+                }
+            }
+            col += pos + 1;
+            rest = after;
+        }
+    }
+    syms
+}
+
+fn html_diagnostics(text: &str) -> Vec<LspDiagnostic> {
+    let mut stack: Vec<(String, u32, u32)> = Vec::new();
+    let mut diags = Vec::new();
+
+    for (line_idx, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                let Some(rel_end) = line[i..].find('>') else {
+                    break;
+                };
+                let inside = line[i + 1..i + rel_end].trim();
+                if inside.starts_with('!') || inside.starts_with('?') || inside.is_empty() {
+                    i += rel_end + 1;
+                    continue;
+                }
+                let self_closing = inside.ends_with('/');
+                if let Some(close_rest) = inside.strip_prefix('/') {
+                    let close_tag: String = close_rest
+                        .trim()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                        .collect();
+                    let lower = close_tag.to_ascii_lowercase();
+                    if let Some((open_tag, _, _)) = stack.last() {
+                        if open_tag == &lower {
+                            stack.pop();
+                        } else {
+                            diags.push(LspDiagnostic {
+                                range: LspRange::new(
+                                    LspPosition::new(line_idx as u32, i as u32),
+                                    LspPosition::new(line_idx as u32, (i + rel_end + 1) as u32),
+                                ),
+                                severity: Some(DiagnosticSeverity::Error),
+                                message: format!(
+                                    "Mismatched closing tag </{}> (expected </{}>)",
+                                    close_tag, open_tag
+                                ),
+                                source: Some("rustcode-html".to_string()),
+                                code: Some(DiagnosticCode::String("mismatched-tag".to_string())),
+                            });
+                        }
+                    }
+                } else if !self_closing {
+                    let open_tag: String = inside
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+                        .collect();
+                    let lower = open_tag.to_ascii_lowercase();
+                    if !lower.is_empty() && !HTML_VOID_ELEMENTS.contains(&lower.as_str()) {
+                        stack.push((lower, line_idx as u32, i as u32));
+                    }
+                }
+                i += rel_end + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    for (tag, line, col) in stack {
+        diags.push(LspDiagnostic {
+            range: LspRange::new(
+                LspPosition::new(line, col),
+                LspPosition::new(line, col + tag.len() as u32 + 1),
+            ),
+            severity: Some(DiagnosticSeverity::Warning),
+            message: format!("Unclosed HTML tag <{}>", tag),
+            source: Some("rustcode-html".to_string()),
+            code: Some(DiagnosticCode::String("unclosed-tag".to_string())),
+        });
+    }
+
+    diags
+}
+
+fn html_folding_ranges(text: &str) -> Vec<FoldingRange> {
+    let mut stack: Vec<(String, u32)> = Vec::new();
+    let mut folds = Vec::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        let mut i = 0;
+        let bytes = line.as_bytes();
+        while i < bytes.len() {
+            if bytes[i] == b'<' {
+                let Some(rel_end) = line[i..].find('>') else {
+                    break;
+                };
+                let inside = line[i + 1..i + rel_end].trim();
+                if let Some(close_rest) = inside.strip_prefix('/') {
+                    let close_tag: String = close_rest
+                        .trim()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    let lower = close_tag.to_ascii_lowercase();
+                    if let Some(pos) = stack.iter().rposition(|(t, _)| t == &lower) {
+                        let (_, start_line) = stack.remove(pos);
+                        if (line_idx as u32) > start_line {
+                            folds.push(FoldingRange {
+                                start_line,
+                                start_character: None,
+                                end_line: line_idx as u32,
+                                end_character: None,
+                                kind: Some("region".to_string()),
+                                collapsed_text: None,
+                            });
+                        }
+                    }
+                } else if !inside.starts_with('!')
+                    && !inside.starts_with('?')
+                    && !inside.ends_with('/')
+                {
+                    let open_tag: String = inside
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+                        .collect();
+                    let lower = open_tag.to_ascii_lowercase();
+                    if !lower.is_empty() && !HTML_VOID_ELEMENTS.contains(&lower.as_str()) {
+                        stack.push((lower, line_idx as u32));
+                    }
+                }
+                i += rel_end + 1;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    folds
+}
+
+fn html_linked_editing_range(text: &str, position: LspPosition) -> Option<LinkedEditingRanges> {
+    let line = text.lines().nth(position.line as usize)?;
+    let col = position.character as usize;
+    // Check if cursor sits inside `<tagName`
+    let before = &line[..line.floor_char_boundary_compat(col.min(line.len()))];
+    let open_lt = before.rfind('<')?;
+    if before[open_lt + 1..].contains('>') || before[open_lt + 1..].starts_with('/') {
+        return None;
+    }
+    let after_lt = &line[open_lt + 1..];
+    let tag: String = after_lt
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':')
+        .collect();
+    if tag.is_empty() {
+        return None;
+    }
+    let open_start = open_lt + 1;
+    let open_end = open_start + tag.len();
+    if col < open_start || col > open_end {
+        return None;
+    }
+
+    // Find matching closing tag `</tag>`
+    let close_needle = format!("</{}>", tag);
+    for (li, l) in text.lines().enumerate().skip(position.line as usize) {
+        let search_from = if li == position.line as usize {
+            open_end
+        } else {
+            0
+        };
+        if let Some(rel) = l[search_from..].find(&close_needle) {
+            let c_start = search_from + rel + 2;
+            let c_end = c_start + tag.len();
+            return Some(LinkedEditingRanges {
+                ranges: vec![
+                    LspRange::new(
+                        LspPosition::new(position.line, open_start as u32),
+                        LspPosition::new(position.line, open_end as u32),
+                    ),
+                    LspRange::new(
+                        LspPosition::new(li as u32, c_start as u32),
+                        LspPosition::new(li as u32, c_end as u32),
+                    ),
+                ],
+                word_pattern: Some("[a-zA-Z0-9:-]+".to_string()),
+            });
+        }
+    }
+    None
+}
+
+// ============================================================================
+// CSS / SCSS / Less Offline Provider + Colors
+// ============================================================================
+
+const CSS_PROPERTIES: &[&str] = &[
+    "display",
+    "position",
+    "flex",
+    "flex-direction",
+    "justify-content",
+    "align-items",
+    "gap",
+    "grid-template-columns",
+    "width",
+    "height",
+    "margin",
+    "padding",
+    "color",
+    "background-color",
+    "border",
+    "border-radius",
+    "font-family",
+    "font-size",
+    "font-weight",
+    "line-height",
+    "text-align",
+    "opacity",
+    "overflow",
+    "z-index",
+    "box-shadow",
+    "transition",
+    "transform",
+    "cursor",
+];
+
+fn css_completions(text: &str, position: LspPosition) -> Vec<LspCompletionItem> {
+    let mut items = Vec::new();
+    let line = text.lines().nth(position.line as usize).unwrap_or("");
+    let prefix_chars = (position.character as usize).min(line.len());
+    let before = &line[..line.floor_char_boundary_compat(prefix_chars)];
+    let token = before
+        .rsplit(|c: char| c.is_whitespace() || matches!(c, '{' | ';'))
+        .next()
+        .unwrap_or("");
+
+    if let Some(expanded) = expand_emmet_css(token) {
+        let mut emmet_item = LspCompletionItem::new(token)
+            .with_kind(CompletionItemKind::Snippet)
+            .with_detail("Emmet CSS")
+            .with_doc(expanded.clone())
+            .with_insert_text(expanded);
+        emmet_item.sort_text = Some(format!("0_{}", token));
+        items.push(emmet_item);
+    }
+
+    for &prop in CSS_PROPERTIES {
+        items.push(
+            LspCompletionItem::new(prop)
+                .with_kind(CompletionItemKind::Property)
+                .with_detail("CSS property")
+                .with_insert_text(format!("{}: ", prop)),
+        );
+    }
+    items
+}
+
+fn css_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
+    let mut syms = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if let Some(sel) = trimmed.strip_suffix('{') {
+            let name = sel.trim();
+            if !name.is_empty() {
+                let kind = if name.starts_with('@') {
+                    SymbolKind::Namespace
+                } else {
+                    SymbolKind::Class
+                };
+                syms.push(SymbolInformation {
+                    name: name.to_string(),
+                    kind,
+                    tags: None,
+                    deprecated: None,
+                    location: LspLocation {
+                        uri: uri.to_string(),
+                        range: LspRange::new(
+                            LspPosition::new(idx as u32, 0),
+                            LspPosition::new(idx as u32, line.len() as u32),
+                        ),
+                    },
+                    container_name: None,
+                });
+            }
+        }
+    }
+    syms
+}
+
+fn css_diagnostics(text: &str) -> Vec<LspDiagnostic> {
+    balance_brace_diagnostics(text, "rustcode-css")
+}
+
+/// Extracts `#hex` and `rgb()`/`rgba()` colors from CSS/HTML text.
+pub fn css_extract_colors(text: &str) -> Vec<ColorInformation> {
+    let mut colors = Vec::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+                let hex = &line[start + 1..i];
+                if let Some(color) = parse_hex_color(hex) {
+                    colors.push(ColorInformation {
+                        range: LspRange::new(
+                            LspPosition::new(line_idx as u32, start as u32),
+                            LspPosition::new(line_idx as u32, i as u32),
+                        ),
+                        color,
+                    });
+                }
+            } else if line[i..].starts_with("rgb(") || line[i..].starts_with("rgba(") {
+                let start = i;
+                if let Some(rel_close) = line[i..].find(')') {
+                    let end = i + rel_close + 1;
+                    if let Some(color) = parse_rgb_color(&line[start..end]) {
+                        colors.push(ColorInformation {
+                            range: LspRange::new(
+                                LspPosition::new(line_idx as u32, start as u32),
+                                LspPosition::new(line_idx as u32, end as u32),
+                            ),
+                            color,
+                        });
+                    }
+                    i = end;
+                } else {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+    colors
+}
+
+fn parse_hex_color(hex: &str) -> Option<LspColor> {
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(LspColor {
+                red: r as f64 / 255.0,
+                green: g as f64 / 255.0,
+                blue: b as f64 / 255.0,
+                alpha: 1.0,
+            })
+        }
+        6 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            Some(LspColor {
+                red: r as f64 / 255.0,
+                green: g as f64 / 255.0,
+                blue: b as f64 / 255.0,
+                alpha: 1.0,
+            })
+        }
+        8 => {
+            let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+            let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+            let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            Some(LspColor {
+                red: r as f64 / 255.0,
+                green: g as f64 / 255.0,
+                blue: b as f64 / 255.0,
+                alpha: a as f64 / 255.0,
+            })
+        }
+        _ => None,
+    }
+}
+
+fn parse_rgb_color(expr: &str) -> Option<LspColor> {
+    let inner = expr
+        .strip_prefix("rgba(")
+        .or_else(|| expr.strip_prefix("rgb("))?
+        .strip_suffix(')')?;
+    let parts: Vec<&str> = inner.split(',').map(str::trim).collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return None;
+    }
+    let r = parts[0].parse::<f64>().ok()?.clamp(0.0, 255.0) / 255.0;
+    let g = parts[1].parse::<f64>().ok()?.clamp(0.0, 255.0) / 255.0;
+    let b = parts[2].parse::<f64>().ok()?.clamp(0.0, 255.0) / 255.0;
+    let a = if parts.len() == 4 {
+        parts[3].parse::<f64>().ok()?.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    Some(LspColor {
+        red: r,
+        green: g,
+        blue: b,
+        alpha: a,
+    })
+}
+
+pub fn css_color_presentations(color: LspColor, range: LspRange) -> Vec<ColorPresentation> {
+    let r = (color.red.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (color.green.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (color.blue.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let a = (color.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+
+    let hex = if a == 255 {
+        format!("#{:02x}{:02x}{:02x}", r, g, b)
+    } else {
+        format!("#{:02x}{:02x}{:02x}{:02x}", r, g, b, a)
+    };
+    let rgb = if a == 255 {
+        format!("rgb({}, {}, {})", r, g, b)
+    } else {
+        format!("rgba({}, {}, {}, {:.2})", r, g, b, color.alpha.clamp(0.0, 1.0))
+    };
+
+    vec![
+        ColorPresentation {
+            label: hex.clone(),
+            text_edit: Some(LspTextEdit::new(range, hex)),
+            additional_text_edits: None,
+        },
+        ColorPresentation {
+            label: rgb.clone(),
+            text_edit: Some(LspTextEdit::new(range, rgb)),
+            additional_text_edits: None,
+        },
+    ]
+}
+
+// ============================================================================
+// Markdown Offline Provider (Outline, Links, Folding, Hover)
+// ============================================================================
+
+fn markdown_headings(text: &str) -> Vec<(usize, u32, String)> {
+    let mut headings = Vec::new();
+    let mut in_fence = false;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let hashes = trimmed.bytes().take_while(|&b| b == b'#').count();
+        if (1..=6).contains(&hashes) && trimmed.as_bytes().get(hashes) == Some(&b' ') {
+            let title = trimmed[hashes + 1..].trim().trim_end_matches('#').trim();
+            if !title.is_empty() {
+                headings.push((hashes, idx as u32, title.to_string()));
+            }
+        }
+    }
+    headings
+}
+
+fn markdown_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
+    let total_lines = text.lines().count() as u32;
+    let headings = markdown_headings(text);
+    headings
+        .iter()
+        .enumerate()
+        .map(|(i, &(level, line, ref title))| {
+            let end_line = headings
+                .iter()
+                .skip(i + 1)
+                .find(|&&(next_lvl, _, _)| next_lvl <= level)
+                .map(|&(_, next_line, _)| next_line.saturating_sub(1))
+                .unwrap_or_else(|| total_lines.saturating_sub(1));
+            SymbolInformation {
+                name: format!("{} {}", "#".repeat(level), title),
+                kind: SymbolKind::String,
+                tags: None,
+                deprecated: None,
+                location: LspLocation {
+                    uri: uri.to_string(),
+                    range: LspRange::new(
+                        LspPosition::new(line, 0),
+                        LspPosition::new(end_line.max(line), 0),
+                    ),
+                },
+                container_name: None,
+            }
+        })
+        .collect()
+}
+
+fn markdown_folding_ranges(text: &str) -> Vec<FoldingRange> {
+    let mut folds = Vec::new();
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len() as u32;
+
+    // 1. Heading sections
+    let headings = markdown_headings(text);
+    for (i, &(level, start_line, _)) in headings.iter().enumerate() {
+        let end_line = headings
+            .iter()
+            .skip(i + 1)
+            .find(|&&(next_lvl, _, _)| next_lvl <= level)
+            .map(|&(_, next_line, _)| next_line.saturating_sub(1))
+            .unwrap_or_else(|| total.saturating_sub(1));
+        if end_line > start_line {
+            folds.push(FoldingRange {
+                start_line,
+                start_character: None,
+                end_line,
+                end_character: None,
+                kind: Some("region".to_string()),
+                collapsed_text: None,
+            });
+        }
+    }
+
+    // 2. Fenced code blocks
+    let mut fence_start: Option<u32> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            if let Some(start) = fence_start.take() {
+                if (idx as u32) > start {
+                    folds.push(FoldingRange {
+                        start_line: start,
+                        start_character: None,
+                        end_line: idx as u32,
+                        end_character: None,
+                        kind: Some("region".to_string()),
+                        collapsed_text: None,
+                    });
+                }
+            } else {
+                fence_start = Some(idx as u32);
+            }
+        }
+    }
+
+    folds
+}
+
+fn markdown_links(text: &str) -> Vec<DocumentLink> {
+    let mut links = Vec::new();
+    let mut in_fence = false;
+    for (line_idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+
+        // Inline markdown links: [label](target)
+        let mut cursor = 0usize;
+        while let Some(rel_open) = line[cursor..].find('[') {
+            let open = cursor + rel_open;
+            if let Some(rel_mid) = line[open..].find("](") {
+                let url_start = open + rel_mid + 2;
+                if let Some(rel_close) = line[url_start..].find(')') {
+                    let url_end = url_start + rel_close;
+                    let target = line[url_start..url_end].trim();
+                    if !target.is_empty() {
+                        links.push(DocumentLink {
+                            range: LspRange::new(
+                                LspPosition::new(line_idx as u32, url_start as u32),
+                                LspPosition::new(line_idx as u32, url_end as u32),
+                            ),
+                            target: Some(target.to_string()),
+                            tooltip: Some(format!("Follow link: {}", target)),
+                            data: None,
+                        });
+                    }
+                    cursor = url_end + 1;
+                    continue;
+                }
+            }
+            cursor = open + 1;
+        }
+
+        // Autolinks: <https://...>
+        let mut a_cur = 0usize;
+        while let Some(rel) = line[a_cur..].find("<http") {
+            let start = a_cur + rel + 1;
+            if let Some(rel_end) = line[start..].find('>') {
+                let end = start + rel_end;
+                let url = &line[start..end];
+                links.push(DocumentLink {
+                    range: LspRange::new(
+                        LspPosition::new(line_idx as u32, start as u32),
+                        LspPosition::new(line_idx as u32, end as u32),
+                    ),
+                    target: Some(url.to_string()),
+                    tooltip: Some(format!("Open {}", url)),
+                    data: None,
+                });
+                a_cur = end + 1;
+            } else {
+                break;
+            }
+        }
+    }
+    links
+}
+
+fn markdown_completions(text: &str, _position: LspPosition) -> Vec<LspCompletionItem> {
+    markdown_headings(text)
+        .into_iter()
+        .map(|(_, _, title)| {
+            let slug = title
+                .to_ascii_lowercase()
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+                .collect::<String>();
+            LspCompletionItem::new(format!("#{}", slug))
+                .with_kind(CompletionItemKind::Reference)
+                .with_detail(format!("Heading: {}", title))
+        })
+        .collect()
+}
+
+fn markdown_hover(text: &str, position: LspPosition) -> Option<Hover> {
+    let links = markdown_links(text);
+    for link in links {
+        if link.range.start.line == position.line
+            && position.character >= link.range.start.character
+            && position.character <= link.range.end.character
+        {
+            if let Some(target) = link.target {
+                return Some(Hover {
+                    contents: MarkupContent::markdown(format!("Link target: `{}`", target)),
+                    range: Some(link.range),
+                });
+            }
+        }
+    }
+    None
+}
+
+// ============================================================================
+// JavaScript / TypeScript Offline Provider (Symbols, Diagnostics, Completions)
+// ============================================================================
+
+fn js_ts_symbols(uri: &str, text: &str) -> Vec<SymbolInformation> {
+    let mut syms = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        let stripped = trimmed
+            .strip_prefix("export default ")
+            .or_else(|| trimmed.strip_prefix("export "))
+            .unwrap_or(trimmed);
+        let stripped = stripped
+            .strip_prefix("declare ")
+            .or_else(|| stripped.strip_prefix("abstract "))
+            .unwrap_or(stripped);
+        let stripped = stripped.strip_prefix("async ").unwrap_or(stripped);
+
+        let extracted = if let Some(rest) = stripped.strip_prefix("function ") {
+            extract_ident(rest).map(|n| (n, SymbolKind::Function))
+        } else if let Some(rest) = stripped.strip_prefix("class ") {
+            extract_ident(rest).map(|n| (n, SymbolKind::Class))
+        } else if let Some(rest) = stripped.strip_prefix("interface ") {
+            extract_ident(rest).map(|n| (n, SymbolKind::Interface))
+        } else if let Some(rest) = stripped.strip_prefix("type ") {
+            extract_ident(rest).map(|n| (n, SymbolKind::TypeParameter))
+        } else if let Some(rest) = stripped.strip_prefix("enum ") {
+            extract_ident(rest).map(|n| (n, SymbolKind::Enum))
+        } else if let Some(rest) = stripped
+            .strip_prefix("const ")
+            .or_else(|| stripped.strip_prefix("let "))
+            .or_else(|| stripped.strip_prefix("var "))
+        {
+            extract_ident(rest).map(|n| {
+                let kind = if stripped.contains("=>") || stripped.contains("function(") {
+                    SymbolKind::Function
+                } else if stripped.starts_with("const ") {
+                    SymbolKind::Constant
+                } else {
+                    SymbolKind::Variable
+                };
+                (n, kind)
+            })
+        } else {
+            None
+        };
+
+        if let Some((name, kind)) = extracted {
+            let col = line.find(&name).unwrap_or(0) as u32;
+            syms.push(SymbolInformation {
+                name: name.clone(),
+                kind,
+                tags: None,
+                deprecated: None,
+                location: LspLocation {
+                    uri: uri.to_string(),
+                    range: LspRange::new(
+                        LspPosition::new(idx as u32, col),
+                        LspPosition::new(idx as u32, col + name.len() as u32),
+                    ),
+                },
+                container_name: None,
+            });
+        }
+    }
+    syms
+}
+
+fn extract_ident(rest: &str) -> Option<String> {
+    let trimmed = rest.trim_start();
+    let ident: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+        .collect();
+    if ident.is_empty() {
+        None
+    } else {
+        Some(ident)
+    }
+}
+
+fn js_ts_diagnostics(text: &str) -> Vec<LspDiagnostic> {
+    let mut diags = balance_brace_diagnostics(text, "rustcode-ts");
+
+    // Check duplicate top-level const/let declarations
+    let mut top_decls: HashSet<String> = HashSet::new();
+    let mut brace_depth = 0usize;
+    for (idx, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if brace_depth == 0 {
+            let stripped = trimmed.strip_prefix("export ").unwrap_or(trimmed);
+            if let Some(rest) = stripped
+                .strip_prefix("const ")
+                .or_else(|| stripped.strip_prefix("let "))
+            {
+                if let Some(ident) = extract_ident(rest) {
+                    if !top_decls.insert(ident.clone()) {
+                        let col = line.find(&ident).unwrap_or(0) as u32;
+                        diags.push(LspDiagnostic {
+                            range: LspRange::new(
+                                LspPosition::new(idx as u32, col),
+                                LspPosition::new(idx as u32, col + ident.len() as u32),
+                            ),
+                            severity: Some(DiagnosticSeverity::Error),
+                            message: format!("Cannot redeclare block-scoped variable '{}'", ident),
+                            source: Some("rustcode-ts".to_string()),
+                            code: Some(DiagnosticCode::String("TS2451".to_string())),
+                        });
+                    }
+                }
+            }
+        }
+        for ch in trimmed.chars() {
+            if ch == '{' {
+                brace_depth += 1;
+            } else if ch == '}' {
+                brace_depth = brace_depth.saturating_sub(1);
+            }
+        }
+    }
+
+    diags
+}
+
+fn js_ts_completions(text: &str, _position: LspPosition, is_ts: bool) -> Vec<LspCompletionItem> {
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+
+    for sym in js_ts_symbols("", text) {
+        if seen.insert(sym.name.clone()) {
+            let kind = match sym.kind {
+                SymbolKind::Function => CompletionItemKind::Function,
+                SymbolKind::Class => CompletionItemKind::Class,
+                SymbolKind::Interface => CompletionItemKind::Interface,
+                SymbolKind::Enum => CompletionItemKind::Enum,
+                SymbolKind::Constant => CompletionItemKind::Constant,
+                _ => CompletionItemKind::Variable,
+            };
+            items.push(LspCompletionItem::new(sym.name).with_kind(kind));
+        }
+    }
+
+    let keywords = if is_ts {
+        &[
+            "const", "let", "function", "async", "await", "return", "class", "interface", "type",
+            "enum", "import", "export", "implements", "extends", "readonly", "public", "private",
+            "console", "Promise", "Array", "Object", "Map", "Set", "JSON", "Math", "fetch",
+        ][..]
+    } else {
+        &[
+            "const", "let", "function", "async", "await", "return", "class", "import", "export",
+            "extends", "console", "Promise", "Array", "Object", "Map", "Set", "JSON", "Math",
+            "fetch",
+        ][..]
+    };
+
+    for &kw in keywords {
+        if seen.insert(kw.to_string()) {
+            items.push(LspCompletionItem::new(kw).with_kind(CompletionItemKind::Keyword));
+        }
+    }
+
+    items
+}
+
+fn js_ts_hover(text: &str, position: LspPosition) -> Option<Hover> {
+    let line = text.lines().nth(position.line as usize)?;
+    let word = word_at_column(line, position.character as usize)?;
+    for sym in js_ts_symbols("", text) {
+        if sym.name == word {
+            let decl_line = text
+                .lines()
+                .nth(sym.location.range.start.line as usize)
+                .unwrap_or("")
+                .trim();
+            return Some(Hover {
+                contents: MarkupContent::markdown(format!("```ts\n{}\n```", decl_line)),
+                range: None,
+            });
+        }
+    }
+    None
+}
+
+// ============================================================================
+// Shared Helpers (Brace Diagnostics, Folding, Word Lookup)
+// ============================================================================
+
+fn balance_brace_diagnostics(text: &str, source: &str) -> Vec<LspDiagnostic> {
+    let mut stack: Vec<(char, u32, u32)> = Vec::new();
+    let mut diags = Vec::new();
+    let mut in_block_comment = false;
+
+    for (line_idx, line) in text.lines().enumerate() {
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        let mut in_string: Option<char> = None;
+        let mut escaped = false;
+
+        while i < chars.len() {
+            let c = chars[i];
+            if in_block_comment {
+                if c == '*' && i + 1 < chars.len() && chars[i + 1] == '/' {
+                    in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(q) = in_string {
+                if escaped {
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == q {
+                    in_string = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '/' && i + 1 < chars.len() {
+                if chars[i + 1] == '/' {
+                    break;
+                }
+                if chars[i + 1] == '*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            if matches!(c, '"' | '\'' | '`') {
+                in_string = Some(c);
+                i += 1;
+                continue;
+            }
+            match c {
+                '{' | '(' | '[' => stack.push((c, line_idx as u32, i as u32)),
+                '}' | ')' | ']' => {
+                    let expected = match c {
+                        '}' => '{',
+                        ')' => '(',
+                        _ => '[',
+                    };
+                    if let Some(&(open, _, _)) = stack.last() {
+                        if open == expected {
+                            stack.pop();
+                        } else {
+                            diags.push(LspDiagnostic {
+                                range: LspRange::new(
+                                    LspPosition::new(line_idx as u32, i as u32),
+                                    LspPosition::new(line_idx as u32, i as u32 + 1),
+                                ),
+                                severity: Some(DiagnosticSeverity::Error),
+                                message: format!("Unexpected closing '{}'", c),
+                                source: Some(source.to_string()),
+                                code: Some(DiagnosticCode::String("unmatched-delimiter".to_string())),
+                            });
+                        }
+                    } else {
+                        diags.push(LspDiagnostic {
+                            range: LspRange::new(
+                                LspPosition::new(line_idx as u32, i as u32),
+                                LspPosition::new(line_idx as u32, i as u32 + 1),
+                            ),
+                            severity: Some(DiagnosticSeverity::Error),
+                            message: format!("Unmatched closing '{}'", c),
+                            source: Some(source.to_string()),
+                            code: Some(DiagnosticCode::String("unmatched-delimiter".to_string())),
+                        });
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+
+        if let Some(q) = in_string {
+            if q != '`' {
+                diags.push(LspDiagnostic {
+                    range: LspRange::new(
+                        LspPosition::new(line_idx as u32, chars.len().saturating_sub(1) as u32),
+                        LspPosition::new(line_idx as u32, chars.len() as u32),
+                    ),
+                    severity: Some(DiagnosticSeverity::Error),
+                    message: "Unterminated string literal".to_string(),
+                    source: Some(source.to_string()),
+                    code: Some(DiagnosticCode::String("unterminated-string".to_string())),
+                });
+            }
+        }
+    }
+
+    for (open, line, col) in stack {
+        diags.push(LspDiagnostic {
+            range: LspRange::new(LspPosition::new(line, col), LspPosition::new(line, col + 1)),
+            severity: Some(DiagnosticSeverity::Error),
+            message: format!("Unclosed '{}'", open),
+            source: Some(source.to_string()),
+            code: Some(DiagnosticCode::String("unclosed-delimiter".to_string())),
+        });
+    }
+
+    diags
+}
+
+fn brace_folding_ranges(text: &str) -> Vec<FoldingRange> {
+    let mut stack: Vec<(char, u32)> = Vec::new();
+    let mut folds = Vec::new();
+    for (line_idx, line) in text.lines().enumerate() {
+        for ch in line.chars() {
+            if ch == '{' || ch == '[' {
+                stack.push((ch, line_idx as u32));
+            } else if ch == '}' || ch == ']' {
+                let want = if ch == '}' { '{' } else { '[' };
+                if let Some(pos) = stack.iter().rposition(|(c, _)| *c == want) {
+                    let (_, start_line) = stack.remove(pos);
+                    if (line_idx as u32) > start_line {
+                        folds.push(FoldingRange {
+                            start_line,
+                            start_character: None,
+                            end_line: line_idx as u32,
+                            end_character: None,
+                            kind: Some("region".to_string()),
+                            collapsed_text: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    folds
+}
+
+fn word_at_column(line: &str, col: usize) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = col.min(chars.len().saturating_sub(1));
+    let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    if !is_word(chars[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx;
+    while end + 1 < chars.len() && is_word(chars[end + 1]) {
+        end += 1;
+    }
+    Some(chars[start..=end].iter().collect())
+}
+
+trait FloorCharBoundaryCompat {
+    fn floor_char_boundary_compat(&self, idx: usize) -> usize;
+}
+
+impl FloorCharBoundaryCompat for str {
+    fn floor_char_boundary_compat(&self, idx: usize) -> usize {
+        let mut i = idx.min(self.len());
+        while i > 0 && !self.is_char_boundary(i) {
+            i -= 1;
+        }
+        i
+    }
+}

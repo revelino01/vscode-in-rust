@@ -7,15 +7,25 @@ pub mod lsp;
 
 pub use codec::{decode_framed_message, encode_framed_message, CodecError};
 pub use dap::{
-    Breakpoint, Capabilities, ContinuedEventBody, DapClient, DapError, DapEventListener,
-    DapMessage, InitializeRequestArguments, OutputEventBody, Scope, Source, SourceBreakpoint,
-    StackFrame, StoppedEventBody, Thread, Variable,
+    launch_dap_for_config, launch_js_debug, resolve_js_debug_adapter, Breakpoint, Capabilities,
+    CompoundConfiguration, ContinuedEventBody, DapClient, DapError, DapEvent, DapEventListener,
+    DapMessage, InitializeRequestArguments, JsDebugAdapterKind, JsDebugResolution,
+    JsDebugSearchOptions, LaunchInput, OutputEventBody, RunInTerminalRequestArguments,
+    RunInTerminalResponseBody, Scope, Source, SourceBreakpoint, StackFrame,
+    StartDebuggingRequestArguments, StderrEventBody, StoppedEventBody, Thread, Variable,
 };
 pub use git::{
-    format_relative_time, format_relative_time_now, parse_for_each_ref_branches,
-    parse_git_blame_porcelain, parse_git_stash_list, parse_git_tags, BlameLine, BranchInfo,
-    CommitInfo, GitBackend, GitBranchEntry, GitCliBackend, GitError, GitStashEntry,
-    GitStatusEntry, GitStatusKind, GitStatusSnapshot, GitTagEntry, InMemoryGitBackend,
+    build_selected_lines_patch, build_single_hunk_patch, clone_repo, discover_repos,
+    extract_gutter_changes, format_relative_time, format_relative_time_now,
+    parse_for_each_ref_branches, parse_git_blame_porcelain, parse_git_commit_graph,
+    parse_git_remotes, parse_git_stash_list, parse_git_submodules, parse_git_tags,
+    parse_git_worktrees, parse_unified_diff, BlameLine, BranchInfo, CommitInfo, GitAheadBehind,
+    GitAskPassCredentials, GitAskPassGuard, GitBackend, GitBranchEntry, GitCliBackend,
+    GitCloneOptions, GitCloneProgress, GitCommitOptions, GitDiffFile, GitDiffHunk, GitDiffLine,
+    GitDiffLineKind, GitError, GitFetchOptions, GitGraphCommit, GitGutterChange,
+    GitGutterChangeKind, GitMergeOptions, GitPullOptions, GitPushOptions, GitRebaseOptions,
+    GitRemote, GitResetMode, GitStashEntry, GitStatusEntry, GitStatusKind, GitStatusSnapshot,
+    GitSubmoduleEntry, GitSubmoduleStatus, GitTagEntry, GitWorktreeEntry, InMemoryGitBackend,
     ScmRepository,
 };
 

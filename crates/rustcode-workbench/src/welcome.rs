@@ -100,11 +100,14 @@ impl Walkthrough {
 pub struct WelcomeView {
     recent: Vec<PathBuf>,
     pub walkthrough: Walkthrough,
+    pub contributed_walkthroughs: Vec<Walkthrough>,
+    pub active_walkthrough_index: usize,
     pub active_step: usize,
     pub color_theme: Option<ColorTheme>,
     hovered_point: Option<Point>,
     hit_targets: RwLock<Vec<(Rect, WelcomeAction)>>,
     step_targets: RwLock<Vec<(Rect, usize)>>,
+    walkthrough_targets: RwLock<Vec<(Rect, usize)>>,
     last_action: Option<WelcomeAction>,
 }
 
@@ -120,13 +123,58 @@ impl WelcomeView {
         Self {
             recent,
             walkthrough: Walkthrough::default_get_started(),
+            contributed_walkthroughs: Vec::new(),
+            active_walkthrough_index: 0,
             active_step: 0,
             color_theme: None,
             hovered_point: None,
             hit_targets: RwLock::new(Vec::new()),
             step_targets: RwLock::new(Vec::new()),
+            walkthrough_targets: RwLock::new(Vec::new()),
             last_action: None,
         }
+    }
+
+    pub fn set_contributed_walkthroughs(&mut self, walkthroughs: Vec<Walkthrough>) {
+        self.contributed_walkthroughs = walkthroughs;
+        let total = 1 + self.contributed_walkthroughs.len();
+        if self.active_walkthrough_index >= total {
+            self.active_walkthrough_index = 0;
+            self.active_step = 0;
+        }
+    }
+
+    pub fn all_walkthroughs(&self) -> Vec<&Walkthrough> {
+        let mut all = Vec::with_capacity(1 + self.contributed_walkthroughs.len());
+        all.push(&self.walkthrough);
+        for wt in &self.contributed_walkthroughs {
+            all.push(wt);
+        }
+        all
+    }
+
+    pub fn active_walkthrough(&self) -> &Walkthrough {
+        if self.active_walkthrough_index == 0 {
+            &self.walkthrough
+        } else {
+            self.contributed_walkthroughs
+                .get(self.active_walkthrough_index - 1)
+                .unwrap_or(&self.walkthrough)
+        }
+    }
+
+    pub fn select_walkthrough(&mut self, id: &str) -> bool {
+        if self.walkthrough.id == id {
+            self.active_walkthrough_index = 0;
+            self.active_step = 0;
+            return true;
+        }
+        if let Some(pos) = self.contributed_walkthroughs.iter().position(|w| w.id == id) {
+            self.active_walkthrough_index = pos + 1;
+            self.active_step = 0;
+            return true;
+        }
+        false
     }
 
     pub fn set_theme(&mut self, theme: ColorTheme) {
@@ -145,6 +193,7 @@ impl WelcomeView {
     pub fn cursor_shape_at(&self, pos: Point) -> CursorShape {
         if self.hit_targets.read().iter().any(|(r, _)| r.contains(pos))
             || self.step_targets.read().iter().any(|(r, _)| r.contains(pos))
+            || self.walkthrough_targets.read().iter().any(|(r, _)| r.contains(pos))
         {
             CursorShape::Pointer
         } else {
@@ -179,9 +228,58 @@ impl WelcomeView {
         );
         y += heading.height() + 4.0;
 
+        let active_wt = self.active_walkthrough();
+        let mut wt_targets = Vec::new();
+        if !self.contributed_walkthroughs.is_empty() {
+            let mut pill_x = x;
+            let pill_h = (font.line_height + 4.0).max(20.0);
+            for (wt_idx, wt) in self.all_walkthroughs().into_iter().enumerate() {
+                let pill_w = (font.text_width(&wt.title) + 14.0).min(col_w);
+                if pill_x > x && pill_x + pill_w > x + col_w {
+                    pill_x = x;
+                    y += pill_h + 4.0;
+                }
+                let pill_rect = Rect::from_xywh(pill_x, y, pill_w, pill_h);
+                let is_sel = wt_idx == self.active_walkthrough_index;
+                scene.push_finite_quad(
+                    Quad::new(pill_rect)
+                        .with_background(if is_sel {
+                            theme.interactive.welcome_tile_hover_bg
+                        } else {
+                            theme.interactive.welcome_tile_bg
+                        })
+                        .with_border(
+                            if is_sel {
+                                theme.activity_bar_active_border
+                            } else {
+                                theme.panel_border
+                            },
+                            1.0,
+                        )
+                        .with_corner_radius(3.0),
+                );
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &wt.title,
+                    Point::new(pill_x + 7.0, y + 2.0),
+                    Rect::from_xywh(pill_x + 7.0, y, (pill_w - 14.0).max(8.0), pill_h),
+                    font,
+                    font.font_size * 0.9,
+                    theme.editor_foreground,
+                    is_sel,
+                    false,
+                    false,
+                );
+                wt_targets.push((pill_rect, wt_idx));
+                pill_x += pill_w + 6.0;
+            }
+            y += pill_h + 8.0;
+        }
+        *self.walkthrough_targets.write() = wt_targets;
+
         let title_r = line(
             scene,
-            &format!("$(star-empty) {}", self.walkthrough.title),
+            &format!("$(star-empty) {}", active_wt.title),
             Point::new(x, y),
             col_w,
             font,
@@ -190,8 +288,8 @@ impl WelcomeView {
         );
         y += title_r.height();
 
-        let total_steps = self.walkthrough.steps.len().max(1);
-        let done_steps = self.walkthrough.steps.iter().filter(|s| s.completed).count();
+        let total_steps = active_wt.steps.len().max(1);
+        let done_steps = active_wt.steps.iter().filter(|s| s.completed).count();
         let progress_ratio = (done_steps as f32 / total_steps as f32).clamp(0.0, 1.0);
         let bar_rect = Rect::from_xywh(x, y + 2.0, col_w, 4.0);
         scene.push_finite_quad(
@@ -213,7 +311,7 @@ impl WelcomeView {
         }
         y += 14.0;
 
-        for (idx, step) in self.walkthrough.steps.iter().enumerate() {
+        for (idx, step) in active_wt.steps.iter().enumerate() {
             if y >= max_y {
                 break;
             }
@@ -491,6 +589,17 @@ impl View for WelcomeView {
                 if mouse.button != MouseButton::Left || !bounds.contains(mouse.position) {
                     return EventResult::Ignored;
                 }
+                if let Some(wt_idx) = self
+                    .walkthrough_targets
+                    .read()
+                    .iter()
+                    .find(|(rect, _)| rect.contains(mouse.position))
+                    .map(|(_, idx)| *idx)
+                {
+                    self.active_walkthrough_index = wt_idx;
+                    self.active_step = 0;
+                    return EventResult::Consumed;
+                }
                 if let Some(step_idx) = self
                     .step_targets
                     .read()
@@ -509,12 +618,16 @@ impl View for WelcomeView {
                     .map(|(_, action)| action.clone());
                 match action {
                     Some(action) => {
-                        if matches!(&action, WelcomeAction::Command(_)) {
-                            if let Some(step) = self.walkthrough.steps.get_mut(self.active_step) {
-                                if step.description_md.contains(match &action {
-                                    WelcomeAction::Command(c) => c.as_str(),
-                                    _ => "",
-                                }) {
+                        if let WelcomeAction::Command(cmd) = &action {
+                            let active_wt = if self.active_walkthrough_index == 0 {
+                                &mut self.walkthrough
+                            } else {
+                                self.contributed_walkthroughs
+                                    .get_mut(self.active_walkthrough_index - 1)
+                                    .unwrap_or(&mut self.walkthrough)
+                            };
+                            if let Some(step) = active_wt.steps.get_mut(self.active_step) {
+                                if step.description_md.contains(cmd.as_str()) {
                                     step.completed = true;
                                 }
                             }

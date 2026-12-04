@@ -1,16 +1,234 @@
 //! Interactive Terminal Panel View backed by `rustcode-terminal`.
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
+use rustcode_ext_host::env::ExtHostEnvVarManager;
+use rustcode_ext_host::manifest::TerminalProfileContribution;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
     GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, View,
     WorkbenchThemeStyles,
 };
-use rustcode_terminal::{PtySpawnConfig, PtySpawner, TerminalGridSnapshot, TerminalManager};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use rustcode_terminal::{
+    PtyBackend, PtySpawnConfig, PtySpawner, TerminalGridSnapshot, TerminalManager, TerminalSignal,
+};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Compute the effective environment map by applying any active extension
+/// `EnvironmentVariableCollection` mutations for `workspace_scope`.
+pub fn apply_ext_env_vars(
+    env_mgr: Option<&ExtHostEnvVarManager>,
+    workspace_scope: Option<&str>,
+    base_env: &BTreeMap<String, String>,
+    inherit_host_env: bool,
+) -> BTreeMap<String, String> {
+    let Some(mgr) = env_mgr else {
+        return base_env.clone();
+    };
+    if mgr.revision() == 0 {
+        return base_env.clone();
+    }
+    if inherit_host_env {
+        let mut combined: HashMap<String, String> = std::env::vars().collect();
+        for (k, v) in base_env {
+            combined.insert(k.clone(), v.clone());
+        }
+        let before = combined.clone();
+        mgr.apply_to_env_for_scope(workspace_scope, &mut combined);
+        let mut out = base_env.clone();
+        for (k, v) in combined {
+            if before.get(&k) != Some(&v) {
+                out.insert(k, v);
+            }
+        }
+        out
+    } else {
+        let mut combined: HashMap<String, String> = base_env
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        mgr.apply_to_env_for_scope(workspace_scope, &mut combined);
+        combined.into_iter().collect()
+    }
+}
+
+/// Wraps any [`PtySpawner`] (local, remote, or headless) so every spawned shell receives
+/// live `ExtensionContext.environmentVariableCollection` mutations from [`ExtHostEnvVarManager`].
+pub struct EnvMutatingPtySpawner {
+    inner: Arc<dyn PtySpawner>,
+    env_mgr: Arc<RwLock<Option<Arc<ExtHostEnvVarManager>>>>,
+    workspace_scope: Arc<RwLock<Option<String>>>,
+    inherit_host_env: bool,
+}
+
+impl EnvMutatingPtySpawner {
+    pub fn new(
+        inner: Arc<dyn PtySpawner>,
+        env_mgr: Arc<RwLock<Option<Arc<ExtHostEnvVarManager>>>>,
+        workspace_scope: Arc<RwLock<Option<String>>>,
+        inherit_host_env: bool,
+    ) -> Self {
+        Self {
+            inner,
+            env_mgr,
+            workspace_scope,
+            inherit_host_env,
+        }
+    }
+}
+
+impl PtySpawner for EnvMutatingPtySpawner {
+    fn spawn_pty(
+        &self,
+        shell: Option<&str>,
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<Box<dyn PtyBackend>, String> {
+        let mgr = self.env_mgr.read().clone();
+        let scope = self.workspace_scope.read().clone();
+        let merged = apply_ext_env_vars(
+            mgr.as_deref(),
+            scope.as_deref(),
+            env,
+            self.inherit_host_env,
+        );
+        self.inner.spawn_pty(shell, cwd, &merged, rows, cols)
+    }
+
+    fn label(&self) -> Option<String> {
+        self.inner.label()
+    }
+}
+
+#[derive(Debug)]
+struct ExtPseudoterminalShared {
+    output_queue: VecDeque<u8>,
+    pending_input: Vec<String>,
+    pending_resize: Option<(u16, u16)>,
+    close_requested: bool,
+    alive: bool,
+    exit_code: Option<i32>,
+}
+
+/// Shared handle connecting an extension `Pseudoterminal` (`vscode.window.createTerminal({ pty })`)
+/// to a live `TerminalInstance` inside `TerminalPanelView`.
+#[derive(Debug, Clone)]
+pub struct ExtensionPseudoterminalHandle {
+    pub ext_terminal_id: String,
+    shared: Arc<Mutex<ExtPseudoterminalShared>>,
+}
+
+impl ExtensionPseudoterminalHandle {
+    pub fn new(ext_terminal_id: impl Into<String>) -> Self {
+        Self {
+            ext_terminal_id: ext_terminal_id.into(),
+            shared: Arc::new(Mutex::new(ExtPseudoterminalShared {
+                output_queue: VecDeque::new(),
+                pending_input: Vec::new(),
+                pending_resize: None,
+                close_requested: false,
+                alive: true,
+                exit_code: None,
+            })),
+        }
+    }
+
+    pub fn push_output(&self, data: &str) {
+        self.shared.lock().output_queue.extend(data.as_bytes());
+    }
+
+    pub fn close_with_exit_code(&self, code: Option<i32>) {
+        let mut guard = self.shared.lock();
+        guard.alive = false;
+        guard.exit_code = Some(code.unwrap_or(0));
+    }
+
+    pub fn drain_input(&self) -> Vec<String> {
+        std::mem::take(&mut self.shared.lock().pending_input)
+    }
+
+    pub fn take_pending_resize(&self) -> Option<(u16, u16)> {
+        self.shared.lock().pending_resize.take()
+    }
+
+    pub fn take_close_requested(&self) -> bool {
+        let mut guard = self.shared.lock();
+        let req = guard.close_requested;
+        guard.close_requested = false;
+        req
+    }
+
+    pub fn backend(&self) -> Box<dyn PtyBackend> {
+        Box::new(ExtensionPseudoterminalBackend {
+            shared: Arc::clone(&self.shared),
+        })
+    }
+}
+
+struct ExtensionPseudoterminalBackend {
+    shared: Arc<Mutex<ExtPseudoterminalShared>>,
+}
+
+impl PtyBackend for ExtensionPseudoterminalBackend {
+    fn write_input(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut guard = self.shared.lock();
+        if !guard.alive {
+            return Err("Extension pseudoterminal is closed".to_string());
+        }
+        guard
+            .pending_input
+            .push(String::from_utf8_lossy(data).into_owned());
+        Ok(())
+    }
+
+    fn read_output(&mut self) -> Vec<u8> {
+        self.shared.lock().output_queue.drain(..).collect()
+    }
+
+    fn resize(&mut self, rows: u16, cols: u16) -> Result<(), String> {
+        let mut guard = self.shared.lock();
+        if guard.alive {
+            guard.pending_resize = Some((rows.max(1), cols.max(1)));
+        }
+        Ok(())
+    }
+
+    fn send_signal(&mut self, sig: TerminalSignal) -> Result<(), String> {
+        let mut guard = self.shared.lock();
+        match sig {
+            TerminalSignal::Interrupt => {
+                if guard.alive {
+                    guard.pending_input.push("\x03".to_string());
+                }
+            }
+            TerminalSignal::Kill => {
+                guard.alive = false;
+                guard.close_requested = true;
+                if guard.exit_code.is_none() {
+                    guard.exit_code = Some(0);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_wait(&mut self) -> Option<i32> {
+        let guard = self.shared.lock();
+        if guard.alive {
+            None
+        } else {
+            guard.exit_code.or(Some(0))
+        }
+    }
+
+    fn is_alive(&self) -> bool {
+        self.shared.lock().alive
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalAction {
@@ -79,6 +297,10 @@ pub struct TerminalPanelView {
     /// Defaults to `false` so headless unit tests stay deterministic without spawning OS shells.
     pub pty_mode: bool,
     has_custom_spawner: bool,
+    ext_env_var_manager: Arc<RwLock<Option<Arc<ExtHostEnvVarManager>>>>,
+    workspace_scope: Arc<RwLock<Option<String>>>,
+    ext_pty_handles: HashMap<String, ExtensionPseudoterminalHandle>,
+    pub contributed_profiles: Vec<TerminalProfileContribution>,
     last_font: RwLock<FontMetrics>,
     last_ui_font: RwLock<FontMetrics>,
     last_body_height: RwLock<f32>,
@@ -113,11 +335,104 @@ impl TerminalPanelView {
             ime_enabled: false,
             pty_mode: false,
             has_custom_spawner: false,
+            ext_env_var_manager: Arc::new(RwLock::new(None)),
+            workspace_scope: Arc::new(RwLock::new(None)),
+            ext_pty_handles: HashMap::new(),
+            contributed_profiles: Vec::new(),
             last_font: RwLock::new(FontMetrics::default_monospace()),
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
             last_layout_bounds: RwLock::new(None),
         }
+    }
+
+    /// Wire the window's [`ExtHostEnvVarManager`] so every local, remote, and custom PTY spawn
+    /// inherits extension `EnvironmentVariableCollection` mutations.
+    pub fn set_env_var_manager(&mut self, mgr: Option<Arc<ExtHostEnvVarManager>>) {
+        *self.ext_env_var_manager.write() = mgr;
+    }
+
+    /// Update the active workspace folder URI scope used for scoped environment variable mutations.
+    pub fn set_workspace_scope(&mut self, scope: Option<String>) {
+        *self.workspace_scope.write() = scope;
+    }
+
+    /// Wrap a [`PtySpawner`] with [`EnvMutatingPtySpawner`] backed by this panel's live
+    /// `ExtHostEnvVarManager` and workspace scope.
+    pub fn wrap_spawner_with_ext_env(
+        &self,
+        spawner: Arc<dyn PtySpawner>,
+        inherit_host_env: bool,
+    ) -> Arc<dyn PtySpawner> {
+        Arc::new(EnvMutatingPtySpawner::new(
+            spawner,
+            Arc::clone(&self.ext_env_var_manager),
+            Arc::clone(&self.workspace_scope),
+            inherit_host_env,
+        ))
+    }
+
+    /// Install (or clear) the default PTY spawner (e.g. `LocalPtySpawner`), automatically wrapped
+    /// with [`EnvMutatingPtySpawner`] so extension environment variable mutations apply live.
+    pub fn set_default_pty_spawner(&mut self, spawner: Option<Arc<dyn PtySpawner>>) {
+        let wrapped = spawner.map(|s| {
+            let inherit_host = s.label().is_none();
+            self.wrap_spawner_with_ext_env(s, inherit_host)
+        });
+        self.manager.set_default_pty_spawner(wrapped);
+    }
+
+    pub fn resolve_ext_env_vars(&self, base_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+        let mgr = self.ext_env_var_manager.read().clone();
+        let scope = self.workspace_scope.read().clone();
+        let inherit_host = self.manager.pty_spawner_label().is_none();
+        apply_ext_env_vars(mgr.as_deref(), scope.as_deref(), base_env, inherit_host)
+    }
+
+    /// Create a terminal backed by an extension `Pseudoterminal` (`vscode.window.createTerminal({ pty })`).
+    pub fn create_extension_pty_terminal(
+        &mut self,
+        ext_terminal_id: &str,
+        title: &str,
+        rows: Option<u16>,
+        cols: Option<u16>,
+    ) -> (String, ExtensionPseudoterminalHandle) {
+        let (default_rows, default_cols) = self.current_grid_size(None);
+        let rows = rows.unwrap_or(default_rows).max(1);
+        let cols = cols.unwrap_or(default_cols).max(1);
+        let handle = ExtensionPseudoterminalHandle::new(ext_terminal_id);
+        let id = self
+            .manager
+            .create_terminal(Some(title), Some("pseudoterminal"), self.default_cwd.clone())
+            .id
+            .clone();
+        if let Some(term) = self.manager.terminal_mut(&id) {
+            let _ = term.resize(rows, cols);
+            term.attach_pty(handle.backend());
+        }
+        self.auto_scroll.insert(id.clone(), true);
+        self.ext_pty_handles.insert(id.clone(), handle.clone());
+        (id, handle)
+    }
+
+    pub fn extension_pty_handle(&self, local_id: &str) -> Option<ExtensionPseudoterminalHandle> {
+        self.ext_pty_handles.get(local_id).cloned()
+    }
+
+    pub fn remove_extension_pty_handle(&mut self, local_id: &str) -> Option<ExtensionPseudoterminalHandle> {
+        self.ext_pty_handles.remove(local_id)
+    }
+
+    pub fn is_extension_pty_terminal(&self, local_id: &str) -> bool {
+        self.ext_pty_handles.contains_key(local_id)
+    }
+
+    pub fn set_contributed_profiles(&mut self, profiles: Vec<TerminalProfileContribution>) {
+        self.contributed_profiles = profiles;
+    }
+
+    pub fn contributed_profiles(&self) -> &[TerminalProfileContribution] {
+        &self.contributed_profiles
     }
 
     pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
@@ -200,7 +515,11 @@ impl TerminalPanelView {
     /// returning `HeadlessPtyBackend` in tests). Installing a spawner activates PTY creation.
     pub fn set_pty_spawner(&mut self, spawner: Option<Arc<dyn PtySpawner>>) {
         self.has_custom_spawner = spawner.is_some();
-        self.manager.set_pty_spawner(spawner);
+        let wrapped = spawner.map(|s| {
+            let inherit_host = s.label().is_none();
+            self.wrap_spawner_with_ext_env(s, inherit_host)
+        });
+        self.manager.set_pty_spawner(wrapped);
         if self.has_custom_spawner {
             self.clear_untouched_headless_placeholder();
         }
@@ -270,12 +589,23 @@ impl TerminalPanelView {
                 self.should_spawn_pty() && Self::is_untouched_headless_placeholder(active);
             if needs_pty_upgrade {
                 let (rows, cols) = self.current_grid_size(Some(&id));
+                let needs_env_merge = !self.manager.has_pty_spawner();
+                let pre_merged_env = if needs_env_merge {
+                    self.manager
+                        .terminal(&id)
+                        .map(|t| self.resolve_ext_env_vars(&t.env_vars))
+                } else {
+                    None
+                };
                 if let Some(term) = self.manager.terminal_mut(&id) {
                     if let Some(dir) = resolved_cwd {
                         term.cwd = dir;
                     }
                     if let Some(shell) = &self.default_shell {
                         term.shell = shell.clone();
+                    }
+                    if let Some(merged_env) = pre_merged_env {
+                        term.env_vars = merged_env;
                     }
                 }
                 if let Err(err) = self.manager.spawn_pty_for_terminal(&id, rows, cols) {
@@ -346,13 +676,16 @@ impl TerminalPanelView {
                     .id
                     .clone();
                 let program = rustcode_terminal::resolve_shell_program(resolved_shell.unwrap_or(""));
+                let env_vars = self.resolve_ext_env_vars(&BTreeMap::new());
                 let mut config = PtySpawnConfig::new(program)
                     .with_args(shell_args.iter().cloned())
+                    .with_env(env_vars.clone())
                     .with_size(rows, cols);
                 if let Some(dir) = resolved_cwd {
                     config = config.with_cwd(dir);
                 }
                 if let Some(term) = self.manager.terminal_mut(&id) {
+                    term.env_vars = env_vars;
                     if let Err(err) = term.spawn_pty_command(config) {
                         term.write_output(&format!("[Failed to start PTY: {err}]"));
                     }
@@ -420,6 +753,12 @@ impl TerminalPanelView {
             .split_active_terminal(Some("sh"), resolved_shell, resolved_cwd)
             .id
             .clone();
+        if !self.manager.has_pty_spawner() {
+            let env_vars = self.resolve_ext_env_vars(&BTreeMap::new());
+            if let Some(term) = self.manager.terminal_mut(&id) {
+                term.env_vars = env_vars;
+            }
+        }
         self.auto_scroll.insert(id.clone(), true);
         self.is_focused = true;
         self.last_action = Some(TerminalAction::SplitTerminal { id: id.clone() });
@@ -473,12 +812,18 @@ impl TerminalPanelView {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
         let resolved_shell = shell.or(self.default_shell.as_deref());
         let (rows, cols) = self.current_grid_size(None);
+        let env_vars = if self.manager.has_pty_spawner() {
+            BTreeMap::new()
+        } else {
+            self.resolve_ext_env_vars(&BTreeMap::new())
+        };
         let id = self
             .manager
-            .create_pty_terminal(
+            .create_pty_terminal_with_env(
                 title.or(Some("sh")),
                 resolved_shell,
                 resolved_cwd,
+                env_vars,
                 rows,
                 cols,
             )?
@@ -500,6 +845,12 @@ impl TerminalPanelView {
             .split_active_terminal(Some("sh"), resolved_shell, resolved_cwd)
             .id
             .clone();
+        if !self.manager.has_pty_spawner() {
+            let env_vars = self.resolve_ext_env_vars(&BTreeMap::new());
+            if let Some(term) = self.manager.terminal_mut(&id) {
+                term.env_vars = env_vars;
+            }
+        }
         let font = self.last_font.read().clone();
         let (rows, cols) = if let Some(bounds) = *self.last_layout_bounds.read() {
             let layout = self.compute_layout(bounds, &font);

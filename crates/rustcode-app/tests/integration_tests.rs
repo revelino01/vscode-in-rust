@@ -866,10 +866,10 @@ async fn test_end_to_end_dap_debug_integration() {
     // Render scene and verify breakpoint red dot
     let mut scene = rustcode_platform::render::Scene::new();
     editor.render(bounds, &theme_styles, &font, &mut scene);
-    let has_red_dot = scene.quads().iter().any(|q| {
-        q.background
-            .is_some_and(|bg| (bg.r - 0.9).abs() < 0.05 && (bg.g - 0.15).abs() < 0.05)
-    });
+    let has_red_dot = scene
+        .quads()
+        .iter()
+        .any(|q| q.background == Some(theme_styles.interactive.debug_icon_breakpoint_fg));
     assert!(has_red_dot);
 
     // 2. DAP Client communication over stdio duplex stream
@@ -1751,7 +1751,10 @@ async fn test_end_to_end_extensions_marketplace_sidebar_ui() {
     );
     assert_eq!(installer.list_installed().len(), 1);
     assert!(window.commands.has_command("e2eExt.hello"));
-    assert_eq!(window.theme.current().name, "E2E Dark");
+    // Phase 2 M2.4: hot-installing a theme extension registers its theme in ThemeService
+    // WITHOUT silently overwriting the user's currently active color theme.
+    assert!(window.theme.get_theme("E2E Dark").is_some());
+    assert_ne!(window.theme.current().name, "E2E Dark");
 
     let scene_inst = window.render(&mut surface);
     assert!(scene_inst.contains_text("INSTALLED (1)"));
@@ -3199,6 +3202,7 @@ fn test_e2e_custom_editor_in_split_pane_with_phase6_features() {
         display_name: "Hex Viewer".to_string(),
         selector: vec![CustomEditorSelector {
             filename_pattern: "*.bin".to_string(),
+            ..Default::default()
         }],
         priority: Some("default".to_string()),
     });

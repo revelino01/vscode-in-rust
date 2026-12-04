@@ -2,8 +2,12 @@
 
 use parking_lot::Mutex;
 use regex::Regex;
+use rustcode_ext_host::env::ExtHostEnvVarManager;
+use rustcode_ext_host::manifest::TaskDefinitionContribution;
 use rustcode_ext_host::provider::DiagnosticCollectionManager;
-use rustcode_ext_host::tasks::{ProblemMatcherContribution, ProblemMatcherRegistry};
+use rustcode_ext_host::tasks::{
+    ExtTaskExecutionState, ProblemMatcherContribution, ProblemMatcherRegistry,
+};
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_protocols::dap::launch::strip_jsonc;
 use serde::{Deserialize, Serialize};
@@ -1100,6 +1104,9 @@ pub struct TaskRunner {
     pub configured_shell: Option<String>,
     pub problem_matchers: ProblemMatcherRegistry,
     pub diagnostics: Arc<DiagnosticCollectionManager>,
+    pub contributed_task_definitions: Vec<TaskDefinitionContribution>,
+    pub env_var_manager: Option<Arc<ExtHostEnvVarManager>>,
+    pub workspace_scope: Option<String>,
     executions: HashMap<String, RunningTaskExecution>,
     execution_order: Vec<String>,
     graph_runs: Vec<TaskGraphRun>,
@@ -1130,6 +1137,9 @@ impl TaskRunner {
             configured_shell: None,
             problem_matchers,
             diagnostics,
+            contributed_task_definitions: Vec::new(),
+            env_var_manager: None,
+            workspace_scope: None,
             executions: HashMap::new(),
             execution_order: Vec::new(),
             graph_runs: Vec::new(),
@@ -1143,6 +1153,140 @@ impl TaskRunner {
 
     pub fn set_diagnostics_manager(&mut self, diagnostics: Arc<DiagnosticCollectionManager>) {
         self.diagnostics = diagnostics;
+    }
+
+    pub fn set_env_var_manager(&mut self, mgr: Option<Arc<ExtHostEnvVarManager>>) {
+        self.env_var_manager = mgr;
+    }
+
+    pub fn set_workspace_scope(&mut self, scope: Option<String>) {
+        self.workspace_scope = scope;
+    }
+
+    pub fn register_contributed_task_definitions(&mut self, defs: &[TaskDefinitionContribution]) {
+        for def in defs {
+            if let Some(existing) = self
+                .contributed_task_definitions
+                .iter_mut()
+                .find(|d| d.task_type == def.task_type)
+            {
+                *existing = def.clone();
+            } else {
+                self.contributed_task_definitions.push(def.clone());
+            }
+        }
+    }
+
+    /// Spawn a real shell/process execution for an extension-provided `ExtTaskExecutionState`
+    /// (invoked via `vscode.tasks.executeTask`), returning the local `exec_id`.
+    pub fn start_ext_task(
+        &mut self,
+        ext_task: &ExtTaskExecutionState,
+        ctx: &TaskVariableContext,
+    ) -> Result<String, TaskError> {
+        let def_val = &ext_task.definition;
+        let exec_val = def_val.get("execution").unwrap_or(def_val);
+        let command = exec_val
+            .get("commandLine")
+            .or_else(|| exec_val.get("command"))
+            .or_else(|| exec_val.get("process"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let args: Vec<TaskArg> = exec_val
+            .get("args")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        a.as_str()
+                            .or_else(|| a.get("value").and_then(|v| v.as_str()))
+                            .map(|s| TaskArg::String(s.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwd = exec_val
+            .get("options")
+            .and_then(|o| o.get("cwd"))
+            .or_else(|| exec_val.get("cwd"))
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string);
+        let env: Option<HashMap<String, String>> = exec_val
+            .get("options")
+            .and_then(|o| o.get("env"))
+            .or_else(|| exec_val.get("env"))
+            .and_then(|v| v.as_object())
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            });
+        let is_process = exec_val.get("process").is_some()
+            || exec_val
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .is_some_and(|k| k.eq_ignore_ascii_case("process"))
+            || ext_task.task_type.eq_ignore_ascii_case("process");
+
+        let problem_matcher = def_val
+            .get("problemMatchers")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(|s| ProblemMatcherEntry::Name(s.to_string())))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|v| !v.is_empty())
+            .map(ProblemMatcherField::Multiple);
+
+        let is_background = def_val
+            .get("isBackground")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let Some(cmd_str) = command.filter(|s| !s.trim().is_empty()) else {
+            return Err(TaskError::InvalidConfiguration(format!(
+                "extension task '{}' has no shell/process command",
+                ext_task.name
+            )));
+        };
+
+        let def = TaskDefinition {
+            label: ext_task.name.clone(),
+            task_type: Some(if is_process {
+                TaskType::Process
+            } else {
+                TaskType::Shell
+            }),
+            command: Some(cmd_str),
+            args,
+            group: None,
+            presentation: None,
+            problem_matcher,
+            is_background: Some(is_background),
+            depends_on: None,
+            depends_order: None,
+            options: Some(TaskOptions {
+                cwd,
+                env,
+                shell: None,
+            }),
+            run_options: None,
+            detail: def_val
+                .get("detail")
+                .and_then(|v| v.as_str())
+                .map(ToString::to_string),
+            windows: None,
+            osx: None,
+            linux: None,
+            extra: serde_json::Map::new(),
+        };
+        let temp_cfg = TasksConfigFile {
+            version: Some("2.0.0".to_string()),
+            tasks: vec![def],
+            ..TasksConfigFile::default()
+        };
+        self.spawn_single_task(&temp_cfg, &ext_task.name, ctx)
     }
 
     pub fn load_workspace(&mut self, workspace_root: &Path) -> Result<bool, TaskError> {
@@ -1722,6 +1866,18 @@ impl TaskRunner {
         if let Some(ref dir) = cwd {
             if dir.exists() {
                 command.current_dir(dir);
+            }
+        }
+        if let Some(ref mgr) = self.env_var_manager {
+            if mgr.revision() > 0 {
+                let mut combined: HashMap<String, String> = std::env::vars().collect();
+                let before = combined.clone();
+                mgr.apply_to_env_for_scope(self.workspace_scope.as_deref(), &mut combined);
+                for (k, v) in combined {
+                    if before.get(&k) != Some(&v) {
+                        command.env(k, v);
+                    }
+                }
             }
         }
         if let Some(env_map) = resolved.options.as_ref().and_then(|o| o.env.as_ref()) {

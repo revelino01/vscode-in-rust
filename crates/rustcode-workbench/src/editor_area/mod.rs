@@ -4193,6 +4193,7 @@ mod tests {
             display_name: "Cat Scratch".to_string(),
             selector: vec![CustomEditorSelector {
                 filename_pattern: "*.cscratch".to_string(),
+                ..Default::default()
             }],
             priority: Some("default".to_string()),
         }]);

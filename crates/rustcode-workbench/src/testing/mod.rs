@@ -2,8 +2,8 @@
 
 use parking_lot::RwLock;
 use rustcode_ext_host::testing::{
-    ExtHostTestManager, ExtTestControllerState, ExtTestEvent, ExtTestItemState,
-    ExtTestResultRecord,
+    ExtHostTestManager, ExtTestControllerState, ExtTestEvent, ExtTestFileCoverage,
+    ExtTestItemState, ExtTestResultRecord,
 };
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
@@ -36,6 +36,9 @@ pub struct TestingTreeRow {
     pub state: Option<String>,
     pub duration_ms: Option<u64>,
     pub failure_message: Option<String>,
+    pub description: Option<String>,
+    pub busy: bool,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -43,6 +46,7 @@ struct TestingSidebarState {
     controllers: Vec<ExtTestControllerState>,
     known_run_ids: Vec<String>,
     results_by_controller: HashMap<String, HashMap<String, ExtTestResultRecord>>,
+    coverage_by_uri: HashMap<String, ExtTestFileCoverage>,
     selected_item_id: Option<String>,
     collapsed_ids: HashSet<String>,
     scroll_top: f32,
@@ -133,6 +137,30 @@ impl TestingSidebarView {
         self.state.read().selected_item_id.clone()
     }
 
+    pub fn file_coverage(&self) -> Vec<ExtTestFileCoverage> {
+        let mut out: Vec<ExtTestFileCoverage> = self
+            .state
+            .read()
+            .coverage_by_uri
+            .values()
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.uri.cmp(&b.uri));
+        out
+    }
+
+    /// Returns `(covered_statements, total_statements)` aggregated across synced file coverage.
+    pub fn coverage_summary(&self) -> (u32, u32) {
+        self.state.read().coverage_by_uri.values().fold((0, 0), |(c, t), f| {
+            let (sc, st) = f
+                .statement_coverage
+                .as_ref()
+                .map(|cov| (cov.covered, cov.total))
+                .unwrap_or((0, 0));
+            (c.saturating_add(sc), t.saturating_add(st))
+        })
+    }
+
     /// Synchronize active controllers and test run results from `ExtHostTestManager`.
     /// Returns the total count of currently failed/errored tests across non-disposed controllers.
     pub fn sync_from_manager(&self, mgr: &ExtHostTestManager) -> usize {
@@ -152,13 +180,19 @@ impl TestingSidebarView {
                 ExtTestEvent::RunCreated { run_id, .. }
                 | ExtTestEvent::TestStateUpdated { run_id, .. }
                 | ExtTestEvent::RunOutputAppended { run_id, .. }
+                | ExtTestEvent::CoverageAdded { run_id, .. }
                 | ExtTestEvent::RunEnded { run_id } => {
                     if !guard.known_run_ids.contains(&run_id) {
                         guard.known_run_ids.push(run_id);
                     }
                 }
+                ExtTestEvent::ItemPatched { .. } => {
+                    // Item metadata updates (label/description/busy/error/range) are picked up
+                    // from the freshly listed controllers snapshot below.
+                }
                 ExtTestEvent::ResultsInvalidated { controller_id } => {
                     guard.results_by_controller.remove(&controller_id);
+                    guard.coverage_by_uri.clear();
                     guard.known_run_ids.retain(|rid| {
                         mgr.get_run(rid)
                             .is_some_and(|r| r.controller_id != controller_id)
@@ -184,6 +218,7 @@ impl TestingSidebarView {
         let mut results_by_ctrl: HashMap<String, HashMap<String, ExtTestResultRecord>> =
             HashMap::new();
 
+        let mut coverage_by_uri: HashMap<String, ExtTestFileCoverage> = HashMap::new();
         let run_ids = guard.known_run_ids.clone();
         for run_id in run_ids {
             if let Some(run) = mgr.get_run(&run_id) {
@@ -193,6 +228,9 @@ impl TestingSidebarView {
                 let entry = results_by_ctrl.entry(run.controller_id.clone()).or_default();
                 for (test_id, record) in run.results {
                     entry.insert(test_id, record);
+                }
+                for cov in run.coverage {
+                    coverage_by_uri.insert(cov.uri.clone(), cov);
                 }
             }
         }
@@ -221,6 +259,7 @@ impl TestingSidebarView {
 
         guard.controllers = controllers;
         guard.results_by_controller = results_by_ctrl;
+        guard.coverage_by_uri = coverage_by_uri;
         guard.failed_count = failed_count;
         guard.synced_revision = rev;
         failed_count
@@ -248,6 +287,9 @@ impl TestingSidebarView {
                 state: None,
                 duration_ms: None,
                 failure_message: None,
+                description: None,
+                busy: false,
+                error: None,
             });
             if ctrl_collapsed {
                 continue;
@@ -269,6 +311,7 @@ impl TestingSidebarView {
                 });
                 let item_key = format!("item:{}:{}", ctrl.id, item.id);
                 let collapsed = guard.collapsed_ids.contains(&item_key);
+                let item_error = item.error.as_ref().and_then(extract_test_message);
                 rows.push(TestingTreeRow {
                     controller_id: ctrl.id.clone(),
                     item_id: item.id.clone(),
@@ -278,9 +321,16 @@ impl TestingSidebarView {
                     has_children: !item.children.is_empty(),
                     is_expanded: !collapsed,
                     uri: item.uri.clone(),
-                    state,
+                    state: if item.busy && state.is_none() {
+                        Some("running".to_string())
+                    } else {
+                        state
+                    },
                     duration_ms,
-                    failure_message,
+                    failure_message: failure_message.or_else(|| item_error.clone()),
+                    description: item.description.clone(),
+                    busy: item.busy,
+                    error: item_error,
                 });
                 if !collapsed {
                     for child in item.children.iter().rev() {
@@ -610,9 +660,13 @@ impl View for TestingSidebarView {
                 } else {
                     theme.sidebar_fg
                 };
+                let display_label = match &row.description {
+                    Some(desc) if !desc.trim().is_empty() => format!("{}  {}", row.label, desc),
+                    _ => row.label.clone(),
+                };
                 let _ = push_label_glyph_runs(
                     scene,
-                    &row.label,
+                    &display_label,
                     Point::new(cur_x, text_y),
                     lr,
                     font,

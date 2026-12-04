@@ -19,6 +19,7 @@ static PANIC_HOOK_ONCE: Once = Once::new();
 static ACTIVE_CRASH_TARGET: OnceLock<Mutex<Option<CrashHookTarget>>> = OnceLock::new();
 
 thread_local! {
+    #[allow(clippy::missing_const_for_thread_local)]
     static THREAD_CRASH_TARGET: RefCell<Option<CrashHookTarget>> = const { RefCell::new(None) };
 }
 

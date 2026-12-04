@@ -483,6 +483,9 @@ impl WorkbenchWindow {
                     .get_mut(crate::welcome::WELCOME_URI)
                 {
                     welcome.set_theme(resolved_theme);
+                    if !self.contributed_walkthroughs.is_empty() {
+                        welcome.set_contributed_walkthroughs(self.contributed_walkthroughs.clone());
+                    }
                 }
                 self.view.focused_region = FocusedRegion::Editor;
             }

@@ -59,6 +59,92 @@ pub struct SettingsItem {
 }
 
 impl SettingsItem {
+    /// Build a [`SettingsItem`] from an extension-contributed `contributes.configuration` JSON property object.
+    pub fn from_contributed_property(category: &str, key: &str, prop: &Value) -> Self {
+        let value_type = if let Some(variants) = prop.get("enum").and_then(|v| v.as_array()) {
+            let options: Vec<String> = variants
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect();
+            if options.is_empty() {
+                SettingsValueType::String
+            } else {
+                SettingsValueType::Enum(options)
+            }
+        } else {
+            let type_str = prop.get("type").and_then(|v| match v {
+                Value::String(s) => Some(s.as_str()),
+                Value::Array(arr) => arr.iter().find_map(Value::as_str),
+                _ => None,
+            });
+            match type_str {
+                Some("boolean") => SettingsValueType::Bool,
+                Some("number") | Some("integer") => SettingsValueType::Number,
+                Some("object") | Some("array") => SettingsValueType::Object,
+                _ => match prop.get("default") {
+                    Some(Value::Bool(_)) => SettingsValueType::Bool,
+                    Some(Value::Number(_)) => SettingsValueType::Number,
+                    Some(Value::Object(_)) | Some(Value::Array(_)) => SettingsValueType::Object,
+                    _ => SettingsValueType::String,
+                },
+            }
+        };
+        let default = prop.get("default").cloned().unwrap_or_else(|| match &value_type {
+            SettingsValueType::Bool => Value::Bool(false),
+            SettingsValueType::Number => Value::from(0),
+            SettingsValueType::Enum(opts) => {
+                Value::String(opts.first().cloned().unwrap_or_default())
+            }
+            SettingsValueType::Object => serde_json::json!({}),
+            SettingsValueType::String => Value::String(String::new()),
+        });
+        let title = key
+            .rsplit('.')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(key)
+            .to_string();
+        let description = prop
+            .get("description")
+            .or_else(|| prop.get("markdownDescription"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let category_name = if category.trim().is_empty() {
+            "Extensions"
+        } else {
+            category.trim()
+        };
+        Self::new(key, category_name, &title, &description, value_type, default)
+    }
+
+    /// Extract all [`SettingsItem`] entries from a VS Code `contributes.configuration` JSON value
+    /// (supporting both a single schema object and an array of schema objects).
+    pub fn from_configuration_schema(fallback_category: &str, schema: &Value) -> Vec<Self> {
+        let mut out = Vec::new();
+        let schemas: Vec<&Value> = match schema {
+            Value::Array(arr) => arr.iter().collect(),
+            obj @ Value::Object(_) => vec![obj],
+            _ => Vec::new(),
+        };
+        for s in schemas {
+            let title = s
+                .get("title")
+                .and_then(|v| v.as_str())
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or(fallback_category);
+            if let Some(props) = s.get("properties").and_then(|v| v.as_object()) {
+                for (key, prop_val) in props {
+                    out.push(Self::from_contributed_property(title, key, prop_val));
+                }
+            }
+        }
+        out
+    }
+
     fn new(
         key: &str,
         category: &str,
@@ -643,6 +729,36 @@ impl SettingsUiState {
         self.is_open = true;
     }
 
+    /// Register (or update) extension-contributed `contributes.configuration` settings items
+    /// so they appear live in the visual Settings UI under `"Extensions"` and their own category.
+    pub fn register_extension_settings(&mut self, items: Vec<SettingsItem>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut ext_children: Vec<SettingsCategory> = Vec::new();
+        for item in items {
+            let cat_id = format!("ext:{}", item.category.to_ascii_lowercase());
+            if !ext_children.iter().any(|c| c.id == cat_id) {
+                ext_children.push(SettingsCategory::leaf(&cat_id, &item.category));
+            }
+            if let Some(existing) = self.all_items.iter_mut().find(|i| i.key == item.key) {
+                let current = existing.current_value.clone();
+                *existing = item;
+                existing.current_value = current;
+            } else {
+                self.all_items.push(item);
+            }
+        }
+        if let Some(ext_cat) = self.categories.iter_mut().find(|c| c.id == "extensions") {
+            for child in ext_children {
+                if !ext_cat.children.iter().any(|c| c.id == child.id) {
+                    ext_cat.children.push(child);
+                }
+            }
+        }
+        self.apply_filters();
+    }
+
     pub fn close(&mut self) {
         self.is_open = false;
     }
@@ -664,6 +780,25 @@ impl SettingsUiState {
                 )
             }
             "workbench.layout" => item.key == "workbench.sideBar.location",
+            other if other.starts_with("ext:") => {
+                let target = &other[4..];
+                item.category.eq_ignore_ascii_case(target)
+            }
+            "extensions" => {
+                item.category.eq_ignore_ascii_case("extensions")
+                    || item.key.to_lowercase().starts_with("extensions.")
+                    || !matches!(
+                        item.category.as_str(),
+                        "Editor"
+                            | "Workbench"
+                            | "Files"
+                            | "Terminal"
+                            | "Git"
+                            | "Window"
+                            | "Search"
+                            | "Breadcrumbs"
+                    )
+            }
             other => {
                 let cat_lower = other.to_lowercase();
                 item.category.eq_ignore_ascii_case(&cat_lower)

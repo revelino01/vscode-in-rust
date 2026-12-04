@@ -185,7 +185,6 @@ impl RemoteSession {
         window
             .view
             .terminal_panel
-            .manager
             .set_pty_spawner(Some(Arc::new(RemotePtySpawner::new(
                 self.connection.authority.clone(),
                 Arc::clone(&self.connection.client),
@@ -242,7 +241,7 @@ impl RemoteSession {
 
     /// Disconnect: restore local terminals, unmount, and close the tunnel.
     pub fn close(self, window: &mut WorkbenchWindow) {
-        window.view.terminal_panel.manager.set_pty_spawner(None);
+        window.view.terminal_panel.set_pty_spawner(None);
         if let Some(bridge) = &window.language_bridge {
             bridge.lsp_manager.set_launcher(None);
         }

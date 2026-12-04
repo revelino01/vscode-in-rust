@@ -1500,6 +1500,7 @@ mod tests {
                     command: "prettier.forceFormatDocument".to_string(),
                     title: "Format Document (Forced)".to_string(),
                     category: Some("Prettier".to_string()),
+                    ..Default::default()
                 }]),
                 languages: Some(vec![LanguageContribution {
                     id: "javascript".to_string(),

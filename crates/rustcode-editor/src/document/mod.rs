@@ -1044,6 +1044,8 @@ pub struct TextDocument {
     pub language_id: String,
     pub encoding: TextEncoding,
     pub eol: EndOfLine,
+    /// `eol` recorded at the last save/open/revert so EOL-only changes keep `is_dirty` accurate.
+    pub saved_eol: EndOfLine,
     /// `true` when opened through the read-only binary/hex viewer fallback.
     pub is_binary: bool,
     /// `true` when mutations are disallowed (e.g. binary hex viewer fallback).
@@ -1066,6 +1068,7 @@ impl TextDocument {
             })
             .unwrap_or_else(|| "plaintext".to_string());
 
+        let detected_eol = EndOfLine::detect(content);
         Self {
             buffer: Arc::new(RwLock::new(PieceTable::from_str(content))),
             path,
@@ -1078,7 +1081,8 @@ impl TextDocument {
             next_alt_version_id: 1,
             language_id: lang,
             encoding: TextEncoding::Utf8,
-            eol: EndOfLine::detect(content),
+            eol: detected_eol,
+            saved_eol: detected_eol,
             is_binary: false,
             is_read_only: false,
             raw_binary: None,
@@ -1103,6 +1107,7 @@ impl TextDocument {
             language_id: "plaintext".to_string(),
             encoding: TextEncoding::Utf8,
             eol: EndOfLine::Lf,
+            saved_eol: EndOfLine::Lf,
             is_binary: true,
             is_read_only: true,
             raw_binary: Some(Arc::new(bytes)),
@@ -1125,6 +1130,9 @@ impl TextDocument {
 
     /// Update the document's line-ending mode AND convert all line endings in the underlying buffer.
     pub fn set_eol(&mut self, eol: EndOfLine) {
+        if self.is_read_only || self.is_binary {
+            return;
+        }
         let converted = self.buffer.write().replace_all_eol(eol == EndOfLine::Crlf);
         let mode_changed = self.eol != eol;
         self.eol = eol;
@@ -1251,7 +1259,8 @@ impl TextDocument {
             self.next_alt_version_id = state_id.wrapping_add(1).max(1);
         }
         let was_dirty = self.is_dirty;
-        self.is_dirty = self.alternative_version_id != self.saved_alternative_version_id;
+        self.is_dirty =
+            self.alternative_version_id != self.saved_alternative_version_id || self.eol != self.saved_eol;
 
         if was_dirty != self.is_dirty {
             self.on_did_change_dirty.fire(self.is_dirty);
@@ -1263,6 +1272,7 @@ impl TextDocument {
         self.metadata = Some(metadata.clone());
         self.saved_version_id = self.version_id;
         self.saved_alternative_version_id = self.alternative_version_id;
+        self.saved_eol = self.eol;
         if self.is_dirty {
             self.is_dirty = false;
             self.on_did_change_dirty.fire(false);
@@ -1293,6 +1303,9 @@ impl TextDocument {
         fs: &FileSystemService,
         encoding: TextEncoding,
     ) -> Result<FileMetadata, FileSystemError> {
+        if self.is_read_only || self.is_binary {
+            return Err(read_only_save_error());
+        }
         let path = self
             .path
             .as_ref()
@@ -1315,6 +1328,9 @@ impl TextDocument {
         &mut self,
         fs: &FileSystemService,
     ) -> Result<FileMetadata, FileSystemError> {
+        if self.is_read_only || self.is_binary {
+            return Err(read_only_save_error());
+        }
         let path = self
             .path
             .as_ref()
@@ -1348,6 +1364,7 @@ impl TextDocument {
         *self.buffer.write() = PieceTable::from_str(&content);
         self.encoding = encoding;
         self.eol = EndOfLine::detect(&content);
+        self.saved_eol = self.eol;
         self.metadata = Some(meta);
         self.saved_version_id = self.version_id;
         self.saved_alternative_version_id = self.alternative_version_id;
@@ -1357,6 +1374,13 @@ impl TextDocument {
         }
         Ok(())
     }
+}
+
+pub(crate) fn read_only_save_error() -> FileSystemError {
+    FileSystemError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        "Cannot save read-only or binary hex viewer document",
+    ))
 }
 
 pub(crate) fn write_atomic_bytes_sync(
@@ -1731,6 +1755,33 @@ mod tests {
         assert!(dump.contains("00000000  "));
         assert!(dump.contains("7f 45 4c 46"));
         assert!(dump.contains("HelloBin"));
+
+        // Saving a binary / read-only document MUST fail with PermissionDenied and preserve disk bytes
+        let mut bin_doc = bin_doc;
+        let err_sync = bin_doc.save_sync(&fs).unwrap_err();
+        assert!(matches!(
+            err_sync,
+            FileSystemError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        let err_enc = bin_doc
+            .save_with_encoding_sync(&fs, TextEncoding::Utf8)
+            .unwrap_err();
+        assert!(matches!(
+            err_enc,
+            FileSystemError::Io(ref e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(bin_doc.save_async(&fs));
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(Err(FileSystemError::Io(ref e))) => {
+                    assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+                }
+                other => panic!("expected PermissionDenied from save_async, got {:?}", other),
+            }
+        }
+        assert_eq!(std::fs::read(&p_bin).unwrap(), raw);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

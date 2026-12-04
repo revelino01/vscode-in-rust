@@ -669,11 +669,40 @@ impl PieceTable {
         found_split
     }
 
+    fn align_utf8_start(&self, offset: usize) -> usize {
+        let mut pos = std::cmp::min(offset, self.len());
+        while pos > 0 && self.get_byte(pos).is_some_and(|b| (b & 0xC0) == 0x80) {
+            pos -= 1;
+        }
+        pos
+    }
+
+    fn align_utf8_end(&self, offset: usize) -> usize {
+        let total = self.len();
+        let mut pos = std::cmp::min(offset, total);
+        while pos < total && self.get_byte(pos).is_some_and(|b| (b & 0xC0) == 0x80) {
+            pos += 1;
+        }
+        pos
+    }
+
     /// Insert text at a specific byte offset in O(log n) amortized time with CRLF split protection.
     /// Returns the actual byte offset at which `text` was inserted (aligned to UTF-8 and `\r\n`).
     pub fn insert_aligned(&mut self, offset: usize, text: &str) -> usize {
         let total_len = self.len();
         let target_offset = self.align_crlf_start(std::cmp::min(offset, total_len));
+        self.insert_at_resolved(target_offset, text)
+    }
+
+    /// Insert text at an exact UTF-8 char-boundary byte offset without shifting out of `\r\n` pairs.
+    /// Still stitches any newly-formed `\r` + `\n` piece boundaries so CRLF remains atomic.
+    /// Used by `UndoRedoStack` so reverting/replaying recorded edits is an exact inverse.
+    pub fn insert_exact(&mut self, offset: usize, text: &str) -> usize {
+        let target_offset = self.align_utf8_start(offset);
+        self.insert_at_resolved(target_offset, text)
+    }
+
+    fn insert_at_resolved(&mut self, target_offset: usize, text: &str) -> usize {
         if text.is_empty() {
             return target_offset;
         }
@@ -746,6 +775,25 @@ impl PieceTable {
 
         let start = self.align_crlf_start(offset);
         let del_end = self.align_crlf_end(std::cmp::min(offset.saturating_add(length), total));
+        self.delete_span_resolved(start, del_end)
+    }
+
+    /// Delete exact `[offset, offset + length)` bytes (clamped to UTF-8 char boundaries) without
+    /// expanding the deletion across adjacent `\r\n` boundaries. Still stitches any `\r` + `\n`
+    /// left adjacent across the cut. Used by `UndoRedoStack` so undo/redo of single-byte `\r` or
+    /// `\n` edits never swallows the neighboring line-ending byte.
+    pub fn delete_exact(&mut self, offset: usize, length: usize) -> (usize, String) {
+        let total = self.len();
+        if length == 0 || offset >= total {
+            return (offset.min(total), String::new());
+        }
+
+        let start = self.align_utf8_start(offset);
+        let del_end = self.align_utf8_end(std::cmp::min(offset.saturating_add(length), total));
+        self.delete_span_resolved(start, del_end)
+    }
+
+    fn delete_span_resolved(&mut self, start: usize, del_end: usize) -> (usize, String) {
         if start >= del_end {
             return (start, String::new());
         }

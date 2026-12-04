@@ -427,11 +427,11 @@ impl UndoRedoStack {
 
     pub(crate) fn revert_edit(table: &mut PieceTable, edit: &TextEdit) -> usize {
         if !edit.inserted_text.is_empty() {
-            table.delete(edit.offset, edit.inserted_text.len());
+            let _ = table.delete_exact(edit.offset, edit.inserted_text.len());
         }
         if !edit.deleted_text.is_empty() {
-            table.insert(edit.offset, &edit.deleted_text);
-            edit.offset + edit.deleted_text.len()
+            let at = table.insert_exact(edit.offset, &edit.deleted_text);
+            at + edit.deleted_text.len()
         } else {
             edit.offset
         }
@@ -439,11 +439,11 @@ impl UndoRedoStack {
 
     pub(crate) fn apply_edit(table: &mut PieceTable, edit: &TextEdit) -> usize {
         if !edit.deleted_text.is_empty() {
-            table.delete(edit.offset, edit.deleted_text.len());
+            let _ = table.delete_exact(edit.offset, edit.deleted_text.len());
         }
         if !edit.inserted_text.is_empty() {
-            table.insert(edit.offset, &edit.inserted_text);
-            edit.offset + edit.inserted_text.len()
+            let at = table.insert_exact(edit.offset, &edit.inserted_text);
+            at + edit.inserted_text.len()
         } else {
             edit.offset
         }
@@ -965,5 +965,51 @@ mod tests {
         assert_eq!(partial.affected_docs, vec!["a.rs".to_string()]);
         assert_eq!(partial.skipped_docs, vec!["b.rs".to_string()]);
         assert_eq!(doc_a.read().text(), "fn old() {}");
+    }
+
+    #[test]
+    fn test_undo_redo_exact_crlf_adjacent_edits_never_corrupt() {
+        // 1. Insert '\r' immediately before '\n' -> undo restores exact "a\n" (not "a")
+        let mut t1 = PieceTable::from_str("a\n");
+        let mut s1 = UndoRedoStack::new();
+        let off = t1.insert_aligned(1, "\r");
+        assert_eq!(off, 1);
+        assert_eq!(t1.to_string(), "a\r\n");
+        assert!(!t1.has_split_crlf());
+        s1.push_edit(TextEdit::insert(off, "\r"));
+        assert!(s1.undo(&mut t1).is_some());
+        assert_eq!(t1.to_string(), "a\n");
+        assert!(s1.redo(&mut t1).is_some());
+        assert_eq!(t1.to_string(), "a\r\n");
+        assert!(!t1.has_split_crlf());
+
+        // 2. Insert '\n' immediately after '\r' -> undo restores exact "a\r" (not "a")
+        let mut t2 = PieceTable::from_str("a\r");
+        let mut s2 = UndoRedoStack::new();
+        let off2 = t2.insert_aligned(2, "\n");
+        assert_eq!(off2, 2);
+        assert_eq!(t2.to_string(), "a\r\n");
+        assert!(!t2.has_split_crlf());
+        s2.push_edit(TextEdit::insert(off2, "\n"));
+        assert!(s2.undo(&mut t2).is_some());
+        assert_eq!(t2.to_string(), "a\r");
+        assert!(s2.redo(&mut t2).is_some());
+        assert_eq!(t2.to_string(), "a\r\n");
+        assert!(!t2.has_split_crlf());
+
+        // 3. Delete text between '\r' and '\n' (triggering CRLF stitch) -> undo restores exact original
+        let mut t3 = PieceTable::from_str("x\rMIDDLE\ny");
+        let mut s3 = UndoRedoStack::new();
+        let (del_off, deleted) = t3.delete_aligned(2, 6);
+        assert_eq!(del_off, 2);
+        assert_eq!(deleted, "MIDDLE");
+        assert_eq!(t3.to_string(), "x\r\ny");
+        assert!(!t3.has_split_crlf());
+        s3.push_edit(TextEdit::delete(del_off, &deleted));
+        assert!(s3.undo(&mut t3).is_some());
+        assert_eq!(t3.to_string(), "x\rMIDDLE\ny");
+        assert!(s3.redo(&mut t3).is_some());
+        assert_eq!(t3.to_string(), "x\r\ny");
+        assert!(!t3.has_split_crlf());
     }
 }

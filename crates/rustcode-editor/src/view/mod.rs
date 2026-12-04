@@ -582,6 +582,8 @@ struct CursorUndoSnapshot {
     pre_sels: Vec<Selection>,
     post_sels: Vec<Selection>,
     fold_shifts: Vec<(usize, isize)>,
+    pre_eol: Option<EndOfLine>,
+    post_eol: Option<EndOfLine>,
 }
 
 pub struct EditorView {
@@ -1193,6 +1195,8 @@ impl EditorView {
                 pre_sels,
                 post_sels,
                 fold_shifts,
+                pre_eol: None,
+                post_eol: None,
             }));
         } else if new_past_len > 0 && new_past_len == prev_past_len {
             // Coalesced into the top undo element: keep original `pre_sels` and advance `post_sels`.
@@ -2014,41 +2018,82 @@ impl EditorView {
     }
 
     /// Update the editor's end-of-line sequence, converting all line endings in the underlying
-    /// buffer and updating/dirtying the attached `TextDocument` when present.
+    /// buffer through `UndoRedoStack` (so undo/redo and `is_dirty` remain completely consistent).
     /// Returns `true` when the EOL mode or buffer line endings changed.
     pub fn set_end_of_line(&mut self, eol: EndOfLine) -> bool {
         if self.is_read_only {
             return false;
         }
-        let changed = if let Some(doc_arc) = &self.document {
-            let mut doc = doc_arc.write();
-            let before_eol = doc.eol;
-            let (crlf_count, lf_count) = doc.buffer.read().detect_eol_counts();
-            let needs_convert = match eol {
-                EndOfLine::Crlf => lf_count > 0,
-                EndOfLine::Lf => crlf_count > 0,
-            };
-            if before_eol == eol && !needs_convert {
-                false
-            } else {
-                doc.set_eol(eol);
+        let before_eol = self.end_of_line();
+        let edits: Vec<(usize, usize, String)> = {
+            let buf = self.buffer.read();
+            let mut out = Vec::new();
+            let mut prev_cr_off: Option<usize> = None;
+            buf.visit_piece_bytes_in_range(0, buf.len(), |doc_off, bytes| {
+                for (i, &b) in bytes.iter().enumerate() {
+                    let abs = doc_off + i;
+                    if b == b'\n' {
+                        match (eol, prev_cr_off) {
+                            (EndOfLine::Crlf, None) => {
+                                out.push((abs, abs + 1, "\r\n".to_string()));
+                            }
+                            (EndOfLine::Lf, Some(cr_off)) if cr_off + 1 == abs => {
+                                out.push((cr_off, abs + 1, "\n".to_string()));
+                            }
+                            _ => {}
+                        }
+                        prev_cr_off = None;
+                    } else if b == b'\r' {
+                        prev_cr_off = Some(abs);
+                    } else {
+                        prev_cr_off = None;
+                    }
+                }
                 true
+            });
+            out
+        };
+
+        let mode_changed = before_eol != eol;
+        if !mode_changed && edits.is_empty() {
+            return false;
+        }
+
+        let pre_sels = self.cursor_state.selections.clone();
+        self.eol = eol;
+        if let Some(doc_arc) = &self.document {
+            doc_arc.write().eol = eol;
+        }
+
+        if !edits.is_empty() {
+            self.undo_stack.push_undo_stop();
+            let applied = self.apply_offset_edits(edits);
+            if applied {
+                // Restore all cursors (clamped to the converted buffer) and attach EOL metadata to the undo snapshot.
+                let restored: Vec<Selection> = {
+                    let buf = self.buffer.read();
+                    pre_sels
+                        .iter()
+                        .map(|sel| clamp_selection_to_buffer(&buf, sel))
+                        .collect()
+                };
+                if !restored.is_empty() {
+                    self.cursor_state.selections = restored.clone();
+                    self.cursor_state.normalize_and_merge();
+                }
+                if let Some(Some(snap)) = self.cursor_undo_snapshots.last_mut() {
+                    snap.pre_sels = pre_sels;
+                    snap.post_sels = self.cursor_state.selections.clone();
+                    snap.pre_eol = Some(before_eol);
+                    snap.post_eol = Some(eol);
+                }
             }
         } else {
-            let converted = self.buffer.write().replace_all_eol(eol == EndOfLine::Crlf);
-            let mode_changed = self.eol != eol;
-            converted || mode_changed
-        };
-        self.eol = eol;
-        if changed {
+            // Buffer has no line endings to convert, but EOL mode changed: update dirty state accurately.
             self.undo_stack.push_undo_stop();
-            #[cfg(feature = "desktop")]
-            {
-                *self.ts_text_cache.lock() = None;
-            }
-            self.sync_highlighter_on_edit(None);
+            self.sync_document_dirty_state();
         }
-        changed
+        true
     }
 
     /// Replace primary + secondary cursor selections, clamping each endpoint to buffer bounds.
@@ -2498,6 +2543,15 @@ impl EditorView {
     }
 
     pub fn save_sync(&mut self, fs: &FileSystemService) -> Result<FileMetadata, FileSystemError> {
+        if self.is_read_only
+            || self.is_binary_viewer()
+            || self.document.as_ref().is_some_and(|d| {
+                let r = d.read();
+                r.is_read_only || r.is_binary
+            })
+        {
+            return Err(crate::document::read_only_save_error());
+        }
         self.apply_save_formatting();
         if let Some(doc) = &self.document {
             let meta = doc.write().save_sync(fs)?;
@@ -2509,6 +2563,15 @@ impl EditorView {
     }
 
     pub async fn save_async(&mut self, fs: &FileSystemService) -> Result<FileMetadata, FileSystemError> {
+        if self.is_read_only
+            || self.is_binary_viewer()
+            || self.document.as_ref().is_some_and(|d| {
+                let r = d.read();
+                r.is_read_only || r.is_binary
+            })
+        {
+            return Err(crate::document::read_only_save_error());
+        }
         self.apply_save_formatting();
         let (path, content, encoding) = if let Some(doc) = &self.document {
             let d = doc.read();
@@ -2803,9 +2866,11 @@ impl EditorView {
                 } else {
                     (buf.align_crlf_start(start_off), String::new())
                 };
-                if !new_text.is_empty() {
-                    buf.insert(actual_start, &new_text);
-                }
+                let actual_start = if !new_text.is_empty() {
+                    buf.insert_aligned(actual_start, &new_text)
+                } else {
+                    actual_start
+                };
                 let deleted_lines = deleted.bytes().filter(|&b| b == b'\n').count() as isize;
                 let inserted_lines = new_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let mut_lines_delta = inserted_lines - deleted_lines;
@@ -3623,7 +3688,8 @@ impl EditorView {
                 None
             };
 
-            if let Some(snap) = snapshot {
+            let restored_eol = if let Some(snap) = snapshot {
+                let pre_eol = snap.pre_eol;
                 let mut restored: Vec<Selection> = snap
                     .pre_sels
                     .iter()
@@ -3651,6 +3717,7 @@ impl EditorView {
                     }
                     self.cursor_redo_snapshots.push(Some(snap));
                 }
+                pre_eol
             } else {
                 let (line, col) = buf.offset_to_position(target_offset);
                 self.cursor_state.clear_secondary_cursors();
@@ -3671,11 +3738,32 @@ impl EditorView {
                     }
                     self.cursor_redo_snapshots.push(None);
                 }
-            }
+                let (crlf_n, lf_n) = buf.detect_eol_counts();
+                if crlf_n > 0 || lf_n > 0 {
+                    Some(if crlf_n > lf_n {
+                        EndOfLine::Crlf
+                    } else {
+                        EndOfLine::Lf
+                    })
+                } else {
+                    None
+                }
+            };
 
-            let lang = self.detected_language_id();
-            self.folding_model.recompute(&buf, lang.as_deref());
+            let is_large = buf.len() >= self.large_file_byte_threshold
+                || buf.line_count() >= self.large_file_line_threshold;
+            if !is_large {
+                let lang = self.detected_language_id();
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
             drop(buf);
+
+            if let Some(eol) = restored_eol {
+                self.eol = eol;
+                if let Some(doc) = &self.document {
+                    doc.write().eol = eol;
+                }
+            }
 
             let cursor_lines: Vec<usize> = self
                 .cursor_state
@@ -3713,7 +3801,8 @@ impl EditorView {
                 None
             };
 
-            if let Some(snap) = snapshot {
+            let restored_eol = if let Some(snap) = snapshot {
+                let post_eol = snap.post_eol;
                 let mut restored: Vec<Selection> = snap
                     .post_sels
                     .iter()
@@ -3741,6 +3830,7 @@ impl EditorView {
                     }
                     self.cursor_undo_snapshots.push(Some(snap));
                 }
+                post_eol
             } else {
                 let (line, col) = buf.offset_to_position(target_offset);
                 self.cursor_state.clear_secondary_cursors();
@@ -3761,11 +3851,32 @@ impl EditorView {
                     }
                     self.cursor_undo_snapshots.push(None);
                 }
-            }
+                let (crlf_n, lf_n) = buf.detect_eol_counts();
+                if crlf_n > 0 || lf_n > 0 {
+                    Some(if crlf_n > lf_n {
+                        EndOfLine::Crlf
+                    } else {
+                        EndOfLine::Lf
+                    })
+                } else {
+                    None
+                }
+            };
 
-            let lang = self.detected_language_id();
-            self.folding_model.recompute(&buf, lang.as_deref());
+            let is_large = buf.len() >= self.large_file_byte_threshold
+                || buf.line_count() >= self.large_file_line_threshold;
+            if !is_large {
+                let lang = self.detected_language_id();
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
             drop(buf);
+
+            if let Some(eol) = restored_eol {
+                self.eol = eol;
+                if let Some(doc) = &self.document {
+                    doc.write().eol = eol;
+                }
+            }
 
             let cursor_lines: Vec<usize> = self
                 .cursor_state
@@ -3834,9 +3945,11 @@ impl EditorView {
                     (start, String::new())
                 };
 
-                if !new_text.is_empty() {
-                    buf.insert(actual_start, &new_text);
-                }
+                let actual_start = if !new_text.is_empty() {
+                    buf.insert_aligned(actual_start, &new_text)
+                } else {
+                    actual_start
+                };
 
                 let del_lines = deleted_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let ins_lines = new_text.bytes().filter(|&b| b == b'\n').count() as isize;
@@ -4108,9 +4221,11 @@ impl EditorView {
                 } else {
                     (start, String::new())
                 };
-                if !new_text.is_empty() {
-                    buf.insert(actual_start, &new_text);
-                }
+                let actual_start = if !new_text.is_empty() {
+                    buf.insert_aligned(actual_start, &new_text)
+                } else {
+                    actual_start
+                };
                 let del_lines = deleted_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let ins_lines = new_text.bytes().filter(|&b| b == b'\n').count() as isize;
                 let delta = ins_lines - del_lines;
@@ -4757,9 +4872,18 @@ impl EditorView {
                     }
                 })
                 .collect();
-            raw.sort_by_key(|t| (t.0, t.1));
-            raw.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
-            raw.into_iter()
+            raw.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut disjoint: Vec<(usize, usize, bool)> = Vec::with_capacity(raw.len());
+            for (so, eo, had_sel) in raw {
+                if let Some(prev) = disjoint.last() {
+                    if (prev.0 == so && prev.1 == eo) || so < prev.1 {
+                        continue;
+                    }
+                }
+                disjoint.push((so, eo, had_sel));
+            }
+            disjoint
+                .into_iter()
                 .map(|(so, eo, had_sel)| {
                     let selected = buf.get_range(so, eo);
                     let trimmed = selected.trim();
@@ -10037,7 +10161,7 @@ impl EditorView {
                         EventResult::Consumed
                     }
                     KeyCode::Space if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                        self.insert_text(" ");
+                        self.handle_char_input_with_brackets(" ");
                         EventResult::Consumed
                     }
                     KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
@@ -16100,6 +16224,194 @@ mod tests {
             .any(|q| (q.bounds.height() - 2.0).abs() < 0.01
                 && q.bounds.width() >= font.char_width - 0.5
                 && q.background == Some(theme.editor_cursor)));
+    }
+
+    #[test]
+    fn test_m4_review_regressions_binary_save_eol_undo_overlap_large_undo_and_space() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 240.0);
+
+        // 1. Binary / read-only EditorView rejects save_sync & save_async without touching disk
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_m4_reg_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let bin_path = tmp_dir.join("payload.bin");
+        let raw_bin = b"\x7FELF\x00\x01\x02\x00RAW_BYTES".to_vec();
+        std::fs::write(&bin_path, &raw_bin).unwrap();
+        let fs = FileSystemService::new();
+
+        let mut bin_view = EditorView::from_binary_bytes(raw_bin.clone(), Some(bin_path.clone()));
+        assert!(matches!(
+            bin_view.save_sync(&fs),
+            Err(FileSystemError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(bin_view.save_async(&fs));
+            assert!(matches!(
+                std::future::Future::poll(fut.as_mut(), &mut cx),
+                std::task::Poll::Ready(Err(FileSystemError::Io(ref e)))
+                    if e.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+        }
+        assert_eq!(std::fs::read(&bin_path).unwrap(), raw_bin);
+
+        // Read-only text EditorView also rejects save_sync & save_async
+        let ro_path = tmp_dir.join("readonly.txt");
+        std::fs::write(&ro_path, "untouched").unwrap();
+        let ro_doc = Arc::new(RwLock::new(TextDocument::new(
+            "untouched",
+            Some(ro_path.clone()),
+            Some("plaintext"),
+        )));
+        let mut ro_view = EditorView::from_document(ro_doc);
+        ro_view.set_read_only(true);
+        assert!(matches!(
+            ro_view.save_sync(&fs),
+            Err(FileSystemError::Io(ref e)) if e.kind() == std::io::ErrorKind::PermissionDenied
+        ));
+        assert_eq!(std::fs::read_to_string(&ro_path).unwrap(), "untouched");
+
+        // 2. set_end_of_line goes through UndoRedoStack: no undo corruption & accurate is_dirty
+        // Repro A: edit then convert LF->CRLF then undo twice -> restores exact original text
+        let mut eol_v = EditorView::from_str("line1\nline2\nline3");
+        eol_v.set_primary_position(Position::new(2, 0));
+        eol_v.insert_text("XYZ");
+        assert_eq!(eol_v.text(), "line1\nline2\nXYZline3");
+        assert!(eol_v.set_end_of_line(EndOfLine::Crlf));
+        assert_eq!(eol_v.text(), "line1\r\nline2\r\nXYZline3");
+        assert_eq!(eol_v.end_of_line(), EndOfLine::Crlf);
+        assert!(eol_v.undo());
+        assert_eq!(eol_v.text(), "line1\nline2\nXYZline3");
+        assert_eq!(eol_v.end_of_line(), EndOfLine::Lf);
+        assert!(eol_v.undo());
+        assert_eq!(eol_v.text(), "line1\nline2\nline3");
+        assert!(eol_v.redo());
+        assert_eq!(eol_v.text(), "line1\nline2\nXYZline3");
+        assert!(eol_v.redo());
+        assert_eq!(eol_v.text(), "line1\r\nline2\r\nXYZline3");
+        assert_eq!(eol_v.end_of_line(), EndOfLine::Crlf);
+
+        // Repro B: clean LF TextDocument -> set_end_of_line(Crlf) -> type "a" -> undo keeps is_dirty = true;
+        // second undo reverts LF->CRLF conversion and clears is_dirty = false.
+        let doc = Arc::new(RwLock::new(TextDocument::new(
+            "line1\nline2\n",
+            None,
+            Some("plaintext"),
+        )));
+        let mut doc_v = EditorView::from_document(Arc::clone(&doc));
+        assert!(!doc_v.is_dirty());
+        assert!(doc_v.set_end_of_line(EndOfLine::Crlf));
+        assert!(doc_v.is_dirty());
+        doc_v.insert_text("a");
+        assert!(doc_v.is_dirty());
+        assert!(doc_v.undo()); // undoes "a", CRLF conversion still unsaved
+        assert!(doc_v.is_dirty());
+        assert_eq!(doc_v.end_of_line(), EndOfLine::Crlf);
+        assert!(doc_v.undo()); // undoes LF->CRLF conversion, back to exact saved LF state
+        assert!(!doc_v.is_dirty());
+        assert_eq!(doc_v.end_of_line(), EndOfLine::Lf);
+        assert_eq!(doc_v.text(), "line1\nline2\n");
+
+        // Single-line (no newlines) clean LF doc -> set_end_of_line(Crlf) -> edit -> undo keeps is_dirty = true
+        let sl_doc = Arc::new(RwLock::new(TextDocument::new(
+            "hello",
+            None,
+            Some("plaintext"),
+        )));
+        let mut sl_v = EditorView::from_document(Arc::clone(&sl_doc));
+        assert!(sl_v.set_end_of_line(EndOfLine::Crlf));
+        assert!(sl_v.is_dirty());
+        sl_v.insert_text("!");
+        assert!(sl_v.undo());
+        assert!(sl_v.is_dirty());
+
+        // 3. Overlapping multi-cursor transform_case & toggle_block_comment never corrupt text
+        let mut tc_v = EditorView::from_str("helloWorld");
+        tc_v.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 1)),
+            Selection::cursor(Position::new(0, 4)),
+        ];
+        assert!(tc_v.transform_case(TransformCaseKind::Snake));
+        assert_eq!(tc_v.text(), "hello_world");
+
+        let mut bc_v = EditorView::from_str("let x = 1;");
+        bc_v.custom_comment_config = Some(CommentConfig::line_and_block("//", "/*", "*/"));
+        bc_v.cursor_state.selections = vec![
+            Selection::cursor(Position::new(0, 0)), // resolves to whole line 0..10
+            Selection::new(Position::new(0, 4), Position::new(0, 9)), // overlapping 4..9
+        ];
+        assert!(bc_v.toggle_block_comment());
+        assert_eq!(bc_v.text(), "/* let x = 1; */");
+
+        // 4. Large-file undo/redo skips fold recompute cleanly without deadlock
+        let big_src = "fn f() {\n    let x = 1;\n}\n".repeat(100_000); // 300,000+ lines
+        let mut big_v = EditorView::from_str(&big_src);
+        assert!(big_v.is_large_file());
+        assert!(big_v.folding_model.ranges().is_empty());
+        big_v.set_primary_position(Position::new(0, 0));
+        big_v.insert_text("// ");
+        assert!(big_v.undo());
+        assert!(big_v.folding_model.ranges().is_empty());
+        assert!(big_v.redo());
+        assert!(big_v.folding_model.ranges().is_empty());
+
+        // 5. KeyCode::Space routes through handle_char_input_with_brackets: overtype, coalescing & snippets
+        let mut sp_ov = EditorView::from_str("abcd");
+        sp_ov.is_focused = true;
+        sp_ov.set_overtype_mode(true);
+        sp_ov.set_primary_position(Position::new(0, 1));
+        let space_ev = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            KeyCode::Space,
+            Modifiers::none(),
+        ));
+        sp_ov.handle_event(&space_ev, bounds);
+        assert_eq!(sp_ov.text(), "a cd");
+
+        // Space coalescing creates clean word/whitespace undo boundaries
+        let mut sp_coal = EditorView::from_str("");
+        sp_coal.is_focused = true;
+        for ch in ['h', 'i'] {
+            sp_coal.handle_event(
+                &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    Modifiers::none(),
+                )),
+                bounds,
+            );
+        }
+        sp_coal.handle_event(&space_ev, bounds);
+        sp_coal.handle_event(&space_ev, bounds);
+        for ch in ['o', 'k'] {
+            sp_coal.handle_event(
+                &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                    KeyCode::Char(ch),
+                    Modifiers::none(),
+                )),
+                bounds,
+            );
+        }
+        assert_eq!(sp_coal.text(), "hi  ok");
+        assert!(sp_coal.undo());
+        assert_eq!(sp_coal.text(), "hi  ");
+        assert!(sp_coal.undo());
+        assert_eq!(sp_coal.text(), "hi");
+        assert!(sp_coal.undo());
+        assert_eq!(sp_coal.text(), "");
+
+        // Space inside active snippet tabstop mirrors across linked placeholders
+        let mut sp_snip = EditorView::from_str("");
+        sp_snip.is_focused = true;
+        assert!(sp_snip.insert_snippet("${1:ab} = ${1:ab}", None));
+        assert_eq!(sp_snip.text(), "ab = ab");
+        // Move to end of active tabstop and press Space
+        sp_snip.set_primary_position(Position::new(0, 2));
+        sp_snip.handle_event(&space_ev, bounds);
+        assert_eq!(sp_snip.text(), "ab  = ab ");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
 

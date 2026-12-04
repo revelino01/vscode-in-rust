@@ -1614,10 +1614,11 @@ impl EditorView {
         self.undo_stack.push_undo_stop();
         self.cursor_state.normalize_and_merge();
 
-        let targets: Vec<(usize, usize, usize, String)> = {
+        // Deduplicate and coalesce/skip overlapping spans (e.g. multiple empty cursors in the same word).
+        let targets: Vec<(usize, usize, String)> = {
             let buf = self.buffer.read();
-            let mut out = Vec::new();
-            for (idx, sel) in self.cursor_state.selections.iter().enumerate() {
+            let mut raw_spans: Vec<(usize, usize)> = Vec::new();
+            for sel in &self.cursor_state.selections {
                 let (s, e) = if sel.is_empty() {
                     self.word_range_at(sel.active)
                 } else {
@@ -1625,13 +1626,26 @@ impl EditorView {
                 };
                 let so = buf.position_to_offset(s.line, s.column);
                 let eo = buf.position_to_offset(e.line, e.column);
-                if eo <= so {
-                    continue;
+                if eo > so {
+                    raw_spans.push((so, eo));
                 }
+            }
+            raw_spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+            let mut disjoint: Vec<(usize, usize)> = Vec::with_capacity(raw_spans.len());
+            for (so, eo) in raw_spans {
+                if let Some(prev) = disjoint.last() {
+                    if so < prev.1 {
+                        continue;
+                    }
+                }
+                disjoint.push((so, eo));
+            }
+            let mut out = Vec::new();
+            for (so, eo) in disjoint {
                 let raw = buf.get_range(so, eo);
                 let transformed = apply_case_transform(&raw, kind);
                 if transformed != raw {
-                    out.push((idx, so, eo, transformed));
+                    out.push((so, eo, transformed));
                 }
             }
             out
@@ -1641,12 +1655,10 @@ impl EditorView {
         }
 
         // Compute new selection spans preserving selections after transform
-        let mut sorted = targets.clone();
-        sorted.sort_by_key(|t| t.1);
         let mut shift: isize = 0;
-        let mut new_spans: Vec<(usize, usize)> = Vec::with_capacity(sorted.len());
-        let mut offset_edits: Vec<(usize, usize, String)> = Vec::with_capacity(sorted.len());
-        for (_, so, eo, rep) in sorted {
+        let mut new_spans: Vec<(usize, usize)> = Vec::with_capacity(targets.len());
+        let mut offset_edits: Vec<(usize, usize, String)> = Vec::with_capacity(targets.len());
+        for (so, eo, rep) in targets {
             let new_s = (so as isize + shift).max(0) as usize;
             let new_e = new_s + rep.len();
             new_spans.push((new_s, new_e));

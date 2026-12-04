@@ -712,6 +712,7 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
         win.window.view.title_bar.hovered_dropdown_index,
         win.window.view.title_bar.open_menu_index,
     );
+    let search_hover_before = win.window.view.search_view.hover_revision();
     let move_ev = InputEvent::MouseMove(MouseMoveEvent { position: pos });
     let res = win.window.dispatch_event(&move_ev, win.bounds);
     let tb_after = (
@@ -719,9 +720,11 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
         win.window.view.title_bar.hovered_dropdown_index,
         win.window.view.title_bar.open_menu_index,
     );
+    let search_hover_after = win.window.view.search_view.hover_revision();
     update_window_cursor(win);
 
     let tb_changed = tb_before != tb_after;
+    let search_hover_changed = search_hover_before != search_hover_after;
     let dragging = win.window.view.active_sash.is_some()
         || win
             .window
@@ -730,6 +733,9 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
             .drag_state
             .as_ref()
             .is_some_and(|d| d.active)
+        || win.window.view.search_view.is_dragging()
+        || win.window.view.scm_view.is_dragging_input()
+        || win.window.view.extensions_view.is_search_dragging()
         || win
             .window
             .view
@@ -750,7 +756,11 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
                     .title_bar
                     .contains(pos)));
 
-    if tb_changed || dragging || (res == EventResult::Consumed && !tb_intercepted) {
+    if tb_changed
+        || search_hover_changed
+        || dragging
+        || (res == EventResult::Consumed && !tb_intercepted)
+    {
         win.damage.mark_damaged();
     }
 
@@ -1367,6 +1377,15 @@ impl DesktopApp {
         }
     }
 
+    fn make_wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let proxy = self.proxy.clone();
+        Arc::new(move || {
+            if !RUNTIME_WAKE_PENDING.swap(true, Ordering::AcqRel) {
+                let _ = proxy.send_event(DesktopWakeEvent::RuntimeWake);
+            }
+        })
+    }
+
     fn spawn_os_window(
         &mut self,
         event_loop: &ActiveEventLoop,
@@ -1374,6 +1393,7 @@ impl DesktopApp {
     ) -> Result<WindowId, String> {
         wb_window.background_git = true;
         wb_window.confirm_dirty_close = true;
+        wb_window.set_wake_callback(self.make_wake_callback());
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
         // The menus live in the application menu bar on macOS.
@@ -1991,12 +2011,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if !self.wake_installed {
             self.wake_installed = true;
-            let proxy = self.proxy.clone();
-            self.runtime_loop.set_wake_callback(Arc::new(move || {
-                if !RUNTIME_WAKE_PENDING.swap(true, Ordering::AcqRel) {
-                    let _ = proxy.send_event(DesktopWakeEvent::RuntimeWake);
-                }
-            }));
+            self.runtime_loop.set_wake_callback(self.make_wake_callback());
         }
 
         if let Some(mut initial) = self.initial_window.take() {
@@ -2222,6 +2237,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 if win.window.view.title_bar.hovered_menu_index.take().is_some() {
                     win.damage.mark_damaged();
                 }
+                if win.window.view.search_view.clear_hover() {
+                    win.damage.mark_damaged();
+                }
                 if win.last_cursor != CursorIcon::Default {
                     win.last_cursor = CursorIcon::Default;
                     win.os_window.set_cursor(CursorIcon::Default);
@@ -2325,6 +2343,15 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
                 sync_ime_state(win);
+                if win.window.view.layout.sidebar_visible
+                    && matches!(
+                        win.window.view.layout.active_sidebar_view.as_str(),
+                        "scm" | "workbench.view.scm"
+                    )
+                {
+                    win.window.request_scm_refresh();
+                    mark_schedule_dirty = true;
+                }
                 win.damage.mark_damaged();
             }
             WindowEvent::Focused(false) => {

@@ -137,6 +137,7 @@ pub struct SearchView {
     pub is_searching: bool,
     pub(crate) hovered_row: Option<usize>,
     hovered_target: Option<SearchClickTarget>,
+    hover_revision: u64,
     query_input: TextInputState,
     replace_input: TextInputState,
     include_input: TextInputState,
@@ -181,6 +182,7 @@ impl SearchView {
             is_searching: false,
             hovered_row: None,
             hovered_target: None,
+            hover_revision: 0,
             query_input: TextInputState::new(),
             replace_input: TextInputState::new(),
             include_input: TextInputState::new(),
@@ -230,6 +232,22 @@ impl SearchView {
     /// Returns `true` when any header/input button or result row is currently hovered.
     pub fn has_hover(&self) -> bool {
         self.hovered_row.is_some() || self.hovered_target.is_some()
+    }
+
+    /// Monotonic counter incremented whenever the hovered target or row changes.
+    pub fn hover_revision(&self) -> u64 {
+        self.hover_revision
+    }
+
+    /// Clear any active hover target/row. Returns `true` if hover state changed.
+    pub fn clear_hover(&mut self) -> bool {
+        let had = self.has_hover();
+        if had {
+            self.hovered_row = None;
+            self.hovered_target = None;
+            self.hover_revision = self.hover_revision.wrapping_add(1);
+        }
+        had
     }
 
     /// Select all text in the currently focused input (e.g. when opening via Ctrl+Shift+F/H).
@@ -1673,10 +1691,7 @@ impl View for SearchView {
                 }
 
                 if !bounds.contains(mouse.position) {
-                    if self.hovered_target.is_some() || self.hovered_row.is_some() {
-                        self.hovered_target = None;
-                        self.hovered_row = None;
-                    }
+                    self.clear_hover();
                     return EventResult::Ignored;
                 }
 
@@ -1690,9 +1705,14 @@ impl View for SearchView {
                 } else {
                     None
                 };
-                self.hovered_target = target;
-                self.hovered_row = row;
-                EventResult::Consumed
+                if self.hovered_target != target || self.hovered_row != row {
+                    self.hovered_target = target;
+                    self.hovered_row = row;
+                    self.hover_revision = self.hover_revision.wrapping_add(1);
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
             }
             InputEvent::MouseUp(_) => {
                 let mut consumed = false;

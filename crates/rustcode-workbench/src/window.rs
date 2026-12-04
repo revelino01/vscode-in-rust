@@ -302,6 +302,9 @@ pub struct WorkbenchWindow {
     /// Run Marketplace searches, detail fetches, and VSIX installs off the UI thread.
     pub background_marketplace: bool,
     pending_installed_extensions: Vec<LoadedExtension>,
+    /// Optional wake callback notified by background worker threads (Search, Git, Marketplace)
+    /// so the desktop event loop wakes immediately upon job completion without polling.
+    wake_callback: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Ask before closing an editor with unsaved changes. The desktop app sets this;
     /// headless runs have nobody to answer.
     pub confirm_dirty_close: bool,
@@ -579,6 +582,7 @@ impl WorkbenchWindow {
             marketplace_jobs: MarketplaceJobs::default(),
             background_marketplace: false,
             pending_installed_extensions: Vec::new(),
+            wake_callback: None,
             confirm_dirty_close: false,
             pending_closes: PendingCloses::default(),
             save_all_prompt: None,
@@ -634,6 +638,13 @@ impl WorkbenchWindow {
     pub fn set_text_measurer(&mut self, measurer: SharedTextMeasurer) {
         self.text_measurer = measurer;
         self.sync_font_and_zoom_config();
+    }
+
+    /// Install a callback invoked by off-thread background workers (Search, Git, Marketplace)
+    /// when a job finishes so a sleeping desktop event loop wakes immediately.
+    pub fn set_wake_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.marketplace_jobs.set_wake_callback(Arc::clone(&cb));
+        self.wake_callback = Some(cb);
     }
 
     pub fn with_trust_service(mut self, trust_service: WorkspaceTrustService) -> Self {
@@ -3665,12 +3676,16 @@ impl WorkbenchWindow {
         }
         if let Some(backend) = self.view.scm_view.git_backend.clone() {
             let key = backend.root().to_path_buf();
-            self.git_jobs.status = Some(GitJob::spawn(key, move || {
+            let wake = self.wake_callback.clone();
+            self.git_jobs.status = Some(GitJob::spawn_with_wake(key, wake, move || {
                 refresh_repo_status(backend.as_ref())
             }));
         } else if let Some(ws_root) = self.view.scm_view.workspace_root().map(Path::to_path_buf) {
             let key = ws_root.clone();
-            self.git_jobs.status = Some(GitJob::spawn(key, move || probe_workspace_git(&ws_root)));
+            let wake = self.wake_callback.clone();
+            self.git_jobs.status = Some(GitJob::spawn_with_wake(key, wake, move || {
+                probe_workspace_git(&ws_root)
+            }));
         }
     }
 
@@ -3750,7 +3765,9 @@ impl WorkbenchWindow {
         if self.poll_search_jobs() {
             changed = true;
         }
-        self.poll_marketplace_jobs();
+        if self.poll_marketplace_jobs() {
+            changed = true;
+        }
         if !self.view.editor_area.webviews.is_empty()
             || !self.view.editor_area.split_webviews.is_empty()
         {
@@ -3779,8 +3796,12 @@ impl WorkbenchWindow {
             return true;
         }
         if self.git_jobs.status.is_some()
+            || self.git_jobs.status_dirty
             || self.git_jobs.history.is_some()
             || self.git_jobs.blame.is_some()
+            || self.search_job.is_some()
+            || self.marketplace_jobs.has_pending()
+            || !self.pending_installed_extensions.is_empty()
         {
             return true;
         }
@@ -3824,6 +3845,25 @@ impl WorkbenchWindow {
             }
         }
         false
+    }
+
+    /// Returns the earliest pending debounce timer deadline on this window (Search or
+    /// Extensions marketplace search), or `None` when no window-level timer is scheduled.
+    pub fn next_wake_deadline(&self) -> Option<std::time::Instant> {
+        let mut earliest: Option<std::time::Instant> = None;
+        for candidate in [
+            self.next_search_deadline(),
+            self.next_marketplace_wake_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            earliest = Some(match earliest {
+                Some(cur) => cur.min(candidate),
+                None => candidate,
+            });
+        }
+        earliest
     }
 
     /// Returns `true` when any LSP client for an open document is running and may push async diagnostics.
@@ -4443,7 +4483,8 @@ impl WorkbenchWindow {
         }
         let folders = self.view.workspace.folders().to_vec();
         let query = self.view.search_view.query.clone();
-        self.search_job = Some(SearchJob::spawn(generation, folders, query));
+        let wake = self.wake_callback.clone();
+        self.search_job = Some(SearchJob::spawn_with_wake(generation, folders, query, wake));
     }
 
     /// Advance debounced auto-search timers and collect finished background search results.
@@ -4471,8 +4512,11 @@ impl WorkbenchWindow {
                     .view
                     .search_view
                     .apply_search_result(generation, outcome);
-            } else if generation == self.view.search_view.search_generation() {
+            } else if generation == self.view.search_view.search_generation()
+                && self.view.search_view.is_searching
+            {
                 self.view.search_view.is_searching = false;
+                updated = true;
             }
         }
         updated
@@ -9849,9 +9893,12 @@ impl WorkbenchWindow {
             self.last_timeline_file = Some(file_path.clone());
             let commits = if self.background_git {
                 let (query, path) = (Arc::clone(&backend), rel_path.clone());
-                self.git_jobs.history = Some(GitJob::spawn(file_path.clone(), move || {
-                    query.file_history(&path, 50).unwrap_or_default()
-                }));
+                let wake = self.wake_callback.clone();
+                self.git_jobs.history = Some(GitJob::spawn_with_wake(
+                    file_path.clone(),
+                    wake,
+                    move || query.file_history(&path, 50).unwrap_or_default(),
+                ));
                 Vec::new()
             } else {
                 backend.file_history(&rel_path, 50).unwrap_or_default()
@@ -9928,7 +9975,8 @@ impl WorkbenchWindow {
                 if self.git_jobs.blame.as_ref().is_none_or(|job| job.key != key) {
                     let (query, path) = (Arc::clone(&backend), rel_path.clone());
                     let head = key.head_oid.clone();
-                    self.git_jobs.blame = Some(GitJob::spawn(key, move || {
+                    let wake = self.wake_callback.clone();
+                    self.git_jobs.blame = Some(GitJob::spawn_with_wake(key, wake, move || {
                         load_blame(query.as_ref(), &path, head, file_version)
                     }));
                 }

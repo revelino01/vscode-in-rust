@@ -48,11 +48,17 @@ struct PendingJob<T> {
 }
 
 impl<T: Send + 'static> PendingJob<T> {
-    fn spawn(work: impl FnOnce() -> T + Send + 'static) -> Self {
+    fn spawn_with_wake(
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let value = work();
             let _ = tx.send(value);
+            if let Some(cb) = wake {
+                cb();
+            }
         });
         Self { rx }
     }
@@ -110,9 +116,14 @@ pub(super) struct MarketplaceJobs {
     detail_fetches: HashMap<String, PendingJob<DetailFetchOutcome>>,
     installs: HashMap<String, PendingJob<InstallJobOutcome>>,
     update_check: Option<PendingJob<Result<Vec<ExtensionUpdateAvailable>, String>>>,
+    wake_callback: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl MarketplaceJobs {
+    pub fn set_wake_callback(&mut self, cb: Arc<dyn Fn() + Send + Sync>) {
+        self.wake_callback = Some(cb);
+    }
+
     pub fn has_pending(&self) -> bool {
         self.active_search.is_some()
             || !self.detail_fetches.is_empty()
@@ -138,7 +149,8 @@ impl MarketplaceJobs {
         self.search_seq = self.search_seq.wrapping_add(1);
         let seq = self.search_seq;
         let query_owned = raw_query.clone();
-        self.active_search = Some(PendingJob::spawn(move || {
+        let wake = self.wake_callback.clone();
+        self.active_search = Some(PendingJob::spawn_with_wake(wake, move || {
             let (sort_by, sort_order) = if parsed.keywords.trim().is_empty()
                 && parsed.sort_by.is_none()
             {
@@ -192,9 +204,10 @@ impl MarketplaceJobs {
             return;
         }
         let id_owned = extension_id.clone();
+        let wake = self.wake_callback.clone();
         self.detail_fetches.insert(
             key,
-            PendingJob::spawn(move || {
+            PendingJob::spawn_with_wake(wake, move || {
                 let mut readme_md = local_root
                     .as_deref()
                     .and_then(|r| read_local_extension_doc(r, README_CANDIDATES));
@@ -291,9 +304,10 @@ impl MarketplaceJobs {
         if self.installs.contains_key(&key) {
             return false;
         }
+        let wake = self.wake_callback.clone();
         self.installs.insert(
             key,
-            PendingJob::spawn(move || {
+            PendingJob::spawn_with_wake(wake, move || {
                 let res = run_async_on_worker(async move {
                     installer
                         .install_from_marketplace_with_options(
@@ -344,7 +358,8 @@ impl MarketplaceJobs {
         if self.update_check.is_some() {
             return;
         }
-        self.update_check = Some(PendingJob::spawn(move || {
+        let wake = self.wake_callback.clone();
+        self.update_check = Some(PendingJob::spawn_with_wake(wake, move || {
             run_async_on_worker(async move {
                 ExtensionAutoUpdater::check_for_updates(&installer, Some(&config))
                     .await
@@ -767,7 +782,10 @@ impl WorkbenchWindow {
     }
 
     /// Poll debounced search timers, initial live marketplace load, and completed background jobs.
-    pub fn poll_marketplace_jobs(&mut self) {
+    /// Returns `true` when any visible state changed (or a new job started) so the desktop loop repaints.
+    pub fn poll_marketplace_jobs(&mut self) -> bool {
+        let mut changed = false;
+
         // 1. Trigger initial live popular marketplace fetch when Extensions sidebar is first viewed
         let ext_sidebar_visible = self.view.layout.sidebar_visible
             && matches!(
@@ -783,16 +801,19 @@ impl WorkbenchWindow {
         {
             self.view.extensions_view.has_loaded_live_marketplace = true;
             self.request_marketplace_search("");
+            changed = true;
         }
 
         // 2. Fire debounced auto-search when interval has elapsed
         if let Some(due_query) = self.view.extensions_view.take_due_debounced_search() {
             if self.background_marketplace {
                 self.request_marketplace_search(&due_query);
+                changed = true;
             }
         }
 
         // 3. Collect completed search results
+        let had_active_search = self.marketplace_jobs.has_active_search();
         if let Some(outcome) = self.marketplace_jobs.poll_search() {
             if self.view.extensions_view.search_query == outcome.query {
                 match outcome.result {
@@ -807,21 +828,42 @@ impl WorkbenchWindow {
                             .apply_offline_search_fallback(&outcome.query, &err);
                     }
                 }
+                changed = true;
             } else if !self.marketplace_jobs.has_active_search()
                 && self.view.extensions_view.next_debounce_deadline().is_none()
             {
-                self.view.extensions_view.is_loading = false;
+                if self.view.extensions_view.is_loading {
+                    self.view.extensions_view.is_loading = false;
+                    changed = true;
+                }
                 if matches!(
                     self.view.extensions_view.status_message.as_deref(),
                     Some("Searching marketplace..." | "Refreshing extensions...")
                 ) {
                     self.view.extensions_view.status_message = None;
+                    changed = true;
                 }
+            }
+        } else if had_active_search
+            && !self.marketplace_jobs.has_active_search()
+            && self.view.extensions_view.next_debounce_deadline().is_none()
+        {
+            if self.view.extensions_view.is_loading {
+                self.view.extensions_view.is_loading = false;
+                changed = true;
+            }
+            if matches!(
+                self.view.extensions_view.status_message.as_deref(),
+                Some("Searching marketplace..." | "Refreshing extensions...")
+            ) {
+                self.view.extensions_view.status_message = None;
+                changed = true;
             }
         }
 
         // 4. Collect completed detail metadata/README/CHANGELOG/manifest fetches
         for detail_res in self.marketplace_jobs.poll_detail_fetches() {
+            changed = true;
             let id_lower = detail_res.extension_id.to_ascii_lowercase();
             if let Some(ref meta) = detail_res.metadata {
                 self.view.extensions_view.cache_metadata(meta.clone());
@@ -846,6 +888,7 @@ impl WorkbenchWindow {
 
         // 5. Collect completed VSIX downloads / installs / updates
         for inst_res in self.marketplace_jobs.poll_installs() {
+            changed = true;
             self.view
                 .extensions_view
                 .mark_installing(&inst_res.extension_id, false);
@@ -901,6 +944,7 @@ impl WorkbenchWindow {
 
         // 6. Collect completed update checks
         if let Some(upd_res) = self.marketplace_jobs.poll_update_check() {
+            changed = true;
             match upd_res {
                 Ok(updates) => {
                     let count = updates.len();
@@ -917,6 +961,8 @@ impl WorkbenchWindow {
                 }
             }
         }
+
+        changed
     }
 }
 

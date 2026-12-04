@@ -31,6 +31,7 @@ pub struct SearchTextInput {
     pub selection_anchor: Option<usize>,
     pub dragging: bool,
     pub scroll_x: f32,
+    pub cursor_blink_visible: bool,
     pub clipboard_read: Option<ClipboardReadFn>,
     pub clipboard_write: Option<ClipboardWriteFn>,
 }
@@ -59,6 +60,7 @@ impl SearchTextInput {
             selection_anchor: None,
             dragging: false,
             scroll_x: 0.0,
+            cursor_blink_visible: true,
             clipboard_read: None,
             clipboard_write: None,
         }
@@ -574,7 +576,7 @@ impl SearchTextInput {
             );
         }
 
-        if focused {
+        if focused && self.cursor_blink_visible {
             let clamped = self.caret.min(Self::char_len(text));
             let caret_byte = Self::char_to_byte(text, clamped);
             let caret_x = (draw_x + font.text_width_sized(&text[..caret_byte], text_size))

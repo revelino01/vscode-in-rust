@@ -328,6 +328,16 @@ impl WorkbenchView {
             {
                 self.scm_view.ime_cursor_area(regions.sidebar, &eff_ui)
             }
+            FocusedRegion::Sidebar
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "extensions" | "workbench.view.extensions"
+                    ) =>
+            {
+                self.extensions_view
+                    .ime_cursor_area(regions.sidebar, &eff_ui)
+            }
             _ => None,
         }
     }
@@ -520,17 +530,37 @@ impl WorkbenchView {
             {
                 self.search_view.is_text_input_focused()
             }
+            FocusedRegion::Sidebar
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "scm" | "workbench.view.scm"
+                    ) =>
+            {
+                self.scm_view.is_repo_active() && self.scm_view.commit_input_focused
+            }
+            FocusedRegion::Sidebar
+                if self.layout.sidebar_visible
+                    && matches!(
+                        self.layout.active_sidebar_view.as_str(),
+                        "extensions" | "workbench.view.extensions"
+                    ) =>
+            {
+                self.extensions_view.search_focused
+            }
             _ => false,
         }
     }
 
-    /// Updates caret visibility across all open text editors, search inputs, and the active terminal panel.
+    /// Updates caret visibility across all open text editors, sidebar inputs, and the active terminal panel.
     pub fn set_caret_blink_visible(&mut self, visible: bool) {
         self.editor_area.for_each_editor_mut(|_, ed| {
             ed.cursor_blink_visible = visible;
         });
         self.terminal_panel.cursor_blink_visible = visible;
         self.search_view.cursor_blink_visible = visible;
+        self.scm_view.cursor_blink_visible = visible;
+        self.extensions_view.search_input.cursor_blink_visible = visible;
     }
 
     /// Determines the desired mouse cursor shape for `pos` within `bounds`.

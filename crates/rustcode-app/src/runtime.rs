@@ -1885,6 +1885,9 @@ impl RuntimeLoop {
             return Some(now + self.config.tick_interval);
         }
 
+        if let Some(due) = window.next_wake_deadline() {
+            consider(due);
+        }
         if let Some(due) = self.auto_save.next_deadline() {
             consider(due);
         }
@@ -2549,6 +2552,7 @@ impl RuntimeLoop {
         // Load newly installed extensions into the live extension loader and trigger activation.
         let newly_installed = window.take_pending_installed_extensions();
         if !newly_installed.is_empty() {
+            changed = true;
             let locale = window.localizer.locale();
             {
                 let mut loader = self.ext_loader.write();
@@ -3790,6 +3794,282 @@ exports.activate = (context) => {
                 .next_wake_deadline(&app.window, Instant::now())
                 .is_some(),
             "dirty buffer with pending backup flush must schedule a wake deadline"
+        );
+
+        app.runtime_loop.shutdown(&mut app.window);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_runtime_loop_event_driven_search_extensions_and_scm_idle_integration() {
+        use rustcode_ext_host::marketplace::{
+            ExtensionInstaller, MarketplaceClient, MockHttpTransport,
+        };
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent, Rect};
+        use rustcode_workbench::workbench_view::FocusedRegion;
+        use serde_json::json;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_rt_cross_branch_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let user_data = tmp.join("user-data");
+        let ext_dir = tmp.join("extensions");
+        let ws = tmp.join("workspace");
+        std::fs::create_dir_all(&user_data).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        let file_a = ws.join("sample.rs");
+        std::fs::write(&file_a, "fn needle() -> usize { 42 }\n").unwrap();
+
+        let opts = CliOptions {
+            paths: vec![ws.clone()],
+            user_data_dir: Some(user_data.clone()),
+            extensions_dir: Some(ext_dir.clone()),
+            disable_extensions: true,
+            ..CliOptions::default()
+        };
+
+        let mut app = bootstrap_app(&opts, false).unwrap();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        // Attach a wake callback counter to verify background Search/SCM/Marketplace jobs wake the loop.
+        let wake_hits = Arc::new(AtomicUsize::new(0));
+        let wake_counter = Arc::clone(&wake_hits);
+        let wake_cb: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            wake_counter.fetch_add(1, Ordering::SeqCst);
+        });
+        app.window.set_wake_callback(Arc::clone(&wake_cb));
+        app.runtime_loop.set_wake_callback(wake_cb);
+
+        // 1. Completely idle in a non-git folder -> None (ControlFlow::Wait)
+        let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+        assert!(!app.runtime_loop.tick_reporting_change(&mut app.window));
+        assert!(!app.window.has_active_background_work());
+        assert_eq!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now()),
+            None,
+            "idle non-git folder must sleep indefinitely (ControlFlow::Wait)"
+        );
+
+        // 2. Debounced Search (#2 + #5): typing produces a finite debounce deadline,
+        //    background SearchJob wakes the loop, reports change, and returns to None when idle.
+        app.window.background_search = Some(true);
+        app.window
+            .view
+            .search_view
+            .set_debounce_duration(Duration::from_millis(250));
+        app.window.view.layout.set_sidebar_view("search");
+        app.window.view.layout.mutate(|l| l.sidebar_visible = true);
+        app.window.view.focused_region = FocusedRegion::Sidebar;
+        app.window.view.search_view.focused_input =
+            rustcode_workbench::search::SearchInputFocus::Query;
+        assert!(app.window.is_editable_focused());
+        assert!(app.window.view.has_blinking_caret());
+        assert!(app.window.ime_cursor_area(bounds).is_some());
+
+        let before_type = Instant::now();
+        for ch in "needle".chars() {
+            let mut key = KeyEvent::new(KeyCode::Char(ch), Modifiers::none());
+            key.text = Some(ch.to_string());
+            app.window.dispatch_event(&InputEvent::KeyDown(key), bounds);
+        }
+        let search_due = app
+            .runtime_loop
+            .next_wake_deadline(&app.window, Instant::now())
+            .expect("debounced search typing must produce a finite wake deadline");
+        assert!(search_due >= before_type);
+        assert!(search_due <= before_type + Duration::from_secs(1));
+        assert!(
+            !app.window.has_active_background_work(),
+            "future search debounce should use WaitUntil(deadline), not 50ms fast polling"
+        );
+
+        // Trigger due search and wait for background worker wake callback + collection
+        let hits_before = wake_hits.load(Ordering::SeqCst);
+        app.window
+            .view
+            .search_view
+            .schedule_debounced_search_at(Instant::now() - Duration::from_secs(1));
+        assert!(
+            app.runtime_loop.tick_reporting_change(&mut app.window),
+            "firing due search debounce must report change"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut collected = false;
+        while Instant::now() < deadline {
+            if app.runtime_loop.tick_reporting_change(&mut app.window)
+                && app.window.view.search_view.results.total_matches == 1
+            {
+                collected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(collected, "background search results should be collected");
+        assert!(
+            wake_hits.load(Ordering::SeqCst) > hits_before,
+            "background SearchJob must invoke wake callback on completion"
+        );
+        assert!(!app.window.has_active_background_work());
+        assert_eq!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now()),
+            None,
+            "completed search must return to completely idle (None)"
+        );
+
+        // 3. Debounced Extensions Marketplace Search (#4 + #5): typing produces a finite
+        //    debounce deadline, background MarketplaceJob wakes loop, reports change, and returns to None.
+        let transport = Arc::new(MockHttpTransport::new());
+        transport.set_response(
+            "https://mock.open-vsx.org/api/-/search?query=rust&size=25&offset=0",
+            serde_json::to_vec(&json!({
+                "offset": 0,
+                "totalSize": 1,
+                "extensions": [{
+                    "namespace": "rust-lang",
+                    "name": "rust-analyzer",
+                    "version": "0.3.2000",
+                    "displayName": "rust-analyzer",
+                    "description": "Rust language support",
+                    "downloadCount": 123456
+                }]
+            }))
+            .unwrap(),
+        );
+        let client = Arc::new(MarketplaceClient::new(
+            "https://mock.open-vsx.org/api",
+            transport,
+        ));
+        let installer = Arc::new(ExtensionInstaller::new(Arc::clone(&client), &ext_dir));
+        app.window.view.extensions_view.set_installer(installer);
+        app.window.view.extensions_view.has_loaded_live_marketplace = true;
+        app.window.set_background_marketplace(true);
+        app.window.view.extensions_view.debounce_duration = Duration::from_millis(250);
+        app.window.view.layout.set_sidebar_view("extensions");
+        app.window.view.focused_region = FocusedRegion::Sidebar;
+        app.window.view.extensions_view.focus_search(false);
+        assert!(app.window.is_editable_focused());
+        assert!(app.window.view.has_blinking_caret());
+        assert!(app.window.ime_cursor_area(bounds).is_some());
+        app.window.view.set_caret_blink_visible(false);
+        assert!(!app.window.view.extensions_view.search_input.cursor_blink_visible);
+        app.window.view.set_caret_blink_visible(true);
+
+        let before_ext_type = Instant::now();
+        for ch in "rust".chars() {
+            let mut key = KeyEvent::new(KeyCode::Char(ch), Modifiers::none());
+            key.text = Some(ch.to_string());
+            app.window.dispatch_event(&InputEvent::KeyDown(key), bounds);
+        }
+        let ext_due = app
+            .runtime_loop
+            .next_wake_deadline(&app.window, Instant::now())
+            .expect("debounced Extensions search must produce a finite wake deadline");
+        assert!(ext_due >= before_ext_type);
+        assert!(ext_due <= before_ext_type + Duration::from_secs(1));
+        assert!(
+            !app.window.has_active_background_work(),
+            "future marketplace debounce should use WaitUntil(deadline), not 50ms fast polling"
+        );
+
+        // Fire marketplace debounce and wait for worker completion + wake callback
+        let hits_before = wake_hits.load(Ordering::SeqCst);
+        app.window.view.extensions_view.debounce_duration = Duration::ZERO;
+        app.window.view.extensions_view.schedule_debounced_search();
+        assert!(
+            app.runtime_loop.tick_reporting_change(&mut app.window),
+            "firing due marketplace debounce must report change"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut ext_collected = false;
+        while Instant::now() < deadline {
+            if app.runtime_loop.tick_reporting_change(&mut app.window)
+                && app
+                    .window
+                    .view
+                    .extensions_view
+                    .marketplace_results
+                    .iter()
+                    .any(|e| e.id.eq_ignore_ascii_case("rust-lang.rust-analyzer"))
+            {
+                ext_collected = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ext_collected, "background marketplace results should be collected");
+        assert!(
+            wake_hits.load(Ordering::SeqCst) > hits_before,
+            "background MarketplaceJob must invoke wake callback on completion"
+        );
+        assert!(!app.window.has_active_background_work());
+        assert_eq!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now()),
+            None,
+            "completed marketplace search must return to completely idle (None)"
+        );
+
+        // 4. Active Git repo + SCM background refresh + caret/IME wiring (#3 + #5)
+        let _ = app.window.view.scm_view.initialize_repository();
+        app.window.view.sync_scm_status_bar();
+        app.window.view.layout.set_sidebar_view("scm");
+        app.window.view.focused_region = FocusedRegion::Sidebar;
+        if app.window.view.scm_view.is_repo_active() {
+            app.window.view.scm_view.commit_input_focused = true;
+            assert!(app.window.is_editable_focused());
+            assert!(app.window.view.has_blinking_caret());
+            assert!(app.window.ime_cursor_area(bounds).is_some());
+            app.window.view.set_caret_blink_visible(false);
+            assert!(!app.window.view.scm_view.cursor_blink_visible);
+            app.window.view.set_caret_blink_visible(true);
+        }
+
+        app.window.background_git = true;
+        let hits_before = wake_hits.load(Ordering::SeqCst);
+        app.window.request_scm_refresh();
+        assert!(app.window.has_active_background_work());
+        assert!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now())
+                .is_some(),
+            "active background GitJob must keep a finite wake deadline"
+        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && app.window.has_active_background_work() {
+            let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!app.window.has_active_background_work());
+        assert!(
+            wake_hits.load(Ordering::SeqCst) > hits_before,
+            "background GitJob must invoke wake callback on completion"
+        );
+        // Settle any fs events from git init, then verify idle returns None in a Git folder too
+        let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && app.window.has_active_background_work() {
+            let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Drain any remaining delayed watcher events from `git init`
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && app.window.has_active_background_work() {
+            let _ = app.runtime_loop.tick_reporting_change(&mut app.window);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            app.runtime_loop
+                .next_wake_deadline(&app.window, Instant::now()),
+            None,
+            "idle git folder with all 4 features integrated must return None (ControlFlow::Wait)"
         );
 
         app.runtime_loop.shutdown(&mut app.window);

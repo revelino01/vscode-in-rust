@@ -16,6 +16,16 @@ pub struct SearchJob {
 impl SearchJob {
     /// Spawn a background search for `query` across `folders`.
     pub fn spawn(generation: u64, folders: Vec<WorkspaceFolder>, query: SearchQuery) -> Self {
+        Self::spawn_with_wake(generation, folders, query, None)
+    }
+
+    /// Spawn a background search and invoke `wake` as soon as the worker finishes.
+    pub fn spawn_with_wake(
+        generation: u64,
+        folders: Vec<WorkspaceFolder>,
+        query: SearchQuery,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::channel();
@@ -23,6 +33,9 @@ impl SearchJob {
             let result = try_search_text_cancellable(&folders, &query, Some(&cancel_flag));
             if !cancel_flag.load(Ordering::Relaxed) {
                 let _ = tx.send(result);
+            }
+            if let Some(cb) = wake {
+                cb();
             }
         });
         Self {

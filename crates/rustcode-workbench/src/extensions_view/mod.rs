@@ -417,6 +417,33 @@ impl ExtensionsSidebarView {
         self.search_input.dragging
     }
 
+    /// Returns the IME caret rectangle in window coordinates when the search input is focused.
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !self.search_focused || !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        let layout = self.compute_layout(bounds);
+        let clip = self.search_text_clip_rect(layout.search_rect);
+        if !clip.is_finite_positive() {
+            return None;
+        }
+        let text_size = (font.font_size * 0.9).max(1.0);
+        let clamped = self
+            .search_input
+            .caret
+            .min(SearchTextInput::char_len(&self.search_query));
+        let caret_byte = SearchTextInput::char_to_byte(&self.search_query, clamped);
+        let draw_x = clip.min_x() - self.search_input.scroll_x;
+        let caret_x = (draw_x + font.text_width_sized(&self.search_query[..caret_byte], text_size))
+            .clamp(clip.min_x(), (clip.max_x() - 1.5).max(clip.min_x()));
+        Some(Rect::from_xywh(
+            caret_x,
+            layout.search_rect.min_y() + 4.0,
+            2.0,
+            (layout.search_rect.height() - 8.0).max(12.0),
+        ))
+    }
+
     pub fn with_installer(mut self, installer: Arc<ExtensionInstaller>) -> Self {
         self.set_installer(installer);
         self

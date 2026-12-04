@@ -21,10 +21,17 @@ pub(super) struct GitJob<K, T> {
 }
 
 impl<K, T: Send + 'static> GitJob<K, T> {
-    pub fn spawn(key: K, query: impl FnOnce() -> T + Send + 'static) -> Self {
+    pub fn spawn_with_wake(
+        key: K,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+        query: impl FnOnce() -> T + Send + 'static,
+    ) -> Self {
         let (sender, answer) = mpsc::channel();
         std::thread::spawn(move || {
             let _ = sender.send(query());
+            if let Some(cb) = wake {
+                cb();
+            }
         });
         Self { key, answer }
     }

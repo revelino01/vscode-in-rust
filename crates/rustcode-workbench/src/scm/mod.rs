@@ -88,6 +88,7 @@ pub struct ScmView {
     pub git_backend: Option<Arc<dyn GitBackend>>,
     pub commit_message: String,
     pub commit_input_focused: bool,
+    pub cursor_blink_visible: bool,
     pub staged_collapsed: bool,
     pub merge_collapsed: bool,
     pub changes_collapsed: bool,
@@ -135,6 +136,7 @@ impl ScmView {
             git_backend: None,
             commit_message: String::new(),
             commit_input_focused: false,
+            cursor_blink_visible: true,
             staged_collapsed: false,
             merge_collapsed: false,
             changes_collapsed: false,
@@ -715,7 +717,7 @@ impl View for ScmView {
                     )
                     .with_font_metrics(font),
                 );
-                if self.commit_input_focused {
+                if self.commit_input_focused && self.cursor_blink_visible {
                     scene.push_quad(
                         Quad::new(Rect::from_xywh(
                             inner_rect.min_x(),
@@ -815,7 +817,7 @@ impl View for ScmView {
                         )
                         .with_font_metrics(font),
                     );
-                    if self.commit_input_focused {
+                    if self.commit_input_focused && self.cursor_blink_visible {
                         let cursor = input_guard.effective_cursor(&self.commit_message);
                         let cursor_x = text_origin_x
                             + font.text_width_sized(&self.commit_message[..cursor], text_size);

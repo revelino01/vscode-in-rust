@@ -138,13 +138,38 @@ function parseContentLengthHeader(headerStr) {
   return contentLength;
 }
 
+function isBenignPipeCloseError(err) {
+  const code = err && err.code;
+  return (
+    code === 'EPIPE' ||
+    code === 'EOF' ||
+    code === 'ECONNRESET' ||
+    code === 'ERR_STREAM_DESTROYED' ||
+    code === 'ERR_STREAM_WRITE_AFTER_END'
+  );
+}
+
 function sendStdioFrame(msg) {
-  if (!bridgeState.stdioTransport || !bridgeState.stdioTransport.active) {
+  const transport = bridgeState.stdioTransport;
+  if (!transport || !transport.active) {
     return false;
   }
-  const buf = encodeRpcFrame(msg, bridgeState.stdioTransport.format);
-  bridgeState.stdioTransport.rawWrite(buf);
-  return true;
+  const out = transport.output;
+  if (!out || out.destroyed || out.writableEnded) {
+    rpc.stopStdioTransport();
+    return false;
+  }
+  const buf = encodeRpcFrame(msg, transport.format);
+  try {
+    transport.rawWrite(buf);
+    return true;
+  } catch (err) {
+    if (isBenignPipeCloseError(err)) {
+      rpc.stopStdioTransport();
+      return false;
+    }
+    throw err;
+  }
 }
 
 function drainStdioBuffer(transport, onMessage) {
@@ -845,6 +870,24 @@ const rpc = {
     let origStdoutWrite = null;
     if (redirectConsole && process.stderr) {
       const stderrWrite = process.stderr.write.bind(process.stderr);
+      const safeStderrWrite = (chunk, encoding, cb) => {
+        if (!process.stderr || process.stderr.destroyed || process.stderr.writableEnded) {
+          if (typeof encoding === 'function') {
+            encoding();
+          } else if (typeof cb === 'function') {
+            cb();
+          }
+          return false;
+        }
+        try {
+          return stderrWrite(chunk, encoding, cb);
+        } catch (err) {
+          if (isBenignPipeCloseError(err)) {
+            return false;
+          }
+          throw err;
+        }
+      };
       origConsole = {
         log: console.log,
         info: console.info,
@@ -852,7 +895,7 @@ const rpc = {
         warn: console.warn,
       };
       const logToStderr = (...args) => {
-        stderrWrite(formatConsoleArgs(args) + '\n');
+        safeStderrWrite(formatConsoleArgs(args) + '\n');
       };
       console.log = logToStderr;
       console.info = logToStderr;
@@ -861,8 +904,33 @@ const rpc = {
 
       if (output === process.stdout) {
         origStdoutWrite = process.stdout.write;
-        process.stdout.write = (chunk, encoding, cb) => stderrWrite(chunk, encoding, cb);
+        process.stdout.write = (chunk, encoding, cb) => safeStderrWrite(chunk, encoding, cb);
       }
+
+      if (!bridgeState.stderrErrorGuardInstalled && typeof process.stderr.on === 'function') {
+        bridgeState.stderrErrorGuardInstalled = true;
+        process.stderr.on('error', (err) => {
+          if (isBenignPipeCloseError(err)) {
+            return;
+          }
+        });
+      }
+    }
+
+    if (
+      output === process.stdout &&
+      !bridgeState.stdoutErrorGuardInstalled &&
+      typeof process.stdout.on === 'function'
+    ) {
+      bridgeState.stdoutErrorGuardInstalled = true;
+      process.stdout.on('error', (err) => {
+        if (isBenignPipeCloseError(err)) {
+          if (bridgeState.stdioTransport && bridgeState.stdioTransport.active) {
+            rpc.stopStdioTransport();
+          }
+          return;
+        }
+      });
     }
 
     const transport = {
@@ -879,6 +947,7 @@ const rpc = {
       onData: null,
       onEnd: null,
       onError: null,
+      onOutputError: null,
       onUnhandledRejection: null,
       stop: () => rpc.stopStdioTransport(),
     };
@@ -895,8 +964,10 @@ const rpc = {
         drainStdioBuffer(transport, dispatchIncomingStdioMessage);
       } catch (err) {
         transport.buffer = Buffer.alloc(0);
-        if (process.stderr) {
-          process.stderr.write('[RustCode ExtHost] Stdio frame error: ' + err.message + '\n');
+        if (process.stderr && !process.stderr.destroyed && !process.stderr.writableEnded) {
+          try {
+            process.stderr.write('[RustCode ExtHost] Stdio frame error: ' + err.message + '\n');
+          } catch (_) {}
         }
         rpc.stopStdioTransport();
       }
@@ -910,11 +981,25 @@ const rpc = {
       rpc.stopStdioTransport();
     };
 
+    transport.onOutputError = (err) => {
+      if (isBenignPipeCloseError(err)) {
+        if (transport.active) {
+          rpc.stopStdioTransport();
+        }
+        return;
+      }
+      if (transport.active) {
+        rpc.stopStdioTransport();
+      }
+    };
+
     if (typeof process !== 'undefined' && typeof process.on === 'function' && options.catchUnhandledRejections !== false) {
       transport.onUnhandledRejection = (reason) => {
-        if (process.stderr) {
+        if (process.stderr && !process.stderr.destroyed && !process.stderr.writableEnded) {
           const detail = reason && reason.stack ? reason.stack : String(reason);
-          process.stderr.write('[RustCode ExtHost] Unhandled promise rejection: ' + detail + '\n');
+          try {
+            process.stderr.write('[RustCode ExtHost] Unhandled promise rejection: ' + detail + '\n');
+          } catch (_) {}
         }
       };
       process.on('unhandledRejection', transport.onUnhandledRejection);
@@ -924,10 +1009,16 @@ const rpc = {
     input.on('data', transport.onData);
     input.on('end', transport.onEnd);
     input.on('error', transport.onError);
+    if (output && typeof output.on === 'function') {
+      output.on('error', transport.onOutputError);
+    }
     if (typeof input.resume === 'function') {
       input.resume();
     }
     Promise.resolve().then(() => {
+      if (!transport.active) {
+        return;
+      }
       for (const hook of bridgeState.initHooks) {
         try {
           Promise.resolve(hook()).catch(() => {});
@@ -959,6 +1050,15 @@ const rpc = {
       if (typeof transport.input.pause === 'function') {
         transport.input.pause();
       }
+    }
+
+    if (transport.output && transport.onOutputError) {
+      if (typeof transport.output.off === 'function') {
+        transport.output.off('error', transport.onOutputError);
+      } else if (typeof transport.output.removeListener === 'function') {
+        transport.output.removeListener('error', transport.onOutputError);
+      }
+      transport.onOutputError = null;
     }
 
     if (transport.onUnhandledRejection && typeof process !== 'undefined') {
@@ -1015,12 +1115,21 @@ const rpc = {
           }, options.timeoutMs);
         }
         transport.pendingCalls.set(id, entry);
-        sendStdioFrame({
+        if (!sendStdioFrame({
           type: 'request',
           id,
           method,
           params: params === undefined ? {} : params,
-        });
+        })) {
+          if (transport.pendingCalls.delete(id)) {
+            if (entry.timer) {
+              clearTimeout(entry.timer);
+            }
+            const closeErr = new Error('RPC stdio transport closed');
+            closeErr.code = 'ERR_RPC_CLOSED';
+            reject(closeErr);
+          }
+        }
       });
     }
     // Headless / fallback mock mode

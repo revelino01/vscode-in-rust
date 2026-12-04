@@ -1,14 +1,20 @@
-//! Autocomplete UI widget, snippet expansion, fuzzy matching, and popover rendering.
+//! UTF-16-safe Autocomplete UI widget, `completionItem/resolve` hook, `additionalTextEdits`,
+//! `commitCharacters`, `quickSuggestions`, snippet expansion, fuzzy matching, and popover rendering.
 
-use crate::cursor::{CursorState, Position};
+#![forbid(unsafe_code)]
+
+use crate::cursor::{CursorState, Position, Range};
 use crate::model::piece_table::PieceTable;
 use crate::model::undo_redo::{TextEdit, UndoRedoStack};
+use crate::model::utf16_col_to_byte_offset;
 use parking_lot::Mutex;
 use rustcode_platform::render::{
-    codicon, CODICON_FONT_FAMILY,
-    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
+    codicon, Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, WorkbenchThemeStyles,
+    CODICON_FONT_FAMILY,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CompletionItemKind {
@@ -77,11 +83,11 @@ impl CompletionItemKind {
 
     pub fn badge_color(&self) -> Rgba {
         match self {
-            Self::Method | Self::Function => Rgba::new(0.86, 0.58, 0.35, 1.0), // Function yellow/orange
-            Self::Keyword => Rgba::new(0.77, 0.53, 0.75, 1.0),                  // Keyword purple
-            Self::Variable | Self::Field => Rgba::new(0.40, 0.75, 0.85, 1.0),  // Variable light blue
-            Self::Struct | Self::Class => Rgba::new(0.30, 0.78, 0.69, 1.0),    // Type teal/green
-            Self::Snippet => Rgba::new(0.90, 0.45, 0.45, 1.0),                  // Snippet reddish
+            Self::Method | Self::Function => Rgba::new(0.86, 0.58, 0.35, 1.0),
+            Self::Keyword => Rgba::new(0.77, 0.53, 0.75, 1.0),
+            Self::Variable | Self::Field => Rgba::new(0.40, 0.75, 0.85, 1.0),
+            Self::Struct | Self::Class => Rgba::new(0.30, 0.78, 0.69, 1.0),
+            Self::Snippet => Rgba::new(0.90, 0.45, 0.45, 1.0),
             _ => Rgba::new(0.60, 0.60, 0.60, 1.0),
         }
     }
@@ -140,6 +146,88 @@ impl CompletionItem {
     }
 }
 
+/// An LSP `TextEdit` applied alongside a completion (`additionalTextEdits`, e.g. auto-imports).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletionTextEdit {
+    pub range: Range,
+    pub new_text: String,
+}
+
+/// Extended LSP 3.17 completion metadata attached to a `CompletionItem` without breaking
+/// struct-literal construction sites of `CompletionItem`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompletionItemExtras {
+    pub additional_text_edits: Vec<CompletionTextEdit>,
+    pub commit_characters: Vec<char>,
+    pub is_snippet: bool,
+    pub preselect: bool,
+    pub deprecated: bool,
+    pub resolved: bool,
+    pub data: Option<serde_json::Value>,
+}
+
+/// Payload returned by a `completionItem/resolve` hook to enrich a selected completion item.
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedCompletionItem {
+    pub detail: Option<String>,
+    pub documentation: Option<String>,
+    pub insert_text: Option<String>,
+    pub additional_text_edits: Vec<CompletionTextEdit>,
+    pub commit_characters: Vec<char>,
+}
+
+/// Synchronous resolve callback wired to LSP `completionItem/resolve` cache or provider.
+pub type CompletionResolveHook =
+    Arc<dyn Fn(&CompletionItem, Option<&serde_json::Value>) -> Option<ResolvedCompletionItem> + Send + Sync>;
+
+/// VS Code `editor.quickSuggestions` settings governing automatic suggestion triggering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickSuggestionsConfig {
+    pub other: bool,
+    pub comments: bool,
+    pub strings: bool,
+    pub min_word_len: usize,
+}
+
+impl Default for QuickSuggestionsConfig {
+    fn default() -> Self {
+        Self {
+            other: true,
+            comments: false,
+            strings: false,
+            min_word_len: 1,
+        }
+    }
+}
+
+/// Evaluates whether quick suggestions should automatically trigger at `utf16_col` on `line_content`.
+pub fn should_trigger_quick_suggest(
+    line_content: &str,
+    utf16_col: usize,
+    in_comment: bool,
+    in_string: bool,
+    cfg: &QuickSuggestionsConfig,
+) -> bool {
+    let allowed = if in_comment {
+        cfg.comments
+    } else if in_string {
+        cfg.strings
+    } else {
+        cfg.other
+    };
+    if !allowed {
+        return false;
+    }
+    let byte_pos = utf16_col_to_byte_offset(line_content, utf16_col);
+    let prefix = &line_content[..byte_pos];
+    let word_chars = prefix
+        .chars()
+        .rev()
+        .take_while(|c| c.is_alphanumeric() || *c == '_')
+        .count();
+    word_chars >= cfg.min_word_len.max(1)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CompletionList {
     pub is_incomplete: bool,
@@ -147,7 +235,7 @@ pub struct CompletionList {
 }
 
 /// Parses snippet tabstops like `$0`, `$1`, `${1:default}` into expanded plain text
-/// and the offset where the cursor should land.
+/// and the UTF-8 byte offset where the cursor should land.
 pub fn expand_snippet(template: &str) -> (String, usize) {
     let mut expanded = String::new();
     let mut cursor_offset = None;
@@ -161,14 +249,13 @@ pub fn expand_snippet(template: &str) -> (String, usize) {
                     expanded.push('$');
                     continue;
                 } else if next.is_ascii_digit() {
-                    let digit = chars.next().unwrap();
-                    // Place cursor at tabstop
-                    if cursor_offset.is_none() || digit == '0' {
+                    let _ = chars.next();
+                    if cursor_offset.is_none() || next == '0' {
                         cursor_offset = Some(expanded.len());
                     }
                     continue;
                 } else if next == '{' {
-                    chars.next(); // consume '{'
+                    chars.next();
                     let mut placeholder = String::new();
                     for inner in chars.by_ref() {
                         if inner == '}' {
@@ -176,7 +263,6 @@ pub fn expand_snippet(template: &str) -> (String, usize) {
                         }
                         placeholder.push(inner);
                     }
-                    // Handle `${1:default_text}`, `${1|choice1,choice2|}`, or `${1}`
                     let text = if let Some((_, def)) = placeholder.split_once(':') {
                         def
                     } else if let Some((_, choices)) = placeholder.split_once('|') {
@@ -209,19 +295,16 @@ pub fn fuzzy_match(candidate: &str, query: &str) -> Option<i32> {
         return Some(100);
     }
 
-    // 1. Exact prefix match
     if candidate.starts_with(query) {
         return Some(1000 + (100 - (candidate.len() as i32 - query.len() as i32)).max(0));
     }
 
-    // 2. Case-insensitive prefix match (UTF-8 safe)
     let query_chars_count = query.chars().count();
     let cand_prefix: String = candidate.chars().take(query_chars_count).collect();
     if cand_prefix.eq_ignore_ascii_case(query) {
         return Some(800 + (100 - (candidate.len() as i32 - query.len() as i32)).max(0));
     }
 
-    // 3. Subsequence fuzzy match (UTF-8 safe)
     let mut score = 500;
     let mut cand_chars = candidate.chars().enumerate();
     let mut prev_char: Option<char> = None;
@@ -238,17 +321,14 @@ pub fn fuzzy_match(candidate: &str, query: &str) -> Option<i32> {
             prev_char = Some(c);
 
             if c.to_ascii_lowercase() == q_lower {
-                // Bonus for exact case match
                 if c == q {
                     score += 10;
                 }
-                // Bonus for consecutive matches
                 if let Some(prev) = prev_idx {
                     if idx == prev + 1 {
                         score += 30;
                     }
                 }
-                // Bonus for word boundary
                 if is_boundary {
                     score += 25;
                 }
@@ -262,7 +342,6 @@ pub fn fuzzy_match(candidate: &str, query: &str) -> Option<i32> {
         }
     }
 
-    // Penalty for long candidate length compared to query
     score -= (candidate.len() as i32 - query.len() as i32).clamp(0, 100);
     Some(score)
 }
@@ -281,6 +360,13 @@ pub struct AutocompleteWidget {
     pub show_documentation: bool,
     pub last_bounds: Mutex<Option<Rect>>,
     pub last_doc_bounds: Mutex<Option<Rect>>,
+    /// Quick-suggestions auto-trigger settings (`editor.quickSuggestions`).
+    pub quick_suggestions: QuickSuggestionsConfig,
+    /// Optional default commit characters when an item does not declare its own.
+    pub default_commit_characters: Vec<char>,
+    /// Extended metadata keyed by item label (`additionalTextEdits`, `commitCharacters`, `data`, etc.).
+    item_extras: HashMap<String, CompletionItemExtras>,
+    resolve_hook: Option<CompletionResolveHook>,
 }
 
 impl Default for AutocompleteWidget {
@@ -304,7 +390,43 @@ impl AutocompleteWidget {
             show_documentation: true,
             last_bounds: Mutex::new(None),
             last_doc_bounds: Mutex::new(None),
+            quick_suggestions: QuickSuggestionsConfig::default(),
+            default_commit_characters: Vec::new(),
+            item_extras: HashMap::new(),
+            resolve_hook: None,
         }
+    }
+
+    /// Register a `completionItem/resolve` hook invoked automatically when items are selected.
+    pub fn set_resolve_hook(&mut self, hook: CompletionResolveHook) {
+        self.resolve_hook = Some(hook);
+    }
+
+    /// Attach extended LSP metadata (`additionalTextEdits`, `commitCharacters`, `data`, etc.)
+    /// to an item identified by `label`.
+    pub fn set_item_extras(&mut self, label: impl Into<String>, extras: CompletionItemExtras) {
+        self.item_extras.insert(label.into(), extras);
+    }
+
+    /// Read extended metadata for an item by label.
+    pub fn item_extras(&self, label: &str) -> Option<&CompletionItemExtras> {
+        self.item_extras.get(label)
+    }
+
+    /// Show completion items together with their extended LSP metadata.
+    pub fn show_with_extras(
+        &mut self,
+        items: Vec<(CompletionItem, CompletionItemExtras)>,
+        pos: Position,
+        trigger_char: Option<char>,
+    ) {
+        self.item_extras.clear();
+        let mut plain = Vec::with_capacity(items.len());
+        for (item, extras) in items {
+            self.item_extras.insert(item.label.clone(), extras);
+            plain.push(item);
+        }
+        self.show(plain, pos, trigger_char);
     }
 
     pub fn show(
@@ -321,12 +443,16 @@ impl AutocompleteWidget {
         self.scroll_offset = 0;
         self.update_filter("");
         self.is_visible = !self.filtered_items.is_empty();
+        if self.is_visible {
+            self.resolve_selected();
+        }
     }
 
     pub fn hide(&mut self) {
         self.is_visible = false;
         self.all_items.clear();
         self.filtered_items.clear();
+        self.item_extras.clear();
         self.filter_query.clear();
         self.selected_index = 0;
         self.scroll_offset = 0;
@@ -340,12 +466,18 @@ impl AutocompleteWidget {
 
         for item in &self.all_items {
             let filter_text = item.effective_filter_text();
-            if let Some(score) = fuzzy_match(filter_text, query) {
+            if let Some(mut score) = fuzzy_match(filter_text, query) {
+                if self
+                    .item_extras
+                    .get(&item.label)
+                    .is_some_and(|e| e.preselect)
+                {
+                    score += 500;
+                }
                 matches.push((item.clone(), score));
             }
         }
 
-        // Sort descending by score, then alphabetically by sort_text/label
         matches.sort_by(|a, b| {
             b.1.cmp(&a.1).then_with(|| {
                 let sort_a = a.0.sort_text.as_deref().unwrap_or(&a.0.label);
@@ -362,6 +494,7 @@ impl AutocompleteWidget {
         } else {
             self.selected_index = self.selected_index.min(self.filtered_items.len() - 1);
             self.adjust_scroll();
+            self.resolve_selected();
         }
     }
 
@@ -371,6 +504,7 @@ impl AutocompleteWidget {
         }
         self.selected_index = (self.selected_index + 1) % self.filtered_items.len();
         self.adjust_scroll();
+        self.resolve_selected();
     }
 
     pub fn select_prev(&mut self) {
@@ -383,6 +517,84 @@ impl AutocompleteWidget {
             self.selected_index -= 1;
         }
         self.adjust_scroll();
+        self.resolve_selected();
+    }
+
+    /// Invokes the registered `completionItem/resolve` hook on the currently selected item
+    /// if not already resolved, merging `detail`, `documentation`, `insert_text`,
+    /// `additional_text_edits`, and `commit_characters`.
+    pub fn resolve_selected(&mut self) -> bool {
+        let Some(hook) = self.resolve_hook.as_ref().cloned() else {
+            return false;
+        };
+        let Some((item, _)) = self.filtered_items.get(self.selected_index) else {
+            return false;
+        };
+        let label = item.label.clone();
+        if self
+            .item_extras
+            .get(&label)
+            .is_some_and(|e| e.resolved)
+        {
+            return false;
+        }
+        let data = self
+            .item_extras
+            .get(&label)
+            .and_then(|e| e.data.clone());
+        let Some(resolved) = hook(item, data.as_ref()) else {
+            return false;
+        };
+
+        if let Some((filt_item, _)) = self.filtered_items.get_mut(self.selected_index) {
+            if let Some(d) = resolved.detail.clone() {
+                filt_item.detail = Some(d);
+            }
+            if let Some(doc) = resolved.documentation.clone() {
+                filt_item.documentation = Some(doc);
+            }
+            if let Some(ins) = resolved.insert_text.clone() {
+                filt_item.insert_text = Some(ins);
+            }
+        }
+        for orig in &mut self.all_items {
+            if orig.label == label {
+                if let Some(d) = resolved.detail.clone() {
+                    orig.detail = Some(d);
+                }
+                if let Some(doc) = resolved.documentation.clone() {
+                    orig.documentation = Some(doc);
+                }
+                if let Some(ins) = resolved.insert_text.clone() {
+                    orig.insert_text = Some(ins);
+                }
+            }
+        }
+        let entry = self.item_extras.entry(label).or_default();
+        if !resolved.additional_text_edits.is_empty() {
+            entry.additional_text_edits = resolved.additional_text_edits;
+        }
+        if !resolved.commit_characters.is_empty() {
+            entry.commit_characters = resolved.commit_characters;
+        }
+        entry.resolved = true;
+        true
+    }
+
+    /// Returns `true` if typing `ch` should commit the currently selected completion item.
+    pub fn is_commit_character(&self, ch: char) -> bool {
+        if !self.is_visible {
+            return false;
+        }
+        let Some(sel) = self.selected_item() else {
+            return false;
+        };
+        if let Some(extras) = self.item_extras.get(&sel.label) {
+            if !extras.commit_characters.is_empty() {
+                return extras.commit_characters.contains(&ch);
+            }
+        }
+        self.default_commit_characters.contains(&ch)
     }
 
     fn adjust_scroll(&mut self) {
@@ -399,46 +611,137 @@ impl AutocompleteWidget {
             .map(|(item, _)| item)
     }
 
-    /// Commits the currently selected item into the piece table buffer,
-    /// updating undo history and moving the cursor.
+    /// Commits the currently selected item into the piece table buffer (UTF-16-safe),
+    /// applying any `additionalTextEdits` (such as auto-imports) and updating undo history.
     pub fn commit(
         &mut self,
         buffer: &mut PieceTable,
         cursor_state: &mut CursorState,
         undo_stack: &mut UndoRedoStack,
     ) -> Option<CompletionItem> {
+        self.commit_internal(buffer, cursor_state, undo_stack, None)
+    }
+
+    /// Commits the currently selected item and appends the triggering commit character `ch`
+    /// (e.g. `.`, `(`, `;`) after the inserted completion.
+    pub fn commit_with_character(
+        &mut self,
+        ch: char,
+        buffer: &mut PieceTable,
+        cursor_state: &mut CursorState,
+        undo_stack: &mut UndoRedoStack,
+    ) -> Option<CompletionItem> {
+        self.commit_internal(buffer, cursor_state, undo_stack, Some(ch))
+    }
+
+    fn commit_internal(
+        &mut self,
+        buffer: &mut PieceTable,
+        cursor_state: &mut CursorState,
+        undo_stack: &mut UndoRedoStack,
+        commit_char: Option<char>,
+    ) -> Option<CompletionItem> {
+        self.resolve_selected();
         let item = self.selected_item()?.clone();
+        let extras = self.item_extras.get(&item.label).cloned().unwrap_or_default();
         let current_pos = cursor_state.primary().active;
 
-        // Calculate replacement range: from word start / trigger to current cursor
+        // UTF-16 column range on the trigger line
         let replace_start_pos = if current_pos.line == self.trigger_position.line {
             Position::new(
                 current_pos.line,
-                self.trigger_position
-                    .column
-                    .min(current_pos.column),
+                self.trigger_position.column.min(current_pos.column),
             )
         } else {
             current_pos
         };
 
-        let start_offset = buffer.position_to_offset(replace_start_pos.line, replace_start_pos.column);
+        let start_offset =
+            buffer.position_to_offset(replace_start_pos.line, replace_start_pos.column);
         let end_offset = buffer.position_to_offset(current_pos.line, current_pos.column);
-        let del_len = end_offset.saturating_sub(start_offset);
 
-        let (inserted_text, cursor_rel_offset) = expand_snippet(item.effective_insert_text());
-
-        if del_len > 0 {
-            let deleted = buffer.delete(start_offset, del_len);
-            buffer.insert(start_offset, &inserted_text);
-            undo_stack.push_edit(TextEdit::replace(start_offset, &deleted, &inserted_text));
+        let is_snippet = extras.is_snippet || item.kind == Some(CompletionItemKind::Snippet);
+        let (mut inserted_text, mut cursor_rel_offset) = if is_snippet
+            || item.effective_insert_text().contains('$')
+        {
+            expand_snippet(item.effective_insert_text())
         } else {
-            buffer.insert(start_offset, &inserted_text);
-            undo_stack.push_edit(TextEdit::insert(start_offset, &inserted_text));
+            let s = item.effective_insert_text().to_string();
+            let len = s.len();
+            (s, len)
+        };
+
+        if let Some(ch) = commit_char {
+            // Insert commit char at cursor landing offset (or end) if not already right there
+            let already_present = inserted_text
+                .get(cursor_rel_offset..)
+                .is_some_and(|rest| rest.starts_with(ch));
+            if !already_present {
+                if inserted_text.is_char_boundary(cursor_rel_offset) {
+                    inserted_text.insert(cursor_rel_offset, ch);
+                    cursor_rel_offset += ch.len_utf8();
+                } else {
+                    inserted_text.push(ch);
+                    cursor_rel_offset = inserted_text.len();
+                }
+            }
         }
 
-        // Set cursor to the snippet tabstop or end of inserted text
-        let final_offset = (start_offset + cursor_rel_offset).min(buffer.len());
+        // Convert primary edit + all `additionalTextEdits` into UTF-8 byte offsets before mutating.
+        let mut all_edits: Vec<(usize, usize, String, bool)> =
+            Vec::with_capacity(1 + extras.additional_text_edits.len());
+        all_edits.push((start_offset, end_offset, inserted_text.clone(), true));
+
+        for add_edit in &extras.additional_text_edits {
+            let s = buffer
+                .position_to_offset(add_edit.range.start.line, add_edit.range.start.column)
+                .min(buffer.len());
+            let e = buffer
+                .position_to_offset(add_edit.range.end.line, add_edit.range.end.column)
+                .min(buffer.len());
+            let (s, e) = if s <= e { (s, e) } else { (e, s) };
+            // Skip overlapping additional edits that collide with the primary replacement range
+            if e <= start_offset || s >= end_offset {
+                all_edits.push((s, e, add_edit.new_text.clone(), false));
+            }
+        }
+
+        // Sort descending by start offset so applying edits never invalidates earlier offsets
+        all_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+        let mut primary_final_start = start_offset;
+        for (s, e, ref new_text, is_primary) in &all_edits {
+            if !is_primary && *e <= start_offset {
+                let delta = new_text.len() as isize - (*e - *s) as isize;
+                primary_final_start = (primary_final_start as isize + delta).max(0) as usize;
+            }
+        }
+
+        let mut undo_edits = Vec::with_capacity(all_edits.len());
+        for (s, e, new_text, _) in all_edits {
+            let del_len = e.saturating_sub(s);
+            if del_len > 0 {
+                let deleted = buffer.delete(s, del_len);
+                buffer.insert(s, &new_text);
+                undo_edits.push(TextEdit::replace(s, &deleted, &new_text));
+            } else if !new_text.is_empty() {
+                buffer.insert(s, &new_text);
+                undo_edits.push(TextEdit::insert(s, &new_text));
+            }
+        }
+
+        if undo_edits.len() == 1 {
+            undo_stack.push_edit(undo_edits.remove(0));
+        } else if !undo_edits.is_empty() {
+            undo_stack.begin_group();
+            for edit in undo_edits {
+                undo_stack.push_edit(edit);
+            }
+            undo_stack.end_group();
+        }
+
+        // Land cursor safely on a UTF-8 char boundary & convert back to UTF-16 Position
+        let final_offset = (primary_final_start + cursor_rel_offset).min(buffer.len());
         let (new_line, new_col) = buffer.offset_to_position(final_offset);
         cursor_state.set_primary(Position::new(new_line, new_col));
 
@@ -473,11 +776,9 @@ impl AutocompleteWidget {
             return;
         }
 
-        // Determine list position anchored at cursor
         let mut list_x = cursor_anchor.x;
         let mut list_y = cursor_anchor.y + font.line_height + 2.0;
 
-        // Flip above if overflowing bottom (or if cursor_anchor.y + line_height overflows)
         if !list_y.is_finite()
             || !(list_y + list_h).is_finite()
             || list_y + list_h > editor_bounds.max_y() - 10.0
@@ -485,7 +786,6 @@ impl AutocompleteWidget {
             list_y = (cursor_anchor.y - list_h - 2.0).max(editor_bounds.min_y());
         }
 
-        // Clamp horizontally
         if !(list_x + list_w).is_finite() || list_x + list_w > editor_bounds.max_x() - 10.0 {
             list_x = (editor_bounds.max_x() - list_w - 10.0).max(editor_bounds.min_x());
         }
@@ -496,7 +796,6 @@ impl AutocompleteWidget {
         }
         *self.last_bounds.lock() = Some(list_rect);
 
-        // 1. Popover background & border
         let bg_color = theme.widgets.suggest_bg;
         let border_color = theme.widgets.suggest_border;
         scene.push_finite_quad(
@@ -505,7 +804,6 @@ impl AutocompleteWidget {
                 .with_border_edges(border_color, Edges::all(1.0)),
         );
 
-        // 2. Render visible items
         let start_idx = self.scroll_offset;
         let end_idx = (start_idx + self.max_visible).min(self.filtered_items.len());
 
@@ -524,16 +822,17 @@ impl AutocompleteWidget {
                 break;
             }
 
-            // Item highlight
             if is_selected {
                 scene.push_finite_quad(
                     Quad::new(item_rect)
                         .with_background(theme.widgets.suggest_selected_bg)
-                        .with_border_edges(theme.activity_bar_active_border, Edges::new(0.0, 0.0, 0.0, 2.0)),
+                        .with_border_edges(
+                            theme.activity_bar_active_border,
+                            Edges::new(0.0, 0.0, 0.0, 2.0),
+                        ),
                 );
             }
 
-            // Kind icon, as in VS Code's suggest widget
             let kind = item.kind.unwrap_or(CompletionItemKind::Text);
             let badge_sym = codicon(kind.codicon_name()).unwrap_or('?');
             let badge_color = kind.badge_color();
@@ -550,31 +849,40 @@ impl AutocompleteWidget {
                 .with_font_family(CODICON_FONT_FAMILY),
             );
 
-            // Item label
             let label_x = badge_x + 18.0;
             let label_fg = if is_selected {
                 theme.command_palette_fg
             } else {
                 theme.editor_foreground
             };
+            let is_deprecated = self
+                .item_extras
+                .get(&item.label)
+                .is_some_and(|e| e.deprecated);
 
-            let label_text = item.label.clone();
-            scene.push_finite_text(
-                GlyphRun::new(
-                    label_text,
-                    Point::new(label_x, badge_y),
-                    Rect::from_xywh(label_x, badge_y, 140.0, font.line_height),
-                    label_fg,
-                    font.font_size,
-                )
-                .with_font_metrics(font),
-            );
+            let mut run = GlyphRun::new(
+                item.label.clone(),
+                Point::new(label_x, badge_y),
+                Rect::from_xywh(label_x, badge_y, 140.0, font.line_height),
+                label_fg,
+                font.font_size,
+            )
+            .with_font_metrics(font);
+            if is_deprecated {
+                run.strikethrough = true;
+            }
+            scene.push_finite_text(run);
 
-            // Item detail (type/signature preview)
             if let Some(detail) = &item.detail {
                 let detail_fg = Rgba::new(0.60, 0.60, 0.60, 0.85);
                 let detail_size = font.font_size * 0.85;
-                let raw_detail_w = font.measure_styled_text(detail, &font.font_family, detail_size, false, true);
+                let raw_detail_w = font.measure_styled_text(
+                    detail,
+                    &font.font_family,
+                    detail_size,
+                    false,
+                    true,
+                );
                 let detail_w = if raw_detail_w.is_finite() {
                     raw_detail_w.clamp(0.0, 90.0)
                 } else {
@@ -595,26 +903,26 @@ impl AutocompleteWidget {
             }
         }
 
-        // 3. Detail & Documentation Preview Panel
         if self.show_documentation {
             if let Some(selected) = self.selected_item() {
                 if selected.detail.is_some() || selected.documentation.is_some() {
                     let doc_w = 280.0f32;
                     let doc_h = list_h.max(120.0);
 
-                    // Position to right of list by default, or left if no space
                     let mut doc_x = list_x + list_w + 4.0;
-                    if !(doc_x + doc_w).is_finite() || doc_x + doc_w > editor_bounds.max_x() - 10.0 {
+                    if !(doc_x + doc_w).is_finite() || doc_x + doc_w > editor_bounds.max_x() - 10.0
+                    {
                         if list_x - doc_w - 4.0 >= editor_bounds.min_x() {
                             doc_x = list_x - doc_w - 4.0;
                         } else {
-                            doc_x = (editor_bounds.max_x() - doc_w - 10.0).max(editor_bounds.min_x());
+                            doc_x =
+                                (editor_bounds.max_x() - doc_w - 10.0).max(editor_bounds.min_x());
                         }
                     }
 
-                    // Clamp vertically so documentation does not overflow bottom
                     let mut doc_y = list_y;
-                    if !(doc_y + doc_h).is_finite() || doc_y + doc_h > editor_bounds.max_y() - 10.0 {
+                    if !(doc_y + doc_h).is_finite() || doc_y + doc_h > editor_bounds.max_y() - 10.0
+                    {
                         doc_y = (editor_bounds.max_y() - doc_h - 10.0).max(editor_bounds.min_y());
                     }
 
@@ -624,7 +932,6 @@ impl AutocompleteWidget {
                     }
                     *self.last_doc_bounds.lock() = Some(doc_rect);
 
-                    // Background & border
                     scene.push_finite_quad(
                         Quad::new(doc_rect)
                             .with_background(theme.widgets.widget_bg)
@@ -636,7 +943,6 @@ impl AutocompleteWidget {
                         return;
                     }
 
-                    // Header: Detail (type signature)
                     if let Some(detail) = &selected.detail {
                         if cur_y.is_finite() && (cur_y + font.line_height).is_finite() {
                             scene.push_finite_text(
@@ -657,18 +963,21 @@ impl AutocompleteWidget {
                             );
                             cur_y += font.line_height + 4.0;
 
-                            // Separator line
                             if cur_y.is_finite() && (cur_y + 1.0).is_finite() {
                                 scene.push_finite_quad(
-                                    Quad::new(Rect::from_xywh(doc_x + 8.0, cur_y, doc_w - 16.0, 1.0))
-                                        .with_background(border_color),
+                                    Quad::new(Rect::from_xywh(
+                                        doc_x + 8.0,
+                                        cur_y,
+                                        doc_w - 16.0,
+                                        1.0,
+                                    ))
+                                    .with_background(border_color),
                                 );
                                 cur_y += 6.0;
                             }
                         }
                     }
 
-                    // Body: Documentation text
                     if let Some(doc) = &selected.documentation {
                         let doc_fg = Rgba::new(0.80, 0.80, 0.80, 1.0);
                         for line in doc.lines() {
@@ -747,7 +1056,6 @@ mod tests {
         let score_subseq = fuzzy_match("collect", "cl").unwrap();
         assert!(score_prefix >= score_subseq);
 
-        // UTF-8 multi-byte characters must not panic
         assert!(fuzzy_match("日本語_test", "a").is_none());
         assert!(fuzzy_match("✓_check", "✓").is_some());
         assert!(fuzzy_match("✓_check", "c").is_some());
@@ -774,23 +1082,19 @@ mod tests {
         assert!(widget.is_visible);
         assert_eq!(widget.filtered_items.len(), 3);
 
-        // Filter by "cl"
         widget.update_filter("cl");
         assert_eq!(widget.filtered_items.len(), 2);
         assert_eq!(widget.selected_item().unwrap().label, "clone");
 
-        // Navigate down
         widget.select_next();
         assert_eq!(widget.selected_item().unwrap().label, "collect");
 
-        // Navigate up
         widget.select_prev();
         assert_eq!(widget.selected_item().unwrap().label, "clone");
 
-        // Commit into piece table
         let mut buffer = PieceTable::from_str("let x = foo.cl;");
         let mut cursor_state = CursorState::new();
-        cursor_state.set_primary(Position::new(0, 14)); // cursor after "cl"
+        cursor_state.set_primary(Position::new(0, 14));
         let mut undo_stack = UndoRedoStack::new();
 
         let committed = widget.commit(&mut buffer, &mut cursor_state, &mut undo_stack);
@@ -835,7 +1139,6 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
         let base_font = FontMetrics::default_monospace();
 
-        // Invalid font metrics (negative/NaN/Inf char_width or font_size) must emit nothing
         for bad_font in [
             FontMetrics {
                 char_width: f32::NAN,
@@ -869,7 +1172,6 @@ mod tests {
             assert!(scene.is_empty());
         }
 
-        // Extreme bounds & extreme line_height combinations must emit zero non-finite nodes
         for (anchor, bounds, lh) in [
             (
                 Point::new(100.0, 2.5e38),
@@ -913,5 +1215,66 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_autocomplete_utf16_resolve_additional_edits_commit_chars_and_quick_suggestions() {
+        // Quick suggestions checks
+        let qcfg = QuickSuggestionsConfig::default();
+        assert!(should_trigger_quick_suggest("let 🚀 = foo", 12, false, false, &qcfg));
+        assert!(!should_trigger_quick_suggest("// foo", 6, true, false, &qcfg));
+        assert!(!should_trigger_quick_suggest("\"foo\"", 4, false, true, &qcfg));
+
+        let mut widget = AutocompleteWidget::new();
+        widget.set_resolve_hook(Arc::new(|item, _data| {
+            if item.label == "HashMap" {
+                Some(ResolvedCompletionItem {
+                    detail: Some("std::collections::HashMap".into()),
+                    documentation: Some("A hash map implemented with quadratic probing.".into()),
+                    insert_text: None,
+                    additional_text_edits: vec![CompletionTextEdit {
+                        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                        new_text: "use std::collections::HashMap;\n".into(),
+                    }],
+                    commit_characters: vec![':', '('],
+                })
+            } else {
+                None
+            }
+        }));
+
+        widget.show(
+            vec![CompletionItem::new("HashMap").with_kind(CompletionItemKind::Struct)],
+            Position::new(1, 10), // UTF-16 col after "let 🚀 = " ("let "(4) + "🚀"(2) + " = "(3) = 9? check exact!)
+            None,
+        );
+
+        // Verify resolve hook populated detail/doc/commit_characters automatically on show
+        let sel = widget.selected_item().unwrap();
+        assert_eq!(sel.detail.as_deref(), Some("std::collections::HashMap"));
+        assert!(sel.documentation.is_some());
+        assert!(widget.is_commit_character(':'));
+        assert!(!widget.is_commit_character('x'));
+
+        // UTF-16 safe commit with emoji prefix + additionalTextEdits auto-import + commit char `:`
+        let mut buffer = PieceTable::from_str("\nlet 🚀 = Hash");
+        // Line 1: "let "(4) + "🚀"(2) + " = "(3) = 9 -> "Hash" starts at UTF-16 col 9, ends at 13
+        widget.trigger_position = Position::new(1, 9);
+        let mut cursor_state = CursorState::new();
+        cursor_state.set_primary(Position::new(1, 13));
+        let mut undo_stack = UndoRedoStack::new();
+
+        let committed =
+            widget.commit_with_character(':', &mut buffer, &mut cursor_state, &mut undo_stack);
+        assert!(committed.is_some());
+        assert_eq!(
+            buffer.to_string(),
+            "use std::collections::HashMap;\n\nlet 🚀 = HashMap:"
+        );
+        // Cursor landed on line 2 right after `HashMap:` (UTF-16 col 17)
+        assert_eq!(cursor_state.primary().active, Position::new(2, 17));
+        // Single grouped undo reverses both completion AND auto-import!
+        assert!(undo_stack.undo(&mut buffer).is_some());
+        assert_eq!(buffer.to_string(), "\nlet 🚀 = Hash");
     }
 }

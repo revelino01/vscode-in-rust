@@ -1,4 +1,8 @@
-//! Code folding range detection, collapse state, and visible-line navigation.
+//! Code folding range detection (LSP `textDocument/foldingRange`, brace, indentation,
+//! comment, import, marker, and manual), Fold Levels 1–7, kind-specific folding,
+//! visible-line navigation, and serializable persistent fold state.
+
+#![forbid(unsafe_code)]
 
 use crate::model::piece_table::PieceTable;
 use serde::{Deserialize, Serialize};
@@ -34,10 +38,58 @@ impl FoldingRange {
     }
 }
 
+/// LSP `textDocument/foldingRange` item convertible into a `FoldingRange`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LspFoldingRange {
+    pub start_line: usize,
+    pub start_character: Option<usize>,
+    pub end_line: usize,
+    pub end_character: Option<usize>,
+    /// Optional LSP kind string (`"comment"`, `"imports"`, `"region"`).
+    pub kind: Option<String>,
+    pub collapsed_text: Option<String>,
+}
+
+impl LspFoldingRange {
+    pub fn into_folding_range(self) -> Option<FoldingRange> {
+        if self.end_line <= self.start_line {
+            return None;
+        }
+        let kind = match self.kind.as_deref() {
+            Some("comment") => FoldingRangeKind::Comment,
+            Some("imports") => FoldingRangeKind::Imports,
+            Some("region") => FoldingRangeKind::Region,
+            _ => FoldingRangeKind::Brace,
+        };
+        Some(FoldingRange::new(self.start_line, self.end_line, kind))
+    }
+}
+
+/// Custom language folding marker prefixes (e.g., `#region` / `#endregion`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FoldingMarkers {
+    pub start_marker: String,
+    pub end_marker: String,
+}
+
+/// Serializable persistent fold state stored across sessions per document URI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct FoldingPersistenceState {
+    pub version: u32,
+    pub collapsed_starts: Vec<usize>,
+    pub manual_ranges: Vec<FoldingRange>,
+}
+
+impl FoldingPersistenceState {
+    pub const CURRENT_VERSION: u32 = 1;
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FoldingModel {
     ranges: Vec<FoldingRange>,
+    lsp_ranges: Vec<FoldingRange>,
     manual_ranges: Vec<FoldingRange>,
+    custom_markers: Option<FoldingMarkers>,
     pub collapsed: BTreeSet<usize>,
 }
 
@@ -48,6 +100,14 @@ impl FoldingModel {
 
     pub fn ranges(&self) -> &[FoldingRange] {
         &self.ranges
+    }
+
+    pub fn lsp_ranges(&self) -> &[FoldingRange] {
+        &self.lsp_ranges
+    }
+
+    pub fn manual_ranges(&self) -> &[FoldingRange] {
+        &self.manual_ranges
     }
 
     pub fn range_at(&self, start_line: usize) -> Option<&FoldingRange> {
@@ -69,6 +129,43 @@ impl FoldingModel {
 
     pub fn has_collapsed(&self) -> bool {
         !self.collapsed.is_empty()
+    }
+
+    /// Set custom marker folding pairs (from `language-configuration.json` `folding.markers`).
+    pub fn set_custom_markers(&mut self, markers: Option<FoldingMarkers>) {
+        self.custom_markers = markers;
+    }
+
+    /// Supply ranges received from LSP `textDocument/foldingRange`.
+    /// Preserves existing collapsed states whose start lines remain valid and keeps manual ranges.
+    pub fn set_lsp_ranges(&mut self, lsp: Vec<LspFoldingRange>, line_count: usize) {
+        self.lsp_ranges = lsp
+            .into_iter()
+            .filter_map(LspFoldingRange::into_folding_range)
+            .filter(|r| r.end_line < line_count)
+            .collect();
+        self.rebuild_effective_ranges_from_lsp(line_count);
+    }
+
+    /// Clear LSP folding ranges so subsequent `recompute` uses local syntax/indentation detection.
+    pub fn clear_lsp_ranges(&mut self) {
+        self.lsp_ranges.clear();
+    }
+
+    fn rebuild_effective_ranges_from_lsp(&mut self, line_count: usize) {
+        if self.lsp_ranges.is_empty() {
+            return;
+        }
+        let mut combined = self.lsp_ranges.clone();
+        for mr in &self.manual_ranges {
+            if mr.end_line < line_count && mr.end_line > mr.start_line {
+                combined.push(mr.clone());
+            }
+        }
+        self.ranges = combined;
+        self.normalize_ranges();
+        let valid_starts: BTreeSet<usize> = self.ranges.iter().map(|r| r.start_line).collect();
+        self.collapsed.retain(|s| valid_starts.contains(s));
     }
 
     pub fn fold(&mut self, line: usize) -> bool {
@@ -106,6 +203,178 @@ impl FoldingModel {
         self.collapsed.clear();
     }
 
+    /// Fold all ranges recursively starting at or nested inside `line`.
+    pub fn fold_recursively(&mut self, line: usize) -> usize {
+        let Some(root) = self.range_at(line).cloned() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for r in &self.ranges {
+            if r.start_line >= root.start_line
+                && r.end_line <= root.end_line
+                && self.collapsed.insert(r.start_line)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Unfold `line` and every nested range contained within it.
+    pub fn unfold_recursively(&mut self, line: usize) -> usize {
+        let Some(root) = self.range_at(line).cloned() else {
+            return 0;
+        };
+        let mut count = 0usize;
+        for r in &self.ranges {
+            if r.start_line >= root.start_line
+                && r.end_line <= root.end_line
+                && self.collapsed.remove(&r.start_line)
+            {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Computes 1-based nesting depth (`1..`) for each range in `self.ranges`.
+    /// Level 1 = outermost top-level ranges; level 2 = direct children of level 1; etc.
+    pub fn range_levels(&self) -> Vec<(usize, usize)> {
+        // Use outermost range per start_line for canonical nesting computation.
+        let mut unique: Vec<&FoldingRange> = Vec::new();
+        for r in &self.ranges {
+            if let Some(last) = unique.last_mut() {
+                if last.start_line == r.start_line {
+                    if r.end_line > last.end_line {
+                        *last = r;
+                    }
+                    continue;
+                }
+            }
+            unique.push(r);
+        }
+
+        let mut stack: Vec<usize> = Vec::new(); // end_line of enclosing ranges
+        let mut levels = Vec::with_capacity(unique.len());
+        for r in unique {
+            while let Some(&top_end) = stack.last() {
+                if r.start_line > top_end {
+                    stack.pop();
+                } else {
+                    break;
+                }
+            }
+            let level = stack.len() + 1;
+            levels.push((r.start_line, level));
+            stack.push(r.end_line);
+        }
+        levels
+    }
+
+    /// VS Code `editor.foldLevel1` .. `editor.foldLevel7`:
+    /// Folds all ranges at nesting `level` (`1..=7`) while unfolding ranges at shallower levels
+    /// (`< level`) so the target nesting depth is cleanly revealed.
+    /// Returns the number of ranges folded at `level`.
+    pub fn fold_level(&mut self, level: usize) -> usize {
+        if !(1..=7).contains(&level) {
+            return 0;
+        }
+        let levels = self.range_levels();
+        let mut folded = 0usize;
+        for (start_line, depth) in levels {
+            if depth < level {
+                self.collapsed.remove(&start_line);
+            } else if depth == level {
+                self.collapsed.insert(start_line);
+                folded += 1;
+            }
+        }
+        folded
+    }
+
+    /// Unfolds all ranges at nesting depth `<= level` (`1..=7`).
+    pub fn unfold_level(&mut self, level: usize) -> usize {
+        if !(1..=7).contains(&level) {
+            return 0;
+        }
+        let levels = self.range_levels();
+        let mut unfolded = 0usize;
+        for (start_line, depth) in levels {
+            if depth <= level && self.collapsed.remove(&start_line) {
+                unfolded += 1;
+            }
+        }
+        unfolded
+    }
+
+    /// Fold all ranges matching `kind`.
+    pub fn fold_by_kind(&mut self, kind: FoldingRangeKind) -> usize {
+        let mut count = 0usize;
+        for r in &self.ranges {
+            if r.kind == kind && self.collapsed.insert(r.start_line) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Unfold all ranges matching `kind`.
+    pub fn unfold_by_kind(&mut self, kind: FoldingRangeKind) -> usize {
+        let mut count = 0usize;
+        for r in &self.ranges {
+            if r.kind == kind && self.collapsed.remove(&r.start_line) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Fold all comment blocks (`FoldingRangeKind::Comment`).
+    pub fn fold_all_comments(&mut self) -> usize {
+        self.fold_by_kind(FoldingRangeKind::Comment)
+    }
+
+    /// Fold all `#region` / marker blocks (`FoldingRangeKind::Region`).
+    pub fn fold_all_regions(&mut self) -> usize {
+        self.fold_by_kind(FoldingRangeKind::Region)
+    }
+
+    /// Unfold all `#region` / marker blocks (`FoldingRangeKind::Region`).
+    pub fn unfold_all_regions(&mut self) -> usize {
+        self.unfold_by_kind(FoldingRangeKind::Region)
+    }
+
+    /// Fold all import / `use` blocks (`FoldingRangeKind::Imports`).
+    pub fn fold_all_imports(&mut self) -> usize {
+        self.fold_by_kind(FoldingRangeKind::Imports)
+    }
+
+    /// Create and immediately collapse a manual folding range (`Create Folding Range from Selection`).
+    pub fn create_manual_fold(&mut self, start_line: usize, end_line: usize) -> bool {
+        if end_line <= start_line {
+            return false;
+        }
+        let range = FoldingRange::new(start_line, end_line, FoldingRangeKind::Region);
+        self.add_range(range);
+        self.collapsed.insert(start_line);
+        true
+    }
+
+    /// Remove a manual folding range starting at `start_line` and unfold it.
+    pub fn remove_manual_fold(&mut self, start_line: usize) -> bool {
+        let before = self.manual_ranges.len();
+        self.manual_ranges.retain(|r| r.start_line != start_line);
+        let removed = self.manual_ranges.len() < before;
+        if removed {
+            self.collapsed.remove(&start_line);
+            self.ranges.retain(|r| {
+                r.start_line != start_line
+                    || self.lsp_ranges.iter().any(|l| l.start_line == start_line)
+            });
+        }
+        removed
+    }
+
     pub fn add_range(&mut self, range: FoldingRange) {
         if range.end_line <= range.start_line {
             return;
@@ -116,10 +385,64 @@ impl FoldingModel {
     }
 
     pub fn clear_manual_ranges(&mut self) {
+        if self.manual_ranges.is_empty() {
+            return;
+        }
+        let manual_set: BTreeSet<(usize, usize)> = self
+            .manual_ranges
+            .iter()
+            .map(|r| (r.start_line, r.end_line))
+            .collect();
         self.manual_ranges.clear();
-        // Retain only ranges not exclusively from manual_ranges? Without re-reading buffer,
-        // callers typically recompute afterwards; remove exact manual matches if needed.
-        // Keeping simple: clear manual_ranges; next recompute won't include them.
+        self.ranges
+            .retain(|r| !manual_set.contains(&(r.start_line, r.end_line)));
+        let valid_starts: BTreeSet<usize> = self.ranges.iter().map(|r| r.start_line).collect();
+        self.collapsed.retain(|s| valid_starts.contains(s));
+    }
+
+    /// Capture serializable persistent fold state (collapsed line starts + manual ranges).
+    pub fn save_state(&self) -> FoldingPersistenceState {
+        FoldingPersistenceState {
+            version: FoldingPersistenceState::CURRENT_VERSION,
+            collapsed_starts: self.collapsed.iter().copied().collect(),
+            manual_ranges: self.manual_ranges.clone(),
+        }
+    }
+
+    /// Restore persistent fold state onto an already computed folding model.
+    pub fn restore_state(&mut self, state: &FoldingPersistenceState, line_count: usize) {
+        for mr in &state.manual_ranges {
+            if mr.end_line < line_count && mr.end_line > mr.start_line {
+                if !self.manual_ranges.contains(mr) {
+                    self.manual_ranges.push(mr.clone());
+                }
+                self.ranges.push(mr.clone());
+            }
+        }
+        self.normalize_ranges();
+        let valid_starts: BTreeSet<usize> = self.ranges.iter().map(|r| r.start_line).collect();
+        self.collapsed.clear();
+        for &s in &state.collapsed_starts {
+            if s < line_count && valid_starts.contains(&s) {
+                self.collapsed.insert(s);
+            }
+        }
+    }
+
+    /// Serialize persistent fold state to JSON.
+    pub fn to_persistent_json(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string(&self.save_state())
+    }
+
+    /// Deserialize and restore persistent fold state from JSON.
+    pub fn restore_from_persistent_json(
+        &mut self,
+        json: &str,
+        line_count: usize,
+    ) -> Result<(), serde_json::Error> {
+        let state: FoldingPersistenceState = serde_json::from_str(json)?;
+        self.restore_state(&state, line_count);
+        Ok(())
     }
 
     pub fn is_line_hidden(&self, line: usize) -> bool {
@@ -270,6 +593,7 @@ impl FoldingModel {
 
     pub fn compute_from_buffer(&mut self, buf: &PieceTable, language_id: Option<&str>) {
         self.collapsed.clear();
+        self.lsp_ranges.clear();
         self.recompute_internal(buf, language_id);
     }
 
@@ -298,43 +622,8 @@ impl FoldingModel {
         }
         self.collapsed = next_collapsed;
 
-        let mut next_manual = Vec::with_capacity(self.manual_ranges.len());
-        for r in &self.manual_ranges {
-            if r.end_line <= edit_start_line {
-                next_manual.push(r.clone());
-            } else if lines_delta > 0 {
-                let add = lines_delta as usize;
-                let start_line = if r.start_line > edit_start_line {
-                    r.start_line.saturating_add(add)
-                } else {
-                    r.start_line
-                };
-                let end_line = r.end_line.saturating_add(add);
-                if end_line > start_line {
-                    next_manual.push(FoldingRange::new(start_line, end_line, r.kind));
-                }
-            } else {
-                let del = (-lines_delta) as usize;
-                let del_end = edit_start_line.saturating_add(del);
-                if r.start_line > edit_start_line && r.start_line <= del_end {
-                    continue;
-                }
-                let start_line = if r.start_line > del_end {
-                    r.start_line - del
-                } else {
-                    r.start_line
-                };
-                let end_line = if r.end_line > del_end {
-                    r.end_line - del
-                } else {
-                    edit_start_line.max(start_line)
-                };
-                if end_line > start_line {
-                    next_manual.push(FoldingRange::new(start_line, end_line, r.kind));
-                }
-            }
-        }
-        self.manual_ranges = next_manual;
+        shift_range_list(&mut self.manual_ranges, edit_start_line, lines_delta);
+        shift_range_list(&mut self.lsp_ranges, edit_start_line, lines_delta);
     }
 
     pub fn adjust_for_edit(
@@ -355,8 +644,16 @@ impl FoldingModel {
             self.ranges.clear();
             return;
         }
-        let mut detected = detect_ranges(buf, language_id);
         let line_count = buf.line_count();
+        let mut detected = if !self.lsp_ranges.is_empty() {
+            self.lsp_ranges
+                .iter()
+                .filter(|r| r.end_line < line_count && r.end_line > r.start_line)
+                .cloned()
+                .collect()
+        } else {
+            detect_ranges(buf, language_id, self.custom_markers.as_ref())
+        };
         for mr in &self.manual_ranges {
             if mr.end_line < line_count && mr.end_line > mr.start_line {
                 detected.push(mr.clone());
@@ -368,32 +665,224 @@ impl FoldingModel {
 
     fn normalize_ranges(&mut self) {
         self.ranges.retain(|r| r.end_line > r.start_line);
-        self.ranges
-            .sort_by(|a, b| a.start_line.cmp(&b.start_line).then_with(|| a.end_line.cmp(&b.end_line)));
+        self.ranges.sort_by(|a, b| {
+            a.start_line
+                .cmp(&b.start_line)
+                .then_with(|| a.end_line.cmp(&b.end_line))
+        });
         self.ranges
             .dedup_by(|a, b| a.start_line == b.start_line && a.end_line == b.end_line);
     }
 }
 
-fn detect_ranges(buf: &PieceTable, language_id: Option<&str>) -> Vec<FoldingRange> {
+fn shift_range_list(list: &mut Vec<FoldingRange>, edit_start_line: usize, lines_delta: isize) {
+    let mut next = Vec::with_capacity(list.len());
+    for r in list.iter() {
+        if r.end_line <= edit_start_line {
+            next.push(r.clone());
+        } else if lines_delta > 0 {
+            let add = lines_delta as usize;
+            let start_line = if r.start_line > edit_start_line {
+                r.start_line.saturating_add(add)
+            } else {
+                r.start_line
+            };
+            let end_line = r.end_line.saturating_add(add);
+            if end_line > start_line {
+                next.push(FoldingRange::new(start_line, end_line, r.kind));
+            }
+        } else {
+            let del = (-lines_delta) as usize;
+            let del_end = edit_start_line.saturating_add(del);
+            if r.start_line > edit_start_line && r.start_line <= del_end {
+                continue;
+            }
+            let start_line = if r.start_line > del_end {
+                r.start_line - del
+            } else {
+                r.start_line
+            };
+            let end_line = if r.end_line > del_end {
+                r.end_line - del
+            } else {
+                edit_start_line.max(start_line)
+            };
+            if end_line > start_line {
+                next.push(FoldingRange::new(start_line, end_line, r.kind));
+            }
+        }
+    }
+    *list = next;
+}
+
+fn detect_ranges(
+    buf: &PieceTable,
+    language_id: Option<&str>,
+    custom_markers: Option<&FoldingMarkers>,
+) -> Vec<FoldingRange> {
     let lang = language_id.unwrap_or("plaintext").to_ascii_lowercase();
     let line_count = buf.line_count();
     if line_count <= 1 {
         return Vec::new();
     }
 
-    match lang.as_str() {
+    let mut ranges = match lang.as_str() {
         "markdown" | "md" => detect_markdown_ranges(buf, line_count),
-        "python" | "py" => detect_indentation_ranges(buf, line_count),
+        "python" | "py" => {
+            let mut r = detect_indentation_ranges(buf, line_count);
+            r.extend(detect_import_and_line_comment_ranges(buf, line_count, &lang));
+            r
+        }
         "plaintext" | "text" | "" => detect_indentation_ranges(buf, line_count),
         _ => {
-            let mut ranges = detect_brace_and_comment_ranges(buf, line_count, &lang);
-            if ranges.is_empty() {
-                ranges = detect_indentation_ranges(buf, line_count);
+            let mut r = detect_brace_and_comment_ranges(buf, line_count, &lang);
+            if r.is_empty() {
+                r = detect_indentation_ranges(buf, line_count);
             }
-            ranges
+            r.extend(detect_import_and_line_comment_ranges(buf, line_count, &lang));
+            r
+        }
+    };
+
+    ranges.extend(detect_marker_ranges(buf, line_count, custom_markers));
+    ranges
+}
+
+fn detect_marker_ranges(
+    buf: &PieceTable,
+    line_count: usize,
+    custom: Option<&FoldingMarkers>,
+) -> Vec<FoldingRange> {
+    let mut ranges = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+
+    for line_idx in 0..line_count {
+        let line = buf.get_line_content(line_idx).unwrap_or_default();
+        let trimmed = line.trim();
+        if let Some(m) = custom {
+            if !m.start_marker.is_empty() && trimmed.contains(&m.start_marker) {
+                stack.push(line_idx);
+                continue;
+            }
+            if !m.end_marker.is_empty() && trimmed.contains(&m.end_marker) {
+                if let Some(start) = stack.pop() {
+                    if line_idx > start {
+                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Standard multi-language region markers (`# region`, `<!-- #region`, `/* #region`, `-- #region`)
+        let body = trimmed
+            .strip_prefix('#')
+            .or_else(|| trimmed.strip_prefix("<!--"))
+            .or_else(|| trimmed.strip_prefix("/*"))
+            .or_else(|| trimmed.strip_prefix("--"))
+            .map(str::trim_start);
+        if let Some(b) = body {
+            if b.starts_with("#region") || b.starts_with("region ") || b == "region" {
+                stack.push(line_idx);
+            } else if b.starts_with("#endregion") || b.starts_with("endregion") {
+                if let Some(start) = stack.pop() {
+                    if line_idx > start {
+                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                    }
+                }
+            }
         }
     }
+    ranges
+}
+
+fn is_import_line(trimmed: &str, lang: &str) -> bool {
+    match lang {
+        "rust" | "rs" => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("pub use ")
+                || trimmed.starts_with("pub(crate) use ")
+                || trimmed.starts_with("extern crate ")
+        }
+        "python" | "py" => trimmed.starts_with("import ") || trimmed.starts_with("from "),
+        "javascript" | "typescript" | "js" | "ts" | "javascriptreact" | "typescriptreact" => {
+            trimmed.starts_with("import ") || trimmed.starts_with("import{")
+        }
+        "c" | "cpp" | "c++" => trimmed.starts_with("#include "),
+        "go" | "java" | "kotlin" | "swift" => trimmed.starts_with("import "),
+        "csharp" | "cs" => trimmed.starts_with("using "),
+        _ => false,
+    }
+}
+
+fn is_single_line_comment(trimmed: &str, lang: &str) -> bool {
+    match lang {
+        "python" | "py" | "yaml" | "yml" | "toml" | "shellscript" | "sh" | "bash" => {
+            trimmed.starts_with('#')
+                && !trimmed.starts_with("#region")
+                && !trimmed.starts_with("#endregion")
+                && !trimmed.starts_with("# region")
+                && !trimmed.starts_with("# endregion")
+        }
+        "sql" | "lua" | "haskell" => trimmed.starts_with("--"),
+        _ => {
+            trimmed.starts_with("//")
+                && !trimmed[2..].trim_start().starts_with("#region")
+                && !trimmed[2..].trim_start().starts_with("#endregion")
+                && !trimmed[2..].trim_start().starts_with("region ")
+                && !trimmed[2..].trim_start().starts_with("endregion")
+                && trimmed[2..].trim() != "region"
+        }
+    }
+}
+
+fn detect_import_and_line_comment_ranges(
+    buf: &PieceTable,
+    line_count: usize,
+    lang: &str,
+) -> Vec<FoldingRange> {
+    let mut ranges = Vec::new();
+    let mut import_start: Option<usize> = None;
+    let mut import_end = 0usize;
+    let mut comment_start: Option<usize> = None;
+    let mut comment_end = 0usize;
+
+    let flush = |start: &mut Option<usize>, end: usize, kind: FoldingRangeKind, out: &mut Vec<FoldingRange>| {
+        if let Some(s) = start.take() {
+            if end > s {
+                out.push(FoldingRange::new(s, end, kind));
+            }
+        }
+    };
+
+    for line_idx in 0..line_count {
+        let line = buf.get_line_content(line_idx).unwrap_or_default();
+        let trimmed = line.trim();
+
+        if is_import_line(trimmed, lang) {
+            flush(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
+            if import_start.is_none() {
+                import_start = Some(line_idx);
+            }
+            import_end = line_idx;
+            continue;
+        }
+        if is_single_line_comment(trimmed, lang) {
+            flush(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
+            if comment_start.is_none() {
+                comment_start = Some(line_idx);
+            }
+            comment_end = line_idx;
+            continue;
+        }
+        // Blank lines break comment runs; imports also break on non-import lines.
+        flush(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
+        flush(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
+    }
+
+    flush(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
+    flush(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
+    ranges
 }
 
 fn detect_markdown_ranges(buf: &PieceTable, line_count: usize) -> Vec<FoldingRange> {
@@ -406,15 +895,21 @@ fn detect_markdown_ranges(buf: &PieceTable, line_count: usize) -> Vec<FoldingRan
         let line = buf.get_line_content(line_idx).unwrap_or_default();
         let trimmed = line.trim_start();
         if !trimmed.is_empty() {
-            // Check fenced code block
             let first = trimmed.chars().next();
             if let Some(fc) = first.filter(|&c| c == '`' || c == '~') {
                 let flen = trimmed.chars().take_while(|&c| c == fc).count();
                 if flen >= 3 {
                     if let Some((start, open_ch, open_len)) = fence_start {
-                        if fc == open_ch && flen >= open_len && trimmed[flen * fc.len_utf8()..].trim().is_empty() {
+                        if fc == open_ch
+                            && flen >= open_len
+                            && trimmed[flen * fc.len_utf8()..].trim().is_empty()
+                        {
                             if line_idx > start {
-                                ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                                ranges.push(FoldingRange::new(
+                                    start,
+                                    line_idx,
+                                    FoldingRangeKind::Region,
+                                ));
                             }
                             fence_start = None;
                             last_non_blank_line = line_idx;
@@ -431,13 +926,19 @@ fn detect_markdown_ranges(buf: &PieceTable, line_count: usize) -> Vec<FoldingRan
             if fence_start.is_none() && trimmed.starts_with('#') {
                 let hashes = trimmed.chars().take_while(|&c| c == '#').count();
                 let after = trimmed[hashes..].chars().next();
-                if (1..=6).contains(&hashes) && (after.is_none() || matches!(after, Some(' ' | '\t'))) {
+                if (1..=6).contains(&hashes)
+                    && (after.is_none() || matches!(after, Some(' ' | '\t')))
+                {
                     while let Some(&(top_line, top_level)) = heading_stack.last() {
                         if top_level >= hashes {
                             heading_stack.pop();
                             let end_line = last_non_blank_line.min(line_idx.saturating_sub(1));
                             if end_line > top_line {
-                                ranges.push(FoldingRange::new(top_line, end_line, FoldingRangeKind::Region));
+                                ranges.push(FoldingRange::new(
+                                    top_line,
+                                    end_line,
+                                    FoldingRangeKind::Region,
+                                ));
                             }
                         } else {
                             break;
@@ -453,7 +954,11 @@ fn detect_markdown_ranges(buf: &PieceTable, line_count: usize) -> Vec<FoldingRan
 
     while let Some((top_line, _)) = heading_stack.pop() {
         if last_non_blank_line > top_line {
-            ranges.push(FoldingRange::new(top_line, last_non_blank_line, FoldingRangeKind::Region));
+            ranges.push(FoldingRange::new(
+                top_line,
+                last_non_blank_line,
+                FoldingRangeKind::Region,
+            ));
         }
     }
 
@@ -518,7 +1023,6 @@ fn is_single_line_char_literal(bytes: &[u8], quote_idx: usize) -> Option<usize> 
         return None;
     }
     if bytes[quote_idx + 1] == b'\\' {
-        // Escaped char literal like '\n', '\'', '\\', '\x7f', '\u{1234}'
         let mut i = quote_idx + 2;
         if i < n {
             i += 1;
@@ -534,7 +1038,6 @@ fn is_single_line_char_literal(bytes: &[u8], quote_idx: usize) -> Option<usize> 
         }
         None
     } else {
-        // Simple 'x' char literal (or multi-byte UTF-8 single char)
         let rest = std::str::from_utf8(&bytes[quote_idx + 1..]).ok()?;
         let mut chars = rest.chars();
         let ch = chars.next()?;
@@ -562,8 +1065,10 @@ fn detect_brace_and_comment_ranges(
     let mut ranges = Vec::new();
     let is_rust = matches!(lang, "rust" | "rs");
     let track_brackets = matches!(lang, "json" | "jsonc");
-    let allow_backtick_template = matches!(lang, "javascript" | "typescript" | "js" | "ts");
-    let allow_single_quote_string = matches!(lang, "javascript" | "typescript" | "js" | "ts");
+    let allow_backtick_template =
+        matches!(lang, "javascript" | "typescript" | "js" | "ts" | "javascriptreact" | "typescriptreact");
+    let allow_single_quote_string =
+        matches!(lang, "javascript" | "typescript" | "js" | "ts" | "javascriptreact" | "typescriptreact");
     let allow_multiline_double_quote = is_rust;
 
     let mut in_block_comment_start: Option<usize> = None;
@@ -581,9 +1086,14 @@ fn detect_brace_and_comment_ranges(
             && trimmed.starts_with("//")
         {
             let comment_body = trimmed[2..].trim_start();
-            if comment_body.starts_with("#region") || comment_body.starts_with("region ") || comment_body == "region" {
+            if comment_body.starts_with("#region")
+                || comment_body.starts_with("region ")
+                || comment_body == "region"
+            {
                 region_stack.push(line_idx);
-            } else if comment_body.starts_with("#endregion") || comment_body.starts_with("endregion") {
+            } else if comment_body.starts_with("#endregion")
+                || comment_body.starts_with("endregion")
+            {
                 if let Some(start) = region_stack.pop() {
                     if line_idx > start {
                         ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
@@ -592,7 +1102,6 @@ fn detect_brace_and_comment_ranges(
             }
         }
 
-        // Non-multiline strings reset at end of line.
         if let Some(q) = in_string {
             let keep_multiline = q == '`' || (q == '"' && allow_multiline_double_quote);
             if !keep_multiline {
@@ -654,7 +1163,6 @@ fn detect_brace_and_comment_ranges(
                 continue;
             }
 
-            // Normal code state
             if bytes[i] == b'/' && i + 1 < bytes.len() {
                 if bytes[i + 1] == b'/' {
                     break;
@@ -715,7 +1223,6 @@ fn detect_brace_and_comment_ranges(
                     i = next_i;
                     continue;
                 } else {
-                    // Rust lifetime (e.g. 'a, 'static) — do not enter string state
                     i += 1;
                     continue;
                 }
@@ -736,10 +1243,6 @@ fn detect_brace_and_comment_ranges(
             i += 1;
         }
 
-        // If a line closed a prior block AND opened a new block that stays open at EOL (e.g. `} else {`),
-        // stop the prior fold at `line_idx - 1` so `} else {` stays visible as its own foldable header.
-        // When `close_line == open_line + 1` (zero-body adjacent `} else {`), `end_line == open_line`
-        // so no fold is emitted that would hide `} else {`.
         let line_opened_new_block = brace_stack.last().is_some_and(|&(l, _)| l == line_idx);
         for (open_line, close_line) in pending_closes {
             let end_line = if line_opened_new_block {
@@ -748,7 +1251,11 @@ fn detect_brace_and_comment_ranges(
                 close_line
             };
             if end_line > open_line {
-                ranges.push(FoldingRange::new(open_line, end_line, FoldingRangeKind::Brace));
+                ranges.push(FoldingRange::new(
+                    open_line,
+                    end_line,
+                    FoldingRangeKind::Brace,
+                ));
             }
         }
     }
@@ -779,22 +1286,17 @@ fn demo<'a>(x: &'a str) {
         let mut model = FoldingModel::new();
         model.compute_from_buffer(&buf, Some("rust"));
 
-        // fn demo: lines 0..=11
         assert!(model.is_foldable(0));
         assert_eq!(model.range_at(0).unwrap().end_line, 11);
-        // if branch stops at line 4 so `} else {` on line 5 stays visible
         assert!(model.is_foldable(3));
         assert_eq!(model.range_at(3).unwrap().end_line, 4);
-        // else branch: lines 5..=7
         assert!(model.is_foldable(5));
         assert_eq!(model.range_at(5).unwrap().end_line, 7);
-        // block comment: lines 8..=10
         assert!(model.is_foldable(8));
         let comment_range = model.range_at(8).unwrap();
         assert_eq!(comment_range.end_line, 10);
         assert_eq!(comment_range.kind, FoldingRangeKind::Comment);
 
-        // Single-line strings/comments must not create folds
         assert!(!model.is_foldable(1));
         assert!(!model.is_foldable(2));
     }
@@ -852,7 +1354,6 @@ end";
 
         assert_eq!(model.visible_line_count(line_count), 7);
         assert_eq!(model.toggle_fold(2), Some(true));
-        // Lines 3 and 4 hidden
         assert!(model.is_line_hidden(3));
         assert!(model.is_line_hidden(4));
         assert!(!model.is_line_hidden(2));
@@ -864,16 +1365,13 @@ end";
         assert_eq!(model.buffer_line_to_visible_index(3, line_count), None);
         assert_eq!(model.visible_index_to_buffer_line(3, line_count), Some(5));
 
-        // Collapse outer preserves inner state in `collapsed`
         assert!(model.fold(0));
         assert!(model.is_collapsed(2));
         assert_eq!(model.visible_lines(line_count), vec![0, 6]);
 
-        // Unfolding outer leaves inner collapsed
         assert!(model.unfold(0));
         assert_eq!(model.visible_lines(line_count), vec![0, 1, 2, 5, 6]);
 
-        // unfold_containing(3) unfolds line 2
         assert!(model.unfold_containing(3));
         assert_eq!(model.visible_line_count(line_count), 7);
     }
@@ -886,7 +1384,6 @@ end";
         model.add_range(FoldingRange::new(1, 3, FoldingRangeKind::Region));
         assert!(model.fold(1));
 
-        // Insert a newline at line 0 -> range & collapsed line shift from 1..=3 to 2..=4
         buf.insert(0, "inserted\n");
         model.adjust_for_edit(0, 1, &buf, Some("plaintext"));
         assert!(!model.is_collapsed(1));
@@ -901,7 +1398,6 @@ end";
 
     #[test]
     fn test_folding_rust_raw_strings_multiline_strings_and_adjacent_else() {
-        // 1. Rust raw strings (single-line & multi-line, multiple hashes, plus identifier boundary checks)
         let raw_src = "\
 fn f() {
     let a = r\"hello { \\\";
@@ -924,7 +1420,6 @@ fn f() {
         assert!(!raw_model.is_foldable(3));
         assert_eq!(raw_model.range_at(7).unwrap().end_line, 9);
 
-        // 2. Rust multi-line regular "..." string containing braces
         let ml_src = "\
 fn g() {
     let s = \"hello {
@@ -937,7 +1432,6 @@ fn g() {
         assert_eq!(ml_model.range_at(0).unwrap().end_line, 4);
         assert!(!ml_model.is_foldable(1));
 
-        // 3. Adjacent `} else {` with zero body lines keeps `} else {` visible
         let else_src = "\
 if a {
 } else {
@@ -954,5 +1448,98 @@ if a {
         assert!(!else_model.is_line_hidden(1));
         assert!(else_model.is_line_hidden(2));
         assert!(else_model.is_line_hidden(3));
+    }
+
+    #[test]
+    fn test_folding_lsp_ranges_levels_1_to_7_kinds_and_persistence() {
+        let src = "\
+use std::fmt;
+use std::io;
+use std::path::Path;
+
+// doc 1
+// doc 2
+// doc 3
+
+// #region Helpers
+mod l1 {
+    fn l2() {
+        if true {
+            for _ in 0..1 {
+                while false {
+                    loop {
+                        if true {
+                            let deep = 7;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+// #endregion
+";
+        let buf = PieceTable::from_str(src);
+        let mut model = FoldingModel::new();
+        model.compute_from_buffer(&buf, Some("rust"));
+
+        // Fold Imports, Comments, Regions
+        assert!(model.fold_all_imports() >= 1);
+        assert!(model.is_collapsed(0));
+        assert!(model.fold_all_comments() >= 1);
+        assert!(model.is_collapsed(4));
+        assert!(model.fold_all_regions() >= 1);
+        assert!(model.is_collapsed(8));
+        assert!(model.unfold_all_regions() >= 1);
+        assert!(!model.is_collapsed(8));
+
+        // Fold Levels 1..=7
+        model.unfold_all();
+        for level in 1..=7 {
+            let count = model.fold_level(level);
+            assert!(count >= 1, "expected at least 1 foldable range at level {level}");
+        }
+
+        // Manual fold + JSON persistence roundtrip
+        model.unfold_all();
+        assert!(model.create_manual_fold(1, 2));
+        model.fold(0);
+        let json = model.to_persistent_json().expect("serialize");
+
+        let mut restored = FoldingModel::new();
+        restored.compute_from_buffer(&buf, Some("rust"));
+        restored
+            .restore_from_persistent_json(&json, buf.line_count())
+            .expect("restore");
+        assert!(restored.is_collapsed(0));
+        assert!(restored.is_collapsed(1));
+        assert!(restored.remove_manual_fold(1));
+        assert!(!restored.is_collapsed(1));
+
+        // LSP textDocument/foldingRange override
+        restored.set_lsp_ranges(
+            vec![
+                LspFoldingRange {
+                    start_line: 0,
+                    start_character: None,
+                    end_line: 2,
+                    end_character: None,
+                    kind: Some("imports".into()),
+                    collapsed_text: None,
+                },
+                LspFoldingRange {
+                    start_line: 9,
+                    start_character: None,
+                    end_line: 23,
+                    end_character: None,
+                    kind: None,
+                    collapsed_text: None,
+                },
+            ],
+            buf.line_count(),
+        );
+        assert_eq!(restored.ranges().len(), 2);
+        assert!(restored.is_collapsed(0));
+        assert_eq!(restored.range_at(0).unwrap().kind, FoldingRangeKind::Imports);
     }
 }

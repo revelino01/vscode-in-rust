@@ -625,16 +625,21 @@ fn test_git_discard_tracked_and_safe_untracked_with_path_traversal_checks() {
     repo.discard_untracked(untracked).unwrap();
     assert!(!repo_dir.join(untracked).exists());
 
-    // Path traversal, outside path, .git internals, and tracked file MUST BE REJECTED!
+    // Path traversal, outside path, .git internals (including case variants like .GIT),
+    // and tracked file MUST BE REJECTED!
     assert!(repo.discard_untracked(Path::new("../outside.txt")).is_err());
     assert!(repo.discard_untracked(&outside_file).is_err());
     assert!(repo.discard_untracked(Path::new(".git/HEAD")).is_err());
+    assert!(repo.discard_untracked(Path::new(".GIT")).is_err());
+    assert!(repo.discard_untracked(Path::new(".Git/HEAD")).is_err());
+    assert!(repo.discard_untracked(Path::new(".git.")).is_err());
     assert!(repo.discard_untracked(tracked).is_err());
+    assert!(repo_dir.join(".git").is_dir());
     assert!(outside_file.is_file());
     assert!(repo_dir.join(tracked).is_file());
 
-    // Discarding an untracked symlink / Windows junction must remove ONLY the link,
-    // preserving its target file/directory intact!
+    // Discarding an untracked symlink / Windows junction (even with trailing `/.` or `/`)
+    // must remove ONLY the link, preserving its target file/directory intact!
     let keep_dir = repo_dir.join("keep_dir");
     std::fs::create_dir_all(&keep_dir).unwrap();
     let keep_target = keep_dir.join("keep_target.txt");
@@ -642,35 +647,83 @@ fn test_git_discard_tracked_and_safe_untracked_with_path_traversal_checks() {
 
     #[cfg(windows)]
     {
-        // Directory junctions work without admin privileges on Windows
-        let junc_path = repo_dir.join("untracked_junc");
-        let mut mklink = Command::new("cmd");
-        mklink.args([
-            "/C",
-            "mklink",
-            "/J",
-            &junc_path.to_string_lossy(),
-            &keep_dir.to_string_lossy(),
-        ]);
-        {
-            use std::os::windows::process::CommandExt;
-            mklink.creation_flags(0x0800_0000);
+        let outside_dir = temp.0.join("outside_dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_victim = outside_dir.join("victim.txt");
+        std::fs::write(&outside_victim, "external valuable data").unwrap();
+
+        // Test plain junction, trailing `/.` and `/` to both internal and EXTERNAL directories
+        for (junc_name, target_dir, target_file, expected_text, discard_arg) in [
+            (
+                "untracked_junc",
+                &keep_dir,
+                &keep_target,
+                "valuable untracked data",
+                "untracked_junc",
+            ),
+            (
+                "untracked_junc_dot",
+                &keep_dir,
+                &keep_target,
+                "valuable untracked data",
+                "untracked_junc_dot/.",
+            ),
+            (
+                "untracked_junc_slash",
+                &keep_dir,
+                &keep_target,
+                "valuable untracked data",
+                "untracked_junc_slash/",
+            ),
+            (
+                "ext_junction",
+                &outside_dir,
+                &outside_victim,
+                "external valuable data",
+                "ext_junction/.",
+            ),
+        ] {
+            let junc_path = repo_dir.join(junc_name);
+            let mut mklink = Command::new("cmd");
+            mklink.args([
+                "/C",
+                "mklink",
+                "/J",
+                &junc_path.to_string_lossy(),
+                &target_dir.to_string_lossy(),
+            ]);
+            {
+                use std::os::windows::process::CommandExt;
+                mklink.creation_flags(0x0800_0000);
+            }
+            let status = mklink.status().unwrap();
+            assert!(status.success(), "mklink /J must succeed on Windows");
+
+            if junc_name == "ext_junction" {
+                // Traversing through an external junction into an outside file MUST be rejected
+                assert!(
+                    repo.discard_untracked(Path::new("ext_junction/victim.txt"))
+                        .is_err()
+                );
+                assert!(outside_victim.is_file());
+            }
+
+            repo.discard_untracked(Path::new(discard_arg)).unwrap();
+            assert!(
+                std::fs::symlink_metadata(&junc_path).is_err(),
+                "junction entry '{}' itself must be removed",
+                discard_arg
+            );
+            assert!(
+                target_file.is_file(),
+                "junction target directory and its files MUST survive for '{}'",
+                discard_arg
+            );
+            assert_eq!(
+                std::fs::read_to_string(target_file).unwrap(),
+                expected_text
+            );
         }
-        let status = mklink.status().unwrap();
-        assert!(status.success(), "mklink /J must succeed on Windows");
-        repo.discard_untracked(Path::new("untracked_junc")).unwrap();
-        assert!(
-            std::fs::symlink_metadata(&junc_path).is_err(),
-            "junction entry itself must be removed"
-        );
-        assert!(
-            keep_target.is_file(),
-            "junction target directory and its files MUST survive"
-        );
-        assert_eq!(
-            std::fs::read_to_string(&keep_target).unwrap(),
-            "valuable untracked data"
-        );
     }
 
     let link_path = repo_dir.join("untracked_link.txt");

@@ -1410,9 +1410,16 @@ impl GitCliBackend {
     }
 
     /// Safely deletes an untracked file or directory inside the repository, enforcing strict
-    /// path-traversal checks, `.git` protection, and verifying the path is not Git-tracked.
+    /// path-traversal checks, case-insensitive `.git` protection, symlink/junction leaf-only
+    /// removal, and verifying the path is not Git-tracked.
     pub fn discard_untracked(&self, path: &Path) -> Result<(), GitError> {
-        // Reject explicit parent-dir traversal (`..`) and `.git` paths
+        let is_dot_git = |seg: &std::ffi::OsStr| -> bool {
+            seg.to_string_lossy()
+                .trim_end_matches(['.', ' '])
+                .eq_ignore_ascii_case(".git")
+        };
+
+        // Reject explicit parent-dir traversal (`..`) and `.git` paths (case-insensitively)
         for comp in path.components() {
             match comp {
                 Component::ParentDir => {
@@ -1422,7 +1429,7 @@ impl GitCliBackend {
                         stderr: format!("Path traversal rejected: {}", path.display()),
                     });
                 }
-                Component::Normal(seg) if seg == ".git" => {
+                Component::Normal(seg) if is_dot_git(seg) => {
                     return Err(GitError::CommandFailed {
                         command: "discard_untracked".to_string(),
                         code: Some(1),
@@ -1439,15 +1446,17 @@ impl GitCliBackend {
             self.repo_root.join(path)
         };
 
-        // Inspect entry WITHOUT following symlinks so discarding an untracked symlink removes
-        // the symlink itself rather than its target.
-        let meta = std::fs::symlink_metadata(&candidate)?;
+        // Resolve normalized leaf (`canon_parent.join(file_name)`) FIRST so any trailing `/`
+        // or `/.` is stripped before `symlink_metadata`, ensuring symlinks/junctions are never followed.
         let file_name = candidate.file_name().ok_or_else(|| GitError::CommandFailed {
             command: "discard_untracked".to_string(),
             code: Some(1),
-            stderr: format!("Refusing to delete repository root or invalid path: {}", path.display()),
+            stderr: format!(
+                "Refusing to delete repository root or invalid path: {}",
+                path.display()
+            ),
         })?;
-        if file_name == ".git" {
+        if is_dot_git(file_name) {
             return Err(GitError::CommandFailed {
                 command: "discard_untracked".to_string(),
                 code: Some(1),
@@ -1491,7 +1500,7 @@ impl GitCliBackend {
             })?;
         if rel
             .components()
-            .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+            .any(|c| matches!(c, Component::Normal(s) if is_dot_git(s)))
         {
             return Err(GitError::CommandFailed {
                 command: "discard_untracked".to_string(),
@@ -1499,6 +1508,9 @@ impl GitCliBackend {
                 stderr: "Refusing to delete .git internals".to_string(),
             });
         }
+
+        // Inspect normalized leaf WITHOUT following symlinks/junctions
+        let meta = std::fs::symlink_metadata(&safe_target)?;
 
         // Guard: must NOT be tracked in Git index
         let rel_str = rel.to_string_lossy().replace('\\', "/");

@@ -660,6 +660,13 @@ impl ManagedDesktopWindow {
 
 /// Window frames presented before `--smoke-screenshot` captures, unless `--smoke-frames` is given.
 const DEFAULT_SMOKE_FRAMES: u32 = 10;
+/// A `--smoke-screenshot` run that takes longer than this fails instead of hanging.
+const SMOKE_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Report how far a `--smoke-screenshot` run got.
+fn smoke_trace(stage: &str) {
+    eprintln!("smoke: {stage}");
+}
 
 struct SmokeCapture {
     path: PathBuf,
@@ -1407,6 +1414,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 event_loop.exit();
                 return;
             }
+            if self.smoke.is_some() {
+                smoke_trace("window created");
+            }
         }
 
         #[cfg(target_os = "macos")]
@@ -1802,8 +1812,11 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 }
                 if let Some(smoke) = &mut self.smoke {
                     smoke.frames_remaining = smoke.frames_remaining.saturating_sub(1);
+                    smoke_trace(&format!("frame drawn, {} to go", smoke.frames_remaining));
                     if smoke.frames_remaining == 0 {
-                        self.smoke_result = Some(capture_smoke_screenshot(win, &smoke.path));
+                        let result = capture_smoke_screenshot(win, &smoke.path);
+                        smoke_trace(&format!("captured: {result:?}"));
+                        self.smoke_result = Some(result);
                         smoke_finished = true;
                     } else {
                         win.request_redraw();
@@ -1829,7 +1842,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
 
         if smoke_finished {
             self.smoke = None;
+            smoke_trace("shutting down");
             self.perform_global_shutdown();
+            smoke_trace("leaving the event loop");
             event_loop.exit();
             return;
         }
@@ -1847,6 +1862,14 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
 
 /// Run the desktop multi-window host with cross-platform single-instance IPC forwarding.
 pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
+    if opts.smoke_screenshot.is_some() {
+        smoke_trace("starting");
+        std::thread::spawn(|| {
+            std::thread::sleep(SMOKE_TIMEOUT);
+            smoke_trace("timed out, giving up");
+            std::process::exit(3);
+        });
+    }
     let app_paths = AppPaths::resolve(
         opts.user_data_dir.as_deref(),
         opts.extensions_dir.as_deref(),
@@ -1894,6 +1917,9 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
     };
 
     let bootstrapped = bootstrap_app(&opts, true)?;
+    if opts.smoke_screenshot.is_some() {
+        smoke_trace("services started");
+    }
     let event_loop = build_event_loop()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
@@ -1908,6 +1934,7 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
         .run_app(&mut app)
         .map_err(|e| format!("Desktop event loop error: {e}"))?;
     if opts.smoke_screenshot.is_some() {
+        smoke_trace("event loop returned");
         return app
             .smoke_result
             .take()

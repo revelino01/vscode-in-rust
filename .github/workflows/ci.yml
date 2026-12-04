@@ -310,6 +310,7 @@ jobs:
           if-no-files-found: error
 
       - name: Launch the packaged app and capture a screenshot
+        timeout-minutes: 5
         shell: pwsh
         run: |
           $bundle = Get-ChildItem -Path dist -Directory -Filter "rustcode-*-windows-*" | Select-Object -First 1

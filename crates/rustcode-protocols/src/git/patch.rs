@@ -18,8 +18,11 @@ pub struct GitDiffLine {
     pub old_line: Option<usize>,
     /// 1-based line number in the new (right) file, if present.
     pub new_line: Option<usize>,
-    /// Raw line text without the leading `+` / `-` / ` ` marker or trailing `\n`.
+    /// Raw line text without the leading `+` / `-` / ` ` marker or trailing `\r\n` / `\n`.
     pub content: String,
+    /// True if this line originally ended with CRLF (`\r\n`).
+    #[serde(default)]
+    pub crlf: bool,
     /// True if this line is immediately followed by `\ No newline at end of file`.
     pub no_newline_at_eof: bool,
 }
@@ -66,7 +69,8 @@ pub struct GitGutterChange {
     pub new_lines: Vec<String>,
 }
 
-/// Parses `git diff` unified diff output into structured [`GitDiffFile`]s and [`GitDiffHunk`]s.
+/// Parses `git diff` unified diff output into structured [`GitDiffFile`]s and [`GitDiffHunk`]s,
+/// preserving per-line CRLF (`\r\n`) endings so patches re-apply cleanly on CRLF-tracked files.
 pub fn parse_unified_diff(diff: &str) -> Vec<GitDiffFile> {
     let mut files: Vec<GitDiffFile> = Vec::new();
     let mut current_file: Option<GitDiffFile> = None;
@@ -74,10 +78,15 @@ pub fn parse_unified_diff(diff: &str) -> Vec<GitDiffFile> {
     let mut old_ln = 0usize;
     let mut new_ln = 0usize;
 
-    for raw_line in diff.lines() {
-        let line = raw_line.trim_end_matches('\r');
+    let mut raw_lines: Vec<&str> = diff.split('\n').collect();
+    if raw_lines.last() == Some(&"") {
+        raw_lines.pop();
+    }
 
-        if line.starts_with("diff --git ") {
+    for raw_line in raw_lines {
+        let header_line = raw_line.trim_end_matches('\r');
+
+        if header_line.starts_with("diff --git ") {
             if let Some(hunk) = current_hunk.take() {
                 if let Some(ref mut f) = current_file {
                     f.hunks.push(hunk);
@@ -89,7 +98,7 @@ pub fn parse_unified_diff(diff: &str) -> Vec<GitDiffFile> {
             current_file = Some(GitDiffFile {
                 old_path: String::new(),
                 new_path: String::new(),
-                header_lines: vec![line.to_string()],
+                header_lines: vec![header_line.to_string()],
                 hunks: Vec::new(),
             });
             continue;
@@ -97,50 +106,46 @@ pub fn parse_unified_diff(diff: &str) -> Vec<GitDiffFile> {
 
         if let Some(ref mut file) = current_file {
             if current_hunk.is_none() {
-                if let Some(rest) = line.strip_prefix("--- ") {
+                if let Some(rest) = header_line.strip_prefix("--- ") {
                     file.old_path = rest.strip_prefix("a/").unwrap_or(rest).to_string();
-                    file.header_lines.push(line.to_string());
+                    file.header_lines.push(header_line.to_string());
                     continue;
                 }
-                if let Some(rest) = line.strip_prefix("+++ ") {
+                if let Some(rest) = header_line.strip_prefix("+++ ") {
                     file.new_path = rest.strip_prefix("b/").unwrap_or(rest).to_string();
-                    file.header_lines.push(line.to_string());
+                    file.header_lines.push(header_line.to_string());
                     continue;
                 }
-                if !line.starts_with("@@ ") {
-                    file.header_lines.push(line.to_string());
+                if !header_line.starts_with("@@ ") {
+                    file.header_lines.push(header_line.to_string());
                     continue;
                 }
             }
-        } else if line.starts_with("--- ") {
-            let old_p = line
-                .strip_prefix("--- ")
-                .unwrap_or("")
-                .strip_prefix("a/")
-                .unwrap_or(line.strip_prefix("--- ").unwrap_or(""))
-                .to_string();
+        } else if header_line.starts_with("--- ") {
+            let stripped = header_line.strip_prefix("--- ").unwrap_or("");
+            let old_p = stripped.strip_prefix("a/").unwrap_or(stripped).to_string();
             current_file = Some(GitDiffFile {
                 old_path: old_p,
                 new_path: String::new(),
-                header_lines: vec![line.to_string()],
+                header_lines: vec![header_line.to_string()],
                 hunks: Vec::new(),
             });
             continue;
         }
 
-        if line.starts_with("@@ ") {
+        if header_line.starts_with("@@ ") {
             if let Some(hunk) = current_hunk.take() {
                 if let Some(ref mut f) = current_file {
                     f.hunks.push(hunk);
                 }
             }
-            if let Some((os, oc, ns, nc)) = parse_hunk_header(line) {
+            if let Some((os, oc, ns, nc)) = parse_hunk_header(header_line) {
                 let hunk_idx = current_file.as_ref().map(|f| f.hunks.len()).unwrap_or(0);
                 old_ln = os;
                 new_ln = ns;
                 current_hunk = Some(GitDiffHunk {
                     index: hunk_idx,
-                    header: line.to_string(),
+                    header: header_line.to_string(),
                     old_start: os,
                     old_count: oc,
                     new_start: ns,
@@ -152,36 +157,45 @@ pub fn parse_unified_diff(diff: &str) -> Vec<GitDiffFile> {
         }
 
         if let Some(ref mut hunk) = current_hunk {
-            if line == r"\ No newline at end of file" {
+            if header_line == r"\ No newline at end of file" {
                 if let Some(last) = hunk.lines.last_mut() {
                     last.no_newline_at_eof = true;
                 }
                 continue;
             }
-            if let Some(content) = line.strip_prefix('+') {
+            let has_cr = raw_line.ends_with('\r');
+            let body = if has_cr {
+                &raw_line[..raw_line.len() - 1]
+            } else {
+                raw_line
+            };
+            if let Some(content) = body.strip_prefix('+') {
                 hunk.lines.push(GitDiffLine {
                     kind: GitDiffLineKind::Added,
                     old_line: None,
                     new_line: Some(new_ln),
                     content: content.to_string(),
+                    crlf: has_cr,
                     no_newline_at_eof: false,
                 });
                 new_ln += 1;
-            } else if let Some(content) = line.strip_prefix('-') {
+            } else if let Some(content) = body.strip_prefix('-') {
                 hunk.lines.push(GitDiffLine {
                     kind: GitDiffLineKind::Removed,
                     old_line: Some(old_ln),
                     new_line: None,
                     content: content.to_string(),
+                    crlf: has_cr,
                     no_newline_at_eof: false,
                 });
                 old_ln += 1;
-            } else if let Some(content) = line.strip_prefix(' ') {
+            } else if let Some(content) = body.strip_prefix(' ') {
                 hunk.lines.push(GitDiffLine {
                     kind: GitDiffLineKind::Context,
                     old_line: Some(old_ln),
                     new_line: Some(new_ln),
                     content: content.to_string(),
+                    crlf: has_cr,
                     no_newline_at_eof: false,
                 });
                 old_ln += 1;
@@ -495,6 +509,9 @@ fn append_hunk(
         };
         out.push(prefix);
         out.push_str(&line.content);
+        if line.crlf {
+            out.push('\r');
+        }
         out.push('\n');
         if line.no_newline_at_eof {
             out.push_str("\\ No newline at end of file\n");

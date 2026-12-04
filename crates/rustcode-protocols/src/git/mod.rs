@@ -1711,46 +1711,25 @@ impl GitBackend for GitCliBackend {
     }
 
     fn checkout(&self, target: &str) -> Result<(), GitError> {
-        let trimmed = target.trim();
-        if trimmed.is_empty() {
-            return Err(GitError::CommandFailed {
-                command: "git checkout".to_string(),
-                code: Some(1),
-                stderr: "Checkout target cannot be empty".to_string(),
-            });
-        }
+        let trimmed = ops::validate_non_flag_arg("checkout target", target)?;
         self.run_git_checked(&["checkout", trimmed])?;
         Ok(())
     }
 
     fn create_branch(&self, name: &str, checkout: bool) -> Result<(), GitError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(GitError::CommandFailed {
-                command: "git branch".to_string(),
-                code: Some(1),
-                stderr: "Branch name cannot be empty".to_string(),
-            });
-        }
+        let trimmed = ops::validate_non_flag_arg("branch name", name)?;
         if checkout {
             self.run_git_checked(&["checkout", "-b", trimmed])?;
         } else {
-            self.run_git_checked(&["branch", trimmed])?;
+            self.run_git_checked(&["branch", "--", trimmed])?;
         }
         Ok(())
     }
 
     fn delete_branch(&self, name: &str, force: bool) -> Result<(), GitError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(GitError::CommandFailed {
-                command: "git branch -d".to_string(),
-                code: Some(1),
-                stderr: "Branch name cannot be empty".to_string(),
-            });
-        }
+        let trimmed = ops::validate_non_flag_arg("branch name", name)?;
         let flag = if force { "-D" } else { "-d" };
-        self.run_git_checked(&["branch", flag, trimmed])?;
+        self.run_git_checked(&["branch", flag, "--", trimmed])?;
         Ok(())
     }
 
@@ -1766,32 +1745,18 @@ impl GitBackend for GitCliBackend {
     }
 
     fn create_tag(&self, name: &str, message: Option<&str>) -> Result<(), GitError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(GitError::CommandFailed {
-                command: "git tag".to_string(),
-                code: Some(1),
-                stderr: "Tag name cannot be empty".to_string(),
-            });
-        }
+        let trimmed = ops::validate_non_flag_arg("tag name", name)?;
         if let Some(msg) = message.map(str::trim).filter(|s| !s.is_empty()) {
-            self.run_git_checked(&["tag", "-a", trimmed, "-m", msg])?;
+            self.run_git_checked(&["tag", "-a", "-m", msg, "--", trimmed])?;
         } else {
-            self.run_git_checked(&["tag", trimmed])?;
+            self.run_git_checked(&["tag", "--", trimmed])?;
         }
         Ok(())
     }
 
     fn delete_tag(&self, name: &str) -> Result<(), GitError> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err(GitError::CommandFailed {
-                command: "git tag -d".to_string(),
-                code: Some(1),
-                stderr: "Tag name cannot be empty".to_string(),
-            });
-        }
-        self.run_git_checked(&["tag", "-d", trimmed])?;
+        let trimmed = ops::validate_non_flag_arg("tag name", name)?;
+        self.run_git_checked(&["tag", "-d", "--", trimmed])?;
         Ok(())
     }
 
@@ -1934,8 +1899,9 @@ impl GitBackend for GitCliBackend {
     }
 
     fn show_at_revision(&self, rev: &str, path: &Path) -> Result<Option<String>, GitError> {
+        let valid_rev = ops::validate_non_flag_arg("revision", rev)?;
         let rel = self.to_repo_relative_path(path);
-        let spec = format!("{}:{}", rev.trim(), rel);
+        let spec = format!("{}:{}", valid_rev, rel);
         let out = self.run_git(&["show", &spec])?;
         if out.status.success() {
             return Ok(Some(String::from_utf8_lossy(&out.stdout).into_owned()));

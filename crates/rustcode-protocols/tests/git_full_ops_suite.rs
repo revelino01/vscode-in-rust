@@ -163,55 +163,186 @@ fn test_git_remotes_push_pull_fetch_sync_publish_clone_and_incoming_outgoing() {
 
 #[test]
 fn test_git_askpass_guard_temp_script_and_cleanup() {
+    let temp = TempDirGuard::new("rustcode_askpass_hostile");
     let creds = GitAskPassCredentials {
-        username: Some("octocat".to_string()),
-        password: "ghp_super_secret_token".to_string(),
+        username: Some("octo&|!\"%1cat".to_string()),
+        password: "ghp_p&|!\"%2$(echo nope)".to_string(),
     };
     // Debug output must redact password
     let dbg = format!("{:?}", creds);
-    assert!(!dbg.contains("ghp_super_secret_token"));
+    assert!(!dbg.contains("ghp_p"));
 
+    let pwned_marker = temp.0.join("pwned.txt");
     let script_path: PathBuf;
     {
         let guard = GitAskPassGuard::create(&creds).unwrap();
         script_path = guard.script_path().to_path_buf();
         assert!(script_path.is_file());
 
-        // Invoke askpass script for Username prompt
-        let mut cmd_user = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", &script_path.to_string_lossy(), "Username for 'https://github.com':"]);
-            c
-        } else {
-            let mut c = Command::new(&script_path);
-            c.arg("Username for 'https://github.com':");
-            c
-        };
-        guard.apply_to_command(&mut cmd_user);
-        let out_u = cmd_user.output().unwrap();
-        assert!(out_u.status.success());
-        assert_eq!(String::from_utf8_lossy(&out_u.stdout).trim(), "octocat");
+        // Exercise via real `git -c credential.helper= credential fill` with a hostile remote
+        // host containing `"` and `&` shell metacharacters!
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&temp.0)
+            .args(["-c", "credential.helper=", "credential", "fill"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        guard.apply_to_command(&mut cmd);
 
-        // Invoke askpass script for Password prompt
-        let mut cmd_pass = if cfg!(windows) {
-            let mut c = Command::new("cmd");
-            c.args(["/C", &script_path.to_string_lossy(), "Password for 'https://octocat@github.com':"]);
-            c
-        } else {
-            let mut c = Command::new(&script_path);
-            c.arg("Password for 'https://octocat@github.com':");
-            c
-        };
-        guard.apply_to_command(&mut cmd_pass);
-        let out_p = cmd_pass.output().unwrap();
-        assert!(out_p.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&out_p.stdout).trim(),
-            "ghp_super_secret_token"
+        let mut child = cmd.spawn().expect("git must be installed");
+        {
+            use std::io::Write;
+            let stdin = child.stdin.as_mut().unwrap();
+            let hostile_input = format!(
+                "protocol=https\nhost=evil\" & echo PWNED > {} & echo \"\n\n",
+                pwned_marker.display()
+            );
+            stdin.write_all(hostile_input.as_bytes()).unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git credential fill failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("username=octo&|!\"%1cat\n"),
+            "unexpected stdout: {:?}",
+            stdout
+        );
+        assert!(
+            stdout.contains("password=ghp_p&|!\"%2$(echo nope)\n"),
+            "unexpected stdout: {:?}",
+            stdout
+        );
+        assert!(
+            !pwned_marker.exists(),
+            "hostile prompt must NEVER execute shell commands"
         );
     }
     // Guard dropped -> temp script must be removed immediately
     assert!(!script_path.exists());
+}
+
+#[test]
+fn test_git_cli_option_injection_rejected() {
+    let temp = TempDirGuard::new("rustcode_git_opt_inject");
+    let repo = init_configured_repo(&temp.0);
+    let pwned = temp.0.join("pwned.txt");
+    let pwn_flag = format!("--upload-pack=echo PWNED > {}", pwned.display());
+    let exec_flag = format!("--exec=echo PWNED > {}", pwned.display());
+    let recv_flag = format!("--receive-pack=echo PWNED > {}", pwned.display());
+
+    // 1. clone_repo must reject flag-like URL, ext:: helper, flag-like branch & destination
+    assert!(clone_repo(
+        &GitCloneOptions {
+            url: pwn_flag.clone(),
+            destination: temp.0.join("dest1"),
+            branch: None,
+            depth: None,
+            recursive: false,
+            askpass: None,
+        },
+        None,
+    )
+    .is_err());
+    assert!(clone_repo(
+        &GitCloneOptions {
+            url: format!("ext::sh -c 'echo PWNED > {}'", pwned.display()),
+            destination: temp.0.join("dest2"),
+            branch: None,
+            depth: None,
+            recursive: false,
+            askpass: None,
+        },
+        None,
+    )
+    .is_err());
+    assert!(clone_repo(
+        &GitCloneOptions {
+            url: "https://example.invalid/repo.git".into(),
+            destination: temp.0.join("dest3"),
+            branch: Some("--config=core.sshCommand=echo".into()),
+            depth: None,
+            recursive: false,
+            askpass: None,
+        },
+        None,
+    )
+    .is_err());
+
+    // 2. rebase must reject --exec=... in upstream, onto, and branch
+    assert!(repo
+        .rebase(
+            "HEAD",
+            &GitRebaseOptions {
+                onto: None,
+                branch: Some(exec_flag.clone()),
+            },
+        )
+        .is_err());
+    assert!(repo
+        .rebase(&exec_flag, &GitRebaseOptions::default())
+        .is_err());
+    assert!(repo
+        .rebase(
+            "HEAD",
+            &GitRebaseOptions {
+                onto: Some(exec_flag.clone()),
+                branch: None,
+            },
+        )
+        .is_err());
+
+    // 3. push / pull / fetch / remote management
+    assert!(repo
+        .push(&GitPushOptions {
+            remote: Some(recv_flag.clone()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .pull(&GitPullOptions {
+            remote: Some(pwn_flag.clone()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo
+        .fetch(&GitFetchOptions {
+            remote: Some(pwn_flag.clone()),
+            ..Default::default()
+        })
+        .is_err());
+    assert!(repo.add_remote("--mirror", "https://example.invalid/r.git").is_err());
+    assert!(repo.add_remote("origin", &pwn_flag).is_err());
+    assert!(repo.remove_remote("--verbose").is_err());
+    assert!(repo
+        .set_remote_url("origin", &pwn_flag, false)
+        .is_err());
+
+    // 4. merge / cherry_pick / revert / reset / bisect / worktree / ahead_behind
+    assert!(repo.merge("--allow-unrelated-histories", &GitMergeOptions::default()).is_err());
+    assert!(repo.cherry_pick("--skip").is_err());
+    assert!(repo.revert("--abort", false).is_err());
+    assert!(repo.reset("--hard", GitResetMode::Soft).is_err());
+    assert!(repo.bisect_start(Some("--no-checkout"), &[]).is_err());
+    assert!(repo.bisect_good(Some("--term-good")).is_err());
+    assert!(repo.bisect_bad(Some("--term-bad")).is_err());
+    assert!(repo
+        .add_worktree(&temp.0.join("wt"), "--detach", false)
+        .is_err());
+    assert!(repo.add_worktree(Path::new("--force"), "main", false).is_err());
+    assert!(repo.remove_worktree(Path::new("--force"), false).is_err());
+    assert!(repo.ahead_behind(Some("--all"), None).is_err());
+    assert!(repo.ahead_behind(None, Some("--all")).is_err());
+
+    assert!(!pwned.exists(), "no injected command must ever execute");
 }
 
 #[test]
@@ -422,6 +553,51 @@ fn test_git_partial_hunk_and_line_staging_unstaging_and_gutter_diff() {
 }
 
 #[test]
+fn test_git_partial_hunk_and_line_staging_preserves_crlf() {
+    let temp = TempDirGuard::new("rustcode_git_crlf_hunks");
+    let repo = init_configured_repo(&temp.0);
+
+    // Track a CRLF-encoded 20-line file with core.autocrlf = false
+    let mut lines: Vec<String> = (1..=20).map(|i| format!("line {}", i)).collect();
+    let rel = Path::new("crlf.txt");
+    let initial_crlf = format!("{}\r\n", lines.join("\r\n"));
+    std::fs::write(temp.0.join(rel), &initial_crlf).unwrap();
+    repo.stage(rel).unwrap();
+    repo.commit("initial crlf").unwrap();
+
+    // Modify hunk 0 (line 2) and hunk 1 (line 19) preserving CRLF
+    lines[1] = "line 2 CRLF_EDIT".to_string();
+    lines[18] = "line 19 CRLF_EDIT".to_string();
+    std::fs::write(temp.0.join(rel), format!("{}\r\n", lines.join("\r\n"))).unwrap();
+
+    // Stage & unstage hunk 0 on CRLF file
+    repo.stage_hunk(rel, 0).unwrap();
+    let staged = repo.show_stage(rel, 0).unwrap().unwrap();
+    assert!(staged.contains("line 2 CRLF_EDIT\r\n"));
+    assert!(staged.contains("line 19\r\n"));
+    assert!(!staged.contains("line 19 CRLF_EDIT"));
+
+    repo.unstage_hunk(rel, 0).unwrap();
+    assert_eq!(repo.show_stage(rel, 0).unwrap().unwrap(), initial_crlf);
+
+    // Line-level staging & unstaging on a CRLF file with 2 added lines
+    let rel2 = Path::new("crlf_lines.txt");
+    let base_crlf = "a\r\nb\r\nc\r\n";
+    std::fs::write(temp.0.join(rel2), base_crlf).unwrap();
+    repo.stage(rel2).unwrap();
+    repo.commit("add crlf_lines.txt").unwrap();
+
+    std::fs::write(temp.0.join(rel2), "a\r\nFIRST\r\nSECOND\r\nb\r\nc\r\n").unwrap();
+    repo.stage_lines(rel2, &[2]).unwrap();
+    assert_eq!(
+        repo.show_stage(rel2, 0).unwrap().unwrap(),
+        "a\r\nFIRST\r\nb\r\nc\r\n"
+    );
+    repo.unstage_lines(rel2, &[2]).unwrap();
+    assert_eq!(repo.show_stage(rel2, 0).unwrap().unwrap(), base_crlf);
+}
+
+#[test]
 fn test_git_discard_tracked_and_safe_untracked_with_path_traversal_checks() {
     let temp = TempDirGuard::new("rustcode_git_discard");
     let repo_dir = temp.0.join("repo");
@@ -456,6 +632,67 @@ fn test_git_discard_tracked_and_safe_untracked_with_path_traversal_checks() {
     assert!(repo.discard_untracked(tracked).is_err());
     assert!(outside_file.is_file());
     assert!(repo_dir.join(tracked).is_file());
+
+    // Discarding an untracked symlink / Windows junction must remove ONLY the link,
+    // preserving its target file/directory intact!
+    let keep_dir = repo_dir.join("keep_dir");
+    std::fs::create_dir_all(&keep_dir).unwrap();
+    let keep_target = keep_dir.join("keep_target.txt");
+    std::fs::write(&keep_target, "valuable untracked data").unwrap();
+
+    #[cfg(windows)]
+    {
+        // Directory junctions work without admin privileges on Windows
+        let junc_path = repo_dir.join("untracked_junc");
+        let mut mklink = Command::new("cmd");
+        mklink.args([
+            "/C",
+            "mklink",
+            "/J",
+            &junc_path.to_string_lossy(),
+            &keep_dir.to_string_lossy(),
+        ]);
+        {
+            use std::os::windows::process::CommandExt;
+            mklink.creation_flags(0x0800_0000);
+        }
+        let status = mklink.status().unwrap();
+        assert!(status.success(), "mklink /J must succeed on Windows");
+        repo.discard_untracked(Path::new("untracked_junc")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&junc_path).is_err(),
+            "junction entry itself must be removed"
+        );
+        assert!(
+            keep_target.is_file(),
+            "junction target directory and its files MUST survive"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keep_target).unwrap(),
+            "valuable untracked data"
+        );
+    }
+
+    let link_path = repo_dir.join("untracked_link.txt");
+    #[cfg(unix)]
+    let link_created = std::os::unix::fs::symlink(&keep_target, &link_path).is_ok();
+    #[cfg(windows)]
+    let link_created = std::os::windows::fs::symlink_file(&keep_target, &link_path).is_ok();
+    if link_created {
+        repo.discard_untracked(Path::new("untracked_link.txt")).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link_path).is_err(),
+            "symlink itself must be removed"
+        );
+        assert!(
+            keep_target.is_file(),
+            "symlink target must NOT be deleted when discarding symlink"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&keep_target).unwrap(),
+            "valuable untracked data"
+        );
+    }
 }
 
 #[test]

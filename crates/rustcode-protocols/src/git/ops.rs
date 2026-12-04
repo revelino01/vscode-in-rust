@@ -48,52 +48,86 @@ impl std::fmt::Debug for GitAskPassCredentials {
 }
 
 /// RAII guard managing a temporary `GIT_ASKPASS` helper script deleted on drop.
+///
+/// Uses a POSIX `#!/bin/sh` script on all platforms (Git on Windows invokes `GIT_ASKPASS`
+/// via its bundled MSYS `/bin/sh`, avoiding `cmd.exe` quote/metacharacter expansion entirely)
+/// and creates the temp file atomically with `create_new(true)` and `0o700` permissions on Unix.
 pub struct GitAskPassGuard {
     script_path: PathBuf,
     username: String,
     password: String,
 }
 
+fn generate_unpredictable_token() -> String {
+    let seq = ASKPASS_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let pid = std::process::id() as u64;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let stack_addr = (&seq as *const u64) as usize as u64;
+
+    let mut s1 = (nanos as u64) ^ (pid.rotate_left(17)) ^ seq.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut s2 = ((nanos >> 64) as u64) ^ stack_addr ^ (seq.rotate_left(31));
+
+    // SplitMix64 mixing
+    for s in [&mut s1, &mut s2] {
+        *s = (*s ^ (*s >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        *s = (*s ^ (*s >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        *s = *s ^ (*s >> 31);
+    }
+
+    format!("{:016x}{:016x}", s1, s2)
+}
+
 impl GitAskPassGuard {
     /// Creates a temporary executable `GIT_ASKPASS` script reading credentials solely from
-    /// environment variables so no secret ever appears in process command-line arguments.
+    /// environment variables so no secret ever appears in process command-line arguments and
+    /// hostile prompt strings cannot inject shell commands.
     pub fn create(creds: &GitAskPassCredentials) -> Result<Self, GitError> {
-        let seq = ASKPASS_COUNTER.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let ext = if cfg!(windows) { "cmd" } else { "sh" };
-        let path = std::env::temp_dir().join(format!("rustcode_git_askpass_{}_{}.{}", pid, seq, ext));
-
-        #[cfg(windows)]
-        let script = "@echo off\r\n\
-setlocal EnableDelayedExpansion\r\n\
-set \"PROMPT=%~1\"\r\n\
-echo(!PROMPT!| findstr /I \"username\" >nul\r\n\
-if !errorlevel!==0 (\r\n\
-    echo(!RUSTCODE_GIT_ASKPASS_USER!\r\n\
-) else (\r\n\
-    echo(!RUSTCODE_GIT_ASKPASS_PASS!\r\n\
-)\r\n";
-
-        #[cfg(not(windows))]
         let script = "#!/bin/sh\n\
 case \"$1\" in\n\
   *[Uu]sername*) printf '%s\\n' \"$RUSTCODE_GIT_ASKPASS_USER\" ;;\n\
   *) printf '%s\\n' \"$RUSTCODE_GIT_ASKPASS_PASS\" ;;\n\
 esac\n";
 
-        std::fs::write(&path, script)?;
+        let mut last_err = None;
+        for _ in 0..16 {
+            let token = generate_unpredictable_token();
+            let path = std::env::temp_dir().join(format!("rustcode_git_askpass_{}.sh", token));
 
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700))?;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o700);
+            }
+
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    file.write_all(script.as_bytes())?;
+                    file.flush()?;
+                    return Ok(Self {
+                        script_path: path,
+                        username: creds.username.clone().unwrap_or_default(),
+                        password: creds.password.clone(),
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    last_err = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(GitError::Io(e)),
+            }
         }
 
-        Ok(Self {
-            script_path: path,
-            username: creds.username.clone().unwrap_or_default(),
-            password: creds.password.clone(),
-        })
+        Err(GitError::Io(last_err.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "failed to allocate unique GIT_ASKPASS helper path",
+            )
+        })))
     }
 
     pub fn script_path(&self) -> &Path {
@@ -102,7 +136,13 @@ esac\n";
 
     /// Configures `GIT_ASKPASS` and credential environment variables on `cmd`.
     pub fn apply_to_command(&self, cmd: &mut Command) {
-        cmd.env("GIT_ASKPASS", &self.script_path)
+        // Git on Windows runs GIT_ASKPASS via MSYS sh; forward slashes avoid backslash escaping issues.
+        #[cfg(windows)]
+        let askpass_val = self.script_path.to_string_lossy().replace('\\', "/");
+        #[cfg(not(windows))]
+        let askpass_val = self.script_path.as_os_str();
+
+        cmd.env("GIT_ASKPASS", askpass_val)
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("RUSTCODE_GIT_ASKPASS_USER", &self.username)
             .env("RUSTCODE_GIT_ASKPASS_PASS", &self.password);
@@ -113,6 +153,71 @@ impl Drop for GitAskPassGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.script_path);
     }
+}
+
+/// Validates a caller-supplied Git argument (ref, branch, remote, commit, revision) so it
+/// cannot be interpreted as a Git CLI option flag (leading `-`) or contain control chars.
+pub(crate) fn validate_non_flag_arg<'a>(label: &str, value: &'a str) -> Result<&'a str, GitError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(GitError::CommandFailed {
+            command: format!("git ({})", label),
+            code: Some(1),
+            stderr: format!("{} cannot be empty", label),
+        });
+    }
+    if trimmed.contains('\0') || trimmed.contains('\n') || trimmed.contains('\r') {
+        return Err(GitError::CommandFailed {
+            command: format!("git ({})", label),
+            code: Some(1),
+            stderr: format!("{} contains invalid control characters", label),
+        });
+    }
+    if trimmed.starts_with('-') {
+        return Err(GitError::CommandFailed {
+            command: format!("git ({})", label),
+            code: Some(1),
+            stderr: format!(
+                "refusing flag-like {} argument starting with '-': {}",
+                label, trimmed
+            ),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_git_url(url: &str) -> Result<&str, GitError> {
+    let trimmed = validate_non_flag_arg("url", url)?;
+    if trimmed.to_ascii_lowercase().starts_with("ext::") {
+        return Err(GitError::CommandFailed {
+            command: "git (url)".to_string(),
+            code: Some(1),
+            stderr: "refusing unsafe Git ext:: remote helper URL".to_string(),
+        });
+    }
+    Ok(trimmed)
+}
+
+fn validate_git_path_arg(label: &str, path: &Path) -> Result<String, GitError> {
+    let s = path.to_string_lossy().into_owned();
+    if s.trim().is_empty() || s.contains('\0') || s.contains('\n') || s.contains('\r') {
+        return Err(GitError::CommandFailed {
+            command: format!("git ({})", label),
+            code: Some(1),
+            stderr: format!("invalid {} path", label),
+        });
+    }
+    if s.starts_with('-') {
+        return Err(GitError::CommandFailed {
+            command: format!("git ({})", label),
+            code: Some(1),
+            stderr: format!(
+                "refusing flag-like {} path starting with '-': {}",
+                label, s
+            ),
+        });
+    }
+    Ok(s)
 }
 
 #[derive(Debug, Clone, Default)]
@@ -556,6 +661,13 @@ pub fn clone_repo_with_git_binary(
     options: &GitCloneOptions,
     progress_cb: Option<&(dyn Fn(&GitCloneProgress) + Send + Sync)>,
 ) -> Result<GitCliBackend, GitError> {
+    let url = validate_git_url(&options.url)?;
+    let dest = validate_git_path_arg("destination", &options.destination)?;
+    let branch_opt = match &options.branch {
+        Some(br) if !br.trim().is_empty() => Some(validate_non_flag_arg("branch", br)?),
+        _ => None,
+    };
+
     let askpass_guard = match &options.askpass {
         Some(creds) => Some(GitAskPassGuard::create(creds)?),
         None => None,
@@ -563,10 +675,8 @@ pub fn clone_repo_with_git_binary(
 
     let mut cmd = Command::new(git_binary);
     cmd.arg("clone").arg("--progress");
-    if let Some(ref br) = options.branch {
-        if !br.trim().is_empty() {
-            cmd.arg("--branch").arg(br.trim());
-        }
+    if let Some(br) = branch_opt {
+        cmd.arg("--branch").arg(br);
     }
     if let Some(depth) = options.depth {
         cmd.arg("--depth").arg(depth.to_string());
@@ -574,7 +684,7 @@ pub fn clone_repo_with_git_binary(
     if options.recursive {
         cmd.arg("--recursive");
     }
-    cmd.arg(&options.url).arg(&options.destination);
+    cmd.arg("--").arg(url).arg(&dest);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
     if let Some(ref guard) = askpass_guard {
         guard.apply_to_command(&mut cmd);
@@ -744,25 +854,38 @@ impl GitCliBackend {
     }
 
     pub fn add_remote(&self, name: &str, url: &str) -> Result<(), GitError> {
-        self.run_git_checked(&["remote", "add", name.trim(), url.trim()])?;
+        let name = validate_non_flag_arg("remote", name)?;
+        let url = validate_git_url(url)?;
+        self.run_git_checked(&["remote", "add", "--", name, url])?;
         Ok(())
     }
 
     pub fn remove_remote(&self, name: &str) -> Result<(), GitError> {
-        self.run_git_checked(&["remote", "remove", name.trim()])?;
+        let name = validate_non_flag_arg("remote", name)?;
+        self.run_git_checked(&["remote", "remove", name])?;
         Ok(())
     }
 
     pub fn set_remote_url(&self, name: &str, url: &str, push: bool) -> Result<(), GitError> {
+        let name = validate_non_flag_arg("remote", name)?;
+        let url = validate_git_url(url)?;
         if push {
-            self.run_git_checked(&["remote", "set-url", "--push", name.trim(), url.trim()])?;
+            self.run_git_checked(&["remote", "set-url", "--push", "--", name, url])?;
         } else {
-            self.run_git_checked(&["remote", "set-url", name.trim(), url.trim()])?;
+            self.run_git_checked(&["remote", "set-url", "--", name, url])?;
         }
         Ok(())
     }
 
     pub fn push(&self, opts: &GitPushOptions) -> Result<String, GitError> {
+        let remote_opt = match &opts.remote {
+            Some(r) => Some(validate_non_flag_arg("remote", r)?),
+            None => None,
+        };
+        let branch_opt = match &opts.branch {
+            Some(b) => Some(validate_non_flag_arg("branch", b)?),
+            None => None,
+        };
         let mut args: Vec<&str> = vec!["push"];
         if opts.force_with_lease {
             args.push("--force-with-lease");
@@ -773,16 +896,27 @@ impl GitCliBackend {
         if opts.tags {
             args.push("--tags");
         }
-        if let Some(ref remote) = opts.remote {
-            args.push(remote.as_str());
+        if remote_opt.is_some() || branch_opt.is_some() {
+            args.push("--");
         }
-        if let Some(ref branch) = opts.branch {
-            args.push(branch.as_str());
+        if let Some(remote) = remote_opt {
+            args.push(remote);
+        }
+        if let Some(branch) = branch_opt {
+            args.push(branch);
         }
         self.run_git_checked_with_askpass(&args, opts.askpass.as_ref())
     }
 
     pub fn pull(&self, opts: &GitPullOptions) -> Result<String, GitError> {
+        let remote_opt = match &opts.remote {
+            Some(r) => Some(validate_non_flag_arg("remote", r)?),
+            None => None,
+        };
+        let branch_opt = match &opts.branch {
+            Some(b) => Some(validate_non_flag_arg("branch", b)?),
+            None => None,
+        };
         let mut args: Vec<&str> = vec!["pull"];
         if opts.rebase {
             args.push("--rebase");
@@ -790,16 +924,27 @@ impl GitCliBackend {
         if opts.ff_only {
             args.push("--ff-only");
         }
-        if let Some(ref remote) = opts.remote {
-            args.push(remote.as_str());
+        if remote_opt.is_some() || branch_opt.is_some() {
+            args.push("--");
         }
-        if let Some(ref branch) = opts.branch {
-            args.push(branch.as_str());
+        if let Some(remote) = remote_opt {
+            args.push(remote);
+        }
+        if let Some(branch) = branch_opt {
+            args.push(branch);
         }
         self.run_git_checked_with_askpass(&args, opts.askpass.as_ref())
     }
 
     pub fn fetch(&self, opts: &GitFetchOptions) -> Result<String, GitError> {
+        let remote_opt = if !opts.all {
+            match &opts.remote {
+                Some(r) => Some(validate_non_flag_arg("remote", r)?),
+                None => None,
+            }
+        } else {
+            None
+        };
         let mut args: Vec<&str> = vec!["fetch"];
         if opts.all {
             args.push("--all");
@@ -810,10 +955,9 @@ impl GitCliBackend {
         if opts.tags {
             args.push("--tags");
         }
-        if !opts.all {
-            if let Some(ref remote) = opts.remote {
-                args.push(remote.as_str());
-            }
+        if let Some(remote) = remote_opt {
+            args.push("--");
+            args.push(remote);
         }
         self.run_git_checked_with_askpass(&args, opts.askpass.as_ref())
     }
@@ -958,6 +1102,7 @@ impl GitCliBackend {
     // --- History & Branch Ops (Merge, Rebase, Cherry-Pick, Revert, Reset, Bisect) ---
 
     pub fn merge(&self, branch: &str, opts: &GitMergeOptions) -> Result<(), GitError> {
+        let branch = validate_non_flag_arg("branch", branch)?;
         let mut args: Vec<&str> = vec!["merge"];
         if opts.no_ff {
             args.push("--no-ff");
@@ -974,7 +1119,8 @@ impl GitCliBackend {
         } else {
             args.push("--no-edit");
         }
-        args.push(branch.trim());
+        args.push("--end-of-options");
+        args.push(branch);
         self.run_git_checked(&args)?;
         Ok(())
     }
@@ -1016,14 +1162,24 @@ impl GitCliBackend {
     }
 
     pub fn rebase(&self, upstream: &str, opts: &GitRebaseOptions) -> Result<(), GitError> {
+        let upstream = validate_non_flag_arg("upstream", upstream)?;
+        let onto_opt = match &opts.onto {
+            Some(o) => Some(validate_non_flag_arg("onto", o)?),
+            None => None,
+        };
+        let branch_opt = match &opts.branch {
+            Some(b) => Some(validate_non_flag_arg("branch", b)?),
+            None => None,
+        };
         let mut args: Vec<&str> = vec!["rebase"];
-        if let Some(ref onto) = opts.onto {
+        if let Some(onto) = onto_opt {
             args.push("--onto");
-            args.push(onto.as_str());
+            args.push(onto);
         }
-        args.push(upstream.trim());
-        if let Some(ref br) = opts.branch {
-            args.push(br.as_str());
+        args.push("--end-of-options");
+        args.push(upstream);
+        if let Some(br) = branch_opt {
+            args.push(br);
         }
         self.run_git_checked(&args)?;
         Ok(())
@@ -1045,7 +1201,8 @@ impl GitCliBackend {
     }
 
     pub fn cherry_pick(&self, commit: &str) -> Result<(), GitError> {
-        self.run_git_checked(&["cherry-pick", commit.trim()])?;
+        let commit = validate_non_flag_arg("commit", commit)?;
+        self.run_git_checked(&["cherry-pick", "--end-of-options", commit])?;
         Ok(())
     }
 
@@ -1060,27 +1217,31 @@ impl GitCliBackend {
     }
 
     pub fn revert(&self, commit: &str, no_commit: bool) -> Result<(), GitError> {
+        let commit = validate_non_flag_arg("commit", commit)?;
         let mut args = vec!["revert", "--no-edit"];
         if no_commit {
             args.push("--no-commit");
         }
-        args.push(commit.trim());
+        args.push("--end-of-options");
+        args.push(commit);
         self.run_git_checked(&args)?;
         Ok(())
     }
 
     pub fn reset(&self, target: &str, mode: GitResetMode) -> Result<(), GitError> {
-        self.run_git_checked(&["reset", mode.as_flag(), target.trim()])?;
+        let target = validate_non_flag_arg("target", target)?;
+        self.run_git_checked(&["reset", mode.as_flag(), "--end-of-options", target])?;
         Ok(())
     }
 
     pub fn bisect_start(&self, bad: Option<&str>, good: &[&str]) -> Result<String, GitError> {
         let mut args = vec!["bisect", "start"];
         if let Some(b) = bad {
-            args.push(b);
+            args.push(validate_non_flag_arg("bisect bad rev", b)?);
             for g in good {
-                args.push(g);
+                args.push(validate_non_flag_arg("bisect good rev", g)?);
             }
+            args.push("--");
         }
         let stdout = self.run_git_checked(&args)?;
         Ok(String::from_utf8_lossy(&stdout).into_owned())
@@ -1089,7 +1250,7 @@ impl GitCliBackend {
     pub fn bisect_good(&self, rev: Option<&str>) -> Result<String, GitError> {
         let mut args = vec!["bisect", "good"];
         if let Some(r) = rev {
-            args.push(r);
+            args.push(validate_non_flag_arg("bisect good rev", r)?);
         }
         let stdout = self.run_git_checked(&args)?;
         Ok(String::from_utf8_lossy(&stdout).into_owned())
@@ -1098,7 +1259,7 @@ impl GitCliBackend {
     pub fn bisect_bad(&self, rev: Option<&str>) -> Result<String, GitError> {
         let mut args = vec!["bisect", "bad"];
         if let Some(r) = rev {
-            args.push(r);
+            args.push(validate_non_flag_arg("bisect bad rev", r)?);
         }
         let stdout = self.run_git_checked(&args)?;
         Ok(String::from_utf8_lossy(&stdout).into_owned())
@@ -1278,10 +1439,30 @@ impl GitCliBackend {
             self.repo_root.join(path)
         };
 
-        let canon_root = std::fs::canonicalize(&self.repo_root)?;
-        let canon_target = std::fs::canonicalize(&candidate)?;
+        // Inspect entry WITHOUT following symlinks so discarding an untracked symlink removes
+        // the symlink itself rather than its target.
+        let meta = std::fs::symlink_metadata(&candidate)?;
+        let file_name = candidate.file_name().ok_or_else(|| GitError::CommandFailed {
+            command: "discard_untracked".to_string(),
+            code: Some(1),
+            stderr: format!("Refusing to delete repository root or invalid path: {}", path.display()),
+        })?;
+        if file_name == ".git" {
+            return Err(GitError::CommandFailed {
+                command: "discard_untracked".to_string(),
+                code: Some(1),
+                stderr: "Refusing to delete .git internals".to_string(),
+            });
+        }
+        let parent = candidate.parent().ok_or_else(|| GitError::CommandFailed {
+            command: "discard_untracked".to_string(),
+            code: Some(1),
+            stderr: format!("Path has no parent directory: {}", path.display()),
+        })?;
 
-        if !canon_target.starts_with(&canon_root) || canon_target == canon_root {
+        let canon_root = std::fs::canonicalize(&self.repo_root)?;
+        let canon_parent = std::fs::canonicalize(parent)?;
+        if !canon_parent.starts_with(&canon_root) {
             return Err(GitError::CommandFailed {
                 command: "discard_untracked".to_string(),
                 code: Some(1),
@@ -1292,7 +1473,16 @@ impl GitCliBackend {
             });
         }
 
-        let rel = canon_target
+        let safe_target = canon_parent.join(file_name);
+        if safe_target == canon_root {
+            return Err(GitError::CommandFailed {
+                command: "discard_untracked".to_string(),
+                code: Some(1),
+                stderr: "Refusing to delete repository root".to_string(),
+            });
+        }
+
+        let rel = safe_target
             .strip_prefix(&canon_root)
             .map_err(|_| GitError::CommandFailed {
                 command: "discard_untracked".to_string(),
@@ -1324,10 +1514,32 @@ impl GitCliBackend {
             });
         }
 
-        if canon_target.is_dir() {
-            std::fs::remove_dir_all(&canon_target)?;
+        #[cfg(windows)]
+        let is_link_or_reparse = {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            meta.file_type().is_symlink()
+                || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        };
+        #[cfg(not(windows))]
+        let is_link_or_reparse = meta.file_type().is_symlink();
+
+        if is_link_or_reparse {
+            // Remove ONLY the symlink/junction entry itself (never follow or recurse into target).
+            // On Windows, directory symlinks & junctions require `remove_dir` rather than `remove_file`.
+            if let Err(err) = std::fs::remove_file(&safe_target) {
+                #[cfg(windows)]
+                {
+                    if std::fs::remove_dir(&safe_target).is_ok() {
+                        return Ok(());
+                    }
+                }
+                return Err(GitError::Io(err));
+            }
+        } else if meta.is_dir() {
+            std::fs::remove_dir_all(&safe_target)?;
         } else {
-            std::fs::remove_file(&canon_target)?;
+            std::fs::remove_file(&safe_target)?;
         }
         Ok(())
     }
@@ -1362,21 +1574,22 @@ impl GitCliBackend {
         branch_or_ref: &str,
         create_branch: bool,
     ) -> Result<(), GitError> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = validate_git_path_arg("worktree path", path)?;
+        let branch_or_ref = validate_non_flag_arg("branch_or_ref", branch_or_ref)?;
         if create_branch {
-            self.run_git_checked(&["worktree", "add", "-b", branch_or_ref.trim(), &path_str])?;
+            self.run_git_checked(&["worktree", "add", "-b", branch_or_ref, "--", &path_str])?;
         } else {
-            self.run_git_checked(&["worktree", "add", &path_str, branch_or_ref.trim()])?;
+            self.run_git_checked(&["worktree", "add", "--", &path_str, branch_or_ref])?;
         }
         Ok(())
     }
 
     pub fn remove_worktree(&self, path: &Path, force: bool) -> Result<(), GitError> {
-        let path_str = path.to_string_lossy().into_owned();
+        let path_str = validate_git_path_arg("worktree path", path)?;
         if force {
-            self.run_git_checked(&["worktree", "remove", "--force", &path_str])?;
+            self.run_git_checked(&["worktree", "remove", "--force", "--", &path_str])?;
         } else {
-            self.run_git_checked(&["worktree", "remove", &path_str])?;
+            self.run_git_checked(&["worktree", "remove", "--", &path_str])?;
         }
         Ok(())
     }
@@ -1386,9 +1599,13 @@ impl GitCliBackend {
         local_rev: Option<&str>,
         remote_rev: Option<&str>,
     ) -> Result<GitAheadBehind, GitError> {
-        let local = local_rev.unwrap_or("HEAD");
+        let local = match local_rev {
+            Some(r) => validate_non_flag_arg("local_rev", r)?,
+            None => "HEAD",
+        };
         let (remote, upstream_name) = if let Some(r) = remote_rev {
-            (r.to_string(), Some(r.to_string()))
+            let valid = validate_non_flag_arg("remote_rev", r)?;
+            (valid.to_string(), Some(valid.to_string()))
         } else {
             let up = self.run_git(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?;
             if !up.status.success() {
@@ -1403,7 +1620,13 @@ impl GitCliBackend {
         };
 
         let range = format!("{}...{}", local, remote);
-        let stdout = self.run_git_checked(&["rev-list", "--left-right", "--count", &range])?;
+        let stdout = self.run_git_checked(&[
+            "rev-list",
+            "--left-right",
+            "--count",
+            "--end-of-options",
+            &range,
+        ])?;
         let raw = String::from_utf8_lossy(&stdout);
         let (ahead, behind) = parse_ahead_behind(&raw).unwrap_or((0, 0));
         Ok(GitAheadBehind {

@@ -470,7 +470,7 @@ mod platform_ipc {
         }
     }
 
-    struct OwnedSecurityDescriptor(*mut c_void);
+    pub(super) struct OwnedSecurityDescriptor(*mut c_void);
 
     impl Drop for OwnedSecurityDescriptor {
         fn drop(&mut self) {
@@ -491,7 +491,7 @@ mod platform_ipc {
 
     /// Build a Windows Security Descriptor whose Protected DACL grants `GENERIC_ALL`
     /// exclusively to the current process owner's SID.
-    fn current_user_only_sd() -> Option<OwnedSecurityDescriptor> {
+    pub(super) fn current_user_only_sd() -> Option<OwnedSecurityDescriptor> {
         unsafe {
             let mut token: *mut c_void = std::ptr::null_mut();
             if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
@@ -515,21 +515,30 @@ mod platform_ipc {
                 0,
                 &mut needed,
             );
-            if needed == 0 {
+            let min_size = std::mem::size_of::<SidAndAttributes>();
+            if (needed as usize) < min_size {
                 return None;
             }
-            let mut buf = vec![0u8; needed as usize];
+            let word_size = std::mem::size_of::<usize>();
+            let words = (needed as usize).div_ceil(word_size);
+            let mut buf = vec![0usize; words];
+            let buf_bytes = u32::try_from(words.checked_mul(word_size)?).ok()?;
+            let mut returned: u32 = 0;
             if GetTokenInformation(
                 token,
                 TOKEN_USER_INFO_CLASS,
                 buf.as_mut_ptr().cast::<c_void>(),
-                needed,
-                &mut needed,
+                buf_bytes,
+                &mut returned,
             ) == 0
+                || (returned as usize) < min_size
             {
                 return None;
             }
-            let sid_and_attrs = &*(buf.as_ptr().cast::<SidAndAttributes>());
+            let sid_and_attrs = std::ptr::read_unaligned(buf.as_ptr().cast::<SidAndAttributes>());
+            if sid_and_attrs.sid.is_null() {
+                return None;
+            }
             let mut sid_wide: *mut u16 = std::ptr::null_mut();
             if ConvertSidToStringSidW(sid_and_attrs.sid, &mut sid_wide) == 0 || sid_wide.is_null() {
                 return None;
@@ -1171,6 +1180,10 @@ mod tests {
 
         #[cfg(windows)]
         {
+            assert!(
+                platform_ipc::current_user_only_sd().is_some(),
+                "Windows IPC must build a current-user Protected DACL security descriptor"
+            );
             assert!(
                 leader.endpoint_label().starts_with(r"\\.\pipe\rustcode-ipc-"),
                 "Windows IPC must use a named pipe, got {}",

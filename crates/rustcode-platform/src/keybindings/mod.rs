@@ -341,8 +341,8 @@ impl KeybindingService {
             }
         };
         let updated =
-            crate::configuration::jsonc_save::update_keybindings_jsonc(&existing, command, chord)?;
-        crate::configuration::jsonc_save::atomic_write_text(path, &updated)
+            crate::configuration::update_keybindings_jsonc(&existing, command, chord)?;
+        crate::configuration::atomic_write_text(path, &updated)
     }
 
     /// Process a key press event. Returns Some(command_id) if a binding triggered,

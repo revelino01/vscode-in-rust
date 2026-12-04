@@ -983,7 +983,8 @@ pub fn bootstrap_app(
         .with_backup_service(backup_service)
         .with_storage_backend(storage_backend)
         .with_clipboard_backend(clipboard_backend)
-        .with_file_dialog_backend(file_dialog_backend);
+        .with_file_dialog_backend(file_dialog_backend)
+        .with_pty_enabled(use_os_backends);
 
     // Real OS backends mean a desktop window: enable live background git and real local PTYs.
     window.background_git = use_os_backends;
@@ -993,7 +994,6 @@ pub fn bootstrap_app(
             .terminal_panel
             .manager
             .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
-        // MERGE-WIRE: window.set_pty_enabled(use_os_backends);
     }
 
     let interactive_desktop =
@@ -1859,20 +1859,21 @@ impl RuntimeLoop {
         self.handle_auto_save_results(window, results);
     }
 
-    /// Flush any pending `SettingsUiView::state.pending_writes` edits to `ConfigurationService`
-    /// and persist `settings.json` to disk when `app_paths` is configured.
+    /// Flush any pending `SettingsUiView` edits/resets to `ConfigurationService`
+    /// and persist `settings.json` to disk via comment-preserving JSONC editing.
     pub fn flush_pending_settings_writes(&self, window: &mut WorkbenchWindow) -> bool {
         let mut pending: Vec<(String, Value)> = Vec::new();
         for settings_view in window.view.editor_area.settings_views.values_mut() {
             if !settings_view.state.pending_writes.is_empty() {
                 for (key, value) in settings_view.state.pending_writes.drain() {
+                    settings_view
+                        .state
+                        .pending_disk_writes
+                        .entry(key.clone())
+                        .or_insert_with(|| Some(value.clone()));
                     pending.push((key, value));
                 }
             }
-        }
-        if pending.is_empty() {
-            // MERGE-WIRE: return window.flush_pending_settings_writes().unwrap_or(0) > 0;
-            return false;
         }
         let mut any_updated = false;
         for (key, value) in &pending {
@@ -1890,21 +1891,9 @@ impl RuntimeLoop {
         }
         if any_updated {
             window.sync_configuration();
-            if let Some(app_paths) = &self.app_paths {
-                // MERGE-WIRE: call comment-preserving `window.config.save_setting_to_disk(&app_paths.settings_file, key, Some(value))`
-                if let Err(err) = window
-                    .config
-                    .save_user_settings_to_disk(&app_paths.settings_file)
-                {
-                    window.view.notifications.push_builtin_info(
-                        "builtin:settingsWrite",
-                        &format!("Failed to save settings: {err}"),
-                        &[],
-                    );
-                }
-            }
         }
-        any_updated
+        let flushed_to_disk = window.flush_pending_settings_writes().unwrap_or(0) > 0;
+        any_updated || flushed_to_disk
     }
 
     /// Upgrade any non-exited terminals in an open terminal panel to real PTYs when a spawner is set.
@@ -4496,6 +4485,12 @@ exports.activate = (context) => {
         let exts = tmp.path.join("exts");
         std::fs::create_dir_all(&user_data).unwrap();
         std::fs::create_dir_all(&exts).unwrap();
+        let settings_path = user_data.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            "{\n  // Preserved user settings comment\n  \"editor.tabSize\": 2\n}\n",
+        )
+        .unwrap();
 
         let opts = CliOptions {
             user_data_dir: Some(user_data.clone()),
@@ -4524,10 +4519,18 @@ exports.activate = (context) => {
         assert!(app.runtime_loop.tick_reporting_change(&mut app.window));
         assert_eq!(app.window.config.get::<u32>("editor.fontSize"), Some(19));
 
-        let saved_raw = std::fs::read_to_string(user_data.join("settings.json"))
+        let saved_raw = std::fs::read_to_string(&settings_path)
             .expect("settings.json should be written to disk");
-        let parsed: Value = serde_json::from_str(&saved_raw).unwrap();
-        assert_eq!(parsed["editor"]["fontSize"], json!(19));
+        assert!(
+            saved_raw.contains("// Preserved user settings comment"),
+            "expected JSONC comments to be preserved, got:\n{saved_raw}"
+        );
+        let reloaded = rustcode_platform::configuration::ConfigurationService::new();
+        assert!(reloaded
+            .load_user_settings_from_disk(&settings_path)
+            .unwrap());
+        assert_eq!(reloaded.get::<u32>("editor.fontSize"), Some(19));
+        assert_eq!(reloaded.get::<u32>("editor.tabSize"), Some(2));
 
         app.runtime_loop.shutdown(&mut app.window);
     }

@@ -513,12 +513,12 @@ fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
-    if filtered.len() % 4 != 0 {
+    if !filtered.len().is_multiple_of(4) {
         return Err("Invalid base64 length".to_string());
     }
     let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
     let total_chunks = filtered.len() / 4;
-    for (idx, chunk) in filtered.chunks_exact(4).enumerate() {
+    for (idx, chunk) in filtered.as_chunks::<4>().0.iter().enumerate() {
         let is_last = idx + 1 == total_chunks;
         if chunk[0] == b'=' || chunk[1] == b'=' {
             return Err("Invalid base64 padding".to_string());
@@ -579,11 +579,12 @@ fn dpapi_encrypt(plaintext: &[u8]) -> Result<Vec<u8>, String> {
         CryptProtectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
     };
 
+    let mut empty_sentinel = [0u8; 1];
     let data_in = CRYPT_INTEGER_BLOB {
         cbData: u32::try_from(plaintext.len())
             .map_err(|_| "Secret exceeds maximum DPAPI payload size".to_string())?,
         pbData: if plaintext.is_empty() {
-            std::ptr::null_mut()
+            empty_sentinel.as_mut_ptr()
         } else {
             plaintext.as_ptr().cast_mut()
         },

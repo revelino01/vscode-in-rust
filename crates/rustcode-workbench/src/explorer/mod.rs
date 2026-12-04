@@ -244,6 +244,31 @@ impl FileTreeNode {
     }
 }
 
+/// List `folder` again, keeping the subtrees already loaded.
+fn reload_children(folder: &mut FileTreeNode) {
+    let mut previous: std::collections::HashMap<PathBuf, FileTreeNode> = folder
+        .children
+        .take()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|child| (child.path.clone(), child))
+        .collect();
+    // A depth of 1 lists the folder without walking into its subfolders.
+    let listed = FileTreeNode::from_path_with_depth(folder.path.clone(), 0, 1)
+        .children
+        .unwrap_or_default();
+    folder.children = Some(
+        listed
+            .into_iter()
+            .map(|child| match previous.remove(&child.path) {
+                Some(kept) if kept.is_dir == child.is_dir => kept,
+                _ if child.is_dir => FileTreeNode::from_path(child.path),
+                _ => child,
+            })
+            .collect(),
+    );
+}
+
 #[derive(Debug, Clone)]
 pub struct FileExplorer {
     pub roots: Vec<FileTreeNode>,
@@ -303,6 +328,63 @@ impl FileExplorer {
                 .collect();
             self.set_roots(new_roots);
         }
+    }
+
+    /// Bring the tree up to date with changes reported at `paths`, rescanning only the
+    /// folders where an entry came or went. A full rescan of a large project takes seconds.
+    pub fn sync_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
+        let mut stale: HashSet<PathBuf> = HashSet::new();
+        for path in paths {
+            let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+                continue;
+            };
+            // Build output reports thousands of paths the tree never lists.
+            let hidden = self
+                .roots
+                .iter()
+                .find_map(|root| path.strip_prefix(&root.path).ok())
+                .is_some_and(|relative| {
+                    relative.components().any(|part| {
+                        crate::search::engine::is_ignored_directory(
+                            &part.as_os_str().to_string_lossy(),
+                        )
+                    })
+                });
+            if hidden || stale.contains(parent) {
+                continue;
+            }
+            let Some(folder) = self.find_dir_mut(parent) else {
+                continue;
+            };
+            let listed = folder
+                .children
+                .as_ref()
+                .is_some_and(|c| c.iter().any(|child| child.path.file_name() == Some(name)));
+            if listed != workspace_fs::exists(path) {
+                stale.insert(parent.to_path_buf());
+            }
+        }
+        for dir in stale {
+            if let Some(folder) = self.find_dir_mut(&dir) {
+                reload_children(folder);
+            }
+        }
+    }
+
+    fn find_dir_mut(&mut self, dir: &Path) -> Option<&mut FileTreeNode> {
+        fn find<'a>(node: &'a mut FileTreeNode, dir: &Path) -> Option<&'a mut FileTreeNode> {
+            if !node.is_dir || !rustcode_platform::path_starts_with(dir, &node.path) {
+                return None;
+            }
+            if rustcode_platform::paths_equivalent(&node.path, dir) {
+                return Some(node);
+            }
+            node.children
+                .as_mut()?
+                .iter_mut()
+                .find_map(|child| find(child, dir))
+        }
+        self.roots.iter_mut().find_map(|root| find(root, dir))
     }
 
     pub fn toggle_expanded(&mut self, path: &PathBuf) {

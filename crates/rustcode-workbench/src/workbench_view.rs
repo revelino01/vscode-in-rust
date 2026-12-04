@@ -2671,6 +2671,53 @@ impl View for WorkbenchView {
             );
         }
 
+        // A file dragged from the Explorer: mark the target group and label the pointer.
+        if let Some(drag) = self.explorer.drag_state.as_ref().filter(|d| d.active) {
+            let (_, editors) = self.split_trust_banner_rect(regions.editor_area);
+            if !drag.is_dir && editors.contains(drag.current_pos) {
+                let target = self
+                    .editor_area
+                    .model
+                    .compute_group_rects(editors)
+                    .into_iter()
+                    .map(|(_, rect)| rect)
+                    .find(|rect| rect.contains(drag.current_pos))
+                    .unwrap_or(editors);
+                scene.push_finite_quad(
+                    Quad::new(target)
+                        .with_background(Rgba::new(0.0, 0.48, 0.8, 0.14))
+                        .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0)),
+                );
+            }
+            let name = drag
+                .source_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let label = Rect::from_xywh(
+                drag.current_pos.x + 12.0,
+                drag.current_pos.y + 8.0,
+                ui_font.text_width(&name) + 16.0,
+                ui_font.line_height + 6.0,
+            );
+            scene.push_finite_quad(
+                Quad::new(label)
+                    .with_background(theme.command_palette_bg)
+                    .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0))
+                    .with_corner_radius(3.0),
+            );
+            scene.push_finite_text(
+                GlyphRun::new(
+                    name,
+                    Point::new(label.min_x() + 8.0, label.min_y() + 3.0),
+                    label,
+                    theme.command_palette_fg,
+                    ui_font.font_size,
+                )
+                .with_font_metrics(ui_font),
+            );
+        }
+
         // 11. Custom TitleBar dropdown menu & Workbench Context Menu overlays (top z-order)
         if self.layout.title_bar_visible {
             self.title_bar

@@ -836,6 +836,25 @@ pub fn finalize_window_hot_exit(window: &mut WorkbenchWindow, app_exiting: bool)
     }
 }
 
+/// Whether a change at this workspace-relative path can alter what source control shows.
+/// Build output and git's own bookkeeping change constantly and are left out.
+fn affects_source_control(relative: &Path) -> bool {
+    let mut parts = relative.components().map(|c| c.as_os_str().to_string_lossy());
+    while let Some(part) = parts.next() {
+        match part.as_ref() {
+            "node_modules" | "target" => return false,
+            ".git" => {
+                return matches!(
+                    parts.next().as_deref(),
+                    Some("HEAD" | "index" | "refs" | "MERGE_HEAD" | "packed-refs")
+                );
+            }
+            _ => {}
+        }
+    }
+    true
+}
+
 /// Apply CLI positional `[path...]` and `--goto <file:line[:col]>` arguments to `window`.
 pub fn apply_cli_targets(window: &mut WorkbenchWindow, opts: &CliOptions, restore_saved: bool) {
     apply_paths_and_goto(window, &opts.paths, &opts.goto, restore_saved, opts.gui);
@@ -934,6 +953,8 @@ pub fn bootstrap_app(
         .with_clipboard_backend(clipboard_backend)
         .with_file_dialog_backend(file_dialog_backend);
 
+    // Real OS backends mean a desktop window, whose tick loop collects the answers.
+    window.background_git = use_os_backends;
     apply_cli_targets(&mut window, opts, true);
     window.sync_workspace_backup_root();
     let prior_crashes =
@@ -2096,8 +2117,20 @@ impl RuntimeLoop {
             latest_by_path.insert(cleaned, ev.change_type);
         }
 
-        window.view.explorer.model.refresh_from_disk();
-        let _ = window.view.refresh_scm();
+        let started = Instant::now();
+        let changes_source_control = latest_by_path.keys().any(|path| {
+            let relative = self
+                .watched_roots
+                .iter()
+                .find_map(|root| path.strip_prefix(root).ok())
+                .unwrap_or(path);
+            affects_source_control(relative)
+        });
+        if changes_source_control {
+            window.request_scm_refresh();
+        }
+        window.view.explorer.model.sync_paths(latest_by_path.keys());
+        rustcode_workbench::window::report_slow("file changes", started);
 
         for (path, change_type) in latest_by_path {
             let Some(uri) = window.view.editor_area.find_open_tab_uri_for_path(&path) else {

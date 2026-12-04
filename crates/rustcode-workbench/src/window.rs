@@ -77,7 +77,6 @@ use rustcode_protocols::dap::{
     DapClient, DapError, DapMessage, InitializeRequestArguments, LaunchRequestKind,
     LaunchVariableContext, Scope, StackFrame, StoppedEventBody, Thread, Variable,
 };
-use rustcode_protocols::git::{format_relative_time_now, BlameLine};
 use rustcode_protocols::lsp::{
     CallHierarchyIncomingCall, CallHierarchyItem, CallHierarchyOutgoingCall, CodeAction,
     CodeActionContext, CodeLens, CompletionItemKind as LspCompletionKind, DecodedSemanticToken,
@@ -188,9 +187,19 @@ struct PendingDapSnapshot {
 }
 
 mod commands;
+mod git_jobs;
 mod notebooks;
 mod remote_views;
 pub use notebooks::NotebookRun;
+use git_jobs::{disk_stamp, load_blame, take_finished, BlameKey, CachedFileBlame, GitJob, GitJobs};
+
+/// Print UI-thread steps long enough to be felt, so a stall can be traced from the console.
+pub fn report_slow(step: &str, started: std::time::Instant) {
+    let millis = started.elapsed().as_millis();
+    if millis >= 100 {
+        eprintln!("slow: {step} took {millis} ms");
+    }
+}
 
 pub struct WorkbenchWindow {
     pub view: WorkbenchView,
@@ -266,6 +275,10 @@ pub struct WorkbenchWindow {
     blame_cache: HashMap<PathBuf, CachedFileBlame>,
     last_blame_cursor_line: Option<(String, usize)>,
     last_timeline_file: Option<PathBuf>,
+    git_jobs: GitJobs,
+    /// Run `git` queries off the UI thread. The desktop app sets this; without a tick loop
+    /// to collect the answers they run inline.
+    pub background_git: bool,
     last_git_head_oid: Option<String>,
     pub inline_blame_enabled: bool,
     inline_blame_override: Option<bool>,
@@ -409,14 +422,6 @@ enum PendingLocalPrompt {
     ForwardPortInput,
 }
 
-#[derive(Debug, Clone)]
-struct CachedFileBlame {
-    head_oid: String,
-    doc_version: u64,
-    lines: HashMap<usize, BlameLine>,
-    formatted: HashMap<usize, String>,
-}
-
 impl Default for WorkbenchWindow {
     fn default() -> Self {
         Self::new(
@@ -527,6 +532,8 @@ impl WorkbenchWindow {
             blame_cache: HashMap::new(),
             last_blame_cursor_line: None,
             last_timeline_file: None,
+            git_jobs: GitJobs::default(),
+            background_git: false,
             last_git_head_oid: None,
             inline_blame_enabled: false,
             inline_blame_override: None,
@@ -2951,15 +2958,15 @@ impl WorkbenchWindow {
     }
 
     pub fn sync_document_lifecycle(&mut self) {
-        let mut current: HashMap<String, (String, u64, String)> = HashMap::new();
+        let mut current: HashMap<String, (String, u64)> = HashMap::new();
         for (uri, editor) in &self.view.editor_area.editors {
-            let (lang_id, version_id, text) = if let Some(doc) = &editor.document {
+            let (lang_id, version_id) = if let Some(doc) = &editor.document {
                 let d = doc.read();
-                (d.language_id.clone(), d.version_id, d.text())
+                (d.language_id.clone(), d.version_id)
             } else {
-                ("plaintext".to_string(), 1, editor.text())
+                ("plaintext".to_string(), 1)
             };
-            current.insert(uri.clone(), (lang_id, version_id, text));
+            current.insert(uri.clone(), (lang_id, version_id));
         }
 
         let closed: Vec<(String, String)> = self
@@ -2976,9 +2983,20 @@ impl WorkbenchWindow {
         }
 
         let mut changed_docs: Vec<(String, String, u32)> = Vec::new();
-        for (uri, (lang_id, version_id, text)) in current {
+        for (uri, (lang_id, version_id)) in current {
+            let previous = self.tracked_documents.get(&uri).cloned();
+            if previous.as_ref().is_some_and(|(_, seen)| *seen == version_id) {
+                continue;
+            }
+            let Some(editor) = self.view.editor_area.editors.get(&uri) else {
+                continue;
+            };
+            let text = editor
+                .document
+                .as_ref()
+                .map_or_else(|| editor.text(), |doc| doc.read().text());
             let line_count = text.lines().count().max(1) as u32;
-            match self.tracked_documents.get(&uri).cloned() {
+            match previous {
                 None => {
                     self.tracked_documents
                         .insert(uri.clone(), (lang_id.clone(), version_id));
@@ -3336,16 +3354,54 @@ impl WorkbenchWindow {
         self.sync_focus_context_keys();
         self.sync_configuration();
         self.wire_clipboard_on_open_editors();
+        self.collect_scm_refresh();
         self.sync_git_blame_and_timeline();
         self.sync_window_title();
     }
 
+    /// Reload the branch and change lists.
+    pub fn request_scm_refresh(&mut self) {
+        if !self.background_git {
+            let _ = self.view.refresh_scm();
+            return;
+        }
+        if self.git_jobs.status.is_some() {
+            self.git_jobs.status_dirty = true;
+            return;
+        }
+        let Some(backend) = self.view.scm_view.git_backend.clone() else {
+            return;
+        };
+        self.git_jobs.status = Some(GitJob::spawn((), move || {
+            rustcode_protocols::git::ScmRepository::from_backend(backend.as_ref()).ok()
+        }));
+    }
+
+    fn collect_scm_refresh(&mut self) {
+        let Some((_, answer)) = take_finished(&mut self.git_jobs.status) else {
+            return;
+        };
+        if let Some(repo) = answer.flatten() {
+            // The workspace may have changed while the query ran.
+            let current = self.view.scm_view.git_backend.as_ref();
+            if current.is_some_and(|backend| backend.root() == repo.root) {
+                self.view.scm_view.repo = repo;
+                self.view.sync_scm_status_bar();
+            }
+        }
+        if std::mem::take(&mut self.git_jobs.status_dirty) {
+            self.request_scm_refresh();
+        }
+    }
+
     pub fn poll_runtime_events(&mut self) {
+        let started = std::time::Instant::now();
         self.poll_terminal_ptys();
         self.poll_notebooks();
         self.poll_remote_views();
         self.sync_webview_outbound_messages();
         self.sync_all();
+        report_slow("background poll", started);
     }
 
     pub fn poll_terminal_ptys(&mut self) -> Vec<String> {
@@ -3605,6 +3661,13 @@ impl WorkbenchWindow {
     }
 
     pub fn open_path(&mut self, path: &Path, is_preview: bool) -> bool {
+        let started = std::time::Instant::now();
+        let opened = self.open_path_inner(path, is_preview);
+        report_slow("open file", started);
+        opened
+    }
+
+    fn open_path_inner(&mut self, path: &Path, is_preview: bool) -> bool {
         let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
         let uri = self
             .view
@@ -3865,7 +3928,7 @@ impl WorkbenchWindow {
         for modified in &outcome.modified_files {
             self.refresh_open_file_from_disk(&modified.file_path);
         }
-        let _ = self.view.refresh_scm();
+        self.request_scm_refresh();
         Ok(outcome)
     }
 
@@ -5854,10 +5917,20 @@ impl WorkbenchWindow {
 
     /// Primary event router mapping keyboard chords and mouse events to editor edits or commands.
     pub fn dispatch_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        let started = std::time::Instant::now();
         let result = self.route_event(event, bounds);
         if !matches!(event, InputEvent::MouseMove(_)) {
             self.observe_navigation();
         }
+        // Only the kind of input: key events would otherwise spell out what was typed.
+        let kind = match event {
+            InputEvent::KeyDown(_) | InputEvent::ImeCommit(_) => "key input",
+            InputEvent::MouseDown(_) | InputEvent::MouseUp(_) => "mouse click",
+            InputEvent::MouseMove(_) => "mouse move",
+            InputEvent::ScrollWheel(_) => "scroll",
+            _ => "input",
+        };
+        report_slow(kind, started);
         result
     }
 
@@ -8690,6 +8763,8 @@ impl WorkbenchWindow {
     }
 
     pub fn invalidate_git_caches(&mut self) {
+        self.git_jobs.history = None;
+        self.git_jobs.blame = None;
         self.blame_cache.clear();
         self.last_blame_cursor_line = None;
         self.last_timeline_file = None;
@@ -8740,9 +8815,24 @@ impl WorkbenchWindow {
         let rel_path = rustcode_platform::path_strip_prefix(&file_path, &repo_root)
             .unwrap_or_else(|| file_path.clone());
 
+        if let Some((path, commits)) = take_finished(&mut self.git_jobs.history) {
+            if self.last_timeline_file.as_ref() == Some(&path) {
+                self.view
+                    .explorer
+                    .set_timeline(Some(path), commits.unwrap_or_default());
+            }
+        }
         if self.last_timeline_file.as_ref() != Some(&file_path) {
             self.last_timeline_file = Some(file_path.clone());
-            let commits = backend.file_history(&rel_path, 50).unwrap_or_default();
+            let commits = if self.background_git {
+                let (query, path) = (Arc::clone(&backend), rel_path.clone());
+                self.git_jobs.history = Some(GitJob::spawn(file_path.clone(), move || {
+                    query.file_history(&path, 50).unwrap_or_default()
+                }));
+                Vec::new()
+            } else {
+                backend.file_history(&rel_path, 50).unwrap_or_default()
+            };
             self.view
                 .explorer
                 .set_timeline(Some(file_path.clone()), commits);
@@ -8760,59 +8850,70 @@ impl WorkbenchWindow {
             (0, 0)
         };
 
-        let cache_miss = self
+        // The buffer changes on every keystroke but the blamed file only on save.
+        let file_version = if self.background_git {
+            disk_stamp(&file_path)
+        } else {
+            doc_version
+        };
+
+        let mut arrived = Vec::new();
+        if let Some((key, blame)) = take_finished(&mut self.git_jobs.blame) {
+            // A query that died counts as "no blame", so it is not retried on every tick.
+            let blame = blame.unwrap_or_else(|| CachedFileBlame {
+                head_oid: key.head_oid.clone(),
+                file_version: key.file_version,
+                lines: HashMap::new(),
+                formatted: HashMap::new(),
+            });
+            arrived.push((key.uri, key.path, blame));
+        }
+        let stale = self
             .blame_cache
             .get(&file_path)
-            .is_none_or(|c| c.head_oid != head_oid || c.doc_version != doc_version);
-
-        if cache_miss {
-            let blame_lines = backend.blame(&rel_path).unwrap_or_default();
-            let mut lines_map = HashMap::new();
-            let mut formatted_map = HashMap::new();
-            for bl in blame_lines {
-                if bl.line == 0 {
-                    continue;
-                }
-                let text = if bl.is_uncommitted {
-                    "Not Committed Yet".to_string()
-                } else {
-                    let rel_t = format_relative_time_now(bl.author_time);
-                    if bl.summary.is_empty() {
-                        format!("{}, {}", bl.author, rel_t)
-                    } else {
-                        format!("{}, {} • {}", bl.author, rel_t, bl.summary)
-                    }
-                };
-                formatted_map.insert(bl.line - 1, text);
-                lines_map.insert(bl.line, bl);
-            }
-            self.blame_cache.insert(
-                file_path.clone(),
-                CachedFileBlame {
+            .is_none_or(|c| c.head_oid != head_oid || c.file_version != file_version)
+            && !arrived.iter().any(|(_, path, b)| {
+                *path == file_path && b.head_oid == head_oid && b.file_version == file_version
+            });
+        if stale {
+            if self.background_git {
+                let key = BlameKey {
+                    uri: uri.clone(),
+                    path: file_path.clone(),
                     head_oid,
-                    doc_version,
-                    lines: lines_map,
-                    formatted: formatted_map,
-                },
-            );
+                    file_version,
+                };
+                if self.git_jobs.blame.as_ref().is_none_or(|job| job.key != key) {
+                    let (query, path) = (Arc::clone(&backend), rel_path.clone());
+                    let head = key.head_oid.clone();
+                    self.git_jobs.blame = Some(GitJob::spawn(key, move || {
+                        load_blame(query.as_ref(), &path, head, file_version)
+                    }));
+                }
+            } else {
+                let blame = load_blame(backend.as_ref(), &rel_path, head_oid, file_version);
+                arrived.push((uri.clone(), file_path.clone(), blame));
+            }
+        }
+
+        let updated = !arrived.is_empty();
+        for (blamed_uri, path, blame) in arrived {
+            let annotations = blame.formatted.clone();
+            self.view
+                .editor_area
+                .for_each_editor_for_uri_mut(&blamed_uri, |ed| {
+                    ed.set_blame_annotations(annotations.clone())
+                });
+            self.blame_cache.insert(path, blame);
             self.last_blame_cursor_line = None;
         }
 
         let inline_enabled = self.effective_inline_blame_enabled();
-        let formatted_annotations = self
-            .blame_cache
-            .get(&file_path)
-            .map(|c| c.formatted.clone())
-            .unwrap_or_default();
         if let Some(ed) = self.view.editor_area.active_editor_mut() {
             ed.set_inline_blame_enabled(inline_enabled);
-            if cache_miss {
-                ed.set_blame_annotations(formatted_annotations);
-            }
         }
 
-        if self.last_blame_cursor_line.as_ref() != Some(&(uri.clone(), cursor_line)) || cache_miss
-        {
+        if self.last_blame_cursor_line.as_ref() != Some(&(uri.clone(), cursor_line)) || updated {
             self.last_blame_cursor_line = Some((uri, cursor_line));
             if self.blame_statusbar_enabled {
                 if let Some(cached) = self.blame_cache.get(&file_path) {
@@ -8836,6 +8937,8 @@ impl WorkbenchWindow {
                     } else {
                         self.view.status_bar.model.set_git_blame(None, None);
                     }
+                } else {
+                    self.view.status_bar.model.set_git_blame(None, None);
                 }
             } else {
                 self.view.status_bar.model.set_git_blame(None, None);

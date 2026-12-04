@@ -477,7 +477,9 @@ fn schedule_redraw_if_damaged(win: &mut ManagedDesktopWindow) {
         return;
     }
     let size = Size::new(win.bounds.width(), win.bounds.height());
+    let started = Instant::now();
     let scene = win.window.build_scene(size);
+    rustcode_workbench::window::report_slow("layout", started);
     if win.last_presented_scene.as_ref() != Some(&scene) {
         win.pending_scene = Some(scene);
         win.request_redraw();
@@ -752,6 +754,11 @@ fn after_user_action(win: &mut ManagedDesktopWindow) {
 
 /// Open a dropped file or add a dropped folder. Returns `true` when workspace roots changed.
 fn apply_dropped_path(win: &mut ManagedDesktopWindow, path: &Path) -> bool {
+    // Tells a drop that never arrived (e.g. blocked by Windows) from one that failed.
+    eprintln!(
+        "drop: received a {}",
+        if path.is_dir() { "folder" } else { "file" }
+    );
     let mut roots_changed = false;
     if path.is_dir() {
         if win.window.view.workspace.folders().is_empty() {
@@ -1052,6 +1059,7 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         mut wb_window: WorkbenchWindow,
     ) -> Result<WindowId, String> {
+        wb_window.background_git = true;
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
         // The menus live in the application menu bar on macOS.
@@ -1249,6 +1257,7 @@ impl DesktopApp {
             .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
             .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
         self.runtime_loop.register_contributed_command_stubs(&mut wb_win);
+        wb_win.background_git = true;
         if let Some(open_req) = req {
             apply_open_request(&mut wb_win, open_req);
         }

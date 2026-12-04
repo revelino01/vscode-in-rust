@@ -182,6 +182,10 @@ pub enum GitError {
 /// Backend abstraction for Git SCM operations (real `git` CLI or deterministic in-memory mock).
 pub trait GitBackend: Send + Sync {
     fn root(&self) -> &Path;
+    /// `true` when every query costs real time, so callers must not run them in bulk.
+    fn is_slow(&self) -> bool {
+        false
+    }
     fn is_git_repo(&self) -> bool;
     fn status(&self) -> Result<GitStatusSnapshot, GitError>;
     fn current_branch(&self) -> Result<BranchInfo, GitError>;
@@ -290,8 +294,10 @@ impl ScmRepository {
         const MAX_PRELOAD_FILES: usize = 100;
         const MAX_PRELOAD_BYTES: u64 = 512 * 1024;
         let mut seen = std::collections::HashSet::new();
+        // Slow backends load a file's contents when its diff is opened.
+        let preload_limit = if backend.is_slow() { 0 } else { MAX_PRELOAD_FILES };
         for entry in self.staged.iter().chain(self.changes.iter()) {
-            if seen.len() >= MAX_PRELOAD_FILES {
+            if seen.len() >= preload_limit {
                 break;
             }
             if !seen.insert(entry.path.clone()) {
@@ -972,7 +978,10 @@ impl GitCliBackend {
         cmd.arg("-C")
             .arg(&self.repo_root)
             .args(args)
-            .env("GIT_TERMINAL_PROMPT", "0");
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // `git status` must not rewrite the index: the file watcher would see it and
+            // ask for another status.
+            .env("GIT_OPTIONAL_LOCKS", "0");
 
         #[cfg(windows)]
         {
@@ -1051,6 +1060,11 @@ impl GitCliBackend {
 impl GitBackend for GitCliBackend {
     fn root(&self) -> &Path {
         &self.repo_root
+    }
+
+    // One process per query.
+    fn is_slow(&self) -> bool {
+        true
     }
 
     fn is_git_repo(&self) -> bool {

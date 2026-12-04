@@ -1361,6 +1361,27 @@ impl ThemeService {
         }
     }
 
+    fn is_safe_relative_include(include_rel: &str) -> bool {
+        let trimmed = include_rel.trim();
+        if trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('\\') {
+            return false;
+        }
+        let bytes = trimmed.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return false;
+        }
+        let path = Path::new(trimmed);
+        if path.is_absolute() {
+            return false;
+        }
+        !path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Prefix(_)
+            )
+        })
+    }
+
     fn load_theme_file_recursive(
         path: &Path,
         visited: &mut HashSet<String>,
@@ -1377,7 +1398,7 @@ impl ThemeService {
         let raw: RawThemeJson = serde_json::from_str(&stripped).map_err(|e| e.to_string())?;
 
         let parent = if let Some(include_rel) = raw.include.as_deref() {
-            if depth < MAX_INCLUDE_DEPTH {
+            if depth < MAX_INCLUDE_DEPTH && Self::is_safe_relative_include(include_rel) {
                 let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
                 let include_path: PathBuf = base_dir.join(include_rel);
                 let inc_key = Self::normalize_visit_key(&include_path);
@@ -1593,7 +1614,10 @@ impl ThemeService {
 
         let parent = if let Some(include_rel) = raw.include.as_deref() {
             let norm_key = include_rel.trim().replace('\\', "/").to_ascii_lowercase();
-            if depth < MAX_INCLUDE_DEPTH && !visited.contains(&norm_key) {
+            if depth < MAX_INCLUDE_DEPTH
+                && Self::is_safe_relative_include(include_rel)
+                && !visited.contains(&norm_key)
+            {
                 visited.insert(norm_key);
                 match resolver(include_rel) {
                     Ok(parent_json) => Some(Self::parse_theme_json_recursive(
@@ -2107,6 +2131,35 @@ mod tests {
         let unset_theme = svc.load_theme_from_disk(&unset_path).unwrap();
         assert_eq!(unset_theme.colors["editor.background"], "#123456");
         assert!(!unset_theme.colors.contains_key("sideBar.background"));
+
+        // Absolute / rooted `include` paths must be rejected and must not read arbitrary files
+        let abs_target = dir.join("abs_secret.json");
+        std::fs::write(
+            &abs_target,
+            r##"{
+                "name": "Secret",
+                "colors": { "editor.foreground": "#ff00ff" }
+            }"##,
+        )
+        .unwrap();
+        let abs_inc = dir.join("abs_include.json");
+        let abs_json = serde_json::json!({
+            "name": "Abs Guard Test",
+            "include": abs_target.to_string_lossy().to_string(),
+            "colors": { "editor.background": "#050505" }
+        });
+        std::fs::write(&abs_inc, serde_json::to_string(&abs_json).unwrap()).unwrap();
+        let abs_loaded = svc.load_theme_from_disk(&abs_inc).unwrap();
+        assert_eq!(abs_loaded.colors["editor.background"], "#050505");
+        assert!(
+            !abs_loaded.colors.contains_key("editor.foreground"),
+            "absolute include path must be ignored"
+        );
+        assert!(!ThemeService::is_safe_relative_include("/etc/passwd"));
+        assert!(!ThemeService::is_safe_relative_include("\\Windows\\win.ini"));
+        assert!(!ThemeService::is_safe_relative_include("C:\\themes\\dark.json"));
+        assert!(ThemeService::is_safe_relative_include("./dark_vs.json"));
+        assert!(ThemeService::is_safe_relative_include("../themes/dark_vs.json"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

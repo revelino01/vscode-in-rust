@@ -1744,6 +1744,7 @@ fn sd_rounded_box(p: vec2<f32>, b: vec2<f32>, r: f32) -> f32 {
 
 @fragment
 fn fs_main(in: ImageOut) -> @location(0) vec4<f32> {
+    let texel = textureSample(t_image, s_image, in.uv);
     let half_size = 0.5 * in.size;
     let p = in.local_pos - half_size;
     var r = in.corner_radii.x;
@@ -1757,7 +1758,6 @@ fn fs_main(in: ImageOut) -> @location(0) vec4<f32> {
         discard;
     }
 
-    let texel = textureSample(t_image, s_image, in.uv);
     let opacity = in.flags.z * clip_alpha;
     var pm_rgb = texel.rgb;
     var alpha = texel.a;
@@ -2915,7 +2915,7 @@ mod desktop_impl {
 
     /// Convert a `swash` rasterized image into tightly packed RGBA8 bytes in `out`.
     /// Returns `glyph_kind`: `0` = grayscale mask, `1` = color emoji, `2` = LCD subpixel RGB/BGR mask.
-    fn convert_swash_image_to_rgba8_into(
+    pub(super) fn convert_swash_image_to_rgba8_into(
         out: &mut Vec<u8>,
         content: SwashContent,
         data: &[u8],
@@ -2928,9 +2928,12 @@ mod desktop_impl {
                 1
             }
             SwashContent::Mask => {
+                // Encode coverage in all four channels `[alpha, alpha, alpha, alpha]` so both
+                // grayscale mode (`texel.a`) and subpixel mode (`texel.rgb` when a font falls
+                // back to a grayscale bitmap strike) get accurate coverage instead of a solid box.
                 out.reserve(data.len() * 4);
                 for &alpha in data {
-                    out.extend_from_slice(&[255, 255, 255, alpha]);
+                    out.extend_from_slice(&[alpha, alpha, alpha, alpha]);
                 }
                 0
             }
@@ -6530,5 +6533,30 @@ mod tests {
         // Clicking left edge of RTL Hebrew hits logical end (UTF-16 col 4); right edge hits start (0)
         assert_eq!(font.hit_test_line_utf16(hebrew, 0.5, 4, true), 4);
         assert_eq!(font.hit_test_line_utf16(hebrew, full_w - 0.5, 4, true), 0);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_swash_grayscale_mask_encodes_rgba_coverage_and_image_wgsl_samples_before_discard() {
+        let mut rgba = Vec::new();
+        let kind = super::desktop_impl::convert_swash_image_to_rgba8_into(
+            &mut rgba,
+            cosmic_text::SwashContent::Mask,
+            &[0, 64, 255],
+            false,
+        );
+        assert_eq!(kind, 0);
+        assert_eq!(rgba, vec![0, 0, 0, 0, 64, 64, 64, 64, 255, 255, 255, 255]);
+
+        let sample_pos = IMAGE_WGSL
+            .find("textureSample(t_image, s_image, in.uv)")
+            .expect("IMAGE_WGSL must sample t_image");
+        let discard_pos = IMAGE_WGSL
+            .find("discard;")
+            .expect("IMAGE_WGSL has rounded-corner discard");
+        assert!(
+            sample_pos < discard_pos,
+            "IMAGE_WGSL must execute textureSample before non-uniform discard"
+        );
     }
 }

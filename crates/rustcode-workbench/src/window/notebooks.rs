@@ -201,7 +201,7 @@ impl WorkbenchWindow {
         if cells.is_empty() {
             return;
         }
-        view.document.is_dirty = true;
+        view.document.mark_dirty();
         self.notebook_runs.pending.push(NotebookRun {
             controller_id: kernel.id,
             uri,
@@ -239,7 +239,9 @@ impl WorkbenchWindow {
                 .collect();
             if cell.outputs != outputs {
                 cell.outputs = outputs;
+                // Not `mark_dirty`: `cell` still borrows the document.
                 view.document.is_dirty = true;
+                view.document.revision = view.document.revision.wrapping_add(1);
             }
             let finished = manager
                 .get_execution(&watch.uri, watch.index)

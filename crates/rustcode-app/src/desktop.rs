@@ -1320,6 +1320,31 @@ impl DesktopApp {
         }
     }
 
+    /// A first window with nothing of its own takes the first backups left behind, so that
+    /// no blank window opens beside them.
+    fn restore_into_blank_window(&self, window: &mut WorkbenchWindow) {
+        if !window.view.workspace.folders().is_empty() || window.has_unsaved_editors() {
+            return;
+        }
+        let Some(root) = self.backups_root() else {
+            return;
+        };
+        let own = window.backup_service.workspace_dir();
+        let Some(stored) = BackupService::stored_windows(&root).into_iter().find(|stored| {
+            own.as_ref() != Some(&root.join(&stored.dir))
+                && stored.folder.as_ref().is_none_or(|folder| folder.is_dir())
+        }) else {
+            return;
+        };
+        match &stored.folder {
+            Some(folder) => window.open_workspace(folder),
+            // The service stays: the crash handler holds it too.
+            None => window.backup_service.use_empty_dir(stored.dir),
+        }
+        window.restore_workspace_backups();
+        let _ = window.maybe_show_startup_trust_prompt();
+    }
+
     /// Open a window for each set of backups left behind, as VS Code does at startup.
     /// `restored` is the directory the first window already looked after.
     fn reopen_backed_up_windows(&mut self, event_loop: &ActiveEventLoop, restored: Option<PathBuf>) {
@@ -1461,6 +1486,7 @@ impl DesktopApp {
                             apply_open_request(&mut win.window, &request);
                             if !had_folder && !win.window.view.workspace.folders().is_empty() {
                                 win.window.restore_workspace_backups();
+                                let _ = win.window.maybe_show_startup_trust_prompt();
                             }
                             let roots = win
                                 .window
@@ -1589,6 +1615,10 @@ impl DesktopApp {
 impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(mut initial) = self.initial_window.take() {
+            // Automated runs open exactly what they asked for.
+            if self.smoke.is_none() && self.driver.is_none() {
+                self.restore_into_blank_window(&mut initial);
+            }
             initial.show_startup_editor();
             let restored = initial.backup_service.workspace_dir();
             if let Err(err) = self.spawn_os_window(event_loop, initial) {

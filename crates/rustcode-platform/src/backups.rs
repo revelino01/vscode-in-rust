@@ -192,7 +192,8 @@ impl BackupService {
         service
     }
 
-    fn use_empty_dir(&self, dir: String) {
+    /// Keep the backups of a window without a folder in `dir`.
+    pub fn use_empty_dir(&self, dir: String) {
         let mut g = self.inner.lock();
         g.workspace_hash = dir.clone();
         g.empty_hash = dir;

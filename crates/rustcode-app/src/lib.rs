@@ -651,6 +651,11 @@ impl RustCodeContext {
         );
         self.register_queue_command(
             &mut store,
+            "workbench.action.quit",
+            json!({ "quit": true }),
+        );
+        self.register_queue_command(
+            &mut store,
             "workbench.action.toggleFullScreen",
             json!({ "toggleFullScreen": true }),
         );

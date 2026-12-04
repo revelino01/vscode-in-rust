@@ -315,6 +315,9 @@ pub struct NotebookDocument {
     pub cells: Vec<NotebookCell>,
     #[serde(skip)]
     pub is_dirty: bool,
+    /// Counts changes, so that a backup is only rewritten after one.
+    #[serde(skip)]
+    pub revision: u64,
 }
 
 fn resolve_path_from_uri(uri: &str) -> Option<PathBuf> {
@@ -326,6 +329,11 @@ fn resolve_path_from_uri(uri: &str) -> Option<PathBuf> {
 }
 
 impl NotebookDocument {
+    pub fn mark_dirty(&mut self) {
+        self.is_dirty = true;
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub fn new(uri: impl Into<String>) -> Self {
         let uri_str = uri.into();
         let path = resolve_path_from_uri(&uri_str);
@@ -346,6 +354,7 @@ impl NotebookDocument {
             }),
             cells: vec![NotebookCell::code("")],
             is_dirty: false,
+            revision: 0,
         }
     }
 
@@ -427,13 +436,13 @@ impl NotebookDocument {
         };
         let insert_idx = index.unwrap_or(self.cells.len()).min(self.cells.len());
         self.cells.insert(insert_idx, cell);
-        self.is_dirty = true;
+        self.mark_dirty();
         insert_idx
     }
 
     pub fn delete_cell(&mut self, index: usize) -> Option<NotebookCell> {
         if index < self.cells.len() {
-            self.is_dirty = true;
+            self.mark_dirty();
             Some(self.cells.remove(index))
         } else {
             None
@@ -443,7 +452,7 @@ impl NotebookDocument {
     pub fn move_cell_up(&mut self, index: usize) -> bool {
         if index > 0 && index < self.cells.len() {
             self.cells.swap(index - 1, index);
-            self.is_dirty = true;
+            self.mark_dirty();
             true
         } else {
             false
@@ -453,7 +462,7 @@ impl NotebookDocument {
     pub fn move_cell_down(&mut self, index: usize) -> bool {
         if index + 1 < self.cells.len() {
             self.cells.swap(index, index + 1);
-            self.is_dirty = true;
+            self.mark_dirty();
             true
         } else {
             false
@@ -465,7 +474,7 @@ impl NotebookDocument {
             let next = source.into();
             if cell.source != next {
                 cell.source = next;
-                self.is_dirty = true;
+                self.mark_dirty();
             }
             true
         } else {
@@ -478,7 +487,7 @@ impl NotebookDocument {
             if !cell.outputs.is_empty() || cell.execution_count.is_some() {
                 cell.outputs.clear();
                 cell.execution_count = None;
-                self.is_dirty = true;
+                self.mark_dirty();
             }
             true
         } else {
@@ -500,7 +509,7 @@ impl NotebookDocument {
             }
         }
         if changed {
-            self.is_dirty = true;
+            self.mark_dirty();
         }
     }
 
@@ -1616,7 +1625,7 @@ impl NotebookKernel {
             }
         }
         if executed_any {
-            doc.is_dirty = true;
+            doc.mark_dirty();
         }
     }
 }
@@ -1776,7 +1785,7 @@ impl NotebookEditorView {
                 self.request_execution(vec![index]);
             } else if let Some(cell) = self.document.cells.get_mut(index) {
                 self.kernel.execute_cell(cell);
-                self.document.is_dirty = true;
+                self.document.mark_dirty();
             }
         }
         self.last_action = Some(NotebookAction::CellExecuted(index));
@@ -2468,7 +2477,7 @@ impl View for NotebookEditorView {
                         KeyCode::Backspace => {
                             if let Some(cell) = self.document.cells.get_mut(idx) {
                                 if cell.source.pop().is_some() {
-                                    self.document.is_dirty = true;
+                                    self.document.mark_dirty();
                                     self.last_action = Some(NotebookAction::DocumentChanged);
                                 }
                             }
@@ -2477,7 +2486,7 @@ impl View for NotebookEditorView {
                         KeyCode::Enter => {
                             if let Some(cell) = self.document.cells.get_mut(idx) {
                                 cell.source.push('\n');
-                                self.document.is_dirty = true;
+                                self.document.mark_dirty();
                                 self.last_action = Some(NotebookAction::DocumentChanged);
                             }
                             return EventResult::Consumed;
@@ -2486,7 +2495,7 @@ impl View for NotebookEditorView {
                             if let Some(ch) = Self::key_event_to_char(key) {
                                 if let Some(cell) = self.document.cells.get_mut(idx) {
                                     cell.source.push(ch);
-                                    self.document.is_dirty = true;
+                                    self.document.mark_dirty();
                                     self.last_action = Some(NotebookAction::DocumentChanged);
                                 }
                                 return EventResult::Consumed;

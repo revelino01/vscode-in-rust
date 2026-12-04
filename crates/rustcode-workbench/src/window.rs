@@ -293,8 +293,8 @@ pub struct WorkbenchWindow {
     /// Quit was confirmed in a prompt and has to be carried out again.
     pub pending_quit_request: bool,
     pub pending_open_folder_request: Option<PathBuf>,
-    /// When each dirty notebook was last backed up.
-    notebook_backed_up_at: Mutex<HashMap<String, std::time::Instant>>,
+    /// When each dirty notebook was last backed up, and at which revision.
+    notebook_backed_up_at: Mutex<HashMap<String, (std::time::Instant, u64)>>,
     last_git_head_oid: Option<String>,
     pub inline_blame_enabled: bool,
     inline_blame_override: Option<bool>,
@@ -818,10 +818,14 @@ impl WorkbenchWindow {
                 staged_at.remove(uri);
                 continue;
             }
-            if !now && staged_at.get(uri).is_some_and(|at| at.elapsed() < INTERVAL) {
+            let revision = notebook.document.revision;
+            let skip = staged_at
+                .get(uri)
+                .is_some_and(|(at, staged)| *staged == revision || at.elapsed() < INTERVAL);
+            if !now && skip {
                 continue;
             }
-            staged_at.insert(uri.clone(), std::time::Instant::now());
+            staged_at.insert(uri.clone(), (std::time::Instant::now(), revision));
             let Ok(content) = notebook.document.to_ipynb_json() else {
                 continue;
             };
@@ -870,7 +874,8 @@ impl WorkbenchWindow {
         } else {
             entry.file_path.clone()
         };
-        notebook.document.is_dirty = true;
+        notebook.document.mark_dirty();
+        self.notebook_backed_up_at.lock().remove(&entry.uri);
         self.view
             .editor_area
             .notebooks
@@ -1107,6 +1112,16 @@ impl WorkbenchWindow {
         let removed = self.trust_service.remove_trusted_folder(folder_or_uri)?;
         self.sync_workspace_trust();
         Ok(removed)
+    }
+
+    /// Whether any editor holds unsaved changes.
+    pub fn has_unsaved_editors(&self) -> bool {
+        let area = &self.view.editor_area;
+        area.model
+            .groups
+            .iter()
+            .flat_map(|g| g.tabs.iter())
+            .any(|tab| area.is_tab_dirty(tab))
     }
 
     /// The parent of a single open folder, which the trust prompt offers to trust.
@@ -7644,6 +7659,9 @@ impl WorkbenchWindow {
             "workbench.action.toggleFullScreen" => {
                 self.pending_window_fullscreen_toggle_request = true;
                 self.is_fullscreen = !self.is_fullscreen;
+            }
+            "workbench.action.quit" => {
+                self.pending_quit_request = true;
             }
             "workbench.action.newWindow" => {
                 self.pending_new_window_request = true;

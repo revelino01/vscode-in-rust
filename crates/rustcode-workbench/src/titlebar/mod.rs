@@ -170,7 +170,7 @@ impl TitleBarView {
             command_id: command_id.to_string(),
             shortcut: shortcut.to_string(),
         };
-        vec![
+        let mut menus = vec![
             TopLevelMenu {
                 id: "File".into(),
                 label: "File".into(),
@@ -265,7 +265,14 @@ impl TitleBarView {
                     entry("Keyboard Shortcuts", "workbench.action.openGlobalKeybindings", ""),
                 ],
             },
-        ]
+        ];
+        // macOS has Quit in its application menu.
+        if !cfg!(target_os = "macos") {
+            menus[0]
+                .items
+                .push(entry("Exit", "workbench.action.quit", ""));
+        }
+        menus
     }
 
     pub fn close_dropdown(&mut self) {

@@ -135,7 +135,12 @@ pub fn overlay_semantic_tokens(
         let (scope, tm_scope, bold, italic, underline) =
             map_semantic_token_to_scope(&sem.token_type, &sem.modifiers);
         let mut span = TokenSpan::with_style(start_b, end_b, scope, lang_id, bold, italic, underline);
-        span.tm_scope = Some(tm_scope.to_string());
+        let base_tm = base_tokens
+            .iter()
+            .find(|b| b.start <= start_b && b.end >= end_b)
+            .and_then(|b| b.tm_scope.clone());
+        span.tm_scope = base_tm.or_else(|| Some(tm_scope.to_string()));
+        span.semantic_token = Some((sem.token_type.clone(), sem.modifiers.clone()));
         overrides.push(span);
     }
 

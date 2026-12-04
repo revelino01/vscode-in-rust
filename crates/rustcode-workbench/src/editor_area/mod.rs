@@ -14,7 +14,7 @@ use rustcode_platform::render::{
     EventResult, FontMetrics, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
     View, WorkbenchThemeStyles,
 };
-use rustcode_platform::theme::ThemeService;
+use rustcode_platform::theme::{ColorTheme, ThemeService};
 use rustcode_protocols::lsp::{DocumentChange, WorkspaceEdit};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -22,6 +22,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use crate::breadcrumbs::{BreadcrumbItem, BreadcrumbKind, BreadcrumbsAction, BreadcrumbsBar};
 use crate::extensions_view::{ExtensionDetailAction, ExtensionDetailView};
+use crate::markdown_preview::{
+    is_markdown_preview_uri, MarkdownPreviewAction, MarkdownPreviewView,
+};
 use crate::merge_editor::{MergeEditorAction, MergeEditorView};
 use crate::notebook::NotebookEditorView;
 use crate::refactor_preview::{FileUndoSnapshot, WorkspaceEditUndoEntry};
@@ -667,6 +670,7 @@ pub enum EditorAreaAction {
     Welcome(WelcomeAction),
     Keybindings(KeybindingsUiAction),
     ExtensionDetail(ExtensionDetailAction),
+    MarkdownPreview(MarkdownPreviewAction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -709,6 +713,7 @@ pub struct EditorAreaView {
     pub welcome_views: HashMap<String, WelcomeView>,
     pub keybindings_views: HashMap<String, KeybindingsView>,
     pub extension_detail_views: HashMap<String, ExtensionDetailView>,
+    pub markdown_previews: HashMap<String, MarkdownPreviewView>,
     pub title_menu_anchor: Point,
     /// `workbench.editor.enablePreview`.
     pub preview_enabled: bool,
@@ -760,6 +765,7 @@ impl EditorAreaView {
             welcome_views: HashMap::new(),
             keybindings_views: HashMap::new(),
             extension_detail_views: HashMap::new(),
+            markdown_previews: HashMap::new(),
             title_menu_anchor: Point::zero(),
             preview_enabled: true,
             notebooks: HashMap::new(),
@@ -1215,6 +1221,12 @@ impl EditorAreaView {
                     }
                     if let Some(detail) = self.extension_detail_views.get(&tab.uri) {
                         return detail.cursor_shape_at(pos);
+                    }
+                    if let Some(preview) = self.markdown_previews.get(&tab.uri) {
+                        return preview.cursor_shape_at(pos);
+                    }
+                    if let Some(welcome) = self.welcome_views.get(&tab.uri) {
+                        return welcome.cursor_shape_at(pos);
                     }
                     if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
                         return editor.cursor_shape_at_point(pos, content_rect);
@@ -1838,6 +1850,46 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    pub fn open_markdown_preview(
+        &mut self,
+        uri: &str,
+        title: &str,
+        markdown: &str,
+        base_dir: Option<PathBuf>,
+        color_theme: Option<ColorTheme>,
+        is_preview: bool,
+    ) {
+        let group = self.model.current_group();
+        group.open_tab(uri, title, is_preview && self.preview_enabled);
+        let view = MarkdownPreviewView::new(uri, title, markdown)
+            .with_base_dir(base_dir)
+            .with_color_theme(color_theme);
+        self.markdown_previews.insert(uri.to_string(), view);
+        self.retain_open_resources();
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
+    /// Propagate an updated resolved [`ColorTheme`] across all editors, notebooks,
+    /// Markdown previews, and extension detail views.
+    pub fn set_theme_on_all_views(&mut self, theme: &ColorTheme) {
+        self.for_each_editor_mut(|_, editor| {
+            editor.set_theme(theme.clone());
+        });
+        for nb in self.notebooks.values_mut() {
+            nb.set_theme(theme.clone());
+        }
+        for preview in self.markdown_previews.values_mut() {
+            preview.set_theme(theme.clone());
+        }
+        for detail in self.extension_detail_views.values_mut() {
+            detail.color_theme = Some(theme.clone());
+        }
+        for welcome in self.welcome_views.values_mut() {
+            welcome.set_theme(theme.clone());
+        }
+    }
+
     pub fn split_active_group(&mut self, direction: SplitDirection) -> usize {
         let prev_gid = self.model.active_group_id();
         let active_uri = self
@@ -1846,7 +1898,12 @@ impl EditorAreaView {
             .active_tab()
             .map(|t| t.uri.clone());
         let new_gid = self.model.split_active_group(direction);
-        self.group_breadcrumbs.entry(new_gid).or_default();
+        let icons = self.file_icons.clone();
+        self.group_breadcrumbs.entry(new_gid).or_insert_with(|| {
+            let mut bar = BreadcrumbsBar::new();
+            bar.file_icons = icons;
+            bar
+        });
 
         if let Some(uri) = active_uri {
             if let Some(primary) = self.editor_for_group(prev_gid, &uri) {
@@ -2066,6 +2123,7 @@ impl EditorAreaView {
         self.welcome_views.retain(|u, _| open_uris.contains(u));
         self.keybindings_views.retain(|u, _| open_uris.contains(u));
         self.extension_detail_views.retain(|u, _| open_uris.contains(u));
+        self.markdown_previews.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -2253,6 +2311,15 @@ impl EditorAreaView {
         let is_preview = is_preview && self.preview_enabled;
         if Self::is_notebook_uri(uri) {
             self.open_notebook(uri, title, content, is_preview);
+            return;
+        }
+        if is_markdown_preview_uri(uri) {
+            let base_dir = uri
+                .strip_prefix(crate::markdown_preview::MARKDOWN_PREVIEW_SCHEME)
+                .filter(|u| !u.starts_with("untitled:") && !u.starts_with("rustcode://"))
+                .map(rustcode_platform::file_uri_to_path)
+                .and_then(|p| p.parent().map(PathBuf::from));
+            self.open_markdown_preview(uri, title, content, base_dir, None, is_preview);
             return;
         }
         if let Some(contrib) = self.find_matching_custom_editor(uri).cloned() {
@@ -2699,6 +2766,12 @@ impl EditorAreaView {
                 self.last_action = Some(EditorAreaAction::ExtensionDetail(act));
             }
             res
+        } else if let Some(preview) = self.markdown_previews.get_mut(&uri) {
+            let res = preview.handle_event(event, content_rect);
+            if let Some(act) = preview.take_last_action() {
+                self.last_action = Some(EditorAreaAction::MarkdownPreview(act));
+            }
+            res
         } else if let Some(notebook) = self.notebooks.get_mut(&uri) {
             let res = notebook.handle_event(event, content_rect);
             self.sync_dirty_states();
@@ -2921,6 +2994,8 @@ impl EditorAreaView {
                     welcome.render(content_rect, theme, font, scene);
                 } else if let Some(detail) = self.extension_detail_views.get(&tab.uri) {
                     detail.render(content_rect, theme, font, scene);
+                } else if let Some(preview) = self.markdown_previews.get(&tab.uri) {
+                    preview.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {

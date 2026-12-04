@@ -6,6 +6,7 @@ pub mod event;
 pub mod file_icons;
 pub mod font;
 pub mod geometry;
+pub mod markdown;
 pub mod scene;
 pub mod surface;
 pub mod svg;
@@ -14,11 +15,12 @@ pub mod view;
 pub mod wgpu_surface;
 
 pub use codicons::{
-    codicon, codicon_modifier_transform, label_has_animation, measure_label_width,
-    measure_label_width_styled, parse_label, parse_label_animated, push_label_glyph_runs,
-    push_label_glyph_runs_animated, truncate_label_to_width, AnimatedLabelSegment,
-    CodiconModifier, LabelSegment, CODICON_FONT_BYTES, CODICON_FONT_FAMILY, SETI_FONT_BYTES,
-    SETI_FONT_FAMILY,
+    active_product_icon_theme, codicon, codicon_modifier_transform, label_has_animation,
+    measure_label_width, measure_label_width_styled, parse_label, parse_label_animated,
+    parse_label_animated_with_theme, push_label_glyph_runs, push_label_glyph_runs_animated,
+    push_label_glyph_runs_with_product_theme, resolve_codicon, resolve_codicon_with_theme,
+    set_active_product_icon_theme, truncate_label_to_width, AnimatedLabelSegment, CodiconModifier,
+    LabelSegment, CODICON_FONT_BYTES, CODICON_FONT_FAMILY, SETI_FONT_BYTES, SETI_FONT_FAMILY,
 };
 pub use color::{Hsla, Rgba};
 pub use event::{
@@ -35,8 +37,16 @@ pub use font::{
     SharedTextMeasurer, TextDirection, TextMeasureSpec, TextMeasurer, EDITOR_FONT_SIZE_DEFAULT,
     TERMINAL_FONT_SIZE_DEFAULT, UI_FONT_SIZE_DEFAULT,
 };
-pub use file_icons::{FileIcons, FILE_ICON_ADVANCE};
+pub use file_icons::{
+    decode_png_bytes, load_png_cached, FileIcons, IconThemeRenderer, ResolvedIcon,
+    FILE_ICON_ADVANCE,
+};
 pub use geometry::{Corners, Edges, Point, Rect, Size, Transform2D};
+pub use markdown::{
+    measure_markdown, parse_markdown, render_markdown, InlineStyle, MarkdownLinkHit,
+    MarkdownRenderOptions, MarkdownRenderResult, MarkdownSurfaceState, MdBlock, MdInline,
+    MdListItem, TableAlign,
+};
 pub use scene::{
     GlyphRun, ImageData, ImageQuad, LineCap, LineJoin, Quad, RoundedShadow, Scene, SceneNode,
     Shadow, StrokeStyle, VectorPath,

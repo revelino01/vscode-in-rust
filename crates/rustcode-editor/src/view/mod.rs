@@ -13,7 +13,8 @@ pub use comments::{comment_config_for_language, CommentConfig};
 pub use context_menu::{ContextMenuAction, ContextMenuItem, EditorContextMenu};
 pub use lsp_widgets::{
     hit_test_codelens, parse_markdown_hover, render_inline_annotations,
-    render_markdown_hover_popover, EditorCodeLens, EditorDocumentLink, EditorInlayHint,
+    render_inline_annotations_themed, render_markdown_hover_popover,
+    render_markdown_hover_popover_interactive, EditorCodeLens, EditorDocumentLink, EditorInlayHint,
     MarkdownBlock, MarkdownSpan, PeekKind, PeekLocationItem, PeekViewWidget, RenameInputWidget,
     SignatureEntry, SignatureHelpWidget, SignatureParamInfo,
 };
@@ -48,11 +49,14 @@ use rustcode_platform::fs::{FileMetadata, FileSystemError, FileSystemService};
 use rustcode_platform::render::{
     measure_label_width, measure_label_width_styled, push_label_glyph_runs, render_ime_preedit,
     CursorShape, Edges, EventResult, FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode,
-    MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    MarkdownSurfaceState, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, VectorPath, View,
+    WorkbenchThemeStyles,
 };
+#[cfg(test)]
+use rustcode_platform::render::StrokeStyle;
 use rustcode_platform::theme::ColorTheme;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Instant;
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -461,6 +465,7 @@ pub struct EditorView {
     pub hover_position: Option<Point>,
     pub lsp_hover: Option<LspHoverInfo>,
     pub hover_request_position: Option<Position>,
+    pub hover_surface: Mutex<MarkdownSurfaceState>,
     pub last_action: Option<EditorAction>,
     pub breakpoints: BTreeSet<usize>,
     pub execution_line: Option<usize>,
@@ -542,6 +547,7 @@ impl EditorView {
             hover_position: None,
             lsp_hover: None,
             hover_request_position: None,
+            hover_surface: Mutex::new(MarkdownSurfaceState::default()),
             last_action: None,
             breakpoints: BTreeSet::new(),
             execution_line: None,
@@ -933,6 +939,12 @@ impl EditorView {
             && (*self.autocomplete.last_bounds.lock()).is_some_and(|r| r.contains(pos))
         {
             return CursorShape::Pointer;
+        }
+        if self.lsp_hover.is_some() {
+            let hover_state = self.hover_surface.lock();
+            if hover_state.last_bounds.is_some_and(|r| r.contains(pos)) {
+                return hover_state.cursor_shape_at(pos);
+            }
         }
         if self.peek_view.is_visible
             && (*self.peek_view.last_bounds.lock()).is_some_and(|r| r.contains(pos))
@@ -1398,7 +1410,12 @@ impl EditorView {
     }
 
     pub fn set_lsp_hover(&mut self, hover: Option<LspHoverInfo>, mouse_pt: Option<Point>) {
+        let changed = self.lsp_hover.as_ref().map(|h| h.contents.as_str())
+            != hover.as_ref().map(|h| h.contents.as_str());
         self.lsp_hover = hover;
+        if changed {
+            *self.hover_surface.lock() = MarkdownSurfaceState::default();
+        }
         if let Some(pt) = mouse_pt {
             self.hover_position = Some(pt);
         }
@@ -1406,6 +1423,7 @@ impl EditorView {
 
     pub fn clear_lsp_hover(&mut self) {
         self.lsp_hover = None;
+        *self.hover_surface.lock() = MarkdownSurfaceState::default();
     }
 
     pub fn set_semantic_tokens(&mut self, spans: Vec<SemanticTokenSpan>) {
@@ -4392,7 +4410,7 @@ impl View for EditorView {
                 let dot_y = line_y + (font.line_height - dot_size) / 2.0;
                 scene.push_finite_quad(
                     Quad::new(Rect::from_xywh(dot_x, dot_y, dot_size, dot_size))
-                        .with_background(Rgba::new(0.9, 0.15, 0.15, 1.0))
+                        .with_background(theme.interactive.debug_icon_breakpoint_fg)
                         .with_corner_radius(dot_size / 2.0),
                 );
             }
@@ -4446,7 +4464,7 @@ impl View for EditorView {
                         fold_glyph.to_string(),
                         Point::new(fold_x, line_y),
                         Rect::from_xywh(fold_x, line_y, 12.0, font.line_height),
-                        theme.editor_line_number,
+                        theme.editor_extra.gutter_folding_control_fg,
                         font.font_size,
                     )
                     .with_font_metrics(font),
@@ -4484,7 +4502,13 @@ impl View for EditorView {
         {
             let first_l = segments[0].buffer_line;
             let last_l = segments.last().map_or(first_l, |s| s.buffer_line);
-            brackets::compute_visible_brackets(&buf, first_l, last_l, &self.bracket_color_config)
+            let themed_bracket_cfg = BracketColorConfig {
+                enabled: self.bracket_color_config.enabled,
+                guides_enabled: self.bracket_color_config.guides_enabled,
+                palette: theme.editor_extra.bracket_foreground.to_vec(),
+                unexpected_color: theme.editor_extra.bracket_unexpected_foreground,
+            };
+            brackets::compute_visible_brackets(&buf, first_l, last_l, &themed_bracket_cfg)
         } else {
             (Vec::new(), Vec::new())
         };
@@ -4512,7 +4536,7 @@ impl View for EditorView {
 
             // Merge conflict region highlights (Current / Base / Incoming)
             if !self.merge_conflicts.is_empty() {
-                if let Some(bg) = conflict_tint_for_line(&self.merge_conflicts, line_idx) {
+                if let Some(bg) = conflict_tint_for_line(&self.merge_conflicts, line_idx, theme) {
                     let hl_rect = Rect::from_xywh(
                         bounds.min_x() + gutter_w,
                         line_y,
@@ -4523,17 +4547,19 @@ impl View for EditorView {
                 }
             }
 
-            // Bracket indent guides for this line
+            // Bracket & indent guides for this line
             if seg.is_first_segment && self.bracket_color_config.guides_enabled {
-                for g in bracket_guides.iter().filter(|g| g.line == line_idx) {
+                for (g_idx, g) in bracket_guides.iter().filter(|g| g.line == line_idx).enumerate() {
                     let gx = text_area_x + (g.column as f32 - scroll_left) * font.char_width;
                     if gx >= code_clip_rect.min_x()
                         && gx <= code_clip_rect.max_x()
                         && gx.is_finite()
                     {
+                        let guide_color =
+                            theme.editor_extra.indent_guide_color(g_idx, line_idx == primary_pos.line);
                         scene.push_finite_quad(
                             Quad::new(Rect::from_xywh(gx, line_y, 1.0, font.line_height))
-                                .with_background(g.color),
+                                .with_background(guide_color),
                         );
                     }
                 }
@@ -4588,8 +4614,8 @@ impl View for EditorView {
 
             // 5b1. Matching bracket pair highlights
             if let Some((b1, b2)) = matching_brackets {
-                let bracket_bg = Rgba::new(0.45, 0.55, 0.70, 0.28);
-                let bracket_border = Rgba::new(0.65, 0.75, 0.90, 0.65);
+                let bracket_bg = theme.editor_extra.bracket_match_bg;
+                let bracket_border = theme.editor_extra.bracket_match_border;
                 for bpos in [b1, b2] {
                     if bpos.line == line_idx {
                         let on_seg = bpos.column >= seg.utf16_start
@@ -4694,9 +4720,11 @@ impl View for EditorView {
                                   b0: usize,
                                   b1: usize,
                                   color: Rgba,
+                                  background: Option<Rgba>,
                                   bold: bool,
                                   italic: bool,
-                                  underline: bool| {
+                                  underline: bool,
+                                  strikethrough: bool| {
                     if b1 <= b0
                         || !line_content.is_char_boundary(b0)
                         || !line_content.is_char_boundary(b1)
@@ -4713,6 +4741,27 @@ impl View for EditorView {
                     };
                     let emit_subrange =
                         |scene: &mut Scene, s0: usize, s1: usize, extra_shift: f32| {
+                            if let Some(bg_color) = background {
+                                let x0 = base_x(s0) + extra_shift;
+                                let x1 = base_x(s1) + extra_shift;
+                                if x0.is_finite() && x1.is_finite() && x1 > x0 {
+                                    let clamped_x0 =
+                                        x0.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                                    let clamped_x1 =
+                                        x1.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                                    if clamped_x1 > clamped_x0 {
+                                        scene.push_finite_quad(
+                                            Quad::new(Rect::from_xywh(
+                                                clamped_x0,
+                                                line_y,
+                                                clamped_x1 - clamped_x0,
+                                                font.line_height,
+                                            ))
+                                            .with_background(bg_color),
+                                        );
+                                    }
+                                }
+                            }
                             let mut pos = s0;
                             while pos < s1 {
                                 let slice = &line_content[pos..s1];
@@ -4731,6 +4780,7 @@ impl View for EditorView {
                                     bold,
                                     italic,
                                     underline,
+                                    strikethrough,
                                     code_clip_rect,
                                     self.tab_size,
                                 );
@@ -4777,6 +4827,8 @@ impl View for EditorView {
                                     last_byte,
                                     span_start,
                                     theme.editor_foreground,
+                                    None,
+                                    false,
                                     false,
                                     false,
                                     false,
@@ -4795,9 +4847,11 @@ impl View for EditorView {
                                     span_start,
                                     span_end,
                                     span_color,
+                                    span.background,
                                     span.metadata.is_bold(),
                                     span.metadata.is_italic(),
                                     span.metadata.is_underline(),
+                                    span.metadata.is_strikethrough(),
                                 );
                                 last_byte = span_end;
                             } else {
@@ -4811,6 +4865,8 @@ impl View for EditorView {
                                 last_byte,
                                 seg.byte_end,
                                 theme.editor_foreground,
+                                None,
+                                false,
                                 false,
                                 false,
                                 false,
@@ -4826,6 +4882,8 @@ impl View for EditorView {
                         seg.byte_start,
                         seg.byte_end,
                         theme.editor_foreground,
+                        None,
+                        false,
                         false,
                         false,
                         false,
@@ -4864,6 +4922,7 @@ impl View for EditorView {
                                 line_y,
                                 bspan.color,
                                 font,
+                                false,
                                 false,
                                 false,
                                 false,
@@ -4906,6 +4965,7 @@ impl View for EditorView {
                     line_y,
                     theme.editor_line_number,
                     font,
+                    false,
                     false,
                     false,
                     false,
@@ -4977,7 +5037,7 @@ impl View for EditorView {
                     || (self.inline_blame_enabled && line_idx == primary_pos.line))
             {
                 let effective_lenses = self.effective_code_lenses();
-                render_inline_annotations(
+                render_inline_annotations_themed(
                     line_idx,
                     &line_content,
                     line_y,
@@ -4987,6 +5047,7 @@ impl View for EditorView {
                     &self.inlay_hints,
                     &effective_lenses,
                     &self.document_links,
+                    theme,
                     font,
                     scene,
                 );
@@ -5147,41 +5208,69 @@ impl View for EditorView {
             );
         }
 
-        // 5g. Vertical & Horizontal Scrollbar tracks and thumbs
+        // 5g. Vertical & Horizontal Scrollbar tracks, thumbs, and Overview Ruler ticks
         if let Some(vtrack) = self.vertical_scrollbar_rect(bounds, gutter_w) {
             if total_rows > 1 {
-                let track_bg = Rgba::new(0.20, 0.20, 0.22, 0.25);
                 let thumb_bg = if self
                     .scrollbar_dragging
                     .is_some_and(|d| d.axis == ScrollbarAxis::Vertical)
                 {
-                    Rgba::new(0.65, 0.65, 0.70, 0.70)
+                    theme.interactive.scrollbar_slider_active_bg
                 } else {
-                    Rgba::new(0.50, 0.50, 0.55, 0.45)
+                    theme.widgets.scrollbar_slider
                 };
-                scene.push_finite_quad(Quad::new(vtrack).with_background(track_bg));
+                scene.push_finite_quad(
+                    Quad::new(vtrack)
+                        .with_background(theme.editor_extra.overview_ruler_bg)
+                        .with_border_edges(
+                            theme.editor_extra.overview_ruler_border,
+                            Edges::new(0.0, 0.0, 0.0, 1.0),
+                        ),
+                );
                 let vthumb = self.vertical_thumb_rect(vtrack, total_rows, font);
                 scene.push_finite_quad(
                     Quad::new(vthumb)
                         .with_background(thumb_bg)
                         .with_corner_radius(3.0),
                 );
+                let denom = line_count.max(1) as f32;
+                for diag in &self.diagnostics {
+                    let frac = (diag.range.start.line as f32 / denom).clamp(0.0, 1.0);
+                    let tick_y = vtrack.min_y() + frac * (vtrack.height() - 3.0).max(0.0);
+                    let tick_color = match diag.severity {
+                        DiagnosticSeverity::Error => theme.editor_extra.overview_ruler_error,
+                        DiagnosticSeverity::Warning => theme.editor_extra.overview_ruler_warning,
+                        DiagnosticSeverity::Information | DiagnosticSeverity::Hint => {
+                            theme.editor_extra.overview_ruler_info
+                        }
+                    };
+                    scene.push_finite_quad(
+                        Quad::new(Rect::from_xywh(
+                            vtrack.min_x() + 2.0,
+                            tick_y,
+                            (vtrack.width() - 4.0).max(2.0),
+                            3.0,
+                        ))
+                        .with_background(tick_color),
+                    );
+                }
             }
         }
         if let Some(htrack) = self.horizontal_scrollbar_rect(bounds, gutter_w, font) {
             let max_sl = self.max_scroll_left(bounds, gutter_w, font);
             let char_w = font.char_width.max(1.0);
             let visible_cols = ((code_area_w - 8.0).max(0.0) / char_w).max(1.0);
-            let track_bg = Rgba::new(0.20, 0.20, 0.22, 0.25);
             let thumb_bg = if self
                 .scrollbar_dragging
                 .is_some_and(|d| d.axis == ScrollbarAxis::Horizontal)
             {
-                Rgba::new(0.65, 0.65, 0.70, 0.70)
+                theme.interactive.scrollbar_slider_active_bg
             } else {
-                Rgba::new(0.50, 0.50, 0.55, 0.45)
+                theme.widgets.scrollbar_slider
             };
-            scene.push_finite_quad(Quad::new(htrack).with_background(track_bg));
+            scene.push_finite_quad(
+                Quad::new(htrack).with_background(theme.editor_extra.overview_ruler_bg),
+            );
             let hthumb = self.horizontal_thumb_rect(htrack, max_sl, visible_cols);
             scene.push_finite_quad(
                 Quad::new(hthumb)
@@ -5278,15 +5367,18 @@ impl View for EditorView {
             }
         } else if let Some(hover) = &self.lsp_hover {
             if !hover.contents.trim().is_empty() {
-                static HOVER_GRAMMAR_REGISTRY: OnceLock<GrammarRegistry> = OnceLock::new();
-                let registry = HOVER_GRAMMAR_REGISTRY.get_or_init(GrammarRegistry::new);
                 let color_theme = self.syntax_highlighter.lock().as_ref().map_or_else(
                     rustcode_platform::theme::ThemeService::default_dark_theme,
                     |sh| sh.theme().clone(),
                 );
                 let anchor_pos = hover.range.map_or(primary_pos, |r| r.start);
                 let anchor_line = self.buffer.read().get_line_content(anchor_pos.line);
-                lsp_widgets::render_markdown_hover_popover_on_line(
+                let base_dir = self
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.read().path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf)));
+                let mut hover_surface = self.hover_surface.lock();
+                let _ = lsp_widgets::render_markdown_hover_popover_interactive(
                     &hover.contents,
                     anchor_pos,
                     anchor_line.as_deref(),
@@ -5296,9 +5388,10 @@ impl View for EditorView {
                     bounds,
                     theme,
                     font,
-                    registry,
                     &color_theme,
                     self.tab_size,
+                    base_dir.as_deref(),
+                    &mut hover_surface,
                     scene,
                 );
             }
@@ -5393,6 +5486,24 @@ impl EditorView {
                 }
                 self.is_focused = true;
                 self.cursor_blink_visible = true;
+
+                // Click inside active LSP hover popover: activate clickable Markdown link or keep hover open
+                if self.lsp_hover.is_some() && mouse.button == MouseButton::Left {
+                    let hover_hit = {
+                        let hs = self.hover_surface.lock();
+                        if hs.last_bounds.is_some_and(|r| r.contains(mouse.position)) {
+                            Some(hs.link_at(mouse.position).map(|h| h.url.clone()))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(maybe_url) = hover_hit {
+                        if let Some(url) = maybe_url {
+                            self.last_action = Some(EditorAction::OpenDocumentLink { target: url });
+                        }
+                        return EventResult::Consumed;
+                    }
+                }
 
                 // Context menu overlay hit-testing / dismissal
                 if self.context_menu.is_visible {
@@ -5870,6 +5981,24 @@ impl EditorView {
                 }
             }
             InputEvent::ScrollWheel(scroll) => {
+                // Scroll inside active LSP Markdown hover card when pointer hovers over it
+                if self.lsp_hover.is_some()
+                    && scroll.position.x.is_finite()
+                    && scroll.position.y.is_finite()
+                {
+                    let mut hs = self.hover_surface.lock();
+                    if hs.last_bounds.is_some_and(|r| r.contains(scroll.position))
+                        && hs.last_result.max_scroll > 0.0
+                    {
+                        let delta = if scroll.delta_y.is_finite() {
+                            -scroll.delta_y
+                        } else {
+                            0.0
+                        };
+                        hs.scroll_by(delta);
+                        return EventResult::Consumed;
+                    }
+                }
                 let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
                 let total_rows = {
                     let buf = self.buffer.read();
@@ -6643,12 +6772,20 @@ impl EditorView {
                     return EventResult::Ignored;
                 }
 
-                // If mouse rests inside the active hover card, keep tooltip visible
+                // If mouse rests inside the active hover card, keep tooltip visible and update link hover
                 if let (Some(diag), Some(hover_pt)) = (&self.hovered_diagnostic, self.hover_position) {
                     let card_rect = Self::hover_card_bounds(diag, hover_pt, bounds, &font);
                     if card_rect.contains(mouse.position) {
                         return EventResult::Consumed;
                     }
+                }
+                if self.lsp_hover.is_some() {
+                    let mut hs = self.hover_surface.lock();
+                    if hs.last_bounds.is_some_and(|r| r.contains(mouse.position)) {
+                        hs.hovered_point = Some(mouse.position);
+                        return EventResult::Consumed;
+                    }
+                    hs.hovered_point = None;
                 }
 
                 let over_minimap = self
@@ -6801,6 +6938,7 @@ fn push_clipped_code_glyph_run(
     bold: bool,
     italic: bool,
     underline: bool,
+    strikethrough: bool,
     clip_rect: Rect,
     tab_size: usize,
 ) {
@@ -6879,6 +7017,9 @@ fn push_clipped_code_glyph_run(
     .with_font_metrics(font);
     if bold || italic || underline {
         run = run.with_style(bold, italic, underline);
+    }
+    if strikethrough {
+        run = run.with_strikethrough(true);
     }
     scene.push_text(run);
 }
@@ -7026,35 +7167,23 @@ fn render_squiggly_wave(scene: &mut Scene, start_x: f32, end_x: f32, y: f32, col
         || !end_x.is_finite()
         || !y.is_finite()
         || end_x <= start_x
-        || !(y - 1.2).is_finite()
+        || !(y - 1.5).is_finite()
         || !(y + 2.0).is_finite()
     {
         return;
     }
-    const MAX_SQUIGGLY_SEGMENTS: usize = 4096;
-    let wave_step: f32 = 3.0;
-    let mut cur_x = start_x;
-    let mut up = false;
-    let mut segments = 0usize;
-    while cur_x < end_x && segments < MAX_SQUIGGLY_SEGMENTS {
-        let seg_w = wave_step.min(end_x - cur_x);
-        if !seg_w.is_finite() || seg_w <= 0.0 {
-            break;
-        }
-        let seg_y = if up { y - 1.2 } else { y + 0.8 };
-        let quad_rect = Rect::from_xywh(cur_x, seg_y, seg_w, 1.2);
-        if !quad_rect.is_finite() {
-            break;
-        }
-        scene.push_quad(Quad::new(quad_rect).with_background(color));
-        let next_x = cur_x + seg_w;
-        if !next_x.is_finite() || next_x <= cur_x {
-            break;
-        }
-        cur_x = next_x;
-        up = !up;
-        segments += 1;
+    let width = end_x - start_x;
+    if !width.is_finite() || width <= 0.0 || start_x.abs() > 1e7 || end_x.abs() > 1e7 {
+        return;
     }
+    scene.push_finite_path(VectorPath::wavy_underline(
+        Point::new(start_x, y),
+        width,
+        color,
+        1.25,
+        1.2,
+        5.0,
+    ));
 }
 
 pub fn get_builtin_completions(
@@ -7370,28 +7499,32 @@ pub fn get_builtin_completions(
     items
 }
 
-fn conflict_tint_for_line(conflicts: &[ConflictRegion], line_idx: usize) -> Option<Rgba> {
+fn conflict_tint_for_line(
+    conflicts: &[ConflictRegion],
+    line_idx: usize,
+    theme: &WorkbenchThemeStyles,
+) -> Option<Rgba> {
     for c in conflicts {
         if line_idx == c.header_line {
-            return Some(Rgba::new(0.14, 0.48, 0.36, 0.38));
+            return Some(theme.diff.merge_current_header_bg);
         }
         if c.current_range.contains_line(line_idx) {
-            return Some(Rgba::new(0.14, 0.48, 0.36, 0.20));
+            return Some(theme.diff.merge_current_content_bg);
         }
         if c.base_marker_line == Some(line_idx) {
-            return Some(Rgba::new(0.42, 0.36, 0.16, 0.32));
+            return Some(theme.diff.merge_common_header_bg);
         }
         if c.base_range.is_some_and(|r| r.contains_line(line_idx)) {
-            return Some(Rgba::new(0.42, 0.36, 0.16, 0.16));
+            return Some(theme.diff.merge_common_content_bg);
         }
         if line_idx == c.separator_line {
-            return Some(Rgba::new(0.35, 0.38, 0.44, 0.28));
+            return Some(theme.diff.merge_common_header_bg);
         }
         if c.incoming_range.contains_line(line_idx) {
-            return Some(Rgba::new(0.18, 0.38, 0.65, 0.20));
+            return Some(theme.diff.merge_incoming_content_bg);
         }
         if line_idx == c.end_marker_line {
-            return Some(Rgba::new(0.18, 0.38, 0.65, 0.38));
+            return Some(theme.diff.merge_incoming_header_bg);
         }
     }
     None
@@ -7916,15 +8049,21 @@ mod tests {
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
 
-        // Verify quads exist with the diagnostic colors
-        let quads = scene.quads();
-        let has_error_wave = quads.iter().any(|q| q.background == Some(theme.editor_error_foreground));
-        let has_warning_wave = quads.iter().any(|q| q.background == Some(theme.editor_warning_foreground));
-        let has_info_wave = quads.iter().any(|q| q.background == Some(theme.editor_info_foreground));
+        // Verify GPU SDF wavy vector paths exist with the diagnostic colors
+        let paths = scene.paths();
+        let has_error_wave = paths
+            .iter()
+            .any(|p| p.color == theme.editor_error_foreground && matches!(p.style, StrokeStyle::Wavy { .. }));
+        let has_warning_wave = paths
+            .iter()
+            .any(|p| p.color == theme.editor_warning_foreground && matches!(p.style, StrokeStyle::Wavy { .. }));
+        let has_info_wave = paths
+            .iter()
+            .any(|p| p.color == theme.editor_info_foreground && matches!(p.style, StrokeStyle::Wavy { .. }));
 
-        assert!(has_error_wave, "Should have rendered red squiggly wave for error");
-        assert!(has_warning_wave, "Should have rendered yellow squiggly wave for warning");
-        assert!(has_info_wave, "Should have rendered blue squiggly wave for info");
+        assert!(has_error_wave, "Should have rendered red wavy SDF path for error");
+        assert!(has_warning_wave, "Should have rendered yellow wavy SDF path for warning");
+        assert!(has_info_wave, "Should have rendered blue wavy SDF path for info");
     }
 
     #[test]
@@ -8005,8 +8144,9 @@ mod tests {
         let mut scene = Scene::new();
         // Rendering must not panic with slice indexing error
         view.render(bounds, &theme, &font, &mut scene);
-        let quads = scene.quads();
-        let has_error_wave = quads.iter().any(|q| q.background == Some(theme.editor_error_foreground));
+        let has_error_wave = scene.paths().iter().any(|p| {
+            p.color == theme.editor_error_foreground && matches!(p.style, StrokeStyle::Wavy { .. })
+        });
         assert!(has_error_wave);
     }
 
@@ -8103,13 +8243,10 @@ mod tests {
         // Render and verify red dot quad is pushed
         let mut scene = Scene::new();
         view.render(bounds, &theme, &font, &mut scene);
-        let red_quad = scene.quads().iter().any(|q| {
-            if let Some(bg) = q.background {
-                (bg.r - 0.9).abs() < 0.01 && (bg.g - 0.15).abs() < 0.01
-            } else {
-                false
-            }
-        });
+        let red_quad = scene
+            .quads()
+            .iter()
+            .any(|q| q.background == Some(theme.interactive.debug_icon_breakpoint_fg));
         assert!(red_quad, "Breakpoint red dot must be rendered in the scene");
 
         // Second click in gutter on line 2 toggles it off
@@ -8347,7 +8484,7 @@ mod tests {
 
         let has_error_tick = minimap_quads
             .iter()
-            .any(|q| q.background == Some(theme.editor_error_foreground));
+            .any(|q| q.background == Some(theme.interactive.minimap_error_highlight));
         assert!(has_error_tick, "Expected diagnostic error tick in minimap");
 
         // Disabling minimap removes minimap quads (only the right-edge vertical scrollbar remains) and code clip expands to full width
@@ -8688,6 +8825,19 @@ mod tests {
                             SceneNode::Shadow(s) => {
                                 assert!(s.bounds.is_finite());
                             }
+                            SceneNode::RoundedShadow(rs) => {
+                                assert!(rs.shadow.bounds.is_finite());
+                            }
+                            SceneNode::Image(img) => {
+                                assert!(img.bounds.is_finite());
+                            }
+                            SceneNode::Path(p) => {
+                                assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                            }
+                            SceneNode::PushTransform(t) => {
+                                assert!(t.m.iter().all(|v| v.is_finite()));
+                            }
+                            SceneNode::PopTransform => {}
                         }
                     }
                     assert_eq!(clip_depth, 0, "unbalanced clip stack");
@@ -8773,6 +8923,19 @@ mod tests {
                     SceneNode::Shadow(s) => {
                         assert!(s.bounds.is_finite(), "{}: non-finite Shadow: {:?}", label, s.bounds);
                     }
+                    SceneNode::RoundedShadow(rs) => {
+                        assert!(rs.shadow.bounds.is_finite(), "{}: non-finite RoundedShadow", label);
+                    }
+                    SceneNode::Image(img) => {
+                        assert!(img.bounds.is_finite(), "{}: non-finite Image: {:?}", label, img.bounds);
+                    }
+                    SceneNode::Path(p) => {
+                        assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                    }
+                    SceneNode::PushTransform(t) => {
+                        assert!(t.m.iter().all(|v| v.is_finite()));
+                    }
+                    SceneNode::PopTransform => {}
                 }
             }
             assert_eq!(clip_depth, 0, "{}: unbalanced clip stack", label);
@@ -8955,6 +9118,19 @@ mod tests {
                             g.bounds
                         );
                     }
+                    SceneNode::RoundedShadow(rs) => {
+                        assert!(rs.shadow.bounds.is_finite());
+                    }
+                    SceneNode::Image(img) => {
+                        assert!(img.bounds.is_finite());
+                    }
+                    SceneNode::Path(p) => {
+                        assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                    }
+                    SceneNode::PushTransform(t) => {
+                        assert!(t.m.iter().all(|v| v.is_finite()));
+                    }
+                    SceneNode::PopTransform => {}
                 }
             }
             assert_eq!(clip_depth, 0, "unbalanced clip stack");

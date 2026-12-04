@@ -220,16 +220,16 @@ fn sticky_rows(depths: &[usize], scroll: f32, view_height: f32, max_items: usize
     sticky
 }
 
-/// Badge colour VS Code uses for a git status.
-fn git_color(status: GitStatusKind, fallback: Rgba) -> Rgba {
-    let hex = match status {
-        GitStatusKind::Modified => "#e2c08d",
-        GitStatusKind::Added => "#81b88b",
-        GitStatusKind::Untracked | GitStatusKind::Renamed => "#73c991",
-        GitStatusKind::Deleted => "#c74e39",
-        GitStatusKind::Conflicted => "#e4676b",
-    };
-    Rgba::from_hex(hex).unwrap_or(fallback)
+/// Theme-driven git decoration colour (`gitDecoration.*` tokens).
+fn git_color(status: GitStatusKind, theme: &WorkbenchThemeStyles) -> Rgba {
+    match status {
+        GitStatusKind::Modified => theme.git.modified,
+        GitStatusKind::Added => theme.git.added,
+        GitStatusKind::Untracked => theme.git.untracked,
+        GitStatusKind::Renamed => theme.git.renamed,
+        GitStatusKind::Deleted => theme.git.deleted,
+        GitStatusKind::Conflicted => theme.git.conflicting,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -2604,7 +2604,26 @@ impl View for FileExplorerView {
             let max_indent = (row_rect.width() - 48.0).max(0.0);
             let indent_offset = row_indent(row.depth).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
-            let name_x = indent_x + 18.0;
+
+            // Subtle vertical tree indent guides for nested entries
+            if row.depth > 1 {
+                for guide_depth in 1..row.depth {
+                    let gx = row_rect.min_x() + row_indent(guide_depth) + 6.0;
+                    if gx < row_rect.max_x() && gx.is_finite() {
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(gx, row_rect.min_y(), 1.0, row_rect.height()))
+                                .with_background(theme.interactive.tree_indent_guides_stroke),
+                        );
+                    }
+                }
+            }
+
+            let hide_arrows = self.file_icons.hides_explorer_arrows();
+            let name_x = if hide_arrows && !row.has_nested {
+                indent_x + 4.0
+            } else {
+                indent_x + 18.0
+            };
             if row.has_nested {
                 let chevron = if row.is_expanded {
                     "$(chevron-down)"
@@ -2625,24 +2644,35 @@ impl View for FileExplorerView {
                 );
             }
             let icon_advance = if row.is_dir {
-                let chevron = if row.is_expanded {
-                    "$(chevron-down)"
-                } else {
-                    "$(chevron-right)"
-                };
-                let _ = push_label_glyph_runs(
+                if !hide_arrows {
+                    let chevron = if row.is_expanded {
+                        "$(chevron-down)"
+                    } else {
+                        "$(chevron-right)"
+                    };
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        chevron,
+                        Point::new(indent_x, row_rect.min_y()),
+                        row_rect,
+                        font,
+                        font.font_size,
+                        theme.sidebar_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+                self.file_icons.push_folder(
                     scene,
-                    chevron,
-                    Point::new(indent_x, row_rect.min_y()),
-                    row_rect,
-                    font,
+                    &row.name,
+                    row.is_expanded,
+                    row.depth == 0,
+                    Point::new(name_x, row_rect.min_y()),
+                    row_rect.height(),
                     font.font_size,
                     theme.sidebar_fg,
-                    false,
-                    false,
-                    false,
-                );
-                0.0
+                )
             } else {
                 self.file_icons.push(
                     scene,
@@ -2655,9 +2685,8 @@ impl View for FileExplorerView {
             };
             let label_x = name_x + icon_advance;
             let decoration = self.decoration_for(&row.path, row.is_dir);
-            let label_color = decoration.map_or(theme.sidebar_fg, |status| {
-                git_color(status, theme.sidebar_fg)
-            });
+            let label_color =
+                decoration.map_or(theme.sidebar_fg, |status| git_color(status, theme));
             if let Some(status) = decoration {
                 let badge = if row.is_dir { "\u{2022}" } else { status.badge_str() };
                 let badge_x = (row_rect.max_x() - 18.0).max(label_x);
@@ -3988,5 +4017,101 @@ mod tests {
             Some(ExplorerAction::SelectTimelineCommit { file_path, commit })
                 if file_path == file && commit.hash == "abc1234"
         ));
+    }
+
+    #[test]
+    fn test_explorer_svg_folder_icons_hides_arrows_and_theme_git_colors() {
+        use rustcode_platform::render::IconThemeRenderer;
+        use rustcode_platform::theme::{ThemeKind, ThemeService};
+        use std::sync::Arc;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode-explorer-svg-icons-{}",
+            std::process::id()
+        ));
+        let icons_dir = tmp_dir.join("icons");
+        std::fs::create_dir_all(&icons_dir).unwrap();
+        let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="14" height="14" x="1" y="1" fill="#42a5f5"/></svg>"##;
+        for name in [
+            "file.svg",
+            "rust.svg",
+            "folder.svg",
+            "folder-open.svg",
+            "root.svg",
+            "root-open.svg",
+        ] {
+            std::fs::write(icons_dir.join(name), svg).unwrap();
+        }
+        let icon_json = r##"{
+            "hidesExplorerArrows": true,
+            "iconDefinitions": {
+                "_file": { "iconPath": "./icons/file.svg" },
+                "_rs": { "iconPath": "./icons/rust.svg" },
+                "_folder": { "iconPath": "./icons/folder.svg" },
+                "_folder_open": { "iconPath": "./icons/folder-open.svg" },
+                "_root": { "iconPath": "./icons/root.svg" },
+                "_root_open": { "iconPath": "./icons/root-open.svg" }
+            },
+            "file": "_file",
+            "folder": "_folder",
+            "folderExpanded": "_folder_open",
+            "rootFolder": "_root",
+            "rootFolderExpanded": "_root_open",
+            "fileExtensions": { "rs": "_rs" }
+        }"##;
+        let icon_theme = ThemeService::parse_icon_theme_json(
+            "material-test",
+            "Material Test",
+            Some(&tmp_dir),
+            icon_json,
+        )
+        .unwrap();
+
+        let mut root = FileTreeNode::new_dir(PathBuf::from("/workspace"));
+        root.is_expanded = true;
+        let mut src = FileTreeNode::new_dir(PathBuf::from("/workspace/src"));
+        src.is_expanded = true;
+        src.children = Some(vec![FileTreeNode::new_file(PathBuf::from(
+            "/workspace/src/main.rs",
+        ))]);
+        root.children = Some(vec![src]);
+
+        let mut explorer = FileExplorer::new();
+        explorer.roots = vec![root];
+        explorer.expanded_paths.insert(PathBuf::from("/workspace"));
+        explorer
+            .expanded_paths
+            .insert(PathBuf::from("/workspace/src"));
+        let mut view = FileExplorerView::new(explorer);
+        view.file_icons =
+            IconThemeRenderer::from_icon_theme(Some(Arc::new(icon_theme)), ThemeKind::Dark, 1.0);
+        view.git_decorations.insert(
+            PathBuf::from("/workspace/src/main.rs"),
+            GitStatusKind::Modified,
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // SVG file + folder + root-folder icons emit ImageQuads.
+        assert!(
+            scene.images().len() >= 3,
+            "expected >= 3 SVG ImageQuads for root folder, src folder, and main.rs, got {}",
+            scene.images().len()
+        );
+        // `hidesExplorerArrows: true` suppresses folder chevron glyphs on tree rows.
+        assert!(!scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text == "\u{eab4}" || r.text == "\u{eab6}"));
+        // Modified file name uses theme.git.modified color.
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.text.contains("main.rs") && r.color == theme.git.modified));
     }
 }

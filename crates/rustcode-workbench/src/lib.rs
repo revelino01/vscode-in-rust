@@ -18,6 +18,7 @@ pub mod extensions_view;
 pub mod hierarchy;
 pub mod keybindings_ui;
 pub mod layout;
+pub mod markdown_preview;
 pub mod merge_editor;
 pub mod notebook;
 pub mod notifications;
@@ -63,6 +64,10 @@ pub use extensions_view::{
 };
 pub use hierarchy::{FlatHierarchyRow, HierarchyAction, HierarchyItemNode, HierarchyMode, HierarchyView};
 pub use layout::WorkbenchLayout;
+pub use markdown_preview::{
+    is_markdown_preview_uri, MarkdownPreviewAction, MarkdownPreviewView, MARKDOWN_PREVIEW_SCHEME,
+    RELEASE_NOTES_URI,
+};
 pub use merge_editor::{
     resolve_all_conflicts_in_text, resolve_conflict_in_text, synthesize_conflict_markers,
     ConflictResolution, MergeEditorAction, MergeEditorModel, MergeEditorView, MergeError,
@@ -106,6 +111,7 @@ pub use testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView, Te
 pub use text_input::{TextInput, TextInputKeyOutcome, TextInputRenderStyle, TextInputState};
 pub use trust_ui::{TrustHitTarget, TrustManagerAction, TrustManagerView};
 pub use webview::{ParsedWebviewNode, WebviewEditorView, WebviewElementKind};
+pub use welcome::{Walkthrough, WalkthroughStep, WelcomeAction, WelcomeView, WELCOME_URI};
 pub use window::WorkbenchWindow;
 pub use workbench_view::{FocusedRegion, WorkbenchAction, WorkbenchRegions, WorkbenchView};
 pub use workspace::{Workspace, WorkspaceFolder};

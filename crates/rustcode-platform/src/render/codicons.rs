@@ -3,6 +3,9 @@
 //!
 //! The table is generated from the package's `codicon.csv` and `codiconsLibrary.ts`.
 
+use crate::theme::ProductIconTheme;
+use std::sync::{Arc, OnceLock, RwLock};
+
 /// Font family name declared by `codicon.ttf`.
 pub const CODICON_FONT_FAMILY: &str = "codicon";
 
@@ -765,12 +768,62 @@ pub const CODICONS: &[(&str, char)] = &[
     ("zoom-out", '\u{eb82}'),
 ];
 
-/// Glyph for a Codicon name such as `git-branch`.
+/// Glyph for a Codicon name such as `git-branch` from the built-in Codicons table.
 pub fn codicon(name: &str) -> Option<char> {
     CODICONS
         .binary_search_by(|(n, _)| (*n).cmp(name))
         .ok()
         .map(|i| CODICONS[i].1)
+}
+
+fn active_product_icon_theme_slot() -> &'static RwLock<Option<Arc<ProductIconTheme>>> {
+    static ACTIVE: OnceLock<RwLock<Option<Arc<ProductIconTheme>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(None))
+}
+
+/// Set or clear the process-wide active [`ProductIconTheme`] used to override Codicon glyphs
+/// and custom product icon font families across all workbench and editor UI surfaces.
+pub fn set_active_product_icon_theme(theme: Option<Arc<ProductIconTheme>>) {
+    let mut guard = active_product_icon_theme_slot()
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    *guard = theme;
+}
+
+/// Return the currently active [`ProductIconTheme`], if any.
+pub fn active_product_icon_theme() -> Option<Arc<ProductIconTheme>> {
+    active_product_icon_theme_slot()
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .clone()
+}
+
+/// Resolve a Codicon / product icon `name` against an explicit optional [`ProductIconTheme`],
+/// returning `(glyph, font_family)`. When `product_theme` defines an override for `name`, its
+/// `fontCharacter` and `fontId` (or the theme's primary declared font, falling back to
+/// [`CODICON_FONT_FAMILY`]) take precedence over the built-in Codicons table.
+pub fn resolve_codicon_with_theme(
+    name: &str,
+    product_theme: Option<&ProductIconTheme>,
+) -> Option<(char, String)> {
+    if let Some(theme) = product_theme {
+        if let Some((glyph, font_id)) = theme.resolve_glyph(name) {
+            let family = match font_id {
+                Some(id) if !id.trim().is_empty() && !id.eq_ignore_ascii_case(CODICON_FONT_FAMILY) => {
+                    id
+                }
+                _ => CODICON_FONT_FAMILY.to_string(),
+            };
+            return Some((glyph, family));
+        }
+    }
+    codicon(name).map(|glyph| (glyph, CODICON_FONT_FAMILY.to_string()))
+}
+
+/// Resolve a Codicon / product icon `name` honoring [`active_product_icon_theme`].
+pub fn resolve_codicon(name: &str) -> Option<(char, String)> {
+    let active = active_product_icon_theme();
+    resolve_codicon_with_theme(name, active.as_deref())
 }
 
 /// Animation modifier parsed from a `$(name~modifier)` Codicon reference.
@@ -817,8 +870,12 @@ pub enum AnimatedLabelSegment<'a> {
     },
 }
 
-/// Split a label into text and icon segments, preserving `~spin` and `~pulse` modifiers.
-pub fn parse_label_animated(label: &str) -> Vec<AnimatedLabelSegment<'_>> {
+/// Split a label into text and icon segments against an explicit optional [`ProductIconTheme`],
+/// preserving `~spin` and `~pulse` modifiers.
+pub fn parse_label_animated_with_theme<'a>(
+    label: &'a str,
+    product_theme: Option<&ProductIconTheme>,
+) -> Vec<AnimatedLabelSegment<'a>> {
     let mut segments = Vec::new();
     let mut text_start = 0;
     let mut search = 0;
@@ -832,7 +889,7 @@ pub fn parse_label_animated(label: &str) -> Vec<AnimatedLabelSegment<'_>> {
         let mut parts = reference.split('~');
         let name = parts.next().unwrap_or(reference);
         let modifier = parts.next().and_then(CodiconModifier::parse);
-        let Some(glyph) = codicon(name) else {
+        let Some((glyph, _)) = resolve_codicon_with_theme(name, product_theme) else {
             search = start + 2;
             continue;
         };
@@ -851,6 +908,13 @@ pub fn parse_label_animated(label: &str) -> Vec<AnimatedLabelSegment<'_>> {
         segments.push(AnimatedLabelSegment::Text(&label[text_start..]));
     }
     segments
+}
+
+/// Split a label into text and icon segments, honoring [`active_product_icon_theme`] and
+/// preserving `~spin` and `~pulse` modifiers.
+pub fn parse_label_animated(label: &str) -> Vec<AnimatedLabelSegment<'_>> {
+    let active = active_product_icon_theme();
+    parse_label_animated_with_theme(label, active.as_deref())
 }
 
 /// Returns `true` when `label` contains at least one `~spin` or `~pulse` Codicon.
@@ -923,22 +987,19 @@ pub fn measure_label_width_styled(
     if label.is_empty() || !font.is_finite() || !font_size.is_finite() || font_size <= 0.0 {
         return 0.0;
     }
+    let active = active_product_icon_theme();
     let mut width = 0.0_f32;
     let mut glyph_buf = [0u8; 4];
-    for segment in parse_label(label) {
+    for segment in parse_label_animated_with_theme(label, active.as_deref()) {
         match segment {
-            LabelSegment::Text(text) => {
+            AnimatedLabelSegment::Text(text) => {
                 width += font.measure_styled_text(text, &font.font_family, font_size, bold, italic);
             }
-            LabelSegment::Icon { glyph, .. } => {
-                let icon_str = glyph.encode_utf8(&mut glyph_buf);
-                width += font.measure_styled_text(
-                    icon_str,
-                    CODICON_FONT_FAMILY,
-                    font_size,
-                    false,
-                    false,
-                );
+            AnimatedLabelSegment::Icon { name, glyph, .. } => {
+                let (resolved_glyph, family) = resolve_codicon_with_theme(name, active.as_deref())
+                    .unwrap_or_else(|| (glyph, CODICON_FONT_FAMILY.to_string()));
+                let icon_str = resolved_glyph.encode_utf8(&mut glyph_buf);
+                width += font.measure_styled_text(icon_str, &family, font_size, false, false);
             }
         }
     }
@@ -968,21 +1029,18 @@ pub fn truncate_label_to_width(
     let mut out = String::new();
     let mut cur_w = 0.0_f32;
     let mut glyph_buf = [0u8; 4];
-    for segment in parse_label_animated(label) {
+    let active = active_product_icon_theme();
+    for segment in parse_label_animated_with_theme(label, active.as_deref()) {
         match segment {
             AnimatedLabelSegment::Icon {
                 name,
                 glyph,
                 modifier,
             } => {
-                let icon_str = glyph.encode_utf8(&mut glyph_buf);
-                let w = font.measure_styled_text(
-                    icon_str,
-                    CODICON_FONT_FAMILY,
-                    font_size,
-                    false,
-                    false,
-                );
+                let (resolved_glyph, family) = resolve_codicon_with_theme(name, active.as_deref())
+                    .unwrap_or_else(|| (glyph, CODICON_FONT_FAMILY.to_string()));
+                let icon_str = resolved_glyph.encode_utf8(&mut glyph_buf);
+                let w = font.measure_styled_text(icon_str, &family, font_size, false, false);
                 if cur_w + w <= budget {
                     out.push_str("$(");
                     out.push_str(name);
@@ -1017,11 +1075,9 @@ pub fn truncate_label_to_width(
     out
 }
 
-/// Split `label` with [`parse_label_animated`] and emit [`crate::render::scene::GlyphRun`] nodes,
-/// wrapping `~spin` and `~pulse` Codicons in [`crate::render::scene::SceneNode::PushTransform`] /
-/// [`crate::render::scene::SceneNode::PopTransform`] around the icon center at `animation_time_secs`.
+/// Variant of [`push_label_glyph_runs_animated`] taking an explicit optional [`ProductIconTheme`].
 #[allow(clippy::too_many_arguments)]
-pub fn push_label_glyph_runs_animated(
+pub fn push_label_glyph_runs_with_product_theme(
     scene: &mut crate::render::scene::Scene,
     label: &str,
     origin: crate::render::geometry::Point,
@@ -1033,6 +1089,7 @@ pub fn push_label_glyph_runs_animated(
     italic: bool,
     underline: bool,
     animation_time_secs: f32,
+    product_theme: Option<&ProductIconTheme>,
 ) -> f32 {
     if label.is_empty()
         || !font.is_finite()
@@ -1046,7 +1103,7 @@ pub fn push_label_glyph_runs_animated(
     }
     let mut cur_x = origin.x;
     let mut glyph_buf = [0u8; 4];
-    for segment in parse_label_animated(label) {
+    for segment in parse_label_animated_with_theme(label, product_theme) {
         match segment {
             AnimatedLabelSegment::Text(text) => {
                 let w = font.measure_styled_text(text, &font.font_family, font_size, bold, italic);
@@ -1063,16 +1120,14 @@ pub fn push_label_glyph_runs_animated(
                 cur_x += w;
             }
             AnimatedLabelSegment::Icon {
-                glyph, modifier, ..
+                name,
+                glyph,
+                modifier,
             } => {
-                let icon_str = glyph.encode_utf8(&mut glyph_buf);
-                let w = font.measure_styled_text(
-                    icon_str,
-                    CODICON_FONT_FAMILY,
-                    font_size,
-                    false,
-                    false,
-                );
+                let (resolved_glyph, family) = resolve_codicon_with_theme(name, product_theme)
+                    .unwrap_or_else(|| (glyph, CODICON_FONT_FAMILY.to_string()));
+                let icon_str = resolved_glyph.encode_utf8(&mut glyph_buf);
+                let w = font.measure_styled_text(icon_str, &family, font_size, false, false);
                 let run = crate::render::scene::GlyphRun::new(
                     icon_str.to_string(),
                     crate::render::geometry::Point::new(cur_x, origin.y),
@@ -1080,7 +1135,7 @@ pub fn push_label_glyph_runs_animated(
                     color,
                     font_size,
                 )
-                .with_font_family(CODICON_FONT_FAMILY)
+                .with_font_family(&family)
                 .with_line_height(font.line_height)
                 .with_style(false, false, underline);
                 if let Some(m) = modifier {
@@ -1100,6 +1155,41 @@ pub fn push_label_glyph_runs_animated(
         }
     }
     cur_x - origin.x
+}
+
+/// Split `label` with [`parse_label_animated`] and emit [`crate::render::scene::GlyphRun`] nodes,
+/// honoring [`active_product_icon_theme`] and wrapping `~spin` and `~pulse` Codicons in
+/// [`crate::render::scene::SceneNode::PushTransform`] / [`crate::render::scene::SceneNode::PopTransform`]
+/// around the icon center at `animation_time_secs`.
+#[allow(clippy::too_many_arguments)]
+pub fn push_label_glyph_runs_animated(
+    scene: &mut crate::render::scene::Scene,
+    label: &str,
+    origin: crate::render::geometry::Point,
+    bounds: crate::render::geometry::Rect,
+    font: &crate::render::font::FontMetrics,
+    font_size: f32,
+    color: crate::render::color::Rgba,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    animation_time_secs: f32,
+) -> f32 {
+    let active = active_product_icon_theme();
+    push_label_glyph_runs_with_product_theme(
+        scene,
+        label,
+        origin,
+        bounds,
+        font,
+        font_size,
+        color,
+        bold,
+        italic,
+        underline,
+        animation_time_secs,
+        active.as_deref(),
+    )
 }
 
 /// Split `label` with [`parse_label`] and emit [`crate::render::scene::GlyphRun`] nodes,
@@ -1274,5 +1364,101 @@ mod tests {
         } else {
             panic!("expected PushTransform before spinning icon");
         }
+    }
+
+    #[test]
+    fn test_product_icon_theme_overrides_codicon_glyph_and_font_family() {
+        let product_theme = crate::theme::ThemeService::parse_product_icon_theme_json_with_base_dir(
+            "fluent-product-icons",
+            "Fluent Product Icons",
+            Some(std::path::Path::new("/ext/fluent")),
+            r##"{
+                "fonts": [
+                    {
+                        "id": "fluent-icons",
+                        "src": [{ "path": "./fluent.woff", "format": "woff" }],
+                        "weight": "normal",
+                        "style": "normal"
+                    }
+                ],
+                "iconDefinitions": {
+                    "beaker": { "fontCharacter": "\\F101" },
+                    "rocket": { "fontCharacter": "\\F102", "fontId": "fluent-icons" },
+                    "custom-brand-glyph": { "fontCharacter": "\\F1FF", "fontId": "fluent-icons" }
+                }
+            }"##,
+        )
+        .expect("parse product icon theme");
+
+        // Isolated explicit override check
+        assert_eq!(
+            resolve_codicon_with_theme("beaker", Some(&product_theme)),
+            Some(('\u{f101}', "fluent-icons".to_string()))
+        );
+        assert_eq!(
+            resolve_codicon_with_theme("custom-brand-glyph", Some(&product_theme)),
+            Some(('\u{f1ff}', "fluent-icons".to_string()))
+        );
+        // Unoverridden icons still fall back to built-in Codicon font
+        assert_eq!(
+            resolve_codicon_with_theme("add", Some(&product_theme)),
+            Some(('\u{ea60}', CODICON_FONT_FAMILY.to_string()))
+        );
+
+        let font = crate::render::font::FontMetrics::default_ui();
+        let bounds = crate::render::geometry::Rect::from_xywh(0.0, 0.0, 240.0, 20.0);
+        let mut scene = crate::render::scene::Scene::new();
+        push_label_glyph_runs_with_product_theme(
+            &mut scene,
+            "$(rocket) Launch $(add)",
+            crate::render::geometry::Point::new(0.0, 0.0),
+            bounds,
+            &font,
+            font.font_size,
+            crate::render::color::Rgba::white(),
+            false,
+            false,
+            false,
+            0.0,
+            Some(&product_theme),
+        );
+        let runs = scene.glyph_runs();
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs[0].font_family, "fluent-icons");
+        assert_eq!(runs[0].text, "\u{f102}");
+        assert_eq!(runs[1].text, " Launch ");
+        assert_eq!(runs[2].font_family, CODICON_FONT_FAMILY);
+        assert_eq!(runs[2].text, "\u{ea60}");
+
+        // Active global ProductIconTheme check using unique icon names + RAII cleanup guard
+        struct ClearGuard;
+        impl Drop for ClearGuard {
+            fn drop(&mut self) {
+                set_active_product_icon_theme(None);
+            }
+        }
+        let _guard = ClearGuard;
+        set_active_product_icon_theme(Some(Arc::new(product_theme)));
+        assert!(active_product_icon_theme().is_some());
+        assert_eq!(
+            resolve_codicon("custom-brand-glyph"),
+            Some(('\u{f1ff}', "fluent-icons".to_string()))
+        );
+        let mut global_scene = crate::render::scene::Scene::new();
+        push_label_glyph_runs(
+            &mut global_scene,
+            "$(beaker) Lab",
+            crate::render::geometry::Point::new(0.0, 0.0),
+            bounds,
+            &font,
+            font.font_size,
+            crate::render::color::Rgba::white(),
+            false,
+            false,
+            false,
+        );
+        let global_runs = global_scene.glyph_runs();
+        assert_eq!(global_runs[0].font_family, "fluent-icons");
+        assert_eq!(global_runs[0].text, "\u{f101}");
     }
 }

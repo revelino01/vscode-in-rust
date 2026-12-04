@@ -1000,6 +1000,20 @@ impl WorkbenchView {
             Some(EditorAreaAction::ExtensionDetail(act)) => {
                 self.last_action = Some(WorkbenchAction::ExtensionDetailAction(act));
             }
+            Some(EditorAreaAction::MarkdownPreview(
+                crate::markdown_preview::MarkdownPreviewAction::OpenUrl(url),
+            )) => {
+                if let Some(cmd) = url.strip_prefix("command:") {
+                    let cmd_id = cmd.split('?').next().unwrap_or(cmd).trim();
+                    if !cmd_id.is_empty() {
+                        self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd_id.to_string()));
+                    }
+                } else {
+                    self.last_action = Some(WorkbenchAction::ExtensionDetailAction(
+                        ExtensionDetailAction::OpenExternalUrl(url),
+                    ));
+                }
+            }
             Some(EditorAreaAction::Welcome(act)) => {
                 self.last_action = Some(match act {
                     crate::welcome::WelcomeAction::Command(command) => {
@@ -2401,7 +2415,8 @@ impl View for WorkbenchView {
         let ui_font = &eff_ui_font;
         let regions = self.compute_regions(bounds);
 
-        // 1. Overall base background
+        // 1. Overall base background & GPU clear color
+        scene.set_clear_color(theme.editor_background);
         scene.push_quad(Quad::new(bounds).with_background(theme.editor_background));
 
         // 1b. Title bar
@@ -4447,6 +4462,13 @@ mod tests {
                 }
                 SceneNode::Quad(q) => assert!(q.bounds.is_finite()),
                 SceneNode::Shadow(s) => assert!(s.bounds.is_finite()),
+                SceneNode::RoundedShadow(rs) => assert!(rs.shadow.bounds.is_finite()),
+                SceneNode::Image(img) => assert!(img.bounds.is_finite()),
+                SceneNode::Path(p) => {
+                    assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                }
+                SceneNode::PushTransform(t) => assert!(t.m.iter().all(|v| v.is_finite())),
+                SceneNode::PopTransform => {}
                 SceneNode::GlyphRun(g) => {
                     assert!(g.origin.x.is_finite() && g.origin.y.is_finite());
                     assert!(g.bounds.is_finite());
@@ -4480,6 +4502,24 @@ mod tests {
                     SceneNode::Shadow(s) => {
                         assert!(s.bounds.is_finite(), "{}: non-finite Shadow {:?}", label, s.bounds);
                     }
+                    SceneNode::RoundedShadow(rs) => {
+                        assert!(
+                            rs.shadow.bounds.is_finite(),
+                            "{}: non-finite RoundedShadow {:?}",
+                            label,
+                            rs.shadow.bounds
+                        );
+                    }
+                    SceneNode::Image(img) => {
+                        assert!(img.bounds.is_finite(), "{}: non-finite Image {:?}", label, img.bounds);
+                    }
+                    SceneNode::Path(p) => {
+                        assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                    }
+                    SceneNode::PushTransform(t) => {
+                        assert!(t.m.iter().all(|v| v.is_finite()));
+                    }
+                    SceneNode::PopTransform => {}
                     SceneNode::GlyphRun(g) => {
                         assert!(
                             g.origin.x.is_finite() && g.origin.y.is_finite(),

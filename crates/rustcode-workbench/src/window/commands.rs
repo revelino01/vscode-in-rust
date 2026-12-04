@@ -23,6 +23,7 @@ const RECENT_EDITORS_PICK: &str = "builtin:recentEditors";
 const OPEN_RECENT_PICK: &str = "builtin:openRecent";
 pub(super) const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
 const ICON_THEME_PICK: &str = "builtin:selectIconTheme";
+const PRODUCT_ICON_THEME_PICK: &str = "builtin:selectProductIconTheme";
 const PROFILE_PICK: &str = "builtin:switchProfile";
 /// Input box that receives the new chord for the command in `pending_keybinding_command`.
 pub(super) const KEYBINDING_INPUT: &str = "local:keybindingChord";
@@ -69,6 +70,9 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         "workbench.action.selectTheme" => "Preferences: Color Theme",
         "workbench.action.openGlobalKeybindings" => "Preferences: Open Keyboard Shortcuts",
         "workbench.action.selectIconTheme" => "Preferences: File Icon Theme",
+        "workbench.action.selectProductIconTheme" => "Preferences: Product Icon Theme",
+        "markdown.showPreview" => "Markdown: Open Preview",
+        "markdown.showPreviewToSide" => "Markdown: Open Preview to the Side",
         "workbench.action.debug.start" => "Debug: Start Debugging",
         "workbench.action.debug.continue" | "debug.continue" => "Debug: Continue",
         "workbench.action.debug.stepOver" | "debug.stepOver" => "Debug: Step Over",
@@ -512,11 +516,40 @@ impl WorkbenchWindow {
                 self.view.prompt_overlay.watch_selection();
             }
             "workbench.action.selectIconTheme" => {
-                let items = vec![
-                    json!({ "label": "Seti (Visual Studio Code)", "theme": "vs-seti" }),
-                    json!({ "label": "None", "theme": null }),
-                ];
+                let mut items: Vec<Value> = self
+                    .theme
+                    .registered_icon_themes()
+                    .into_iter()
+                    .map(|t| {
+                        let label = if t.label.trim().is_empty() {
+                            t.id.clone()
+                        } else {
+                            t.label.clone()
+                        };
+                        json!({ "label": label, "description": t.id, "theme": t.id })
+                    })
+                    .collect();
+                items.push(json!({ "label": "None", "description": "Disable file icons", "theme": null }));
                 self.show_pick(ICON_THEME_PICK, "Select File Icon Theme", items);
+            }
+            "workbench.action.selectProductIconTheme" => {
+                let mut items = vec![json!({
+                    "label": "Default",
+                    "description": "Built-in Codicons",
+                    "theme": "Default"
+                })];
+                for t in self.theme.registered_product_icon_themes() {
+                    let label = if t.label.trim().is_empty() {
+                        t.id.clone()
+                    } else {
+                        t.label.clone()
+                    };
+                    items.push(json!({ "label": label, "description": t.id, "theme": t.id }));
+                }
+                self.show_pick(PRODUCT_ICON_THEME_PICK, "Select Product Icon Theme", items);
+            }
+            "markdown.showPreview" | "markdown.showPreviewToSide" => {
+                self.open_active_markdown_preview(command_id == "markdown.showPreviewToSide");
             }
             "workbench.profiles.actions.switchProfile" => {
                 let active = self.profile_manager.active_profile_id().to_string();
@@ -711,11 +744,51 @@ impl WorkbenchWindow {
         self.sync_configuration();
     }
 
+    fn open_active_markdown_preview(&mut self, to_side: bool) {
+        let Some((src_uri, src_title, markdown, base_dir)) = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .and_then(|tab| {
+                let editor = self.view.editor_area.active_editor()?;
+                let text = editor.buffer.read().to_string();
+                let base_dir = editor
+                    .document
+                    .as_ref()
+                    .and_then(|d| d.read().path.clone())
+                    .and_then(|p| p.parent().map(std::path::PathBuf::from));
+                Some((tab.uri.clone(), tab.title.clone(), text, base_dir))
+            })
+        else {
+            return;
+        };
+        if to_side {
+            self.view
+                .editor_area
+                .split_active_group(crate::editor_area::SplitDirection::Horizontal);
+        }
+        let preview_uri = format!(
+            "{}{}",
+            crate::markdown_preview::MARKDOWN_PREVIEW_SCHEME,
+            src_uri
+        );
+        let preview_title = format!("Preview {}", src_title);
+        let theme = self.theme.resolved_theme_for_config(&self.config);
+        self.view.editor_area.open_markdown_preview(
+            &preview_uri,
+            &preview_title,
+            &markdown,
+            base_dir,
+            Some(theme),
+            false,
+        );
+    }
+
     fn apply_theme_to_editors(&mut self) {
-        let theme = self.theme.current().clone();
-        self.view.editor_area.for_each_editor_mut(|_, editor| {
-            editor.set_theme(theme.clone());
-        });
+        let theme = self.theme.resolved_theme_for_config(&self.config);
+        self.view.editor_area.set_theme_on_all_views(&theme);
     }
 
     /// What the command center in the title bar offers.
@@ -761,6 +834,13 @@ impl WorkbenchWindow {
             ICON_THEME_PICK => {
                 let theme = value.get("theme").cloned().unwrap_or(Value::Null);
                 self.persist_user_setting("workbench.iconTheme", theme);
+            }
+            PRODUCT_ICON_THEME_PICK => {
+                let theme = value
+                    .get("theme")
+                    .cloned()
+                    .unwrap_or_else(|| json!("Default"));
+                self.persist_user_setting("workbench.productIconTheme", theme);
             }
             PROFILE_PICK => {
                 if let Some(profile) = text("label") {

@@ -152,8 +152,8 @@ impl SyntaxScope {
 /// Token data packed into a 32-bit integer matching VS Code's TokenMetadata:
 /// Bits 0-7:   language ID
 /// Bits 8-15:  token type / scope tag byte
-/// Bits 16-18: font styles (bit 16: bold, bit 17: italic, bit 18: underline)
-/// Bits 19-31: reserved
+/// Bits 16-19: font styles (bit 16: bold, bit 17: italic, bit 18: underline, bit 19: strikethrough)
+/// Bits 20-31: reserved
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub struct TokenMetadata(pub u32);
 
@@ -165,6 +165,7 @@ impl fmt::Debug for TokenMetadata {
             .field("bold", &self.is_bold())
             .field("italic", &self.is_italic())
             .field("underline", &self.is_underline())
+            .field("strikethrough", &self.is_strikethrough())
             .finish()
     }
 }
@@ -173,8 +174,20 @@ impl TokenMetadata {
     pub const BOLD_MASK: u32 = 1 << 16;
     pub const ITALIC_MASK: u32 = 1 << 17;
     pub const UNDERLINE_MASK: u32 = 1 << 18;
+    pub const STRIKETHROUGH_MASK: u32 = 1 << 19;
 
     pub fn new(lang_id: u8, scope: SyntaxScope, bold: bool, italic: bool, underline: bool) -> Self {
+        Self::new_with_strikethrough(lang_id, scope, bold, italic, underline, false)
+    }
+
+    pub fn new_with_strikethrough(
+        lang_id: u8,
+        scope: SyntaxScope,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+    ) -> Self {
         let mut val = (lang_id as u32) | ((scope.tag_byte() as u32) << 8);
         if bold {
             val |= Self::BOLD_MASK;
@@ -184,6 +197,37 @@ impl TokenMetadata {
         }
         if underline {
             val |= Self::UNDERLINE_MASK;
+        }
+        if strikethrough {
+            val |= Self::STRIKETHROUGH_MASK;
+        }
+        Self(val)
+    }
+
+    /// Return a copy of this metadata with font style flags replaced.
+    pub fn with_font_style(
+        self,
+        bold: bool,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+    ) -> Self {
+        let mut val = self.0
+            & !(Self::BOLD_MASK
+                | Self::ITALIC_MASK
+                | Self::UNDERLINE_MASK
+                | Self::STRIKETHROUGH_MASK);
+        if bold {
+            val |= Self::BOLD_MASK;
+        }
+        if italic {
+            val |= Self::ITALIC_MASK;
+        }
+        if underline {
+            val |= Self::UNDERLINE_MASK;
+        }
+        if strikethrough {
+            val |= Self::STRIKETHROUGH_MASK;
         }
         Self(val)
     }
@@ -207,6 +251,10 @@ impl TokenMetadata {
     pub fn is_underline(&self) -> bool {
         (self.0 & Self::UNDERLINE_MASK) != 0
     }
+
+    pub fn is_strikethrough(&self) -> bool {
+        (self.0 & Self::STRIKETHROUGH_MASK) != 0
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -218,8 +266,12 @@ pub struct TokenSpan {
     pub scope: SyntaxScope,
     pub metadata: TokenMetadata,
     pub color: Option<Rgba>,
-    /// Optional full TextMate scope string (e.g. `"entity.name.function.rust"`).
+    /// Optional token-level background fill resolved from theme `tokenColors`.
+    pub background: Option<Rgba>,
+    /// Optional full TextMate scope string (e.g. `"source.rust entity.name.function.rust"`).
     pub tm_scope: Option<String>,
+    /// Optional LSP semantic token `(token_type, modifiers)` for `semanticTokenColors` resolution.
+    pub semantic_token: Option<(String, Vec<String>)>,
 }
 
 impl TokenSpan {
@@ -231,7 +283,9 @@ impl TokenSpan {
             scope,
             metadata,
             color: None,
+            background: None,
             tm_scope: None,
+            semantic_token: None,
         }
     }
 
@@ -251,7 +305,9 @@ impl TokenSpan {
             scope,
             metadata,
             color: None,
+            background: None,
             tm_scope: None,
+            semantic_token: None,
         }
     }
 
@@ -269,7 +325,9 @@ impl TokenSpan {
             scope,
             metadata,
             color: None,
+            background: None,
             tm_scope: Some(tm_scope.into()),
+            semantic_token: None,
         }
     }
 }

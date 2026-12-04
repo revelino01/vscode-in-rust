@@ -928,6 +928,50 @@ fn rgba_from_u8(c: [u8; 4]) -> Rgba {
     )
 }
 
+/// Standard 16 ANSI RGB entries emitted by `rustcode_terminal::grid` for `NamedColor`.
+const DEFAULT_TERMINAL_FG_RGBA: [u8; 4] = [212, 212, 212, 255];
+const DEFAULT_TERMINAL_BG_RGBA: [u8; 4] = [30, 30, 30, 255];
+const DEFAULT_ANSI_RGB: [[u8; 3]; 16] = [
+    [0, 0, 0],       // 0: Black
+    [205, 49, 49],   // 1: Red
+    [13, 188, 121],  // 2: Green
+    [229, 229, 16],  // 3: Yellow
+    [36, 114, 200],  // 4: Blue
+    [188, 63, 188],  // 5: Magenta
+    [17, 168, 205],  // 6: Cyan
+    [229, 229, 229], // 7: White
+    [102, 102, 102], // 8: BrightBlack
+    [241, 76, 76],   // 9: BrightRed
+    [35, 209, 139],  // 10: BrightGreen
+    [245, 245, 67],  // 11: BrightYellow
+    [59, 142, 234],  // 12: BrightBlue
+    [214, 112, 214], // 13: BrightMagenta
+    [41, 184, 219],  // 14: BrightCyan
+    [255, 255, 255], // 15: BrightWhite
+];
+
+/// Map a terminal grid cell's RGBA8 color onto the active theme's `terminal.foreground`,
+/// `terminal.background`, or 16 `terminal.ansi*` palette entries; pass truecolor/256-color through.
+pub fn resolve_terminal_theme_color(
+    c: [u8; 4],
+    is_bg: bool,
+    theme: &WorkbenchThemeStyles,
+) -> Rgba {
+    if is_bg && c == DEFAULT_TERMINAL_BG_RGBA {
+        return theme.terminal.background;
+    }
+    if !is_bg && c == DEFAULT_TERMINAL_FG_RGBA {
+        return theme.terminal.foreground;
+    }
+    if c[3] == 255 {
+        let rgb = [c[0], c[1], c[2]];
+        if let Some(idx) = DEFAULT_ANSI_RGB.iter().position(|entry| *entry == rgb) {
+            return theme.terminal.ansi_palette()[idx];
+        }
+    }
+    rgba_from_u8(c)
+}
+
 fn snapshot_has_vt_formatting(snapshot: &TerminalGridSnapshot) -> bool {
     if snapshot.alt_screen || snapshot.display_offset > 0 {
         return true;
@@ -985,7 +1029,7 @@ fn render_grid_snapshot(
             if style.1 != default_bg {
                 scene.push_finite_quad(
                     Quad::new(Rect::from_xywh(run_x, y, run_w, line_h))
-                        .with_background(rgba_from_u8(style.1)),
+                        .with_background(resolve_terminal_theme_color(style.1, true, theme)),
                 );
             }
 
@@ -1001,7 +1045,7 @@ fn render_grid_snapshot(
                         emit_text,
                         Point::new(run_x, y),
                         Rect::from_xywh(run_x, y, text_w, line_h),
-                        rgba_from_u8(style.0),
+                        resolve_terminal_theme_color(style.0, false, theme),
                         font.font_size,
                     )
                     .with_font_metrics(font)
@@ -1017,7 +1061,7 @@ fn render_grid_snapshot(
         if cy < pane_rect.max_y() {
             scene.push_finite_quad(
                 Quad::new(Rect::from_xywh(cx, cy, char_w.max(2.0), line_h))
-                    .with_background(theme.chrome.terminal_cursor),
+                    .with_background(theme.terminal.cursor_foreground),
             );
         }
     }
@@ -1067,7 +1111,7 @@ impl TerminalPanelView {
         let layout = self.compute_layout(bounds, ui_font);
         *self.last_body_height.write() = layout.body_rect.height();
 
-        scene.push_finite_quad(Quad::new(bounds).with_background(theme.panel_bg));
+        scene.push_finite_quad(Quad::new(bounds).with_background(theme.terminal.background));
 
         // Header toolbar
         scene.push_finite_quad(
@@ -1188,7 +1232,7 @@ impl TerminalPanelView {
                             1.0,
                             pane_rect.height(),
                         ))
-                        .with_background(theme.panel_border),
+                        .with_background(theme.terminal.border),
                     );
                 }
                 let is_active_pane = active_id == Some(term_id.as_str());
@@ -1257,9 +1301,9 @@ impl TerminalPanelView {
                         if row < term.lines.len() {
                             let line_text = &term.lines[row];
                             let color = if line_text.contains("timed out") || line_text.starts_with("cd: ") {
-                                theme.editor_error_foreground
+                                theme.terminal.ansi_bright_red
                             } else {
-                                theme.chrome.terminal_fg
+                                theme.terminal.foreground
                             };
                             scene.push_finite_text(
                                 GlyphRun::new(
@@ -2391,5 +2435,62 @@ mod tests {
         let upgraded_id = remote_panel.ensure_default_terminal(Some(PathBuf::from("/remote")));
         assert!(remote_panel.manager.terminal(&upgraded_id).unwrap().has_pty());
         assert_eq!(remote_spawner.spawns.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_terminal_panel_maps_all_16_theme_ansi_colors() {
+        let mut theme = WorkbenchThemeStyles::dark_default();
+        theme.terminal.ansi_red = Rgba::from_hex("#e06c75").unwrap();
+        theme.terminal.ansi_bright_cyan = Rgba::from_hex("#56b6c2").unwrap();
+        theme.terminal.foreground = Rgba::from_hex("#abb2bf").unwrap();
+        theme.terminal.background = Rgba::from_hex("#282c34").unwrap();
+
+        // Standard red (index 1) and bright cyan (index 14) map directly to theme palette.
+        assert_eq!(
+            resolve_terminal_theme_color([205, 49, 49, 255], false, &theme),
+            theme.terminal.ansi_red
+        );
+        assert_eq!(
+            resolve_terminal_theme_color([41, 184, 219, 255], false, &theme),
+            theme.terminal.ansi_bright_cyan
+        );
+        // Default foreground and background map to theme.terminal.{foreground,background}.
+        assert_eq!(
+            resolve_terminal_theme_color([212, 212, 212, 255], false, &theme),
+            theme.terminal.foreground
+        );
+        assert_eq!(
+            resolve_terminal_theme_color([30, 30, 30, 255], true, &theme),
+            theme.terminal.background
+        );
+
+        // Verify all 16 standard ANSI palette entries round-trip through resolve_terminal_theme_color.
+        let palette = theme.terminal.ansi_palette();
+        let default_vt_rgb: [[u8; 4]; 16] = [
+            [0, 0, 0, 255],
+            [205, 49, 49, 255],
+            [13, 188, 121, 255],
+            [229, 229, 16, 255],
+            [36, 114, 200, 255],
+            [188, 63, 188, 255],
+            [17, 168, 205, 255],
+            [229, 229, 229, 255],
+            [102, 102, 102, 255],
+            [241, 76, 76, 255],
+            [35, 209, 139, 255],
+            [245, 245, 67, 255],
+            [59, 142, 234, 255],
+            [214, 112, 214, 255],
+            [41, 184, 219, 255],
+            [255, 255, 255, 255],
+        ];
+        for (idx, rgba) in default_vt_rgb.iter().enumerate() {
+            assert_eq!(
+                resolve_terminal_theme_color(*rgba, false, &theme),
+                palette[idx],
+                "ANSI index {} mismatch",
+                idx
+            );
+        }
     }
 }

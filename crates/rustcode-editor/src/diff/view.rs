@@ -5,7 +5,7 @@
 use super::myers::{DiffModel, DiffOpKind, DiffViewMode};
 use parking_lot::RwLock;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Rgba, Scene, View,
+    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, Point, Quad, Rect, Scene, View,
     WorkbenchThemeStyles,
 };
 
@@ -243,7 +243,7 @@ impl DiffEditorView {
         // Divider down the middle
         scene.push_finite_quad(
             Quad::new(Rect::from_xywh(bounds.min_x() + half_w, bounds.min_y(), 1.0, bounds.height()))
-                .with_background(theme.panel_border),
+                .with_background(theme.diff.border),
         );
 
         let max_scroll = (self.model.side_by_side_rows.len() as f32 - 5.0).max(0.0);
@@ -263,8 +263,11 @@ impl DiffEditorView {
             .saturating_add(visible_lines)
             .min(self.model.side_by_side_rows.len());
 
-        let added_bg = Rgba::new(0.18, 0.45, 0.25, 0.35);
-        let deleted_bg = Rgba::new(0.65, 0.18, 0.18, 0.35);
+        let added_bg = theme.diff.inserted_line_bg;
+        let deleted_bg = theme.diff.removed_line_bg;
+        let gutter_added_bg = theme.diff.gutter_inserted_line_bg;
+        let gutter_deleted_bg = theme.diff.gutter_removed_line_bg;
+        let filler_bg = theme.diff.diagonal_fill;
 
         for (row_idx, row) in self
             .model
@@ -291,6 +294,7 @@ impl DiffEditorView {
 
             if let Some(left_cell) = &row.left {
                 if left_cell.kind == DiffOpKind::Delete || left_cell.kind == DiffOpKind::Modify {
+                    scene.push_finite_quad(Quad::new(left_gutter_rect).with_background(gutter_deleted_bg));
                     scene.push_finite_quad(Quad::new(left_rect).with_background(deleted_bg));
                 }
 
@@ -329,9 +333,7 @@ impl DiffEditorView {
                 );
             } else {
                 // Empty filler slot on left
-                scene.push_finite_quad(
-                    Quad::new(left_rect).with_background(Rgba::new(0.0, 0.0, 0.0, 0.15)),
-                );
+                scene.push_finite_quad(Quad::new(left_rect).with_background(filler_bg));
             }
 
             // --- Right Pane (Modified) ---
@@ -345,6 +347,7 @@ impl DiffEditorView {
 
             if let Some(right_cell) = &row.right {
                 if right_cell.kind == DiffOpKind::Insert || right_cell.kind == DiffOpKind::Modify {
+                    scene.push_finite_quad(Quad::new(right_gutter_rect).with_background(gutter_added_bg));
                     scene.push_finite_quad(Quad::new(right_rect).with_background(added_bg));
                 }
 
@@ -383,9 +386,7 @@ impl DiffEditorView {
                 );
             } else {
                 // Empty filler slot on right
-                scene.push_finite_quad(
-                    Quad::new(right_rect).with_background(Rgba::new(0.0, 0.0, 0.0, 0.15)),
-                );
+                scene.push_finite_quad(Quad::new(right_rect).with_background(filler_bg));
             }
         }
     }
@@ -420,8 +421,10 @@ impl DiffEditorView {
             .saturating_add(visible_lines)
             .min(self.model.inline_rows.len());
 
-        let added_bg = Rgba::new(0.18, 0.45, 0.25, 0.35);
-        let deleted_bg = Rgba::new(0.65, 0.18, 0.18, 0.35);
+        let added_bg = theme.diff.inserted_line_bg;
+        let deleted_bg = theme.diff.removed_line_bg;
+        let gutter_added_bg = theme.diff.gutter_inserted_line_bg;
+        let gutter_deleted_bg = theme.diff.gutter_removed_line_bg;
 
         for (row_idx, row) in self
             .model
@@ -453,9 +456,12 @@ impl DiffEditorView {
 
             // Gutter background
             let gutter_rect = Rect::from_xywh(bounds.min_x(), row_y, total_gutter_w, font.line_height);
-            scene.push_finite_quad(
-                Quad::new(gutter_rect).with_background(theme.editor_gutter_background),
-            );
+            let gutter_bg = match row.kind {
+                DiffOpKind::Insert => gutter_added_bg,
+                DiffOpKind::Delete => gutter_deleted_bg,
+                _ => theme.editor_gutter_background,
+            };
+            scene.push_finite_quad(Quad::new(gutter_rect).with_background(gutter_bg));
 
             // Old line number
             if let Some(num) = row.old_line {
@@ -501,8 +507,8 @@ impl DiffEditorView {
             let prefix_str = row.prefix.to_string();
             let prefix_x = bounds.min_x() + single_gutter_w * 2.0 + 4.0;
             let prefix_color = match row.kind {
-                DiffOpKind::Insert => theme.editor_info_foreground,
-                DiffOpKind::Delete => theme.editor_error_foreground,
+                DiffOpKind::Insert => theme.diff.overview_inserted_fg,
+                DiffOpKind::Delete => theme.diff.overview_removed_fg,
                 _ => theme.editor_line_number,
             };
             scene.push_finite_text(
@@ -580,6 +586,24 @@ mod tests {
                     SceneNode::Shadow(s) => {
                         assert!(s.bounds.is_finite(), "{}: non-finite Shadow {:?}", label, s.bounds);
                     }
+                    SceneNode::RoundedShadow(rs) => {
+                        assert!(
+                            rs.shadow.bounds.is_finite(),
+                            "{}: non-finite RoundedShadow {:?}",
+                            label,
+                            rs.shadow.bounds
+                        );
+                    }
+                    SceneNode::Image(img) => {
+                        assert!(img.bounds.is_finite(), "{}: non-finite Image {:?}", label, img.bounds);
+                    }
+                    SceneNode::Path(p) => {
+                        assert!(p.points.iter().all(|pt| pt.x.is_finite() && pt.y.is_finite()));
+                    }
+                    SceneNode::PushTransform(t) => {
+                        assert!(t.m.iter().all(|v| v.is_finite()));
+                    }
+                    SceneNode::PopTransform => {}
                 }
             }
             assert_eq!(clip_depth, 0, "{}: unbalanced clip stack", label);

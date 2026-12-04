@@ -2,7 +2,7 @@
 
 use crate::model::piece_table::PieceTable;
 use rustcode_platform::render::{
-    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Rgba, Scene, Shadow, WorkbenchThemeStyles,
+    Edges, FontMetrics, GlyphRun, Point, Quad, Rect, Scene, Shadow, WorkbenchThemeStyles,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,12 +140,15 @@ pub fn render_sticky_scroll(
         offset: Point::new(0.0, 2.0),
         blur: 4.0,
         spread: 0.0,
-        color: Rgba::new(0.0, 0.0, 0.0, 0.28),
+        color: theme.widgets.widget_shadow,
     });
     scene.push_finite_quad(
         Quad::new(panel_rect)
-            .with_background(theme.editor_background)
-            .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+            .with_background(theme.editor_extra.sticky_scroll_bg)
+            .with_border_edges(
+                theme.editor_extra.sticky_scroll_border,
+                Edges::new(0.0, 0.0, 1.0, 0.0),
+            ),
     );
 
     let text_x = bounds.min_x() + gutter_w + 8.0 - scroll_left * font.char_width;

@@ -249,10 +249,14 @@ impl BreadcrumbsBar {
             if !cur_x.is_finite() || cur_x >= bounds.max_x() - 4.0 {
                 break;
             }
-            let icon_w = if item.kind == BreadcrumbKind::File && self.file_icons.enabled() {
-                FILE_ICON_ADVANCE
-            } else {
-                0.0
+            let icon_w = match item.kind {
+                BreadcrumbKind::File if self.file_icons.enabled() => FILE_ICON_ADVANCE,
+                BreadcrumbKind::Workspace | BreadcrumbKind::Folder
+                    if self.file_icons.has_folder_icons() =>
+                {
+                    FILE_ICON_ADVANCE
+                }
+                _ => 0.0,
             };
             let label_w =
                 icon_w + measure_label_width(&item.label, font, item_font_size).max(8.0);
@@ -307,17 +311,30 @@ impl View for BreadcrumbsBar {
                     theme.breadcrumb_fg
                 };
 
-                let icon_w = if item.kind == BreadcrumbKind::File {
-                    self.file_icons.push(
+                let icon_w = match item.kind {
+                    BreadcrumbKind::File => self.file_icons.push(
                         scene,
                         &item.label,
                         Point::new(rect.min_x(), text_y),
                         font.line_height,
                         item_font_size,
                         fg,
-                    )
-                } else {
-                    0.0
+                    ),
+                    BreadcrumbKind::Workspace | BreadcrumbKind::Folder
+                        if self.file_icons.has_folder_icons() =>
+                    {
+                        self.file_icons.push_folder(
+                            scene,
+                            &item.label,
+                            false,
+                            item.kind == BreadcrumbKind::Workspace,
+                            Point::new(rect.min_x(), text_y),
+                            font.line_height,
+                            item_font_size,
+                            fg,
+                        )
+                    }
+                    _ => 0.0,
                 };
                 let label_x = rect.min_x() + icon_w;
                 let label_w = (rect.width() - icon_w).max(0.0);

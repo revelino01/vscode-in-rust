@@ -1,5 +1,8 @@
 //! GPUI WorkbenchWindow host managing rendering surfaces, theme updates, and input routing.
 
+#[path = "window_ext.rs"]
+mod window_ext;
+
 use crate::debug::{DebugToolbarAction, DebugViewAction};
 use crate::editor_area::SplitDirection;
 use crate::explorer::{ContributedViewDescriptor, ExplorerAction};
@@ -278,10 +281,48 @@ pub struct WorkbenchWindow {
     synced_test_revision: AtomicU64,
     render_test_revision: AtomicU64,
     synced_tree_refresh_revision: AtomicU64,
+    synced_scm_revision: u64,
+    synced_debug_revision: u64,
+    synced_task_revision: u64,
+    synced_auth_revision: u64,
+    synced_vfs_revision: u64,
+    synced_comments_revision: u64,
     synced_ext_status_ids: HashSet<String>,
+    synced_scm_status_ids: HashSet<String>,
     tracked_documents: HashMap<String, (String, u64)>,
     tracked_active_uri: Option<String>,
     ext_terminal_map: HashMap<String, String>,
+    ext_task_exec_map: HashMap<String, String>,
+    ext_task_exec_reverse: HashMap<String, String>,
+    ext_task_custom_channels: HashMap<String, String>,
+    pending_activation_events: Vec<String>,
+    pending_deactivation_extension_ids: Vec<String>,
+    pending_ext_debug_starts: Vec<rustcode_ext_host::debug::ExtDebugSessionState>,
+    pending_ext_debug_stops: Vec<Option<String>>,
+    synced_comment_threads: Vec<rustcode_ext_host::comments::CommentThreadState>,
+    active_decoration_types: HashMap<String, serde_json::Value>,
+    pending_editor_decorations: HashMap<String, HashMap<String, Vec<serde_json::Value>>>,
+    readonly_vfs_uris: HashSet<String>,
+    pub registered_textmate_grammars: HashMap<String, (PathBuf, Vec<String>)>,
+    pub contributed_languages: Vec<rustcode_ext_host::manifest::LanguageContribution>,
+    pub contributed_colors: HashMap<String, rustcode_ext_host::manifest::ColorContribution>,
+    pub contributed_breakpoints_languages: HashSet<String>,
+    pub contributed_notebooks: Vec<rustcode_ext_host::manifest::NotebookContribution>,
+    pub contributed_notebook_renderers: Vec<rustcode_ext_host::manifest::NotebookRendererContribution>,
+    pub contributed_notebook_preloads: Vec<rustcode_ext_host::manifest::NotebookPreloadContribution>,
+    pub contributed_semantic_token_types: Vec<rustcode_ext_host::manifest::SemanticTokenTypeContribution>,
+    pub contributed_semantic_token_modifiers: Vec<rustcode_ext_host::manifest::SemanticTokenModifierContribution>,
+    pub contributed_semantic_token_scopes: Vec<rustcode_ext_host::manifest::SemanticTokenScopeContribution>,
+    pub contributed_resource_label_formatters: Vec<rustcode_ext_host::manifest::ResourceLabelFormatterContribution>,
+    pub contributed_command_meta: HashMap<String, rustcode_ext_host::manifest::ContributedCommand>,
+    pub contributed_auth_providers: Vec<rustcode_ext_host::manifest::AuthenticationContribution>,
+    pub contributed_problem_patterns: Vec<rustcode_ext_host::tasks::ProblemPattern>,
+    pub contributed_keybinding_args: HashMap<String, serde_json::Value>,
+    pub contributed_walkthroughs: Vec<crate::welcome::Walkthrough>,
+    pub contributed_settings_items: Vec<crate::settings_ui::SettingsItem>,
+    last_pushed_tab_groups_fingerprint: Option<String>,
+    last_pushed_color_theme_kind: Option<u8>,
+    last_pushed_window_focus: Option<(bool, bool)>,
     synced_diagnostics: HashMap<String, Vec<LspDiagnostic>>,
     lsp_spawn_attempted: HashSet<(String, PathBuf)>,
     pending_lsp_results: Arc<Mutex<Vec<PendingLspResult>>>,
@@ -580,10 +621,48 @@ impl WorkbenchWindow {
             synced_test_revision: AtomicU64::new(0),
             render_test_revision: AtomicU64::new(0),
             synced_tree_refresh_revision: AtomicU64::new(0),
+            synced_scm_revision: 0,
+            synced_debug_revision: 0,
+            synced_task_revision: 0,
+            synced_auth_revision: 0,
+            synced_vfs_revision: 0,
+            synced_comments_revision: 0,
             synced_ext_status_ids: HashSet::new(),
+            synced_scm_status_ids: HashSet::new(),
             tracked_documents: HashMap::new(),
             tracked_active_uri: None,
             ext_terminal_map: HashMap::new(),
+            ext_task_exec_map: HashMap::new(),
+            ext_task_exec_reverse: HashMap::new(),
+            ext_task_custom_channels: HashMap::new(),
+            pending_activation_events: Vec::new(),
+            pending_deactivation_extension_ids: Vec::new(),
+            pending_ext_debug_starts: Vec::new(),
+            pending_ext_debug_stops: Vec::new(),
+            synced_comment_threads: Vec::new(),
+            active_decoration_types: HashMap::new(),
+            pending_editor_decorations: HashMap::new(),
+            readonly_vfs_uris: HashSet::new(),
+            registered_textmate_grammars: HashMap::new(),
+            contributed_languages: Vec::new(),
+            contributed_colors: HashMap::new(),
+            contributed_breakpoints_languages: HashSet::new(),
+            contributed_notebooks: Vec::new(),
+            contributed_notebook_renderers: Vec::new(),
+            contributed_notebook_preloads: Vec::new(),
+            contributed_semantic_token_types: Vec::new(),
+            contributed_semantic_token_modifiers: Vec::new(),
+            contributed_semantic_token_scopes: Vec::new(),
+            contributed_resource_label_formatters: Vec::new(),
+            contributed_command_meta: HashMap::new(),
+            contributed_auth_providers: Vec::new(),
+            contributed_problem_patterns: Vec::new(),
+            contributed_keybinding_args: HashMap::new(),
+            contributed_walkthroughs: Vec::new(),
+            contributed_settings_items: Vec::new(),
+            last_pushed_tab_groups_fingerprint: None,
+            last_pushed_color_theme_kind: None,
+            last_pushed_window_focus: None,
             synced_diagnostics: HashMap::new(),
             lsp_spawn_attempted: HashSet::new(),
             pending_lsp_results: Arc::new(Mutex::new(Vec::new())),
@@ -1060,6 +1139,17 @@ impl WorkbenchWindow {
                 self.answer_confirm_prompt(id, None);
             }
             NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
+                if id.starts_with("progress:") =>
+            {
+                let raw_id = id.trim_start_matches("progress:");
+                if let Some(bridge) = &self.language_bridge {
+                    let _ = bridge
+                        .window_manager
+                        .cancel_progress(&bridge.rpc_bridge, raw_id);
+                }
+                self.view.notifications.dismiss_local(&id);
+            }
+            NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
                 if id.starts_with("builtin:") =>
             {
                 self.view.notifications.dismiss_local(&id);
@@ -1477,6 +1567,7 @@ impl WorkbenchWindow {
         client.add_event_listener(move |msg| {
             queue.lock().push(msg.clone());
         });
+        self.wire_debug_custom_request_handler(Arc::clone(&client));
         self.dap_client = Some(client);
     }
 
@@ -2337,6 +2428,11 @@ impl WorkbenchWindow {
             .get_mut("rustcode://settings")
         {
             sv.set_settings_path(self.user_settings_path.clone());
+            if !self.contributed_settings_items.is_empty() {
+                sv.state
+                    .register_extension_settings(self.contributed_settings_items.clone());
+                sv.sync_from_config(&self.config);
+            }
         }
         self.sync_focus_context_keys();
         self.sync_configuration();
@@ -2571,22 +2667,55 @@ impl WorkbenchWindow {
                     shell_args,
                     cwd,
                 } => {
-                    self.sync_terminal_pty_mode();
-                    let local_id = self.view.terminal_panel.create_terminal_with_args(
-                        Some(&name),
-                        shell_path.as_deref(),
-                        &shell_args,
-                        cwd.map(PathBuf::from),
-                    );
-                    if let Some(ext_state) = bridge.terminal_manager.get_terminal(&id) {
-                        if let (Some(rows), Some(cols)) = (ext_state.rows, ext_state.cols) {
-                            if let Some(term) =
-                                self.view.terminal_panel.manager.terminal_mut(&local_id)
-                            {
-                                let _ = term.resize(rows.max(1), cols.max(1));
+                    let ext_state = bridge.terminal_manager.get_terminal(&id);
+                    let is_ext_pty = ext_state
+                        .as_ref()
+                        .is_some_and(|s| s.is_extension_terminal);
+                    let local_id = if is_ext_pty {
+                        let rows = ext_state.as_ref().and_then(|s| s.rows);
+                        let cols = ext_state.as_ref().and_then(|s| s.cols);
+                        let (lid, _handle) = self
+                            .view
+                            .terminal_panel
+                            .create_extension_pty_terminal(&id, &name, rows, cols);
+                        if bridge.rpc_bridge.has_active_transport() {
+                            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                                let b = Arc::clone(&bridge);
+                                let eid = id.clone();
+                                rt.spawn(async move {
+                                    let _ = b
+                                        .terminal_manager
+                                        .request_pty_open(
+                                            &b.rpc_bridge,
+                                            &eid,
+                                            rows.unwrap_or(rustcode_terminal::DEFAULT_TERMINAL_ROWS),
+                                            cols.unwrap_or(rustcode_terminal::DEFAULT_TERMINAL_COLS),
+                                            std::time::Duration::from_secs(2),
+                                        )
+                                        .await;
+                                });
                             }
                         }
-                    }
+                        lid
+                    } else {
+                        self.sync_terminal_pty_mode();
+                        let lid = self.view.terminal_panel.create_terminal_with_args(
+                            Some(&name),
+                            shell_path.as_deref(),
+                            &shell_args,
+                            cwd.map(PathBuf::from),
+                        );
+                        if let Some(ext_st) = &ext_state {
+                            if let (Some(rows), Some(cols)) = (ext_st.rows, ext_st.cols) {
+                                if let Some(term) =
+                                    self.view.terminal_panel.manager.terminal_mut(&lid)
+                                {
+                                    let _ = term.resize(rows.max(1), cols.max(1));
+                                }
+                            }
+                        }
+                        lid
+                    };
                     self.ext_terminal_map.insert(id, local_id);
                 }
                 ExtTerminalEvent::Shown { id, preserve_focus } => {
@@ -2646,6 +2775,7 @@ impl WorkbenchWindow {
             }
         }
 
+        self.sync_ext_terminal_pty_events(&bridge);
         self.synced_terminal_revision = rev;
         self.sync_focus_context_keys();
     }
@@ -3068,7 +3198,7 @@ impl WorkbenchWindow {
     }
 
     fn project_ext_status_items(bridge: &LanguageFeatureBridge) -> Vec<crate::statusbar::StatusBarItem> {
-        bridge
+        let mut items: Vec<crate::statusbar::StatusBarItem> = bridge
             .status_bar_manager
             .get_visible_items()
             .into_iter()
@@ -3085,14 +3215,34 @@ impl WorkbenchWindow {
                 },
                 priority: item.priority,
             })
-            .collect()
+            .collect();
+        for (idx, msg) in bridge
+            .status_bar_manager
+            .status_messages()
+            .into_iter()
+            .enumerate()
+        {
+            items.push(crate::statusbar::StatusBarItem {
+                id: format!("ext.statusmsg:{}", msg.id),
+                text: msg.text,
+                tooltip: None,
+                command: None,
+                alignment: crate::statusbar::StatusBarAlignment::Left,
+                priority: -10_000 - idx as i32,
+            });
+        }
+        items
     }
 
     fn sync_window_overlays(&self, bridge: &LanguageFeatureBridge) -> u64 {
         let active_notifs = bridge.window_manager.active_notifications();
         self.view.notifications.sync_notifications(&active_notifs);
+        let active_progress = bridge.window_manager.active_progress();
+        self.view.notifications.sync_progress(&active_progress);
         let active_prompts = bridge.window_manager.active_prompts();
         self.view.prompt_overlay.sync_prompts(&active_prompts);
+        let active_qi = bridge.window_manager.list_quick_inputs();
+        self.view.prompt_overlay.sync_quick_inputs(&active_qi);
         bridge.window_manager.revision()
     }
 
@@ -3168,6 +3318,7 @@ impl WorkbenchWindow {
         {
             return;
         }
+        self.process_ext_window_events(&bridge);
         let rev = self.sync_window_overlays(&bridge);
         self.synced_window_revision.store(rev, Ordering::SeqCst);
         self.render_window_revision.store(rev, Ordering::SeqCst);
@@ -3490,6 +3641,7 @@ impl WorkbenchWindow {
         }
         for (uri, lang_id, line_count) in changed_docs {
             self.trigger_document_annotations(&uri, &lang_id, line_count);
+            self.validate_json_document_if_applicable(&uri);
         }
 
         let active_uri = self
@@ -3507,6 +3659,7 @@ impl WorkbenchWindow {
                 bridge.did_change_active_editor(active_uri.as_deref());
             }
         }
+        self.push_tab_groups_to_bridge();
         self.sync_backups();
     }
 
@@ -3554,6 +3707,15 @@ impl WorkbenchWindow {
         self.synced_test_revision.store(0, Ordering::SeqCst);
         self.render_test_revision.store(0, Ordering::SeqCst);
         self.synced_tree_refresh_revision.store(0, Ordering::SeqCst);
+        self.synced_scm_revision = 0;
+        self.synced_debug_revision = 0;
+        self.synced_task_revision = 0;
+        self.synced_auth_revision = 0;
+        self.synced_vfs_revision = 0;
+        self.synced_comments_revision = 0;
+        self.last_pushed_tab_groups_fingerprint = None;
+        self.last_pushed_color_theme_kind = None;
+        self.last_pushed_window_focus = None;
         {
             let mut guard = self.view.explorer.contributed_trees.write();
             guard.order.clear();
@@ -3580,8 +3742,16 @@ impl WorkbenchWindow {
         self.sync_window_manager();
         self.sync_test_manager();
         self.sync_tree_views();
+        let mut mgr_changed = false;
+        mgr_changed |= self.sync_scm_manager();
+        mgr_changed |= self.sync_debug_manager();
+        mgr_changed |= self.sync_task_manager();
+        mgr_changed |= self.sync_auth_manager();
+        mgr_changed |= self.sync_vfs_manager();
+        mgr_changed |= self.sync_comments_manager();
         self.sync_document_lifecycle();
-        self.sync_diagnostics_reporting_change()
+        self.push_active_color_theme_to_bridge();
+        self.sync_diagnostics_reporting_change() || mgr_changed
     }
 
     pub fn sync_webview_views(&mut self) {
@@ -3939,6 +4109,9 @@ impl WorkbenchWindow {
             || !self.remote_requests.is_empty()
             || self.pending_debug_start
             || self.pending_ext_host_restart_request
+            || !self.pending_activation_events.is_empty()
+            || !self.pending_deactivation_extension_ids.is_empty()
+            || !self.pending_ext_debug_starts.is_empty()
             || !self.pending_update_requests.is_empty()
             || !self.pending_migration_requests.is_empty()
         {
@@ -3964,6 +4137,12 @@ impl WorkbenchWindow {
                 || bridge.webview_manager.revision() != self.synced_webview_revision
                 || bridge.webview_view_manager.revision() != self.synced_webview_view_revision
                 || bridge.custom_editor_manager.revision() != self.synced_custom_editor_revision
+                || bridge.scm_manager.revision() != self.synced_scm_revision
+                || bridge.debug_manager.revision() != self.synced_debug_revision
+                || bridge.task_manager.revision() != self.synced_task_revision
+                || bridge.auth_manager.revision() != self.synced_auth_revision
+                || bridge.vfs_manager.revision() != self.synced_vfs_revision
+                || bridge.comments_manager.revision() != self.synced_comments_revision
             {
                 return true;
             }
@@ -4037,6 +4216,7 @@ impl WorkbenchWindow {
                 let _ = bridge.terminal_manager.take_pending_lifecycle_events();
                 self.synced_terminal_revision = bridge.terminal_manager.revision();
             }
+            self.poll_ext_pseudoterminals(&bridge);
         }
         updated
     }
@@ -4287,6 +4467,11 @@ impl WorkbenchWindow {
             .expanded_paths
             .insert(root_buf.clone());
         self.view.terminal_panel.default_cwd = Some(root_buf.clone());
+        let ws_uri = rustcode_platform::path_to_file_uri(&root_buf);
+        self.view
+            .terminal_panel
+            .set_workspace_scope(Some(ws_uri.clone()));
+        self.task_runner.set_workspace_scope(Some(ws_uri));
         if let Some(term) = self.view.terminal_panel.manager.active_terminal_mut() {
             if !term.has_pty() && term.lines.is_empty() && term.input_buffer.is_empty() && !term.exited
             {
@@ -5096,6 +5281,15 @@ impl WorkbenchWindow {
                     &[],
                 );
                 return Err(message.clone());
+            }
+            ScmAction::ExecuteExtCommand { command, arguments } => {
+                self.execute_ext_or_builtin_command(command, arguments.clone());
+            }
+            ScmAction::AcceptExtInput {
+                source_control_id,
+                value,
+            } => {
+                self.handle_ext_scm_accept_input(source_control_id, value);
             }
         }
         self.view.scm_view.last_action = None;
@@ -6910,6 +7104,47 @@ impl WorkbenchWindow {
             .current_group_ref()
             .active_tab()
             .map(|t| t.uri.clone());
+        if let Some(ref uri) = active_uri {
+            self.apply_will_save_edits_sync(uri, 1);
+            if let Some(bridge) = self.language_bridge.clone() {
+                if bridge.vfs_manager.has_file_system_scheme(uri) {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                            let content = self
+                                .view
+                                .editor_area
+                                .any_editor_for_uri(uri)
+                                .map(|e| e.text())
+                                .unwrap_or_default();
+                            let uri_owned = uri.clone();
+                            let write_res = tokio::task::block_in_place(|| {
+                                handle.block_on(bridge.vfs_manager.request_write_file(
+                                    &bridge.rpc_bridge,
+                                    &uri_owned,
+                                    content.as_bytes(),
+                                    true,
+                                    true,
+                                ))
+                            });
+                            if write_res.is_ok() {
+                                self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+                                    if let Some(doc) = &ed.document {
+                                        let mut d = doc.write();
+                                        d.is_dirty = false;
+                                        d.saved_version_id = d.version_id;
+                                    }
+                                });
+                                self.view.editor_area.sync_dirty_states();
+                                bridge.did_save_document_sync(uri);
+                                self.sync_document_lifecycle();
+                                return true;
+                            }
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
         let saved = self
             .view
             .editor_area
@@ -6918,6 +7153,7 @@ impl WorkbenchWindow {
         if saved {
             if let Some(uri) = active_uri {
                 self.backup_service.remove_backup(&uri);
+                self.validate_json_document_if_applicable(&uri);
                 let lang_opt = self
                     .view
                     .editor_area
@@ -6956,6 +7192,18 @@ impl WorkbenchWindow {
     }
 
     pub fn set_language_bridge(&mut self, bridge: Arc<LanguageFeatureBridge>) {
+        let env_mgr = Arc::new(bridge.env_var_manager().clone());
+        self.view
+            .terminal_panel
+            .set_env_var_manager(Some(Arc::clone(&env_mgr)));
+        self.task_runner.set_env_var_manager(Some(env_mgr));
+        if let Some(root) = self.view.workspace.folders().first() {
+            let ws_uri = rustcode_platform::path_to_file_uri(&root.path);
+            self.view
+                .terminal_panel
+                .set_workspace_scope(Some(ws_uri.clone()));
+            self.task_runner.set_workspace_scope(Some(ws_uri));
+        }
         self.language_bridge = Some(bridge);
         self.reset_bridge_sync_state();
         self.sync_bridge_state();
@@ -6963,11 +7211,19 @@ impl WorkbenchWindow {
     }
 
     fn execute_command_from_dispatch(&self, cmd_id: &str) {
+        self.execute_command_from_dispatch_with_args(cmd_id, None);
+    }
+
+    pub(super) fn execute_command_from_dispatch_with_args(
+        &self,
+        cmd_id: &str,
+        args: Option<serde_json::Value>,
+    ) {
         *self.command_sink.suppress_command.lock() = Some(cmd_id.to_string());
         let _guard = SuppressCommandGuard {
             slot: &self.command_sink.suppress_command,
         };
-        let _ = self.commands.execute(cmd_id, None);
+        let _ = self.commands.execute(cmd_id, args);
     }
 
     /// Run a command chosen in a native menu, as a title bar menu entry would.
@@ -7208,10 +7464,22 @@ impl WorkbenchWindow {
                 if !suppress_for_ext_search {
                     let combo = key_ev.to_key_combo();
                     self.sync_when_context_keys();
-                    if let Some(cmd_id) = self.keybindings.handle_key(&combo, &self.context_keys) {
-                        self.execute_command_from_dispatch(&cmd_id);
-                        self.handle_builtin_command_effects(&cmd_id);
-                        self.sync_all();
+                    if let Some((cmd_id, args)) =
+                        self.keybindings.handle_key_with_args(&combo, &self.context_keys)
+                    {
+                        if self.is_command_enabled(&cmd_id) {
+                            if let Some(arg_val) = args {
+                                let arg_vec = match arg_val {
+                                    serde_json::Value::Array(arr) => arr,
+                                    other => vec![other],
+                                };
+                                self.execute_ext_or_builtin_command(&cmd_id, arg_vec);
+                            } else {
+                                self.execute_command_from_dispatch(&cmd_id);
+                                self.handle_builtin_command_effects(&cmd_id);
+                            }
+                            self.sync_all();
+                        }
                         return EventResult::Consumed;
                     }
                 }
@@ -7314,13 +7582,13 @@ impl WorkbenchWindow {
                         } else {
                             let arg_val = (!arguments.is_empty())
                                 .then_some(serde_json::Value::Array(arguments));
-                            let _ = self.commands.execute(&command, arg_val);
+                            self.execute_command_from_dispatch_with_args(&command, arg_val);
                             self.handle_builtin_command_effects(&command);
                         }
                     } else {
                         let arg_val =
                             (!arguments.is_empty()).then_some(serde_json::Value::Array(arguments));
-                        let _ = self.commands.execute(&command, arg_val);
+                        self.execute_command_from_dispatch_with_args(&command, arg_val);
                         self.handle_builtin_command_effects(&command);
                     }
                 }
@@ -7339,7 +7607,7 @@ impl WorkbenchWindow {
                     self.trigger_type_hierarchy_at(pos, HierarchyMode::TypeSupertypes);
                 }
                 EditorAction::ExecuteCommand(cmd) => {
-                    let _ = self.commands.execute(&cmd, None);
+                    self.execute_command_from_dispatch(&cmd);
                     self.handle_builtin_command_effects(&cmd);
                 }
             }
@@ -7652,6 +7920,15 @@ impl WorkbenchWindow {
                         );
                     }
                     ScmAction::OpenDiff { .. } => {}
+                    ScmAction::ExecuteExtCommand { command, arguments } => {
+                        self.execute_ext_or_builtin_command(command, arguments.clone());
+                    }
+                    ScmAction::AcceptExtInput {
+                        source_control_id,
+                        value,
+                    } => {
+                        self.handle_ext_scm_accept_input(source_control_id, value);
+                    }
                 }
                 self.view.sync_scm_status_bar();
             }
@@ -7795,10 +8072,87 @@ impl WorkbenchWindow {
                     | PromptUiAction::SelectQuickPickItem { id, .. }
                     | PromptUiAction::SubmitInputBox { id, .. }
                     | PromptUiAction::ValidateInput { id, .. }
+                    | PromptUiAction::QuickInputValueChanged { id, .. }
                     | PromptUiAction::Cancel { id } => id.starts_with("local:"),
+                };
+                let is_quick_input = match &act {
+                    PromptUiAction::SubmitQuickPick { id, .. }
+                    | PromptUiAction::SelectQuickPickItem { id, .. }
+                    | PromptUiAction::SubmitInputBox { id, .. }
+                    | PromptUiAction::ValidateInput { id, .. }
+                    | PromptUiAction::QuickInputValueChanged { id, .. }
+                    | PromptUiAction::Cancel { id } => id.starts_with("qi:"),
                 };
                 if is_local {
                     self.handle_local_prompt_action(act);
+                } else if is_quick_input {
+                    if let Some(bridge) = &self.language_bridge {
+                        match act {
+                            PromptUiAction::QuickInputValueChanged { id, value } => {
+                                let raw_id = id.trim_start_matches("qi:");
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didChangeValue",
+                                    serde_json::json!({ "value": value }),
+                                );
+                            }
+                            PromptUiAction::SelectQuickPickItem { id, item, .. } => {
+                                let raw_id = id.trim_start_matches("qi:");
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didChangeActive",
+                                    serde_json::json!({ "items": [item] }),
+                                );
+                            }
+                            PromptUiAction::SubmitQuickPick { id, value } => {
+                                let raw_id = id.trim_start_matches("qi:");
+                                let items = if value.is_array() {
+                                    value
+                                } else {
+                                    serde_json::json!([value])
+                                };
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didChangeSelection",
+                                    serde_json::json!({ "items": items }),
+                                );
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didAccept",
+                                    serde_json::json!({}),
+                                );
+                            }
+                            PromptUiAction::SubmitInputBox { id, value } => {
+                                let raw_id = id.trim_start_matches("qi:");
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didChangeValue",
+                                    serde_json::json!({ "value": value }),
+                                );
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didAccept",
+                                    serde_json::json!({}),
+                                );
+                            }
+                            PromptUiAction::Cancel { id } => {
+                                let raw_id = id.trim_start_matches("qi:");
+                                bridge.window_manager.emit_quick_input_event(
+                                    &bridge.rpc_bridge,
+                                    raw_id,
+                                    "didHide",
+                                    serde_json::json!({}),
+                                );
+                            }
+                            PromptUiAction::ValidateInput { .. } => {}
+                        }
+                    }
                 } else if let Some(bridge) = &self.language_bridge {
                     match act {
                         PromptUiAction::SubmitQuickPick { id, value } => {
@@ -7855,6 +8209,7 @@ impl WorkbenchWindow {
                                 }
                             }
                         }
+                        PromptUiAction::QuickInputValueChanged { .. } => {}
                         PromptUiAction::Cancel { id } => {
                             let _ = bridge.window_manager.cancel_prompt(&id);
                         }
@@ -7914,16 +8269,17 @@ impl WorkbenchWindow {
                                 });
                             }
                         } else {
-                            let _ = self.commands.execute(&command, arg_val);
+                            self.execute_command_from_dispatch_with_args(&command, arg_val);
                             self.handle_builtin_command_effects(&command);
                         }
                     } else {
-                        let _ = self.commands.execute(&command, arg_val);
+                        self.execute_command_from_dispatch_with_args(&command, arg_val);
                         self.handle_builtin_command_effects(&command);
                     }
                 }
                 ExplorerAction::Moved { from, to } => {
                     self.view.editor_area.rename_tab(&from, &to);
+                    self.notify_did_rename_files(&[(from, to)]);
                     self.sync_focus_context_keys();
                 }
                 ExplorerAction::SelectTimelineCommit { file_path, commit } => {
@@ -7939,12 +8295,16 @@ impl WorkbenchWindow {
                     }
                 }
                 ExplorerAction::ShowViewMenu(pos) => self.view.open_explorer_view_menu(pos),
-                ExplorerAction::OpenFile(_)
-                | ExplorerAction::ToggleDir(_)
-                | ExplorerAction::CreateFile(_)
-                | ExplorerAction::CreateFolder(_)
-                | ExplorerAction::Renamed { .. }
-                | ExplorerAction::Deleted(_) => {}
+                ExplorerAction::CreateFile(path) | ExplorerAction::CreateFolder(path) => {
+                    self.notify_did_create_files(&[path]);
+                }
+                ExplorerAction::Renamed { old_path, new_path } => {
+                    self.notify_did_rename_files(&[(old_path, new_path)]);
+                }
+                ExplorerAction::Deleted(path) => {
+                    self.notify_did_delete_files(&[path]);
+                }
+                ExplorerAction::OpenFile(_) | ExplorerAction::ToggleDir(_) => {}
             },
             WorkbenchAction::MergeEditor(act) => {
                 if let MergeEditorAction::CompleteMerge { .. } = act {
@@ -8077,6 +8437,7 @@ impl WorkbenchWindow {
             }
             ExtensionsViewAction::Disable { id } | ExtensionsViewAction::Uninstall { id } => {
                 self.extension_disposables.remove(&id.to_ascii_lowercase());
+                self.queue_extension_deactivation(id.clone());
                 self.sync_open_extension_detail_state(id);
             }
             ExtensionsViewAction::OpenDetail(id) | ExtensionsViewAction::SelectExtension(id) => {
@@ -8144,103 +8505,20 @@ impl WorkbenchWindow {
                 .eq_ignore_ascii_case(id)
         }) {
             self.extension_disposables.remove(&id.to_ascii_lowercase());
+            // Pass `None` for theme_service so hot-installing a theme extension NEVER
+            // overwrites the user's currently active color theme! Themes, grammars, keybindings,
+            // configuration, and all other contributions are registered via
+            // `apply_loaded_extension_contributions` below.
             if let Ok((_, store)) = installer.register_contributions(
                 &ext,
                 &self.commands,
-                Some(&mut self.theme),
+                None,
                 |_lang, _path| Ok(()),
             ) {
                 self.extension_disposables
                     .insert(id.to_ascii_lowercase(), store);
             }
-            if let Some(contribs) = ext.manifest.contributes {
-                for ce in contribs.custom_editors {
-                    self.register_custom_editor_contribution(ce);
-                }
-                if let Some(containers_map) = contribs.views_containers {
-                    for list in containers_map.into_values() {
-                        for c in list {
-                            self.view.register_view_container(c);
-                        }
-                    }
-                }
-                if let Some(welcome) = contribs.views_welcome {
-                    for w in welcome {
-                        self.registered_view_welcome.push(w.clone());
-                        let mut guard = self.view.explorer.contributed_trees.write();
-                        if let Some(view) = guard.views.get_mut(&w.view) {
-                            view.welcome_views.push(w);
-                        }
-                    }
-                }
-                if let Some(views) = contribs.views {
-                    for (container_id, view_list) in views {
-                        self.register_view_contributions(&container_id, view_list);
-                    }
-                }
-                if let Some(submenus) = contribs.submenus {
-                    self.view.context_menu_registry.register_submenus(&submenus);
-                }
-                if let Some(menus) = contribs.menus {
-                    let mut titles = HashMap::new();
-                    if let Some(cmds) = contribs.commands {
-                        for cmd in cmds {
-                            titles.insert(cmd.command, cmd.title);
-                        }
-                    }
-                    self.view
-                        .context_menu_registry
-                        .register_contributions(&menus, &titles);
-                }
-                if let Some(json_vals) = contribs.json_validation {
-                    for jv in json_vals {
-                        let _ = self.json_validation.register(id, &ext.root_dir, &jv);
-                    }
-                }
-                if let Some(matchers) = contribs.problem_matchers {
-                    for pm in matchers {
-                        let _ = self.problem_matchers.register(pm);
-                    }
-                }
-                if let Some(themes) = contribs.themes {
-                    for th in themes {
-                        let path = ext.root_dir.join(th.path.trim_start_matches("./"));
-                        if path.is_file() {
-                            if let Ok(loaded) = self.theme.load_theme_from_disk(&path) {
-                                if !th.label.trim().is_empty() {
-                                    self.theme.register_alias(&th.label, &loaded.name);
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Some(snippets) = contribs.snippets {
-                    for sn in snippets {
-                        let path = ext.root_dir.join(sn.path.trim_start_matches("./"));
-                        if let Ok(raw) = std::fs::read_to_string(&path) {
-                            let _ = self
-                                .view
-                                .editor_area
-                                .snippet_registry
-                                .load_vscode_json(&sn.language, &raw);
-                        }
-                    }
-                }
-                if let Some(langs) = contribs.languages {
-                    for lang in langs {
-                        if let Some(cfg_rel) = lang.configuration {
-                            let path = ext.root_dir.join(cfg_rel.trim_start_matches("./"));
-                            if let Ok(raw) = std::fs::read_to_string(&path) {
-                                let _ = self
-                                    .view
-                                    .editor_area
-                                    .language_configs
-                                    .load_from_json_str(&lang.id, &raw);
-                            }
-                        }
-                    }
-                }
-            }
+            self.apply_loaded_extension_contributions(&ext);
         }
     }
 
@@ -8462,10 +8740,14 @@ impl WorkbenchWindow {
                     l.active_sidebar_view = "workbench.view.testing".to_string();
                     l.sidebar_visible = true;
                 });
+                self.queue_activation_event("onView:workbench.view.testing");
                 self.view.focused_region = FocusedRegion::Sidebar;
                 if self.view.activity_bar.model.items.len() > 5 {
                     self.view.activity_bar.set_active_index(5);
                 }
+            }
+            "workbench.action.accounts" => {
+                self.show_accounts_quick_pick();
             }
             "workbench.action.files.openFile" | "workbench.action.openFile" => {
                 self.open_file_dialog();
@@ -9289,7 +9571,12 @@ impl WorkbenchWindow {
     }
 
     pub fn open_file(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
+        if let Some(nb) = self.find_matching_notebook_contribution(uri).cloned() {
+            self.queue_activation_event(format!("onNotebook:{}", nb.notebook_type));
+            self.queue_activation_event(format!("onNotebookSerializer:{}", nb.notebook_type));
+        }
         if let Some(contrib) = self.find_matching_custom_editor(uri) {
+            self.queue_activation_event(format!("onCustomEditor:{}", contrib.view_type));
             if let Some(bridge) = self.language_bridge.clone() {
                 let existing_session = bridge
                     .custom_editor_manager
@@ -9371,6 +9658,21 @@ impl WorkbenchWindow {
             self.sync_closed_webview_panels();
         }
         self.view.focused_region = crate::workbench_view::FocusedRegion::Editor;
+        if let Some(lang_id) =
+            self.detect_contributed_language_for_file(uri, content.lines().next())
+        {
+            let theme = self.theme.current().clone();
+            let registry = Arc::clone(&self.view.editor_area.grammar_registry);
+            self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+                ed.set_language(&lang_id, theme.clone(), &registry);
+                if let Some(doc) = &ed.document {
+                    doc.write().language_id = lang_id.clone();
+                }
+            });
+        }
+        self.apply_decorations_to_open_editors();
+        self.apply_comments_to_open_editors();
+        self.validate_json_document_if_applicable(uri);
         self.sync_focus_context_keys();
         self.sync_configuration();
         self.wire_clipboard_on_open_editors();
@@ -9425,6 +9727,21 @@ impl WorkbenchWindow {
     pub async fn save_active_file_async(&mut self) -> bool {
         if self.active_needs_save_as() {
             return self.save_active_file_as();
+        }
+        let active_uri = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone());
+        if let Some(ref uri) = active_uri {
+            self.apply_will_save_edits_async(uri, 1).await;
+            if let Some(bridge) = self.language_bridge.clone() {
+                if bridge.vfs_manager.has_file_system_scheme(uri) {
+                    return self.save_vfs_uri(uri).await.unwrap_or(false);
+                }
+            }
         }
         let active_path = self
             .view
@@ -9555,7 +9872,7 @@ impl WorkbenchWindow {
         }
         if let Some(cmd) = &action.command {
             let args = cmd.arguments.clone().map(serde_json::Value::Array);
-            let _ = self.commands.execute(&cmd.command, args);
+            self.execute_command_from_dispatch_with_args(&cmd.command, args);
             self.handle_builtin_command_effects(&cmd.command);
             executed = true;
         }
@@ -9724,17 +10041,18 @@ impl WorkbenchWindow {
                     self.view.output_panel.append(&channel_id, &text);
                 }
                 TaskOutputEvent::TaskEnded {
+                    exec_id,
                     channel_id,
                     label,
                     status,
                     exit_code,
-                    ..
                 } => {
                     let msg = match exit_code {
                         Some(code) => format!("\n * Task '{label}' finished ({status:?}, exit code {code})\n"),
                         None => format!("\n * Task '{label}' finished ({status:?})\n"),
                     };
                     self.view.output_panel.append(&channel_id, &msg);
+                    self.notify_ext_task_ended_if_mapped(&exec_id, exit_code);
                 }
             }
         }
@@ -10779,7 +11097,9 @@ impl WorkbenchWindow {
                     _ => {}
                 }
             }
-            PromptUiAction::SelectQuickPickItem { .. } | PromptUiAction::ValidateInput { .. } => {}
+            PromptUiAction::SelectQuickPickItem { .. }
+            | PromptUiAction::ValidateInput { .. }
+            | PromptUiAction::QuickInputValueChanged { .. } => {}
         }
     }
 
@@ -12197,6 +12517,7 @@ mod tests {
             display_name: "Cat Scratch".to_string(),
             selector: vec![CustomEditorSelector {
                 filename_pattern: "*.cscratch".to_string(),
+                ..Default::default()
             }],
             priority: Some("default".to_string()),
         });
@@ -12289,6 +12610,7 @@ mod tests {
             display_name: "Cat Scratch".to_string(),
             selector: vec![CustomEditorSelector {
                 filename_pattern: "*.cscratch".to_string(),
+                ..Default::default()
             }],
             priority: Some("default".to_string()),
         });

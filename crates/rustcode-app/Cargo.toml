@@ -21,7 +21,7 @@ path = "src/bin/rustcode-update-tool.rs"
 
 [features]
 default = []
-desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle", "dep:muda"]
+desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "rustcode-ext-host/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle", "dep:muda"]
 
 [dependencies]
 rustcode-base = { path = "../rustcode-base" }

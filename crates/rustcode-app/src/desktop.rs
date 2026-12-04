@@ -1595,6 +1595,7 @@ impl DesktopApp {
         wb_window.set_pty_enabled(true);
         crate::crash_recovery::register_crash_backup_service(&wb_window.backup_service);
         self.context.set_active_window(&wb_window);
+        self.runtime_loop.set_active_window(&wb_window);
         wb_window.set_wake_callback(self.make_wake_callback());
         wb_window.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
         wb_window.enable_desktop_title_bar_management();
@@ -1790,12 +1791,13 @@ impl DesktopApp {
         Ok(winit_id)
     }
 
-    /// A window beside the first one, wired up with isolated trust, backups, settings/keybindings/argv
-    /// persistence paths, and real local PTY support.
+    /// A window beside the first one, wired up with an isolated `LanguageFeatureBridge` /
+    /// extension host, isolated trust, backups, settings/keybindings/argv persistence paths,
+    /// and real local PTY support with extension `environmentVariableCollection` mutations.
     fn new_secondary_window(&mut self) -> WorkbenchWindow {
         let mut window = self
             .context
-            .create_window()
+            .create_isolated_window()
             .with_storage_backend(Arc::clone(&self.storage_backend))
             .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
             .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend))
@@ -1806,11 +1808,20 @@ impl DesktopApp {
                 .with_argv_path(app_paths.argv_file())
                 .with_user_settings_path(app_paths.settings_file.clone())
                 .with_user_keybindings_path(app_paths.keybindings_file.clone());
+            if let Some(bridge) = &window.language_bridge {
+                crate::runtime::configure_window_ext_host_bridge(
+                    bridge,
+                    app_paths,
+                    None,
+                    &self.storage_backend,
+                    &self.clipboard_backend,
+                    true,
+                );
+            }
         }
         window
             .view
             .terminal_panel
-            .manager
             .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
         self.runtime_loop.register_contributed_command_stubs(&mut window);
         // Before any folder opens: without it every folder counts as trusted.
@@ -1937,6 +1948,7 @@ impl DesktopApp {
             if let Some(winit_id) = self.logical_to_winit.get(&active_logical) {
                 if let Some(active_win) = self.windows.get(winit_id) {
                     self.context.set_active_window(&active_win.window);
+                    self.runtime_loop.set_active_window(&active_win.window);
                 }
             }
         }
@@ -2055,6 +2067,7 @@ impl DesktopApp {
                             self.window_manager.update_workspace_roots(window_id, roots);
                             self.window_manager.set_focused(window_id);
                             self.context.set_active_window(&win.window);
+                            self.runtime_loop.set_active_window(&win.window);
                             win.os_window.focus_window();
                             sync_native_window_state(win);
                             sync_accessibility_tree(win);
@@ -2175,6 +2188,7 @@ impl DesktopApp {
         self.windows.values().any(|win| {
             win.window.pending_debug_start
                 || win.window.pending_ext_host_restart_request
+                || win.window.has_pending_ext_lifecycle_work()
                 || !win.window.pending_update_requests.is_empty()
                 || !win.window.pending_migration_requests.is_empty()
                 || !win.window.command_sink.pending_commands.lock().is_empty()
@@ -2586,6 +2600,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 win.focused = true;
                 focus_gained = true;
                 win.window.view.title_bar.inactive = false;
+                win.window.notify_window_focus_changed(true);
                 reset_caret_blink(win);
                 win.window
                     .sync_webview_presentation(win.bounds, can_present_window(win), false);
@@ -2606,6 +2621,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 let _ = flush_coalesced_input(win);
                 win.focused = false;
                 win.window.view.title_bar.inactive = true;
+                win.window.notify_window_focus_changed(false);
                 if !win.caret_blink_on {
                     win.caret_blink_on = true;
                     win.window.view.set_caret_blink_visible(true);
@@ -2785,6 +2801,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             self.window_manager.set_focused(logical_id);
             if let Some(win) = self.windows.get(&window_id) {
                 self.context.set_active_window(&win.window);
+                self.runtime_loop.set_active_window(&win.window);
             }
         }
         self.drain_window_spawn_or_close(event_loop);
@@ -3636,6 +3653,7 @@ mod tests {
             scissor_changes: 4,
             atlas_resets: 0,
             skipped_clipped: 0,
+            ..Default::default()
         };
         let good_live = SwapchainFrameReport {
             healthy: true,

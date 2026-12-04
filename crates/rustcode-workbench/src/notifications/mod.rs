@@ -2,7 +2,8 @@
 
 use parking_lot::RwLock;
 use rustcode_ext_host::window::{
-    ExtNotificationState, ExtPromptKind, ExtPromptState, NotificationSeverity,
+    ExtNotificationState, ExtProgressState, ExtPromptKind, ExtPromptState, ExtQuickInputState,
+    NotificationSeverity,
 };
 use rustcode_platform::accessibility::{AccessibleLive, AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
@@ -153,9 +154,9 @@ impl NotificationsOverlay {
                 deduped.push(notif.clone());
             }
         }
-        // Preserve built-in workbench notifications until explicitly dismissed
+        // Preserve built-in and active progress notifications until explicitly dismissed/ended
         for existing in self.notifications.read().iter() {
-            if existing.id.starts_with("builtin:")
+            if (existing.id.starts_with("builtin:") || existing.id.starts_with("progress:"))
                 && !existing.dismissed
                 && seen.insert(existing.id.clone())
             {
@@ -163,6 +164,55 @@ impl NotificationsOverlay {
             }
         }
         *self.notifications.write() = deduped;
+    }
+
+    /// Synchronize active Notification-location progress entries from `ExtHostWindowManager`.
+    pub fn sync_progress(&self, active_progress: &[ExtProgressState]) {
+        let mut guard = self.notifications.write();
+        guard.retain(|n| !n.id.starts_with("progress:"));
+        for prog in active_progress {
+            if prog.completed || prog.cancelled {
+                continue;
+            }
+            // Location 10 = Window/StatusBar (handled by status bar); 15 = Notification.
+            let is_window_loc = prog.location.as_u64() == Some(10)
+                || prog
+                    .location
+                    .as_str()
+                    .is_some_and(|s| s == "10" || s.eq_ignore_ascii_case("window"));
+            if is_window_loc {
+                continue;
+            }
+            let title = prog.title.as_deref().unwrap_or("Working...");
+            let detail = match (prog.message.as_deref(), prog.percentage) {
+                (Some(msg), Some(pct)) if !msg.is_empty() => {
+                    Some(format!("{msg} ({:.0}%)", pct.clamp(0.0, 100.0)))
+                }
+                (Some(msg), None) if !msg.is_empty() => Some(msg.to_string()),
+                (None, Some(pct)) => Some(format!("{:.0}%", pct.clamp(0.0, 100.0))),
+                _ => None,
+            };
+            let items = if prog.cancellable {
+                vec![rustcode_ext_host::window::NotificationActionItem {
+                    title: "Cancel".to_string(),
+                    is_close_affordance: false,
+                    raw: serde_json::json!("Cancel"),
+                }]
+            } else {
+                Vec::new()
+            };
+            guard.push(ExtNotificationState {
+                id: format!("progress:{}", prog.id),
+                severity: NotificationSeverity::Info,
+                message: title.to_string(),
+                detail,
+                modal: false,
+                items,
+                selected_action: None,
+                dismissed: false,
+                resolved: false,
+            });
+        }
     }
 
     pub fn push_builtin_info(&self, id: &str, message: &str, actions: &[&str]) {
@@ -1016,6 +1066,10 @@ pub enum PromptUiAction {
         client_id: Option<String>,
         value: String,
     },
+    QuickInputValueChanged {
+        id: String,
+        value: String,
+    },
     Cancel {
         id: String,
     },
@@ -1311,7 +1365,10 @@ impl PromptOverlay {
         }
         match next {
             None => {
-                if guard.as_ref().is_some_and(|p| p.id.starts_with("local:")) {
+                if guard
+                    .as_ref()
+                    .is_some_and(|p| p.id.starts_with("local:") || p.id.starts_with("qi:"))
+                {
                     return;
                 }
                 *guard = None;
@@ -1320,6 +1377,163 @@ impl PromptOverlay {
                 let same_id = guard.as_ref().is_some_and(|cur| cur.id == ext.id);
                 if !same_id {
                     *guard = Some(ActivePromptUi::from_ext(ext));
+                }
+            }
+        }
+    }
+
+    /// Synchronize stateful `createQuickPick` / `createInputBox` instances from `ExtHostWindowManager`.
+    pub fn sync_quick_inputs(&self, inputs: &[ExtQuickInputState]) {
+        let visible = inputs.iter().rfind(|qi| qi.visible && !qi.disposed);
+        let mut guard = self.active.write();
+        if guard.as_ref().is_some_and(|cur| {
+            cur.id.starts_with("builtin:")
+                || cur.id.starts_with("local:")
+                || (!cur.id.starts_with("qi:") && !cur.id.is_empty())
+        }) {
+            return;
+        }
+        match visible {
+            None => {
+                if guard.as_ref().is_some_and(|cur| cur.id.starts_with("qi:")) {
+                    *guard = None;
+                }
+            }
+            Some(qi) => {
+                let ui_id = format!("qi:{}", qi.id);
+                let st = &qi.state;
+                let title_raw = st.get("title").and_then(|v| v.as_str());
+                let step = st.get("step").and_then(|v| v.as_u64());
+                let total_steps = st.get("totalSteps").and_then(|v| v.as_u64());
+                let title_with_step = match (title_raw, step, total_steps) {
+                    (Some(t), Some(s), Some(tot)) => Some(format!("{t} ({s}/{tot})")),
+                    (None, Some(s), Some(tot)) => Some(format!("Step {s}/{tot}")),
+                    (t, _, _) => t.map(ToString::to_string),
+                };
+                let value = st
+                    .get("value")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let placeholder = st
+                    .get("placeholder")
+                    .or_else(|| st.get("placeHolder"))
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let prompt_text = st
+                    .get("prompt")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string);
+                let password = st
+                    .get("password")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let can_pick_many = st
+                    .get("canSelectMany")
+                    .or_else(|| st.get("canPickMany"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let validation_message = st.get("validationMessage").and_then(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("message").and_then(|m| m.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(ToString::to_string)
+                });
+                let qi_items: Vec<Value> = st
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let is_quick_pick = qi.kind.eq_ignore_ascii_case("quickPick");
+
+                let same_id = guard.as_ref().is_some_and(|cur| cur.id == ui_id);
+                if same_id {
+                    if let Some(cur) = guard.as_mut() {
+                        match (&mut cur.kind, is_quick_pick) {
+                            (
+                                ActivePromptKind::QuickPick {
+                                    items,
+                                    filtered_indices,
+                                    selected_index,
+                                    can_pick_many: cur_many,
+                                    filter_query,
+                                    place_holder,
+                                    title,
+                                    ..
+                                },
+                                true,
+                            ) => {
+                                *items = qi_items;
+                                *cur_many = can_pick_many;
+                                *place_holder = placeholder;
+                                *title = title_with_step;
+                                if !value.is_empty() && filter_query.is_empty() {
+                                    *filter_query = value;
+                                }
+                                refilter_quick_pick(
+                                    items,
+                                    filter_query,
+                                    filtered_indices,
+                                    selected_index,
+                                );
+                            }
+                            (
+                                ActivePromptKind::InputBox {
+                                    prompt,
+                                    place_holder,
+                                    password: cur_pw,
+                                    title,
+                                    validation_message: cur_val,
+                                    ..
+                                },
+                                false,
+                            ) => {
+                                *prompt = prompt_text;
+                                *place_holder = placeholder;
+                                *cur_pw = password;
+                                *title = title_with_step;
+                                *cur_val = validation_message;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    let kind = if is_quick_pick {
+                        let mut filtered_indices = Vec::new();
+                        let mut selected_index = 0;
+                        refilter_quick_pick(
+                            &qi_items,
+                            &value,
+                            &mut filtered_indices,
+                            &mut selected_index,
+                        );
+                        ActivePromptKind::QuickPick {
+                            items: qi_items,
+                            filtered_indices,
+                            selected_index,
+                            picked_indices: HashSet::new(),
+                            can_pick_many,
+                            filter_query: value,
+                            place_holder: placeholder,
+                            title: title_with_step,
+                            has_on_did_select_item: true,
+                        }
+                    } else {
+                        ActivePromptKind::InputBox {
+                            prompt: prompt_text,
+                            place_holder: placeholder,
+                            input_text: value,
+                            password,
+                            title: title_with_step,
+                            has_validate_input: false,
+                            validation_message,
+                        }
+                    };
+                    *guard = Some(ActivePromptUi {
+                        id: ui_id,
+                        client_id: None,
+                        kind,
+                    });
                 }
             }
         }
@@ -2077,6 +2291,12 @@ impl View for PromptOverlay {
                                     filtered_indices,
                                     selected_index,
                                 );
+                                if prompt.id.starts_with("qi:") {
+                                    self.last_action = Some(PromptUiAction::QuickInputValueChanged {
+                                        id: prompt.id.clone(),
+                                        value: filter_query.clone(),
+                                    });
+                                }
                             }
                             EventResult::Consumed
                         }
@@ -2088,6 +2308,12 @@ impl View for PromptOverlay {
                                 filtered_indices,
                                 selected_index,
                             );
+                            if prompt.id.starts_with("qi:") {
+                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
+                                    id: prompt.id.clone(),
+                                    value: filter_query.clone(),
+                                });
+                            }
                             EventResult::Consumed
                         }
                         KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
@@ -2108,6 +2334,12 @@ impl View for PromptOverlay {
                                 filtered_indices,
                                 selected_index,
                             );
+                            if prompt.id.starts_with("qi:") {
+                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
+                                    id: prompt.id.clone(),
+                                    value: filter_query.clone(),
+                                });
+                            }
                             EventResult::Consumed
                         }
                         _ => EventResult::Consumed,
@@ -2130,7 +2362,12 @@ impl View for PromptOverlay {
                         }
                         KeyCode::Backspace => {
                             input_text.pop();
-                            if *has_validate_input {
+                            if prompt.id.starts_with("qi:") {
+                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
+                                    id: prompt.id.clone(),
+                                    value: input_text.clone(),
+                                });
+                            } else if *has_validate_input {
                                 self.last_action = Some(PromptUiAction::ValidateInput {
                                     id: prompt.id.clone(),
                                     client_id: prompt.client_id.clone(),
@@ -2141,7 +2378,12 @@ impl View for PromptOverlay {
                         }
                         KeyCode::Space if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
                             input_text.push(' ');
-                            if *has_validate_input {
+                            if prompt.id.starts_with("qi:") {
+                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
+                                    id: prompt.id.clone(),
+                                    value: input_text.clone(),
+                                });
+                            } else if *has_validate_input {
                                 self.last_action = Some(PromptUiAction::ValidateInput {
                                     id: prompt.id.clone(),
                                     client_id: prompt.client_id.clone(),
@@ -2162,7 +2404,12 @@ impl View for PromptOverlay {
                                     input_text.push(ch);
                                 }
                             }
-                            if *has_validate_input {
+                            if prompt.id.starts_with("qi:") {
+                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
+                                    id: prompt.id.clone(),
+                                    value: input_text.clone(),
+                                });
+                            } else if *has_validate_input {
                                 self.last_action = Some(PromptUiAction::ValidateInput {
                                     id: prompt.id.clone(),
                                     client_id: prompt.client_id.clone(),

@@ -3,4 +3,5 @@
 #[cfg(feature = "desktop")]
 mod goldens;
 mod integration_tests;
+mod phase2_live_wiring;
 mod remote_window;

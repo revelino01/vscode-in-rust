@@ -10,7 +10,9 @@ use rustcode_editor::{AutoSaveConfig, AutoSaveMode, AutoSaveService, Position};
 use rustcode_ext_host::manifest::ExtensionLoader;
 use rustcode_ext_host::marketplace::WorkspaceExtensionsRecommendations;
 use rustcode_ext_host::rpc::{NodeExtHostConfig, NodeExtHostProcess, RpcWireFormat};
-use rustcode_ext_host::runtime_health::{ExtHostWatchdog, WatchdogHealth};
+use rustcode_ext_host::runtime_health::{
+    ExtHostSupervisor, ExtHostWatchdog, WatchdogHealth, WatchdogRecoveryOutcome,
+};
 use rustcode_ext_host::window::NotificationSeverity;
 use rustcode_platform::backups::BackupService;
 use rustcode_platform::fs::{
@@ -39,8 +41,9 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
-use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Weak};
+use std::task::{Context, RawWaker, RawWakerVTable, Waker};
 use std::time::{Duration, Instant};
 
 const DEFAULT_EMPTY_WORKSPACE_KEY: &str = "__default_empty_workspace__";
@@ -884,6 +887,73 @@ pub fn open_goto_target(window: &mut WorkbenchWindow, target: &GotoTarget) {
     }
 }
 
+/// Configure isolated storage roots, persistent Memento storage (`with_sqlite_path` under
+/// `desktop`), clipboard, OS secrets, and production interactive `await_responses` handling on a
+/// window's `LanguageFeatureBridge`.
+pub fn configure_window_ext_host_bridge(
+    bridge: &rustcode_ext_host::LanguageFeatureBridge,
+    app_paths: &AppPaths,
+    workspace_root: Option<&Path>,
+    storage_backend: &Arc<dyn StorageBackend>,
+    clipboard_backend: &Arc<dyn ClipboardBackend>,
+    use_os_backends: bool,
+) {
+    bridge
+        .storage_manager
+        .set_user_data_dir(&app_paths.user_data_dir);
+    bridge
+        .storage_manager
+        .set_workspace_key(workspace_root.map(|r| workspace_storage_key(Some(r))));
+    #[cfg(feature = "desktop")]
+    {
+        if (*bridge.storage_manager)
+            .clone()
+            .with_sqlite_path(&app_paths.state_db_file)
+            .is_err()
+        {
+            bridge
+                .storage_manager
+                .set_storage_backend(Arc::clone(storage_backend));
+        }
+    }
+    #[cfg(not(feature = "desktop"))]
+    {
+        bridge
+            .storage_manager
+            .set_storage_backend(Arc::clone(storage_backend));
+    }
+    bridge
+        .env_manager
+        .set_storage_roots(&bridge.storage_roots());
+    bridge
+        .env_manager
+        .set_platform_clipboard(Arc::clone(clipboard_backend));
+    if use_os_backends {
+        bridge.secret_manager.set_backend(Arc::new(
+            rustcode_platform::OsKeyringSecretStorageBackend::new(
+                "rustcode",
+                app_paths.secrets_dir(),
+            ),
+        ));
+        bridge.window_manager.set_await_responses(true);
+        bridge
+            .window_manager
+            .set_response_timeout(Some(Duration::from_secs(300)));
+    }
+}
+
+/// Resolve the active `bundle.l10n[.<locale>].json` path from loaded extension contributions
+/// so the Node.js extension host receives `RUSTCODE_L10N_BUNDLE`.
+pub fn resolve_l10n_bundle_path(loader: &ExtensionLoader, locale: &str) -> Option<PathBuf> {
+    let registry = loader.contribution_registry();
+    for ext in loader.loaded_extensions() {
+        if let Some(path) = registry.l10n_bundle_path(&ext.id(), locale) {
+            return Some(path);
+        }
+    }
+    None
+}
+
 /// Bootstrap a full `RustCodeContext`, `WorkbenchWindow`, and `RuntimeLoop` from `CliOptions`.
 pub fn bootstrap_app(
     opts: &CliOptions,
@@ -907,18 +977,15 @@ pub fn bootstrap_app(
     let effective_locale = resolve_locale(opts.locale.as_deref(), Some(&app_paths.argv_file()));
     let mut context = RustCodeContext::new();
     context.localizer.set_locale(&effective_locale);
-    context
-        .language_bridge
-        .env_manager
-        .set_platform_clipboard(Arc::clone(&clipboard_backend));
-    if use_os_backends {
-        context.language_bridge.secret_manager.set_backend(Arc::new(
-            rustcode_platform::OsKeyringSecretStorageBackend::new(
-                "rustcode",
-                app_paths.secrets_dir(),
-            ),
-        ));
-    }
+    let initial_ws_root = workspace_dirs.first().map(PathBuf::as_path);
+    configure_window_ext_host_bridge(
+        &context.language_bridge,
+        &app_paths,
+        initial_ws_root,
+        &storage_backend,
+        &clipboard_backend,
+        use_os_backends,
+    );
 
     load_disk_resources_for_locale(
         &mut context,
@@ -932,9 +999,15 @@ pub fn bootstrap_app(
     context
         .language_bridge
         .set_extension_loader(Arc::clone(&shared_ext_loader));
+    context.set_shared_extension_loader(Arc::clone(&shared_ext_loader));
+    context.configure_window_bridge_env(
+        app_paths.clone(),
+        Arc::clone(&storage_backend),
+        Arc::clone(&clipboard_backend),
+        use_os_backends,
+    );
 
     let trust_service = WorkspaceTrustService::from_app_paths(&app_paths);
-    let initial_ws_root = workspace_dirs.first().map(PathBuf::as_path);
     let backup_service = Arc::new(BackupService::from_app_paths(&app_paths, initial_ws_root));
     crate::crash_recovery::install_panic_hook(
         app_paths.crashes_dir(),
@@ -992,7 +1065,6 @@ pub fn bootstrap_app(
         window
             .view
             .terminal_panel
-            .manager
             .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
     }
 
@@ -1005,6 +1077,22 @@ pub fn bootstrap_app(
         true,
         interactive_desktop,
     );
+    if let Some(bridge) = &window.language_bridge {
+        let ws_root = window
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.as_path());
+        if let Some(root) = ws_root {
+            bridge
+                .storage_manager
+                .set_workspace_key(Some(workspace_storage_key(Some(root))));
+            bridge
+                .env_manager
+                .set_storage_roots(&bridge.storage_roots());
+        }
+    }
     window.sync_workspace_backup_root();
     let prior_crashes =
         crate::crash_recovery::detect_unacknowledged_crashes(&app_paths.crashes_dir());
@@ -1074,6 +1162,14 @@ pub fn bootstrap_app(
 }
 
 type PendingHeartbeatSlot = Arc<Mutex<Option<(Instant, Result<u64, String>)>>>;
+type PendingCommandActivations = Arc<Mutex<Vec<(String, Option<Value>)>>>;
+type CommandActivationRoute = (
+    Weak<rustcode_workbench::window::WindowCommandSink>,
+    PendingCommandActivations,
+);
+type CommandActivationRoutes = Arc<Mutex<Vec<CommandActivationRoute>>>;
+type ActiveCommandWindowSink =
+    Arc<Mutex<Option<Weak<rustcode_workbench::window::WindowCommandSink>>>>;
 type WakeCallbackSlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// How often the remote is asked which ports are listening.
@@ -1095,8 +1191,116 @@ fn window_runtime_key(window: &WorkbenchWindow) -> usize {
     Arc::as_ptr(&window.command_sink) as usize
 }
 
-/// Isolated per-window file watcher, auto-save, trust, and config revision state so multiple
-/// desktop windows never steal each other's FS events, thrash trust, or cross-save buffers.
+/// Isolated per-window extension host supervisor, watchdog, and activation lifecycle state so
+/// every desktop window owns its own dedicated `NodeExtHostProcess` / `ExtHostSupervisor`.
+struct WindowExtHostState {
+    supervisor: Option<Arc<tokio::sync::Mutex<ExtHostSupervisor>>>,
+    manual_process: Option<NodeExtHostProcess>,
+    bridge: Option<Arc<rustcode_ext_host::LanguageFeatureBridge>>,
+    running_flag: Arc<AtomicBool>,
+    pid_cache: Arc<AtomicU32>,
+    shutting_down: bool,
+    spawn_failed_permanently: bool,
+    restart_count: usize,
+    next_restart_at: Option<Instant>,
+    last_healthy_at: Option<Instant>,
+    activated_extension_ids: HashSet<String>,
+    activating_extension_ids: Arc<Mutex<HashSet<String>>>,
+    dispatched_activation_events: HashSet<String>,
+    /// Per-window queued `(command_id, optional_args)` waiting for `onCommand:<cmd>` activation + re-execution.
+    pending_command_activations: PendingCommandActivations,
+    watchdog: ExtHostWatchdog,
+    pending_heartbeat_result: PendingHeartbeatSlot,
+    pending_recovery_outcome: Arc<Mutex<Option<WatchdogRecoveryOutcome>>>,
+    recovery_in_flight: Arc<AtomicBool>,
+    recovery_history: Vec<WatchdogRecoveryOutcome>,
+    last_supervisor_poll: Option<Instant>,
+    watchdog_warning_shown: bool,
+    last_workspace_roots: Vec<PathBuf>,
+    workspace_contains_checked: bool,
+}
+
+impl WindowExtHostState {
+    fn new(config: &RuntimeLoopConfig) -> Self {
+        let base_wd = ExtHostWatchdog::default();
+        let watchdog = ExtHostWatchdog::new(
+            base_wd.heartbeat_interval(),
+            base_wd.unresponsive_threshold(),
+            config.max_ext_host_restarts as u32,
+        )
+        .with_backoff(
+            config.ext_host_restart_backoff,
+            config
+                .ext_host_restart_backoff
+                .saturating_mul(16)
+                .max(Duration::from_secs(30)),
+        );
+        Self {
+            supervisor: None,
+            manual_process: None,
+            bridge: None,
+            running_flag: Arc::new(AtomicBool::new(false)),
+            pid_cache: Arc::new(AtomicU32::new(0)),
+            shutting_down: false,
+            spawn_failed_permanently: false,
+            restart_count: 0,
+            next_restart_at: None,
+            last_healthy_at: None,
+            activated_extension_ids: HashSet::new(),
+            activating_extension_ids: Arc::new(Mutex::new(HashSet::new())),
+            dispatched_activation_events: HashSet::new(),
+            pending_command_activations: Arc::new(Mutex::new(Vec::new())),
+            watchdog,
+            pending_heartbeat_result: Arc::new(Mutex::new(None)),
+            pending_recovery_outcome: Arc::new(Mutex::new(None)),
+            recovery_in_flight: Arc::new(AtomicBool::new(false)),
+            recovery_history: Vec::new(),
+            last_supervisor_poll: None,
+            watchdog_warning_shown: false,
+            last_workspace_roots: Vec::new(),
+            workspace_contains_checked: false,
+        }
+    }
+
+    fn has_host(&self) -> bool {
+        self.supervisor.is_some() || self.manual_process.is_some()
+    }
+
+    fn is_running(&self) -> bool {
+        if let Some(proc) = &self.manual_process {
+            return proc.is_running();
+        }
+        if let Some(sup) = &self.supervisor {
+            if let Ok(guard) = sup.try_lock() {
+                let alive = guard.process().is_some_and(NodeExtHostProcess::is_running);
+                self.running_flag.store(alive, Ordering::Release);
+                return alive;
+            }
+            return self.running_flag.load(Ordering::Acquire);
+        }
+        false
+    }
+
+    fn pid(&self) -> Option<u32> {
+        if let Some(proc) = &self.manual_process {
+            return proc.pid();
+        }
+        if let Some(sup) = &self.supervisor {
+            if let Ok(guard) = sup.try_lock() {
+                let p = guard.process().and_then(NodeExtHostProcess::pid);
+                self.pid_cache.store(p.unwrap_or(0), Ordering::Release);
+                return p;
+            }
+            let cached = self.pid_cache.load(Ordering::Acquire);
+            return if cached > 0 { Some(cached) } else { None };
+        }
+        None
+    }
+}
+
+/// Isolated per-window file watcher, auto-save, trust, extension host, and config revision state
+/// so multiple desktop windows never steal each other's FS events, thrash trust, cross-save
+/// buffers, or share a single extension host process.
 struct PerWindowRuntimeState {
     watcher: Option<FileSystemWatcher>,
     watched_roots: HashSet<PathBuf>,
@@ -1113,10 +1317,11 @@ struct PerWindowRuntimeState {
     deferred_trust_events: Vec<String>,
     last_known_trusted: Option<bool>,
     attempted_pty_upgrade_ids: HashSet<String>,
+    ext_host: WindowExtHostState,
 }
 
 impl PerWindowRuntimeState {
-    fn new(wake_callback: &WakeCallbackSlot) -> Self {
+    fn new(wake_callback: &WakeCallbackSlot, config: &RuntimeLoopConfig) -> Self {
         let fs_events: Arc<Mutex<Vec<FileChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let (watcher, fs_sub) = match FileSystemWatcher::new() {
             Ok(w) => {
@@ -1159,6 +1364,7 @@ impl PerWindowRuntimeState {
             deferred_trust_events: Vec::new(),
             last_known_trusted: None,
             attempted_pty_upgrade_ids: HashSet::new(),
+            ext_host: WindowExtHostState::new(config),
         }
     }
 
@@ -1187,25 +1393,19 @@ impl PerWindowRuntimeState {
 type MigrationInstallOutcome = (Vec<String>, Vec<(String, String)>);
 
 /// Live Tokio runtime loop driving `FileSystemWatcher`, `AutoSaveService`,
-/// `NodeExtHostProcess` auto-activation/crash recovery, and `WorkbenchWindow::poll_runtime_events()`.
+/// per-window `ExtHostSupervisor` / `NodeExtHostProcess` auto-activation & watchdog recovery,
+/// and `WorkbenchWindow::poll_runtime_events()`.
 pub struct RuntimeLoop {
     runtime: RuntimeHandle,
     config: RuntimeLoopConfig,
     window_states: HashMap<usize, PerWindowRuntimeState>,
     ext_loader: Arc<RwLock<ExtensionLoader>>,
-    ext_host_process: Option<NodeExtHostProcess>,
-    ext_host_shutting_down: bool,
-    ext_host_spawn_failed_permanently: bool,
-    ext_host_restart_count: usize,
-    ext_host_next_restart_at: Option<Instant>,
-    ext_host_last_healthy_at: Option<Instant>,
-    activated_extension_ids: HashSet<String>,
-    activating_extension_ids: Arc<Mutex<HashSet<String>>>,
-    dispatched_activation_events: HashSet<String>,
-    pending_command_activations: Arc<Mutex<Vec<String>>>,
-    watchdog: ExtHostWatchdog,
-    pending_heartbeat_result: PendingHeartbeatSlot,
-    watchdog_warning_shown: bool,
+    /// Per-window routing table mapping each live `WindowCommandSink` to its isolated
+    /// `PerWindowRuntimeState::ext_host.pending_command_activations` queue.
+    command_activation_routes: CommandActivationRoutes,
+    /// Currently focused/active window sink for direct programmatic `CommandRegistry::execute`
+    /// invocations outside an explicit window dispatch.
+    active_command_window_sink: ActiveCommandWindowSink,
     remote_session: Option<crate::remote::RemoteSession>,
     remote_ext_host_child: Option<rustcode_remote::RemoteChild>,
     remote_was_connected: bool,
@@ -1249,19 +1449,8 @@ impl RuntimeLoop {
             config,
             window_states: HashMap::new(),
             ext_loader,
-            ext_host_process: None,
-            ext_host_shutting_down: false,
-            ext_host_spawn_failed_permanently: false,
-            ext_host_restart_count: 0,
-            ext_host_next_restart_at: None,
-            ext_host_last_healthy_at: None,
-            activated_extension_ids: HashSet::new(),
-            activating_extension_ids: Arc::new(Mutex::new(HashSet::new())),
-            dispatched_activation_events: HashSet::new(),
-            pending_command_activations: Arc::new(Mutex::new(Vec::new())),
-            watchdog: ExtHostWatchdog::default(),
-            pending_heartbeat_result: Arc::new(Mutex::new(None)),
-            watchdog_warning_shown: false,
+            command_activation_routes: Arc::new(Mutex::new(Vec::new())),
+            active_command_window_sink: Arc::new(Mutex::new(None)),
             remote_session: None,
             remote_ext_host_child: None,
             remote_was_connected: false,
@@ -1279,18 +1468,85 @@ impl RuntimeLoop {
     fn window_state_mut(&mut self, window: &WorkbenchWindow) -> &mut PerWindowRuntimeState {
         let key = window_runtime_key(window);
         let wake = &self.wake_callback;
+        let cfg = &self.config;
         self.window_states
             .entry(key)
-            .or_insert_with(|| PerWindowRuntimeState::new(wake))
+            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg))
     }
 
     fn window_state(&self, window: &WorkbenchWindow) -> Option<&PerWindowRuntimeState> {
         self.window_states.get(&window_runtime_key(window))
     }
 
-    /// Dispose and remove isolated watcher/autosave/trust state for a closed window.
+    fn shutdown_ext_host_state_sync(&self, state: &mut PerWindowRuntimeState, reason: &str) {
+        state.ext_host.shutting_down = true;
+        state.ext_host.running_flag.store(false, Ordering::Release);
+        state.ext_host.pid_cache.store(0, Ordering::Release);
+        let sup = state.ext_host.supervisor.take();
+        let manual = state.ext_host.manual_process.take();
+        let bridge = state.ext_host.bridge.take();
+        if sup.is_none() && manual.is_none() && bridge.is_none() {
+            return;
+        }
+        let reason_owned = reason.to_string();
+        let fut = async move {
+            if let Some(ref b) = bridge {
+                let _ = b.deactivate_all_extensions(&reason_owned).await;
+            }
+            if let Some(s) = sup {
+                let _ = s.lock().await.shutdown(Duration::from_secs(2)).await;
+            }
+            if let Some(mut proc) = manual {
+                let _ = proc.shutdown_graceful(Duration::from_secs(2)).await;
+            }
+        };
+        let can_block = matches!(self.runtime, RuntimeHandle::Owned(_))
+            || self.runtime.handle().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread;
+        if can_block {
+            let handle = self.runtime.handle().clone();
+            tokio::task::block_in_place(|| handle.block_on(fut));
+        } else {
+            self.runtime.handle().spawn(fut);
+        }
+    }
+
+    async fn shutdown_ext_host_state_async(state: &mut PerWindowRuntimeState, reason: &str) {
+        state.ext_host.shutting_down = true;
+        state.ext_host.running_flag.store(false, Ordering::Release);
+        state.ext_host.pid_cache.store(0, Ordering::Release);
+        let sup = state.ext_host.supervisor.take();
+        let manual = state.ext_host.manual_process.take();
+        let bridge = state.ext_host.bridge.take();
+        if let Some(ref b) = bridge {
+            let _ = b.deactivate_all_extensions(reason).await;
+        }
+        if let Some(s) = sup {
+            let _ = s.lock().await.shutdown(Duration::from_secs(2)).await;
+        }
+        if let Some(mut proc) = manual {
+            let _ = proc.shutdown_graceful(Duration::from_secs(2)).await;
+        }
+    }
+
+    /// Record which window should receive direct programmatic `CommandRegistry::execute`
+    /// command-stub activations when no window's `suppress_command` is active.
+    pub fn set_active_window(&self, window: &WorkbenchWindow) {
+        *self.active_command_window_sink.lock() = Some(Arc::downgrade(&window.command_sink));
+    }
+
+    /// Dispose and gracefully shut down isolated watcher/autosave/trust/extension-host state for
+    /// a closed window without disturbing any other open window's extension host.
     pub fn cleanup_window(&mut self, window: &WorkbenchWindow) {
+        let sink_ptr = Arc::as_ptr(&window.command_sink);
+        self.command_activation_routes
+            .lock()
+            .retain(|(weak, _)| weak.strong_count() > 0 && !std::ptr::eq(weak.as_ptr(), sink_ptr));
         if let Some(mut state) = self.window_states.remove(&window_runtime_key(window)) {
+            if state.ext_host.bridge.is_none() {
+                state.ext_host.bridge = window.language_bridge.clone();
+            }
+            self.shutdown_ext_host_state_sync(&mut state, "windowClosed");
             state.dispose();
         }
     }
@@ -1386,7 +1642,11 @@ impl RuntimeLoop {
             self.forward_port(window, port);
         }
         // Restart the extension host so it follows `remote.extensionHostLocation`.
-        if !self.config.disable_extensions && self.ext_host_process.is_some() {
+        if !self.config.disable_extensions
+            && self
+                .window_state(window)
+                .is_some_and(|s| s.ext_host.has_host())
+        {
             let _ = self.restart_ext_host(window);
         }
     }
@@ -1690,53 +1950,165 @@ impl RuntimeLoop {
         );
         match result {
             Ok(((proc, child), bridge)) => {
-                self.ext_host_process = Some(proc);
+                let pid = proc.pid().unwrap_or(0);
+                let state = self.window_state_mut(window);
+                state.ext_host.manual_process = Some(proc);
+                state.ext_host.bridge = Some(Arc::clone(&bridge));
+                state.ext_host.running_flag.store(true, Ordering::Release);
+                state.ext_host.pid_cache.store(pid, Ordering::Release);
+                state.ext_host.last_healthy_at = Some(Instant::now());
                 self.remote_ext_host_child = Some(child);
-                self.ext_host_last_healthy_at = Some(Instant::now());
                 bridge.push_initial_state();
                 Some(true)
             }
             Err(err) => {
                 eprintln!("Warning: could not start the remote extension host: {err}");
-                self.ext_host_spawn_failed_permanently = true;
+                self.window_state_mut(window)
+                    .ext_host
+                    .spawn_failed_permanently = true;
                 Some(false)
             }
         }
     }
 
     pub fn watchdog_health(&self) -> WatchdogHealth {
-        self.watchdog.check_health(Instant::now())
+        let now = Instant::now();
+        for state in self.window_states.values() {
+            let h = state.ext_host.watchdog.check_health(now);
+            if !matches!(h, WatchdogHealth::Healthy { .. }) {
+                return h;
+            }
+        }
+        self.window_states
+            .values()
+            .next()
+            .map(|s| s.ext_host.watchdog.check_health(now))
+            .unwrap_or(WatchdogHealth::Healthy {
+                last_latency_ms: None,
+                restarts: 0,
+            })
+    }
+
+    pub fn watchdog_health_for_window(&self, window: &WorkbenchWindow) -> WatchdogHealth {
+        self.window_state(window)
+            .map(|s| s.ext_host.watchdog.check_health(Instant::now()))
+            .unwrap_or(WatchdogHealth::Healthy {
+                last_latency_ms: None,
+                restarts: 0,
+            })
+    }
+
+    pub fn ext_host_recovery_history_for_window(
+        &self,
+        window: &WorkbenchWindow,
+    ) -> Vec<WatchdogRecoveryOutcome> {
+        self.window_state(window)
+            .map(|s| s.ext_host.recovery_history.clone())
+            .unwrap_or_default()
     }
 
     pub fn restart_ext_host(&mut self, window: &mut WorkbenchWindow) -> bool {
-        if let Some(mut proc) = self.ext_host_process.take() {
-            if let RuntimeHandle::Owned(ref rt) = self.runtime {
-                let _ = tokio::task::block_in_place(|| rt.block_on(proc.shutdown()));
-            } else {
-                drop(proc);
+        let can_block = matches!(self.runtime, RuntimeHandle::Owned(_))
+            || self.runtime.handle().runtime_flavor()
+                == tokio::runtime::RuntimeFlavor::MultiThread;
+        let handle = self.runtime.handle().clone();
+
+        // If this window has an active ExtHostSupervisor and we can block, run graceful reload +
+        // supervisor force_restart_and_rehydrate directly.
+        let existing_sup = self
+            .window_state_mut(window)
+            .ext_host
+            .supervisor
+            .clone();
+        if let (Some(sup), true) = (existing_sup, can_block) {
+            if let Some(bridge) = window.language_bridge.clone() {
+                let _ = tokio::task::block_in_place(|| {
+                    handle.block_on(bridge.deactivate_all_extensions("reload"))
+                });
             }
+            let outcome = tokio::task::block_in_place(|| {
+                handle.block_on(async move {
+                    let mut guard = sup.lock().await;
+                    guard.watchdog_mut().reset_restart_budget(Instant::now());
+                    guard.force_restart_and_rehydrate().await
+                })
+            });
+            let state = self.window_state_mut(window);
+            state.ext_host.activating_extension_ids.lock().clear();
+            state.ext_host.spawn_failed_permanently = false;
+            state.ext_host.next_restart_at = None;
+            state.ext_host.watchdog.reset_restart_budget(Instant::now());
+            state.ext_host.watchdog_warning_shown = false;
+            state.ext_host.recovery_history.push(outcome.clone());
+            match outcome {
+                WatchdogRecoveryOutcome::Restarted { new_pid, .. } => {
+                    state.ext_host.restart_count += 1;
+                    state.ext_host.running_flag.store(true, Ordering::Release);
+                    state
+                        .ext_host
+                        .pid_cache
+                        .store(new_pid.unwrap_or(0), Ordering::Release);
+                    state.ext_host.last_healthy_at = Some(Instant::now());
+                    return true;
+                }
+                _ => {
+                    state.ext_host.running_flag.store(false, Ordering::Release);
+                    return false;
+                }
+            }
+        }
+
+        // Fallback path when no supervisor is running yet (or on a current-thread runtime):
+        if let Some(state) = self.window_states.get_mut(&window_runtime_key(window)) {
+            if state.ext_host.bridge.is_none() {
+                state.ext_host.bridge = window.language_bridge.clone();
+            }
+            // Temporarily extract to avoid borrowing `self` while calling shutdown helper
+            let sup = state.ext_host.supervisor.take();
+            let manual = state.ext_host.manual_process.take();
+            let bridge = window.language_bridge.clone();
+            let fut = async move {
+                if let Some(ref b) = bridge {
+                    let _ = b.deactivate_all_extensions("reload").await;
+                }
+                if let Some(s) = sup {
+                    let _ = s.lock().await.shutdown(Duration::from_secs(2)).await;
+                }
+                if let Some(mut proc) = manual {
+                    let _ = proc.shutdown_graceful(Duration::from_secs(2)).await;
+                }
+            };
+            if can_block {
+                tokio::task::block_in_place(|| handle.block_on(fut));
+            } else {
+                handle.spawn(fut);
+            }
+        }
+        if let Some(bridge) = &window.language_bridge {
+            bridge.reset_for_host_restart();
         }
         {
-            let mut loader = self.ext_loader.write();
-            let ids: Vec<String> = loader
-                .loaded_extensions()
-                .iter()
-                .map(|e| e.id())
-                .collect();
-            for id in ids {
-                loader.deactivate(&id);
-            }
+            let state = self.window_state_mut(window);
+            state.ext_host.activating_extension_ids.lock().clear();
+            state.ext_host.spawn_failed_permanently = false;
+            state.ext_host.shutting_down = false;
+            state.ext_host.next_restart_at = None;
+            state.ext_host.watchdog.reset_restart_budget(Instant::now());
+            state.ext_host.watchdog_warning_shown = false;
         }
-        self.activating_extension_ids.lock().clear();
-        self.ext_host_spawn_failed_permanently = false;
-        self.ext_host_next_restart_at = None;
-        self.watchdog.reset_restart_budget(Instant::now());
-        self.watchdog_warning_shown = false;
         if self.spawn_ext_host(window) {
-            self.ext_host_restart_count += 1;
-            let to_reactivate: Vec<String> = self.activated_extension_ids.iter().cloned().collect();
+            let to_reactivate: Vec<String> = {
+                let state = self.window_state_mut(window);
+                state.ext_host.restart_count += 1;
+                state
+                    .ext_host
+                    .activated_extension_ids
+                    .iter()
+                    .cloned()
+                    .collect()
+            };
             for ext_id in to_reactivate {
-                self.spawn_activate_extension(window, &ext_id);
+                self.spawn_activate_extension(window, &ext_id, Some("onRestart"));
             }
             true
         } else {
@@ -1753,29 +2125,79 @@ impl RuntimeLoop {
     }
 
     pub fn is_ext_host_running(&self) -> bool {
-        self.ext_host_process
-            .as_ref()
-            .is_some_and(NodeExtHostProcess::is_running)
+        self.window_states
+            .values()
+            .any(|s| s.ext_host.is_running())
+    }
+
+    pub fn is_ext_host_running_for_window(&self, window: &WorkbenchWindow) -> bool {
+        self.window_state(window)
+            .is_some_and(|s| s.ext_host.is_running())
+    }
+
+    pub fn ext_host_pid_for_window(&self, window: &WorkbenchWindow) -> Option<u32> {
+        self.window_state(window).and_then(|s| s.ext_host.pid())
     }
 
     pub fn ext_host_restart_count(&self) -> usize {
-        self.ext_host_restart_count
+        self.window_states
+            .values()
+            .map(|s| s.ext_host.restart_count)
+            .sum()
     }
 
-    /// Manually attach a `NodeExtHostProcess` (useful in tests or custom host wiring).
+    pub fn ext_host_restart_count_for_window(&self, window: &WorkbenchWindow) -> usize {
+        self.window_state(window)
+            .map_or(0, |s| s.ext_host.restart_count)
+    }
+
+    /// Manually attach a `NodeExtHostProcess` to the default slot (useful in tests or custom host wiring).
     pub fn attach_ext_host_process(&mut self, process: NodeExtHostProcess) {
-        self.ext_host_process = Some(process);
-        self.ext_host_last_healthy_at = Some(Instant::now());
-        self.ext_host_shutting_down = false;
+        let key = if self.window_states.len() == 1 {
+            *self.window_states.keys().next().unwrap()
+        } else {
+            DEFAULT_WINDOW_STATE_KEY
+        };
+        let wake = &self.wake_callback;
+        let cfg = &self.config;
+        let state = self
+            .window_states
+            .entry(key)
+            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg));
+        let pid = process.pid().unwrap_or(0);
+        let running = process.is_running();
+        state.ext_host.manual_process = Some(process);
+        state.ext_host.running_flag.store(running, Ordering::Release);
+        state.ext_host.pid_cache.store(pid, Ordering::Release);
+        state.ext_host.last_healthy_at = Some(Instant::now());
+        state.ext_host.shutting_down = false;
+    }
+
+    /// Manually attach a `NodeExtHostProcess` to `window`'s isolated extension host state.
+    pub fn attach_ext_host_process_for_window(
+        &mut self,
+        window: &WorkbenchWindow,
+        process: NodeExtHostProcess,
+    ) {
+        let pid = process.pid().unwrap_or(0);
+        let running = process.is_running();
+        let state = self.window_state_mut(window);
+        state.ext_host.manual_process = Some(process);
+        state.ext_host.bridge = window.language_bridge.clone();
+        state.ext_host.running_flag.store(running, Ordering::Release);
+        state.ext_host.pid_cache.store(pid, Ordering::Release);
+        state.ext_host.last_healthy_at = Some(Instant::now());
+        state.ext_host.shutting_down = false;
     }
 
     /// Watch a directory recursively via `FileSystemWatcher` (fallback default watcher).
     pub fn watch_directory(&mut self, dir: &Path) -> Result<(), String> {
         let wake = &self.wake_callback;
+        let cfg = &self.config;
         let state = self
             .window_states
             .entry(DEFAULT_WINDOW_STATE_KEY)
-            .or_insert_with(|| PerWindowRuntimeState::new(wake));
+            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg));
         state.watch_directory(dir)
     }
 
@@ -1815,15 +2237,69 @@ impl RuntimeLoop {
             }
         }
 
+        // Register this window's isolated per-window command activation queue in the routing table
+        // so commands invoked from this window NEVER leak into another window's extension host.
+        let win_queue = Arc::clone(&self.window_state_mut(window).ext_host.pending_command_activations);
+        let win_sink_weak = Arc::downgrade(&window.command_sink);
+        let win_sink_ptr = Arc::as_ptr(&window.command_sink);
+        {
+            let mut routes = self.command_activation_routes.lock();
+            routes.retain(|(w, _)| w.strong_count() > 0);
+            if !routes
+                .iter()
+                .any(|(w, _)| std::ptr::eq(w.as_ptr(), win_sink_ptr))
+            {
+                routes.push((win_sink_weak.clone(), Arc::clone(&win_queue)));
+            }
+        }
+        {
+            let mut active = self.active_command_window_sink.lock();
+            if active.as_ref().and_then(Weak::upgrade).is_none() {
+                *active = Some(win_sink_weak);
+            }
+        }
+
         for cmd_id in contributed_cmds {
             if window.commands.has_command(&cmd_id) {
                 continue;
             }
-            let queue = Arc::clone(&self.pending_command_activations);
+            let routes = Arc::clone(&self.command_activation_routes);
+            let active_sink = Arc::clone(&self.active_command_window_sink);
+            let fallback_queue = Arc::clone(&win_queue);
             let wake = Arc::clone(&self.wake_callback);
             let cmd_clone = cmd_id.clone();
-            let disp = window.commands.register(&cmd_id, move |_| {
-                queue.lock().push(cmd_clone.clone());
+            let disp = window.commands.register(&cmd_id, move |args| {
+                let target_queue = {
+                    let mut guard = routes.lock();
+                    guard.retain(|(w, _)| w.strong_count() > 0);
+                    // 1. Exact invoking window (its `suppress_command` matches this command).
+                    let invoking = guard.iter().find_map(|(w, q)| {
+                        let sink = w.upgrade()?;
+                        if sink
+                            .suppress_command
+                            .lock()
+                            .as_deref()
+                            .is_some_and(|s| s == cmd_clone)
+                        {
+                            Some(Arc::clone(q))
+                        } else {
+                            None
+                        }
+                    });
+                    // 2. Active focused window for direct programmatic `commands.execute`.
+                    invoking
+                        .or_else(|| {
+                            let active = active_sink.lock().as_ref().and_then(Weak::upgrade)?;
+                            let active_ptr = Arc::as_ptr(&active);
+                            guard.iter().find_map(|(w, q)| {
+                                std::ptr::eq(w.as_ptr(), active_ptr).then(|| Arc::clone(q))
+                            })
+                        })
+                        // 3. Most recently registered live window, falling back to registering window.
+                        .or_else(|| guard.last().map(|(_, q)| Arc::clone(q)))
+                        .unwrap_or_else(|| Arc::clone(&fallback_queue))
+                };
+                target_queue.lock().push((cmd_clone.clone(), args));
                 if let Some(cb) = wake.lock().as_ref().cloned() {
                     cb();
                 }
@@ -1911,7 +2387,12 @@ impl RuntimeLoop {
             .manager
             .terminals()
             .iter()
-            .filter(|t| !t.has_pty() && !t.exited && !state.attempted_pty_upgrade_ids.contains(&t.id))
+            .filter(|t| {
+                !t.has_pty()
+                    && !t.exited
+                    && !window.view.terminal_panel.is_extension_pty_terminal(&t.id)
+                    && !state.attempted_pty_upgrade_ids.contains(&t.id)
+            })
             .map(|t| (t.id.clone(), t.rows.max(1), t.cols.max(1)))
             .collect();
         if missing.is_empty() {
@@ -2085,11 +2566,17 @@ impl RuntimeLoop {
 
         let win_state = self.window_state(window);
         let has_fs_events = win_state.is_some_and(|s| !s.fs_events.lock().is_empty());
+        let has_activating = win_state.is_some_and(|s| {
+            !s.ext_host.activating_extension_ids.lock().is_empty()
+                || !s.ext_host.pending_command_activations.lock().is_empty()
+                || s.ext_host.pending_heartbeat_result.lock().is_some()
+                || s.ext_host.pending_recovery_outcome.lock().is_some()
+                || s.ext_host.recovery_in_flight.load(Ordering::Acquire)
+        });
 
         let active_fast = has_fs_events
-            || !self.pending_command_activations.lock().is_empty()
-            || !self.activating_extension_ids.lock().is_empty()
-            || self.pending_heartbeat_result.lock().is_some()
+            || has_activating
+            || window.has_pending_ext_lifecycle_work()
             || self.pending_remote_connect.is_some()
             || self.port_detection.pending.is_some()
             || self.updater.is_checking()
@@ -2109,7 +2596,7 @@ impl RuntimeLoop {
         if let Some(due) = window.backup_service.next_flush_deadline() {
             consider(due);
         }
-        if let Some(restart_at) = self.ext_host_next_restart_at {
+        if let Some(restart_at) = win_state.and_then(|s| s.ext_host.next_restart_at) {
             consider(restart_at);
         }
         if window
@@ -2121,16 +2608,15 @@ impl RuntimeLoop {
         {
             consider(now + Duration::from_secs(3));
         }
-        if self
-            .ext_host_process
-            .as_ref()
-            .is_some_and(NodeExtHostProcess::is_running)
-        {
-            let hb = self
-                .watchdog
-                .heartbeat_interval()
-                .clamp(Duration::from_secs(1), Duration::from_secs(5));
-            consider(now + hb);
+        if let Some(state) = win_state {
+            if state.ext_host.is_running() {
+                let hb = state
+                    .ext_host
+                    .watchdog
+                    .heartbeat_interval()
+                    .clamp(Duration::from_secs(1), Duration::from_secs(5));
+                consider(now + hb);
+            }
         }
         if self.remote_session.is_some() {
             let next_port_poll = self
@@ -2553,6 +3039,22 @@ impl RuntimeLoop {
         }
         window.view.explorer.model.sync_paths(latest_by_path.keys());
 
+        // M2.3: Dispatch live FileSystemWatcher events to all registered extension watchers
+        // (`vscode.workspace.createFileSystemWatcher`), regardless of whether the file is open.
+        if let Some(bridge) = &window.language_bridge {
+            for (path, change_type) in &latest_by_path {
+                let kind = match change_type {
+                    FileChangeType::Created => "create",
+                    FileChangeType::Changed => "change",
+                    FileChangeType::Deleted => "delete",
+                };
+                let uri = path_to_file_uri(path);
+                bridge
+                    .file_watcher_manager
+                    .dispatch_fs_change(&bridge.rpc_bridge, kind, &uri);
+            }
+        }
+
         for (path, change_type) in latest_by_path {
             let Some(uri) = window.view.editor_area.find_open_tab_uri_for_path(&path) else {
                 continue;
@@ -2771,12 +3273,37 @@ impl RuntimeLoop {
 
     fn process_ext_host(&mut self, window: &mut WorkbenchWindow) -> bool {
         let mut changed = false;
+
+        // Drive any pending `vscode.debug.startDebugging` sessions on the Tokio runtime.
+        let pending_debug_starts = window.take_pending_ext_debug_starts();
+        if !pending_debug_starts.is_empty() {
+            let can_block = matches!(self.runtime, RuntimeHandle::Owned(_))
+                || self.runtime.handle().runtime_flavor()
+                    == tokio::runtime::RuntimeFlavor::MultiThread;
+            if can_block {
+                let handle = self.runtime.handle().clone();
+                for session in pending_debug_starts {
+                    let res = tokio::task::block_in_place(|| {
+                        handle.block_on(window.process_ext_debug_session_start(session))
+                    });
+                    if let Err(err) = res {
+                        push_warning_notification(
+                            window,
+                            format!("Extension debug session start failed: {err}"),
+                        );
+                    }
+                    changed = true;
+                }
+            }
+        }
+
         let is_trusted = window.is_workspace_trusted();
         let (became_trusted, deferred) = {
             let state = self.window_state_mut(window);
             let became = state.last_known_trusted == Some(false) && is_trusted;
             state.last_known_trusted = Some(is_trusted);
             let def = if became {
+                state.ext_host.workspace_contains_checked = false;
                 std::mem::take(&mut state.deferred_trust_events)
             } else {
                 Vec::new()
@@ -2789,9 +3316,12 @@ impl RuntimeLoop {
             window.sync_extension_trust_state(&loader);
             drop(loader);
             for ev in deferred {
-                self.trigger_activation_event(window, &ev);
+                if ev != "workspaceContains" {
+                    self.trigger_activation_event(window, &ev);
+                }
             }
             self.trigger_activation_event(window, "*");
+            self.trigger_activation_event(window, "onStartupFinished");
         }
 
         if window.pending_ext_host_restart_request {
@@ -2803,23 +3333,60 @@ impl RuntimeLoop {
             return changed;
         }
 
-        // Load newly installed extensions into the live extension loader and trigger activation.
+        // Handle extension disable/uninstall deactivation requests cleanly via `deactivate_extension`.
+        let pending_deactivations = window.take_pending_deactivations();
+        if !pending_deactivations.is_empty() {
+            changed = true;
+            let bridge_opt = window.language_bridge.clone();
+            let wake = Arc::clone(&self.wake_callback);
+            for ext_id in pending_deactivations {
+                {
+                    let state = self.window_state_mut(window);
+                    state.ext_host.activated_extension_ids.remove(&ext_id);
+                    state.ext_host.activating_extension_ids.lock().remove(&ext_id);
+                }
+                self.ext_loader.write().deactivate(&ext_id);
+                if let Some(bridge) = bridge_opt.clone() {
+                    let wake_cb = Arc::clone(&wake);
+                    let id_clone = ext_id.clone();
+                    self.runtime.handle().spawn(async move {
+                        let _ = bridge.deactivate_extension(&id_clone, "disable").await;
+                        if let Some(cb) = wake_cb.lock().as_ref().cloned() {
+                            cb();
+                        }
+                    });
+                }
+            }
+        }
+
+        // Load newly installed extensions into the live extension loader, apply ALL manifest
+        // contributions (without overwriting active theme!), and trigger activation.
         let newly_installed = window.take_pending_installed_extensions();
         if !newly_installed.is_empty() {
             changed = true;
             let locale = window.localizer.locale();
+            let mut newly_loaded_exts = Vec::new();
             {
                 let mut loader = self.ext_loader.write();
                 for ext in &newly_installed {
-                    let _ = loader.load_from_dir_for_locale(&ext.root_dir, &locale);
+                    if let Ok(loaded) = loader.load_from_dir_for_locale(&ext.root_dir, &locale) {
+                        newly_loaded_exts.push(loaded.clone());
+                    }
                 }
                 if let Some(bridge) = &window.language_bridge {
                     bridge.env_manager.hydrate_from_loader(&loader);
                 }
                 window.sync_extension_trust_state(&loader);
             }
+            for loaded in &newly_loaded_exts {
+                window.apply_loaded_extension_contributions(loaded);
+            }
+            self.window_state_mut(window)
+                .ext_host
+                .workspace_contains_checked = false;
             self.register_contributed_command_stubs(window);
-            let mut events_to_fire: Vec<String> = vec!["*".to_string()];
+            let mut events_to_fire: Vec<String> =
+                vec!["*".to_string(), "onStartupFinished".to_string()];
             for ed in window.view.editor_area.editors.values() {
                 if let Some(doc) = &ed.document {
                     let lang = doc.read().language_id.clone();
@@ -2834,179 +3401,442 @@ impl RuntimeLoop {
             }
         }
 
-        if let Some((ack_at, res)) = self.pending_heartbeat_result.lock().take() {
+        // Drain completed `ExtHostSupervisor::poll_and_recover()` outcomes for this window.
+        let recovery_outcome = self
+            .window_state_mut(window)
+            .ext_host
+            .pending_recovery_outcome
+            .lock()
+            .take();
+        if let Some(outcome) = recovery_outcome {
+            let healthy_reset = self.config.ext_host_healthy_reset_after;
+            let warn_msg = {
+                let state = self.window_state_mut(window);
+                state.ext_host.recovery_history.push(outcome.clone());
+                match &outcome {
+                    WatchdogRecoveryOutcome::Healthy { latency_ms } => {
+                        state.ext_host.watchdog.record_ack(Instant::now(), *latency_ms);
+                        state.ext_host.watchdog_warning_shown = false;
+                        if let Some(since) = state.ext_host.last_healthy_at {
+                            if since.elapsed() >= healthy_reset {
+                                state.ext_host.restart_count = 0;
+                                state.ext_host.last_healthy_at = Some(Instant::now());
+                            }
+                        }
+                        None
+                    }
+                    WatchdogRecoveryOutcome::Restarted { new_pid, .. } => {
+                        state.ext_host.restart_count += 1;
+                        state.ext_host.running_flag.store(true, Ordering::Release);
+                        state
+                            .ext_host
+                            .pid_cache
+                            .store(new_pid.unwrap_or(0), Ordering::Release);
+                        state.ext_host.watchdog.record_restart(Instant::now());
+                        state.ext_host.watchdog_warning_shown = false;
+                        state.ext_host.last_healthy_at = Some(Instant::now());
+                        changed = true;
+                        None
+                    }
+                    WatchdogRecoveryOutcome::UnresponsiveAutoRestartDisabled { .. } => {
+                        state.ext_host.watchdog.record_miss();
+                        if !state.ext_host.watchdog_warning_shown {
+                            state.ext_host.watchdog_warning_shown = true;
+                            changed = true;
+                            Some(
+                                "Extension Host unresponsive (auto-restart disabled) — use 'Developer: Restart Extension Host' to restart."
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    WatchdogRecoveryOutcome::RestartLimitReached { .. } => {
+                        state.ext_host.spawn_failed_permanently = true;
+                        state.ext_host.running_flag.store(false, Ordering::Release);
+                        if !state.ext_host.watchdog_warning_shown {
+                            state.ext_host.watchdog_warning_shown = true;
+                            changed = true;
+                            Some(
+                                "Extension Host unresponsive or terminated unexpectedly and reached automatic restart limit."
+                                    .to_string(),
+                            )
+                        } else {
+                            None
+                        }
+                    }
+                    WatchdogRecoveryOutcome::RestartFailed { error, .. } => {
+                        state.ext_host.running_flag.store(false, Ordering::Release);
+                        if !state.ext_host.watchdog_warning_shown {
+                            state.ext_host.watchdog_warning_shown = true;
+                            changed = true;
+                            Some(format!("Extension Host automatic restart failed: {error}"))
+                        } else {
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some(msg) = warn_msg {
+                push_warning_notification(window, msg);
+            }
+        }
+
+        // Poll this window's `ExtHostSupervisor` non-blockingly when dead or heartbeat due.
+        let auto_restart_setting = window
+            .config
+            .get::<bool>("extensions.autoRestartOnHang")
+            .unwrap_or(true);
+        let maybe_spawn_supervisor_poll = {
+            let state = self.window_state_mut(window);
+            if let Some(sup) = state.ext_host.supervisor.clone() {
+                if !state.ext_host.shutting_down
+                    && !state.ext_host.spawn_failed_permanently
+                    && !state.ext_host.recovery_in_flight.load(Ordering::Acquire)
+                {
+                    if let Ok(mut guard) = sup.try_lock() {
+                        guard.set_auto_restart_enabled(auto_restart_setting);
+                        let alive = guard.process().is_some_and(NodeExtHostProcess::is_running);
+                        state.ext_host.running_flag.store(alive, Ordering::Release);
+                        state.ext_host.pid_cache.store(
+                            guard
+                                .process()
+                                .and_then(NodeExtHostProcess::pid)
+                                .unwrap_or(0),
+                            Ordering::Release,
+                        );
+                        let interval = guard.watchdog().heartbeat_interval();
+                        let poll_due = !alive
+                            || state
+                                .ext_host
+                                .last_supervisor_poll
+                                .is_none_or(|t| t.elapsed() >= interval);
+                        if poll_due {
+                            state.ext_host.recovery_in_flight.store(true, Ordering::Release);
+                            state.ext_host.last_supervisor_poll = Some(Instant::now());
+                            Some((
+                                Arc::clone(&sup),
+                                Arc::clone(&state.ext_host.pending_recovery_outcome),
+                                Arc::clone(&state.ext_host.recovery_in_flight),
+                                Arc::clone(&state.ext_host.running_flag),
+                                Arc::clone(&state.ext_host.pid_cache),
+                            ))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((sup, outcome_slot, in_flight, running_flag, pid_cache)) =
+            maybe_spawn_supervisor_poll
+        {
+            let wake = Arc::clone(&self.wake_callback);
+            self.runtime.handle().spawn(async move {
+                let outcome = {
+                    let mut guard = sup.lock().await;
+                    let res = guard.poll_and_recover().await;
+                    let alive = guard.process().is_some_and(NodeExtHostProcess::is_running);
+                    let pid = guard
+                        .process()
+                        .and_then(NodeExtHostProcess::pid)
+                        .unwrap_or(0);
+                    running_flag.store(alive, Ordering::Release);
+                    pid_cache.store(pid, Ordering::Release);
+                    res
+                };
+                *outcome_slot.lock() = Some(outcome);
+                in_flight.store(false, Ordering::Release);
+                if let Some(cb) = wake.lock().as_ref().cloned() {
+                    cb();
+                }
+            });
+        }
+
+        // Legacy/manual-process path (used for remote ext hosts or manually attached test hosts).
+        let hb_res = self
+            .window_state_mut(window)
+            .ext_host
+            .pending_heartbeat_result
+            .lock()
+            .take();
+        if let Some((ack_at, res)) = hb_res {
+            let state = self.window_state_mut(window);
             match res {
                 Ok(lat) => {
-                    self.watchdog.record_ack(ack_at, lat);
-                    self.watchdog_warning_shown = false;
+                    state.ext_host.watchdog.record_ack(ack_at, lat);
+                    state.ext_host.watchdog_warning_shown = false;
                 }
                 Err(_) => {
-                    self.watchdog.record_miss();
+                    state.ext_host.watchdog.record_miss();
                 }
             }
         }
 
-        // Check if running ext host exited unexpectedly (crash detection)
-        if let Some(proc) = &self.ext_host_process {
-            if !proc.is_running() && !self.ext_host_shutting_down {
-                changed = true;
-                self.ext_host_process = None;
-                self.ext_host_last_healthy_at = None;
-                {
-                    let mut loader = self.ext_loader.write();
-                    let ids: Vec<String> = loader
-                        .loaded_extensions()
-                        .iter()
-                        .map(|e| e.id())
-                        .collect();
-                    for id in ids {
-                        loader.deactivate(&id);
+        let mut manual_warn: Option<&'static str> = None;
+        let mut spawn_manual_ping: Option<(
+            Arc<rustcode_ext_host::LanguageFeatureBridge>,
+            PendingHeartbeatSlot,
+        )> = None;
+        {
+            let max_restarts = self.config.max_ext_host_restarts;
+            let backoff = self.config.ext_host_restart_backoff;
+            let healthy_reset = self.config.ext_host_healthy_reset_after;
+            let bridge_opt = window.language_bridge.clone();
+            let state = self.window_state_mut(window);
+            if let Some(proc) = &state.ext_host.manual_process {
+                if !proc.is_running() && !state.ext_host.shutting_down {
+                    changed = true;
+                    state.ext_host.manual_process = None;
+                    state.ext_host.running_flag.store(false, Ordering::Release);
+                    state.ext_host.pid_cache.store(0, Ordering::Release);
+                    state.ext_host.last_healthy_at = None;
+                    if let Some(bridge) = &bridge_opt {
+                        bridge.reset_for_host_restart();
                     }
-                }
-                self.activating_extension_ids.lock().clear();
+                    state.ext_host.activating_extension_ids.lock().clear();
 
-                if self.ext_host_restart_count < self.config.max_ext_host_restarts {
-                    self.ext_host_next_restart_at =
-                        Some(Instant::now() + self.config.ext_host_restart_backoff);
-                } else if !self.ext_host_spawn_failed_permanently {
-                    self.ext_host_spawn_failed_permanently = true;
-                    push_warning_notification(
-                        window,
-                        "Extension host terminated unexpectedly and exceeded automatic restart limit.",
-                    );
-                }
-            } else if proc.is_running() {
-                let now = Instant::now();
-                if self.watchdog.should_send_heartbeat(now) {
-                    if let Some(bridge) = window.language_bridge.clone() {
-                        self.watchdog.mark_ping_sent(now);
-                        let slot = Arc::clone(&self.pending_heartbeat_result);
-                        let wake = Arc::clone(&self.wake_callback);
-                        self.runtime.handle().spawn(async move {
-                            let res = bridge.ping_ext_host().await;
-                            *slot.lock() = Some((Instant::now(), res));
-                            if let Some(cb) = wake.lock().as_ref().cloned() {
-                                cb();
+                    if state.ext_host.restart_count < max_restarts {
+                        state.ext_host.next_restart_at = Some(Instant::now() + backoff);
+                    } else if !state.ext_host.spawn_failed_permanently {
+                        state.ext_host.spawn_failed_permanently = true;
+                        manual_warn = Some(
+                            "Extension host terminated unexpectedly and exceeded automatic restart limit.",
+                        );
+                    }
+                } else if proc.is_running() {
+                    let now = Instant::now();
+                    if state.ext_host.watchdog.should_send_heartbeat(now) {
+                        if let Some(bridge) = bridge_opt {
+                            state.ext_host.watchdog.mark_ping_sent(now);
+                            spawn_manual_ping =
+                                Some((bridge, Arc::clone(&state.ext_host.pending_heartbeat_result)));
+                        }
+                    }
+                    match state.ext_host.watchdog.check_health(now) {
+                        WatchdogHealth::Healthy { .. } => {}
+                        WatchdogHealth::Unresponsive { .. } => {
+                            if !state.ext_host.watchdog_warning_shown {
+                                state.ext_host.watchdog_warning_shown = true;
+                                changed = true;
+                                manual_warn = Some(
+                                    "Extension Host unresponsive — use 'Developer: Restart Extension Host' to restart.",
+                                );
                             }
-                        });
-                    }
-                }
-                match self.watchdog.check_health(now) {
-                    WatchdogHealth::Healthy { .. } => {}
-                    WatchdogHealth::Unresponsive { .. } => {
-                        if !self.watchdog_warning_shown {
-                            self.watchdog_warning_shown = true;
-                            changed = true;
-                            push_warning_notification(
-                                window,
-                                "Extension Host unresponsive — use 'Developer: Restart Extension Host' to restart.",
-                            );
+                        }
+                        WatchdogHealth::RestartLimitReached { .. } => {
+                            if !state.ext_host.watchdog_warning_shown {
+                                state.ext_host.watchdog_warning_shown = true;
+                                changed = true;
+                                manual_warn = Some(
+                                    "Extension Host unresponsive and reached auto-restart limit.",
+                                );
+                            }
                         }
                     }
-                    WatchdogHealth::RestartLimitReached { .. } => {
-                        if !self.watchdog_warning_shown {
-                            self.watchdog_warning_shown = true;
-                            changed = true;
-                            push_warning_notification(
-                                window,
-                                "Extension Host unresponsive and reached auto-restart limit.",
-                            );
+                    if let Some(since) = state.ext_host.last_healthy_at {
+                        if since.elapsed() >= healthy_reset {
+                            state.ext_host.restart_count = 0;
+                            state.ext_host.last_healthy_at = Some(now);
                         }
-                    }
-                }
-                if let Some(since) = self.ext_host_last_healthy_at {
-                    if since.elapsed() >= self.config.ext_host_healthy_reset_after {
-                        self.ext_host_restart_count = 0;
-                        self.ext_host_last_healthy_at = Some(now);
                     }
                 }
             }
         }
+        if let Some((bridge, slot)) = spawn_manual_ping {
+            let wake = Arc::clone(&self.wake_callback);
+            self.runtime.handle().spawn(async move {
+                let res = bridge.ping_ext_host().await;
+                *slot.lock() = Some((Instant::now(), res));
+                if let Some(cb) = wake.lock().as_ref().cloned() {
+                    cb();
+                }
+            });
+        }
+        if let Some(msg) = manual_warn {
+            push_warning_notification(window, msg);
+        }
 
-        // Handle scheduled restart
-        if let Some(deadline) = self.ext_host_next_restart_at {
+        // Handle scheduled restart (for manual/remote host crash recovery).
+        let scheduled_restart = self.window_state_mut(window).ext_host.next_restart_at;
+        if let Some(deadline) = scheduled_restart {
             if Instant::now() >= deadline {
                 changed = true;
-                self.ext_host_next_restart_at = None;
-                self.ext_host_restart_count += 1;
+                {
+                    let state = self.window_state_mut(window);
+                    state.ext_host.next_restart_at = None;
+                    state.ext_host.restart_count += 1;
+                }
                 if self.spawn_ext_host(window) {
-                    let to_reactivate: Vec<String> =
-                        self.activated_extension_ids.iter().cloned().collect();
+                    let to_reactivate: Vec<String> = self
+                        .window_state_mut(window)
+                        .ext_host
+                        .activated_extension_ids
+                        .iter()
+                        .cloned()
+                        .collect();
                     for ext_id in to_reactivate {
-                        self.spawn_activate_extension(window, &ext_id);
+                        self.spawn_activate_extension(window, &ext_id, Some("onRestart"));
                     }
                 }
             }
             return changed;
         }
 
-        if self.config.spawn_ext_host_on_startup && self.ext_host_process.is_none() {
+        if self.config.spawn_ext_host_on_startup
+            && !self.window_state_mut(window).ext_host.has_host()
+        {
             let _ = self.spawn_ext_host(window);
         }
 
-        // Startup "*" activation
-        if !self.dispatched_activation_events.contains("*") {
-            self.dispatched_activation_events.insert("*".to_string());
-            self.trigger_activation_event(window, "*");
-        }
-
-        // "onLanguage:<lang>" for open editors (only allocate if an unseen language exists)
-        let has_unseen_lang = window.view.editor_area.editors.values().any(|ed| {
-            ed.document.as_ref().is_some_and(|d| {
-                let guard = d.read();
-                let mut key = String::with_capacity(11 + guard.language_id.len());
-                key.push_str("onLanguage:");
-                key.push_str(&guard.language_id);
-                !self.dispatched_activation_events.contains(&key)
-            })
-        });
-        if has_unseen_lang {
-            let open_langs: Vec<String> = window
-                .view
-                .editor_area
-                .editors
-                .values()
-                .filter_map(|ed| ed.document.as_ref().map(|d| d.read().language_id.clone()))
-                .collect();
-            for lang in open_langs {
-                let event = format!("onLanguage:{lang}");
-                if self.dispatched_activation_events.insert(event.clone()) {
-                    self.trigger_activation_event(window, &event);
-                }
+        // Workspace open / folder change -> update isolated workspace storage root and trigger
+        // `workspaceContains:<glob>` activation via `activate_for_workspace`.
+        let current_roots: Vec<PathBuf> = window
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| f.path.clone())
+            .collect();
+        let workspace_changed = {
+            let state = self.window_state_mut(window);
+            !state.ext_host.workspace_contains_checked
+                || state.ext_host.last_workspace_roots != current_roots
+        };
+        if workspace_changed {
+            {
+                let state = self.window_state_mut(window);
+                state.ext_host.last_workspace_roots = current_roots.clone();
+                state.ext_host.workspace_contains_checked = true;
+            }
+            if let Some(bridge) = window.language_bridge.clone() {
+                let ws_key = current_roots
+                    .first()
+                    .map(|p| workspace_storage_key(Some(p.as_path())));
+                bridge.storage_manager.set_workspace_key(ws_key);
+                bridge
+                    .env_manager
+                    .set_storage_roots(&bridge.storage_roots());
+            }
+            if !current_roots.is_empty() {
+                self.trigger_workspace_contains_activation(window, &current_roots);
             }
         }
 
-        // "onCommand:<cmd>" from queued stub invocations
-        let pending_cmds: Vec<String> = {
-            let mut q = self.pending_command_activations.lock();
+        // Startup "*" and "onStartupFinished" activations (per-window).
+        let need_star = self
+            .window_state_mut(window)
+            .ext_host
+            .dispatched_activation_events
+            .insert("*".to_string());
+        if need_star {
+            self.trigger_activation_event(window, "*");
+        }
+        let need_startup_finished = self
+            .window_state_mut(window)
+            .ext_host
+            .dispatched_activation_events
+            .insert("onStartupFinished".to_string());
+        if need_startup_finished {
+            self.trigger_activation_event(window, "onStartupFinished");
+        }
+
+        // "onLanguage:<lang>" for open editors (per-window).
+        let unseen_langs: Vec<String> = {
+            let state = self.window_state_mut(window);
+            let mut langs = Vec::new();
+            for ed in window.view.editor_area.editors.values() {
+                if let Some(d) = &ed.document {
+                    let lang = d.read().language_id.clone();
+                    let key = format!("onLanguage:{lang}");
+                    if !state.ext_host.dispatched_activation_events.contains(&key)
+                        && !langs.contains(&lang)
+                    {
+                        langs.push(lang);
+                    }
+                }
+            }
+            langs
+        };
+        for lang in unseen_langs {
+            let event = format!("onLanguage:{lang}");
+            if self
+                .window_state_mut(window)
+                .ext_host
+                .dispatched_activation_events
+                .insert(event.clone())
+            {
+                self.trigger_activation_event(window, &event);
+            }
+        }
+
+        // All VS Code 1.74+ explicit & implicit activation events queued by WorkbenchWindow:
+        // `onView:<id>`, `onUri`, `onWebviewPanel:<type>`, `onFileSystem:<scheme>`,
+        // `onCustomEditor:<type>`, `onDebug*`, `onTaskType:<type>`, `onAuthenticationRequest:<id>`,
+        // `onNotebook*`, `onTerminalProfile:<id>`.
+        let pending_events = window.take_pending_activation_events();
+        for ev in pending_events {
+            self.window_state_mut(window)
+                .ext_host
+                .dispatched_activation_events
+                .insert(ev.clone());
+            self.trigger_activation_event(window, &ev);
+            changed = true;
+        }
+
+        // "onCommand:<cmd>" from THIS window's isolated queued stub invocations — awaits activation
+        // and automatically re-executes the JS command with its original arguments!
+        let pending_cmds: Vec<(String, Option<Value>)> = {
+            let state = self.window_state_mut(window);
+            let mut q = state.ext_host.pending_command_activations.lock();
             if q.is_empty() {
                 Vec::new()
             } else {
                 std::mem::take(&mut *q)
             }
         };
-        for cmd in pending_cmds {
+        for (cmd, args) in pending_cmds {
             let event = format!("onCommand:{cmd}");
-            self.dispatched_activation_events.insert(event.clone());
-            self.trigger_activation_event(window, &event);
+            self.window_state_mut(window)
+                .ext_host
+                .dispatched_activation_events
+                .insert(event);
+            self.trigger_command_activation_and_execute(window, &cmd, args);
             changed = true;
         }
         changed
     }
 
     fn spawn_ext_host(&mut self, window: &WorkbenchWindow) -> bool {
-        if self.config.disable_extensions
-            || self.ext_host_shutting_down
-            || self.ext_host_spawn_failed_permanently
-        {
+        if self.config.disable_extensions {
             return false;
+        }
+        {
+            let state = self.window_state_mut(window);
+            if state.ext_host.shutting_down || state.ext_host.spawn_failed_permanently {
+                return false;
+            }
         }
         if let Some(spawned) = self.spawn_remote_ext_host(window) {
             return spawned;
         }
-        let Some(bridge) = window.language_bridge.as_ref() else {
+        let Some(bridge) = window.language_bridge.as_ref().map(Arc::clone) else {
             return false;
         };
+
+        let locale = window.localizer.locale();
+        let l10n_bundle_path = resolve_l10n_bundle_path(&self.ext_loader.read(), &locale);
+        let roots = bridge.storage_roots();
+        let auto_restart_on_hang = window
+            .config
+            .get::<bool>("extensions.autoRestartOnHang")
+            .unwrap_or(true);
 
         let node_cfg = NodeExtHostConfig {
             node_binary: self.config.node_binary.clone(),
@@ -3018,47 +3848,187 @@ impl RuntimeLoop {
                 .folders()
                 .first()
                 .map(|f| f.path.clone()),
+            l10n_bundle_path,
+            global_storage_root: roots.global_storage_root,
+            workspace_storage_root: roots.workspace_storage_root,
+            logs_root: roots.logs_root,
+            auto_restart_on_hang,
             ..Default::default()
         };
 
+        let base_wd = ExtHostWatchdog::default();
+        let watchdog = ExtHostWatchdog::new(
+            base_wd.heartbeat_interval(),
+            base_wd.unresponsive_threshold(),
+            self.config.max_ext_host_restarts as u32,
+        )
+        .with_auto_restart_enabled(auto_restart_on_hang)
+        .with_backoff(
+            self.config.ext_host_restart_backoff,
+            self.config
+                .ext_host_restart_backoff
+                .saturating_mul(16)
+                .max(Duration::from_secs(30)),
+        );
+
+        let mut supervisor = ExtHostSupervisor::new(Arc::clone(&bridge), node_cfg, watchdog);
         let _guard = self.runtime.handle().enter();
-        match NodeExtHostProcess::spawn(Arc::clone(bridge), node_cfg) {
-            Ok(proc) => {
-                self.ext_host_process = Some(proc);
-                self.ext_host_last_healthy_at = Some(Instant::now());
-                bridge.push_initial_state();
+        match supervisor.start() {
+            Ok(()) => {
+                let pid = supervisor
+                    .process()
+                    .and_then(NodeExtHostProcess::pid)
+                    .unwrap_or(0);
+                let state = self.window_state_mut(window);
+                state.ext_host.running_flag.store(true, Ordering::Release);
+                state.ext_host.pid_cache.store(pid, Ordering::Release);
+                state.ext_host.supervisor = Some(Arc::new(tokio::sync::Mutex::new(supervisor)));
+                state.ext_host.bridge = Some(bridge);
+                state.ext_host.last_healthy_at = Some(Instant::now());
+                state.ext_host.last_supervisor_poll = Some(Instant::now());
                 true
             }
             Err(err) => {
                 eprintln!("Warning: could not start Node.js extension host: {err}");
-                self.ext_host_spawn_failed_permanently = true;
+                self.window_state_mut(window)
+                    .ext_host
+                    .spawn_failed_permanently = true;
                 false
             }
         }
     }
 
-    /// Trigger activation for all loaded extensions matching `event` (e.g. `"*"`,
-    /// `"onLanguage:rust"`, `"onCommand:ext.hello"`), without blocking the UI thread.
-    /// Unsupported extensions in Restricted Mode are withheld until trust is granted.
-    pub fn trigger_activation_event(&mut self, window: &WorkbenchWindow, event: &str) {
-        if self.config.disable_extensions {
+    fn trigger_workspace_contains_activation(
+        &mut self,
+        window: &WorkbenchWindow,
+        workspace_roots: &[PathBuf],
+    ) {
+        if self.config.disable_extensions || workspace_roots.is_empty() {
             return;
         }
+        let Some(bridge) = window.language_bridge.as_ref().map(Arc::clone) else {
+            return;
+        };
         let is_trusted = window.is_workspace_trusted();
         let (matching_ids, any_withheld_by_trust): (Vec<(String, bool)>, bool) = {
             let loader = self.ext_loader.read();
-            let all_matches = loader.extensions_for_event(event);
+            let all_matches = loader.extensions_for_workspace(workspace_roots);
             let mut withheld = false;
             let mut eligible = Vec::new();
             for ext in all_matches {
-                if ext.is_activated {
+                let ext_id = ext.id();
+                if bridge
+                    .env_manager
+                    .get_extension(&ext_id)
+                    .is_some_and(|s| s.is_active)
+                {
                     continue;
                 }
                 if !is_trusted && !ext.is_supported_in_untrusted_workspace() {
                     withheld = true;
                     continue;
                 }
-                eligible.push((ext.id(), ext.manifest.main.is_some()));
+                eligible.push((ext_id, ext.manifest.main.is_some()));
+            }
+            (eligible, withheld)
+        };
+
+        if any_withheld_by_trust {
+            let state = self.window_state_mut(window);
+            if !state
+                .deferred_trust_events
+                .iter()
+                .any(|e| e == "workspaceContains")
+            {
+                state.deferred_trust_events.push("workspaceContains".to_string());
+            }
+        }
+
+        if matching_ids.is_empty() {
+            return;
+        }
+
+        let needs_node = matching_ids.iter().any(|(_, has_main)| *has_main);
+        let should_spawn = {
+            let state = self.window_state_mut(window);
+            needs_node && !state.ext_host.has_host() && state.ext_host.next_restart_at.is_none()
+        };
+        if should_spawn {
+            let _ = self.spawn_ext_host(window);
+        }
+
+        let mut to_track = Vec::new();
+        {
+            let state = self.window_state_mut(window);
+            for (ext_id, _) in &matching_ids {
+                state.ext_host.activated_extension_ids.insert(ext_id.clone());
+                if state
+                    .ext_host
+                    .activating_extension_ids
+                    .lock()
+                    .insert(ext_id.clone())
+                {
+                    to_track.push(ext_id.clone());
+                }
+            }
+        }
+        if to_track.is_empty() {
+            return;
+        }
+
+        // Defense-in-depth: keep bridge trust state synced with window trust, and activate ONLY
+        // the trust-filtered `to_track` IDs so untrusted extensions withheld in Restricted Mode
+        // can never be activated alongside an untrusted-safe workspaceContains extension.
+        bridge.set_workspace_trusted(is_trusted);
+        let activating = Arc::clone(&self.window_state_mut(window).ext_host.activating_extension_ids);
+        let wake = Arc::clone(&self.wake_callback);
+        self.runtime.handle().spawn(async move {
+            for id in &to_track {
+                let _ = bridge
+                    .activate_extension_for_event(id, Some("workspaceContains"))
+                    .await;
+            }
+            {
+                let mut guard = activating.lock();
+                for id in &to_track {
+                    guard.remove(id);
+                }
+            }
+            if let Some(cb) = wake.lock().as_ref().cloned() {
+                cb();
+            }
+        });
+    }
+
+    /// Trigger activation for all loaded extensions matching `event` (e.g. `"*"`,
+    /// `"onStartupFinished"`, `"onLanguage:rust"`, `"onCommand:ext.hello"`, `"onView:..."`),
+    /// without blocking the UI thread. Unsupported extensions in Restricted Mode are withheld
+    /// until trust is granted.
+    pub fn trigger_activation_event(&mut self, window: &WorkbenchWindow, event: &str) {
+        if self.config.disable_extensions {
+            return;
+        }
+        let is_trusted = window.is_workspace_trusted();
+        let bridge_opt = window.language_bridge.clone();
+        let (matching_ids, any_withheld_by_trust): (Vec<(String, bool)>, bool) = {
+            let loader = self.ext_loader.read();
+            let all_matches = loader.extensions_for_event(event);
+            let mut withheld = false;
+            let mut eligible = Vec::new();
+            for ext in all_matches {
+                let ext_id = ext.id();
+                let already_active_in_window = bridge_opt
+                    .as_ref()
+                    .and_then(|b| b.env_manager.get_extension(&ext_id))
+                    .is_some_and(|s| s.is_active);
+                if already_active_in_window {
+                    continue;
+                }
+                if !is_trusted && !ext.is_supported_in_untrusted_workspace() {
+                    withheld = true;
+                    continue;
+                }
+                eligible.push((ext_id, ext.manifest.main.is_some()));
             }
             (eligible, withheld)
         };
@@ -3075,34 +4045,133 @@ impl RuntimeLoop {
         }
 
         let needs_node = matching_ids.iter().any(|(_, has_main)| *has_main);
-        if needs_node && self.ext_host_process.is_none() && self.ext_host_next_restart_at.is_none()
-        {
+        let should_spawn = {
+            let state = self.window_state_mut(window);
+            needs_node && !state.ext_host.has_host() && state.ext_host.next_restart_at.is_none()
+        };
+        if should_spawn {
             let _ = self.spawn_ext_host(window);
         }
 
         for (ext_id, _) in matching_ids {
-            self.activated_extension_ids.insert(ext_id.clone());
-            self.spawn_activate_extension(window, &ext_id);
+            self.window_state_mut(window)
+                .ext_host
+                .activated_extension_ids
+                .insert(ext_id.clone());
+            self.spawn_activate_extension(window, &ext_id, Some(event));
         }
     }
 
-    fn spawn_activate_extension(&self, window: &WorkbenchWindow, ext_id: &str) {
+    fn trigger_command_activation_and_execute(
+        &mut self,
+        window: &WorkbenchWindow,
+        cmd_id: &str,
+        args: Option<Value>,
+    ) {
+        if self.config.disable_extensions {
+            return;
+        }
         let Some(bridge) = window.language_bridge.as_ref().map(Arc::clone) else {
             return;
         };
-        if !self
-            .activating_extension_ids
-            .lock()
-            .insert(ext_id.to_string())
+        let event = format!("onCommand:{cmd_id}");
+        let is_trusted = window.is_workspace_trusted();
+        let (matching_ids, any_withheld_by_trust): (Vec<(String, bool)>, bool) = {
+            let loader = self.ext_loader.read();
+            let all_matches = loader.extensions_for_event(&event);
+            let mut withheld = false;
+            let mut eligible = Vec::new();
+            for ext in all_matches {
+                let ext_id = ext.id();
+                if bridge
+                    .env_manager
+                    .get_extension(&ext_id)
+                    .is_some_and(|s| s.is_active)
+                {
+                    continue;
+                }
+                if !is_trusted && !ext.is_supported_in_untrusted_workspace() {
+                    withheld = true;
+                    continue;
+                }
+                eligible.push((ext_id, ext.manifest.main.is_some()));
+            }
+            (eligible, withheld)
+        };
+
+        if any_withheld_by_trust {
+            let state = self.window_state_mut(window);
+            if !state.deferred_trust_events.iter().any(|e| e == &event) {
+                state.deferred_trust_events.push(event.clone());
+            }
+        }
+
+        let needs_node = matching_ids.iter().any(|(_, has_main)| *has_main);
+        let should_spawn = {
+            let state = self.window_state_mut(window);
+            needs_node && !state.ext_host.has_host() && state.ext_host.next_restart_at.is_none()
+        };
+        if should_spawn {
+            let _ = self.spawn_ext_host(window);
+        }
+
+        let ids: Vec<String> = matching_ids.into_iter().map(|(id, _)| id).collect();
         {
+            let state = self.window_state_mut(window);
+            for ext_id in &ids {
+                state.ext_host.activated_extension_ids.insert(ext_id.clone());
+                state.ext_host.activating_extension_ids.lock().insert(ext_id.clone());
+            }
+        }
+
+        let arg_vec: Vec<Value> = match args {
+            Some(Value::Array(arr)) => arr,
+            Some(Value::Null) | None => Vec::new(),
+            Some(other) => vec![other],
+        };
+        let cmd_owned = cmd_id.to_string();
+        let activating = Arc::clone(&self.window_state_mut(window).ext_host.activating_extension_ids);
+        let wake = Arc::clone(&self.wake_callback);
+        self.runtime.handle().spawn(async move {
+            for ext_id in &ids {
+                let _ = bridge
+                    .activate_extension_for_event(ext_id, Some(&event))
+                    .await;
+                activating.lock().remove(ext_id);
+            }
+            if bridge.rpc_bridge.has_active_transport() {
+                bridge.rpc_bridge.sync_incoming_notifications().await;
+            }
+            if bridge.is_js_command(&cmd_owned) {
+                let _ = bridge.request_execute_command(&cmd_owned, arg_vec).await;
+            }
+            if let Some(cb) = wake.lock().as_ref().cloned() {
+                cb();
+            }
+        });
+    }
+
+    fn spawn_activate_extension(
+        &mut self,
+        window: &WorkbenchWindow,
+        ext_id: &str,
+        activation_event: Option<&str>,
+    ) {
+        let Some(bridge) = window.language_bridge.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let activating = Arc::clone(&self.window_state_mut(window).ext_host.activating_extension_ids);
+        if !activating.lock().insert(ext_id.to_string()) {
             return;
         }
 
         let id = ext_id.to_string();
-        let activating = Arc::clone(&self.activating_extension_ids);
+        let ev_owned = activation_event.map(ToString::to_string);
         let wake = Arc::clone(&self.wake_callback);
         self.runtime.handle().spawn(async move {
-            let _ = bridge.activate_extension(&id).await;
+            let _ = bridge
+                .activate_extension_for_event(&id, ev_owned.as_deref())
+                .await;
             activating.lock().remove(&id);
             if let Some(cb) = wake.lock().as_ref().cloned() {
                 cb();
@@ -3110,37 +4179,34 @@ impl RuntimeLoop {
         });
     }
 
-    /// Gracefully shut down watcher and child processes synchronously.
+    /// Gracefully shut down watchers, deactivate extensions, and stop all per-window child
+    /// processes synchronously.
     pub fn shutdown(&mut self, window: &mut WorkbenchWindow) {
-        self.ext_host_shutting_down = true;
         let _ = self.flush_pending_settings_writes(window);
         finalize_window_hot_exit(window, true);
         let _ = save_workbench_state(window);
         crate::crash_recovery::clear_panic_hook_target();
-        for mut state in self.window_states.drain().map(|(_, s)| s) {
+        let drained: Vec<PerWindowRuntimeState> =
+            self.window_states.drain().map(|(_, s)| s).collect();
+        for mut state in drained {
+            self.shutdown_ext_host_state_sync(&mut state, "shutdown");
             state.dispose();
-        }
-        if let Some(mut proc) = self.ext_host_process.take() {
-            if let RuntimeHandle::Owned(ref rt) = self.runtime {
-                let _ = tokio::task::block_in_place(|| rt.block_on(proc.shutdown()));
-            } else {
-                drop(proc);
-            }
         }
         self.close_remote(window);
     }
 
-    /// Gracefully shut down watcher and child processes from an async context.
+    /// Gracefully shut down watchers, deactivate extensions, and stop all per-window child
+    /// processes from an async context.
     pub async fn shutdown_async(&mut self, window: &mut WorkbenchWindow) {
-        self.ext_host_shutting_down = true;
         let _ = self.flush_pending_settings_writes(window);
         let _ = save_workbench_state(window);
-        for mut state in self.window_states.drain().map(|(_, s)| s) {
+        let drained: Vec<PerWindowRuntimeState> =
+            self.window_states.drain().map(|(_, s)| s).collect();
+        for mut state in drained {
+            Self::shutdown_ext_host_state_async(&mut state, "shutdown").await;
             state.dispose();
         }
-        if let Some(mut proc) = self.ext_host_process.take() {
-            let _ = proc.shutdown().await;
-        }
+        self.close_remote(window);
     }
 }
 
@@ -3159,26 +4225,14 @@ fn push_warning_notification(window: &mut WorkbenchWindow, message: impl Into<St
     let msg = message.into();
     if let Some(bridge) = window.language_bridge.clone() {
         let payload = serde_json::json!({ "message": msg });
-        let is_pending = {
-            let mut fut = Box::pin(
-                bridge
-                    .window_manager
-                    .handle_rpc_call("window.showWarningMessage", &payload),
-            );
-            let waker = noop_waker();
-            let mut cx = Context::from_waker(&waker);
-            matches!(Pin::as_mut(&mut fut).poll(&mut cx), Poll::Pending)
-        };
-        if is_pending {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let wm = Arc::clone(&bridge.window_manager);
-                handle.spawn(async move {
-                    let _ = wm
-                        .handle_rpc_call("window.showWarningMessage", &payload)
-                        .await;
-                });
-            }
-        }
+        let mut fut = Box::pin(
+            bridge
+                .window_manager
+                .handle_rpc_call("window.showWarningMessage", &payload),
+        );
+        let waker = noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let _ = Pin::as_mut(&mut fut).poll(&mut cx);
         window.sync_window_manager();
     } else {
         let state = rustcode_ext_host::window::ExtNotificationState {
@@ -3645,23 +4699,29 @@ exports.activate = (context) => {
             }
             assert!(shared_loader.read().is_activated("TestPub.lang-ext"));
 
-            // Simulate crash by replacing process with a short-lived exited process or shutting it down unexpectedly
-            if let Some(mut proc) = rt_loop.ext_host_process.take() {
-                let _ = proc.shutdown().await;
-                // Re-attach the already-stopped process so RuntimeLoop observes `!proc.is_running()`
-                rt_loop.ext_host_process = Some(proc);
+            // Simulate unexpected crash of the supervised Node.js extension host process;
+            // `ExtHostSupervisor::poll_and_recover` detects `!proc.is_running()`, waits backoff,
+            // respawns, and re-hydrates previously active extensions.
+            if let Some(sup) = rt_loop
+                .window_state(&win)
+                .and_then(|s| s.ext_host.supervisor.clone())
+            {
+                let mut guard = sup.lock().await;
+                if let Some(proc) = guard.process_mut() {
+                    let _ = proc.force_kill().await;
+                }
             }
-            for _ in 0..60 {
+            for _ in 0..80 {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 rt_loop.tick(&mut win);
-                if rt_loop.ext_host_restart_count() >= 1
-                    && rt_loop.is_ext_host_running()
+                if rt_loop.ext_host_restart_count_for_window(&win) >= 1
+                    && rt_loop.is_ext_host_running_for_window(&win)
                     && shared_loader.read().is_activated("TestPub.lang-ext")
                 {
                     break;
                 }
             }
-            assert!(rt_loop.ext_host_restart_count() >= 1);
+            assert!(rt_loop.ext_host_restart_count_for_window(&win) >= 1);
             assert!(shared_loader.read().is_activated("TestPub.lang-ext"));
         }
 

@@ -1,6 +1,8 @@
 //! DAP (Debug Adapter Protocol) Workbench Integration: Floating toolbar, Debug Sidebar, and Debug Console.
 
 use parking_lot::RwLock;
+use rustcode_ext_host::debug::{ExtDebugBreakpoint, ExtDebugSessionState};
+use rustcode_ext_host::manifest::DebuggerContribution;
 use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point, Quad, Rect, Rgba,
     Scene, Shadow, View, WorkbenchThemeStyles,
@@ -361,6 +363,8 @@ impl View for DebugToolbarView {
 pub struct DebugSidebarView {
     pub session: DebugSessionState,
     pub launch_configurations: Vec<LaunchConfiguration>,
+    pub contributed_debuggers: Vec<DebuggerContribution>,
+    pub ext_sessions: Vec<ExtDebugSessionState>,
     pub active_launch_config_index: Option<usize>,
     pub variables_collapsed: bool,
     pub callstack_collapsed: bool,
@@ -385,6 +389,8 @@ impl DebugSidebarView {
         Self {
             session,
             launch_configurations: Vec::new(),
+            contributed_debuggers: Vec::new(),
+            ext_sessions: Vec::new(),
             active_launch_config_index: None,
             variables_collapsed: false,
             callstack_collapsed: false,
@@ -392,6 +398,74 @@ impl DebugSidebarView {
             last_action: None,
             localizer: Localizer::default(),
             click_targets: RwLock::new(Vec::new()),
+        }
+    }
+
+    /// Register extension-contributed `contributes.debuggers` metadata and seed any
+    /// `initialConfigurations` into `launch_configurations` when not already present.
+    pub fn register_contributed_debuggers(&mut self, debuggers: &[DebuggerContribution]) {
+        for dbg in debuggers {
+            if let Some(existing) = self
+                .contributed_debuggers
+                .iter_mut()
+                .find(|d| d.debugger_type == dbg.debugger_type)
+            {
+                *existing = dbg.clone();
+            } else {
+                self.contributed_debuggers.push(dbg.clone());
+            }
+            if let Some(init_val) = &dbg.initial_configurations {
+                let items: Vec<&serde_json::Value> = match init_val {
+                    serde_json::Value::Array(arr) => arr.iter().collect(),
+                    obj @ serde_json::Value::Object(_) => vec![obj],
+                    _ => Vec::new(),
+                };
+                for item in items {
+                    if let Ok(cfg) = serde_json::from_value::<LaunchConfiguration>(item.clone()) {
+                        if !self
+                            .launch_configurations
+                            .iter()
+                            .any(|c| c.name == cfg.name && c.adapter_type == cfg.adapter_type)
+                        {
+                            self.launch_configurations.push(cfg);
+                        }
+                    }
+                }
+            }
+        }
+        if self.active_launch_config_index.is_none() && !self.launch_configurations.is_empty() {
+            self.active_launch_config_index = Some(0);
+        }
+    }
+
+    /// Sync active extension debug sessions and breakpoints from `ExtHostDebugManager`.
+    pub fn sync_ext_debug_state(
+        &mut self,
+        sessions: Vec<ExtDebugSessionState>,
+        breakpoints: &[ExtDebugBreakpoint],
+    ) {
+        let has_active_ext = sessions.iter().any(|s| s.is_active && !s.is_terminated);
+        self.ext_sessions = sessions;
+        if has_active_ext {
+            self.session.is_active = true;
+        }
+        for bp in breakpoints {
+            if let (Some(uri), Some(line)) = (bp.uri.as_deref(), bp.line) {
+                let path = rustcode_platform::file_uri_to_path(uri)
+                    .to_string_lossy()
+                    .to_string();
+                let entry = self.session.breakpoints.entry(path).or_default();
+                let dap_line = line + 1;
+                if !entry.iter().any(|existing| existing.line == dap_line) {
+                    entry.push(SourceBreakpoint {
+                        line: dap_line,
+                        column: bp.character.map(|c| c + 1),
+                        condition: bp.condition.clone(),
+                        hit_condition: bp.hit_condition.clone(),
+                        log_message: bp.log_message.clone(),
+                    });
+                }
+            }
         }
     }
 

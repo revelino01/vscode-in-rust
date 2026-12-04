@@ -156,8 +156,15 @@ struct KeybindingEntryRaw {
 
 #[derive(Clone)]
 pub struct KeybindingService {
+    /// Built-in default keybindings (lowest priority).
     bindings: Arc<RwLock<Vec<ResolvedKeybinding>>>,
     raw_entries: Arc<RwLock<Vec<KeybindingEntryRaw>>>,
+    /// Extension-contributed keybindings (override built-in defaults, overridden by user bindings).
+    extension_bindings: Arc<RwLock<Vec<ResolvedKeybinding>>>,
+    extension_raw_entries: Arc<RwLock<Vec<KeybindingEntryRaw>>>,
+    /// User-configured keybindings (highest priority — always win over extensions & defaults).
+    user_bindings: Arc<RwLock<Vec<ResolvedKeybinding>>>,
+    user_raw_entries: Arc<RwLock<Vec<KeybindingEntryRaw>>>,
     pending_chord: Arc<RwLock<Option<KeyCombo>>>,
 }
 
@@ -167,24 +174,132 @@ impl Default for KeybindingService {
     }
 }
 
+fn parse_when_clause(when: Option<&str>) -> Option<ContextKeyExpr> {
+    when.map(str::trim)
+        .filter(|w| !w.is_empty())
+        .and_then(|w| ContextKeyExpr::parse(w).ok())
+}
+
 impl KeybindingService {
     pub fn new() -> Self {
         Self {
             bindings: Arc::new(RwLock::new(Vec::new())),
             raw_entries: Arc::new(RwLock::new(Vec::new())),
+            extension_bindings: Arc::new(RwLock::new(Vec::new())),
+            extension_raw_entries: Arc::new(RwLock::new(Vec::new())),
+            user_bindings: Arc::new(RwLock::new(Vec::new())),
+            user_raw_entries: Arc::new(RwLock::new(Vec::new())),
             pending_chord: Arc::new(RwLock::new(None)),
         }
     }
 
-    /// Register a single keybinding.
+    /// Register a single user-priority keybinding.
     pub fn register(&self, binding: ResolvedKeybinding) {
-        self.raw_entries.write().push(KeybindingEntryRaw {
+        self.user_raw_entries.write().push(KeybindingEntryRaw {
             key: binding.chord.to_display_string(),
             command: binding.command.clone(),
             args: binding.args.clone(),
             when: None,
         });
-        self.bindings.write().push(binding);
+        self.user_bindings.write().push(binding);
+    }
+
+    /// Register a single user-priority keybinding with optional `when` clause and `args`.
+    pub fn register_with_meta(
+        &self,
+        key: &str,
+        command: &str,
+        when: Option<&str>,
+        args: Option<Value>,
+    ) -> bool {
+        let command = command.trim();
+        if command.is_empty() {
+            return false;
+        }
+        let Some(chord) = KeyChord::parse(key) else {
+            return false;
+        };
+        let parsed_when = parse_when_clause(when);
+        let raw_when = when
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(ToString::to_string);
+        self.user_raw_entries.write().push(KeybindingEntryRaw {
+            key: key.trim().to_string(),
+            command: command.to_string(),
+            args: args.clone(),
+            when: raw_when,
+        });
+        self.user_bindings.write().push(ResolvedKeybinding {
+            chord,
+            command: command.to_string(),
+            args,
+            when: parsed_when,
+        });
+        true
+    }
+
+    /// Register an extension-contributed keybinding (selecting OS-specific `mac`/`win`/`linux`
+    /// override when provided, falling back to `key`) into the extension layer beneath user
+    /// bindings and above built-in defaults.
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_extension_keybinding(
+        &self,
+        key: &str,
+        mac: Option<&str>,
+        win: Option<&str>,
+        linux: Option<&str>,
+        command: &str,
+        when: Option<&str>,
+        args: Option<Value>,
+    ) -> bool {
+        let _ = (mac, win, linux);
+        let selected_key = {
+            #[cfg(target_os = "macos")]
+            {
+                mac.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(key)
+            }
+            #[cfg(target_os = "windows")]
+            {
+                win.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(key)
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                linux.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(key)
+            }
+        };
+        let command = command.trim();
+        if command.is_empty() {
+            return false;
+        }
+        let Some(chord) = KeyChord::parse(selected_key) else {
+            return false;
+        };
+        let parsed_when = parse_when_clause(when);
+        let raw_when = when
+            .map(str::trim)
+            .filter(|w| !w.is_empty())
+            .map(ToString::to_string);
+        self.extension_raw_entries.write().push(KeybindingEntryRaw {
+            key: selected_key.trim().to_string(),
+            command: command.to_string(),
+            args: args.clone(),
+            when: raw_when,
+        });
+        self.extension_bindings.write().push(ResolvedKeybinding {
+            chord,
+            command: command.to_string(),
+            args,
+            when: parsed_when,
+        });
+        true
+    }
+
+    /// Remove all extension-contributed keybindings while preserving built-in defaults and user bindings.
+    pub fn clear_extension_keybindings(&self) {
+        self.extension_bindings.write().clear();
+        self.extension_raw_entries.write().clear();
+        *self.pending_chord.write() = None;
     }
 
     fn matches_command_or_alias(candidate: &str, requested: &str) -> bool {
@@ -221,37 +336,64 @@ impl KeybindingService {
     /// Lookup formatted keybinding display string for a command ID (falling back to canonical aliases).
     pub fn lookup_keybinding(&self, command: &str) -> Option<String> {
         let bindings = self.bindings.read();
-        if let Some(b) = bindings.iter().find(|b| b.command == command) {
+        let ext = self.extension_bindings.read();
+        let user = self.user_bindings.read();
+        if let Some(b) = bindings
+            .iter()
+            .chain(ext.iter())
+            .chain(user.iter())
+            .find(|b| b.command == command)
+        {
             return Some(b.chord.to_display_string());
         }
         bindings
             .iter()
+            .chain(ext.iter())
+            .chain(user.iter())
             .find(|b| Self::matches_command_or_alias(&b.command, command))
             .map(|b| b.chord.to_display_string())
     }
 
-    /// The binding that wins for `command` (the one registered last, with alias fallback).
+    /// The binding that wins for `command` (user > extension > built-in default, last registered within each layer).
     pub fn effective_keybinding(&self, command: &str) -> Option<String> {
         let bindings = self.bindings.read();
-        if let Some(b) = bindings.iter().rev().find(|b| b.command == command) {
-            return Some(b.chord.to_display_string());
-        }
-        bindings
+        let ext = self.extension_bindings.read();
+        let user = self.user_bindings.read();
+        if let Some(b) = user
             .iter()
             .rev()
+            .chain(ext.iter().rev())
+            .chain(bindings.iter().rev())
+            .find(|b| b.command == command)
+        {
+            return Some(b.chord.to_display_string());
+        }
+        user.iter()
+            .rev()
+            .chain(ext.iter().rev())
+            .chain(bindings.iter().rev())
             .find(|b| Self::matches_command_or_alias(&b.command, command))
             .map(|b| b.chord.to_display_string())
     }
 
-    /// The `when` clause of the binding registered last for `command` (with alias fallback).
+    /// The `when` clause of the winning binding for `command` (with alias fallback).
     pub fn when_clause(&self, command: &str) -> Option<String> {
         let entries = self.raw_entries.read();
-        if let Some(e) = entries.iter().rev().find(|e| e.command == command) {
-            return e.when.clone();
-        }
-        entries
+        let ext = self.extension_raw_entries.read();
+        let user = self.user_raw_entries.read();
+        if let Some(e) = user
             .iter()
             .rev()
+            .chain(ext.iter().rev())
+            .chain(entries.iter().rev())
+            .find(|e| e.command == command)
+        {
+            return e.when.clone();
+        }
+        user.iter()
+            .rev()
+            .chain(ext.iter().rev())
+            .chain(entries.iter().rev())
             .find(|e| Self::matches_command_or_alias(&e.command, command))
             .and_then(|e| e.when.clone())
     }
@@ -259,7 +401,13 @@ impl KeybindingService {
     /// Export currently loaded keybindings as a JSON array matching `keybindings.json`.
     pub fn export_json(&self) -> Value {
         let entries = self.raw_entries.read();
-        serde_json::to_value(&*entries).unwrap_or_else(|_| Value::Array(Vec::new()))
+        let ext = self.extension_raw_entries.read();
+        let user = self.user_raw_entries.read();
+        let mut combined = Vec::with_capacity(entries.len() + ext.len() + user.len());
+        combined.extend(entries.iter().cloned());
+        combined.extend(ext.iter().cloned());
+        combined.extend(user.iter().cloned());
+        serde_json::to_value(&combined).unwrap_or_else(|_| Value::Array(Vec::new()))
     }
 
     /// Replace all loaded keybindings from a JSON string (supports JSONC).
@@ -267,14 +415,22 @@ impl KeybindingService {
         let (resolved, raw) = Self::parse_entries(json_str)?;
         *self.bindings.write() = resolved;
         *self.raw_entries.write() = raw;
+        self.extension_bindings.write().clear();
+        self.extension_raw_entries.write().clear();
+        self.user_bindings.write().clear();
+        self.user_raw_entries.write().clear();
         *self.pending_chord.write() = None;
         Ok(())
     }
 
-    /// Clear all registered keybindings.
+    /// Clear all registered keybindings across all layers.
     pub fn clear(&self) {
         self.bindings.write().clear();
         self.raw_entries.write().clear();
+        self.extension_bindings.write().clear();
+        self.extension_raw_entries.write().clear();
+        self.user_bindings.write().clear();
+        self.user_raw_entries.write().clear();
         *self.pending_chord.write() = None;
     }
 
@@ -285,7 +441,7 @@ impl KeybindingService {
         let mut resolved = Vec::new();
         for raw in &entries {
             if let Some(chord) = KeyChord::parse(&raw.key) {
-                let when = raw.when.as_deref().and_then(|w| ContextKeyExpr::parse(w).ok());
+                let when = parse_when_clause(raw.when.as_deref());
                 resolved.push(ResolvedKeybinding {
                     chord,
                     command: raw.command.clone(),
@@ -297,7 +453,7 @@ impl KeybindingService {
         Ok((resolved, entries))
     }
 
-    /// Load keybindings from a JSON string matching VS Code's `keybindings.json` format (supports JSONC).
+    /// Load default keybindings from a JSON string matching VS Code's `keybindings.json` format (supports JSONC).
     pub fn load_keybindings_json(&self, json_str: &str) -> Result<(), String> {
         let (resolved, raw) = Self::parse_entries(json_str)?;
         self.bindings.write().extend(resolved);
@@ -305,12 +461,16 @@ impl KeybindingService {
         Ok(())
     }
 
-    /// Load user keybindings from a `keybindings.json` file on disk (JSONC-tolerant).
+    /// Load user keybindings from a `keybindings.json` file on disk (JSONC-tolerant) into
+    /// the highest-priority user layer (always winning over extension & default bindings).
     /// Gracefully ignores missing files by returning `Ok(false)`.
     pub fn load_user_keybindings_from_disk(&self, path: &Path) -> Result<bool, String> {
         match std::fs::read_to_string(path) {
             Ok(content) => {
-                self.load_keybindings_json(&content)?;
+                let (resolved, raw) = Self::parse_entries(&content)?;
+                *self.user_bindings.write() = resolved;
+                *self.user_raw_entries.write() = raw;
+                *self.pending_chord.write() = None;
                 Ok(true)
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -345,63 +505,88 @@ impl KeybindingService {
         crate::configuration::atomic_write_text(path, &updated)
     }
 
-    /// Process a key press event. Returns Some(command_id) if a binding triggered,
-    /// or None if no match or if awaiting the second key of a chord.
-    pub fn handle_key(&self, key: &KeyCombo, context: &ContextKeyService) -> Option<String> {
+    /// Process a key press event, returning `Some((command_id, args))` if a binding triggered,
+    /// or `None` if no match or if awaiting the second key of a chord.
+    ///
+    /// Resolution priority: user bindings > extension bindings > built-in defaults.
+    pub fn handle_key_with_args(
+        &self,
+        key: &KeyCombo,
+        context: &ContextKeyService,
+    ) -> Option<(String, Option<Value>)> {
         let mut pending = self.pending_chord.write();
+        let bindings = self.bindings.read();
+        let ext = self.extension_bindings.read();
+        let user = self.user_bindings.read();
 
         if let Some(first_key) = pending.take() {
-            // We were in a chord, looking for chord match
             let current_chord = KeyChord {
                 first: first_key,
                 second: Some(key.clone()),
             };
 
-            let bindings = self.bindings.read();
-            for binding in bindings.iter().rev() {
+            for binding in user
+                .iter()
+                .rev()
+                .chain(ext.iter().rev())
+                .chain(bindings.iter().rev())
+            {
                 if binding.chord == current_chord {
                     if let Some(ref when) = binding.when {
                         if !when.evaluate(context) {
                             continue;
                         }
                     }
-                    return Some(binding.command.clone());
+                    return Some((binding.command.clone(), binding.args.clone()));
                 }
             }
             return None;
         }
 
-        // Check if this key could be the first part of a two-key chord
-        let bindings = self.bindings.read();
         // Only chords that apply in this context may swallow their first key.
-        let is_chord_prefix = bindings.iter().any(|b| {
-            b.chord.second.is_some()
-                && b.chord.first == *key
-                && b.when.as_ref().is_none_or(|when| when.evaluate(context))
-        });
+        let is_chord_prefix = user
+            .iter()
+            .chain(ext.iter())
+            .chain(bindings.iter())
+            .any(|b| {
+                b.chord.second.is_some()
+                    && b.chord.first == *key
+                    && b.when.as_ref().is_none_or(|when| when.evaluate(context))
+            });
         if is_chord_prefix {
             *pending = Some(key.clone());
             return None;
         }
 
-        // Match single key combo
         let single_chord = KeyChord {
             first: key.clone(),
             second: None,
         };
 
-        for binding in bindings.iter().rev() {
+        for binding in user
+            .iter()
+            .rev()
+            .chain(ext.iter().rev())
+            .chain(bindings.iter().rev())
+        {
             if binding.chord == single_chord {
                 if let Some(ref when) = binding.when {
                     if !when.evaluate(context) {
                         continue;
                     }
                 }
-                return Some(binding.command.clone());
+                return Some((binding.command.clone(), binding.args.clone()));
             }
         }
 
         None
+    }
+
+    /// Process a key press event. Returns Some(command_id) if a binding triggered,
+    /// or None if no match or if awaiting the second key of a chord.
+    pub fn handle_key(&self, key: &KeyCombo, context: &ContextKeyService) -> Option<String> {
+        self.handle_key_with_args(key, context)
+            .map(|(command, _)| command)
     }
 }
 
@@ -715,6 +900,152 @@ mod tests {
 
         std::fs::write(&malformed, "[ { \"key\": ").unwrap();
         assert!(service.load_user_keybindings_from_disk(&malformed).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_extension_keybindings_args_and_user_override_priority() {
+        let svc = KeybindingService::new();
+        let ctx = ContextKeyService::new();
+        ctx.set_bool("editorTextFocus", true);
+
+        // 1. Built-in default binding on ctrl+alt+k
+        svc.load_keybindings_json(
+            r#"[{"key": "ctrl+alt+k", "command": "builtin.action"}]"#,
+        )
+        .unwrap();
+
+        // 2. Extension binding overrides built-in default and carries args + platform key
+        assert!(svc.register_extension_keybinding(
+            "ctrl+alt+k",
+            None,
+            None,
+            None,
+            "ext.overrideAction",
+            Some("editorTextFocus"),
+            Some(serde_json::json!({ "source": "extension" })),
+        ));
+        let combo = KeyCombo::parse("ctrl+alt+k").unwrap();
+        assert_eq!(
+            svc.handle_key_with_args(&combo, &ctx),
+            Some((
+                "ext.overrideAction".to_string(),
+                Some(serde_json::json!({ "source": "extension" }))
+            ))
+        );
+        assert_eq!(
+            svc.handle_key(&combo, &ctx),
+            Some("ext.overrideAction".to_string())
+        );
+
+        // 3. Platform-specific override selects current OS key
+        assert!(svc.register_extension_keybinding(
+            "ctrl+alt+1",
+            Some("cmd+alt+9"),
+            Some("ctrl+alt+9"),
+            Some("ctrl+alt+8"),
+            "ext.platformAction",
+            None,
+            Some(serde_json::json!(["arg1"])),
+        ));
+        let expected_os_key = {
+            #[cfg(target_os = "macos")]
+            {
+                "cmd+alt+9"
+            }
+            #[cfg(target_os = "windows")]
+            {
+                "ctrl+alt+9"
+            }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                "ctrl+alt+8"
+            }
+        };
+        assert_eq!(
+            svc.handle_key_with_args(&KeyCombo::parse(expected_os_key).unwrap(), &ctx),
+            Some((
+                "ext.platformAction".to_string(),
+                Some(serde_json::json!(["arg1"]))
+            ))
+        );
+
+        // 4. User keybindings.json loaded from disk ALWAYS wins over extension keybindings,
+        //    even when an extension registers another binding AFTER user keybindings are loaded!
+        let dir = std::env::temp_dir().join(format!("rustcode_kb_prio_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let user_kb = dir.join("keybindings.json");
+        std::fs::write(
+            &user_kb,
+            r#"[
+                {
+                    "key": "ctrl+alt+k",
+                    "command": "user.customAction",
+                    "args": { "from": "user" }
+                }
+            ]"#,
+        )
+        .unwrap();
+        assert!(svc.load_user_keybindings_from_disk(&user_kb).unwrap());
+
+        // Extension registers ANOTHER binding on ctrl+alt+k afterwards
+        assert!(svc.register_extension_keybinding(
+            "ctrl+alt+k",
+            None,
+            None,
+            None,
+            "ext.lateAction",
+            None,
+            None,
+        ));
+        // User binding MUST STILL WIN!
+        assert_eq!(
+            svc.handle_key_with_args(&combo, &ctx),
+            Some((
+                "user.customAction".to_string(),
+                Some(serde_json::json!({ "from": "user" }))
+            ))
+        );
+
+        // 5. register_with_meta registers user-priority binding with when + args
+        assert!(svc.register_with_meta(
+            "ctrl+alt+m",
+            "user.metaCmd",
+            Some("editorTextFocus"),
+            Some(serde_json::json!({ "n": 42 })),
+        ));
+        assert!(svc.register_extension_keybinding(
+            "ctrl+alt+m",
+            None,
+            None,
+            None,
+            "ext.shadowAttempt",
+            None,
+            None,
+        ));
+        let m_combo = KeyCombo::parse("ctrl+alt+m").unwrap();
+        assert_eq!(
+            svc.handle_key_with_args(&m_combo, &ctx),
+            Some((
+                "user.metaCmd".to_string(),
+                Some(serde_json::json!({ "n": 42 }))
+            ))
+        );
+
+        // 6. clear_extension_keybindings removes only extension bindings, keeping defaults & user
+        svc.clear_extension_keybindings();
+        assert_eq!(
+            svc.handle_key_with_args(&KeyCombo::parse(expected_os_key).unwrap(), &ctx),
+            None
+        );
+        assert_eq!(
+            svc.handle_key_with_args(&m_combo, &ctx),
+            Some((
+                "user.metaCmd".to_string(),
+                Some(serde_json::json!({ "n": 42 }))
+            ))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

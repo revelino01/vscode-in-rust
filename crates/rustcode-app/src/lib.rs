@@ -28,7 +28,7 @@ use rustcode_workbench::window::WindowCommandSink;
 pub use rustcode_workbench::WorkbenchWindow;
 use rustcode_workbench::FileExplorer;
 use serde_json::json;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 
 pub struct RustCodeContext {
@@ -55,6 +55,22 @@ pub struct RustCodeContext {
     pub disposables: Arc<Mutex<DisposableStore>>,
     window_sinks: Arc<Mutex<Vec<Weak<WindowCommandSink>>>>,
     active_window_sink: Arc<Mutex<Option<Weak<WindowCommandSink>>>>,
+    /// Tracks whether `self.language_bridge` has already been claimed by the primary window;
+    /// subsequent windows automatically receive their own isolated `LanguageFeatureBridge`.
+    primary_bridge_claimed: Arc<AtomicBool>,
+    /// Shared live `ExtensionLoader` attached by `bootstrap_app` so secondary windows see
+    /// hot-installed extensions and share the same manifest index while keeping isolated hosts.
+    shared_ext_loader: Arc<parking_lot::RwLock<Option<Arc<parking_lot::RwLock<ExtensionLoader>>>>>,
+    /// Environment configuration propagated to isolated per-window bridges created after bootstrap.
+    window_bridge_env: Arc<Mutex<Option<WindowBridgeEnv>>>,
+}
+
+#[derive(Clone)]
+struct WindowBridgeEnv {
+    app_paths: rustcode_platform::os_ux::AppPaths,
+    storage_backend: Arc<dyn rustcode_platform::storage::StorageBackend>,
+    clipboard_backend: Arc<dyn rustcode_platform::os_ux::ClipboardBackend>,
+    use_os_backends: bool,
 }
 
 impl Default for RustCodeContext {
@@ -177,9 +193,82 @@ impl RustCodeContext {
             disposables,
             window_sinks,
             active_window_sink,
+            primary_bridge_claimed: Arc::new(AtomicBool::new(false)),
+            shared_ext_loader: Arc::new(parking_lot::RwLock::new(None)),
+            window_bridge_env: Arc::new(Mutex::new(None)),
         };
         ctx.register_builtin_commands();
         ctx
+    }
+
+    /// Share the live `ExtensionLoader` with newly constructed per-window bridges.
+    pub fn set_shared_extension_loader(
+        &self,
+        loader: Arc<parking_lot::RwLock<ExtensionLoader>>,
+    ) {
+        *self.shared_ext_loader.write() = Some(loader);
+    }
+
+    /// Record bootstrap OS/storage/clipboard settings so secondary windows automatically receive
+    /// isolated storage roots, SQLite Memento persistence, OS keyring secrets, and interactive
+    /// `await_responses` handling on their own `LanguageFeatureBridge`.
+    pub fn configure_window_bridge_env(
+        &self,
+        app_paths: rustcode_platform::os_ux::AppPaths,
+        storage_backend: Arc<dyn rustcode_platform::storage::StorageBackend>,
+        clipboard_backend: Arc<dyn rustcode_platform::os_ux::ClipboardBackend>,
+        use_os_backends: bool,
+    ) {
+        *self.window_bridge_env.lock() = Some(WindowBridgeEnv {
+            app_paths,
+            storage_backend,
+            clipboard_backend,
+            use_os_backends,
+        });
+    }
+
+    /// Construct a fresh, window-isolated `LanguageFeatureBridge` with its own `RpcBridge`,
+    /// `ProviderRegistry`, `LspClientManager`, and extension-host managers.
+    pub fn build_isolated_language_bridge(&self) -> Arc<LanguageFeatureBridge> {
+        let bridge = Arc::new(
+            LanguageFeatureBridge::new(
+                Arc::new(ProviderRegistry::new()),
+                Arc::new(RpcBridge::new()),
+                Arc::new(LspClientManager::new()),
+            )
+            .with_configuration_service(self.config.clone())
+            .with_command_registry(self.commands.clone())
+            .with_file_system_service(Arc::clone(&self.file_system))
+            .with_os_env_backends(),
+        );
+        // Each isolated window gets its own `ExtensionLoader` clone with clean `is_activated = false`
+        // flags so activation in Window A never prevents activation in Window B's own extension host.
+        let mut isolated_loader = if let Some(shared_loader) = self.shared_ext_loader.read().clone()
+        {
+            shared_loader.read().clone()
+        } else {
+            self.ext_loader.clone()
+        };
+        let loaded_ids: Vec<String> = isolated_loader
+            .loaded_extensions()
+            .iter()
+            .map(|e| e.id())
+            .collect();
+        for id in loaded_ids {
+            isolated_loader.deactivate(&id);
+        }
+        bridge.set_extension_loader(Arc::new(parking_lot::RwLock::new(isolated_loader)));
+        if let Some(env) = self.window_bridge_env.lock().clone() {
+            crate::runtime::configure_window_ext_host_bridge(
+                &bridge,
+                &env.app_paths,
+                None,
+                &env.storage_backend,
+                &env.clipboard_backend,
+                env.use_os_backends,
+            );
+        }
+        bridge
     }
 
     /// Record which window should receive direct/programmatic `CommandRegistry::execute`
@@ -982,10 +1071,32 @@ impl RustCodeContext {
     }
 
     /// Instantiate a GPUI WorkbenchWindow host wired to this service container.
+    ///
+    /// The primary window claims `self.language_bridge`; any additional window receives its own
+    /// isolated `LanguageFeatureBridge` so separate desktop windows never share a single Node
+    /// extension host or cross-contaminate RPC/provider state.
     pub fn create_window(&self) -> WorkbenchWindow {
-        self.language_bridge
-            .env_manager
-            .hydrate_from_loader(&self.ext_loader);
+        let bridge = if !self.primary_bridge_claimed.swap(true, Ordering::SeqCst) {
+            Arc::clone(&self.language_bridge)
+        } else {
+            self.build_isolated_language_bridge()
+        };
+        self.create_window_with_bridge(bridge)
+    }
+
+    /// Instantiate a WorkbenchWindow guaranteed to have a brand-new isolated
+    /// `LanguageFeatureBridge` (used for secondary desktop windows).
+    pub fn create_isolated_window(&self) -> WorkbenchWindow {
+        let bridge = self.build_isolated_language_bridge();
+        self.create_window_with_bridge(bridge)
+    }
+
+    fn create_window_with_bridge(&self, bridge: Arc<LanguageFeatureBridge>) -> WorkbenchWindow {
+        if let Some(shared_loader) = self.shared_ext_loader.read().clone() {
+            bridge.env_manager.hydrate_from_loader(&shared_loader.read());
+        } else {
+            bridge.env_manager.hydrate_from_loader(&self.ext_loader);
+        }
 
         let folders: Vec<ExtWorkspaceFolder> = self
             .explorer
@@ -994,8 +1105,8 @@ impl RustCodeContext {
             .enumerate()
             .map(|(idx, root)| ExtWorkspaceFolder::from_path(idx, &root.path))
             .collect();
-        if !folders.is_empty() && self.language_bridge.workspace_folders().is_empty() {
-            self.language_bridge.set_workspace_folders(folders);
+        if !folders.is_empty() && bridge.workspace_folders().is_empty() {
+            bridge.set_workspace_folders(folders);
         }
 
         let mut window = WorkbenchWindow::new(
@@ -1006,7 +1117,7 @@ impl RustCodeContext {
         )
         .with_config(self.config.clone())
         .with_file_system(Arc::clone(&self.file_system))
-        .with_language_bridge(Arc::clone(&self.language_bridge))
+        .with_language_bridge(Arc::clone(&bridge))
         .with_localizer(self.localizer.clone());
 
         window.view.editor_area.language_configs = self.language_configs.clone();
@@ -1031,47 +1142,23 @@ impl RustCodeContext {
             window.set_background_marketplace(true);
         }
 
-        for ext in self.ext_loader.loaded_extensions() {
-            if let Some(contribs) = &ext.manifest.contributes {
-                for ce in &contribs.custom_editors {
-                    window.register_custom_editor_contribution(ce.clone());
-                }
-                if let Some(containers_map) = &contribs.views_containers {
-                    for list in containers_map.values() {
-                        for c in list {
-                            window.view.register_view_container(c.clone());
-                        }
-                    }
-                }
-                if let Some(welcome) = &contribs.views_welcome {
-                    for w in welcome {
-                        window.registered_view_welcome.push(w.clone());
-                    }
-                }
-                if let Some(views) = &contribs.views {
-                    for (container_id, view_list) in views {
-                        window.register_view_contributions(container_id, view_list.clone());
-                    }
-                }
-                if let Some(submenus) = &contribs.submenus {
-                    window.view.context_menu_registry.register_submenus(submenus);
-                }
-                if let Some(menus) = &contribs.menus {
-                    let mut titles = std::collections::HashMap::new();
-                    if let Some(cmds) = &contribs.commands {
-                        for cmd in cmds {
-                            titles.insert(cmd.command.clone(), cmd.title.clone());
-                        }
-                    }
-                    window
-                        .view
-                        .context_menu_registry
-                        .register_contributions(menus, &titles);
-                }
-            }
+        // Apply ALL manifest contribution points live from ExtensionContributionRegistry
+        // (grammars, keybindings, configuration/defaults, languages, debuggers, taskDefinitions,
+        // problemMatchers/Patterns, authentication, jsonValidation, colors, semanticTokens,
+        // breakpoints, notebooks, terminal.profiles, walkthroughs, resourceLabelFormatters,
+        // commands, views/containers/welcome, customEditors, menus/submenus, themes).
+        let shared_loader_opt = self.shared_ext_loader.read().clone();
+        if let Some(shared_loader) = shared_loader_opt {
+            let loader = shared_loader.read();
+            let registry = loader.contribution_registry();
+            window.apply_extension_contribution_registry(&registry);
+            window.sync_extension_trust_state(&loader);
+        } else {
+            let registry = self.ext_loader.contribution_registry();
+            window.apply_extension_contribution_registry(&registry);
+            window.sync_extension_trust_state(&self.ext_loader);
         }
 
-        window.sync_extension_trust_state(&self.ext_loader);
         let weak_sink = Arc::downgrade(&window.command_sink);
         self.window_sinks.lock().push(weak_sink.clone());
         *self.active_window_sink.lock() = Some(weak_sink);

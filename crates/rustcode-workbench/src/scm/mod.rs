@@ -9,6 +9,7 @@ mod input;
 
 use input::{wrap_text_lines, CommitInputKeyOutcome, CommitInputState};
 use parking_lot::RwLock;
+use rustcode_ext_host::scm::ExtSourceControlState;
 use rustcode_platform::os_ux::ClipboardBackend;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, render_ime_preedit, CursorShape, Edges,
@@ -56,9 +57,17 @@ pub enum ScmAction {
     OpenDocs(String),
     PublishToGitHub,
     OperationError { message: String },
+    ExecuteExtCommand {
+        command: String,
+        arguments: Vec<serde_json::Value>,
+    },
+    AcceptExtInput {
+        source_control_id: String,
+        value: String,
+    },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScmClickTarget {
     InitializeRepositoryButton,
     PublishToGitHubButton,
@@ -81,11 +90,14 @@ pub(crate) enum ScmClickTarget {
     RowStaged(usize),
     RowChanges(usize),
     RowUntracked(usize),
+    ExtActionButton(String),
+    ExtResource(String, usize, usize),
 }
 
 pub struct ScmView {
     pub repo: ScmRepository,
     pub git_backend: Option<Arc<dyn GitBackend>>,
+    pub ext_providers: Vec<ExtSourceControlState>,
     pub commit_message: String,
     pub commit_input_focused: bool,
     pub cursor_blink_visible: bool,
@@ -134,6 +146,7 @@ impl ScmView {
         Self {
             repo,
             git_backend: None,
+            ext_providers: Vec::new(),
             commit_message: String::new(),
             commit_input_focused: false,
             cursor_blink_visible: true,
@@ -161,6 +174,220 @@ impl ScmView {
 
     pub fn is_repo_active(&self) -> bool {
         matches!(self.repo_state, ScmRepoState::Repository)
+    }
+
+    /// Sync extension Source Control providers from `ExtHostScmManager`.
+    pub fn sync_ext_providers(&mut self, providers: Vec<ExtSourceControlState>) {
+        self.ext_providers = providers.into_iter().filter(|p| !p.is_disposed).collect();
+    }
+
+    /// Total change count contributed by extension SCM providers (explicit `count` or total resources).
+    pub fn ext_total_changes(&self) -> usize {
+        self.ext_providers
+            .iter()
+            .map(|p| {
+                p.count.map(|c| c as usize).unwrap_or_else(|| {
+                    p.groups.iter().map(|g| g.resource_states.len()).sum()
+                })
+            })
+            .sum()
+    }
+
+    /// Trigger an extension SCM provider's `acceptInputCommand` with `value`.
+    pub fn trigger_ext_accept_input(&mut self, source_control_id: &str, value: String) -> bool {
+        let Some(provider) = self
+            .ext_providers
+            .iter_mut()
+            .find(|p| p.id == source_control_id)
+        else {
+            return false;
+        };
+        provider.input_box.value = value.clone();
+        self.last_action = Some(ScmAction::AcceptExtInput {
+            source_control_id: source_control_id.to_string(),
+            value,
+        });
+        true
+    }
+
+    fn render_ext_providers(
+        &self,
+        bounds: Rect,
+        mut y: f32,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+        targets: &mut Vec<(Rect, ScmClickTarget)>,
+    ) -> f32 {
+        let section_h = 22.0;
+        let row_h = 22.0;
+        for provider in &self.ext_providers {
+            if y >= bounds.max_y() {
+                break;
+            }
+            let badge_count = provider.count.map(|c| c as usize).unwrap_or_else(|| {
+                provider.groups.iter().map(|g| g.resource_states.len()).sum()
+            });
+            let prov_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+            let prov_title = if badge_count > 0 {
+                format!("{} ({})", provider.label.to_uppercase(), badge_count)
+            } else {
+                provider.label.to_uppercase()
+            };
+            render_section_header(scene, prov_hdr, false, &prov_title, theme, font);
+            y += section_h + 2.0;
+
+            if provider.input_box.visible && y + 24.0 <= bounds.max_y() {
+                let ib_rect = Rect::from_xywh(
+                    bounds.min_x() + 10.0,
+                    y,
+                    (bounds.width() - 20.0).max(0.0),
+                    24.0,
+                );
+                scene.push_quad(
+                    Quad::new(ib_rect)
+                        .with_background(theme.widgets.input_bg)
+                        .with_border(theme.panel_border, 1.0)
+                        .with_corner_radius(2.0),
+                );
+                let text = if !provider.input_box.value.is_empty() {
+                    provider.input_box.value.as_str()
+                } else {
+                    provider.input_box.placeholder.as_str()
+                };
+                if !text.is_empty() && ib_rect.width() > 12.0 {
+                    let fg = if !provider.input_box.value.is_empty() {
+                        theme.editor_foreground
+                    } else {
+                        theme.chrome.description_fg
+                    };
+                    scene.push_text(
+                        GlyphRun::new(
+                            text.to_string(),
+                            Point::new(ib_rect.min_x() + 6.0, ib_rect.min_y() + 4.0),
+                            Rect::from_xywh(
+                                ib_rect.min_x() + 6.0,
+                                ib_rect.min_y() + 4.0,
+                                (ib_rect.width() - 12.0).max(0.0),
+                                font.line_height.min(18.0),
+                            ),
+                            fg,
+                            font.font_size * 0.85,
+                        )
+                        .with_font_metrics(font),
+                    );
+                }
+                y += 28.0;
+            }
+
+            if let Some(btn) = &provider.action_button {
+                if y + 24.0 <= bounds.max_y() {
+                    let title = btn
+                        .get("command")
+                        .and_then(|c| c.get("title"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| btn.get("title").and_then(|v| v.as_str()))
+                        .unwrap_or("Action");
+                    let enabled = btn.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let btn_rect = Rect::from_xywh(
+                        bounds.min_x() + 10.0,
+                        y,
+                        (bounds.width() - 20.0).max(0.0),
+                        24.0,
+                    );
+                    scene.push_quad(
+                        Quad::new(btn_rect)
+                            .with_background(theme.command_palette_selected_bg)
+                            .with_corner_radius(3.0),
+                    );
+                    if btn_rect.width() > 12.0 {
+                        scene.push_text(
+                            GlyphRun::new(
+                                title.to_string(),
+                                Point::new(btn_rect.min_x() + 8.0, btn_rect.min_y() + 4.0),
+                                Rect::from_xywh(
+                                    btn_rect.min_x() + 8.0,
+                                    btn_rect.min_y() + 4.0,
+                                    (btn_rect.width() - 16.0).max(0.0),
+                                    font.line_height.min(18.0),
+                                ),
+                                theme.activity_bar_fg,
+                                font.font_size * 0.85,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                    if enabled {
+                        targets.push((
+                            btn_rect,
+                            ScmClickTarget::ExtActionButton(provider.id.clone()),
+                        ));
+                    }
+                    y += 28.0;
+                }
+            }
+
+            for (g_idx, group) in provider.groups.iter().enumerate() {
+                if group.hide_when_empty && group.resource_states.is_empty() {
+                    continue;
+                }
+                if y >= bounds.max_y() {
+                    break;
+                }
+                let g_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+                render_section_header(
+                    scene,
+                    g_hdr,
+                    false,
+                    &format!("{} ({})", group.label.to_uppercase(), group.resource_states.len()),
+                    theme,
+                    font,
+                );
+                y += section_h;
+                for (r_idx, res) in group.resource_states.iter().enumerate() {
+                    if y >= bounds.max_y() {
+                        break;
+                    }
+                    let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                    targets.push((
+                        row_rect,
+                        ScmClickTarget::ExtResource(provider.id.clone(), g_idx, r_idx),
+                    ));
+                    let file_label = res
+                        .resource_uri
+                        .rsplit('/')
+                        .next()
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&res.resource_uri);
+                    let badge = res
+                        .decorations
+                        .as_ref()
+                        .and_then(|d| d.get("tooltip").and_then(|v| v.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .map(|t| format!("  [{t}]"))
+                        .unwrap_or_default();
+                    let text = format!("{file_label}{badge}");
+                    let tx = bounds.min_x() + 16.0;
+                    let ty = y + ((row_h - font.line_height) * 0.5).max(0.0);
+                    let tw = (bounds.width() - 24.0).max(0.0);
+                    if tw > 0.0 {
+                        scene.push_text(
+                            GlyphRun::new(
+                                text,
+                                Point::new(tx, ty),
+                                Rect::from_xywh(tx, ty, tw, font.line_height.min(row_h)),
+                                theme.sidebar_fg,
+                                font.font_size * 0.85,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                    y += row_h;
+                }
+            }
+            y += 6.0;
+        }
+        y
     }
 
     pub fn workspace_root(&self) -> Option<&Path> {
@@ -644,11 +871,30 @@ impl View for ScmView {
             );
         }
 
-        // Empty / Uninitialized states: NO header actions, NO commit box, NO change trees!
+        // Empty / Uninitialized states: render extension SCM providers if present, otherwise empty state.
         if !is_active {
             *self.last_tree_rect.write() = Rect::zero();
             *self.last_tree_content_height.write() = 0.0;
-            self.render_empty_state(bounds, header_h, theme, font, scene, &mut targets);
+            if !self.ext_providers.is_empty() {
+                let body = Rect::from_xywh(
+                    bounds.min_x(),
+                    bounds.min_y() + header_h,
+                    bounds.width(),
+                    (bounds.height() - header_h).max(0.0),
+                );
+                scene.push_clip(body);
+                self.render_ext_providers(
+                    body,
+                    body.min_y() + 6.0,
+                    theme,
+                    font,
+                    scene,
+                    &mut targets,
+                );
+                scene.pop_clip();
+            } else {
+                self.render_empty_state(bounds, header_h, theme, font, scene, &mut targets);
+            }
             *self.click_targets.write() = targets;
             return;
         }
@@ -1102,6 +1348,7 @@ impl View for ScmView {
             if self.repo.staged.is_empty()
                 && self.repo.changes.is_empty()
                 && self.repo.untracked.is_empty()
+                && self.ext_providers.is_empty()
             {
                 y += 10.0;
                 scene.push_text(
@@ -1118,6 +1365,17 @@ impl View for ScmView {
                         font.font_size * 0.82,
                     )
                     .with_font_metrics(font),
+                );
+            }
+            if !self.ext_providers.is_empty() {
+                y += 8.0;
+                let _ = self.render_ext_providers(
+                    tree_rect,
+                    y,
+                    theme,
+                    font,
+                    scene,
+                    &mut targets,
                 );
             }
 
@@ -1301,6 +1559,61 @@ impl View for ScmView {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.untracked.get(idx).cloned() {
                                     self.open_diff_for_entry(&entry);
+                                }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ExtActionButton(sc_id) => {
+                                self.commit_input_focused = false;
+                                if let Some(btn) = self
+                                    .ext_providers
+                                    .iter()
+                                    .find(|p| p.id == sc_id)
+                                    .and_then(|p| p.action_button.as_ref())
+                                {
+                                    let cmd_obj = btn.get("command").unwrap_or(btn);
+                                    if let Some(cmd) = cmd_obj
+                                        .get("command")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let arguments = cmd_obj
+                                            .get("arguments")
+                                            .and_then(|v| v.as_array())
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        self.last_action = Some(ScmAction::ExecuteExtCommand {
+                                            command: cmd.to_string(),
+                                            arguments,
+                                        });
+                                    }
+                                }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ExtResource(sc_id, g_idx, r_idx) => {
+                                self.commit_input_focused = false;
+                                if let Some(cmd_val) = self
+                                    .ext_providers
+                                    .iter()
+                                    .find(|p| p.id == sc_id)
+                                    .and_then(|p| p.groups.get(g_idx))
+                                    .and_then(|g| g.resource_states.get(r_idx))
+                                    .and_then(|r| r.command.as_ref())
+                                {
+                                    if let Some(cmd) = cmd_val
+                                        .get("command")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let arguments = cmd_val
+                                            .get("arguments")
+                                            .and_then(|v| v.as_array())
+                                            .cloned()
+                                            .unwrap_or_default();
+                                        self.last_action = Some(ScmAction::ExecuteExtCommand {
+                                            command: cmd.to_string(),
+                                            arguments,
+                                        });
+                                    }
                                 }
                                 return EventResult::Consumed;
                             }
@@ -1988,7 +2301,7 @@ mod tests {
 
     fn click_rect_center(scm: &mut ScmView, bounds: Rect, target: ScmClickTarget) -> EventResult {
         let rect = scm
-            .target_rect(target)
+            .target_rect(target.clone())
             .unwrap_or_else(|| panic!("expected click target {:?}", target));
         let pt = Point::new(
             rect.min_x() + rect.width() * 0.5,

@@ -256,6 +256,7 @@ fn t2_m4_webview_and_custom_editor_postmessage_and_wry_contract() {
         display_name: "JSON View".to_string(),
         selector: vec![CustomEditorSelector {
             filename_pattern: "*.e2ejson".to_string(),
+            ..Default::default()
         }],
         priority: Some("default".to_string()),
     });

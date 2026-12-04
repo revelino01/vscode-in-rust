@@ -47,6 +47,8 @@ pub struct RustCodeContext {
     pub json_validation: rustcode_ext_host::manifest::JsonValidationRegistry,
     pub problem_matchers: rustcode_ext_host::tasks::ProblemMatcherRegistry,
     pub recommended_extensions: Vec<String>,
+    pub extension_installer: Option<Arc<rustcode_ext_host::marketplace::ExtensionInstaller>>,
+    pub background_marketplace: bool,
     pub file_system: Arc<FileSystemService>,
     pub language_bridge: Arc<LanguageFeatureBridge>,
     pub localizer: Localizer,
@@ -146,6 +148,8 @@ impl RustCodeContext {
             json_validation,
             problem_matchers,
             recommended_extensions,
+            extension_installer: None,
+            background_marketplace: false,
             file_system,
             language_bridge,
             localizer,
@@ -890,6 +894,15 @@ impl RustCodeContext {
                 .view
                 .extensions_view
                 .set_recommended_extensions(self.recommended_extensions.clone());
+        }
+        if let Some(installer) = &self.extension_installer {
+            window
+                .view
+                .extensions_view
+                .set_installer(Arc::clone(installer));
+        }
+        if self.background_marketplace {
+            window.set_background_marketplace(true);
         }
 
         for ext in self.ext_loader.loaded_extensions() {

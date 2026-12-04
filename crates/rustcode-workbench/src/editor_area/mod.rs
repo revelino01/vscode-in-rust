@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use crate::breadcrumbs::{BreadcrumbItem, BreadcrumbKind, BreadcrumbsAction, BreadcrumbsBar};
+use crate::extensions_view::{ExtensionDetailAction, ExtensionDetailView};
 use crate::merge_editor::{MergeEditorAction, MergeEditorView};
 use crate::notebook::NotebookEditorView;
 use crate::refactor_preview::{FileUndoSnapshot, WorkspaceEditUndoEntry};
@@ -665,6 +666,7 @@ pub enum EditorAreaAction {
     Trust(TrustManagerAction),
     Welcome(WelcomeAction),
     Keybindings(KeybindingsUiAction),
+    ExtensionDetail(ExtensionDetailAction),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -706,6 +708,7 @@ pub struct EditorAreaView {
     pub trust_views: HashMap<String, TrustManagerView>,
     pub welcome_views: HashMap<String, WelcomeView>,
     pub keybindings_views: HashMap<String, KeybindingsView>,
+    pub extension_detail_views: HashMap<String, ExtensionDetailView>,
     pub title_menu_anchor: Point,
     /// `workbench.editor.enablePreview`.
     pub preview_enabled: bool,
@@ -756,6 +759,7 @@ impl EditorAreaView {
             trust_views: HashMap::new(),
             welcome_views: HashMap::new(),
             keybindings_views: HashMap::new(),
+            extension_detail_views: HashMap::new(),
             title_menu_anchor: Point::zero(),
             preview_enabled: true,
             notebooks: HashMap::new(),
@@ -1208,6 +1212,9 @@ impl EditorAreaView {
                     }
                     if let Some(sv) = self.settings_views.get(&tab.uri) {
                         return sv.cursor_shape_at(pos, content_rect);
+                    }
+                    if let Some(detail) = self.extension_detail_views.get(&tab.uri) {
+                        return detail.cursor_shape_at(pos);
                     }
                     if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
                         return editor.cursor_shape_at_point(pos, content_rect);
@@ -1818,6 +1825,19 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
+    pub fn open_extension_detail(
+        &mut self,
+        uri: &str,
+        title: &str,
+        view: ExtensionDetailView,
+    ) {
+        let group = self.model.current_group();
+        group.open_tab(uri, title, false);
+        self.extension_detail_views.insert(uri.to_string(), view);
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+    }
+
     pub fn split_active_group(&mut self, direction: SplitDirection) -> usize {
         let prev_gid = self.model.active_group_id();
         let active_uri = self
@@ -2045,6 +2065,7 @@ impl EditorAreaView {
         self.trust_views.retain(|u, _| open_uris.contains(u));
         self.welcome_views.retain(|u, _| open_uris.contains(u));
         self.keybindings_views.retain(|u, _| open_uris.contains(u));
+        self.extension_detail_views.retain(|u, _| open_uris.contains(u));
         self.notebooks.retain(|u, _| open_uris.contains(u));
         self.custom_editor_panels
             .retain(|_, u| open_uris.contains(u));
@@ -2672,6 +2693,12 @@ impl EditorAreaView {
                 self.last_action = Some(EditorAreaAction::Welcome(act));
             }
             res
+        } else if let Some(detail) = self.extension_detail_views.get_mut(&uri) {
+            let res = detail.handle_event(event, content_rect);
+            if let Some(act) = detail.take_last_action() {
+                self.last_action = Some(EditorAreaAction::ExtensionDetail(act));
+            }
+            res
         } else if let Some(notebook) = self.notebooks.get_mut(&uri) {
             let res = notebook.handle_event(event, content_rect);
             self.sync_dirty_states();
@@ -2892,6 +2919,8 @@ impl EditorAreaView {
                     table.render(content_rect, theme, font, scene);
                 } else if let Some(welcome) = self.welcome_views.get(&tab.uri) {
                     welcome.render(content_rect, theme, font, scene);
+                } else if let Some(detail) = self.extension_detail_views.get(&tab.uri) {
+                    detail.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
                 } else if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {

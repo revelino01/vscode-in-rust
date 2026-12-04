@@ -932,6 +932,24 @@ pub fn bootstrap_app(
         app_paths.crashes_dir(),
         Arc::clone(&backup_service),
     );
+    let gallery_setting = context
+        .config
+        .get::<String>("extensions.gallery.serviceUrl");
+    let gallery_url = rustcode_ext_host::marketplace::resolve_marketplace_url(
+        gallery_setting.as_deref(),
+    );
+    let marketplace_client = Arc::new(rustcode_ext_host::marketplace::MarketplaceClient::new(
+        gallery_url,
+        Arc::new(rustcode_ext_host::marketplace::CurlHttpTransport::new()),
+    ));
+    context.extension_installer = Some(Arc::new(
+        rustcode_ext_host::marketplace::ExtensionInstaller::new(
+            marketplace_client,
+            &app_paths.extensions_dir,
+        ),
+    ));
+    context.background_marketplace = use_os_backends;
+
     let mut window = context
         .create_window()
         .with_argv_path(app_paths.argv_file())
@@ -2334,6 +2352,36 @@ impl RuntimeLoop {
         }
         if self.config.disable_extensions {
             return;
+        }
+
+        // Load newly installed extensions into the live extension loader and trigger activation.
+        let newly_installed = window.take_pending_installed_extensions();
+        if !newly_installed.is_empty() {
+            let locale = window.localizer.locale();
+            {
+                let mut loader = self.ext_loader.write();
+                for ext in &newly_installed {
+                    let _ = loader.load_from_dir_for_locale(&ext.root_dir, &locale);
+                }
+                if let Some(bridge) = &window.language_bridge {
+                    bridge.env_manager.hydrate_from_loader(&loader);
+                }
+                window.sync_extension_trust_state(&loader);
+            }
+            self.register_contributed_command_stubs(window);
+            let mut events_to_fire: Vec<String> = vec!["*".to_string()];
+            for ed in window.view.editor_area.editors.values() {
+                if let Some(doc) = &ed.document {
+                    let lang = doc.read().language_id.clone();
+                    let ev = format!("onLanguage:{lang}");
+                    if !events_to_fire.contains(&ev) {
+                        events_to_fire.push(ev);
+                    }
+                }
+            }
+            for ev in events_to_fire {
+                self.trigger_activation_event(window, &ev);
+            }
         }
 
         if let Some((ack_at, res)) = self.pending_heartbeat_result.lock().take() {

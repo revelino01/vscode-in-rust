@@ -2,7 +2,26 @@
 
 use super::transport::{CurlHttpTransport, HttpTransport};
 use super::types::{ExtensionMetadata, MarketplaceError, SearchResponse};
+use crate::manifest::{ExtensionLoader, ExtensionManifest};
 use std::sync::Arc;
+
+/// Default Open VSX Registry API base URL.
+pub const DEFAULT_OPEN_VSX_API_URL: &str = "https://open-vsx.org/api";
+
+/// Resolve the marketplace API base URL from an explicit setting, `RUSTCODE_MARKETPLACE_URL`,
+/// or the default Open VSX Registry API.
+pub fn resolve_marketplace_url(configured: Option<&str>) -> String {
+    if let Some(url) = configured.map(str::trim).filter(|s| !s.is_empty()) {
+        return url.trim_end_matches('/').to_string();
+    }
+    if let Ok(env_url) = std::env::var("RUSTCODE_MARKETPLACE_URL") {
+        let trimmed = env_url.trim();
+        if !trimmed.is_empty() {
+            return trimmed.trim_end_matches('/').to_string();
+        }
+    }
+    DEFAULT_OPEN_VSX_API_URL.to_string()
+}
 
 pub struct MarketplaceClient {
     base_url: String,
@@ -28,7 +47,7 @@ impl MarketplaceClient {
     }
 
     pub fn default_client() -> Self {
-        Self::new("https://open-vsx.org/api", Arc::new(CurlHttpTransport::new()))
+        Self::new(DEFAULT_OPEN_VSX_API_URL, Arc::new(CurlHttpTransport::new()))
     }
 
     pub fn base_url(&self) -> &str {
@@ -42,13 +61,40 @@ impl MarketplaceClient {
         size: Option<usize>,
         offset: Option<usize>,
     ) -> Result<SearchResponse, MarketplaceError> {
+        self.search_with_options(query, None, None, None, size, offset)
+            .await
+    }
+
+    /// Query Open VSX search endpoint with optional category and sort controls
+    /// (e.g. `sort_by: Some("downloadCount")`, `sort_order: Some("desc")`).
+    pub async fn search_with_options(
+        &self,
+        query: &str,
+        category: Option<&str>,
+        sort_by: Option<&str>,
+        sort_order: Option<&str>,
+        size: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<SearchResponse, MarketplaceError> {
         let size_param = size.unwrap_or(20);
         let offset_param = offset.unwrap_or(0);
         let encoded_query = url_encode(query);
-        let url = format!(
+        let mut url = format!(
             "{}/-/search?query={}&size={}&offset={}",
             self.base_url, encoded_query, size_param, offset_param
         );
+        if let Some(cat) = category.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&category=");
+            url.push_str(&url_encode(cat));
+        }
+        if let Some(sb) = sort_by.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&sortBy=");
+            url.push_str(&url_encode(sb));
+        }
+        if let Some(so) = sort_order.map(str::trim).filter(|s| !s.is_empty()) {
+            url.push_str("&sortOrder=");
+            url.push_str(&url_encode(so));
+        }
 
         let bytes = self.transport.get(&url).await?;
         serde_json::from_slice::<SearchResponse>(&bytes)
@@ -83,6 +129,49 @@ impl MarketplaceClient {
     /// Download `.vsix` archive package bytes from a given URL.
     pub async fn download_vsix(&self, download_url: &str) -> Result<Vec<u8>, MarketplaceError> {
         self.transport.get(download_url).await
+    }
+
+    /// Resolve a SHA-256 reference into a 64-character hex digest.
+    ///
+    /// Open VSX returns a URL in `files.sha256` pointing to a `.sha256` text file,
+    /// while custom registries or tests may provide a raw 64-hex digest directly.
+    pub async fn resolve_sha256_digest(&self, sha_ref: &str) -> Result<String, MarketplaceError> {
+        let trimmed = sha_ref.trim();
+        if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            let bytes = self.transport.get(trimmed).await?;
+            let text = String::from_utf8_lossy(&bytes);
+            let token = text
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            Ok(token)
+        } else {
+            Ok(trimmed.to_string())
+        }
+    }
+
+    /// Fetch and parse `package.json` manifest from Open VSX `files.manifest` or default file URL.
+    pub async fn get_extension_manifest(
+        &self,
+        meta: &ExtensionMetadata,
+    ) -> Result<ExtensionManifest, MarketplaceError> {
+        let url = meta
+            .files
+            .as_ref()
+            .and_then(|f| f.manifest.as_deref())
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                format!(
+                    "{}/{}/{}/{}/file/package.json",
+                    self.base_url, meta.namespace, meta.name, meta.version
+                )
+            });
+        let bytes = self.transport.get(&url).await?;
+        let text = String::from_utf8_lossy(&bytes);
+        ExtensionLoader::parse_manifest(&text).map_err(MarketplaceError::InvalidManifest)
     }
 
     /// Fetch extension README markdown from Open VSX `files.readme` or default file URL.

@@ -4,8 +4,7 @@ use crate::debug::{DebugToolbarAction, DebugViewAction};
 use crate::editor_area::SplitDirection;
 use crate::explorer::{ContributedViewDescriptor, ExplorerAction};
 use crate::extensions_view::{
-    parse_extension_detail_message, render_extension_detail_html, ExtensionDetailContext,
-    ExtensionDetailMessage, ExtensionsViewAction,
+    parse_extension_detail_message, ExtensionDetailMessage, ExtensionsViewAction,
 };
 use crate::hierarchy::{HierarchyAction, HierarchyMode};
 use crate::layout::LayoutHandle;
@@ -43,11 +42,11 @@ use rustcode_editor::{
     SignatureParamInfo, TextDocument, TextEncoding, WordWrapMode, EndOfLine,
 };
 use rustcode_ext_host::manifest::{
-    CustomEditorContribution, JsonValidationRegistry, ViewContribution,
+    CustomEditorContribution, JsonValidationRegistry, LoadedExtension, ViewContribution,
     ViewWelcomeContribution,
 };
 use rustcode_ext_host::marketplace::{
-    ExtensionAutoUpdater, ExtensionInstaller, WorkspaceExtensionsRecommendations,
+    ExtensionInstaller, WorkspaceExtensionsRecommendations,
 };
 use rustcode_ext_host::output::OutputChannelEvent;
 use rustcode_ext_host::provider::{LanguageFeatureBridge, ProviderType};
@@ -193,9 +192,11 @@ struct PendingDapSnapshot {
 mod close_editors;
 mod commands;
 mod git_jobs;
+mod marketplace_jobs;
 mod notebooks;
 mod remote_views;
 pub use notebooks::NotebookRun;
+use marketplace_jobs::MarketplaceJobs;
 use crate::notifications::{CONFIRM_DIALOG_PREFIX, TRUST_PROMPT_ID};
 use close_editors::{PendingCloses, SaveAllPrompt};
 use git_jobs::{
@@ -296,6 +297,10 @@ pub struct WorkbenchWindow {
     search_job: Option<SearchJob>,
     /// Optional override for running workspace search off the UI thread; defaults to `background_git`.
     pub background_search: Option<bool>,
+    marketplace_jobs: MarketplaceJobs,
+    /// Run Marketplace searches, detail fetches, and VSIX installs off the UI thread.
+    pub background_marketplace: bool,
+    pending_installed_extensions: Vec<LoadedExtension>,
     /// Ask before closing an editor with unsaved changes. The desktop app sets this;
     /// headless runs have nobody to answer.
     pub confirm_dirty_close: bool,
@@ -563,6 +568,9 @@ impl WorkbenchWindow {
             background_git: false,
             search_job: None,
             background_search: None,
+            marketplace_jobs: MarketplaceJobs::default(),
+            background_marketplace: false,
+            pending_installed_extensions: Vec::new(),
             confirm_dirty_close: false,
             pending_closes: PendingCloses::default(),
             save_all_prompt: None,
@@ -3354,117 +3362,7 @@ impl WorkbenchWindow {
         readme_md: Option<&str>,
         changelog_md: Option<&str>,
     ) {
-        let id = extension_id.trim();
-        if id.is_empty() {
-            return;
-        }
-        let installer_opt = self.view.extensions_view.installer.clone();
-        let installed_ext = installer_opt.as_ref().and_then(|inst| {
-            inst.list_installed().into_iter().find(|e| e.id().eq_ignore_ascii_case(id))
-        });
-        let catalog_meta = self
-            .view
-            .extensions_view
-            .catalog
-            .iter()
-            .find(|m| m.id().eq_ignore_ascii_case(id))
-            .cloned();
-
-        let enabled = installer_opt
-            .as_ref()
-            .map(|inst| inst.is_enabled(id))
-            .unwrap_or(true);
-        let pre_release = installed_ext
-            .as_ref()
-            .and_then(|e| installer_opt.as_ref().and_then(|i| i.read_installed_meta(&e.root_dir)))
-            .map(|m| m.pre_release)
-            .unwrap_or_else(|| {
-                self.view
-                    .extensions_view
-                    .pre_release_ids
-                    .contains(&id.to_ascii_lowercase())
-            });
-        let available_update = self
-            .view
-            .extensions_view
-            .available_updates
-            .get(&id.to_ascii_lowercase())
-            .map(String::as_str);
-
-        let (display_name, publisher, version, description, manifest_ref) =
-            if let Some(ext) = &installed_ext {
-                let dn = ext
-                    .manifest
-                    .display_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&ext.manifest.name)
-                    .to_string();
-                (
-                    dn,
-                    ext.manifest.publisher.clone(),
-                    ext.manifest.version.clone(),
-                    ext.manifest.description.clone().unwrap_or_default(),
-                    Some(&ext.manifest),
-                )
-            } else if let Some(meta) = &catalog_meta {
-                let dn = meta
-                    .display_name
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&meta.name)
-                    .to_string();
-                (
-                    dn,
-                    meta.namespace.clone(),
-                    meta.version.clone(),
-                    meta.description.clone().unwrap_or_default(),
-                    None,
-                )
-            } else {
-                let (p, n) = id.split_once('.').unwrap_or(("", id));
-                (
-                    n.to_string(),
-                    p.to_string(),
-                    "0.0.0".to_string(),
-                    String::new(),
-                    None,
-                )
-            };
-
-        let html = render_extension_detail_html(&ExtensionDetailContext {
-            extension_id: id,
-            display_name: &display_name,
-            publisher: &publisher,
-            version: &version,
-            description: &description,
-            installed: installed_ext.is_some(),
-            enabled,
-            pre_release,
-            available_update,
-            metadata: catalog_meta.as_ref(),
-            manifest: manifest_ref,
-            readme_md,
-            changelog_md,
-        });
-
-        let tab_uri = format!("extension-detail:{}", id.to_ascii_lowercase());
-        let tab_title = format!("Extension: {}", display_name);
-        let wv_mgr = self
-            .language_bridge
-            .as_ref()
-            .map(|b| (*b.webview_manager).clone());
-        self.view.editor_area.open_webview(
-            &tab_uri,
-            &tab_title,
-            "extensionDetail",
-            &html,
-            WebviewOptions {
-                enable_scripts: true,
-                local_resource_roots: Vec::new(),
-            },
-            wv_mgr,
-        );
+        self.open_extension_detail_tab_native(extension_id, readme_md, changelog_md);
     }
 
     pub fn sync_extension_detail_messages(&mut self) {
@@ -3657,6 +3555,7 @@ impl WorkbenchWindow {
         self.poll_notebooks();
         self.poll_remote_views();
         self.poll_search_jobs();
+        self.poll_marketplace_jobs();
         self.sync_webview_outbound_messages();
         self.sync_all();
         report_slow("background poll", started);
@@ -3761,6 +3660,9 @@ impl WorkbenchWindow {
         self.view.editor_area.for_each_editor_mut(|_, editor| {
             editor.set_clipboard_callbacks(Arc::clone(&read_fn), Arc::clone(&write_fn));
         });
+        self.view
+            .extensions_view
+            .set_clipboard_callbacks(read_fn, write_fn);
     }
 
     fn workspace_root_for_uri(&self, uri: Option<&str>) -> PathBuf {
@@ -6618,13 +6520,50 @@ impl WorkbenchWindow {
             && !self.view.title_bar.is_dropdown_open()
         {
             if let InputEvent::KeyDown(key_ev) = event {
-                let combo = key_ev.to_key_combo();
-                self.sync_when_context_keys();
-                if let Some(cmd_id) = self.keybindings.handle_key(&combo, &self.context_keys) {
-                    self.execute_command_from_dispatch(&cmd_id);
-                    self.handle_builtin_command_effects(&cmd_id);
-                    self.sync_all();
-                    return EventResult::Consumed;
+                let is_fn_key = matches!(
+                    key_ev.key,
+                    rustcode_platform::render::KeyCode::F1
+                        | rustcode_platform::render::KeyCode::F2
+                        | rustcode_platform::render::KeyCode::F3
+                        | rustcode_platform::render::KeyCode::F4
+                        | rustcode_platform::render::KeyCode::F5
+                        | rustcode_platform::render::KeyCode::F6
+                        | rustcode_platform::render::KeyCode::F7
+                        | rustcode_platform::render::KeyCode::F8
+                        | rustcode_platform::render::KeyCode::F9
+                        | rustcode_platform::render::KeyCode::F10
+                        | rustcode_platform::render::KeyCode::F11
+                        | rustcode_platform::render::KeyCode::F12
+                );
+                let suppress_for_ext_search = self.view.is_extensions_search_focused()
+                    && !is_fn_key
+                    && (((key_ev.modifiers.ctrl || key_ev.modifiers.meta)
+                        && !key_ev.modifiers.alt
+                        && ((!key_ev.modifiers.shift
+                            && matches!(
+                                key_ev.key,
+                                rustcode_platform::render::KeyCode::Char(
+                                    'a' | 'A' | 'c' | 'C' | 'v' | 'V' | 'x' | 'X'
+                                ) | rustcode_platform::render::KeyCode::Backspace
+                                    | rustcode_platform::render::KeyCode::Delete
+                            ))
+                            || matches!(
+                                key_ev.key,
+                                rustcode_platform::render::KeyCode::ArrowLeft
+                                    | rustcode_platform::render::KeyCode::ArrowRight
+                            )))
+                        || (!key_ev.modifiers.ctrl
+                            && !key_ev.modifiers.alt
+                            && !key_ev.modifiers.meta));
+                if !suppress_for_ext_search {
+                    let combo = key_ev.to_key_combo();
+                    self.sync_when_context_keys();
+                    if let Some(cmd_id) = self.keybindings.handle_key(&combo, &self.context_keys) {
+                        self.execute_command_from_dispatch(&cmd_id);
+                        self.handle_builtin_command_effects(&cmd_id);
+                        self.sync_all();
+                        return EventResult::Consumed;
+                    }
                 }
             }
         }
@@ -7056,6 +6995,9 @@ impl WorkbenchWindow {
             WorkbenchAction::ExtensionsAction(act) => {
                 self.handle_extensions_action(&act);
             }
+            WorkbenchAction::ExtensionDetailAction(act) => {
+                self.handle_extension_detail_action(&act);
+            }
             WorkbenchAction::OutputAction(act) => {
                 if let OutputAction::ClearChannel(id) = act {
                     self.sync_output_channels();
@@ -7445,21 +7387,37 @@ impl WorkbenchWindow {
     fn handle_extensions_action(&mut self, action: &ExtensionsViewAction) {
         match action {
             ExtensionsViewAction::Install {
-                namespace, name, ..
+                namespace,
+                name,
+                version,
             } => {
                 let id = ExtensionInstaller::extension_id(namespace, name);
-                self.register_extension_contributions_by_id(&id);
+                if self.background_marketplace || self.view.extensions_view.installer.is_none() {
+                    self.request_extension_install(namespace, name, version.as_deref(), false);
+                } else {
+                    self.register_extension_contributions_by_id(&id);
+                    if let Some(inst) = &self.view.extensions_view.installer {
+                        if let Some(loaded) = inst
+                            .list_installed()
+                            .into_iter()
+                            .find(|e| e.id().eq_ignore_ascii_case(&id))
+                        {
+                            self.pending_installed_extensions.push(loaded);
+                        }
+                    }
+                    self.sync_open_extension_detail_state(&id);
+                }
             }
             ExtensionsViewAction::Enable { id } => {
                 self.register_extension_contributions_by_id(id);
+                self.sync_open_extension_detail_state(id);
             }
             ExtensionsViewAction::Disable { id } | ExtensionsViewAction::Uninstall { id } => {
                 self.extension_disposables.remove(&id.to_ascii_lowercase());
+                self.sync_open_extension_detail_state(id);
             }
             ExtensionsViewAction::OpenDetail(id) | ExtensionsViewAction::SelectExtension(id) => {
-                if matches!(action, ExtensionsViewAction::OpenDetail(_)) {
-                    self.open_extension_detail_tab(id, None, None);
-                }
+                self.open_extension_detail_tab(id, None, None);
             }
             ExtensionsViewAction::InstallVsix => {
                 self.handle_builtin_command_effects("workbench.extensions.action.installVSIX");
@@ -7480,27 +7438,31 @@ impl WorkbenchWindow {
                         .available_updates
                         .get(&id.to_ascii_lowercase())
                         .cloned();
-                    if self
-                        .view
-                        .extensions_view
-                        .execute_install_sync(ns, name, ver.as_deref())
-                        .is_ok()
-                    {
-                        self.register_extension_contributions_by_id(id);
-                    }
+                    self.request_extension_install(ns, name, ver.as_deref(), false);
+                } else {
+                    self.view.extensions_view.mark_installing(id, false);
+                    self.view.extensions_view.status_message =
+                        Some(format!("Invalid extension identifier: {}", id));
+                    self.sync_open_extension_detail_state(id);
                 }
             }
             ExtensionsViewAction::InstallRecommended(id) => {
                 if let Some((ns, name)) = id.split_once('.') {
-                    if self
-                        .view
-                        .extensions_view
-                        .execute_install_sync(ns, name, None)
-                        .is_ok()
-                    {
-                        self.register_extension_contributions_by_id(id);
-                    }
+                    self.request_extension_install(ns, name, None, false);
                 }
+            }
+            ExtensionsViewAction::ExecuteSearch(query) => {
+                self.request_marketplace_search(query);
+            }
+            ExtensionsViewAction::Refresh => {
+                self.view.extensions_view.refresh_installed();
+                if self.background_marketplace {
+                    let q = self.view.extensions_view.search_query.clone();
+                    self.request_marketplace_search(&q);
+                }
+            }
+            ExtensionsViewAction::CheckForUpdates => {
+                self.request_extension_update_check();
             }
             ExtensionsViewAction::Search(_) => {}
         }
@@ -7575,6 +7537,44 @@ impl WorkbenchWindow {
                 if let Some(matchers) = contribs.problem_matchers {
                     for pm in matchers {
                         let _ = self.problem_matchers.register(pm);
+                    }
+                }
+                if let Some(themes) = contribs.themes {
+                    for th in themes {
+                        let path = ext.root_dir.join(th.path.trim_start_matches("./"));
+                        if path.is_file() {
+                            if let Ok(loaded) = self.theme.load_theme_from_disk(&path) {
+                                if !th.label.trim().is_empty() {
+                                    self.theme.register_alias(&th.label, &loaded.name);
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(snippets) = contribs.snippets {
+                    for sn in snippets {
+                        let path = ext.root_dir.join(sn.path.trim_start_matches("./"));
+                        if let Ok(raw) = std::fs::read_to_string(&path) {
+                            let _ = self
+                                .view
+                                .editor_area
+                                .snippet_registry
+                                .load_vscode_json(&sn.language, &raw);
+                        }
+                    }
+                }
+                if let Some(langs) = contribs.languages {
+                    for lang in langs {
+                        if let Some(cfg_rel) = lang.configuration {
+                            let path = ext.root_dir.join(cfg_rel.trim_start_matches("./"));
+                            if let Ok(raw) = std::fs::read_to_string(&path) {
+                                let _ = self
+                                    .view
+                                    .editor_area
+                                    .language_configs
+                                    .load_from_json_str(&lang.id, &raw);
+                            }
+                        }
                     }
                 }
             }
@@ -7780,6 +7780,7 @@ impl WorkbenchWindow {
                 });
                 self.view.focused_region = crate::workbench_view::FocusedRegion::Sidebar;
                 self.view.activity_bar.set_active_index(4);
+                self.view.extensions_view.focus_search(true);
             }
             "workbench.extensions.action.showInstalledExtensions" => {
                 self.view.layout.mutate(|l| {
@@ -8212,6 +8213,8 @@ impl WorkbenchWindow {
                                 self.view.extensions_view.status_message =
                                     Some(format!("Installed VSIX {}", ext_id));
                                 self.register_extension_contributions_by_id(&ext_id);
+                                self.pending_installed_extensions.push(loaded);
+                                self.sync_open_extension_detail_state(&ext_id);
                             }
                             Err(e) => {
                                 self.view.extensions_view.status_message =
@@ -8241,15 +8244,7 @@ impl WorkbenchWindow {
                 }
             }
             "workbench.extensions.action.checkForUpdates" => {
-                if let Some(installer) = self.view.extensions_view.installer.clone() {
-                    if let Ok(rt) = tokio::runtime::Runtime::new() {
-                        if let Ok(updates) = rt.block_on(
-                            ExtensionAutoUpdater::check_for_updates(&installer, Some(&self.config)),
-                        ) {
-                            self.view.extensions_view.set_available_updates(updates);
-                        }
-                    }
-                }
+                self.request_extension_update_check();
             }
             "workbench.action.showRuntimeExtensions" => {
                 let report = if let Some(bridge) = &self.language_bridge {

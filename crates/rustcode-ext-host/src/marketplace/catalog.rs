@@ -16,8 +16,11 @@ pub fn curated_catalog() -> Vec<ExtensionMetadata> {
             ),
             download_count: Some(8_500_000),
             average_rating: Some(4.9),
+            verified: true,
             categories: vec!["Programming Languages".to_string()],
             license: Some("MIT OR Apache-2.0".to_string()),
+            repository: Some("https://github.com/rust-lang/rust-analyzer".to_string()),
+            homepage: Some("https://rust-analyzer.github.io/".to_string()),
             ..Default::default()
         },
         ExtensionMetadata {
@@ -31,8 +34,10 @@ pub fn curated_catalog() -> Vec<ExtensionMetadata> {
             ),
             download_count: Some(140_000_000),
             average_rating: Some(4.6),
+            verified: true,
             categories: vec!["Programming Languages".to_string(), "Linters".to_string()],
             license: Some("MIT".to_string()),
+            repository: Some("https://github.com/microsoft/vscode-python".to_string()),
             ..Default::default()
         },
         ExtensionMetadata {
@@ -46,8 +51,10 @@ pub fn curated_catalog() -> Vec<ExtensionMetadata> {
             ),
             download_count: Some(50_000_000),
             average_rating: Some(4.5),
+            verified: true,
             categories: vec!["Formatters".to_string()],
             license: Some("MIT".to_string()),
+            repository: Some("https://github.com/prettier/prettier-vscode".to_string()),
             ..Default::default()
         },
         ExtensionMetadata {
@@ -61,8 +68,10 @@ pub fn curated_catalog() -> Vec<ExtensionMetadata> {
             ),
             download_count: Some(38_000_000),
             average_rating: Some(4.7),
+            verified: true,
             categories: vec!["Linters".to_string()],
             license: Some("MIT".to_string()),
+            repository: Some("https://github.com/microsoft/vscode-eslint".to_string()),
             ..Default::default()
         },
         ExtensionMetadata {
@@ -76,8 +85,10 @@ pub fn curated_catalog() -> Vec<ExtensionMetadata> {
             ),
             download_count: Some(25_000_000),
             average_rating: Some(4.9),
+            verified: true,
             categories: vec!["Themes".to_string()],
             license: Some("MIT".to_string()),
+            repository: Some("https://github.com/material-extensions/vscode-material-icon-theme".to_string()),
             ..Default::default()
         },
         ExtensionMetadata {
@@ -121,8 +132,10 @@ pub fn curated_catalog() -> Vec<ExtensionMetadata> {
             ),
             download_count: Some(7_800_000),
             average_rating: Some(4.8),
+            verified: true,
             categories: vec!["Themes".to_string()],
             license: Some("MIT".to_string()),
+            repository: Some("https://github.com/dracula/visual-studio-code".to_string()),
             ..Default::default()
         },
         ExtensionMetadata {

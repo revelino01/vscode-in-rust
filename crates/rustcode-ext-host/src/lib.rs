@@ -47,11 +47,11 @@ pub use manifest::{
     ViewContainerContribution, ViewContribution, ViewWelcomeContribution,
 };
 pub use marketplace::{
-    curated_catalog, is_newer_version, search_curated_catalog, CurlHttpTransport,
-    ExtensionAutoUpdater, ExtensionDownloader, ExtensionInstaller, ExtensionMetadata,
-    ExtensionFiles, ExtensionUpdateAvailable, HttpTransport, InstalledExtensionMeta,
-    MarketplaceClient, MarketplaceError, MockHttpTransport, SearchResponse, SemverVersion,
-    WorkspaceExtensionsRecommendations,
+    curated_catalog, current_target_platform, is_newer_version, resolve_marketplace_url,
+    search_curated_catalog, CurlHttpTransport, ExtensionAutoUpdater, ExtensionDownloader,
+    ExtensionFiles, ExtensionInstaller, ExtensionMetadata, ExtensionUpdateAvailable,
+    HttpTransport, InstalledExtensionMeta, MarketplaceClient, MarketplaceError, MockHttpTransport,
+    SearchResponse, SemverVersion, WorkspaceExtensionsRecommendations, DEFAULT_OPEN_VSX_API_URL,
 };
 pub use notebook::{
     ExtHostNotebookManager, ExtNotebookCellData, ExtNotebookCellKind, ExtNotebookCellOutput,

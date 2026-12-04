@@ -212,13 +212,16 @@ pub struct Contributions {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalizationTranslation {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LocalizationContribution {
+    #[serde(default)]
     pub language_id: String,
     #[serde(default)]
     pub language_name: Option<String>,
@@ -231,7 +234,9 @@ pub struct LocalizationContribution {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewContainerContribution {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub title: String,
     #[serde(default)]
     pub icon: Option<String>,
@@ -390,22 +395,30 @@ impl JsonValidationRegistry {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct IconThemeContribution {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub label: String,
+    #[serde(default)]
     pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProductIconThemeContribution {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub label: String,
+    #[serde(default)]
     pub path: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SnippetContribution {
+    #[serde(default)]
     pub language: String,
+    #[serde(default)]
     pub path: String,
 }
 
@@ -508,9 +521,44 @@ fn glob_match(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Deserialize either a plain JSON string or a VS Code `LocalizedString` object
+/// (`{ "value": "...", "original": "..." }`).
+fn deserialize_string_or_localized<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    Ok(match val {
+        Value::String(s) => s,
+        Value::Object(map) => map
+            .get("value")
+            .or_else(|| map.get("original"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    })
+}
+
+fn deserialize_opt_string_or_localized<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(val.and_then(|v| match v {
+        Value::String(s) => Some(s),
+        Value::Object(map) => map
+            .get("value")
+            .or_else(|| map.get("original"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        _ => None,
+    }))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DebuggerContribution {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub debugger_type: String,
     #[serde(default)]
     pub label: Option<String>,
@@ -524,9 +572,9 @@ pub struct DebuggerContribution {
     pub configuration_attributes: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TaskDefinitionContribution {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     pub task_type: String,
     #[serde(default)]
     pub required: Vec<String>,
@@ -534,16 +582,20 @@ pub struct TaskDefinitionContribution {
     pub properties: Option<Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AuthenticationContribution {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub label: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ViewContribution {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default)]
     pub when: Option<String>,
@@ -555,23 +607,29 @@ pub struct ViewContribution {
     pub contextual_title: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GrammarContribution {
+    #[serde(default)]
     pub language: String,
-    #[serde(rename = "scopeName")]
+    #[serde(rename = "scopeName", default)]
     pub scope_name: Option<String>,
+    #[serde(default)]
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ContributedCommand {
+    #[serde(default)]
     pub command: String,
+    #[serde(default, deserialize_with = "deserialize_string_or_localized")]
     pub title: String,
+    #[serde(default, deserialize_with = "deserialize_opt_string_or_localized")]
     pub category: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LanguageContribution {
+    #[serde(default)]
     pub id: String,
     #[serde(default)]
     pub extensions: Vec<String>,
@@ -581,18 +639,23 @@ pub struct LanguageContribution {
     pub configuration: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ThemeContribution {
+    #[serde(default)]
     pub label: String,
-    #[serde(rename = "uiTheme")]
+    #[serde(rename = "uiTheme", default)]
     pub ui_theme: String,
+    #[serde(default)]
     pub path: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct KeybindingContribution {
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub key: String,
+    #[serde(default)]
     pub when: Option<String>,
 }
 

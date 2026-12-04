@@ -9,7 +9,7 @@ use crate::debug::{
 };
 use crate::editor_area::{EditorAreaAction, EditorAreaView};
 use crate::explorer::{ExplorerAction, FileExplorerView};
-use crate::extensions_view::{ExtensionsSidebarView, ExtensionsViewAction};
+use crate::extensions_view::{ExtensionDetailAction, ExtensionsSidebarView, ExtensionsViewAction};
 use crate::hierarchy::{HierarchyAction, HierarchyView};
 use crate::layout::{PanelPosition, SharedWorkbenchLayout};
 use crate::merge_editor::MergeEditorAction;
@@ -93,6 +93,7 @@ pub enum WorkbenchAction {
     ScmAction(ScmAction),
     SearchAction(SearchAction),
     ExtensionsAction(ExtensionsViewAction),
+    ExtensionDetailAction(ExtensionDetailAction),
     OutputAction(OutputAction),
     TerminalAction(TerminalAction),
     NotificationAction(NotificationUiAction),
@@ -269,7 +270,7 @@ impl WorkbenchView {
                             "scm" | "workbench.view.scm"
                         ) && self.scm_view.is_repo_active()
                             && self.scm_view.commit_input_focused)
-                        || self.extensions_view.search_focused
+                        || self.is_extensions_search_focused()
                         || (matches!(
                             self.layout.active_sidebar_view.as_str(),
                             "search" | "workbench.view.search"
@@ -867,6 +868,16 @@ impl WorkbenchView {
         self.focused_region == FocusedRegion::Sidebar && self.explorer.is_input_active()
     }
 
+    pub fn is_extensions_search_focused(&self) -> bool {
+        self.focused_region == FocusedRegion::Sidebar
+            && self.layout.sidebar_visible
+            && matches!(
+                self.layout.active_sidebar_view.as_str(),
+                "extensions" | "workbench.view.extensions"
+            )
+            && self.extensions_view.search_focused
+    }
+
     fn process_explorer_action(&mut self) {
         if let Some(action) = self.explorer.last_action.take() {
             match action {
@@ -955,6 +966,9 @@ impl WorkbenchView {
             }
             Some(EditorAreaAction::Keybindings(act)) => {
                 self.last_action = Some(WorkbenchAction::KeybindingsAction(act));
+            }
+            Some(EditorAreaAction::ExtensionDetail(act)) => {
+                self.last_action = Some(WorkbenchAction::ExtensionDetailAction(act));
             }
             Some(EditorAreaAction::Welcome(act)) => {
                 self.last_action = Some(match act {
@@ -3142,6 +3156,9 @@ impl View for WorkbenchView {
                                     self.focused_region = FocusedRegion::Sidebar;
                                     self.search_view.focused_input = SearchInputFocus::Query;
                                     self.search_view.select_all_in_focused_input();
+                                } else if v == "extensions" || v == "workbench.view.extensions" {
+                                    self.focused_region = FocusedRegion::Sidebar;
+                                    self.extensions_view.focus_search(true);
                                 }
                             }
                             ActivityBarAction::Manage => {
@@ -3633,6 +3650,11 @@ impl View for WorkbenchView {
                     let _ = self.scm_view.handle_event(event, regions.sidebar);
                     return EventResult::Consumed;
                 }
+                if self.extensions_view.is_search_dragging() {
+                    let res = self.extensions_view.handle_event(event, regions.sidebar);
+                    self.process_extensions_action();
+                    return res;
+                }
                 if self.layout.sidebar_visible
                     && matches!(
                         self.layout.active_sidebar_view.as_str(),
@@ -3663,6 +3685,11 @@ impl View for WorkbenchView {
                 if self.scm_view.is_dragging_input() {
                     let _ = self.scm_view.handle_event(event, regions.sidebar);
                     return EventResult::Consumed;
+                }
+                if self.extensions_view.is_search_dragging() {
+                    let res = self.extensions_view.handle_event(event, regions.sidebar);
+                    self.process_extensions_action();
+                    return res;
                 }
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 if self.explorer.drag_state.is_some() {
@@ -3746,6 +3773,18 @@ impl View for WorkbenchView {
                 }
             }
             InputEvent::ImeCommit(text) => match self.focused_region {
+                FocusedRegion::Sidebar
+                    if self.layout.sidebar_visible
+                        && matches!(
+                            self.layout.active_sidebar_view.as_str(),
+                            "extensions" | "workbench.view.extensions"
+                        )
+                        && self.extensions_view.search_focused =>
+                {
+                    let res = self.extensions_view.handle_event(event, regions.sidebar);
+                    self.process_extensions_action();
+                    res
+                }
                 FocusedRegion::Editor => {
                     let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                     let res = self.editor_area.handle_event(event, eff_editor_rect);

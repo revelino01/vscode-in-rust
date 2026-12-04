@@ -10,12 +10,14 @@ pub mod types;
 pub mod updater;
 
 pub use catalog::{curated_catalog, search_curated_catalog};
-pub use client::MarketplaceClient;
+pub use client::{resolve_marketplace_url, MarketplaceClient, DEFAULT_OPEN_VSX_API_URL};
 pub use downloader::ExtensionDownloader;
 pub use installer::{ExtensionInstaller, InstalledExtensionMeta};
 pub use recommendations::WorkspaceExtensionsRecommendations;
 pub use transport::{CurlHttpTransport, HttpTransport, MockHttpTransport};
-pub use types::{ExtensionFiles, ExtensionMetadata, MarketplaceError, SearchResponse};
+pub use types::{
+    current_target_platform, ExtensionFiles, ExtensionMetadata, MarketplaceError, SearchResponse,
+};
 pub use updater::{
     is_newer_version, ExtensionAutoUpdater, ExtensionUpdateAvailable, SemverVersion,
 };
@@ -929,6 +931,203 @@ mod tests {
             installer.install_from_vsix(&con_vsix, None),
             Err(MarketplaceError::InvalidManifest(_))
         ));
+
+        let _ = std::fs::remove_dir_all(&temp_ext_dir);
+    }
+
+    #[tokio::test]
+    async fn test_real_open_vsx_schema_sha256_url_search_options_and_upgrade_pruning() {
+        use super::downloader::sha256_hex;
+
+        let temp_ext_dir = unique_temp_dir("rustcode_vsix_real_schema");
+        let transport = Arc::new(MockHttpTransport::new());
+
+        let vsix_v1 = create_test_vsix(
+            r#"{
+                "name": "sample-ext",
+                "publisher": "acme",
+                "version": "1.0.0",
+                "displayName": "Sample Ext",
+                "contributes": {
+                    "commands": [
+                        {
+                            "command": "sample.hello",
+                            "title": { "value": "Say Hello", "original": "Say Hello" },
+                            "category": { "value": "Sample", "original": "Sample" }
+                        }
+                    ],
+                    "grammars": [
+                        { "scopeName": "source.embedded", "path": "./syntaxes/test.tmGrammar.json" }
+                    ],
+                    "keybindings": [
+                        { "command": "sample.hello" }
+                    ]
+                }
+            }"#,
+            None,
+        );
+        let vsix_v2 = create_test_vsix(
+            r#"{
+                "name": "sample-ext",
+                "publisher": "acme",
+                "version": "2.0.0",
+                "displayName": "Sample Ext"
+            }"#,
+            None,
+        );
+        let sha_v1 = sha256_hex(&vsix_v1);
+        let sha_v2 = sha256_hex(&vsix_v2);
+
+        let dl_v1 = "https://open-vsx.org/api/acme/sample-ext/1.0.0/file/acme.sample-ext-1.0.0.vsix";
+        let sha_url_v1 = "https://open-vsx.org/api/acme/sample-ext/1.0.0/file/acme.sample-ext-1.0.0.sha256";
+        let man_url_v1 = "https://open-vsx.org/api/acme/sample-ext/1.0.0/file/package.json";
+        let dl_v2 = "https://open-vsx.org/api/acme/sample-ext/2.0.0/file/acme.sample-ext-2.0.0.vsix";
+        let sha_url_v2 = "https://open-vsx.org/api/acme/sample-ext/2.0.0/file/acme.sample-ext-2.0.0.sha256";
+
+        transport.set_response(
+            "https://open-vsx.org/api/-/search?query=sample&size=20&offset=0&category=Themes&sortBy=downloadCount&sortOrder=desc",
+            serde_json::to_vec(&json!({
+                "totalSize": 1,
+                "extensions": [{
+                    "namespace": "acme",
+                    "namespaceDisplayName": "Acme Corp",
+                    "name": "sample-ext",
+                    "version": "1.0.0",
+                    "displayName": "Sample Ext",
+                    "description": "Real schema test",
+                    "verified": true,
+                    "downloadCount": 42000,
+                    "averageRating": 4.8,
+                    "reviewCount": 12,
+                    "downloadSizes": { "universal": 123456 },
+                    "bugs": "https://github.com/acme/sample/issues",
+                    "files": {
+                        "download": dl_v1,
+                        "sha256": sha_url_v1,
+                        "manifest": man_url_v1
+                    }
+                }]
+            }))
+            .unwrap(),
+        );
+        transport.set_response(
+            "https://open-vsx.org/api/acme/sample-ext",
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "namespaceDisplayName": "Acme Corp",
+                "name": "sample-ext",
+                "version": "1.0.0",
+                "verified": true,
+                "files": {
+                    "download": dl_v1,
+                    "sha256": sha_url_v1,
+                    "manifest": man_url_v1
+                }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(dl_v1, vsix_v1);
+        transport.set_response(sha_url_v1, format!("{}  acme.sample-ext-1.0.0.vsix\n", sha_v1).into_bytes());
+        transport.set_response(
+            man_url_v1,
+            br#"{"name":"sample-ext","publisher":"acme","version":"1.0.0","contributes":{"commands":[{"command":"sample.hello","title":{"value":"Say Hello","original":"Say Hello"}}]}}"#.to_vec(),
+        );
+
+        let client = Arc::new(MarketplaceClient::new("https://open-vsx.org/api", transport.clone()));
+        let search = client
+            .search_with_options("sample", Some("Themes"), Some("downloadCount"), Some("desc"), Some(20), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(search.extensions.len(), 1);
+        let meta = &search.extensions[0];
+        assert!(meta.verified);
+        assert_eq!(meta.publisher_display_name(), "Acme Corp");
+        assert_eq!(meta.primary_download_size(), Some(123456));
+        assert_eq!(meta.bugs.as_deref(), Some("https://github.com/acme/sample/issues"));
+
+        // Fetch manifest remotely via files.manifest
+        let remote_manifest = client.get_extension_manifest(meta).await.unwrap();
+        assert_eq!(
+            remote_manifest.contributes.unwrap().commands.unwrap()[0].title,
+            "Say Hello"
+        );
+
+        // Stale requested version ("0.9.0") falls back to latest when 0.9.0 returns NotFound,
+        // downloads the .sha256 URL, verifies SHA-256, and parses embedded grammar + LocalizedString
+        let installer = ExtensionInstaller::new(client.clone(), &temp_ext_dir);
+        let inst_v1 = installer
+            .install_from_marketplace("acme", "sample-ext", Some("0.9.0"))
+            .await
+            .unwrap();
+        assert_eq!(inst_v1.manifest.version, "1.0.0");
+        assert_eq!(installer.list_installed().len(), 1);
+
+        // Upgrading to 2.0.0 prunes the superseded 1.0.0 directory
+        transport.set_response(
+            "https://open-vsx.org/api/acme/sample-ext/2.0.0",
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "sample-ext",
+                "version": "2.0.0",
+                "files": { "download": dl_v2, "sha256": sha_url_v2 }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(dl_v2, vsix_v2);
+        transport.set_response(sha_url_v2, sha_v2.into_bytes());
+        let inst_v2 = installer
+            .install_from_marketplace("acme", "sample-ext", Some("2.0.0"))
+            .await
+            .unwrap();
+        assert_eq!(inst_v2.manifest.version, "2.0.0");
+        let installed = installer.list_installed();
+        assert_eq!(installed.len(), 1, "superseded 1.0.0 folder should be pruned on upgrade");
+        assert_eq!(installed[0].manifest.version, "2.0.0");
+
+        // Mismatched .sha256 URL digest rejects cleanly
+        transport.set_response(sha_url_v2, "0".repeat(64).into_bytes());
+        assert!(matches!(
+            installer.install_from_marketplace("acme", "sample-ext", Some("2.0.0")).await,
+            Err(MarketplaceError::Archive(_))
+        ));
+
+        // resolve_marketplace_url respects explicit config
+        assert_eq!(
+            resolve_marketplace_url(Some("https://custom.registry/api/")),
+            "https://custom.registry/api"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_ext_dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live https://open-vsx.org/api; run manually with -- --ignored"]
+    async fn test_live_open_vsx_search_readme_and_vsix_install() {
+        let temp_ext_dir = unique_temp_dir("rustcode_live_openvsx");
+        let client = Arc::new(MarketplaceClient::default_client());
+
+        // 1. Live search
+        let res = client.search("dracula", Some(5), Some(0)).await.unwrap();
+        assert!(!res.extensions.is_empty(), "live Open VSX search returned 0 extensions");
+
+        // 2. Live metadata + README
+        let meta = client
+            .get_extension_metadata("dracula-theme", "theme-dracula")
+            .await
+            .unwrap();
+        assert_eq!(meta.id(), "dracula-theme.theme-dracula");
+        let readme = client.get_extension_readme(&meta).await.unwrap();
+        assert!(!readme.trim().is_empty());
+
+        // 3. Live VSIX download + SHA-256 verification + unpack + manifest parse
+        let installer = ExtensionInstaller::new(client, &temp_ext_dir);
+        let loaded = installer
+            .install_from_marketplace("dracula-theme", "theme-dracula", None)
+            .await
+            .unwrap();
+        assert_eq!(loaded.manifest.publisher, "dracula-theme");
+        assert_eq!(loaded.manifest.name, "theme-dracula");
+        assert!(loaded.root_dir.join("package.json").is_file());
 
         let _ = std::fs::remove_dir_all(&temp_ext_dir);
     }

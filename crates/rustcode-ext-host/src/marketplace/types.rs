@@ -31,7 +31,48 @@ pub struct ExtensionFiles {
     #[serde(default)]
     pub changelog: Option<String>,
     #[serde(default)]
+    pub license: Option<String>,
+    #[serde(default)]
     pub sha256: Option<String>,
+}
+
+/// Return the VS Code / Open VSX target platform identifier for the current host OS/arch.
+pub fn current_target_platform() -> &'static str {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "win32-x64"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "win32-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "darwin-arm64"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "darwin-x64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x64"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-arm64"
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        "universal"
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -41,6 +82,8 @@ pub struct ExtensionMetadata {
     pub version: String,
     #[serde(rename = "displayName")]
     pub display_name: Option<String>,
+    #[serde(rename = "namespaceDisplayName", default)]
+    pub namespace_display_name: Option<String>,
     pub description: Option<String>,
     #[serde(rename = "downloadUrl")]
     pub download_url: Option<String>,
@@ -49,10 +92,18 @@ pub struct ExtensionMetadata {
     #[serde(default)]
     pub hashes: Option<HashMap<String, String>>,
     pub files: Option<ExtensionFiles>,
+    #[serde(default)]
+    pub downloads: Option<HashMap<String, String>>,
+    #[serde(rename = "downloadSizes", default)]
+    pub download_sizes: Option<HashMap<String, u64>>,
+    #[serde(rename = "targetPlatform", default)]
+    pub target_platform: Option<String>,
     #[serde(rename = "allVersions", default)]
     pub all_versions: Option<HashMap<String, String>>,
     #[serde(rename = "preRelease", default)]
     pub pre_release: bool,
+    #[serde(default)]
+    pub verified: bool,
     #[serde(rename = "downloadCount", default)]
     pub download_count: Option<u64>,
     #[serde(rename = "averageRating", default)]
@@ -68,7 +119,11 @@ pub struct ExtensionMetadata {
     #[serde(default)]
     pub repository: Option<String>,
     #[serde(default)]
+    pub bugs: Option<String>,
+    #[serde(default)]
     pub homepage: Option<String>,
+    #[serde(default)]
+    pub url: Option<String>,
     #[serde(rename = "extensionPack", default)]
     pub extension_pack: Vec<String>,
     #[serde(rename = "extensionDependencies", default)]
@@ -86,6 +141,27 @@ impl ExtensionMetadata {
         }
     }
 
+    pub fn publisher_display_name(&self) -> &str {
+        self.namespace_display_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&self.namespace)
+    }
+
+    pub fn primary_download_size(&self) -> Option<u64> {
+        let sizes = self.download_sizes.as_ref()?;
+        let platform = self
+            .target_platform
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(current_target_platform());
+        sizes
+            .get(platform)
+            .or_else(|| sizes.get("universal"))
+            .or_else(|| sizes.values().next())
+            .copied()
+    }
+
     pub fn resolved_download_url(&self) -> Option<String> {
         if let Some(url) = &self.download_url {
             if !url.is_empty() {
@@ -99,7 +175,32 @@ impl ExtensionMetadata {
                 }
             }
         }
+        if let Some(downloads) = &self.downloads {
+            let platform = current_target_platform();
+            if let Some(url) = downloads.get(platform).filter(|u| !u.is_empty()) {
+                return Some(url.clone());
+            }
+            if let Some(url) = downloads.get("universal").filter(|u| !u.is_empty()) {
+                return Some(url.clone());
+            }
+            if let Some(url) = downloads.values().find(|u| !u.is_empty()) {
+                return Some(url.clone());
+            }
+        }
         None
+    }
+
+    /// Whether `files.sha256` / `sha256` corresponds to the selected `download_url`.
+    pub fn download_matches_primary_sha256(&self, selected_url: &str) -> bool {
+        if self.download_url.as_deref() == Some(selected_url) {
+            return true;
+        }
+        if let Some(files) = &self.files {
+            if files.download.as_deref() == Some(selected_url) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn resolved_sha256(&self) -> Option<String> {

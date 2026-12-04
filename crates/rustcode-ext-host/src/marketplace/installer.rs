@@ -417,7 +417,13 @@ impl ExtensionInstaller {
 
         let meta = if let Some(v) = version {
             Self::validate_path_segment(v, false, "version")?;
-            self.client.get_version_metadata(namespace, name, v).await?
+            match self.client.get_version_metadata(namespace, name, v).await {
+                Ok(m) => m,
+                Err(MarketplaceError::NotFound(_)) => {
+                    self.client.get_extension_metadata(namespace, name).await?
+                }
+                Err(err) => return Err(err),
+            }
         } else if pre_release {
             self.client.get_prerelease_metadata(namespace, name).await?
         } else {
@@ -431,8 +437,11 @@ impl ExtensionInstaller {
         })?;
 
         let vsix_bytes = self.client.download_vsix(&download_url).await?;
-        if let Some(expected_sha256) = meta.resolved_sha256() {
-            ExtensionDownloader::verify_sha256(&vsix_bytes, &expected_sha256)?;
+        if let Some(sha_ref) = meta.resolved_sha256() {
+            if meta.download_matches_primary_sha256(&download_url) {
+                let expected_hex = self.client.resolve_sha256_digest(&sha_ref).await?;
+                ExtensionDownloader::verify_sha256(&vsix_bytes, &expected_hex)?;
+            }
         }
 
         let folder_name = Self::sanitized_install_dir_name(namespace, name, &meta.version)?;
@@ -449,12 +458,36 @@ impl ExtensionInstaller {
                 installed_at_epoch_secs: now_epoch_secs(),
             },
         );
+        self.prune_superseded_versions(&manifest.publisher, &manifest.name, &target_dir);
 
         Ok(LoadedExtension {
             root_dir: target_dir,
             manifest,
             is_activated: false,
         })
+    }
+
+    fn prune_superseded_versions(&self, publisher: &str, name: &str, keep_dir: &Path) {
+        let Ok(entries) = std::fs::read_dir(&self.extensions_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path == keep_dir || !path.is_dir() {
+                continue;
+            }
+            let manifest_path = path.join("package.json");
+            let Ok(raw) = std::fs::read_to_string(&manifest_path) else {
+                continue;
+            };
+            if let Ok(old_manifest) = ExtensionLoader::parse_manifest(&raw) {
+                if old_manifest.publisher.eq_ignore_ascii_case(publisher)
+                    && old_manifest.name.eq_ignore_ascii_case(name)
+                {
+                    let _ = std::fs::remove_dir_all(&path);
+                }
+            }
+        }
     }
 
     /// Install an extension along with any transitive `extensionPack` and `extensionDependencies`,

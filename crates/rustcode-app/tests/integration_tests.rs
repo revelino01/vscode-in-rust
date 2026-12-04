@@ -2259,10 +2259,15 @@ fn test_end_to_end_extensions_sidebar_in_accessibility_tree() {
         .next()
         .unwrap();
     assert_eq!(sidebar.name, "Extensions");
-    assert!(sidebar.state.focused);
-    assert!(tree.find_by_id("workbench.sidebar.extensions.search").is_some());
+    let search_node = tree
+        .find_by_id("workbench.sidebar.extensions.search")
+        .expect("Extensions search box should exist in accessibility tree");
+    assert!(search_node.state.focused);
     assert!(tree.find_by_id("workbench.sidebar.extensions.marketplace").is_some());
-    assert_eq!(tree.focused_node().unwrap().id, "workbench.sidebar");
+    assert_eq!(
+        tree.focused_node().unwrap().id,
+        "workbench.sidebar.extensions.search"
+    );
 }
 
 #[test]

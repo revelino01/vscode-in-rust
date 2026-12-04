@@ -32,7 +32,7 @@ use rustcode_workbench::titlebar::TitleBarStyle;
 use rustcode_workbench::WorkbenchWindow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -666,6 +666,11 @@ const SMOKE_TIMEOUT: Duration = Duration::from_secs(180);
 
 /// Runtime ticks handled during a smoke run: tells a stuck event loop from missing frames.
 static SMOKE_TICKS: AtomicU32 = AtomicU32::new(0);
+
+/// Set while a runtime tick is queued or being handled.
+static TICK_PENDING: AtomicBool = AtomicBool::new(false);
+/// Longest tick of a smoke run, for its timeout report.
+static SMOKE_SLOWEST_TICK_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Report how far a `--smoke-screenshot` run got.
 fn smoke_trace(stage: &str) {
@@ -1431,8 +1436,15 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             let proxy = self.proxy.clone();
             self.runtime_loop.tokio_handle().spawn(async move {
                 let mut interval = tokio::time::interval(std::time::Duration::from_millis(50));
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 loop {
                     interval.tick().await;
+                    // One tick at a time: ticks slower than the interval would otherwise
+                    // keep the event queue busy, and Windows only delivers paint messages
+                    // to an empty queue.
+                    if TICK_PENDING.swap(true, Ordering::AcqRel) {
+                        continue;
+                    }
                     if proxy.send_event(DesktopWakeEvent::RuntimeTick).is_err() {
                         break;
                     }
@@ -1444,10 +1456,10 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopWakeEvent) {
         match event {
             DesktopWakeEvent::RuntimeTick => {
+                let tick_started = Instant::now();
                 for win in self.windows.values_mut() {
                     self.runtime_loop.tick(&mut win.window);
-                    // The redraw asked for while painting may not arrive; a smoke run
-                    // needs its frames regardless.
+                    // A smoke run asks for frames from the tick as well as from painting.
                     if self.smoke.is_some() {
                         SMOKE_TICKS.fetch_add(1, Ordering::Relaxed);
                         win.request_redraw();
@@ -1493,6 +1505,11 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
                 self.drive_test(event_loop);
+                if self.smoke.is_some() {
+                    let ms = u32::try_from(tick_started.elapsed().as_millis()).unwrap_or(u32::MAX);
+                    SMOKE_SLOWEST_TICK_MS.fetch_max(ms, Ordering::Relaxed);
+                }
+                TICK_PENDING.store(false, Ordering::Release);
             }
             DesktopWakeEvent::MenuCommand(command) => {
                 if command == crate::native_menu::QUIT_COMMAND {
@@ -1877,8 +1894,9 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
         std::thread::spawn(|| {
             std::thread::sleep(SMOKE_TIMEOUT);
             smoke_trace(&format!(
-                "timed out after {} runtime ticks, giving up",
-                SMOKE_TICKS.load(Ordering::Relaxed)
+                "timed out after {} runtime ticks (slowest {} ms), giving up",
+                SMOKE_TICKS.load(Ordering::Relaxed),
+                SMOKE_SLOWEST_TICK_MS.load(Ordering::Relaxed)
             ));
             std::process::exit(3);
         });

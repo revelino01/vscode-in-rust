@@ -937,6 +937,12 @@ impl NodeExtHostProcess {
             cmd.current_dir(cwd);
         }
         let has_env = |key: &str| config.env.iter().any(|(k, _)| k == key);
+        if !has_env("VSCODE_NLS_CONFIG") {
+            cmd.env(
+                "VSCODE_NLS_CONFIG",
+                r#"{"locale":"en","osLocale":"en","availableLanguages":{}}"#,
+            );
+        }
         if !has_env("RUSTCODE_RPC_FORMAT") {
             let fmt_str = match config.wire_format {
                 RpcWireFormat::ContentLengthJson | RpcWireFormat::ContentLengthMsgPack => {

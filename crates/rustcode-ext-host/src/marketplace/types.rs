@@ -163,6 +163,17 @@ impl ExtensionMetadata {
     }
 
     pub fn resolved_download_url(&self) -> Option<String> {
+        // Open VSX universal metadata responses often include platform-specific builds
+        // in `downloads` alongside a universal stub in `files.download` (e.g. rust-analyzer).
+        // Prefer the exact host platform build when available.
+        if let Some(downloads) = &self.downloads {
+            let platform = current_target_platform();
+            if platform != "universal" {
+                if let Some(url) = downloads.get(platform).filter(|u| !u.is_empty()) {
+                    return Some(url.clone());
+                }
+            }
+        }
         if let Some(url) = &self.download_url {
             if !url.is_empty() {
                 return Some(url.clone());
@@ -176,10 +187,6 @@ impl ExtensionMetadata {
             }
         }
         if let Some(downloads) = &self.downloads {
-            let platform = current_target_platform();
-            if let Some(url) = downloads.get(platform).filter(|u| !u.is_empty()) {
-                return Some(url.clone());
-            }
             if let Some(url) = downloads.get("universal").filter(|u| !u.is_empty()) {
                 return Some(url.clone());
             }

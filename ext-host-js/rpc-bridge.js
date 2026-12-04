@@ -879,6 +879,7 @@ const rpc = {
       onData: null,
       onEnd: null,
       onError: null,
+      onUnhandledRejection: null,
       stop: () => rpc.stopStdioTransport(),
     };
 
@@ -908,6 +909,16 @@ const rpc = {
     transport.onError = () => {
       rpc.stopStdioTransport();
     };
+
+    if (typeof process !== 'undefined' && typeof process.on === 'function' && options.catchUnhandledRejections !== false) {
+      transport.onUnhandledRejection = (reason) => {
+        if (process.stderr) {
+          const detail = reason && reason.stack ? reason.stack : String(reason);
+          process.stderr.write('[RustCode ExtHost] Unhandled promise rejection: ' + detail + '\n');
+        }
+      };
+      process.on('unhandledRejection', transport.onUnhandledRejection);
+    }
 
     bridgeState.stdioTransport = transport;
     input.on('data', transport.onData);
@@ -948,6 +959,15 @@ const rpc = {
       if (typeof transport.input.pause === 'function') {
         transport.input.pause();
       }
+    }
+
+    if (transport.onUnhandledRejection && typeof process !== 'undefined') {
+      if (typeof process.off === 'function') {
+        process.off('unhandledRejection', transport.onUnhandledRejection);
+      } else if (typeof process.removeListener === 'function') {
+        process.removeListener('unhandledRejection', transport.onUnhandledRejection);
+      }
+      transport.onUnhandledRejection = null;
     }
 
     if (transport.origConsole) {

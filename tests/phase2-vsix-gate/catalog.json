@@ -1,0 +1,96 @@
+{
+  "schemaVersion": 1,
+  "cacheDir": "target/vsix-cache",
+  "extensions": [
+    {
+      "id": "esbenp.prettier-vscode",
+      "namespace": "esbenp",
+      "name": "prettier-vscode",
+      "displayName": "Prettier - Code formatter",
+      "category": "formatter",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "dbaeumer.vscode-eslint",
+      "namespace": "dbaeumer",
+      "name": "vscode-eslint",
+      "displayName": "ESLint",
+      "category": "linter-lsp",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "rust-lang.rust-analyzer",
+      "namespace": "rust-lang",
+      "name": "rust-analyzer",
+      "displayName": "rust-analyzer",
+      "category": "lsp",
+      "hasCodeEntry": true,
+      "platformSpecific": true
+    },
+    {
+      "id": "usernamehw.errorlens",
+      "namespace": "usernamehw",
+      "name": "errorlens",
+      "displayName": "Error Lens",
+      "category": "diagnostics-decorations",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "gruntfuggly.todo-tree",
+      "namespace": "gruntfuggly",
+      "name": "todo-tree",
+      "displayName": "Todo Tree",
+      "category": "treeview-search",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "eamodio.gitlens",
+      "namespace": "eamodio",
+      "name": "gitlens",
+      "displayName": "GitLens",
+      "category": "scm-webviews-views",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "zhuangtongfa.Material-theme",
+      "namespace": "zhuangtongfa",
+      "name": "Material-theme",
+      "displayName": "One Dark Pro",
+      "category": "theme-grammar",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "PKief.material-icon-theme",
+      "namespace": "PKief",
+      "name": "material-icon-theme",
+      "displayName": "Material Icon Theme",
+      "category": "icon-theme",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "redhat.vscode-yaml",
+      "namespace": "redhat",
+      "name": "vscode-yaml",
+      "displayName": "YAML",
+      "category": "schema-lsp",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    },
+    {
+      "id": "yzhang.markdown-all-in-one",
+      "namespace": "yzhang",
+      "name": "markdown-all-in-one",
+      "displayName": "Markdown All in One",
+      "category": "commands-keybindings-markdown",
+      "hasCodeEntry": true,
+      "platformSpecific": false
+    }
+  ]
+}

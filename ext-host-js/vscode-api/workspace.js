@@ -135,15 +135,22 @@ function traverseConfigSection(root, section) {
   return undefined;
 }
 
+function isUnsafeConfigKey(key) {
+  return key === '__proto__' || key === 'constructor' || key === 'prototype';
+}
+
 function setNestedConfigValue(root, path, value) {
   if (!root || typeof root !== 'object' || !path) {
     return;
   }
   const parts = path.split('.');
+  if (parts.some(isUnsafeConfigKey)) {
+    return;
+  }
   let cur = root;
   for (let i = 0; i < parts.length - 1; i++) {
     const k = parts[i];
-    if (!cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) {
+    if (!hasOwn(cur, k) || !cur[k] || typeof cur[k] !== 'object' || Array.isArray(cur[k])) {
       cur[k] = {};
     }
     cur = cur[k];
@@ -155,15 +162,22 @@ function deleteNestedConfigValue(root, path) {
   if (!root || typeof root !== 'object' || !path) {
     return;
   }
-  delete root[path];
   const parts = path.split('.');
+  if (isUnsafeConfigKey(path) || parts.some(isUnsafeConfigKey)) {
+    return;
+  }
+  if (hasOwn(root, path)) {
+    delete root[path];
+  }
   let cur = root;
   for (let i = 0; i < parts.length - 1; i++) {
-    if (!cur || typeof cur !== 'object') return;
-    cur = cur[parts[i]];
+    const k = parts[i];
+    if (!cur || typeof cur !== 'object' || !hasOwn(cur, k)) return;
+    cur = cur[k];
   }
-  if (cur && typeof cur === 'object') {
-    delete cur[parts[parts.length - 1]];
+  const leaf = parts[parts.length - 1];
+  if (cur && typeof cur === 'object' && hasOwn(cur, leaf)) {
+    delete cur[leaf];
   }
 }
 
@@ -171,11 +185,25 @@ function deepMergeConfig(target, src) {
   if (!src || typeof src !== 'object' || Array.isArray(src)) {
     return src;
   }
-  const out = target && typeof target === 'object' && !Array.isArray(target) ? { ...target } : {};
+  const out = {};
+  if (target && typeof target === 'object' && !Array.isArray(target)) {
+    for (const key of Object.keys(target)) {
+      if (isUnsafeConfigKey(key)) {
+        continue;
+      }
+      out[key] = target[key];
+    }
+  }
   for (const key of Object.keys(src)) {
+    if (isUnsafeConfigKey(key)) {
+      continue;
+    }
     const val = src[key];
-    if (val && typeof val === 'object' && !Array.isArray(val) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])) {
-      out[key] = deepMergeConfig(out[key], val);
+    if (val && typeof val === 'object' && !Array.isArray(val)) {
+      const existing = hasOwn(out, key) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])
+        ? out[key]
+        : {};
+      out[key] = deepMergeConfig(existing, val);
     } else {
       out[key] = val;
     }
@@ -183,9 +211,112 @@ function deepMergeConfig(target, src) {
   return out;
 }
 
+function expandDottedConfigObject(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const out = {};
+  for (const [key, val] of Object.entries(raw)) {
+    if (isUnsafeConfigKey(key)) {
+      continue;
+    }
+    if (key.startsWith('[') && key.endsWith(']') && val && typeof val === 'object' && !Array.isArray(val)) {
+      const expandedBlock = expandDottedConfigObject(val);
+      out[key] = hasOwn(out, key) && out[key] && typeof out[key] === 'object' && !Array.isArray(out[key])
+        ? deepMergeConfig(out[key], expandedBlock)
+        : expandedBlock;
+      continue;
+    }
+    const normalizedVal = val && typeof val === 'object' && !Array.isArray(val)
+      ? expandDottedConfigObject(val)
+      : val;
+    if (key.indexOf('.') !== -1) {
+      const parts = key.split('.');
+      if (parts.some(isUnsafeConfigKey)) {
+        continue;
+      }
+      let cur = out;
+      for (let i = 0; i < parts.length - 1; i++) {
+        const seg = parts[i];
+        if (!hasOwn(cur, seg) || !cur[seg] || typeof cur[seg] !== 'object' || Array.isArray(cur[seg])) {
+          cur[seg] = {};
+        }
+        cur = cur[seg];
+      }
+      const leaf = parts[parts.length - 1];
+      if (
+        normalizedVal &&
+        typeof normalizedVal === 'object' &&
+        !Array.isArray(normalizedVal) &&
+        hasOwn(cur, leaf) &&
+        cur[leaf] &&
+        typeof cur[leaf] === 'object' &&
+        !Array.isArray(cur[leaf])
+      ) {
+        cur[leaf] = deepMergeConfig(cur[leaf], normalizedVal);
+      } else {
+        cur[leaf] = normalizedVal;
+      }
+    } else if (
+      normalizedVal &&
+      typeof normalizedVal === 'object' &&
+      !Array.isArray(normalizedVal) &&
+      hasOwn(out, key) &&
+      out[key] &&
+      typeof out[key] === 'object' &&
+      !Array.isArray(out[key])
+    ) {
+      out[key] = deepMergeConfig(out[key], normalizedVal);
+    } else {
+      out[key] = normalizedVal;
+    }
+  }
+  return out;
+}
+
+function registerExtensionConfigDefaults(packageJSON) {
+  if (!packageJSON || typeof packageJSON !== 'object') {
+    return;
+  }
+  const contributes = packageJSON.contributes;
+  if (!contributes || typeof contributes !== 'object') {
+    return;
+  }
+  const extracted = Object.create(null);
+  const cfg = contributes.configuration;
+  const schemas = Array.isArray(cfg) ? cfg : (cfg && typeof cfg === 'object' ? [cfg] : []);
+  for (const schema of schemas) {
+    if (!schema || typeof schema !== 'object' || !schema.properties || typeof schema.properties !== 'object') {
+      continue;
+    }
+    for (const [propKey, propDef] of Object.entries(schema.properties)) {
+      if (isUnsafeConfigKey(propKey) || propKey.split('.').some(isUnsafeConfigKey)) {
+        continue;
+      }
+      if (propDef && typeof propDef === 'object' && hasOwn(propDef, 'default')) {
+        extracted[propKey] = propDef.default;
+      }
+    }
+  }
+  if (contributes.configurationDefaults && typeof contributes.configurationDefaults === 'object') {
+    for (const [k, v] of Object.entries(contributes.configurationDefaults)) {
+      if (isUnsafeConfigKey(k) || k.split('.').some(isUnsafeConfigKey)) {
+        continue;
+      }
+      extracted[k] = v;
+    }
+  }
+  if (Object.keys(extracted).length === 0) {
+    return;
+  }
+  const expanded = expandDottedConfigObject(extracted);
+  _configCache.extensionDefaults = deepMergeConfig(_configCache.extensionDefaults || {}, expanded);
+}
+
 const _configCache = {
   root: {},
   defaults: null,
+  extensionDefaults: {},
   global: null,
   workspace: null,
   folders: new Map(), // normFsPath -> object
@@ -342,7 +473,15 @@ function collectLanguageOverrideIds(fullKey) {
 }
 
 function getMergedConfigFromCache(section, scope) {
-  let merged = _configCache.root || {};
+  let merged = _configCache.extensionDefaults && typeof _configCache.extensionDefaults === 'object'
+    ? deepMergeConfig({}, _configCache.extensionDefaults)
+    : {};
+  if (_configCache.defaults && typeof _configCache.defaults === 'object') {
+    merged = deepMergeConfig(merged, _configCache.defaults);
+  }
+  if (_configCache.root && typeof _configCache.root === 'object') {
+    merged = deepMergeConfig(merged, _configCache.root);
+  }
   const folderMerged = findMatchingFolderConfig(scope);
   if (folderMerged) {
     merged = deepMergeConfig(merged, folderMerged);
@@ -361,11 +500,47 @@ function getMergedConfigFromCache(section, scope) {
   return sub && typeof sub === 'object' && !Array.isArray(sub) ? sub : {};
 }
 
+const RESERVED_CONFIG_PROPS = new Set([
+  'get', 'has', 'inspect', 'update', '_section', '_data', '_scope', '_resolve',
+  'constructor', 'toString', 'valueOf', 'toJSON', 'then',
+]);
+
 class WorkspaceConfiguration {
   constructor(section, data = {}, scope = undefined) {
     this._section = section;
     this._data = data && typeof data === 'object' ? data : {};
     this._scope = scope;
+    return new Proxy(this, {
+      get(target, prop, receiver) {
+        if (typeof prop === 'symbol' || RESERVED_CONFIG_PROPS.has(prop) || prop in target) {
+          const val = Reflect.get(target, prop, receiver);
+          return typeof val === 'function' ? val.bind(target) : val;
+        }
+        const resolved = target._resolve(prop);
+        return resolved.found ? resolved.value : undefined;
+      },
+      has(target, prop) {
+        if (typeof prop === 'symbol' || prop in target) {
+          return Reflect.has(target, prop);
+        }
+        return target._resolve(prop).found;
+      },
+      ownKeys(target) {
+        const keys = new Set(Object.keys(target._data || {}));
+        return Array.from(keys);
+      },
+      getOwnPropertyDescriptor(target, prop) {
+        if (typeof prop === 'string' && target._data && hasOwn(target._data, prop)) {
+          return {
+            configurable: true,
+            enumerable: true,
+            writable: false,
+            value: target._data[prop],
+          };
+        }
+        return Reflect.getOwnPropertyDescriptor(target, prop);
+      },
+    });
   }
 
   _resolve(section) {
@@ -425,9 +600,12 @@ class WorkspaceConfiguration {
     // Async-safe layered snapshot resolution (never relies on broken callSync in live Node stdio)
     const folderCfg = findMatchingFolderConfig(this._scope);
     const langId = resolveScopeLanguageId(this._scope);
-    const hasLayered = _configCache.defaults !== null || _configCache.global !== null || _configCache.workspace !== null;
-    const defaultValue = _configCache.defaults !== null
-      ? traverseConfigSection(_configCache.defaults, fullKey)
+    const mergedDefaults = _configCache.defaults !== null
+      ? deepMergeConfig(_configCache.extensionDefaults || {}, _configCache.defaults)
+      : (Object.keys(_configCache.extensionDefaults || {}).length > 0 ? _configCache.extensionDefaults : null);
+    const hasLayered = mergedDefaults !== null || _configCache.global !== null || _configCache.workspace !== null;
+    const defaultValue = mergedDefaults !== null
+      ? traverseConfigSection(mergedDefaults, fullKey)
       : (!hasLayered ? this._resolve(section).value : undefined);
     const globalValue = _configCache.global !== null
       ? traverseConfigSection(_configCache.global, fullKey)
@@ -1523,6 +1701,10 @@ Object.defineProperty(workspace, '_dispatchWillFileOp', {
   },
   enumerable: false,
 });
+Object.defineProperty(workspace, '_registerExtensionConfigDefaults', {
+  value: registerExtensionConfigDefaults,
+  enumerable: false,
+});
 Object.defineProperty(workspace, '_dispatchVfsRequest', {
   value: async function _dispatchVfsRequest(method, params) {
     const rawUri = params && params.uri ? String(params.uri) : '';
@@ -1641,22 +1823,22 @@ rpc.createEvent('workspace.onDidChangeConfiguration')((payload) => {
     .map((u) => normalizePathForCompare(uriFromInput(u).fsPath))
     .filter(Boolean);
   if (payload && payload.config && typeof payload.config === 'object') {
-    _configCache.root = payload.config;
+    _configCache.root = expandDottedConfigObject(payload.config);
   }
   if (payload && payload.defaults && typeof payload.defaults === 'object') {
-    _configCache.defaults = payload.defaults;
+    _configCache.defaults = expandDottedConfigObject(payload.defaults);
   }
   if (payload && payload.globalConfig && typeof payload.globalConfig === 'object') {
-    _configCache.global = payload.globalConfig;
+    _configCache.global = expandDottedConfigObject(payload.globalConfig);
   }
   if (payload && payload.workspaceConfig && typeof payload.workspaceConfig === 'object') {
-    _configCache.workspace = payload.workspaceConfig;
+    _configCache.workspace = expandDottedConfigObject(payload.workspaceConfig);
   }
   if (payload && payload.folderConfigs && typeof payload.folderConfigs === 'object') {
     _configCache.folders.clear();
     for (const [uriStr, cfgVal] of Object.entries(payload.folderConfigs)) {
       const fsPath = uriFromInput(uriStr).fsPath;
-      _configCache.folders.set(normalizePathForCompare(fsPath), cfgVal);
+      _configCache.folders.set(normalizePathForCompare(fsPath), expandDottedConfigObject(cfgVal));
     }
   }
   const ev = {
@@ -1898,20 +2080,20 @@ if (typeof rpc.registerInitHook === 'function') {
     try {
       const snap = await rpc.call('workspace.getConfigurationSnapshot', {});
       if (snap && typeof snap === 'object') {
-        if (snap.config && typeof snap.config === 'object') _configCache.root = snap.config;
-        if (snap.defaults && typeof snap.defaults === 'object') _configCache.defaults = snap.defaults;
-        if (snap.globalConfig && typeof snap.globalConfig === 'object') _configCache.global = snap.globalConfig;
-        if (snap.workspaceConfig && typeof snap.workspaceConfig === 'object') _configCache.workspace = snap.workspaceConfig;
+        if (snap.config && typeof snap.config === 'object') _configCache.root = expandDottedConfigObject(snap.config);
+        if (snap.defaults && typeof snap.defaults === 'object') _configCache.defaults = expandDottedConfigObject(snap.defaults);
+        if (snap.globalConfig && typeof snap.globalConfig === 'object') _configCache.global = expandDottedConfigObject(snap.globalConfig);
+        if (snap.workspaceConfig && typeof snap.workspaceConfig === 'object') _configCache.workspace = expandDottedConfigObject(snap.workspaceConfig);
         if (snap.folderConfigs && typeof snap.folderConfigs === 'object') {
           _configCache.folders.clear();
           for (const [uriStr, cfgVal] of Object.entries(snap.folderConfigs)) {
-            _configCache.folders.set(normalizePathForCompare(uriFromInput(uriStr).fsPath), cfgVal);
+            _configCache.folders.set(normalizePathForCompare(uriFromInput(uriStr).fsPath), expandDottedConfigObject(cfgVal));
           }
         }
       } else {
         const cfg = await rpc.call('workspace.getConfiguration', {});
         if (cfg && typeof cfg === 'object') {
-          _configCache.root = cfg;
+          _configCache.root = expandDottedConfigObject(cfg);
         }
       }
     } catch (_) {

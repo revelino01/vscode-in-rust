@@ -1714,17 +1714,7 @@ impl LanguageFeatureBridge {
         );
     }
 
-    fn build_configuration_snapshot(&self) -> Value {
-        let config = self.configuration_service.get_all();
-        let global_config = self.configuration_service.user_layer();
-        let folder_configs: serde_json::Map<String, Value> = self
-            .configuration_service
-            .folder_settings_snapshot()
-            .into_iter()
-            .map(|(p, v)| (rustcode_platform::path_to_file_uri(&p), v))
-            .collect();
-
-        // Build defaults from platform defaults + contributed extension defaults
+    fn build_contributed_defaults_value(&self) -> Value {
         let mut defaults_map = ConfigurationService::new()
             .get_all()
             .as_object()
@@ -1732,11 +1722,25 @@ impl LanguageFeatureBridge {
             .unwrap_or_default();
         let reg = self.contribution_registry();
         for (k, v) in reg.configuration_property_defaults() {
-            defaults_map.insert(k.clone(), v.clone());
+            insert_dotted_config_value(&mut defaults_map, k, v.clone());
         }
         for (k, v) in reg.merged_configuration_defaults() {
-            defaults_map.insert(k, v);
+            insert_dotted_config_value(&mut defaults_map, &k, v);
         }
+        Value::Object(defaults_map)
+    }
+
+    fn build_configuration_snapshot(&self) -> Value {
+        let defaults_val = self.build_contributed_defaults_value();
+        let raw_config = self.configuration_service.get_all();
+        let config = deep_merge_config_values(defaults_val.clone(), raw_config);
+        let global_config = self.configuration_service.user_layer();
+        let folder_configs: serde_json::Map<String, Value> = self
+            .configuration_service
+            .folder_settings_snapshot()
+            .into_iter()
+            .map(|(p, v)| (rustcode_platform::path_to_file_uri(&p), v))
+            .collect();
 
         // Extract workspace-layer overrides via ConfigurationService::inspect
         let mut workspace_config = serde_json::Map::new();
@@ -1746,7 +1750,7 @@ impl LanguageFeatureBridge {
 
         json!({
             "config": config,
-            "defaults": Value::Object(defaults_map),
+            "defaults": defaults_val,
             "globalConfig": global_config,
             "workspaceConfig": Value::Object(workspace_config),
             "folderConfigs": folder_configs,
@@ -5380,12 +5384,14 @@ impl LanguageFeatureBridge {
                     }
                 };
                 let scope_path = extract_scope_path(params);
-                let merged = if scope_path.is_some() {
+                let raw_merged = if scope_path.is_some() {
                     self.configuration_service
                         .get_merged_for_resource(scope_path.as_deref())
                 } else {
                     self.configuration_service.get_all()
                 };
+                let merged =
+                    deep_merge_config_values(self.build_contributed_defaults_value(), raw_merged);
                 if section.is_empty() {
                     Ok(merged)
                 } else {
@@ -6588,6 +6594,14 @@ impl LanguageFeatureBridge {
                     Some(other) => Some(other.clone()),
                 };
                 if !self.command_registry.has_command(command) {
+                    // Built-in VS Code workbench commands invoked ubiquitously by real extensions:
+                    // - `setContext` (sets `when`-clause context keys)
+                    // - `<viewId>.focus` / `<viewId>.resetViewLocation` for any contributed view
+                    // - `workbench.view.extension.<containerId>` for any contributed view container
+                    if command == "setContext" || self.is_builtin_contributed_view_command(command)
+                    {
+                        return Ok(Value::Null);
+                    }
                     let event = format!("onCommand:{command}");
                     let outcomes = self.activate_for_event(&event).await;
                     if !outcomes.is_empty() {
@@ -7095,17 +7109,91 @@ impl LanguageFeatureBridge {
         canonicalize_existing_prefix(&abs_root)
     }
 
+    fn is_builtin_contributed_view_command(&self, command: &str) -> bool {
+        let reg = self.contribution_registry();
+        if let Some(view_id) = command
+            .strip_suffix(".focus")
+            .or_else(|| command.strip_suffix(".resetViewLocation"))
+        {
+            if reg
+                .views()
+                .values()
+                .any(|list| list.iter().any(|item| item.contribution.id == view_id))
+            {
+                return true;
+            }
+        }
+        if let Some(container_id) = command.strip_prefix("workbench.view.extension.") {
+            if reg
+                .views_containers()
+                .values()
+                .any(|list| list.iter().any(|item| item.contribution.id == container_id))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn extra_allowed_fs_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for folder in self.workspace_folders() {
+            if !folder.path.trim().is_empty() {
+                roots.push(PathBuf::from(folder.path));
+            }
+        }
+        let storage_roots = self.storage_manager.storage_roots();
+        if let Some(p) = storage_roots.global_storage_root {
+            roots.push(p);
+        }
+        if let Some(p) = storage_roots.workspace_storage_root {
+            roots.push(p);
+        }
+        if let Some(p) = storage_roots.logs_root {
+            roots.push(p);
+        }
+        if let Some(loader) = self.extension_loader.read().clone() {
+            for ext in loader.read().loaded_extensions() {
+                roots.push(ext.root_dir.clone());
+            }
+        }
+        roots
+    }
+
     fn resolve_fs_path(&self, raw_path: &str) -> Result<PathBuf, String> {
         let path = self.parse_fs_input_path(raw_path)?;
         if let Some(root) = &self.fs_root {
             let canon_root = self.resolve_sandbox_root(root);
-            let candidate = if path.is_absolute() {
+            let is_abs = path.is_absolute();
+            let candidate = if is_abs {
                 path
             } else {
                 canon_root.join(&path)
             };
             let mut symlinks_followed = 0usize;
-            resolve_sandbox_steps(path_to_steps(&candidate), &canon_root, &mut symlinks_followed)
+            let primary = resolve_sandbox_steps(
+                path_to_steps(&candidate),
+                &canon_root,
+                &mut symlinks_followed,
+            );
+            if primary.is_ok() || !is_abs {
+                return primary;
+            }
+            // Allow absolute paths inside the extension's own isolated storage roots
+            // (`globalStorage`, `workspaceStorage`, `logs`), workspace folders, or loaded
+            // extension install directories, preserving full symlink-escape checks.
+            for extra_root in self.extra_allowed_fs_roots() {
+                let canon_extra = self.resolve_sandbox_root(&extra_root);
+                let mut extra_symlinks = 0usize;
+                if let Ok(resolved) = resolve_sandbox_steps(
+                    path_to_steps(&candidate),
+                    &canon_extra,
+                    &mut extra_symlinks,
+                ) {
+                    return Ok(resolved);
+                }
+            }
+            primary
         } else {
             Ok(path)
         }
@@ -7115,7 +7203,8 @@ impl LanguageFeatureBridge {
         let path = self.parse_fs_input_path(raw_path)?;
         if let Some(root) = &self.fs_root {
             let canon_root = self.resolve_sandbox_root(root);
-            let candidate = if path.is_absolute() {
+            let is_abs = path.is_absolute();
+            let candidate = if is_abs {
                 path
             } else {
                 canon_root.join(&path)
@@ -7130,16 +7219,32 @@ impl LanguageFeatureBridge {
                     ));
                 }
             };
-            let mut symlinks_followed = 0usize;
-            let resolved_parent =
-                resolve_sandbox_steps(path_to_steps(parent), &canon_root, &mut symlinks_followed)?;
-            if !rustcode_platform::path_starts_with(&resolved_parent, &canon_root) {
-                return Err(format!(
-                    "EACCES: Path '{}' escapes fs_root",
-                    normalized.display()
-                ));
+            let try_root = |sandbox_root: &Path| -> Result<PathBuf, String> {
+                let mut symlinks_followed = 0usize;
+                let resolved_parent = resolve_sandbox_steps(
+                    path_to_steps(parent),
+                    sandbox_root,
+                    &mut symlinks_followed,
+                )?;
+                if !rustcode_platform::path_starts_with(&resolved_parent, sandbox_root) {
+                    return Err(format!(
+                        "EACCES: Path '{}' escapes fs_root",
+                        normalized.display()
+                    ));
+                }
+                Ok(resolved_parent.join(final_name))
+            };
+            let primary = try_root(&canon_root);
+            if primary.is_ok() || !is_abs {
+                return primary;
             }
-            Ok(resolved_parent.join(final_name))
+            for extra_root in self.extra_allowed_fs_roots() {
+                let canon_extra = self.resolve_sandbox_root(&extra_root);
+                if let Ok(resolved) = try_root(&canon_extra) {
+                    return Ok(resolved);
+                }
+            }
+            primary
         } else {
             Ok(path)
         }
@@ -7787,6 +7892,91 @@ fn map_fs_error(err: FileSystemError) -> String {
         FileSystemError::NotFound(p) => format!("ENOENT: no such file or directory: {}", p.display()),
         FileSystemError::Io(io_err) => map_io_error(io_err),
         other => format!("EIO: {}", other),
+    }
+}
+
+fn insert_dotted_config_value(
+    root: &mut serde_json::Map<String, Value>,
+    key: &str,
+    value: Value,
+) {
+    if key.starts_with('[') && key.ends_with(']') {
+        let expanded = match value {
+            Value::Object(inner) => {
+                let mut block = serde_json::Map::new();
+                for (ik, iv) in inner {
+                    insert_dotted_config_value(&mut block, &ik, iv);
+                }
+                Value::Object(block)
+            }
+            other => other,
+        };
+        if let Some(existing) = root.remove(key) {
+            root.insert(key.to_string(), deep_merge_config_values(existing, expanded));
+        } else {
+            root.insert(key.to_string(), expanded);
+        }
+        return;
+    }
+
+    let expanded_val = match value {
+        Value::Object(inner) => {
+            let mut nested = serde_json::Map::new();
+            for (ik, iv) in inner {
+                insert_dotted_config_value(&mut nested, &ik, iv);
+            }
+            Value::Object(nested)
+        }
+        other => other,
+    };
+
+    let parts: Vec<&str> = key.split('.').collect();
+    if parts.len() <= 1 {
+        if let Some(existing) = root.remove(key) {
+            root.insert(
+                key.to_string(),
+                deep_merge_config_values(existing, expanded_val),
+            );
+        } else {
+            root.insert(key.to_string(), expanded_val);
+        }
+        return;
+    }
+
+    let mut cur = root;
+    for seg in &parts[..parts.len() - 1] {
+        let entry = cur
+            .entry((*seg).to_string())
+            .or_insert_with(|| Value::Object(serde_json::Map::new()));
+        if !entry.is_object() {
+            *entry = Value::Object(serde_json::Map::new());
+        }
+        cur = entry.as_object_mut().expect("ensured object");
+    }
+    let leaf = parts[parts.len() - 1];
+    if let Some(existing) = cur.remove(leaf) {
+        cur.insert(
+            leaf.to_string(),
+            deep_merge_config_values(existing, expanded_val),
+        );
+    } else {
+        cur.insert(leaf.to_string(), expanded_val);
+    }
+}
+
+fn deep_merge_config_values(base: Value, overlay: Value) -> Value {
+    match (base, overlay) {
+        (Value::Object(mut base_map), Value::Object(overlay_map)) => {
+            for (k, v) in overlay_map {
+                if let Some(existing) = base_map.remove(&k) {
+                    base_map.insert(k, deep_merge_config_values(existing, v));
+                } else {
+                    base_map.insert(k, v);
+                }
+            }
+            Value::Object(base_map)
+        }
+        (_, overlay) => overlay,
     }
 }
 

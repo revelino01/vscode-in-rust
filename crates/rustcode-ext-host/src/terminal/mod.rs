@@ -1,5 +1,6 @@
 //! Extension Host Terminal Management (`vscode.window.createTerminal`).
 
+use crate::env::ExtHostEnvVarManager;
 use crate::rpc::RpcBridge;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -37,6 +38,40 @@ pub struct ExtTerminalState {
     pub process_id: Option<u32>,
     #[serde(default)]
     pub pty_output: Vec<String>,
+    /// Per-terminal `TerminalOptions.env` overrides (`None` unsets an inherited variable).
+    #[serde(default)]
+    pub env: HashMap<String, Option<String>>,
+    /// VS Code `TerminalOptions.strictEnv` — do not inherit host env or extension env collections.
+    #[serde(default)]
+    pub strict_env: bool,
+    #[serde(default)]
+    pub hide_from_user: bool,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    /// Requested hosting location (`"panel"` or `"editor"`).
+    #[serde(default)]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub is_transient: bool,
+    /// Snapshot of [`ExtHostEnvVarManager::revision`] when this terminal was spawned/reconciled.
+    #[serde(default)]
+    pub env_collection_revision: u64,
+}
+
+/// Summary describing why an existing terminal's environment is stale relative to active
+/// extension `EnvironmentVariableCollection` mutations (used for stale-env relaunch badges).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTerminalStaleEnvInfo {
+    pub terminal_id: String,
+    pub spawn_revision: u64,
+    pub current_revision: u64,
+    pub affected_extensions: Vec<String>,
+    pub affected_variables: Vec<String>,
+    pub descriptions: Vec<String>,
+    pub tooltip: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -254,6 +289,14 @@ impl ExtHostTerminalManager {
             is_extension_terminal: false,
             process_id: None,
             pty_output: Vec::new(),
+            env: HashMap::new(),
+            strict_env: false,
+            hide_from_user: false,
+            icon_path: None,
+            color: None,
+            location: None,
+            is_transient: false,
+            env_collection_revision: 0,
         };
 
         {
@@ -470,6 +513,209 @@ impl ExtHostTerminalManager {
         );
     }
 
+    pub fn notify_did_change_terminal_shell_integration(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        cwd: Option<&str>,
+    ) {
+        rpc.notify(
+            "window.onDidChangeTerminalShellIntegration",
+            json!({
+                "terminalId": id,
+                "shellIntegration": { "cwd": cwd },
+            }),
+        );
+    }
+
+    pub fn notify_did_start_terminal_shell_execution(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        command_line: &str,
+        cwd: Option<&str>,
+    ) {
+        rpc.notify(
+            "window.onDidStartTerminalShellExecution",
+            json!({
+                "terminalId": id,
+                "execution": { "commandLine": { "value": command_line }, "cwd": cwd },
+            }),
+        );
+    }
+
+    pub fn notify_did_end_terminal_shell_execution(
+        &self,
+        rpc: &RpcBridge,
+        id: &str,
+        command_line: &str,
+        exit_code: Option<i32>,
+    ) {
+        rpc.notify(
+            "window.onDidEndTerminalShellExecution",
+            json!({
+                "terminalId": id,
+                "execution": { "commandLine": { "value": command_line } },
+                "exitCode": exit_code,
+            }),
+        );
+    }
+
+    /// Update the recorded `ExtHostEnvVarManager` revision for `id` (call at spawn or relaunch).
+    pub fn mark_env_synced(&self, id: &str, revision: u64) -> bool {
+        if let Some(term) = self.terminals.write().get_mut(id) {
+            term.env_collection_revision = revision;
+            self.revision.fetch_add(1, Ordering::SeqCst);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Update icon/color/location appearance fields for `id`.
+    pub fn set_terminal_appearance(
+        &self,
+        id: &str,
+        icon_path: Option<String>,
+        color: Option<String>,
+        location: Option<String>,
+    ) -> Result<(), String> {
+        let mut terminals = self.terminals.write();
+        let term = terminals
+            .get_mut(id)
+            .ok_or_else(|| format!("Terminal '{}' not found", id))?;
+        if let Some(ic) = icon_path {
+            term.icon_path = (!ic.trim().is_empty()).then_some(ic);
+        }
+        if let Some(col) = color {
+            term.color = (!col.trim().is_empty()).then_some(col);
+        }
+        if let Some(loc) = location {
+            term.location = (!loc.trim().is_empty()).then_some(loc);
+        }
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Resolve the effective spawn environment for terminal `id`, honoring `strictEnv`,
+    /// scoped extension `EnvironmentVariableCollection` mutators (`replace`/`append`/`prepend`),
+    /// and per-terminal `env` overrides (`None` unsets a variable).
+    pub fn compute_effective_env_for_terminal(
+        &self,
+        id: &str,
+        env_mgr: Option<&ExtHostEnvVarManager>,
+        workspace_scope: Option<&str>,
+        base_env: &HashMap<String, String>,
+    ) -> HashMap<String, String> {
+        let term = self.terminals.read().get(id).cloned();
+        let strict = term.as_ref().is_some_and(|t| t.strict_env);
+        let mut resolved = if strict {
+            HashMap::new()
+        } else {
+            base_env.clone()
+        };
+
+        if !strict {
+            if let Some(mgr) = env_mgr {
+                mgr.apply_to_env_for_scope(workspace_scope, &mut resolved);
+            }
+        }
+
+        if let Some(ref st) = term {
+            for (k, v) in &st.env {
+                match v {
+                    Some(val) => {
+                        resolved.insert(k.clone(), val.clone());
+                    }
+                    None => {
+                        remove_env_key(&mut resolved, k);
+                    }
+                }
+            }
+        }
+
+        resolved
+    }
+
+    /// Return stale environment metadata if extension `EnvironmentVariableCollection` changed
+    /// since terminal `id` was spawned (returns `None` for disposed, exited, or `strictEnv` terminals).
+    pub fn stale_env_info(
+        &self,
+        id: &str,
+        env_mgr: &ExtHostEnvVarManager,
+        workspace_scope: Option<&str>,
+    ) -> Option<ExtTerminalStaleEnvInfo> {
+        let term = self.terminals.read().get(id).cloned()?;
+        if term.is_disposed || term.has_exited || term.strict_env {
+            return None;
+        }
+        let current = env_mgr.revision();
+        if current == term.env_collection_revision {
+            return None;
+        }
+        let mut exts = Vec::new();
+        let mut vars = Vec::new();
+        let mut descs = Vec::new();
+        let scope_norm = workspace_scope.map(str::trim).filter(|s| !s.is_empty());
+
+        for coll in env_mgr.collections() {
+            let matches_scope = coll.scope.is_none() || coll.scope.as_deref() == scope_norm;
+            if !matches_scope || coll.mutators.is_empty() {
+                continue;
+            }
+            if !exts.iter().any(|e| e == &coll.extension_id) {
+                exts.push(coll.extension_id.clone());
+            }
+            if let Some(desc) = coll.description.filter(|d| !d.trim().is_empty()) {
+                if !descs.contains(&desc) {
+                    descs.push(desc);
+                }
+            }
+            for m in coll.mutators {
+                if !vars.iter().any(|v| v == &m.variable) {
+                    vars.push(m.variable);
+                }
+            }
+        }
+
+        let tooltip = if exts.is_empty() {
+            "Environment variables were cleared or modified by extensions. Relaunch terminal to apply.".to_string()
+        } else if vars.is_empty() {
+            format!(
+                "Relaunch terminal to apply environment changes from: {}",
+                exts.join(", ")
+            )
+        } else {
+            format!(
+                "Relaunch terminal to apply environment changes ({}) from: {}",
+                vars.join(", "),
+                exts.join(", ")
+            )
+        };
+
+        Some(ExtTerminalStaleEnvInfo {
+            terminal_id: id.to_string(),
+            spawn_revision: term.env_collection_revision,
+            current_revision: current,
+            affected_extensions: exts,
+            affected_variables: vars,
+            descriptions: descs,
+            tooltip,
+        })
+    }
+
+    /// Return stale-env badges across all active (non-disposed, non-exited) extension terminals.
+    pub fn list_stale_env_terminals(
+        &self,
+        env_mgr: &ExtHostEnvVarManager,
+        workspace_scope: Option<&str>,
+    ) -> Vec<ExtTerminalStaleEnvInfo> {
+        let ids: Vec<String> = self.list_terminals().into_iter().map(|t| t.id).collect();
+        ids.into_iter()
+            .filter_map(|id| self.stale_env_info(&id, env_mgr, workspace_scope))
+            .collect()
+    }
+
     pub fn send_text(&self, id: &str, text: &str, add_new_line: bool) -> Result<(), String> {
         let recorded = if add_new_line && !text.ends_with('\n') {
             format!("{}\n", text)
@@ -601,13 +847,74 @@ impl ExtHostTerminalManager {
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string());
                 let state = self.create_terminal(id.clone(), name, shell_path, shell_args, cwd);
-                if params
-                    .get("isExtensionTerminal")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
                 {
-                    if let Some(term) = self.terminals.write().get_mut(&id) {
-                        term.is_extension_terminal = true;
+                    let mut terminals = self.terminals.write();
+                    if let Some(term) = terminals.get_mut(&id) {
+                        if params
+                            .get("isExtensionTerminal")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                        {
+                            term.is_extension_terminal = true;
+                        }
+                        if let Some(strict) = params.get("strictEnv").and_then(|v| v.as_bool()) {
+                            term.strict_env = strict;
+                        }
+                        if let Some(hide) = params.get("hideFromUser").and_then(|v| v.as_bool()) {
+                            term.hide_from_user = hide;
+                        }
+                        if let Some(transient) = params.get("isTransient").and_then(|v| v.as_bool())
+                        {
+                            term.is_transient = transient;
+                        }
+                        if let Some(env_obj) = params.get("env").and_then(|v| v.as_object()) {
+                            for (k, v) in env_obj {
+                                let mapped = if v.is_null() {
+                                    None
+                                } else {
+                                    v.as_str().map(str::to_string)
+                                };
+                                term.env.insert(k.clone(), mapped);
+                            }
+                        }
+                        term.icon_path = params
+                            .get("iconPath")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("id").and_then(|i| i.as_str()))
+                            })
+                            .map(str::to_string);
+                        term.color = params
+                            .get("color")
+                            .and_then(|v| {
+                                v.as_str()
+                                    .or_else(|| v.get("id").and_then(|i| i.as_str()))
+                            })
+                            .map(str::to_string);
+                        term.location = params
+                            .get("location")
+                            .and_then(|v| {
+                                if let Some(s) = v.as_str() {
+                                    Some(s.to_ascii_lowercase())
+                                } else if let Some(n) = v.as_u64() {
+                                    // VS Code TerminalLocation enum: Panel = 1, Editor = 2
+                                    match n {
+                                        2 => Some("editor".to_string()),
+                                        1 => Some("panel".to_string()),
+                                        _ => None,
+                                    }
+                                } else if v.get("viewColumn").is_some() {
+                                    Some("editor".to_string())
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(rev) = params
+                            .get("envCollectionRevision")
+                            .and_then(|v| v.as_u64())
+                        {
+                            term.env_collection_revision = rev;
+                        }
                     }
                 }
                 Ok(json!({ "created": true, "id": state.id, "name": state.name }))
@@ -838,8 +1145,40 @@ impl ExtHostTerminalManager {
                     "output": output,
                 }))
             }
+            "window.setTerminalAppearance" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| "Missing terminal id".to_string())?;
+                let icon = params
+                    .get("iconPath")
+                    .or_else(|| params.get("icon"))
+                    .and_then(|v| v.as_str().or_else(|| v.get("id").and_then(|i| i.as_str())))
+                    .map(str::to_string);
+                let color = params
+                    .get("color")
+                    .and_then(|v| v.as_str().or_else(|| v.get("id").and_then(|i| i.as_str())))
+                    .map(str::to_string);
+                let location = params
+                    .get("location")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                self.set_terminal_appearance(id, icon, color, location)?;
+                Ok(json!({ "updated": true, "id": id }))
+            }
             _ => Err(format!("Unsupported terminal RPC method: {}", method)),
         }
+    }
+}
+
+fn remove_env_key(map: &mut HashMap<String, String>, key: &str) {
+    #[cfg(windows)]
+    {
+        map.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    }
+    #[cfg(not(windows))]
+    {
+        map.remove(key);
     }
 }
 
@@ -933,5 +1272,118 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_ext_host_terminal_env_collection_strict_env_and_stale_badge() {
+        use crate::env::{EnvVarMutator, EnvVarMutatorOptions, EnvVarMutatorType};
+
+        let mgr = ExtHostTerminalManager::new();
+        let env_mgr = ExtHostEnvVarManager::new();
+        env_mgr.upsert_mutator(
+            "ms-python.python",
+            None,
+            true,
+            EnvVarMutator {
+                variable: "PATH".to_string(),
+                mutator_type: EnvVarMutatorType::Prepend,
+                value: "/venv/bin:".to_string(),
+                options: EnvVarMutatorOptions::default(),
+            },
+        );
+        env_mgr.upsert_mutator(
+            "acme.tools",
+            Some("file:///ws/a".to_string()),
+            true,
+            EnvVarMutator {
+                variable: "ACME_MODE".to_string(),
+                mutator_type: EnvVarMutatorType::Replace,
+                value: "scoped".to_string(),
+                options: EnvVarMutatorOptions::default(),
+            },
+        );
+
+        let rev_at_spawn = env_mgr.revision();
+        mgr.handle_rpc_call(
+            "window.createTerminal",
+            &json!({
+                "id": "t_env",
+                "name": "Python",
+                "env": { "CUSTOM": "1", "REMOVE_ME": null },
+                "iconPath": { "id": "beaker" },
+                "color": { "id": "terminal.ansiGreen" },
+                "location": 2,
+                "isTransient": true,
+                "envCollectionRevision": rev_at_spawn,
+            }),
+        )
+        .unwrap();
+
+        let st = mgr.get_terminal("t_env").unwrap();
+        assert_eq!(st.icon_path.as_deref(), Some("beaker"));
+        assert_eq!(st.color.as_deref(), Some("terminal.ansiGreen"));
+        assert_eq!(st.location.as_deref(), Some("editor"));
+        assert!(st.is_transient);
+
+        let mut base = HashMap::new();
+        base.insert("PATH".to_string(), "/usr/bin".to_string());
+        base.insert("REMOVE_ME".to_string(), "drop".to_string());
+        let effective = mgr.compute_effective_env_for_terminal(
+            "t_env",
+            Some(&env_mgr),
+            Some("file:///ws/a"),
+            &base,
+        );
+        assert_eq!(effective.get("PATH").map(String::as_str), Some("/venv/bin:/usr/bin"));
+        assert_eq!(effective.get("ACME_MODE").map(String::as_str), Some("scoped"));
+        assert_eq!(effective.get("CUSTOM").map(String::as_str), Some("1"));
+        assert!(!effective.contains_key("REMOVE_ME"));
+
+        // Initially not stale
+        assert!(mgr.stale_env_info("t_env", &env_mgr, Some("file:///ws/a")).is_none());
+
+        // After extension updates environment collection, stale badge is produced
+        env_mgr.upsert_mutator(
+            "ms-python.python",
+            None,
+            true,
+            EnvVarMutator {
+                variable: "VIRTUAL_ENV".to_string(),
+                mutator_type: EnvVarMutatorType::Replace,
+                value: "/venv".to_string(),
+                options: EnvVarMutatorOptions::default(),
+            },
+        );
+        let stale = mgr
+            .stale_env_info("t_env", &env_mgr, Some("file:///ws/a"))
+            .expect("terminal should report stale env");
+        assert!(stale.affected_extensions.contains(&"ms-python.python".to_string()));
+        assert!(stale.affected_variables.contains(&"VIRTUAL_ENV".to_string()));
+        assert!(stale.tooltip.contains("Relaunch terminal"));
+
+        // Syncing after relaunch clears stale badge
+        assert!(mgr.mark_env_synced("t_env", env_mgr.revision()));
+        assert!(mgr.stale_env_info("t_env", &env_mgr, Some("file:///ws/a")).is_none());
+
+        // strictEnv ignores host base env and extension env collections
+        mgr.handle_rpc_call(
+            "window.createTerminal",
+            &json!({
+                "id": "t_strict",
+                "name": "Isolated",
+                "strictEnv": true,
+                "env": { "ONLY_THIS": "yes" },
+            }),
+        )
+        .unwrap();
+        let strict_env = mgr.compute_effective_env_for_terminal(
+            "t_strict",
+            Some(&env_mgr),
+            Some("file:///ws/a"),
+            &base,
+        );
+        assert_eq!(strict_env.len(), 1);
+        assert_eq!(strict_env.get("ONLY_THIS").map(String::as_str), Some("yes"));
+        assert!(mgr.stale_env_info("t_strict", &env_mgr, None).is_none());
     }
 }

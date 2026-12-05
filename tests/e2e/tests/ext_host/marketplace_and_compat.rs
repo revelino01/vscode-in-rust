@@ -65,7 +65,7 @@ fn extension_detail_html_and_postmessage_protocol() {
         "rust-lang.rust-analyzer",
         "ms-python.python",
         "golang.go",
-        "ms-vscode.cpptools",
+        "llvm-vs-code-extensions.vscode-clangd",
         "ms-azuretools.vscode-docker",
         "PKief.material-icon-theme",
         "dracula-theme.theme-dracula",
@@ -1254,4 +1254,166 @@ fn adversarial_ext_host_security_boundaries() {
     assert!(html.contains("&lt;script&gt;bad&lt;/script&gt;"));
 
     assert_eq!(ExtensionLoader::new().loaded_extensions().len(), 0);
+}
+
+#[test]
+fn marketplace_extended_actions_profiler_and_full_profile_switch_wiring() {
+    use rustcode_app::runtime::build_configured_extension_installer;
+    use rustcode_ext_host::marketplace::{
+        ExtensionInstaller, MarketplaceClient, MockHttpTransport, SignatureVerificationPolicy,
+    };
+    use rustcode_ext_host::rpc::RpcBridge;
+    use rustcode_ext_host::{LanguageFeatureBridge, ProviderRegistry};
+    use rustcode_platform::configuration::{ConfigurationService, ConfigurationTarget};
+    use rustcode_platform::os_ux::AppPaths;
+    use rustcode_protocols::lsp::LspClientManager;
+    use rustcode_workbench::extensions_view::ExtensionsExtendedAction;
+    use rustcode_workbench::WorkbenchWindow;
+
+    let tmp = TempWorkspace::with_prefix("e2e_mkt_prof_wiring");
+    let ws = tmp.mkdir_all("workspace");
+    tmp.write_file(
+        "workspace/.vscode/extensions.json",
+        r#"{"recommendations":["rust-lang.rust-analyzer"]}"#,
+    );
+    let user_data = tmp.mkdir_all("user-data");
+    let ext_dir = tmp.mkdir_all("extensions");
+    let app_paths = AppPaths::resolve(Some(&user_data), Some(&ext_dir));
+
+    // Native reqwest client + strict signature verification policy wiring.
+    let cfg = ConfigurationService::new();
+    cfg.update(
+        "extensions.verifySignature",
+        json!(true),
+        ConfigurationTarget::User,
+    )
+    .expect("set verifySignature");
+    let strict_installer = build_configured_extension_installer(&app_paths, &cfg);
+    assert_eq!(
+        strict_installer.signature_policy(),
+        SignatureVerificationPolicy::Strict
+    );
+
+    // Mock paginated marketplace search + LoadNextPage draining into append_marketplace_page.
+    let transport = Arc::new(MockHttpTransport::new());
+    transport.set_response(
+        "https://open-vsx.org/api/-/search?query=rust&size=1&offset=1",
+        serde_json::to_vec(&json!({
+            "totalSize": 2,
+            "extensions": [{
+                "namespace": "tamasfe",
+                "name": "even-better-toml",
+                "version": "0.21.0",
+                "displayName": "Even Better TOML",
+                "description": "TOML support"
+            }]
+        }))
+        .unwrap(),
+    );
+    let client = Arc::new(MarketplaceClient::new("https://open-vsx.org/api", transport));
+    let installer = Arc::new(ExtensionInstaller::new(client, &ext_dir));
+
+    let bridge = Arc::new(LanguageFeatureBridge::new(
+        Arc::new(ProviderRegistry::new()),
+        Arc::new(RpcBridge::new()),
+        Arc::new(LspClientManager::new()),
+    ));
+    let mut window = WorkbenchWindow::default()
+        .with_user_settings_path(app_paths.settings_file.clone())
+        .with_language_bridge(Arc::clone(&bridge));
+    window.profile_manager = ProfileManager::new(tmp.mkdir_all("profiles"));
+    window.view.extensions_view.set_installer(installer);
+    window.open_workspace(&ws);
+
+    assert!(window.view.extensions_view.active_workspace_id.is_some());
+    assert!(window
+        .view
+        .extensions_view
+        .recommended_extensions
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case("rust-lang.rust-analyzer")));
+
+    window.view.extensions_view.search_query = "rust".to_string();
+    window.handle_extensions_extended_action(ExtensionsExtendedAction::LoadNextPage {
+        query: "rust".to_string(),
+        offset: 1,
+        page_size: 1,
+    });
+    assert!(window
+        .view
+        .extensions_view
+        .marketplace_results
+        .iter()
+        .any(|item| item.id.eq_ignore_ascii_case("tamasfe.even-better-toml")));
+
+    // V8 CPU profile JSON ingestion via attached bridge profiler.
+    let sample_v8 = r#"{
+        "nodes": [
+            {"id": 1, "callFrame": {"functionName": "(root)", "scriptId": "0", "url": "", "lineNumber": -1, "columnNumber": -1}, "children": [2]},
+            {"id": 2, "callFrame": {"functionName": "analyze", "scriptId": "1", "url": "file:///ext/rust-lang.rust-analyzer/dist/main.js", "lineNumber": 10, "columnNumber": 2}, "hitCount": 3}
+        ],
+        "startTime": 0,
+        "endTime": 5000,
+        "samples": [2, 2, 2],
+        "timeDeltas": [1000, 2000, 2000]
+    }"#;
+    assert_eq!(window.ingest_node_cpu_profile_json(sample_v8).unwrap(), 3);
+
+    // Full profile switch preserves default keybindings, syncs snippets, tasks, globalState & bindings.
+    let created = window
+        .profile_manager
+        .create_profile("rust-dev", None, None)
+        .expect("create profile");
+    window
+        .profile_manager
+        .set_profile_snippet(
+            &created.id,
+            "rust.json",
+            r#"{"print":{"prefix":"prn","body":["println!(\"$1\");"]}}"#.to_string(),
+        )
+        .unwrap();
+    window
+        .profile_manager
+        .set_profile_tasks(
+            &created.id,
+            Some(json!({"version": "2.0.0", "tasks": [{"label": "cargo check", "type": "shell", "command": "cargo check"}]})),
+        )
+        .unwrap();
+    window
+        .profile_manager
+        .set_profile_global_state(
+            &created.id,
+            BTreeMap::from([("demo.key".to_string(), json!("demo-val"))]),
+        )
+        .unwrap();
+
+    let outcome = window
+        .switch_profile_by_id(&created.id)
+        .expect("full profile switch");
+    assert_eq!(outcome.snapshot.profile.id, created.id);
+    assert_eq!(
+        window.profile_global_state.get("demo.key"),
+        Some(&json!("demo-val"))
+    );
+    assert_eq!(window.user_tasks.len(), 1);
+    assert!(
+        !window
+            .view
+            .editor_area
+            .snippet_registry
+            .matching_prefix("rust", "prn")
+            .is_empty(),
+        "profile snippet must be synced into live snippet registry"
+    );
+    assert_eq!(
+        window
+            .profile_manager
+            .profile_id_for_window(&window.window_profile_key),
+        Some(created.id.as_str())
+    );
+    let ws_uri = rustcode_platform::path_to_file_uri(&ws);
+    assert!(window
+        .profile_manager
+        .profile_for_workspace_uri(&ws_uri)
+        .is_some());
 }

@@ -622,49 +622,57 @@ fn secret_storage_encrypts_envelope_and_migrates_legacy_plaintext() {
     let secrets_dir = tmp.mkdir_all("secrets");
     let backend = OsKeyringSecretStorageBackend::file_backed_only("rustcode-test", &secrets_dir);
 
-    backend
-        .set_secret("ext.auth", "token-top-secret-999")
-        .expect("store encrypted secret");
-    let files: Vec<_> = std::fs::read_dir(&secrets_dir)
-        .unwrap()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .collect();
-    assert_eq!(files.len(), 1);
-    let raw_on_disk = std::fs::read_to_string(&files[0]).unwrap();
-    assert!(!raw_on_disk.contains("token-top-secret-999"));
     #[cfg(windows)]
-    assert!(raw_on_disk.starts_with("RCSEC1:"));
+    {
+        backend
+            .set_secret("ext.auth", "token-top-secret-999")
+            .expect("store DPAPI-encrypted secret");
+        let hashed_auth = backend.secret_file_path("ext.auth");
+        assert!(hashed_auth.is_file(), "expected SHA-256 hashed .sec filename");
+        let raw_on_disk = std::fs::read_to_string(&hashed_auth).unwrap();
+        assert!(!raw_on_disk.contains("token-top-secret-999"));
+        assert!(raw_on_disk.starts_with("RCSEC1:"));
+        assert_eq!(
+            backend.get_secret("ext.auth").unwrap().as_deref(),
+            Some("token-top-secret-999")
+        );
+
+        // Transparent legacy migration on read (hex-encoded account filename -> SHA-256 .sec)
+        let legacy_name: String = "legacy-key"
+            .bytes()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+            + ".sec";
+        let legacy_file = secrets_dir.join(legacy_name);
+        std::fs::write(&legacy_file, "legacy-plain-secret").unwrap();
+        assert_eq!(
+            backend.get_secret("legacy-key").unwrap().as_deref(),
+            Some("legacy-plain-secret")
+        );
+        assert!(
+            !legacy_file.exists(),
+            "old hex-encoded legacy .sec filename should be removed after migration"
+        );
+        let migrated_file = backend.secret_file_path("legacy-key");
+        let migrated_raw = std::fs::read_to_string(&migrated_file).unwrap();
+        assert!(!migrated_raw.contains("legacy-plain-secret"));
+        assert!(migrated_raw.starts_with("RCSEC1:"));
+    }
+
     #[cfg(not(windows))]
     {
-        assert!(raw_on_disk.starts_with("RCSEC0:"));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&files[0]).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600);
-        }
-    }
-    assert_eq!(
-        backend.get_secret("ext.auth").unwrap().as_deref(),
-        Some("token-top-secret-999")
-    );
+        // Weak `RCSEC0:` XOR file fallback was removed on Unix: `file_backed_only` must fail closed.
+        let err = backend
+            .set_secret("ext.auth", "token-top-secret-999")
+            .expect_err("file_backed_only must reject secret storage without native keyring");
+        assert!(!err.is_empty());
+        let hashed_auth = backend.secret_file_path("ext.auth");
+        assert!(!hashed_auth.exists());
 
-    // Transparent legacy migration on read (hex-encoded account filename)
-    let legacy_name: String = "legacy-key"
-        .bytes()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>()
-        + ".sec";
-    let legacy_file = secrets_dir.join(legacy_name);
-    std::fs::write(&legacy_file, "legacy-plain-secret").unwrap();
-    assert_eq!(
-        backend.get_secret("legacy-key").unwrap().as_deref(),
-        Some("legacy-plain-secret")
-    );
-    let migrated_raw = std::fs::read_to_string(&legacy_file).unwrap();
-    assert!(!migrated_raw.contains("legacy-plain-secret"));
-    assert!(migrated_raw.starts_with("RCSEC"));
+        // Existing legacy `RCSEC0:` envelopes must also be rejected rather than silently decoded.
+        std::fs::write(&hashed_auth, "RCSEC0:deadbeef").unwrap();
+        assert!(backend.get_secret("ext.auth").is_err());
+    }
 }
 
 // ============================================================================
@@ -757,4 +765,317 @@ fn import_cli_flags_parse() {
     assert!(opts.import_vscode);
     assert!(opts.dry_run);
     assert_eq!(opts.import_from.as_deref(), Some("insiders"));
+}
+
+#[test]
+fn accessible_view_extended_actions_signals_and_language_packs_wiring() {
+    use rustcode_platform::accessibility::{
+        AccessibilitySignal, ExtendedAccessibilityAction,
+    };
+    use rustcode_platform::render::Rect;
+
+    let tmp = TempWorkspace::with_prefix("e2e_a11y_i18n_wiring");
+    let ext_dir = tmp.mkdir_all("extensions");
+    let user_data = tmp.mkdir_all("user-data");
+    let sample = tmp.write_file("main.rs", "fn main() {}\n");
+
+    // Seed a synthetic language pack in extensions_dir so discovery activates it.
+    let pack_root = ext_dir.join("ms-ceintl.vscode-language-pack-de-1.0.0");
+    std::fs::create_dir_all(pack_root.join("translations")).unwrap();
+    std::fs::write(
+        pack_root.join("package.json"),
+        r#"{
+            "name": "vscode-language-pack-de",
+            "publisher": "ms-ceintl",
+            "version": "1.0.0",
+            "contributes": {
+                "localizations": [{
+                    "languageId": "de",
+                    "languageName": "German",
+                    "localizedLanguageName": "Deutsch",
+                    "translations": [{
+                        "id": "vscode",
+                        "path": "./translations/main.i18n.json"
+                    }]
+                }]
+            }
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pack_root.join("translations/main.i18n.json"),
+        r#"{
+            "contents": {
+                "vs/workbench/contrib/accessibility/browser/accessibleView": {
+                    "accessibleView": "Barrierefreie Ansicht"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+
+    let opts = CliOptions {
+        user_data_dir: Some(user_data),
+        extensions_dir: Some(ext_dir.clone()),
+        locale: Some("de".to_string()),
+        disable_extensions: true,
+        paths: vec![sample],
+        ..CliOptions::default()
+    };
+    let mut app = bootstrap_app(&opts, false).expect("bootstrap with de language pack");
+    assert_eq!(app.window.localizer.locale(), "de");
+    assert_eq!(
+        app.window.localizer.chrome("accessibility.accessibleViewTitle"),
+        "Barrierefreie Ansicht"
+    );
+
+    // Open Accessible View via Alt+F2 command and verify node appears in AccessibilityTree.
+    app.window
+        .handle_builtin_command_effects("editor.action.accessibleView");
+    assert!(app.window.accessible_view.is_open());
+    let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 760.0);
+    let tree = app.window.accessibility_tree(bounds);
+    assert!(
+        tree.root
+            .children
+            .iter()
+            .any(|n| n.name.contains("Barrierefreie Ansicht")),
+        "expected accessible view node in accessibility tree"
+    );
+
+    // Dispatch ExtendedAccessibilityAction variants.
+    assert!(app.window.dispatch_extended_accessibility_action(
+        ExtendedAccessibilityAction::ScrollDown {
+            target_id: "workbench.editor".to_string(),
+        }
+    ));
+    assert!(app.window.dispatch_extended_accessibility_action(
+        ExtendedAccessibilityAction::ReplaceSelectedText {
+            target_id: "workbench.editor".to_string(),
+            text: "// note".to_string(),
+        }
+    ));
+    assert!(app.window.dispatch_extended_accessibility_action(
+        ExtendedAccessibilityAction::CustomAction {
+            target_id: "workbench.accessibleView".to_string(),
+            action_id: 99,
+        }
+    ));
+    assert!(!app.window.accessible_view.is_open());
+
+    // Screen-reader mode & accessibility signal controller.
+    let _ = app.window.set_accesskit_active(true);
+    assert!(app.window.screen_reader_mode.is_active());
+    let emitted = app.window.emit_accessibility_signal(
+        AccessibilitySignal::LineHasError,
+        true,
+        Some("Syntax error on line 1"),
+    );
+    assert!(emitted);
+
+    // Verify macOS osascript builders emit `--` option terminators.
+    let install_cmd = rustcode_platform::os_ux::build_osascript_install_command(
+        std::path::Path::new("/Applications/RustCode.app/Contents/Resources/app/bin/rustcode"),
+        std::path::Path::new("/usr/local/bin/rustcode"),
+    )
+    .unwrap();
+    assert!(install_cmd.contains("mkdir -p -- "));
+    assert!(install_cmd.contains("ln -sfn -- "));
+    let uninstall_cmd = rustcode_platform::os_ux::build_osascript_uninstall_command(
+        std::path::Path::new("/usr/local/bin/rustcode"),
+    )
+    .unwrap();
+    assert!(uninstall_cmd.contains("rm -f -- "));
+
+    app.runtime_loop.shutdown(&mut app.window);
+}
+
+#[test]
+fn extended_cli_diff_merge_folders_protocol_uri_and_split_layout_roundtrip() {
+    use rustcode_app::runtime::{restore_workbench_state, save_workbench_state};
+    use rustcode_workbench::editor_area::SplitDirection;
+
+    let tmp = TempWorkspace::with_prefix("e2e_cli_layout");
+    let user_data = tmp.mkdir_all("user-data");
+    let ws_a = tmp.mkdir_all("ws_a");
+    let ws_b = tmp.mkdir_all("ws_b");
+    let left = tmp.write_file("left.txt", "alpha\n");
+    let right = tmp.write_file("right.txt", "beta\n");
+    let base = tmp.write_file("base.txt", "origin\n");
+    let result = tmp.path().join("merged.txt");
+    let f1 = tmp.write_file("ws_a/one.rs", "fn one() {}\n");
+    let f2 = tmp.write_file("ws_a/two.rs", "fn two() {}\n");
+
+    let CliAction::Run(mut opts) = parse_cli_args([
+        "--headless",
+        "--disable-extensions",
+        "--diff",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        "--merge",
+        left.to_str().unwrap(),
+        right.to_str().unwrap(),
+        base.to_str().unwrap(),
+        result.to_str().unwrap(),
+        "--add",
+        ws_b.to_str().unwrap(),
+        "--open-url",
+        "rustcode://settings/editor.fontSize",
+        ws_a.to_str().unwrap(),
+    ])
+    .expect("parse extended cli args") else {
+        panic!("expected CliAction::Run");
+    };
+    opts.user_data_dir = Some(user_data.clone());
+    opts.extensions_dir = Some(tmp.mkdir_all("extensions"));
+
+    let mut app = bootstrap_app(&opts, false).expect("bootstrap extended cli");
+    assert_eq!(app.window.view.workspace.folders().len(), 2);
+    assert!(!app.window.view.editor_area.diff_editors.is_empty());
+    assert!(!app.window.view.editor_area.merge_editors.is_empty());
+    assert_eq!(
+        app.window
+            .view
+            .editor_area
+            .settings_views
+            .get("rustcode://settings")
+            .map(|sv| sv.state.search_query.as_str()),
+        Some("editor.fontSize")
+    );
+
+    // Split editor groups and persist/restore via `save_workbench_layout` / `load_workbench_layout_recovering`.
+    // Include an `untitled://` tab preceding regular file tabs to verify `active_tab_index`
+    // and `preview_tab_index` are remapped to the filtered `tabs` slice without off-by-one shift.
+    let f3 = tmp.write_file("ws_a/preview.rs", "fn preview() {}\n");
+    app.window
+        .open_file("untitled://scratch.txt", "scratch.txt", "temp", false);
+    app.window.open_path(&f1, false);
+    app.window.open_path(&f3, true);
+    let captured = rustcode_app::runtime::capture_workbench_layout(&app.window);
+    if let rustcode_platform::storage::PersistedSplitNode::Leaf { ref group } =
+        captured.editor_layout
+    {
+        assert!(
+            group
+                .tabs
+                .iter()
+                .all(|t| !t.uri.starts_with("untitled://") && !t.uri.starts_with("settings://")),
+            "untitled/settings tabs must be filtered from persisted layout"
+        );
+        let expected_preview = group
+            .tabs
+            .iter()
+            .position(|t| t.preview)
+            .expect("preview tab present in filtered list");
+        assert_eq!(group.preview_tab_index, Some(expected_preview));
+        assert_eq!(group.active_tab_index, Some(expected_preview));
+        assert!(group.active_tab_index.unwrap() < group.tabs.len());
+    } else {
+        panic!("expected single Leaf before split");
+    }
+    app.window
+        .view
+        .editor_area
+        .model
+        .split_active_group(SplitDirection::Horizontal);
+    app.window.open_path(&f2, false);
+    assert_eq!(app.window.view.editor_area.model.groups.len(), 2);
+    save_workbench_state(&app.window).expect("save workspace state and layout");
+    let storage = std::sync::Arc::clone(&app.window.storage_backend);
+    app.runtime_loop.shutdown(&mut app.window);
+
+    let mut restored_win =
+        rustcode_workbench::WorkbenchWindow::default().with_storage_backend(storage);
+    assert!(restore_workbench_state(&mut restored_win, Some(&ws_a)).unwrap());
+    assert_eq!(restored_win.view.editor_area.model.groups.len(), 2);
+}
+
+#[test]
+fn untrusted_external_file_new_window_opens_restricted_without_loop() {
+    use rustcode_app::multi_window::OpenRequest;
+    use rustcode_app::runtime::apply_open_request;
+    use rustcode_platform::configuration::ConfigurationTarget;
+    use rustcode_platform::trust::WorkspaceTrustService;
+
+    let tmp = TempWorkspace::with_prefix("e2e_untrusted_new_win");
+    let trusted_ws = tmp.mkdir_all("trusted_ws");
+    let outside_dir = tmp.mkdir_all("outside");
+    let outside_file = outside_dir.join("external.rs");
+    std::fs::write(&outside_file, "fn external() {}\n").unwrap();
+
+    let trust_primary = WorkspaceTrustService::in_memory();
+    trust_primary
+        .trust_folder(&trusted_ws.to_string_lossy())
+        .unwrap();
+
+    let mut primary =
+        rustcode_workbench::WorkbenchWindow::default().with_trust_service(trust_primary.clone());
+    primary
+        .config
+        .update(
+            "security.workspace.trust.untrustedFiles",
+            serde_json::json!("newWindow"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    primary
+        .config
+        .update(
+            "security.workspace.trust.emptyWindow",
+            serde_json::json!(true),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    primary.open_workspace(&trusted_ws);
+    assert!(primary.is_workspace_trusted());
+
+    // Opening an external untrusted file queues a restricted secondary window instead of opening here.
+    assert!(!primary.open_path(&outside_file, false));
+    assert_eq!(primary.pending_restricted_file_opens, vec![outside_file.clone()]);
+
+    // Spawned empty secondary window forces Restricted Mode despite `emptyWindow == true`,
+    // opens the file directly, and does NOT re-queue `pending_restricted_file_opens`.
+    let mut secondary = rustcode_workbench::WorkbenchWindow::default()
+        .with_trust_service(trust_primary.for_new_window());
+    secondary
+        .config
+        .update(
+            "security.workspace.trust.untrustedFiles",
+            serde_json::json!("newWindow"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    secondary
+        .config
+        .update(
+            "security.workspace.trust.emptyWindow",
+            serde_json::json!(true),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    secondary.set_force_restricted_empty_window(true);
+    assert!(!secondary.is_workspace_trusted());
+
+    let req = OpenRequest {
+        paths: vec![outside_file.clone()],
+        goto: Vec::new(),
+        new_window: true,
+        reuse_window: false,
+    };
+    apply_open_request(&mut secondary, &req);
+    assert!(!secondary.is_workspace_trusted());
+    assert!(
+        secondary.pending_restricted_file_opens.is_empty(),
+        "restricted secondary window must not re-queue the file in an infinite loop"
+    );
+    let outside_uri = rustcode_platform::path_to_file_uri(&outside_file);
+    assert!(
+        secondary.view.editor_area.any_editor_for_uri(&outside_uri).is_some(),
+        "restricted secondary window must open the external file"
+    );
+
+    // Explicitly granting trust clears the empty-window restriction override.
+    secondary.grant_workspace_trust().unwrap();
+    assert!(!secondary.force_restricted_empty_window);
+    assert!(secondary.is_workspace_trusted());
 }

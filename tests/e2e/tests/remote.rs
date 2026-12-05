@@ -544,3 +544,91 @@ fn tunnel_loss_mid_session_marks_window_disconnected() {
     assert!(started.elapsed() < Duration::from_secs(5));
     rt_loop.close_remote(&mut window);
 }
+
+#[test]
+fn remote_commands_compose_discovery_ssh_prompt_and_disconnect_cleanup() {
+    use rustcode_workbench::remote::{
+        remote_menu_items_extended, ssh_auth_prompt_view, PortDisplayMetadata, RemoteMenuContext,
+        RemoteRequest,
+    };
+
+    let ws = TempWorkspace::with_prefix("e2e_remote_wiring");
+    ws.write_file(
+        ".devcontainer/devcontainer.json",
+        r#"{
+            "name": "App Compose",
+            "dockerComposeFile": "docker-compose.yml",
+            "service": "web"
+        }"#,
+    );
+    ws.write_file(
+        ".devcontainer/docker-compose.yml",
+        "services:\n  web:\n    image: alpine:3.20\n",
+    );
+
+    let (_ctx, mut window, mut rt_loop) = headless_window();
+    window.open_workspace(ws.path());
+
+    // Remote menu includes WSL, Compose, Rebuild, and pending SSH auth prompt when active.
+    let menu = remote_menu_items_extended(&RemoteMenuContext {
+        remote_label: Some("Dev Container: App Compose".to_string()),
+        has_devcontainer: true,
+        has_compose_devcontainer: true,
+        is_in_devcontainer: true,
+        default_wsl_distro: Some("Ubuntu".to_string()),
+        has_pending_ssh_prompt: true,
+    });
+    assert!(menu
+        .iter()
+        .any(|i| i.get("command").and_then(|v| v.as_str()) == Some("remote-ssh.respondAuthPrompt")));
+    assert!(menu
+        .iter()
+        .any(|i| i.get("command").and_then(|v| v.as_str()) == Some("remote-wsl.connect")));
+    assert!(menu.iter().any(|i| {
+        i.get("command").and_then(|v| v.as_str()) == Some("remote-containers.rebuildContainer")
+    }));
+
+    // Opening the Remote Explorer discovers Compose targets and clears stale metadata on disconnect.
+    window.view.ports_view.set_port_metadata(
+        3000,
+        PortDisplayMetadata {
+            label: Some("Web".to_string()),
+            protocol: "http".to_string(),
+            auto_forwarded: true,
+            process_name: Some("node".to_string()),
+            on_auto_forward: rustcode_remote::OnAutoForward::Notify,
+        },
+    );
+    window.view.layout.mutate(|l| {
+        l.sidebar_visible = true;
+        l.active_sidebar_view = "workbench.view.remote".to_string();
+    });
+    window.poll_remote_views();
+    assert!(
+        window.view.ports_view.metadata.is_empty(),
+        "ports_view.metadata must clear when disconnected"
+    );
+    assert_eq!(window.view.remote_explorer.compose_services.len(), 1);
+    assert_eq!(window.view.remote_explorer.compose_services[0].service, "web");
+
+    // WSL connect command queues `RemoteRequest::ConnectWsl { distro: None }`.
+    window.handle_builtin_command_effects("remote-wsl.connect");
+    let reqs = window.take_remote_requests();
+    assert!(matches!(
+        reqs.as_slice(),
+        [RemoteRequest::ConnectWsl { distro: None }]
+    ));
+
+    // Interactive SSH auth prompt response round-trip.
+    let prompt = rustcode_remote::ssh::parse_ssh_askpass_prompt("user@host's password:");
+    window.view.remote_explorer.pending_ssh_prompt = Some(ssh_auth_prompt_view(&prompt));
+    window.handle_builtin_command_effects("remote-ssh.respondAuthPrompt");
+    window.submit_ssh_auth_response(Some("s3cr3t".to_string()));
+    assert!(window.view.remote_explorer.pending_ssh_prompt.is_none());
+    assert_eq!(
+        window.take_ssh_auth_responses(),
+        vec![Some("s3cr3t".to_string())]
+    );
+
+    rt_loop.shutdown(&mut window);
+}

@@ -849,18 +849,128 @@ impl WorkbenchWindow {
             }
             PROFILE_PICK => {
                 if let Some(profile) = text("label") {
-                    let result = self.profile_manager.switch_profile(
-                        &profile,
-                        &self.config,
-                        Some(&self.keybindings),
-                    );
-                    if result.is_ok() {
-                        self.sync_configuration();
+                    if let Err(err) = self.switch_profile_by_id(&profile) {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:switchProfileError",
+                            &format!("Failed to switch profile '{profile}': {err}"),
+                            &[],
+                        );
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// Perform a full M8.1 profile switch: snapshot outgoing state, reload disk edits,
+    /// apply user-layer settings & keybindings (preserving built-in/extension defaults),
+    /// apply `ProfileExtensionDelta`, sync `globalState`, `snippets/`, `tasks.json`, and
+    /// persist per-window & workspace-URI profile bindings.
+    pub fn switch_profile_by_id(
+        &mut self,
+        profile_id: &str,
+    ) -> Result<rustcode_platform::profiles::ProfileSwitchOutcome, String> {
+        let installer_opt = self.view.extensions_view.installer.clone();
+        let installed_state: Option<Vec<(String, bool)>> = installer_opt.as_ref().map(|inst| {
+            inst.list_installed()
+                .into_iter()
+                .map(|ext| {
+                    let id = ext.id();
+                    let enabled = inst.is_enabled(&id);
+                    (id, enabled)
+                })
+                .collect()
+        });
+        let outcome = self.profile_manager.switch_profile_full(
+            profile_id,
+            &self.config,
+            Some(&self.keybindings),
+            installed_state.as_deref(),
+            Some(&mut self.profile_global_state),
+            Some(self.storage_backend.as_ref()),
+        )?;
+
+        if let Some(installer) = installer_opt {
+            for id in &outcome.extension_delta.to_enable {
+                if installer.set_enabled(id, true).is_ok() {
+                    self.register_extension_contributions_by_id(id);
+                    self.sync_open_extension_detail_state(id);
+                }
+            }
+            for id in &outcome.extension_delta.to_disable {
+                if installer.set_enabled(id, false).is_ok() {
+                    self.extension_disposables.remove(&id.to_ascii_lowercase());
+                    self.queue_extension_deactivation(id.clone());
+                    self.sync_open_extension_detail_state(id);
+                }
+            }
+            if self.background_marketplace {
+                for entry in &outcome.extension_delta.pending_installs {
+                    if let Some((ns, name)) = entry.id.split_once('.') {
+                        self.request_extension_install(ns, name, entry.version.as_deref(), false);
+                    }
+                }
+            }
+            self.view.extensions_view.refresh_installed();
+            self.hydrate_installed_extension_icons();
+        }
+
+        // Sync profile snippets into the live snippet registry and user snippets dir (if configured).
+        let mut next_snippets = rustcode_editor::SnippetRegistry::with_builtins();
+        let user_dir = self
+            .user_settings_path
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .map(std::path::Path::to_path_buf);
+        let snippets_dir = user_dir.as_ref().map(|d| d.join("snippets"));
+        if let Some(ref sdir) = snippets_dir {
+            let _ = std::fs::create_dir_all(sdir);
+        }
+        for (raw_name, contents) in &outcome.snapshot.snippets {
+            let Ok(safe_name) = rustcode_platform::profiles::validate_snippet_filename(raw_name)
+            else {
+                continue;
+            };
+            if let Some(ref sdir) = snippets_dir {
+                let _ = std::fs::write(sdir.join(&safe_name), contents.as_bytes());
+            }
+            let p = std::path::Path::new(&safe_name);
+            if p.extension().and_then(|e| e.to_str()) == Some("json") {
+                if let Some(lang) = p.file_stem().and_then(|s| s.to_str()) {
+                    let _ = next_snippets.load_vscode_json(lang, contents);
+                }
+            }
+        }
+        self.view.editor_area.snippet_registry = next_snippets;
+
+        // Sync profile tasks.json into live user_tasks cache and user dir (if configured).
+        if let Some(tasks_doc) = &outcome.snapshot.tasks {
+            self.user_tasks = tasks_doc
+                .get("tasks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(ref udir) = user_dir {
+                if let Ok(raw) = serde_json::to_string_pretty(tasks_doc) {
+                    let _ = std::fs::write(udir.join("tasks.json"), raw.as_bytes());
+                }
+            }
+        } else {
+            self.user_tasks.clear();
+        }
+
+        // Persist per-window and workspace-URI profile bindings.
+        let win_key = self.window_profile_key.clone();
+        let _ = self.profile_manager.set_window_profile(&win_key, profile_id);
+        if let Some(root) = self.view.workspace.folders().first() {
+            let ws_uri = rustcode_platform::path_to_file_uri(&root.path);
+            let _ = self
+                .profile_manager
+                .bind_workspace_uri_to_profile(profile_id, &ws_uri);
+        }
+        let _ = self.profile_manager.save_to_disk();
+        self.sync_configuration();
+        Ok(outcome)
     }
 }
 

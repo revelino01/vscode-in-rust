@@ -9,11 +9,12 @@ pub(super) struct RemoteViewState {
     /// Whether the Remote Explorer was showing at the last poll.
     explorer_shown: bool,
     containers: Option<std::sync::mpsc::Receiver<Result<Vec<String>, String>>>,
+    wsl_distros: Option<std::sync::mpsc::Receiver<Result<Vec<rustcode_remote::WslDistro>, String>>>,
 }
 
 impl RemoteViewState {
     pub(super) fn is_listing_containers(&self) -> bool {
-        self.containers.is_some()
+        self.containers.is_some() || self.wsl_distros.is_some()
     }
 }
 
@@ -25,6 +26,8 @@ impl WorkbenchWindow {
         self.view.ports_view.connected = connected;
         if !connected {
             self.view.ports_view.ports.clear();
+            self.view.ports_view.metadata.clear();
+            self.view.remote_explorer.extension_badges.clear();
         }
         self.view.remote_explorer.current = self.remote_label.clone();
 
@@ -32,12 +35,39 @@ impl WorkbenchWindow {
             && self.view.layout.active_sidebar_view == "workbench.view.remote";
         if shown && !self.remote_views.explorer_shown {
             self.view.remote_explorer.ssh_hosts = crate::remote::configured_ssh_hosts();
+            let ws_root = self
+                .view
+                .workspace
+                .folders()
+                .first()
+                .map(|f| f.path.clone())
+                .filter(|p| !rustcode_platform::workspace_fs::is_mounted_path(p));
+            self.view.remote_explorer.compose_services = ws_root
+                .as_deref()
+                .map(crate::remote::discover_compose_targets)
+                .unwrap_or_default();
+            self.view.remote_explorer.active_devcontainer_folder = ws_root
+                .filter(|p| crate::remote::has_devcontainer(p));
+
+            let docker_path = self
+                .config
+                .get::<String>("remote.containers.dockerPath")
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let (tx, rx) = std::sync::mpsc::channel();
-            // `docker ps` can take seconds when the daemon is down.
+            // `docker ps` / `podman ps` can take seconds when the daemon is down.
             std::thread::spawn(move || {
-                let _ = tx.send(crate::remote::list_running_containers());
+                let _ = tx.send(crate::remote::list_running_containers_with_runtime(
+                    docker_path.as_deref(),
+                ));
             });
             self.remote_views.containers = Some(rx);
+
+            let (wtx, wrx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = wtx.send(crate::remote::configured_wsl_distros());
+            });
+            self.remote_views.wsl_distros = Some(wrx);
         }
         self.remote_views.explorer_shown = shown;
 
@@ -54,6 +84,22 @@ impl WorkbenchWindow {
             };
             self.view.remote_explorer.containers = containers;
             self.view.remote_explorer.containers_error = error;
+        }
+
+        let wsl_listed = self
+            .remote_views
+            .wsl_distros
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = wsl_listed {
+            self.remote_views.wsl_distros = None;
+            match result {
+                Ok(distros) => self.view.remote_explorer.set_wsl_distros(&distros),
+                Err(err) => {
+                    self.view.remote_explorer.wsl_distros.clear();
+                    self.view.remote_explorer.wsl_error = Some(err);
+                }
+            }
         }
     }
 

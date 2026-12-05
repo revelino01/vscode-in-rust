@@ -20,6 +20,8 @@ pub enum MarketplaceError {
     InvalidManifest(String),
     #[error("Missing download URL for extension: {0}")]
     MissingDownloadUrl(String),
+    #[error("Extension signature verification failed: {0}")]
+    SignatureInvalid(String),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -34,6 +36,80 @@ pub struct ExtensionFiles {
     pub license: Option<String>,
     #[serde(default)]
     pub sha256: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
+    #[serde(default, rename = "publicKey")]
+    pub public_key: Option<String>,
+}
+
+/// Effective enablement resolution state for an installed extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ExtensionEnablementState {
+    EnabledGlobally,
+    DisabledGlobally,
+    EnabledWorkspace,
+    DisabledWorkspace,
+}
+
+impl ExtensionEnablementState {
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::EnabledGlobally | Self::EnabledWorkspace)
+    }
+
+    pub fn is_workspace_scoped(self) -> bool {
+        matches!(self, Self::EnabledWorkspace | Self::DisabledWorkspace)
+    }
+}
+
+/// Paginated search cursor returned by [`super::client::MarketplaceClient::search_query`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MarketplacePage {
+    pub items: Vec<ExtensionMetadata>,
+    pub total_size: usize,
+    pub offset: usize,
+    pub page_size: usize,
+    pub has_more: bool,
+}
+
+impl MarketplacePage {
+    pub fn from_response(resp: SearchResponse, offset: usize, page_size: usize) -> Self {
+        let fetched = resp.extensions.len();
+        let next_offset = offset.saturating_add(fetched);
+        let has_more = fetched > 0 && next_offset < resp.total_size;
+        Self {
+            items: resp.extensions,
+            total_size: resp.total_size,
+            offset,
+            page_size,
+            has_more,
+        }
+    }
+
+    pub fn next_offset(&self) -> usize {
+        self.offset.saturating_add(self.items.len())
+    }
+}
+
+/// Progress phase emitted during transitive `extensionPack` / `extensionDependencies` installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PackInstallStage {
+    Discovering,
+    Downloading,
+    Installing,
+    Completed,
+    SkippedAlreadyInstalled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PackInstallProgress {
+    pub extension_id: String,
+    pub current_index: usize,
+    pub total_discovered: usize,
+    pub stage: PackInstallStage,
 }
 
 /// Return the VS Code / Open VSX target platform identifier for the current host OS/arch.
@@ -148,6 +224,22 @@ impl ExtensionMetadata {
             .unwrap_or(&self.namespace)
     }
 
+    pub fn icon_url(&self) -> Option<&str> {
+        self.files
+            .as_ref()
+            .and_then(|f| f.icon.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn signature_url(&self) -> Option<&str> {
+        self.files
+            .as_ref()
+            .and_then(|f| f.signature.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
     pub fn primary_download_size(&self) -> Option<u64> {
         let sizes = self.download_sizes.as_ref()?;
         let platform = self
@@ -234,6 +326,38 @@ impl ExtensionMetadata {
             }
         }
         None
+    }
+
+    /// Return all published versions sorted descending via strict SemVer 2.0 comparison
+    /// (powered by the verified `marketplace_query` engine).
+    pub fn sorted_versions_desc(&self) -> Vec<String> {
+        use super::marketplace_query::{cmp_semver_versions, parse_semver};
+        let mut versions: Vec<String> = Vec::new();
+        if let Some(all) = &self.all_versions {
+            for k in all.keys() {
+                let trimmed = k.trim();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("latest")
+                    || trimmed.eq_ignore_ascii_case("pre-release")
+                {
+                    continue;
+                }
+                if !versions.iter().any(|v| v == trimmed) {
+                    versions.push(trimmed.to_string());
+                }
+            }
+        }
+        let cur = self.version.trim();
+        if !cur.is_empty() && !versions.iter().any(|v| v == cur) {
+            versions.push(cur.to_string());
+        }
+        versions.sort_by(|a, b| match (parse_semver(a), parse_semver(b)) {
+            (Some(pa), Some(pb)) => cmp_semver_versions(&pb, &pa).then_with(|| b.cmp(a)),
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (None, None) => b.cmp(a),
+        });
+        versions
     }
 }
 

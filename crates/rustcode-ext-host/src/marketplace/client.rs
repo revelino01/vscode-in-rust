@@ -1,8 +1,11 @@
-//! Open VSX REST API client.
+//! Open VSX REST API client backed by native `ReqwestHttpClient` (or pluggable `HttpTransport`).
 
-use super::transport::{CurlHttpTransport, HttpTransport};
-use super::types::{ExtensionMetadata, MarketplaceError, SearchResponse};
+use super::catalog::{filter_and_sort_metadata, map_file_extension_to_recommendations};
+use super::marketplace_query::parse_marketplace_query;
+use super::transport::{HttpTransport, ReqwestHttpClient};
+use super::types::{ExtensionMetadata, MarketplaceError, MarketplacePage, SearchResponse};
 use crate::manifest::{ExtensionLoader, ExtensionManifest};
+use rustcode_platform::configuration::ConfigurationService;
 use std::sync::Arc;
 
 /// Default Open VSX Registry API base URL.
@@ -23,6 +26,19 @@ pub fn resolve_marketplace_url(configured: Option<&str>) -> String {
     DEFAULT_OPEN_VSX_API_URL.to_string()
 }
 
+/// Resolve the marketplace URL from `ConfigurationService` (`extensions.gallery.serviceUrl`),
+/// falling back to `RUSTCODE_MARKETPLACE_URL` and `DEFAULT_OPEN_VSX_API_URL`.
+pub fn resolve_marketplace_url_from_config(config: &ConfigurationService) -> String {
+    let configured = config
+        .get::<String>("extensions.gallery.serviceUrl")
+        .or_else(|| {
+            config
+                .get_value("extensions.gallery")
+                .and_then(|v| v.get("serviceUrl").and_then(|s| s.as_str()).map(str::to_string))
+        });
+    resolve_marketplace_url(configured.as_deref())
+}
+
 pub struct MarketplaceClient {
     base_url: String,
     transport: Arc<dyn HttpTransport>,
@@ -37,7 +53,7 @@ impl Default for MarketplaceClient {
 impl MarketplaceClient {
     pub fn new(base_url: impl Into<String>, transport: Arc<dyn HttpTransport>) -> Self {
         let mut base = base_url.into();
-        if base.ends_with('/') {
+        while base.ends_with('/') {
             base.pop();
         }
         Self {
@@ -46,8 +62,16 @@ impl MarketplaceClient {
         }
     }
 
+    /// Construct the default live client using native Rust HTTP/TLS (`ReqwestHttpClient`).
     pub fn default_client() -> Self {
-        Self::new(DEFAULT_OPEN_VSX_API_URL, Arc::new(CurlHttpTransport::new()))
+        Self::new(DEFAULT_OPEN_VSX_API_URL, Arc::new(ReqwestHttpClient::new()))
+    }
+
+    /// Construct a live client honoring `extensions.gallery.serviceUrl` and all `http.proxy*` settings.
+    pub fn from_configuration(config: &ConfigurationService) -> Result<Self, MarketplaceError> {
+        let url = resolve_marketplace_url_from_config(config);
+        let transport = ReqwestHttpClient::from_configuration(config)?;
+        Ok(Self::new(url, Arc::new(transport)))
     }
 
     pub fn base_url(&self) -> &str {
@@ -101,6 +125,111 @@ impl MarketplaceClient {
             .map_err(|e| MarketplaceError::Serialization(format!("SearchResponse parse failed: {}", e)))
     }
 
+    /// Execute a full VS Code `@`-directive marketplace search powered by lifted `marketplace_query`
+    /// and return a paginated [`MarketplacePage`] cursor (`offset`, `total_size`, `has_more`).
+    pub async fn search_query(
+        &self,
+        raw_query: &str,
+        size: Option<usize>,
+        offset: Option<usize>,
+    ) -> Result<MarketplacePage, MarketplaceError> {
+        let page_size = size.unwrap_or(20).max(1);
+        let offset_val = offset.unwrap_or(0);
+        let parsed = parse_marketplace_query(raw_query);
+
+        // Direct `@id:publisher.name` lookup when explicit IDs are requested.
+        if !parsed.ids.is_empty() && parsed.terms.is_empty() && parsed.categories.is_empty() {
+            let mut found = Vec::new();
+            for id in &parsed.ids {
+                if let Some((ns, name)) = id.split_once('.') {
+                    if let Ok(meta) = self.get_extension_metadata(ns, name).await {
+                        found.push(meta);
+                    }
+                }
+            }
+            let total_size = found.len();
+            let slice: Vec<ExtensionMetadata> = found
+                .into_iter()
+                .skip(offset_val)
+                .take(page_size)
+                .collect();
+            let has_more = !slice.is_empty() && offset_val + slice.len() < total_size;
+            return Ok(MarketplacePage {
+                items: slice,
+                total_size,
+                offset: offset_val,
+                page_size,
+                has_more,
+            });
+        }
+
+        let (sort_by, sort_order) = match parsed.sort_by.as_deref() {
+            Some("installs") => (Some("downloadCount"), Some("desc")),
+            Some("rating") => (Some("averageRating"), Some("desc")),
+            Some("publishedDate" | "updatedDate") => (Some("timestamp"), Some("desc")),
+            Some("name") => (Some("relevance"), Some("asc")),
+            _ => {
+                if parsed.flags.iter().any(|f| f == "popular") {
+                    (Some("downloadCount"), Some("desc"))
+                } else if parsed.flags.iter().any(|f| f == "recentlyPublished") {
+                    (Some("timestamp"), Some("desc"))
+                } else {
+                    (None, None)
+                }
+            }
+        };
+
+        let mut query_parts = Vec::new();
+        if !parsed.text.is_empty() {
+            query_parts.push(parsed.text.clone());
+        }
+        for tag in &parsed.tags {
+            query_parts.push(tag.clone());
+        }
+        for ext in &parsed.extensions {
+            if query_parts.is_empty() {
+                if let Some(first_rec) = map_file_extension_to_recommendations(ext).first() {
+                    query_parts.push((*first_rec).to_string());
+                } else {
+                    query_parts.push(ext.clone());
+                }
+            }
+        }
+        let wire_query = query_parts.join(" ");
+        let primary_cat = parsed.categories.first().map(String::as_str);
+
+        let resp = self
+            .search_with_options(
+                &wire_query,
+                primary_cat,
+                sort_by,
+                sort_order,
+                Some(page_size),
+                Some(offset_val),
+            )
+            .await?;
+
+        let raw_count = resp.extensions.len();
+        let total_size = resp.total_size;
+        let items = if parsed.categories.len() > 1
+            || !parsed.ids.is_empty()
+            || parsed.sort_by.as_deref() == Some("name")
+            || parsed.flags.iter().any(|f| f == "featured")
+        {
+            filter_and_sort_metadata(resp.extensions, &parsed)
+        } else {
+            resp.extensions
+        };
+
+        Ok(MarketplacePage {
+            items,
+            total_size,
+            offset: offset_val,
+            page_size,
+            has_more: raw_count > 0 && offset_val.saturating_add(raw_count) < total_size,
+        })
+    }
+
     /// Fetch latest extension metadata by namespace and extension name.
     pub async fn get_extension_metadata(
         &self,
@@ -111,6 +240,16 @@ impl MarketplaceClient {
         let bytes = self.transport.get(&url).await?;
         serde_json::from_slice::<ExtensionMetadata>(&bytes)
             .map_err(|e| MarketplaceError::Serialization(format!("ExtensionMetadata parse failed: {}", e)))
+    }
+
+    /// Fetch all published versions of an extension sorted descending via strict SemVer 2.0.
+    pub async fn list_extension_versions(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Result<Vec<String>, MarketplaceError> {
+        let meta = self.get_extension_metadata(namespace, name).await?;
+        Ok(meta.sorted_versions_desc())
     }
 
     /// Fetch specific version metadata for an extension.
@@ -131,10 +270,26 @@ impl MarketplaceClient {
         self.transport.get(download_url).await
     }
 
+    /// Download signature payload bytes (`.sigzip`, JSON envelope, or raw Ed25519 signature).
+    pub async fn download_signature(&self, signature_url: &str) -> Result<Vec<u8>, MarketplaceError> {
+        self.transport.get(signature_url).await
+    }
+
+    /// Download extension PNG/SVG icon bytes along with optional `Content-Type` header.
+    pub async fn download_extension_icon(
+        &self,
+        meta: &ExtensionMetadata,
+    ) -> Result<(Vec<u8>, Option<String>), MarketplaceError> {
+        let url = meta
+            .icon_url()
+            .ok_or_else(|| {
+                MarketplaceError::NotFound(format!("No icon URL for extension '{}'", meta.id()))
+            })?;
+        let resp = self.transport.get_with_meta(url).await?;
+        Ok((resp.body, resp.content_type))
+    }
+
     /// Resolve a SHA-256 reference into a 64-character hex digest.
-    ///
-    /// Open VSX returns a URL in `files.sha256` pointing to a `.sha256` text file,
-    /// while custom registries or tests may provide a raw 64-hex digest directly.
     pub async fn resolve_sha256_digest(&self, sha_ref: &str) -> Result<String, MarketplaceError> {
         let trimmed = sha_ref.trim();
         if trimmed.starts_with("http://") || trimmed.starts_with("https://") {

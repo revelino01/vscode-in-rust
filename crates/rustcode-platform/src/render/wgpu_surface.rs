@@ -5501,6 +5501,18 @@ mod tests {
     use crate::render::color::Rgba;
     use crate::render::geometry::{Edges, Point};
 
+    /// Serialize headless WGPU tests within this test binary so Mesa's software EGL/DRI3
+    /// backend on headless Linux runners is never initialized or torn down concurrently.
+    #[cfg(feature = "desktop")]
+    static HEADLESS_GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(feature = "desktop")]
+    fn lock_headless_gpu() -> std::sync::MutexGuard<'static, ()> {
+        HEADLESS_GPU_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     #[test]
     fn test_corner_radius_clamping_to_half_min_dim() {
         let clamped = clamp_corner_radii(Corners::new(100.0, 20.0, -5.0, f32::NAN), 40.0, 24.0);
@@ -5856,6 +5868,7 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn test_wgpu_headless_surface_optional_adapter_smoke() {
+        let _gpu_guard = lock_headless_gpu();
         match WgpuRenderSurface::new_headless(800, 600, 2.0) {
             Ok(mut surface) => {
                 // Logical size = physical / scale_factor
@@ -5982,6 +5995,7 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn test_wgpu_hidpi_glyph_run_alignment_scales_1x_1_5x_2x() {
+        let _gpu_guard = lock_headless_gpu();
         let logical_w = 800.0_f32;
         let logical_h = 600.0_f32;
         let box_rect = Rect::from_xywh(300.0, 200.0, 200.0, 40.0);
@@ -6228,6 +6242,7 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[test]
     fn test_wgpu_mid_frame_glyph_atlas_overflow_splits_render_pass_without_corruption() {
+        let _gpu_guard = lock_headless_gpu();
         let Ok(mut surface) = WgpuRenderSurface::new_headless_with_atlas_size(400, 160, 1.0, 64)
         else {
             return;
@@ -6299,6 +6314,7 @@ mod tests {
         use crate::render::scene::{ImageQuad, VectorPath};
         use crate::render::svg::rasterize_svg;
 
+        let _gpu_guard = lock_headless_gpu();
         let Ok(mut surface) = WgpuRenderSurface::new_headless(320, 200, 1.0) else {
             return;
         };

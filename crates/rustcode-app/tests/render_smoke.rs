@@ -14,6 +14,16 @@ use serde_json::json;
 const WIDTH: u32 = 1280;
 const HEIGHT: u32 = 800;
 
+/// Serialize headless WGPU tests within this test binary so Mesa's software EGL/DRI3
+/// backend on headless Linux runners is never initialized or torn down concurrently.
+static HEADLESS_GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn lock_headless_gpu() -> std::sync::MutexGuard<'static, ()> {
+    HEADLESS_GPU_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn render_state(theme: &str, command: Option<&str>) -> Option<WgpuRenderSurface> {
     let mut surface = match WgpuRenderSurface::new_headless(WIDTH, HEIGHT, 1.0) {
         Ok(surface) => surface,
@@ -72,6 +82,7 @@ fn assert_non_flat_render(name: &str, theme: &str, command: Option<&str>) -> Opt
 
 #[test]
 fn render_smoke_editor_themes() {
+    let _gpu_guard = lock_headless_gpu();
     let dark = assert_non_flat_render("editor-dark-modern", "Default Dark Modern", None);
     let light = assert_non_flat_render("editor-light-modern", "Default Light Modern", None);
     let hc = assert_non_flat_render("editor-high-contrast", "Default High Contrast", None);
@@ -106,6 +117,7 @@ fn render_smoke_editor_themes() {
 
 #[test]
 fn render_smoke_command_palette_and_settings() {
+    let _gpu_guard = lock_headless_gpu();
     let palette = assert_non_flat_render(
         "command-palette-dark-modern",
         "Default Dark Modern",

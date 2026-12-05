@@ -2329,6 +2329,14 @@ impl TaskRunner {
                 }
             }
             if !progress {
+                let any_in_flight = run
+                    .states
+                    .values()
+                    .any(|s| s.started && !s.ready && !s.failed);
+                if !any_in_flight {
+                    run.failed = true;
+                    run.finished = true;
+                }
                 break;
             }
         }
@@ -2671,6 +2679,7 @@ impl TaskRunner {
                     label,
                     pres.group.as_deref(),
                 );
+                let saved_reuse_id = reuse_terminal_id.clone();
                 let reused = reuse_terminal_id.is_some();
                 let req = TaskTerminalLaunchRequest {
                     exec_id: exec_id.clone(),
@@ -2687,9 +2696,20 @@ impl TaskRunner {
                     is_background: is_bg,
                     reuse_terminal_id,
                 };
-                let session = launcher
-                    .launch_task_terminal(req)
-                    .map_err(|e| TaskError::ProcessSpawnFailed(format!("{cmd_str}: {e}")))?;
+                let session = match launcher.launch_task_terminal(req) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        if let Some(tid) = saved_reuse_id {
+                            self.terminal_pool.restore_idle(
+                                tid,
+                                pres.panel,
+                                label.to_string(),
+                                pres.group.clone(),
+                            );
+                        }
+                        return Err(TaskError::ProcessSpawnFailed(format!("{cmd_str}: {e}")));
+                    }
+                };
                 let terminal_id = session.terminal_id().to_string();
                 let pid = session.process_id();
                 self.terminal_pool.mark_busy(
@@ -3863,5 +3883,147 @@ mod tests {
         assert!(labels.contains(&"grunt: lint"));
         assert!(labels.contains(&"jake: default"));
         assert!(labels.contains(&"jake: db:migrate"));
+    }
+
+    #[test]
+    fn test_sequence_dag_diamond_no_deadlock_and_transitive_subtree_wait() {
+        let launcher = HeadlessTaskTerminalLauncher::new();
+        let mut runner = TaskRunner::default();
+        runner.set_terminal_launcher(Box::new(launcher.clone()));
+
+        // Repro 1: Root(sequence: [A, B]) where A depends on B -> must NOT deadlock!
+        let cfg1 = parse_tasks_json(
+            r#"{
+                "version": "2.0.0",
+                "tasks": [
+                    { "label": "B", "type": "shell", "command": "echo B" },
+                    { "label": "A", "type": "shell", "command": "echo A", "dependsOn": ["B"] },
+                    { "label": "Root", "type": "shell", "command": "echo Root", "dependsOn": ["A", "B"], "dependsOrder": "sequence" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        runner.set_tasks_config(cfg1, Some(PathBuf::from("/repo")));
+        let ctx = TaskVariableContext::new("/repo");
+
+        let (run1, init1) = runner.start_task("Root", &ctx).unwrap();
+        assert_eq!(init1.len(), 1);
+        assert_eq!(runner.execution_snapshot(&init1[0]).unwrap().label, "B");
+
+        launcher.backend_for_exec(&init1[0]).unwrap().simulate_exit(0);
+        runner.poll();
+        let a_id = runner.latest_execution_for_label("A").unwrap().exec_id;
+        launcher.backend_for_exec(&a_id).unwrap().simulate_exit(0);
+        runner.poll();
+        let root_id = runner.latest_execution_for_label("Root").unwrap().exec_id;
+        launcher.backend_for_exec(&root_id).unwrap().simulate_exit(0);
+        runner.poll();
+        assert!(runner.is_run_finished(&run1));
+        assert_eq!(
+            runner.execution_snapshot(&root_id).unwrap().status,
+            TaskRunStatus::Succeeded
+        );
+
+        // Repro 2: Root(sequence: [A, B]) where B depends on C -> C must NOT start while A is running!
+        let cfg2 = parse_tasks_json(
+            r#"{
+                "version": "2.0.0",
+                "tasks": [
+                    { "label": "A", "type": "shell", "command": "echo A" },
+                    { "label": "C", "type": "shell", "command": "echo C" },
+                    { "label": "B", "type": "shell", "command": "echo B", "dependsOn": ["C"] },
+                    { "label": "Root", "type": "shell", "command": "echo Root", "dependsOn": ["A", "B"], "dependsOrder": "sequence" }
+                ]
+            }"#,
+        )
+        .unwrap();
+        runner.set_tasks_config(cfg2, Some(PathBuf::from("/repo")));
+        let (run2, init2) = runner.start_task("Root", &ctx).unwrap();
+        let started_labels: Vec<String> = init2
+            .iter()
+            .map(|id| runner.execution_snapshot(id).unwrap().label)
+            .collect();
+        assert_eq!(started_labels, vec!["A"]);
+        assert!(runner.latest_execution_for_label("C").is_none());
+
+        launcher.backend_for_exec(&init2[0]).unwrap().simulate_exit(0);
+        runner.poll();
+        let c_id = runner.latest_execution_for_label("C").unwrap().exec_id;
+        assert!(runner
+            .active_executions()
+            .iter()
+            .map(|e| e.label.as_str())
+            .collect::<Vec<_>>()
+            == vec!["C"]);
+
+        launcher.backend_for_exec(&c_id).unwrap().simulate_exit(0);
+        runner.poll();
+        let b_id = runner.latest_execution_for_label("B").unwrap().exec_id;
+        launcher.backend_for_exec(&b_id).unwrap().simulate_exit(0);
+        runner.poll();
+        let root2_id = runner.latest_execution_for_label("Root").unwrap().exec_id;
+        launcher.backend_for_exec(&root2_id).unwrap().simulate_exit(0);
+        runner.poll();
+        assert!(runner.is_run_finished(&run2));
+    }
+
+    #[test]
+    fn test_terminal_pool_restores_reusable_id_on_launch_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyLauncher {
+            inner: HeadlessTaskTerminalLauncher,
+            fail_next: Arc<AtomicBool>,
+        }
+        impl TaskTerminalLauncher for FlakyLauncher {
+            fn launch_task_terminal(
+                &mut self,
+                req: TaskTerminalLaunchRequest,
+            ) -> Result<Box<dyn TaskTerminalSession>, String> {
+                if self.fail_next.swap(false, Ordering::SeqCst) {
+                    return Err("simulated spawn error".to_string());
+                }
+                self.inner.launch_task_terminal(req)
+            }
+        }
+
+        let inner = HeadlessTaskTerminalLauncher::new();
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let mut runner = TaskRunner::default();
+        runner.set_terminal_launcher(Box::new(FlakyLauncher {
+            inner: inner.clone(),
+            fail_next: Arc::clone(&fail_next),
+        }));
+        let cfg = parse_tasks_json(
+            r#"{
+                "version": "2.0.0",
+                "tasks": [
+                    { "label": "build", "type": "shell", "command": "echo ok", "presentation": { "panel": "shared" } }
+                ]
+            }"#,
+        )
+        .unwrap();
+        runner.set_tasks_config(cfg, Some(PathBuf::from("/repo")));
+        let ctx = TaskVariableContext::new("/repo");
+
+        // Run 1 acquires terminal id and releases it to idle pool on exit
+        let (_, s1) = runner.start_task("build", &ctx).unwrap();
+        let tid1 = runner.execution_snapshot(&s1[0]).unwrap().terminal_id.unwrap();
+        inner.backend_for_exec(&s1[0]).unwrap().simulate_exit(0);
+        runner.poll();
+
+        // Run 2 fails during launch -> tid1 must be returned to idle pool
+        fail_next.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            runner.start_task("build", &ctx),
+            Err(TaskError::ProcessSpawnFailed(_))
+        ));
+
+        // Run 3 succeeds and MUST reuse tid1 (no pool leak)
+        let (_, s3) = runner.start_task("build", &ctx).unwrap();
+        assert_eq!(
+            runner.execution_snapshot(&s3[0]).unwrap().terminal_id.as_deref(),
+            Some(tid1.as_str())
+        );
     }
 }

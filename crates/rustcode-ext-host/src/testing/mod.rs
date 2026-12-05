@@ -85,11 +85,16 @@ pub struct ExtTestDetailedCoverage {
     pub declarations: Vec<ExtTestDeclarationCoverage>,
 }
 
+#[inline]
+fn saturating_u32(val: u64) -> u32 {
+    u32::try_from(val).unwrap_or(u32::MAX)
+}
+
 fn parse_executed_count(val: Option<&Value>) -> u32 {
     match val {
         Some(Value::Bool(true)) => 1,
         Some(Value::Bool(false)) => 0,
-        Some(Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
+        Some(Value::Number(n)) => saturating_u32(n.as_u64().unwrap_or(0)),
         _ => 0,
     }
 }
@@ -97,13 +102,14 @@ fn parse_executed_count(val: Option<&Value>) -> u32 {
 fn parse_coverage_range(val: Option<&Value>) -> Option<ExtTestCoverageRange> {
     let obj = val?.as_object()?;
     if let (Some(start), Some(end)) = (obj.get("start"), obj.get("end")) {
-        let start_line = start.get("line").and_then(Value::as_u64)? as u32;
-        let start_col = start.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let start_line = saturating_u32(start.get("line").and_then(Value::as_u64)?);
+        let start_col = saturating_u32(start.get("character").and_then(Value::as_u64).unwrap_or(0));
         let end_line = end
             .get("line")
             .and_then(Value::as_u64)
-            .unwrap_or(start_line as u64) as u32;
-        let end_col = end.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
+            .map(saturating_u32)
+            .unwrap_or(start_line);
+        let end_col = saturating_u32(end.get("character").and_then(Value::as_u64).unwrap_or(0));
         return Some(ExtTestCoverageRange {
             start_line,
             start_col,
@@ -112,8 +118,8 @@ fn parse_coverage_range(val: Option<&Value>) -> Option<ExtTestCoverageRange> {
         });
     }
     if let Some(line) = obj.get("line").and_then(Value::as_u64) {
-        let col = obj.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let line = line as u32;
+        let col = saturating_u32(obj.get("character").and_then(Value::as_u64).unwrap_or(0));
+        let line = saturating_u32(line);
         return Some(ExtTestCoverageRange {
             start_line: line,
             start_col: col,
@@ -122,13 +128,14 @@ fn parse_coverage_range(val: Option<&Value>) -> Option<ExtTestCoverageRange> {
         });
     }
     if let Some(start_line) = obj.get("startLine").and_then(Value::as_u64) {
-        let start_line = start_line as u32;
-        let start_col = obj.get("startCol").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let start_line = saturating_u32(start_line);
+        let start_col = saturating_u32(obj.get("startCol").and_then(Value::as_u64).unwrap_or(0));
         let end_line = obj
             .get("endLine")
             .and_then(Value::as_u64)
-            .unwrap_or(start_line as u64) as u32;
-        let end_col = obj.get("endCol").and_then(Value::as_u64).unwrap_or(0) as u32;
+            .map(saturating_u32)
+            .unwrap_or(start_line);
+        let end_col = saturating_u32(obj.get("endCol").and_then(Value::as_u64).unwrap_or(0));
         return Some(ExtTestCoverageRange {
             start_line,
             start_col,
@@ -1483,5 +1490,19 @@ mod tests {
 
         assert_eq!(mgr.clear_ended_runs(), 2);
         assert!(mgr.list_runs_ordered().is_empty());
+
+        // Oversized u64 line/column/executed values saturate to u32::MAX instead of wrapping
+        let huge = parse_detailed_coverage(&json!([{
+            "executed": u64::MAX,
+            "location": {
+                "start": { "line": 4_294_967_296u64, "character": 5_000_000_000u64 },
+                "end": { "line": u64::MAX, "character": u64::MAX }
+            }
+        }]));
+        assert_eq!(huge.statements.len(), 1);
+        assert_eq!(huge.statements[0].executed, u32::MAX);
+        assert_eq!(huge.statements[0].location.start_line, u32::MAX);
+        assert_eq!(huge.statements[0].location.start_col, u32::MAX);
+        assert_eq!(huge.statements[0].location.end_line, u32::MAX);
     }
 }

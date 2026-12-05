@@ -141,8 +141,16 @@ pub fn resolve_task_dag(
     })
 }
 
-/// Computes effective prerequisite labels for each node in `dag`, combining explicit
-/// `dependsOn` edges with sequential sibling edges for `dependsOrder: "sequence"` parents.
+/// Computes deadlock-free effective prerequisite labels for each node in `dag`, combining
+/// explicit `dependsOn` edges with wave barriers derived directly from the verified
+/// `dag.waves` produced by [`super::task_engine_lifted::resolve_task_dag`].
+///
+/// Because `task_engine_lifted` enforces transitive `dependsOrder: "sequence"` cursors and
+/// diamond deduplication in strictly increasing wave order, gating wave `w` on wave `w - 1`
+/// guarantees:
+/// 1. Zero backward edges (e.g. `Root(sequence: [A, B])` where `A -> B` never deadlocks).
+/// 2. Transitive subtrees of sequential siblings wait behind earlier siblings (e.g. `B -> C`
+///    in `Root(sequence: [A, B])` holds `C` until `A` is ready).
 pub fn compute_effective_prerequisites(dag: &ResolvedTaskDag) -> HashMap<String, Vec<String>> {
     let mut sets: HashMap<String, Vec<String>> = HashMap::new();
     for label in &dag.topological_order {
@@ -154,18 +162,14 @@ pub fn compute_effective_prerequisites(dag: &ResolvedTaskDag) -> HashMap<String,
         deps.dedup();
         sets.insert(label.clone(), deps);
     }
-    for label in &dag.topological_order {
-        if let Some(node) = dag.nodes.get(label) {
-            if node.depends_order == DagDependsOrder::Sequence && node.direct_deps.len() > 1 {
-                for pair in node.direct_deps.windows(2) {
-                    let prev = &pair[0];
-                    let next = &pair[1];
-                    if prev != next {
-                        let list = sets.entry(next.clone()).or_default();
-                        if !list.contains(prev) {
-                            list.push(prev.clone());
-                        }
-                    }
+    for wave_pair in dag.waves.windows(2) {
+        let prev_wave = &wave_pair[0].labels;
+        let cur_wave = &wave_pair[1].labels;
+        for label in cur_wave {
+            let list = sets.entry(label.clone()).or_default();
+            for prev in prev_wave {
+                if prev != label && !list.contains(prev) {
+                    list.push(prev.clone());
                 }
             }
         }
@@ -466,5 +470,72 @@ mod tests {
         assert_eq!(out[0].line, 1); // 1-based clamping verified
         assert_eq!(out[0].column, 5);
         assert_eq!(out[0].code.as_deref(), Some("TS2322"));
+    }
+
+    #[test]
+    fn test_effective_prerequisites_sequence_diamond_no_deadlock_and_subtree_barrier() {
+        // Case 1: Root(sequence: [A, B]) where A depends on B -> waves = [[B], [A], [Root]]
+        let specs_diamond = vec![
+            DagTaskSpec {
+                label: "B".into(),
+                depends_on: vec![],
+                depends_order: DagDependsOrder::Parallel,
+                is_compound: false,
+            },
+            DagTaskSpec {
+                label: "A".into(),
+                depends_on: vec!["B".into()],
+                depends_order: DagDependsOrder::Parallel,
+                is_compound: false,
+            },
+            DagTaskSpec {
+                label: "Root".into(),
+                depends_on: vec!["A".into(), "B".into()],
+                depends_order: DagDependsOrder::Sequence,
+                is_compound: false,
+            },
+        ];
+        let dag1 = resolve_task_dag(&specs_diamond, "Root").unwrap();
+        let prereqs1 = compute_effective_prerequisites(&dag1);
+        assert!(prereqs1["B"].is_empty(), "B must have no prereqs (no deadlock)");
+        assert_eq!(prereqs1["A"], vec!["B"]);
+        assert!(prereqs1["Root"].contains(&"A".to_string()));
+
+        // Case 2: Root(sequence: [A, B]) where B depends on C -> C must wait on A
+        let specs_subtree = vec![
+            DagTaskSpec {
+                label: "A".into(),
+                depends_on: vec![],
+                depends_order: DagDependsOrder::Parallel,
+                is_compound: false,
+            },
+            DagTaskSpec {
+                label: "C".into(),
+                depends_on: vec![],
+                depends_order: DagDependsOrder::Parallel,
+                is_compound: false,
+            },
+            DagTaskSpec {
+                label: "B".into(),
+                depends_on: vec!["C".into()],
+                depends_order: DagDependsOrder::Parallel,
+                is_compound: false,
+            },
+            DagTaskSpec {
+                label: "Root".into(),
+                depends_on: vec!["A".into(), "B".into()],
+                depends_order: DagDependsOrder::Sequence,
+                is_compound: false,
+            },
+        ];
+        let dag2 = resolve_task_dag(&specs_subtree, "Root").unwrap();
+        let prereqs2 = compute_effective_prerequisites(&dag2);
+        assert!(prereqs2["A"].is_empty());
+        assert!(
+            prereqs2["C"].contains(&"A".to_string()),
+            "C must wait for sequential sibling A, got {:?}",
+            prereqs2["C"]
+        );
+        assert!(prereqs2["B"].contains(&"C".to_string()));
     }
 }

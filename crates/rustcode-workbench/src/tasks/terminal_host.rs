@@ -229,6 +229,28 @@ impl TaskTerminalPool {
         self.busy.insert(terminal_id, (panel, label, group));
     }
 
+    /// Restores a previously acquired reusable terminal back to the idle pool if spawning failed.
+    pub fn restore_idle(
+        &mut self,
+        terminal_id: String,
+        panel: TaskPanelKind,
+        label: String,
+        group: Option<String>,
+    ) {
+        match panel {
+            TaskPanelKind::New => {}
+            TaskPanelKind::Shared => {
+                self.idle_shared.push((terminal_id, group));
+            }
+            TaskPanelKind::Dedicated => {
+                self.idle_dedicated
+                    .entry(label)
+                    .or_default()
+                    .push(terminal_id);
+            }
+        }
+    }
+
     pub fn release(&mut self, terminal_id: &str, closed: bool) {
         let Some((panel, label, group)) = self.busy.remove(terminal_id) else {
             return;

@@ -9,6 +9,11 @@ use rustcode_ext_host::testing::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+/// Maximum number of consecutive lines expanded for a single statement coverage range.
+pub const MAX_STATEMENT_LINE_SPAN: u32 = 4_096;
+/// Maximum total distinct line coverage markers generated per file.
+pub const MAX_GUTTER_COVERAGE_LINES: usize = 100_000;
+
 /// Coverage status rendered in the editor gutter for a single line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineCoverageStatus {
@@ -161,8 +166,15 @@ impl FileCoverageDetail {
 
         for stmt in &self.statements {
             let start = stmt.location.start_line;
-            let end = stmt.location.end_line.max(start);
+            let end = stmt
+                .location
+                .end_line
+                .max(start)
+                .min(start.saturating_add(MAX_STATEMENT_LINE_SPAN.saturating_sub(1)));
             for ln in start..=end {
+                if !by_line.contains_key(&ln) && by_line.len() >= MAX_GUTTER_COVERAGE_LINES {
+                    break;
+                }
                 let acc = by_line.entry(ln).or_default();
                 if stmt.executed > 0 {
                     acc.hit_items += 1;
@@ -177,6 +189,9 @@ impl FileCoverageDetail {
                     .as_ref()
                     .map(|r| r.start_line)
                     .unwrap_or(stmt.location.start_line);
+                if !by_line.contains_key(&br_line) && by_line.len() >= MAX_GUTTER_COVERAGE_LINES {
+                    continue;
+                }
                 let acc = by_line.entry(br_line).or_default();
                 acc.br_total += 1;
                 if br.executed > 0 {
@@ -187,7 +202,11 @@ impl FileCoverageDetail {
         }
 
         for decl in &self.declarations {
-            let acc = by_line.entry(decl.location.start_line).or_default();
+            let d_line = decl.location.start_line;
+            if !by_line.contains_key(&d_line) && by_line.len() >= MAX_GUTTER_COVERAGE_LINES {
+                continue;
+            }
+            let acc = by_line.entry(d_line).or_default();
             if decl.executed > 0 {
                 acc.hit_items += 1;
                 acc.max_exec = acc.max_exec.max(decl.executed);
@@ -533,5 +552,44 @@ mod tests {
         assert_eq!(markers[0].status, LineCoverageStatus::Covered);
         assert_eq!(markers[1].status, LineCoverageStatus::Partial);
         assert_eq!(markers[2].status, LineCoverageStatus::Uncovered);
+    }
+
+    #[test]
+    fn test_huge_coverage_range_is_bounded_without_oom() {
+        let mut model = CoverageExplorerModel::new();
+        let summary = ExtTestFileCoverage {
+            uri: "file:///repo/src/malformed.rs".into(),
+            ..Default::default()
+        };
+        let details = ExtTestDetailedCoverage {
+            statements: vec![
+                ExtTestStatementCoverage {
+                    executed: 1,
+                    location: ExtTestCoverageRange {
+                        start_line: 0,
+                        start_col: 0,
+                        end_line: u32::MAX,
+                        end_col: u32::MAX,
+                    },
+                    branches: vec![],
+                },
+                ExtTestStatementCoverage {
+                    executed: 0,
+                    location: ExtTestCoverageRange {
+                        start_line: u32::MAX,
+                        start_col: 0,
+                        end_line: u32::MAX,
+                        end_col: 0,
+                    },
+                    branches: vec![],
+                },
+            ],
+            declarations: vec![],
+        };
+        model.upsert(&summary, Some(&details));
+        let markers = model.gutter_markers_for_uri("file:///repo/src/malformed.rs");
+        assert_eq!(markers.len(), MAX_STATEMENT_LINE_SPAN as usize + 1);
+        assert_eq!(markers.first().unwrap().line_0based, 0);
+        assert_eq!(markers.last().unwrap().line_0based, u32::MAX);
     }
 }

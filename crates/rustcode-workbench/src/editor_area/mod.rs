@@ -1,9 +1,16 @@
 //! Editor group and tab model mirroring VS Code's editor grid, and GPUI EditorAreaView component.
 
+pub mod tabs_ext;
+
+pub use tabs_ext::{
+    build_compare_with_clipboard_spec, build_compare_with_saved_spec, ClosedEditorState,
+    CompareDiffSpec, PinnedTabSizing, SplitInGroupPane, TabSizingMode,
+};
+
 use parking_lot::RwLock;
 use rustcode_editor::{
     DiffEditorView, EditorView, GrammarRegistry, LanguageConfigurationRegistry, Position, Range,
-    RangeEdit, SnippetRegistry, TextDocument, WordWrapMode,
+    RangeEdit, Selection, SnippetRegistry, TextDocument, WordWrapMode,
 };
 use rustcode_ext_host::manifest::CustomEditorContribution;
 use rustcode_ext_host::webview::{ExtHostWebviewManager, WebviewOptions};
@@ -47,6 +54,8 @@ pub struct EditorTab {
     pub title: String,
     pub is_dirty: bool,
     pub is_preview: bool,
+    #[serde(default)]
+    pub is_pinned: bool,
 }
 
 impl EditorTab {
@@ -57,6 +66,7 @@ impl EditorTab {
             title: title.to_string(),
             is_dirty: false,
             is_preview,
+            is_pinned: false,
         }
     }
 }
@@ -66,6 +76,9 @@ pub struct EditorGroup {
     pub id: usize,
     pub tabs: Vec<EditorTab>,
     pub active_tab_index: Option<usize>,
+    pub is_locked: bool,
+    pub selected_tabs: HashSet<usize>,
+    pub selection_anchor: Option<usize>,
 }
 
 impl EditorGroup {
@@ -78,10 +91,177 @@ impl EditorGroup {
             id,
             tabs: Vec::new(),
             active_tab_index: None,
+            is_locked: false,
+            selected_tabs: HashSet::new(),
+            selection_anchor: None,
         }
     }
 
-    /// Open or activate a tab. Replaces current preview tab if not dirty.
+    /// Number of pinned tabs grouped on the left of this editor group's tab strip.
+    pub fn pinned_count(&self) -> usize {
+        self.tabs.iter().take_while(|t| t.is_pinned).count()
+    }
+
+    /// Pin a tab, promoting it out of preview and moving it to the right edge of the pinned zone.
+    pub fn pin_tab(&mut self, index: usize) -> Option<usize> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        if self.tabs[index].is_pinned {
+            return Some(index);
+        }
+        let target = self.pinned_count();
+        let mut tab = self.tabs.remove(index);
+        tab.is_pinned = true;
+        tab.is_preview = false;
+        let insert_idx = target.min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        if let Some(active) = self.active_tab_index {
+            self.active_tab_index = Some(if active == index {
+                insert_idx
+            } else if insert_idx <= active && active < index {
+                active + 1
+            } else {
+                active
+            });
+        }
+        self.clear_multi_selection();
+        Some(insert_idx)
+    }
+
+    /// Unpin a tab, moving it to the start of the unpinned zone.
+    pub fn unpin_tab(&mut self, index: usize) -> Option<usize> {
+        if index >= self.tabs.len() {
+            return None;
+        }
+        if !self.tabs[index].is_pinned {
+            return Some(index);
+        }
+        let mut tab = self.tabs.remove(index);
+        tab.is_pinned = false;
+        let insert_idx = self.pinned_count().min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        if let Some(active) = self.active_tab_index {
+            self.active_tab_index = Some(if active == index {
+                insert_idx
+            } else if index < active && active <= insert_idx {
+                active - 1
+            } else {
+                active
+            });
+        }
+        self.clear_multi_selection();
+        Some(insert_idx)
+    }
+
+    pub fn toggle_pin_tab(&mut self, index: usize) -> Option<usize> {
+        let pinned = self.tabs.get(index)?.is_pinned;
+        if pinned {
+            self.unpin_tab(index)
+        } else {
+            self.pin_tab(index)
+        }
+    }
+
+    /// Promote a preview tab to a permanent tab (e.g. on double-click or edit).
+    pub fn promote_preview_tab(&mut self, index: usize) -> bool {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            if tab.is_preview {
+                tab.is_preview = false;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn select_single_tab(&mut self, index: usize) {
+        self.selected_tabs.clear();
+        if index < self.tabs.len() {
+            self.active_tab_index = Some(index);
+            self.selected_tabs.insert(index);
+            self.selection_anchor = Some(index);
+        }
+    }
+
+    /// Toggle inclusion of `index` in multi-tab selection (`Ctrl+Click` / `Cmd+Click`).
+    pub fn toggle_tab_selection(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if self.selected_tabs.is_empty() {
+            if let Some(active) = self.active_tab_index {
+                self.selected_tabs.insert(active);
+            }
+        }
+        if !self.selected_tabs.remove(&index) {
+            self.selected_tabs.insert(index);
+            self.active_tab_index = Some(index);
+            self.selection_anchor = Some(index);
+        } else if self.selected_tabs.is_empty() {
+            self.selected_tabs.insert(index);
+            self.active_tab_index = Some(index);
+        } else if self.active_tab_index == Some(index) {
+            self.active_tab_index = self.selected_tabs.iter().copied().min();
+        }
+    }
+
+    /// Select an inclusive range of tabs from `selection_anchor` (or `active_tab_index`) to `to_index` (`Shift+Click`).
+    pub fn select_tab_range(&mut self, to_index: usize) {
+        if to_index >= self.tabs.len() {
+            return;
+        }
+        let anchor = self
+            .selection_anchor
+            .or(self.active_tab_index)
+            .unwrap_or(to_index)
+            .min(self.tabs.len().saturating_sub(1));
+        self.selection_anchor = Some(anchor);
+        self.selected_tabs.clear();
+        let (lo, hi) = if anchor <= to_index {
+            (anchor, to_index)
+        } else {
+            (to_index, anchor)
+        };
+        for i in lo..=hi {
+            self.selected_tabs.insert(i);
+        }
+        self.active_tab_index = Some(to_index);
+    }
+
+    pub fn is_tab_selected(&self, index: usize) -> bool {
+        self.selected_tabs.contains(&index) || self.active_tab_index == Some(index)
+    }
+
+    pub fn selected_tab_indices(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = if self.selected_tabs.is_empty() {
+            self.active_tab_index.into_iter().collect()
+        } else {
+            self.selected_tabs
+                .iter()
+                .copied()
+                .filter(|&i| i < self.tabs.len())
+                .collect()
+        };
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    pub fn clear_multi_selection(&mut self) {
+        self.selected_tabs.clear();
+        if let Some(active) = self.active_tab_index {
+            if active < self.tabs.len() {
+                self.selected_tabs.insert(active);
+                self.selection_anchor = Some(active);
+            } else {
+                self.selection_anchor = None;
+            }
+        } else {
+            self.selection_anchor = None;
+        }
+    }
+
+    /// Open or activate a tab. Replaces current preview tab if not dirty and not pinned.
     pub fn open_tab(&mut self, uri: &str, title: &str, is_preview: bool) -> usize {
         // Check if already open
         if let Some(idx) = self.tabs.iter().position(|t| t.uri == uri) {
@@ -89,14 +269,16 @@ impl EditorGroup {
             if !is_preview && self.tabs[idx].is_preview {
                 self.tabs[idx].is_preview = false;
             }
+            self.clear_multi_selection();
             return idx;
         }
 
-        // If current active tab is preview and not dirty, replace it
+        // If current active tab is preview and not dirty and not pinned, replace it
         if let Some(idx) = self.active_tab_index {
             if let Some(tab) = self.tabs.get_mut(idx) {
-                if tab.is_preview && !tab.is_dirty {
+                if tab.is_preview && !tab.is_dirty && !tab.is_pinned {
                     *tab = EditorTab::new(uri, title, is_preview);
+                    self.clear_multi_selection();
                     return idx;
                 }
             }
@@ -106,6 +288,7 @@ impl EditorGroup {
         self.tabs.push(new_tab);
         let new_idx = self.tabs.len() - 1;
         self.active_tab_index = Some(new_idx);
+        self.clear_multi_selection();
         new_idx
     }
 
@@ -119,12 +302,40 @@ impl EditorGroup {
 
         if self.tabs.is_empty() {
             self.active_tab_index = None;
-        } else if let Some(active) = self.active_tab_index {
-            if active >= self.tabs.len() {
-                self.active_tab_index = Some(self.tabs.len() - 1);
-            } else if active > index {
-                self.active_tab_index = Some(active - 1);
+            self.selected_tabs.clear();
+            self.selection_anchor = None;
+        } else {
+            if let Some(active) = self.active_tab_index {
+                if active >= self.tabs.len() {
+                    self.active_tab_index = Some(self.tabs.len() - 1);
+                } else if active > index {
+                    self.active_tab_index = Some(active - 1);
+                }
             }
+            let updated: HashSet<usize> = self
+                .selected_tabs
+                .drain()
+                .filter_map(|i| {
+                    if i == index {
+                        None
+                    } else if i > index {
+                        Some(i - 1)
+                    } else {
+                        Some(i)
+                    }
+                })
+                .filter(|&i| i < self.tabs.len())
+                .collect();
+            self.selected_tabs = updated;
+            self.selection_anchor = self.selection_anchor.and_then(|a| {
+                if a == index {
+                    self.active_tab_index
+                } else if a > index {
+                    Some(a - 1)
+                } else {
+                    Some(a)
+                }
+            });
         }
         true
     }
@@ -266,15 +477,82 @@ impl EditorArea {
         if from_idx >= group.tabs.len() {
             return false;
         }
-        let target = to_idx.min(group.tabs.len() - 1);
-        if from_idx == target {
+        let pinned_count = group.pinned_count();
+        let is_pinned = group.tabs[from_idx].is_pinned;
+        let clamped_target = if is_pinned {
+            to_idx.min(pinned_count.saturating_sub(1))
+        } else {
+            to_idx.clamp(pinned_count.min(group.tabs.len() - 1), group.tabs.len() - 1)
+        };
+        if from_idx == clamped_target {
             group.active_tab_index = Some(from_idx);
             return false;
         }
         let tab = group.tabs.remove(from_idx);
-        group.tabs.insert(target, tab);
-        group.active_tab_index = Some(target);
+        group.tabs.insert(clamped_target, tab);
+        group.active_tab_index = Some(clamped_target);
+        group.clear_multi_selection();
         true
+    }
+
+    pub fn lock_group(&mut self, group_id: usize) -> bool {
+        if let Some(group) = self.group_by_id_mut(group_id) {
+            group.is_locked = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unlock_group(&mut self, group_id: usize) -> bool {
+        if let Some(group) = self.group_by_id_mut(group_id) {
+            group.is_locked = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_group_lock(&mut self, group_id: usize) -> Option<bool> {
+        let group = self.group_by_id_mut(group_id)?;
+        group.is_locked = !group.is_locked;
+        Some(group.is_locked)
+    }
+
+    pub fn is_group_locked(&self, group_id: usize) -> bool {
+        self.group_by_id(group_id).is_some_and(|g| g.is_locked)
+    }
+
+    /// Resolve which group should receive a newly opened `uri`, honoring locked groups:
+    /// - If the active group is unlocked or already has `uri` open, uses the active group.
+    /// - Otherwise, activates an unlocked group (or splits a fresh unlocked group if all are locked).
+    pub fn resolve_open_target_group(&mut self, uri: &str) -> usize {
+        let active_gid = self.active_group_id();
+        let active_locked = self.current_group_ref().is_locked;
+        let already_in_active = self
+            .current_group_ref()
+            .tabs
+            .iter()
+            .any(|t| t.uri == uri);
+        if !active_locked || already_in_active {
+            return active_gid;
+        }
+        if let Some(unlocked_gid) = self
+            .groups
+            .iter()
+            .find(|g| !g.is_locked)
+            .map(|g| g.id)
+        {
+            self.focus_group(unlocked_gid);
+            return unlocked_gid;
+        }
+        if let Some(new_gid) =
+            self.split_group_empty(active_gid, SplitDirection::Horizontal, false)
+        {
+            self.focus_group(new_gid);
+            return new_gid;
+        }
+        active_gid
     }
 
     pub fn split_group_empty(
@@ -640,6 +918,8 @@ impl EditorArea {
 
 /// Width kept at the right of a tab bar for the split and `...` buttons.
 const TITLE_ACTIONS_W: f32 = 58.0;
+/// Additional width reserved left of `split` when a group is locked (`$(lock)` badge).
+const LOCK_BADGE_W: f32 = 22.0;
 
 /// The split and `...` buttons of a group's tab bar.
 fn title_action_rects(group: Rect) -> (Rect, Rect) {
@@ -658,6 +938,20 @@ pub enum EditorAreaAction {
     TitleMenu,
     TabSelected(usize),
     TabClosed(usize),
+    TabPromoted(usize),
+    TabPinChanged {
+        group_id: usize,
+        index: usize,
+        pinned: bool,
+    },
+    GroupLockChanged {
+        group_id: usize,
+        locked: bool,
+    },
+    SplitInGroupToggled {
+        group_id: usize,
+        active: bool,
+    },
     BreadcrumbSelected(BreadcrumbItem),
     GroupFocused(usize),
     GroupSplit {
@@ -717,6 +1011,22 @@ pub struct EditorAreaView {
     pub title_menu_anchor: Point,
     /// `workbench.editor.enablePreview`.
     pub preview_enabled: bool,
+    /// `workbench.editor.wrapTabs` multi-row tab strip.
+    pub wrap_tabs: bool,
+    /// `workbench.editor.tabSizing` (`Fit` / `Shrink` / `Fixed`).
+    pub tab_sizing: TabSizingMode,
+    /// Tab width in pixels when `tab_sizing == TabSizingMode::Fixed`.
+    pub fixed_tab_width: f32,
+    /// Minimum tab width in pixels when `tab_sizing == TabSizingMode::Shrink`.
+    pub min_shrink_tab_width: f32,
+    /// `workbench.editor.pinnedTabSizing` (`Normal` / `Compact` / `Shrink`).
+    pub pinned_tab_sizing: PinnedTabSizing,
+    /// Manual horizontal tab-bar scroll offsets per group ID.
+    pub group_tab_scroll: HashMap<usize, f32>,
+    /// Stack of closed editors for `Reopen Closed Editor` (`Ctrl+Shift+T`).
+    pub closed_editors_stack: Vec<ClosedEditorState>,
+    /// Active side-by-side Split-in-Group panes keyed by group ID.
+    pub split_in_group: HashMap<usize, SplitInGroupPane>,
     pub notebooks: HashMap<String, NotebookEditorView>,
     pub grammar_registry: Arc<GrammarRegistry>,
     pub language_configs: LanguageConfigurationRegistry,
@@ -768,6 +1078,14 @@ impl EditorAreaView {
             markdown_previews: HashMap::new(),
             title_menu_anchor: Point::zero(),
             preview_enabled: true,
+            wrap_tabs: false,
+            tab_sizing: TabSizingMode::Fit,
+            fixed_tab_width: 140.0,
+            min_shrink_tab_width: 64.0,
+            pinned_tab_sizing: PinnedTabSizing::Normal,
+            group_tab_scroll: HashMap::new(),
+            closed_editors_stack: Vec::new(),
+            split_in_group: HashMap::new(),
             notebooks: HashMap::new(),
             grammar_registry: Arc::new(GrammarRegistry::new()),
             language_configs: LanguageConfigurationRegistry::new(),
@@ -1100,9 +1418,74 @@ impl EditorAreaView {
             .map(|(gid, _)| gid)
     }
 
+    const TAB_ROW_HEIGHT: f32 = 35.0;
+    const TAB_SCROLL_BTN_W: f32 = 20.0;
+    const COMPACT_PINNED_TAB_W: f32 = 38.0;
+    const MAX_CLOSED_EDITORS_STACK: usize = 50;
+
     fn compute_tab_width(&self, title: &str, font: &FontMetrics) -> f32 {
         (measure_label_width(title, font, font.font_size) + 40.0 + self.tab_icon_width())
             .clamp(80.0, 220.0)
+    }
+
+    fn compute_tab_width_for_group(
+        &self,
+        group: &EditorGroup,
+        tab: &EditorTab,
+        available_w: f32,
+        font: &FontMetrics,
+    ) -> f32 {
+        if tab.is_pinned {
+            match self.pinned_tab_sizing {
+                PinnedTabSizing::Compact => return Self::COMPACT_PINNED_TAB_W,
+                PinnedTabSizing::Shrink => {
+                    return (self.compute_tab_width(&tab.title, font) * 0.65).clamp(56.0, 110.0);
+                }
+                PinnedTabSizing::Normal => {}
+            }
+        }
+        match self.tab_sizing {
+            TabSizingMode::Fit => self.compute_tab_width(&tab.title, font),
+            TabSizingMode::Fixed => self.fixed_tab_width.clamp(60.0, 320.0),
+            TabSizingMode::Shrink => {
+                let fit_w = self.compute_tab_width(&tab.title, font);
+                if self.wrap_tabs || group.tabs.is_empty() {
+                    return fit_w;
+                }
+                let pinned_compact_w: f32 = group
+                    .tabs
+                    .iter()
+                    .filter(|t| t.is_pinned && self.pinned_tab_sizing != PinnedTabSizing::Normal)
+                    .map(|t| match self.pinned_tab_sizing {
+                        PinnedTabSizing::Compact => Self::COMPACT_PINNED_TAB_W,
+                        PinnedTabSizing::Shrink => {
+                            (self.compute_tab_width(&t.title, font) * 0.65).clamp(56.0, 110.0)
+                        }
+                        PinnedTabSizing::Normal => self.compute_tab_width(&t.title, font),
+                    })
+                    .sum();
+                let normal_count = group
+                    .tabs
+                    .iter()
+                    .filter(|t| !t.is_pinned || self.pinned_tab_sizing == PinnedTabSizing::Normal)
+                    .count()
+                    .max(1);
+                let total_fit: f32 = group
+                    .tabs
+                    .iter()
+                    .filter(|t| !t.is_pinned || self.pinned_tab_sizing == PinnedTabSizing::Normal)
+                    .map(|t| self.compute_tab_width(&t.title, font))
+                    .sum();
+                let avail_for_normal = (available_w - pinned_compact_w).max(0.0);
+                if total_fit <= avail_for_normal || avail_for_normal <= 0.0 {
+                    fit_w
+                } else {
+                    let per_tab = (avail_for_normal / normal_count as f32)
+                        .max(self.min_shrink_tab_width.clamp(44.0, 160.0));
+                    fit_w.min(per_tab)
+                }
+            }
+        }
     }
 
     fn tab_icon_width(&self) -> f32 {
@@ -1113,11 +1496,92 @@ impl EditorAreaView {
         }
     }
 
-    /// Horizontal scroll of a group's tab strip that keeps the active tab fully visible.
+    fn total_tabs_width_for_group(
+        &self,
+        group: &EditorGroup,
+        available_w: f32,
+        font: &FontMetrics,
+    ) -> f32 {
+        group
+            .tabs
+            .iter()
+            .map(|tab| self.compute_tab_width_for_group(group, tab, available_w, font))
+            .sum()
+    }
+
+    fn title_actions_width_for_group(&self, group: &EditorGroup) -> f32 {
+        if group.is_locked {
+            TITLE_ACTIONS_W + LOCK_BADGE_W
+        } else {
+            TITLE_ACTIONS_W
+        }
+    }
+
+    /// Rect of the locked-group indicator badge in the tab header, if locked and non-empty.
+    pub fn lock_badge_rect_for_group(&self, group_id: usize, group_rect: Rect) -> Option<Rect> {
+        let group = self.model.group_by_id(group_id)?;
+        if !group.is_locked || group.tabs.is_empty() || !group_rect.is_finite_positive() {
+            return None;
+        }
+        let (split, _) = title_action_rects(group_rect);
+        Some(
+            Rect::from_xywh(
+                split.min_x() - LOCK_BADGE_W,
+                split.min_y(),
+                20.0,
+                split.height(),
+            )
+            .clamp_to_bounds(group_rect),
+        )
+    }
+
+    /// Returns `Some((left_btn, right_btn))` when `!wrap_tabs` and tabs overflow horizontally.
+    pub fn tab_scroll_button_rects(
+        &self,
+        group_id: usize,
+        group_rect: Rect,
+        font: &FontMetrics,
+    ) -> Option<(Rect, Rect)> {
+        if self.wrap_tabs || !group_rect.is_finite_positive() {
+            return None;
+        }
+        let group = self.model.group_by_id(group_id)?;
+        let reserved_w = self.title_actions_width_for_group(group);
+        let avail_w = (group_rect.width() - reserved_w).max(0.0);
+        let total_w = self.total_tabs_width_for_group(group, avail_w, font);
+        if total_w <= avail_w + 1.0 || avail_w < Self::TAB_SCROLL_BTN_W * 3.0 {
+            return None;
+        }
+        let right_edge = group_rect.max_x() - reserved_w;
+        let right_btn = Rect::from_xywh(
+            right_edge - Self::TAB_SCROLL_BTN_W,
+            group_rect.min_y(),
+            Self::TAB_SCROLL_BTN_W,
+            Self::TAB_ROW_HEIGHT,
+        );
+        let left_btn = Rect::from_xywh(
+            right_btn.min_x() - Self::TAB_SCROLL_BTN_W,
+            group_rect.min_y(),
+            Self::TAB_SCROLL_BTN_W,
+            Self::TAB_ROW_HEIGHT,
+        );
+        Some((left_btn, right_btn))
+    }
+
+    /// Horizontal scroll of a group's tab strip, honoring manual scroll offset when set
+    /// and otherwise keeping the active tab visible.
     fn tab_scroll_offset(&self, group_id: usize, group_width: f32, font: &FontMetrics) -> f32 {
+        if self.wrap_tabs {
+            return 0.0;
+        }
         let Some(group) = self.model.group_by_id(group_id) else {
             return 0.0;
         };
+        let total_w = self.total_tabs_width_for_group(group, group_width, font);
+        let max_scroll = (total_w - group_width).max(0.0);
+        if let Some(&manual) = self.group_tab_scroll.get(&group_id) {
+            return manual.clamp(0.0, max_scroll);
+        }
         let Some(active) = group.active_tab_index else {
             return 0.0;
         };
@@ -1125,9 +1589,69 @@ impl EditorAreaView {
             .tabs
             .iter()
             .take(active + 1)
-            .map(|tab| self.compute_tab_width(&tab.title, font))
+            .map(|tab| self.compute_tab_width_for_group(group, tab, group_width, font))
             .sum();
-        (active_end - group_width).max(0.0)
+        (active_end - group_width).clamp(0.0, max_scroll)
+    }
+
+    /// Manually scroll a group's tab bar horizontally by `delta_px` (positive scrolls right).
+    pub fn scroll_tab_bar(
+        &mut self,
+        group_id: usize,
+        delta_px: f32,
+        group_width: f32,
+        font: &FontMetrics,
+    ) -> bool {
+        if self.wrap_tabs || !delta_px.is_finite() {
+            return false;
+        }
+        let Some(group) = self.model.group_by_id(group_id) else {
+            return false;
+        };
+        let avail_w = (group_width - self.title_actions_width_for_group(group)).max(0.0);
+        let total_w = self.total_tabs_width_for_group(group, avail_w, font);
+        let max_scroll = (total_w - avail_w).max(0.0);
+        if max_scroll <= 0.0 {
+            self.group_tab_scroll.remove(&group_id);
+            return false;
+        }
+        let current = self.tab_scroll_offset(group_id, avail_w, font);
+        let next = (current + delta_px).clamp(0.0, max_scroll);
+        self.group_tab_scroll.insert(group_id, next);
+        (next - current).abs() > 0.01
+    }
+
+    /// Compute the total tab-bar height for a group (single row = 35px; multi-row when `wrap_tabs`).
+    pub fn tab_bar_height_for_group(
+        &self,
+        group_id: usize,
+        group_width: f32,
+        font: &FontMetrics,
+    ) -> f32 {
+        if !self.wrap_tabs || !group_width.is_finite() || group_width <= 0.0 {
+            return Self::TAB_ROW_HEIGHT;
+        }
+        let Some(group) = self.model.group_by_id(group_id) else {
+            return Self::TAB_ROW_HEIGHT;
+        };
+        if group.tabs.is_empty() {
+            return Self::TAB_ROW_HEIGHT;
+        }
+        let row0_limit = (group_width - self.title_actions_width_for_group(group)).max(60.0);
+        let other_limit = group_width.max(60.0);
+        let mut row = 0usize;
+        let mut row_x = 0.0f32;
+        for tab in &group.tabs {
+            let tab_w = self.compute_tab_width_for_group(group, tab, row0_limit, font);
+            let limit = if row == 0 { row0_limit } else { other_limit };
+            if row_x > 0.0 && row_x + tab_w > limit {
+                row += 1;
+                row_x = tab_w;
+            } else {
+                row_x += tab_w;
+            }
+        }
+        ((row + 1) as f32) * Self::TAB_ROW_HEIGHT
     }
 
     pub fn tab_rects_for_group(
@@ -1136,27 +1660,64 @@ impl EditorAreaView {
         group_rect: Rect,
         font: &FontMetrics,
     ) -> Vec<(usize, Rect, f32)> {
-        let tab_bar_h = 35.0;
+        let row_h = Self::TAB_ROW_HEIGHT;
         let Some(group) = self.model.group_by_id(group_id) else {
             return Vec::new();
         };
-        let mut cur_x = group_rect.min_x()
-            - self.tab_scroll_offset(group_id, group_rect.width() - TITLE_ACTIONS_W, font);
+        let reserved_w = self.title_actions_width_for_group(group);
+        if self.wrap_tabs {
+            let row0_limit = (group_rect.width() - reserved_w).max(60.0);
+            let other_limit = group_rect.width().max(60.0);
+            let mut list = Vec::with_capacity(group.tabs.len());
+            let mut row = 0usize;
+            let mut row_x = 0.0f32;
+            for (idx, tab) in group.tabs.iter().enumerate() {
+                let tab_w = self.compute_tab_width_for_group(group, tab, row0_limit, font);
+                let limit = if row == 0 { row0_limit } else { other_limit };
+                if row_x > 0.0 && row_x + tab_w > limit {
+                    row += 1;
+                    row_x = 0.0;
+                }
+                let x = group_rect.min_x() + row_x;
+                let y = group_rect.min_y() + (row as f32) * row_h;
+                let tab_rect = Rect::from_xywh(x, y, tab_w, row_h);
+                let close_x = if tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact {
+                    x + tab_w - 16.0
+                } else {
+                    x + tab_w - 22.0
+                };
+                list.push((idx, tab_rect, close_x));
+                row_x += tab_w;
+            }
+            return list;
+        }
+
+        let avail_w = (group_rect.width() - reserved_w).max(0.0);
+        let mut cur_x = group_rect.min_x() - self.tab_scroll_offset(group_id, avail_w, font);
         let mut list = Vec::with_capacity(group.tabs.len());
         for (idx, tab) in group.tabs.iter().enumerate() {
-            let tab_w = self.compute_tab_width(&tab.title, font);
-            let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, tab_bar_h);
-            list.push((idx, tab_rect, cur_x + tab_w - 22.0));
+            let tab_w = self.compute_tab_width_for_group(group, tab, avail_w, font);
+            let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, row_h);
+            let close_x = if tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact {
+                cur_x + tab_w - 16.0
+            } else {
+                cur_x + tab_w - 22.0
+            };
+            list.push((idx, tab_rect, close_x));
             cur_x += tab_w;
         }
         list
     }
 
     pub fn tab_bar_contains(&self, bounds: Rect, pos: Point) -> bool {
+        let font = self.last_ui_font.read().clone();
         self.model
             .compute_group_rects(bounds)
             .into_iter()
-            .any(|(_, rect)| rect.contains(pos) && pos.y < rect.min_y() + 35.0)
+            .any(|(gid, rect)| {
+                let h = self.tab_bar_height_for_group(gid, rect.width(), &font);
+                rect.contains(pos) && pos.y < rect.min_y() + h
+            })
     }
 
     pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
@@ -1187,11 +1748,28 @@ impl EditorAreaView {
             return CursorShape::Default;
         }
         let font = self.last_ui_font.read().clone();
+        if let Some((gid, _, bc_rect)) = self.active_breadcrumb_picker_group(bounds) {
+            let bc_bar = self
+                .group_breadcrumbs
+                .get(&gid)
+                .unwrap_or(&self.breadcrumbs);
+            if bc_bar.cursor_shape_at_with_overlay(pos, bc_rect, bounds) == CursorShape::Pointer {
+                return CursorShape::Pointer;
+            }
+        }
         for (group_id, group_rect) in self.model.compute_group_rects(bounds) {
             if !group_rect.contains(pos) {
                 continue;
             }
-            if pos.y < group_rect.min_y() + 35.0 {
+            let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
+            if pos.y < group_rect.min_y() + tab_bar_h {
+                if let Some((left_btn, right_btn)) =
+                    self.tab_scroll_button_rects(group_id, group_rect, &font)
+                {
+                    if left_btn.contains(pos) || right_btn.contains(pos) {
+                        return CursorShape::Pointer;
+                    }
+                }
                 let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
                 if tab_rects.iter().any(|(_, r, _)| r.contains(pos)) {
                     return CursorShape::Pointer;
@@ -1211,6 +1789,25 @@ impl EditorAreaView {
                     .group_by_id(group_id)
                     .and_then(|g| g.active_tab())
                 {
+                    if let Some(split) = self
+                        .split_in_group
+                        .get(&group_id)
+                        .filter(|s| s.uri == tab.uri)
+                    {
+                        let (left_r, div_r, right_r) =
+                            SplitInGroupPane::pane_rects(content_rect, split.ratio);
+                        if div_r.contains(pos) {
+                            return CursorShape::ColResize;
+                        }
+                        if right_r.contains(pos) {
+                            return split.secondary_editor.cursor_shape_at_point(pos, right_r);
+                        }
+                        if left_r.contains(pos) {
+                            if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
+                                return editor.cursor_shape_at_point(pos, left_r);
+                            }
+                        }
+                    }
                     if self.diff_editors.contains_key(&tab.uri)
                         || self.merge_editors.contains_key(&tab.uri)
                     {
@@ -1455,7 +2052,8 @@ impl EditorAreaView {
     }
 
     pub fn breadcrumbs_rect_for_group(&self, group_id: usize, bounds: Rect) -> Option<Rect> {
-        let tab_bar_h = 35.0;
+        let font = self.last_ui_font.read().clone();
+        let tab_bar_h = self.tab_bar_height_for_group(group_id, bounds.width(), &font);
         let has_active_tab = self
             .model
             .group_by_id(group_id)
@@ -1490,7 +2088,8 @@ impl EditorAreaView {
         if !bounds.is_finite() {
             return Rect::zero();
         }
-        let tab_bar_h = 35.0;
+        let font = self.last_ui_font.read().clone();
+        let tab_bar_h = self.tab_bar_height_for_group(group_id, bounds.width(), &font);
         let bc_h = self
             .breadcrumbs_rect_for_group(group_id, bounds)
             .map_or(0.0, |r| r.height());
@@ -1752,7 +2351,7 @@ impl EditorAreaView {
         self.sync_breadcrumbs(None);
     }
 
-    /// Close the tabs of the active group that have no unsaved changes.
+    /// Close the unpinned tabs of the active group that have no unsaved changes.
     pub fn close_saved_editors(&mut self) {
         let group_id = self.model.active_group_id();
         let saved: Vec<usize> = self
@@ -1764,7 +2363,8 @@ impl EditorAreaView {
                     .iter()
                     .enumerate()
                     .filter(|(_, tab)| {
-                        !tab.is_dirty
+                        !tab.is_pinned
+                            && !tab.is_dirty
                             && !self
                                 .any_editor_for_uri(&tab.uri)
                                 .is_some_and(|e| e.is_dirty())
@@ -1780,6 +2380,486 @@ impl EditorAreaView {
         for index in saved.into_iter().rev() {
             self.close_tab_in_group(group_id, index);
         }
+    }
+
+    /// Pin a tab in `group_id` (moves to pinned left zone and promotes out of preview).
+    pub fn pin_tab_in_group(&mut self, group_id: usize, index: usize) -> Option<usize> {
+        let new_idx = self.model.group_by_id_mut(group_id)?.pin_tab(index)?;
+        self.last_action = Some(EditorAreaAction::TabPinChanged {
+            group_id,
+            index: new_idx,
+            pinned: true,
+        });
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+        Some(new_idx)
+    }
+
+    /// Unpin a tab in `group_id` (moves to start of unpinned zone).
+    pub fn unpin_tab_in_group(&mut self, group_id: usize, index: usize) -> Option<usize> {
+        let new_idx = self.model.group_by_id_mut(group_id)?.unpin_tab(index)?;
+        self.last_action = Some(EditorAreaAction::TabPinChanged {
+            group_id,
+            index: new_idx,
+            pinned: false,
+        });
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+        Some(new_idx)
+    }
+
+    pub fn toggle_pin_tab_in_group(&mut self, group_id: usize, index: usize) -> Option<usize> {
+        let pinned = self
+            .model
+            .group_by_id(group_id)?
+            .tabs
+            .get(index)?
+            .is_pinned;
+        if pinned {
+            self.unpin_tab_in_group(group_id, index)
+        } else {
+            self.pin_tab_in_group(group_id, index)
+        }
+    }
+
+    pub fn toggle_pin_active_tab(&mut self) -> Option<usize> {
+        let gid = self.model.active_group_id();
+        let idx = self.model.group_by_id(gid)?.active_tab_index?;
+        self.toggle_pin_tab_in_group(gid, idx)
+    }
+
+    /// Close all unpinned tabs in `group_id` except `keep_index` (skips pinned tabs!).
+    pub fn close_other_tabs(&mut self, group_id: usize, keep_index: usize) -> usize {
+        let indices: Vec<usize> = self
+            .model
+            .group_by_id(group_id)
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i != keep_index && !t.is_pinned)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut closed = 0;
+        for idx in indices.into_iter().rev() {
+            if self.close_tab_in_group(group_id, idx) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Close all unpinned tabs to the right of `index` in `group_id`.
+    pub fn close_tabs_to_right(&mut self, group_id: usize, index: usize) -> usize {
+        let indices: Vec<usize> = self
+            .model
+            .group_by_id(group_id)
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, t)| *i > index && !t.is_pinned)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut closed = 0;
+        for idx in indices.into_iter().rev() {
+            if self.close_tab_in_group(group_id, idx) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Bulk close all currently multi-selected tabs in `group_id`.
+    pub fn close_selected_tabs(&mut self, group_id: usize) -> usize {
+        let indices = self
+            .model
+            .group_by_id(group_id)
+            .map(|g| g.selected_tab_indices())
+            .unwrap_or_default();
+        let mut closed = 0;
+        for idx in indices.into_iter().rev() {
+            if self.close_tab_in_group(group_id, idx) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Bulk pin all currently multi-selected tabs in `group_id`.
+    pub fn pin_selected_tabs(&mut self, group_id: usize) -> usize {
+        let uris: Vec<String> = self
+            .model
+            .group_by_id(group_id)
+            .map(|g| {
+                g.selected_tab_indices()
+                    .into_iter()
+                    .filter_map(|i| g.tabs.get(i).map(|t| t.uri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut pinned = 0;
+        for uri in uris {
+            let idx = self
+                .model
+                .group_by_id(group_id)
+                .and_then(|g| g.tabs.iter().position(|t| t.uri == uri));
+            if let Some(i) = idx {
+                if self.pin_tab_in_group(group_id, i).is_some() {
+                    pinned += 1;
+                }
+            }
+        }
+        pinned
+    }
+
+    /// Bulk unpin all currently multi-selected tabs in `group_id`.
+    pub fn unpin_selected_tabs(&mut self, group_id: usize) -> usize {
+        let uris: Vec<String> = self
+            .model
+            .group_by_id(group_id)
+            .map(|g| {
+                g.selected_tab_indices()
+                    .into_iter()
+                    .filter_map(|i| g.tabs.get(i).map(|t| t.uri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut unpinned = 0;
+        for uri in uris {
+            let idx = self
+                .model
+                .group_by_id(group_id)
+                .and_then(|g| g.tabs.iter().position(|t| t.uri == uri));
+            if let Some(i) = idx {
+                if self.unpin_tab_in_group(group_id, i).is_some() {
+                    unpinned += 1;
+                }
+            }
+        }
+        unpinned
+    }
+
+    /// Bulk move all multi-selected tabs from `from_group` to `to_group`.
+    pub fn move_selected_tabs_to_group(&mut self, from_group: usize, to_group: usize) -> usize {
+        if from_group == to_group {
+            return 0;
+        }
+        let uris: Vec<String> = self
+            .model
+            .group_by_id(from_group)
+            .map(|g| {
+                g.selected_tab_indices()
+                    .into_iter()
+                    .filter_map(|i| g.tabs.get(i).map(|t| t.uri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut moved = 0;
+        for uri in uris {
+            let idx = self
+                .model
+                .group_by_id(from_group)
+                .and_then(|g| g.tabs.iter().position(|t| t.uri == uri));
+            if let Some(i) = idx {
+                if self.move_tab_to_group(from_group, i, to_group) {
+                    moved += 1;
+                }
+            }
+        }
+        moved
+    }
+
+    pub fn lock_group(&mut self, group_id: usize) -> bool {
+        if self.model.lock_group(group_id) {
+            self.last_action = Some(EditorAreaAction::GroupLockChanged {
+                group_id,
+                locked: true,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn unlock_group(&mut self, group_id: usize) -> bool {
+        if self.model.unlock_group(group_id) {
+            self.last_action = Some(EditorAreaAction::GroupLockChanged {
+                group_id,
+                locked: false,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn toggle_group_lock(&mut self, group_id: usize) -> Option<bool> {
+        let locked = self.model.toggle_group_lock(group_id)?;
+        self.last_action = Some(EditorAreaAction::GroupLockChanged { group_id, locked });
+        Some(locked)
+    }
+
+    pub fn is_group_locked(&self, group_id: usize) -> bool {
+        self.model.is_group_locked(group_id)
+    }
+
+    /// Toggle Split-in-Group (`workbench.action.splitEditorInGroup`) for `group_id`.
+    /// When enabled, shows two independent side-by-side editor panes sharing the same
+    /// underlying `TextDocument` inside the single group.
+    pub fn toggle_split_in_group(&mut self, group_id: usize) -> bool {
+        let Some(uri) = self
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .map(|t| t.uri.clone())
+        else {
+            self.split_in_group.remove(&group_id);
+            return false;
+        };
+
+        if self
+            .split_in_group
+            .get(&group_id)
+            .is_some_and(|s| s.uri == uri)
+        {
+            self.split_in_group.remove(&group_id);
+            self.last_action = Some(EditorAreaAction::SplitInGroupToggled {
+                group_id,
+                active: false,
+            });
+            return false;
+        }
+
+        let Some(primary) = self.editor_for_group(group_id, &uri) else {
+            return false;
+        };
+        let mut secondary = if let Some(doc) = primary.document.clone() {
+            let (buf, lang_id) = {
+                let d = doc.read();
+                (d.buffer.clone(), d.language_id.clone())
+            };
+            let mut v = EditorView::new(buf)
+                .with_document(doc)
+                .with_minimap(self.minimap_enabled)
+                .with_word_wrap(self.word_wrap_mode)
+                .with_word_wrap_column(self.word_wrap_column);
+            let theme = ThemeService::default_dark_theme();
+            v.set_language(&lang_id, theme, &self.grammar_registry);
+            if let Some(cfg) = self.language_configs.get(&lang_id).cloned() {
+                v.set_language_config(Some(cfg));
+            }
+            v
+        } else {
+            EditorView::from_str(&primary.text())
+                .with_minimap(self.minimap_enabled)
+                .with_word_wrap(self.word_wrap_mode)
+                .with_word_wrap_column(self.word_wrap_column)
+        };
+        secondary.scroll_top = primary.scroll_top;
+        secondary.scroll_left = primary.scroll_left;
+        secondary.set_primary_position(primary.primary_position());
+        if !primary.diagnostics.is_empty() {
+            secondary.set_diagnostics(primary.diagnostics.clone());
+        }
+
+        self.split_in_group.insert(
+            group_id,
+            SplitInGroupPane {
+                uri,
+                ratio: 0.5,
+                focused_pane: 0,
+                secondary_editor: secondary,
+            },
+        );
+        self.last_action = Some(EditorAreaAction::SplitInGroupToggled {
+            group_id,
+            active: true,
+        });
+        true
+    }
+
+    pub fn is_split_in_group(&self, group_id: usize) -> bool {
+        let active_uri = self
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .map(|t| t.uri.as_str());
+        matches!(
+            (self.split_in_group.get(&group_id), active_uri),
+            (Some(split), Some(uri)) if split.uri == uri
+        )
+    }
+
+    /// Build a `Compare Active File with Saved` diff spec from disk vs current live editor buffer.
+    pub fn build_compare_with_saved(&self, group_id: usize) -> Result<CompareDiffSpec, String> {
+        let tab = self
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .ok_or_else(|| "No active editor tab".to_string())?;
+        if tab.uri.starts_with("untitled:") || !rustcode_platform::is_file_uri(&tab.uri) {
+            return Err("Active editor is not backed by a saved file on disk".to_string());
+        }
+        let editor = self
+            .editor_for_group(group_id, &tab.uri)
+            .ok_or_else(|| "Active tab is not a text editor".to_string())?;
+        let path = rustcode_platform::file_uri_to_path(&tab.uri);
+        let saved = std::fs::read_to_string(&path)
+            .map_err(|e| format!("Failed to read saved file '{}': {e}", path.display()))?;
+        Ok(build_compare_with_saved_spec(
+            &tab.uri,
+            &tab.title,
+            saved,
+            editor.text(),
+        ))
+    }
+
+    /// Open a diff editor comparing the active file on disk (Saved) against its live buffer.
+    pub fn compare_active_with_saved(&mut self) -> Result<String, String> {
+        let gid = self.model.active_group_id();
+        let spec = self.build_compare_with_saved(gid)?;
+        let uri = spec.uri.clone();
+        self.open_diff(&spec.uri, &spec.title, &spec.original, &spec.modified);
+        Ok(uri)
+    }
+
+    /// Build a `Compare Active File with Clipboard` diff spec from `clipboard_text` vs live buffer.
+    pub fn build_compare_with_clipboard(
+        &self,
+        group_id: usize,
+        clipboard_text: &str,
+    ) -> Result<CompareDiffSpec, String> {
+        let tab = self
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .ok_or_else(|| "No active editor tab".to_string())?;
+        let editor = self
+            .editor_for_group(group_id, &tab.uri)
+            .ok_or_else(|| "Active tab is not a text editor".to_string())?;
+        Ok(build_compare_with_clipboard_spec(
+            &tab.uri,
+            &tab.title,
+            clipboard_text,
+            editor.text(),
+        ))
+    }
+
+    /// Open a diff editor comparing `clipboard_text` against the active editor buffer.
+    pub fn compare_active_with_clipboard(&mut self, clipboard_text: &str) -> Result<String, String> {
+        let gid = self.model.active_group_id();
+        let spec = self.build_compare_with_clipboard(gid, clipboard_text)?;
+        let uri = spec.uri.clone();
+        self.open_diff(&spec.uri, &spec.title, &spec.original, &spec.modified);
+        Ok(uri)
+    }
+
+    fn capture_closed_editor_state(&self, group_id: usize, index: usize) -> Option<ClosedEditorState> {
+        let tab = self.model.group_by_id(group_id)?.tabs.get(index)?;
+        let editor = self.editor_for_group(group_id, &tab.uri);
+        let (cursor_position, selections, scroll_top, scroll_left, untitled_content, language_id) =
+            if let Some(ed) = editor {
+                let pos = ed.primary_position();
+                let sels: Vec<Selection> = ed.cursor_state.selections.clone();
+                let is_untitled = tab.uri.starts_with("untitled:");
+                let untitled = is_untitled.then(|| ed.text());
+                let lang = ed.document.as_ref().map(|d| d.read().language_id.clone());
+                (pos, sels, ed.scroll_top, ed.scroll_left, untitled, lang)
+            } else {
+                (Position::new(0, 0), Vec::new(), 0.0, 0.0, None, None)
+            };
+
+        Some(ClosedEditorState {
+            uri: tab.uri.clone(),
+            title: tab.title.clone(),
+            group_id,
+            cursor_position,
+            selections,
+            scroll_top,
+            scroll_left,
+            is_pinned: tab.is_pinned,
+            is_preview: tab.is_preview,
+            untitled_content,
+            language_id,
+        })
+    }
+
+    /// Reopen the most recently closed editor (`Ctrl+Shift+T`), restoring its original group
+    /// (when still open), cursor position & multi-cursor selections, scroll offsets, pin state,
+    /// and untitled buffer text + language mode.
+    pub fn reopen_closed_editor(&mut self) -> Option<ClosedEditorState> {
+        let closed = self.closed_editors_stack.pop()?;
+        if self.model.group_by_id(closed.group_id).is_some() {
+            self.model.focus_group(closed.group_id);
+        }
+        let target_gid = self.model.active_group_id();
+        let content = if let Some(ref untitled) = closed.untitled_content {
+            untitled.clone()
+        } else if rustcode_platform::is_file_uri(&closed.uri) {
+            let path = rustcode_platform::file_uri_to_path(&closed.uri);
+            std::fs::read_to_string(&path).unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        self.open_file(&closed.uri, &closed.title, &content, closed.is_preview);
+
+        // Apply pin state, language mode, cursor/selections, and scroll offsets.
+        let actual_gid = self
+            .model
+            .group_by_id(target_gid)
+            .and_then(|g| g.tabs.iter().position(|t| t.uri == closed.uri))
+            .map(|_| target_gid)
+            .unwrap_or_else(|| self.model.active_group_id());
+
+        if closed.is_pinned {
+            if let Some(idx) = self
+                .model
+                .group_by_id(actual_gid)
+                .and_then(|g| g.tabs.iter().position(|t| t.uri == closed.uri))
+            {
+                self.pin_tab_in_group(actual_gid, idx);
+            }
+        }
+
+        let lang_opt = closed.language_id.clone();
+        let selections = closed.selections.clone();
+        let cursor_pos = closed.cursor_position;
+        let scroll_top = closed.scroll_top;
+        let scroll_left = closed.scroll_left;
+        let grammar_registry = Arc::clone(&self.grammar_registry);
+        let lang_cfg = lang_opt
+            .as_deref()
+            .and_then(|id| self.language_configs.get(id).cloned());
+
+        if let Some(editor) = self.editor_for_group_mut(actual_gid, &closed.uri) {
+            if let Some(ref lang_id) = lang_opt {
+                let theme = ThemeService::default_dark_theme();
+                editor.set_language(lang_id, theme, &grammar_registry);
+                if let Some(doc) = &editor.document {
+                    doc.write().language_id = lang_id.clone();
+                }
+                if let Some(cfg) = lang_cfg {
+                    editor.set_language_config(Some(cfg));
+                }
+            }
+            if !selections.is_empty() {
+                let ranges: Vec<(Position, Position)> =
+                    selections.iter().map(|s| (s.anchor, s.active)).collect();
+                editor.set_selections_ranges(ranges);
+            } else {
+                editor.set_primary_position(cursor_pos);
+            }
+            editor.scroll_top = scroll_top;
+            editor.scroll_left = scroll_left;
+        }
+        self.sync_breadcrumbs(None);
+        Some(closed)
     }
 
     /// Tabs of every group, for the explorer's Open Editors section.
@@ -2025,6 +3105,9 @@ impl EditorAreaView {
 
         self.split_editors.retain(|k, _| open_pairs.contains(k));
         self.group_breadcrumbs.retain(|gid, _| open_gids.contains(gid));
+        self.group_tab_scroll.retain(|gid, _| open_gids.contains(gid));
+        self.split_in_group
+            .retain(|gid, split| open_pairs.contains(&(*gid, split.uri.clone())));
 
         // If a primary group dropped its URI while a split group still has it open, promote one.
         let uris_to_check: Vec<String> = self.editors.keys().cloned().collect();
@@ -2130,11 +3213,18 @@ impl EditorAreaView {
     }
 
     pub fn close_tab_in_group(&mut self, group_id: usize, index: usize) -> bool {
+        let closed_snapshot = self.capture_closed_editor_state(group_id, index);
         let Some(group) = self.model.group_by_id_mut(group_id) else {
             return false;
         };
         let closed = group.close_tab(index);
         if closed {
+            if let Some(snap) = closed_snapshot {
+                self.closed_editors_stack.push(snap);
+                if self.closed_editors_stack.len() > Self::MAX_CLOSED_EDITORS_STACK {
+                    self.closed_editors_stack.remove(0);
+                }
+            }
             let group_empty = self
                 .model
                 .group_by_id(group_id)
@@ -2185,6 +3275,8 @@ impl EditorAreaView {
     }
 
     pub fn open_diff(&mut self, uri: &str, title: &str, original: &str, modified: &str) {
+        let target_gid = self.model.resolve_open_target_group(uri);
+        self.group_breadcrumbs.entry(target_gid).or_default();
         let group = self.model.current_group();
         group.open_tab(uri, title, false);
         self.diff_editors
@@ -2195,6 +3287,8 @@ impl EditorAreaView {
     }
 
     pub fn open_merge_editor(&mut self, uri: &str, title: &str, view: MergeEditorView) {
+        let target_gid = self.model.resolve_open_target_group(uri);
+        self.group_breadcrumbs.entry(target_gid).or_default();
         let group = self.model.current_group();
         group.open_tab(uri, title, false);
         self.merge_editors.insert(uri.to_string(), view);
@@ -2343,7 +3437,8 @@ impl EditorAreaView {
             return;
         }
 
-        let gid = self.model.active_group_id();
+        let gid = self.model.resolve_open_target_group(uri);
+        self.group_breadcrumbs.entry(gid).or_default();
         self.model.current_group().open_tab(uri, title, is_preview);
 
         if !self.editors.contains_key(uri) {
@@ -2776,6 +3871,54 @@ impl EditorAreaView {
             let res = notebook.handle_event(event, content_rect);
             self.sync_dirty_states();
             res
+        } else if self
+            .split_in_group
+            .get(&group_id)
+            .is_some_and(|s| s.uri == uri)
+        {
+            let ratio = self
+                .split_in_group
+                .get(&group_id)
+                .map_or(0.5, |s| s.ratio);
+            let (left_r, _div_r, right_r) = SplitInGroupPane::pane_rects(content_rect, ratio);
+            let pointer_pos = match event {
+                InputEvent::MouseDown(m) | InputEvent::MouseUp(m) => Some(m.position),
+                InputEvent::MouseMove(m) => Some(m.position),
+                InputEvent::ScrollWheel(s) => Some(s.position),
+                _ => None,
+            };
+            let target_pane = if let Some(pos) = pointer_pos {
+                let pane = if right_r.contains(pos) { 1u8 } else { 0u8 };
+                if matches!(event, InputEvent::MouseDown(_)) {
+                    if let Some(split) = self.split_in_group.get_mut(&group_id) {
+                        split.focused_pane = pane;
+                    }
+                }
+                pane
+            } else {
+                self.split_in_group
+                    .get(&group_id)
+                    .map_or(0, |s| s.focused_pane)
+            };
+
+            let res = if target_pane == 1 {
+                if let Some(split) = self.split_in_group.get_mut(&group_id) {
+                    split.secondary_editor.handle_event(event, right_r)
+                } else {
+                    EventResult::Ignored
+                }
+            } else if let Some(editor) = self.editor_for_group_mut(group_id, &uri) {
+                editor.handle_event(event, left_r)
+            } else {
+                EventResult::Ignored
+            };
+            if matches!(event, InputEvent::KeyDown(_) | InputEvent::MouseDown(_))
+                && res == EventResult::Consumed
+            {
+                self.sync_dirty_states();
+                self.sync_breadcrumbs(None);
+            }
+            res
         } else if let Some(editor) = self.editor_for_group_mut(group_id, &uri) {
             let track_edit = matches!(event, InputEvent::KeyDown(_) | InputEvent::MouseDown(_));
             let before_state = if track_edit {
@@ -2851,13 +3994,13 @@ impl EditorAreaView {
         *self.last_ui_font.write() = ui_font.clone();
 
         let font = ui_font;
-        let tab_bar_h = 35.0;
         let group_rects = self.model.compute_group_rects(bounds);
         let sashes = self.model.compute_sashes(bounds);
         let active_gid = self.model.active_group_id();
         let multi_group = self.model.groups.len() > 1;
 
         for (group_id, group_rect) in group_rects {
+            let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), font);
             if !group_rect.is_finite_positive()
                 || !(group_rect.min_y() + tab_bar_h).is_finite()
             {
@@ -2881,18 +4024,22 @@ impl EditorAreaView {
                     ),
             );
 
-            let mut cur_x = group_rect.min_x()
-                - self.tab_scroll_offset(group_id, group_rect.width() - TITLE_ACTIONS_W, font);
-            for (idx, tab) in group.tabs.iter().enumerate() {
+            let multi_selected = group.selected_tabs.len() > 1;
+            let tab_rects = self.tab_rects_for_group(group_id, group_rect, font);
+            for (idx, tab_rect, _close_x) in tab_rects {
+                let Some(tab) = group.tabs.get(idx) else {
+                    continue;
+                };
                 let is_active = group.active_tab_index == Some(idx);
-                let tab_w = self.compute_tab_width(&tab.title, font);
-                let tab_rect = Rect::from_xywh(cur_x, group_rect.min_y(), tab_w, tab_bar_h);
+                let is_multi_sel = multi_selected && group.selected_tabs.contains(&idx);
                 if !tab_rect.is_finite() {
                     break;
                 }
 
                 let bg_color = if is_active {
                     theme.tab_active_bg
+                } else if is_multi_sel {
+                    theme.list_active_selection_bg
                 } else {
                     theme.tab_inactive_bg
                 };
@@ -2905,22 +4052,29 @@ impl EditorAreaView {
                         theme.chrome.tab_unfocused_border_top
                     };
                     tab_quad = tab_quad.with_border_edges(top, Edges::new(2.0, 0.0, 0.0, 0.0));
+                } else if is_multi_sel {
+                    tab_quad = tab_quad.with_border_edges(
+                        theme.activity_bar_active_border,
+                        Edges::new(1.0, 1.0, 1.0, 1.0),
+                    );
                 } else {
                     tab_quad = tab_quad.with_border_edges(
                         theme.tab_border,
-                        Edges::new(0.0, 1.0, 0.0, 0.0),
+                        Edges::new(0.0, 1.0, 1.0, 0.0),
                     );
                 }
                 scene.push_quad(tab_quad);
 
-                let fg_color = if is_active {
+                let fg_color = if is_active || is_multi_sel {
                     theme.tab_active_fg
                 } else {
                     theme.tab_inactive_fg
                 };
 
-                let title_y = group_rect.min_y() + (tab_bar_h - font.line_height) / 2.0;
-                let icon_x = cur_x + 10.0;
+                let title_y = tab_rect.min_y() + (tab_rect.height() - font.line_height) / 2.0;
+                let compact_pinned =
+                    tab.is_pinned && self.pinned_tab_sizing == PinnedTabSizing::Compact;
+                let icon_x = tab_rect.min_x() + if compact_pinned { 6.0 } else { 10.0 };
                 let icon_w = self.file_icons.push(
                     scene,
                     &tab.title,
@@ -2929,32 +4083,37 @@ impl EditorAreaView {
                     font.font_size,
                     fg_color,
                 );
-                let title_x = icon_x + icon_w;
-                let title_max_w = (tab_w - 30.0 - icon_w).max(16.0);
-                let display_title =
-                    truncate_label_to_width(&tab.title, title_max_w, font, font.font_size);
-                let _ = push_label_glyph_runs(
-                    scene,
-                    &display_title,
-                    Point::new(title_x, title_y),
-                    Rect::from_xywh(title_x, title_y, title_max_w + 6.0, font.line_height),
-                    font,
-                    font.font_size,
-                    fg_color,
-                    false,
-                    tab.is_preview,
-                    false,
-                );
+                if !compact_pinned {
+                    let title_x = icon_x + icon_w;
+                    let title_max_w = (tab_rect.width() - 30.0 - icon_w).max(16.0);
+                    let display_title =
+                        truncate_label_to_width(&tab.title, title_max_w, font, font.font_size);
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        &display_title,
+                        Point::new(title_x, title_y),
+                        Rect::from_xywh(title_x, title_y, title_max_w + 6.0, font.line_height),
+                        font,
+                        font.font_size,
+                        fg_color,
+                        false,
+                        tab.is_preview,
+                        false,
+                    );
+                }
 
-                // As in VS Code, unsaved changes show as a dot in place of the close button.
-                let close_x = cur_x + tab_w - 20.0;
+                // Pinned tabs show a pin indicator; dirty tabs show a dot; others show close.
+                let close_x = tab_rect.max_x() - if compact_pinned { 16.0 } else { 20.0 };
+                let trailing_icon = if tab.is_pinned {
+                    "$(pinned)"
+                } else if self.is_tab_dirty(tab) {
+                    "$(circle-filled)"
+                } else {
+                    "$(close)"
+                };
                 let _ = push_label_glyph_runs(
                     scene,
-                    if self.is_tab_dirty(tab) {
-                        "$(circle-filled)"
-                    } else {
-                        "$(close)"
-                    },
+                    trailing_icon,
                     Point::new(close_x, title_y),
                     Rect::from_xywh(close_x, title_y, 16.0, font.line_height),
                     font,
@@ -2964,8 +4123,6 @@ impl EditorAreaView {
                     false,
                     false,
                 );
-
-                cur_x += tab_w;
             }
 
             if let Some(bc_rect) = self.breadcrumbs_rect_for_group(group_id, group_rect) {
@@ -2998,6 +4155,20 @@ impl EditorAreaView {
                     preview.render(content_rect, theme, font, scene);
                 } else if let Some(notebook) = self.notebooks.get(&tab.uri) {
                     notebook.render(content_rect, theme, font, scene);
+                } else if let Some(split) = self
+                    .split_in_group
+                    .get(&group_id)
+                    .filter(|s| s.uri == tab.uri)
+                {
+                    let (left_r, div_r, right_r) =
+                        SplitInGroupPane::pane_rects(content_rect, split.ratio);
+                    if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
+                        editor.render(left_r, theme, editor_font, scene);
+                    }
+                    scene.push_finite_quad(Quad::new(div_r).with_background(theme.panel_border));
+                    split
+                        .secondary_editor
+                        .render(right_r, theme, editor_font, scene);
                 } else if let Some(editor) = self.editor_for_group(group_id, &tab.uri) {
                     editor.render(content_rect, theme, editor_font, scene);
                 } else {
@@ -3022,17 +4193,58 @@ impl EditorAreaView {
                 );
             }
 
+            if let Some((left_btn, right_btn)) =
+                self.tab_scroll_button_rects(group_id, group_rect, font)
+            {
+                for (btn, icon) in [(left_btn, "chevron-left"), (right_btn, "chevron-right")] {
+                    scene.push_finite_quad(
+                        Quad::new(btn).with_background(theme.chrome.tabs_header_bg),
+                    );
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        &format!("$({icon})"),
+                        Point::new(btn.min_x() + 2.0, btn.min_y() + 8.0),
+                        btn,
+                        font,
+                        font.font_size,
+                        theme.tab_active_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+
             if !group.tabs.is_empty() {
                 let (split, more) = title_action_rects(group_rect);
+                let action_bg_x = if group.is_locked {
+                    split.min_x() - 24.0
+                } else {
+                    split.min_x() - 2.0
+                };
                 scene.push_finite_quad(
                     Quad::new(Rect::from_xywh(
-                        split.min_x() - 2.0,
+                        action_bg_x,
                         group_rect.min_y(),
-                        (group_rect.max_x() - split.min_x() + 2.0).max(0.0),
-                        tab_bar_h - 1.0,
+                        (group_rect.max_x() - action_bg_x).max(0.0),
+                        Self::TAB_ROW_HEIGHT - 1.0,
                     ))
                     .with_background(theme.chrome.tabs_header_bg),
                 );
+                if let Some(lock_rect) = self.lock_badge_rect_for_group(group_id, group_rect) {
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        "$(lock)",
+                        Point::new(lock_rect.min_x() + 2.0, lock_rect.min_y() + 3.0),
+                        lock_rect,
+                        font,
+                        font.font_size,
+                        theme.activity_bar_active_border,
+                        false,
+                        false,
+                        false,
+                    );
+                }
                 for (rect, name) in [(split, "split-horizontal"), (more, "ellipsis")] {
                     let size = font.font_size * 1.1;
                     let _ = push_label_glyph_runs(
@@ -3064,6 +4276,19 @@ impl EditorAreaView {
                 theme.panel_border
             };
             scene.push_finite_quad(Quad::new(sash.rect).with_background(color));
+        }
+
+        // Render any open Breadcrumbs sibling picker dropdown above editor panes.
+        for (group_id, group_rect) in self.model.compute_group_rects(bounds) {
+            if let Some(bc_rect) = self.breadcrumbs_rect_for_group(group_id, group_rect) {
+                let bc_bar = self
+                    .group_breadcrumbs
+                    .get(&group_id)
+                    .unwrap_or(&self.breadcrumbs);
+                if bc_bar.is_picker_open() {
+                    bc_bar.render_picker(bc_rect, bounds, theme, font, scene);
+                }
+            }
         }
 
         if let Some(drag) = &self.active_tab_drag {
@@ -3137,7 +4362,81 @@ impl View for EditorAreaView {
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
-        let tab_bar_h = 35.0;
+        // 0. If any group's Breadcrumbs sibling picker overlay is open, route overlay
+        //    interactions (mouse clicks, hover, wheel, keyboard navigation/filter, IME)
+        //    to it first so clicks/typing never fall through to the editor underneath.
+        if let Some((bc_gid, bc_grect, bc_rect)) = self.active_breadcrumb_picker_group(bounds) {
+            match event {
+                InputEvent::MouseDown(mouse) => {
+                    if !bounds.contains(mouse.position) {
+                        if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                            bar.close_picker();
+                        }
+                        self.mirror_active_breadcrumbs(bc_gid);
+                        return EventResult::Ignored;
+                    }
+                    if mouse.button == MouseButton::Left {
+                        return self.dispatch_breadcrumbs_overlay_event(
+                            bc_gid, bc_grect, bc_rect, event, bounds,
+                        );
+                    }
+                    if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                        bar.close_picker();
+                    }
+                    self.mirror_active_breadcrumbs(bc_gid);
+                }
+                InputEvent::MouseMove(_) => {
+                    if self.dispatch_breadcrumbs_overlay_event(
+                        bc_gid, bc_grect, bc_rect, event, bounds,
+                    ) == EventResult::Consumed
+                    {
+                        return EventResult::Consumed;
+                    }
+                }
+                InputEvent::ScrollWheel(scroll) => {
+                    let font = self.last_ui_font.read().clone();
+                    let over_picker = self
+                        .group_breadcrumbs
+                        .get(&bc_gid)
+                        .and_then(|b| b.picker_rect(bc_rect, bounds, &font))
+                        .is_some_and(|pr| pr.contains(scroll.position));
+                    if over_picker {
+                        if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                            let step = if scroll.delta_y > 0.0 {
+                                1
+                            } else if scroll.delta_y < 0.0 {
+                                -1
+                            } else {
+                                0
+                            };
+                            if step != 0 {
+                                bar.picker.move_selection(step);
+                            }
+                        }
+                        self.mirror_active_breadcrumbs(bc_gid);
+                        return EventResult::Consumed;
+                    }
+                }
+                InputEvent::KeyDown(_) => {
+                    return self.dispatch_breadcrumbs_overlay_event(
+                        bc_gid, bc_grect, bc_rect, event, bounds,
+                    );
+                }
+                InputEvent::KeyUp(_) => {
+                    return EventResult::Consumed;
+                }
+                InputEvent::ImeCommit(text) => {
+                    if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                        for ch in text.chars() {
+                            bar.picker.push_filter_char(ch);
+                        }
+                    }
+                    self.mirror_active_breadcrumbs(bc_gid);
+                    return EventResult::Consumed;
+                }
+                _ => {}
+            }
+        }
 
         match event {
             InputEvent::MouseDown(mouse) => {
@@ -3174,6 +4473,8 @@ impl View for EditorAreaView {
                     self.focus_group(group_id);
                 }
 
+                let font = self.last_ui_font.read().clone();
+                let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
                 if mouse.position.y < group_rect.min_y() + tab_bar_h {
                     let has_tabs = self
                         .model
@@ -3192,13 +4493,56 @@ impl View for EditorAreaView {
                             self.last_action = Some(EditorAreaAction::TitleMenu);
                             return EventResult::Consumed;
                         }
+                        if let Some((left_btn, right_btn)) =
+                            self.tab_scroll_button_rects(group_id, group_rect, &font)
+                        {
+                            if left_btn.contains(mouse.position) {
+                                self.scroll_tab_bar(group_id, -120.0, group_rect.width(), &font);
+                                return EventResult::Consumed;
+                            }
+                            if right_btn.contains(mouse.position) {
+                                self.scroll_tab_bar(group_id, 120.0, group_rect.width(), &font);
+                                return EventResult::Consumed;
+                            }
+                        }
                     }
-                    let font = self.last_ui_font.read().clone();
                     let tab_rects = self.tab_rects_for_group(group_id, group_rect, &font);
 
                     for (idx, tab_rect, close_min_x) in tab_rects {
                         if tab_rect.contains(mouse.position) {
+                            // Middle-click closes tab (respecting dirty guard)
+                            if mouse.button == MouseButton::Middle {
+                                let loses_changes = self
+                                    .model
+                                    .group_by_id(group_id)
+                                    .and_then(|g| g.tabs.get(idx))
+                                    .is_some_and(|t| self.close_loses_changes(group_id, &t.uri));
+                                if loses_changes {
+                                    if let Some(group) = self.model.group_by_id_mut(group_id) {
+                                        group.active_tab_index = Some(idx);
+                                    }
+                                    self.sync_editor_focus();
+                                    self.sync_breadcrumbs(None);
+                                    self.last_action = Some(EditorAreaAction::TitleCommand(
+                                        "workbench.action.closeActiveEditor".to_string(),
+                                    ));
+                                } else {
+                                    self.close_tab_in_group(group_id, idx);
+                                }
+                                return EventResult::Consumed;
+                            }
+
+                            let is_pinned = self
+                                .model
+                                .group_by_id(group_id)
+                                .and_then(|g| g.tabs.get(idx))
+                                .is_some_and(|t| t.is_pinned);
+
                             if mouse.position.x >= close_min_x && mouse.button == MouseButton::Left {
+                                if is_pinned {
+                                    self.unpin_tab_in_group(group_id, idx);
+                                    return EventResult::Consumed;
+                                }
                                 let loses_changes = self
                                     .model
                                     .group_by_id(group_id)
@@ -3218,10 +4562,26 @@ impl View for EditorAreaView {
                                     self.close_tab_in_group(group_id, idx);
                                 }
                             } else {
+                                let is_toggle_mod = mouse.modifiers.ctrl || mouse.modifiers.meta;
+                                let mut promoted = false;
                                 if let Some(group) = self.model.group_by_id_mut(group_id) {
-                                    group.active_tab_index = Some(idx);
+                                    if mouse.button == MouseButton::Left && mouse.modifiers.shift {
+                                        group.select_tab_range(idx);
+                                    } else if mouse.button == MouseButton::Left && is_toggle_mod {
+                                        group.toggle_tab_selection(idx);
+                                    } else {
+                                        group.select_single_tab(idx);
+                                        if mouse.button == MouseButton::Left
+                                            && mouse.is_double_click()
+                                        {
+                                            promoted = group.promote_preview_tab(idx);
+                                        }
+                                    }
                                 }
-                                if mouse.button == MouseButton::Left {
+                                if mouse.button == MouseButton::Left
+                                    && !is_toggle_mod
+                                    && !mouse.modifiers.shift
+                                {
                                     if let Some(tab) = self
                                         .model
                                         .group_by_id(group_id)
@@ -3237,7 +4597,11 @@ impl View for EditorAreaView {
                                         });
                                     }
                                 }
-                                self.last_action = Some(EditorAreaAction::TabSelected(idx));
+                                self.last_action = Some(if promoted {
+                                    EditorAreaAction::TabPromoted(idx)
+                                } else {
+                                    EditorAreaAction::TabSelected(idx)
+                                });
                                 self.sync_editor_focus();
                                 self.sync_breadcrumbs(None);
                             }
@@ -3253,50 +4617,9 @@ impl View for EditorAreaView {
                     self.breadcrumbs_rect_for_group(group_id, group_rect)
                 {
                     if bc_rect.contains(mouse.position) {
-                        let active_gid = self.model.active_group_id();
-                        let (res, action) = {
-                            let bc_bar = self.group_breadcrumbs.entry(group_id).or_default();
-                            let r = bc_bar.handle_event(event, bc_rect);
-                            let act = bc_bar.last_action.take();
-                            if group_id == active_gid {
-                                self.breadcrumbs.items = bc_bar.items.clone();
-                                self.breadcrumbs.selected_index = bc_bar.selected_index;
-                            }
-                            (r, act)
-                        };
-                        if let Some(BreadcrumbsAction::SelectItem { item, .. }) = action {
-                            if matches!(item.kind, BreadcrumbKind::Symbol(_)) {
-                                if let Some(line) = item.line {
-                                    let col = item.column.unwrap_or(0);
-                                    let content_rect =
-                                        self.content_rect_for_group(group_id, group_rect);
-                                    let font = FontMetrics::default_monospace();
-                                    let visible_lines =
-                                        (content_rect.height() / font.line_height).floor().max(1.0);
-                                    let uri_opt = self
-                                        .model
-                                        .group_by_id(group_id)
-                                        .and_then(|g| g.active_tab())
-                                        .map(|t| t.uri.clone());
-                                    if let Some(uri) = uri_opt {
-                                        if let Some(editor) =
-                                            self.editor_for_group_mut(group_id, &uri)
-                                        {
-                                            editor.set_primary_position(Position::new(line, col));
-                                            let line_f = line as f32;
-                                            if line_f < editor.scroll_top
-                                                || line_f >= editor.scroll_top + visible_lines
-                                            {
-                                                editor.scroll_top = (line_f - 2.0).max(0.0);
-                                            }
-                                        }
-                                    }
-                                    self.sync_breadcrumbs(None);
-                                }
-                            }
-                            self.last_action = Some(EditorAreaAction::BreadcrumbSelected(item));
-                        }
-                        return res;
+                        return self.dispatch_breadcrumbs_overlay_event(
+                            group_id, group_rect, bc_rect, event, bounds,
+                        );
                     }
                     let content_rect = self.content_rect_for_group(group_id, group_rect);
                     let res = self.route_event_to_group_content(group_id, event, content_rect);
@@ -3449,13 +4772,53 @@ impl View for EditorAreaView {
                     .into_iter()
                     .find(|(_, rect)| rect.contains(scroll.position))
                 {
+                    let font = self.last_ui_font.read().clone();
+                    let tab_bar_h = self.tab_bar_height_for_group(gid, rect.width(), &font);
+                    if !self.wrap_tabs && scroll.position.y < rect.min_y() + tab_bar_h {
+                        let delta = if scroll.delta_x.abs() > 0.01 {
+                            scroll.delta_x
+                        } else {
+                            scroll.delta_y
+                        };
+                        self.scroll_tab_bar(gid, delta * 30.0, rect.width(), &font);
+                        return EventResult::Consumed;
+                    }
                     let content_rect = self.content_rect_for_group(gid, rect);
                     self.route_event_to_group_content(gid, event, content_rect)
                 } else {
                     EventResult::Ignored
                 }
             }
-            InputEvent::KeyDown(_) | InputEvent::KeyUp(_) => {
+            InputEvent::KeyDown(k) => {
+                let gid = self.model.active_group_id();
+                let rect = self
+                    .model
+                    .compute_group_rects(bounds)
+                    .into_iter()
+                    .find(|(id, _)| *id == gid)
+                    .map(|(_, r)| r)
+                    .unwrap_or(bounds);
+                // `Ctrl+Shift+.` focuses breadcrumbs & opens the sibling picker overlay.
+                if (k.modifiers.ctrl || k.modifiers.meta)
+                    && k.modifiers.shift
+                    && matches!(
+                        k.key,
+                        rustcode_platform::render::KeyCode::Char('.')
+                            | rustcode_platform::render::KeyCode::Char('>')
+                    )
+                {
+                    if let Some(bc_rect) = self.breadcrumbs_rect_for_group(gid, rect) {
+                        if self.dispatch_breadcrumbs_overlay_event(gid, rect, bc_rect, event, bounds)
+                            == EventResult::Consumed
+                        {
+                            return EventResult::Consumed;
+                        }
+                    }
+                }
+                let content_rect = self.content_rect_for_group(gid, rect);
+                self.route_event_to_group_content(gid, event, content_rect)
+            }
+            InputEvent::KeyUp(_) => {
                 let gid = self.model.active_group_id();
                 let rect = self
                     .model
@@ -3519,6 +4882,132 @@ impl View for EditorAreaView {
 }
 
 impl EditorAreaView {
+    fn active_breadcrumb_picker_group(&self, bounds: Rect) -> Option<(usize, Rect, Rect)> {
+        let group_rects = self.model.compute_group_rects(bounds);
+        let active_gid = self.model.active_group_id();
+        // Check active group first, then any other split group.
+        if let Some((_, rect)) = group_rects.iter().find(|(id, _)| *id == active_gid) {
+            if let Some(bc_rect) = self.breadcrumbs_rect_for_group(active_gid, *rect) {
+                let open = self
+                    .group_breadcrumbs
+                    .get(&active_gid)
+                    .map(|b| b.is_picker_open())
+                    .unwrap_or_else(|| self.breadcrumbs.is_picker_open());
+                if open {
+                    return Some((active_gid, *rect, bc_rect));
+                }
+            }
+        }
+        for (gid, rect) in group_rects {
+            if gid == active_gid {
+                continue;
+            }
+            if let Some(bc_rect) = self.breadcrumbs_rect_for_group(gid, rect) {
+                if self
+                    .group_breadcrumbs
+                    .get(&gid)
+                    .is_some_and(|b| b.is_picker_open())
+                {
+                    return Some((gid, rect, bc_rect));
+                }
+            }
+        }
+        None
+    }
+
+    fn mirror_active_breadcrumbs(&mut self, group_id: usize) {
+        if group_id == self.model.active_group_id() {
+            if let Some(bc_bar) = self.group_breadcrumbs.get(&group_id) {
+                self.breadcrumbs.items = bc_bar.items.clone();
+                self.breadcrumbs.selected_index = bc_bar.selected_index;
+                self.breadcrumbs.picker = bc_bar.picker.clone();
+                self.breadcrumbs.cached_symbols = bc_bar.cached_symbols.clone();
+            }
+        }
+    }
+
+    fn jump_group_editor_to_location(
+        &mut self,
+        group_id: usize,
+        group_rect: Rect,
+        line: usize,
+        column: usize,
+    ) {
+        let content_rect = self.content_rect_for_group(group_id, group_rect);
+        let font = FontMetrics::default_monospace();
+        let visible_lines = (content_rect.height() / font.line_height).floor().max(1.0);
+        let uri_opt = self
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .map(|t| t.uri.clone());
+        if let Some(uri) = uri_opt {
+            if let Some(editor) = self.editor_for_group_mut(group_id, &uri) {
+                editor.set_primary_position(Position::new(line, column));
+                let line_f = line as f32;
+                if line_f < editor.scroll_top || line_f >= editor.scroll_top + visible_lines {
+                    editor.scroll_top = (line_f - 2.0).max(0.0);
+                }
+            }
+        }
+    }
+
+    fn apply_breadcrumbs_action(
+        &mut self,
+        group_id: usize,
+        group_rect: Rect,
+        act: BreadcrumbsAction,
+    ) {
+        match act {
+            BreadcrumbsAction::SelectItem { item, .. } => {
+                if matches!(item.kind, BreadcrumbKind::Symbol(_)) {
+                    if let Some(line) = item.line {
+                        let col = item.column.unwrap_or(0);
+                        self.jump_group_editor_to_location(group_id, group_rect, line, col);
+                        self.sync_breadcrumbs(None);
+                    }
+                }
+                self.last_action = Some(EditorAreaAction::BreadcrumbSelected(item));
+            }
+            BreadcrumbsAction::NavigateToFile(path) => {
+                let uri = rustcode_platform::path_to_file_uri(&path);
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                self.focus_group(group_id);
+                self.open_file(&uri, &title, &content, false);
+            }
+            BreadcrumbsAction::NavigateToSymbol { line, column, .. } => {
+                self.jump_group_editor_to_location(group_id, group_rect, line, column);
+                self.sync_breadcrumbs(None);
+            }
+        }
+    }
+
+    fn dispatch_breadcrumbs_overlay_event(
+        &mut self,
+        group_id: usize,
+        group_rect: Rect,
+        bc_rect: Rect,
+        event: &InputEvent,
+        bounds: Rect,
+    ) -> EventResult {
+        let (res, action) = {
+            let bc_bar = self.group_breadcrumbs.entry(group_id).or_default();
+            let r = bc_bar.handle_event_with_overlay(event, bc_rect, bounds);
+            let act = bc_bar.last_action.take();
+            (r, act)
+        };
+        self.mirror_active_breadcrumbs(group_id);
+        if let Some(act) = action {
+            self.apply_breadcrumbs_action(group_id, group_rect, act);
+        }
+        res
+    }
+
     /// Return total live editor instances (primary plus split-pane editors).
     pub fn editor_count(&self) -> usize {
         self.editors.len() + self.split_editors.len()
@@ -4746,6 +6235,329 @@ mod tests {
         assert_eq!(area_view.model.groups[1].tabs.len(), 1);
         assert_eq!(area_view.model.groups[1].tabs[0].uri, "file:///a.rs");
         assert!(area_view.editor_for_group(area_view.model.groups[1].id, "file:///a.rs").is_some());
+    }
+
+    #[test]
+    fn test_pinned_tabs_stay_left_compact_and_close_others_skips_pinned() {
+        let mut view = EditorAreaView::default();
+        view.open_file("file:///a.rs", "a.rs", "a", false);
+        view.open_file("file:///b.rs", "b.rs", "b", false);
+        view.open_file("file:///c.rs", "c.rs", "c", false);
+
+        // Pin c.rs (index 2) -> moves to index 0 on the left
+        assert_eq!(view.pin_tab_in_group(0, 2), Some(0));
+        assert!(view.model.groups[0].tabs[0].is_pinned);
+        assert_eq!(view.model.groups[0].tabs[0].title, "c.rs");
+
+        // Compact pinned sizing narrows pinned tab to icon-only width
+        view.pinned_tab_sizing = PinnedTabSizing::Compact;
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 500.0);
+        let font = FontMetrics::default_monospace();
+        let rects = view.tab_rects_for_group(0, bounds, &font);
+        assert_eq!(rects[0].1.width(), EditorAreaView::COMPACT_PINNED_TAB_W);
+
+        // Close others keeping b.rs (index 2) skips pinned c.rs!
+        assert_eq!(view.close_other_tabs(0, 2), 1);
+        let titles: Vec<&str> = view.model.groups[0]
+            .tabs
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(titles, vec!["c.rs", "b.rs"]);
+
+        // Unpinning c.rs moves it back to unpinned zone
+        assert_eq!(view.unpin_tab_in_group(0, 0), Some(0));
+        assert!(!view.model.groups[0].tabs[0].is_pinned);
+    }
+
+    #[test]
+    fn test_multi_select_tabs_wrap_tabs_sizing_middle_click_scroll_and_double_click_promote() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{MouseEvent, ScrollEvent};
+
+        let mut view = EditorAreaView::default();
+        view.open_file("file:///1.rs", "one.rs", "1", false);
+        view.open_file("file:///2.rs", "two.rs", "2", false);
+        view.open_file("file:///3.rs", "three.rs", "3", false);
+        view.open_file("file:///4.rs", "four.rs", "4", true); // preview tab!
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 420.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let rects = view.tab_rects_for_group(0, bounds, &font);
+
+        // Double-click preview tab (index 3) promotes to permanent
+        assert!(view.model.groups[0].tabs[3].is_preview);
+        let p3 = Point::new(rects[3].1.min_x() + 12.0, 15.0);
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(p3, MouseButton::Left).with_click_count(2)),
+            bounds,
+        );
+        assert!(!view.model.groups[0].tabs[3].is_preview);
+
+        // Multi-select: Ctrl+Click tab 0 and Shift+Click tab 2 -> bulk pin
+        view.model.groups[0].select_single_tab(0);
+        let rects2 = view.tab_rects_for_group(0, bounds, &font);
+        let p2 = Point::new(rects2[2].1.min_x() + 12.0, 15.0);
+        let mut shift_mods = Modifiers::none();
+        shift_mods.shift = true;
+        view.handle_event(
+            &InputEvent::MouseDown(
+                MouseEvent::new(p2, MouseButton::Left).with_modifiers(shift_mods),
+            ),
+            bounds,
+        );
+        assert_eq!(view.model.groups[0].selected_tab_indices(), vec![0, 1, 2]);
+        assert_eq!(view.pin_selected_tabs(0), 3);
+        assert_eq!(view.model.groups[0].pinned_count(), 3);
+
+        // Middle-click tab 3 closes it
+        let rects3 = view.tab_rects_for_group(0, bounds, &font);
+        let p3_mid = Point::new(rects3[3].1.min_x() + 10.0, 15.0);
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(p3_mid, MouseButton::Middle)),
+            bounds,
+        );
+        assert_eq!(view.model.groups[0].tabs.len(), 3);
+
+        // Fixed & Shrink sizing modes + Wrap Tabs multi-row height
+        view.tab_sizing = TabSizingMode::Fixed;
+        view.fixed_tab_width = 150.0;
+        let fixed_rects = view.tab_rects_for_group(0, bounds, &font);
+        assert_eq!(fixed_rects[0].1.width(), 150.0);
+
+        // Manual horizontal scroll via ScrollWheel over overflowing tab bar
+        assert!(view.tab_scroll_button_rects(0, bounds, &font).is_some());
+        view.handle_event(
+            &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(100.0, 15.0), 0.0, 2.0)),
+            bounds,
+        );
+        assert!(view.group_tab_scroll.get(&0).copied().unwrap_or(0.0) > 0.0);
+
+        // Wrap tabs increases tab bar height to 2 rows (70px)
+        view.wrap_tabs = true;
+        assert!(view.tab_bar_height_for_group(0, bounds.width(), &font) >= 70.0);
+    }
+
+    #[test]
+    fn test_group_lock_split_in_group_compare_and_reopen_closed_editor() {
+        let mut view = EditorAreaView::default();
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_m51_editor_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let file_path = tmp.join("sample.rs");
+        std::fs::write(&file_path, "fn saved() {}\n").unwrap();
+        let file_uri = rustcode_platform::path_to_file_uri(&file_path);
+
+        view.open_file(&file_uri, "sample.rs", "fn modified() {}\n", false);
+
+        // Compare with Saved & Compare with Clipboard
+        let saved_spec = view.build_compare_with_saved(0).unwrap();
+        assert_eq!(saved_spec.original, "fn saved() {}\n");
+        assert_eq!(saved_spec.modified, "fn modified() {}\n");
+        let clip_uri = view.compare_active_with_clipboard("fn clip() {}\n").unwrap();
+        assert!(view.diff_editors.contains_key(&clip_uri));
+        // Close the diff tab to return to sample.rs
+        let diff_idx = view.model.groups[0]
+            .tabs
+            .iter()
+            .position(|t| t.uri == clip_uri)
+            .unwrap();
+        view.close_tab_in_group(0, diff_idx);
+
+        // Split-in-Group creates a shared-document side-by-side pane
+        assert!(view.toggle_split_in_group(0));
+        assert!(view.is_split_in_group(0));
+        assert!(!view.toggle_split_in_group(0));
+        assert!(!view.is_split_in_group(0));
+
+        // Locking group 0 routes new file opens into a newly created unlocked group 1
+        assert!(view.lock_group(0));
+        assert!(view.is_group_locked(0));
+        view.open_file("untitled:Untitled-1", "Untitled-1", "let secret = 42;\nlet y = 99;\n", false);
+        assert_eq!(view.model.groups.len(), 2);
+        let new_gid = view.model.active_group_id();
+        assert_ne!(new_gid, 0);
+
+        // Set cursor, scroll, language, and pin on untitled tab, then close & reopen!
+        if let Some(ed) = view.editor_for_group_mut(new_gid, "untitled:Untitled-1") {
+            ed.set_primary_position(Position::new(1, 5));
+            ed.scroll_top = 12.0;
+            if let Some(doc) = &ed.document {
+                doc.write().language_id = "rust".to_string();
+            }
+        }
+        view.pin_tab_in_group(new_gid, 0);
+        // Keep group 1 alive by opening another tab in group 1 before closing Untitled-1
+        view.open_file("untitled:Untitled-2", "Untitled-2", "keep", false);
+        let untitled_idx = view
+            .model
+            .group_by_id(new_gid)
+            .unwrap()
+            .tabs
+            .iter()
+            .position(|t| t.uri == "untitled:Untitled-1")
+            .unwrap();
+        assert!(view.close_tab_in_group(new_gid, untitled_idx));
+
+        let reopened = view.reopen_closed_editor().expect("reopened closed editor");
+        assert_eq!(reopened.group_id, new_gid);
+        assert!(reopened.is_pinned);
+        assert_eq!(reopened.language_id.as_deref(), Some("rust"));
+        assert_eq!(
+            reopened.untitled_content.as_deref(),
+            Some("let secret = 42;\nlet y = 99;\n")
+        );
+        let restored_ed = view
+            .editor_for_group(new_gid, "untitled:Untitled-1")
+            .expect("restored editor");
+        assert_eq!(restored_ed.text(), "let secret = 42;\nlet y = 99;\n");
+        assert_eq!(restored_ed.primary_position(), Position::new(1, 5));
+        assert_eq!(restored_ed.scroll_top, 12.0);
+        assert!(view
+            .model
+            .group_by_id(new_gid)
+            .unwrap()
+            .tabs
+            .iter()
+            .any(|t| t.uri == "untitled:Untitled-1" && t.is_pinned));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_editor_area_breadcrumbs_picker_overlay_input_cursor_and_no_editor_fallthrough() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseMoveEvent};
+
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 600.0);
+        let ws = Workspace::from_folder(PathBuf::from("/demo"));
+        let src = "pub fn alpha() {}\npub fn beta() {}\npub fn gamma() {}\n";
+        view.open_file("file:///demo/src/lib.rs", "lib.rs", src, false);
+        view.sync_breadcrumbs(Some(&ws));
+
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        view.render(bounds, &theme, &font, &mut Scene::new());
+
+        // 1. Ctrl+Shift+. opens breadcrumb picker inside EditorAreaView
+        let mut cs = Modifiers::none();
+        cs.ctrl = true;
+        cs.shift = true;
+        assert_eq!(
+            view.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), cs)), bounds),
+            EventResult::Consumed
+        );
+        assert!(view.breadcrumbs.is_picker_open());
+
+        // 2. Typing filter text "gam" must NOT mutate the underlying editor text!
+        for ch in "gam".chars() {
+            assert_eq!(
+                view.handle_event(
+                    &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                    bounds,
+                ),
+                EventResult::Consumed
+            );
+        }
+        assert_eq!(view.active_editor().unwrap().text(), src);
+        assert_eq!(view.breadcrumbs.picker.filter_query, "gam");
+
+        // 3. Cursor shape over picker dropdown is Pointer, and clicking the rendered entry navigates to gamma (line 2)
+        let bc_rect = view.breadcrumbs_rect(bounds).unwrap();
+        let pr = view
+            .group_breadcrumbs
+            .get(&0)
+            .unwrap()
+            .picker_rect(bc_rect, bounds, &font)
+            .expect("picker dropdown rect");
+        let item_point = Point::new(pr.min_x() + 16.0, pr.min_y() + 4.0 + 24.0 + 10.0);
+        assert_eq!(view.cursor_shape_at(item_point, bounds), CursorShape::Pointer);
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseMove(MouseMoveEvent { position: item_point }),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(item_point, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!view.breadcrumbs.is_picker_open());
+        assert_eq!(view.active_editor().unwrap().primary_position().line, 2);
+
+        // 4. Reopen via Ctrl+Shift+. and click outside the dropdown -> closes picker without moving cursor
+        assert_eq!(
+            view.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), cs)), bounds),
+            EventResult::Consumed
+        );
+        assert!(view.breadcrumbs.is_picker_open());
+        let outside = Point::new(bounds.max_x() - 20.0, bounds.max_y() - 20.0);
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(outside, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!view.breadcrumbs.is_picker_open());
+        assert_eq!(view.active_editor().unwrap().primary_position().line, 2);
+    }
+
+    #[test]
+    fn test_locked_group_badge_does_not_overlap_tab_scroll_buttons() {
+        use rustcode_platform::render::{MouseButton, MouseEvent};
+
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 420.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        for i in 0..8 {
+            view.open_file(
+                &format!("file:///demo/long_filename_{i}.rs"),
+                &format!("long_filename_{i}.rs"),
+                "fn main() {}\n",
+                false,
+            );
+        }
+        view.lock_group(0);
+        view.render(bounds, &theme, &font, &mut Scene::new());
+
+        let (left_btn, right_btn) = view
+            .tab_scroll_button_rects(0, bounds, &font)
+            .expect("overflowing locked group should have scroll buttons");
+        let lock_rect = view
+            .lock_badge_rect_for_group(0, bounds)
+            .expect("locked group badge rect");
+        assert!(
+            right_btn.max_x() <= lock_rect.min_x(),
+            "right scroll button ({:?}) must not overlap lock badge ({:?})",
+            right_btn,
+            lock_rect
+        );
+        assert!(left_btn.max_x() <= right_btn.min_x());
+
+        // Clicking left_btn scrolls back left (active tab is at far right initially)
+        let before = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(
+                    Point::new(left_btn.min_x() + 5.0, left_btn.min_y() + 10.0),
+                    MouseButton::Left,
+                )),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        let after = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
+        assert!(after < before);
     }
 }
 

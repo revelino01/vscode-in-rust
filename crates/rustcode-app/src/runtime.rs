@@ -3292,6 +3292,16 @@ impl RuntimeLoop {
             saved_paths.push(meta.path);
         }
         if any_saved {
+            for p in &saved_paths {
+                if let Some(uri) = window.view.editor_area.find_open_tab_uri_for_path(p) {
+                    window
+                        .view
+                        .editor_area
+                        .for_each_editor_for_uri_mut(&uri, |ed| {
+                            ed.undo_stack.mark_saved();
+                        });
+                }
+            }
             window.view.editor_area.sync_dirty_states();
             window.sync_document_lifecycle();
             let state = self.window_state_mut(window);

@@ -856,6 +856,7 @@ impl WorkbenchWindow {
         self.view
             .editor_area
             .for_each_editor_for_uri_mut(&uri, |ed| {
+                ed.sync_external_document_change();
                 let pos = ed.primary_position();
                 let line_count = ed.buffer.read().line_count().max(1);
                 let clamped_line = pos.line.min(line_count - 1);
@@ -4673,6 +4674,7 @@ impl WorkbenchWindow {
                             d.mark_saved(meta);
                         }
                     }
+                    ed.undo_stack.mark_saved();
                 });
             for group in &mut self.view.editor_area.model.groups {
                 for tab in &mut group.tabs {
@@ -4718,9 +4720,33 @@ impl WorkbenchWindow {
             .and_then(|ed| ed.document.clone());
         if let Some(doc) = doc_opt {
             let mut d = doc.write();
-            d.mark_edited();
-            if d.revert_sync(&self.file_system).is_ok() {
-                refreshed = true;
+            let unchanged = if !d.is_dirty {
+                std::fs::read(path)
+                    .ok()
+                    .and_then(|raw| rustcode_editor::TextEncoding::decode(&raw, None).ok())
+                    .is_some_and(|(disk_content, disk_encoding)| {
+                        if disk_encoding == d.encoding && disk_content == d.text() {
+                            if let Ok(meta) =
+                                rustcode_platform::fs::FileSystemService::compute_metadata(
+                                    path,
+                                    &disk_content,
+                                )
+                            {
+                                d.metadata = Some(meta);
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    })
+            } else {
+                false
+            };
+            if !unchanged {
+                d.mark_edited();
+                if d.revert_sync(&self.file_system).is_ok() {
+                    refreshed = true;
+                }
             }
         } else if let Ok(disk_text) = std::fs::read_to_string(path) {
             self.view
@@ -4736,6 +4762,7 @@ impl WorkbenchWindow {
             self.view
                 .editor_area
                 .for_each_editor_for_uri_mut(&uri, |ed| {
+                    ed.sync_external_document_change();
                     let pos = ed.primary_position();
                     let line_count = ed.buffer.read().line_count().max(1);
                     let clamped_line = pos.line.min(line_count - 1);
@@ -4888,13 +4915,19 @@ impl WorkbenchWindow {
             }));
         }
 
+        if let Some(doc) = self
+            .view
+            .editor_area
+            .any_editor_for_uri(&uri)
+            .and_then(|ed| ed.document.clone())
+        {
+            doc.write().mark_edited();
+        }
         self.view
             .editor_area
             .for_each_editor_for_uri_mut(&uri, |ed| {
                 *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&updated_content);
-                if let Some(doc) = &ed.document {
-                    doc.write().mark_edited();
-                }
+                ed.sync_external_document_change();
                 let pos = ed.primary_position();
                 let line_count = ed.buffer.read().line_count().max(1);
                 let clamped_line = pos.line.min(line_count - 1);

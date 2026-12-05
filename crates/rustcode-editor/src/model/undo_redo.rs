@@ -137,6 +137,25 @@ impl UndoRedoStack {
         self.push_undo_stop();
     }
 
+    /// Reset undo/redo history after the underlying buffer was replaced wholesale
+    /// (e.g., disk reload, revert, or external replace) and align state tracking with
+    /// the document's `current_state_id` and `saved_state_id` so subsequent edits allocate
+    /// strictly fresh state IDs that cannot collide with the saved state.
+    pub fn reset_to_state(&mut self, current_state_id: u64, saved_state_id: u64) {
+        self.past.clear();
+        self.future.clear();
+        self.past_states.clear();
+        self.future_states.clear();
+        self.grouping = None;
+        self.current_state_id = current_state_id;
+        self.saved_state_id = saved_state_id;
+        let floor = current_state_id.max(saved_state_id).wrapping_add(1).max(1);
+        if self.next_state_id < floor {
+            self.next_state_id = floor;
+        }
+        self.push_undo_stop();
+    }
+
     /// Returns `true` when the undo/redo stack is currently at the saved state.
     pub fn is_at_saved_state(&self) -> bool {
         self.current_state_id == self.saved_state_id
@@ -1011,5 +1030,25 @@ mod tests {
         assert!(s3.redo(&mut t3).is_some());
         assert_eq!(t3.to_string(), "x\r\ny");
         assert!(!t3.has_split_crlf());
+    }
+
+    #[test]
+    fn test_reset_to_state_advances_next_state_id_past_saved_state() {
+        let mut stack = UndoRedoStack::new();
+        stack.push_edit(TextEdit::insert(0, "a"));
+        assert_eq!(stack.current_state_id(), 1);
+        stack.mark_saved();
+        // Simulate external reload bumping document saved_alternative_version_id to 2
+        stack.reset_to_state(2, 2);
+        assert!(!stack.can_undo());
+        assert!(!stack.can_redo());
+        assert!(stack.is_at_saved_state());
+        assert_eq!(stack.current_state_id(), 2);
+        assert_eq!(stack.saved_state_id(), 2);
+
+        // Next edit MUST allocate a strictly fresh state ID (> 2), never colliding with saved 2
+        stack.push_edit(TextEdit::insert(0, "b"));
+        assert_eq!(stack.current_state_id(), 3);
+        assert!(!stack.is_at_saved_state());
     }
 }

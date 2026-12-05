@@ -1649,13 +1649,14 @@ impl EditorView {
     }
 
     pub fn set_document(&mut self, doc: Arc<RwLock<TextDocument>>) {
-        let (buf_arc, lang_id, doc_eol, doc_read_only, saved_alt) = {
+        let (buf_arc, lang_id, doc_eol, doc_read_only, alt_ver, saved_alt) = {
             let d = doc.read();
             (
                 d.buffer.clone(),
                 d.language_id.clone(),
                 d.eol,
                 d.is_read_only,
+                d.alternative_version_id,
                 d.saved_alternative_version_id,
             )
         };
@@ -1664,7 +1665,9 @@ impl EditorView {
         self.language_id = Some(lang_id.clone());
         self.eol = doc_eol;
         self.is_read_only = doc_read_only;
-        if saved_alt == 0 && self.undo_stack.current_state_id() == 0 {
+        if !self.undo_stack.can_undo() && !self.undo_stack.can_redo() {
+            self.undo_stack.reset_to_state(alt_ver, saved_alt);
+        } else if saved_alt == 0 && self.undo_stack.current_state_id() == 0 {
             self.undo_stack.mark_saved();
         }
         let is_large = self.is_large_file();
@@ -1689,6 +1692,25 @@ impl EditorView {
             }
         }
         self.refresh_merge_conflicts();
+    }
+
+    /// Synchronize editor undo history and EOL after the backing `TextDocument` buffer was
+    /// replaced externally (e.g., disk reload, revert, or workspace search/replace).
+    pub fn sync_external_document_change(&mut self) {
+        let (alt_ver, saved_alt, doc_eol) = if let Some(doc) = &self.document {
+            let d = doc.read();
+            (
+                d.alternative_version_id,
+                d.saved_alternative_version_id,
+                d.eol,
+            )
+        } else {
+            (0, 0, self.eol)
+        };
+        self.eol = doc_eol;
+        self.undo_stack.reset_to_state(alt_ver, saved_alt);
+        self.cursor_undo_snapshots.clear();
+        self.cursor_redo_snapshots.clear();
     }
 
     pub fn is_large_file(&self) -> bool {
@@ -16410,6 +16432,54 @@ mod tests {
         sp_snip.set_primary_position(Position::new(0, 2));
         sp_snip.handle_event(&space_ev, bounds);
         assert_eq!(sp_snip.text(), "ab  = ab ");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_sync_external_document_change_prevents_dirty_state_collision() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_sync_ext_doc_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let file = tmp_dir.join("sample.rs");
+        std::fs::write(&file, "v1\n").unwrap();
+
+        let fs = rustcode_platform::fs::FileSystemService::new();
+        let doc = Arc::new(RwLock::new(TextDocument::open_sync(&fs, &file).unwrap()));
+        let mut view = EditorView::from_str("");
+        view.set_document(Arc::clone(&doc));
+
+        // 1. Edit & save -> undo_stack state_id == 1, doc.saved_alternative_version_id == 1
+        view.insert_text("// edit 1\n");
+        assert!(view.is_dirty());
+        doc.write().save_sync(&fs).unwrap();
+        view.undo_stack.mark_saved();
+        assert!(!view.is_dirty());
+
+        // 2. External disk change reloaded via mark_edited() + revert_sync() -> saved_alt == 2
+        std::fs::write(&file, "v2 from disk\n").unwrap();
+        {
+            let mut d = doc.write();
+            d.mark_edited();
+            d.revert_sync(&fs).unwrap();
+        }
+        view.sync_external_document_change();
+        assert!(!view.is_dirty());
+        assert!(!view.undo_stack.can_undo());
+
+        // 3. Very next edit MUST mark the document dirty (state_id 3 != saved_alt 2)
+        view.insert_text("// local unsaved\n");
+        assert!(
+            view.is_dirty(),
+            "first edit after external reload must mark document dirty"
+        );
+        assert!(view.undo());
+        assert!(
+            !view.is_dirty(),
+            "undoing back to reloaded state must clear dirty flag"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

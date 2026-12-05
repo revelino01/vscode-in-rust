@@ -2412,7 +2412,18 @@ mod tests {
             bounds,
         );
         let excl = config.get_value("search.exclude").unwrap();
-        assert_eq!(excl, serde_json::json!({ "**/dist": true }));
+        assert_eq!(
+            excl,
+            serde_json::json!({
+                "**/dist": true,
+                "**/node_modules": true,
+                "**/target": true
+            })
+        );
+        assert_eq!(
+            config.inspect("search.exclude", None).global_value,
+            Some(serde_json::json!({ "**/dist": true }))
+        );
         let item_excl = view
             .state
             .all_items
@@ -2459,8 +2470,16 @@ mod tests {
             bounds,
         );
 
-        let expected = serde_json::json!({ "**/dist": true });
+        let expected = serde_json::json!({
+            "**/dist": true,
+            "**/node_modules": true,
+            "**/target": true
+        });
         assert_eq!(config.get_value("search.exclude"), Some(expected.clone()));
+        assert_eq!(
+            config.inspect("search.exclude", None).global_value,
+            Some(serde_json::json!({ "**/dist": true }))
+        );
         assert_eq!(
             view.state
                 .all_items
@@ -2489,6 +2508,7 @@ mod tests {
         reopened.handle_action(SettingsUiAction::ResetToDefault("search.exclude".into()));
         let defaults = serde_json::json!({ "**/node_modules": true, "**/target": true });
         assert_eq!(config.get_value("search.exclude"), Some(defaults.clone()));
+        assert_eq!(config.inspect("search.exclude", None).global_value, None);
         assert_eq!(
             reopened
                 .state

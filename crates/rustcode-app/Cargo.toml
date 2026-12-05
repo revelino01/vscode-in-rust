@@ -21,7 +21,7 @@ path = "src/bin/rustcode-update-tool.rs"
 
 [features]
 default = []
-desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "rustcode-ext-host/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle", "dep:muda"]
+desktop = ["rustcode-workbench/desktop", "rustcode-platform/desktop", "rustcode-ext-host/desktop", "dep:accesskit_winit", "dep:winit", "dep:raw-window-handle", "dep:muda", "dep:windows-sys"]
 
 [dependencies]
 rustcode-base = { path = "../rustcode-base" }
@@ -49,6 +49,13 @@ raw-window-handle = { version = "0.6", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 muda = { version = "0.21", default-features = false, optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt", "io-util"] }

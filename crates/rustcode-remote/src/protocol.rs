@@ -281,6 +281,23 @@ pub struct ExecOutput {
     pub timed_out: bool,
 }
 
+/// Metadata for an extension installed on the remote `rustcode-server`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteExtensionInfo {
+    pub id: String,
+    pub publisher: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub extension_kind: Vec<String>,
+    pub install_path: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

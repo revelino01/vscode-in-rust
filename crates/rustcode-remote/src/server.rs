@@ -37,6 +37,9 @@ pub struct ServerConfig {
     /// remote filesystem access is allowed; when non-empty, all `fs.*` operations canonicalize
     /// paths and reject traversal or symlinks escaping these roots.
     pub fs_roots: Vec<PathBuf>,
+    /// Override directory for remote extension installation (`extensions.{install,uninstall,list}`).
+    /// Defaults to `~/.rustcode-server/extensions`.
+    pub extensions_dir: Option<PathBuf>,
 }
 
 struct ProcessHandle {
@@ -424,7 +427,9 @@ impl ServerHandler {
         if request.method == "server.hello" {
             let offered = params.get("connectionToken").and_then(Value::as_str);
             if let Some(expected) = &self.config.connection_token {
-                if offered != Some(expected.as_str()) {
+                let authorized = offered
+                    .is_some_and(|candidate| crate::tls::constant_time_token_eq(candidate, expected));
+                if !authorized {
                     return Err(RemoteError::new(
                         RemoteError::UNAUTHORIZED,
                         "invalid or missing connection token",
@@ -707,6 +712,61 @@ impl ServerHandler {
             "pty.resize" | "pty.signal" | "pty.kill" => {
                 self.pty_control(&request.method, &params)?;
                 Ok(Reply::value(json!({})))
+            }
+            crate::extensions::METHOD_INSTALL_EXTENSION | "InstallExtension" => {
+                let ext_dir = self
+                    .config
+                    .extensions_dir
+                    .clone()
+                    .unwrap_or_else(crate::extensions::default_extensions_dir);
+                let force = param_bool(&params, "force", false);
+                let expected_sha256 = params
+                    .get("expectedSha256")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let bytes = request.bytes.ok_or_else(|| {
+                    RemoteError::invalid_params("extensions.install requires binary VSIX payload")
+                })?;
+                let info = tokio::task::spawn_blocking(move || {
+                    crate::extensions::install_vsix_bytes(
+                        &ext_dir,
+                        &bytes,
+                        force,
+                        expected_sha256.as_deref(),
+                    )
+                })
+                .await
+                .map_err(|e| RemoteError::internal(e.to_string()))??;
+                Ok(Reply::value(
+                    serde_json::to_value(info).unwrap_or(Value::Null),
+                ))
+            }
+            crate::extensions::METHOD_UNINSTALL_EXTENSION | "UninstallExtension" => {
+                let ext_dir = self
+                    .config
+                    .extensions_dir
+                    .clone()
+                    .unwrap_or_else(crate::extensions::default_extensions_dir);
+                let id = param_str(&params, "id")?;
+                let removed = tokio::task::spawn_blocking(move || {
+                    crate::extensions::uninstall_extension(&ext_dir, &id)
+                })
+                .await
+                .map_err(|e| RemoteError::internal(e.to_string()))??;
+                Ok(Reply::value(json!({ "removed": removed })))
+            }
+            crate::extensions::METHOD_LIST_EXTENSIONS | "ListExtensions" => {
+                let ext_dir = self
+                    .config
+                    .extensions_dir
+                    .clone()
+                    .unwrap_or_else(crate::extensions::default_extensions_dir);
+                let list = tokio::task::spawn_blocking(move || {
+                    crate::extensions::list_installed_extensions(&ext_dir)
+                })
+                .await
+                .map_err(|e| RemoteError::internal(e.to_string()))??;
+                Ok(Reply::value(json!({ "extensions": list })))
             }
             other => Err(RemoteError::new(
                 RemoteError::METHOD_NOT_FOUND,
@@ -1157,6 +1217,48 @@ impl RemoteServer {
                     let session = self.serve(r, w);
                     let stop_tx = stop_tx.clone();
                     tokio::spawn(async move {
+                        if session.wait().await {
+                            let _ = stop_tx.send(true);
+                        }
+                    });
+                }
+                changed = stop_rx.changed() => {
+                    if changed.is_err() || *stop_rx.borrow() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Accept TLS-encrypted TCP connections (`tokio-rustls`) until a client requests
+    /// `server.shutdown`. TLS handshakes execute in per-connection tasks with a bounded timeout
+    /// so slow or hostile peers cannot stall the accept loop.
+    pub async fn serve_tcp_tls(
+        &self,
+        listener: TcpListener,
+        acceptor: tokio_rustls::TlsAcceptor,
+    ) -> std::io::Result<()> {
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (stream, _addr) = accepted?;
+                    let _ = stream.set_nodelay(true);
+                    let acceptor = acceptor.clone();
+                    let server = self.clone();
+                    let stop_tx = stop_tx.clone();
+                    tokio::spawn(async move {
+                        let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            acceptor.accept(stream),
+                        )
+                        .await
+                        else {
+                            return;
+                        };
+                        let (r, w) = tokio::io::split(tls_stream);
+                        let session = server.serve(r, w);
                         if session.wait().await {
                             let _ = stop_tx.send(true);
                         }

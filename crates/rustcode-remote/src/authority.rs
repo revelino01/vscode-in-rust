@@ -2,11 +2,13 @@
 //!
 //! Supported authorities (VS Code-compatible spellings):
 //! - `ssh-remote+[user@]host[:port]`
+//! - `wsl+<distro>` — Windows Subsystem for Linux distribution
 //! - `dev-container+<hex>` where `<hex>` encodes either the local folder path or a JSON
 //!   object `{"hostPath": "...", "configFile": "..."}`
 //! - `attached-container+<hex>` encoding `{"containerName": "/name"}`
 //! - `tcp+host:port` — direct connection to a `rustcode-server --listen` instance
-//! - `local-server` — loopback `rustcode-server` child process (testing / WSL-style)
+//! - `tls+host:port` — TLS-encrypted connection to a `rustcode-server --listen` instance
+//! - `local-server` — loopback `rustcode-server` child process (testing)
 
 use serde_json::Value;
 use std::fmt;
@@ -21,6 +23,9 @@ pub enum RemoteAuthority {
         user: Option<String>,
         port: Option<u16>,
     },
+    Wsl {
+        distro: String,
+    },
     DevContainer {
         local_folder: PathBuf,
         config_file: Option<PathBuf>,
@@ -29,6 +34,10 @@ pub enum RemoteAuthority {
         container: String,
     },
     Tcp {
+        host: String,
+        port: u16,
+    },
+    Tls {
         host: String,
         port: u16,
     },
@@ -114,6 +123,40 @@ pub fn percent_encode_path(path: &str) -> String {
     out
 }
 
+/// Validate a WSL distribution name against CLI option injection, NUL bytes, path traversal,
+/// and shell metacharacters.
+pub fn validate_wsl_distro_name(distro: &str) -> Result<(), String> {
+    if distro.is_empty() {
+        return Err("empty WSL distro name".to_string());
+    }
+    if distro.len() > 128 {
+        return Err("WSL distro name exceeds 128 bytes".to_string());
+    }
+    if distro.starts_with('-') {
+        return Err("WSL distro name must not start with '-' (option injection)".to_string());
+    }
+    if distro == "." || distro == ".." || distro.contains("..") {
+        return Err("WSL distro name must not contain path traversal segments".to_string());
+    }
+    let first = distro.as_bytes()[0];
+    if !first.is_ascii_alphanumeric() {
+        return Err(format!(
+            "WSL distro name '{distro}' must start with an ASCII letter or digit"
+        ));
+    }
+    for ch in distro.chars() {
+        if ch == '\0' || ch.is_control() {
+            return Err("WSL distro name contains NUL or control character".to_string());
+        }
+        if !(ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-')) {
+            return Err(format!(
+                "WSL distro name '{distro}' contains disallowed character '{ch}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl RemoteAuthority {
     /// Parse an authority string such as `ssh-remote+me@build-box:2222`.
     pub fn parse(input: &str) -> Result<Self, AuthorityParseError> {
@@ -145,6 +188,12 @@ impl RemoteAuthority {
                     host: host.to_string(),
                     user: user.filter(|u| !u.is_empty()),
                     port,
+                })
+            }
+            "wsl" => {
+                validate_wsl_distro_name(rest).map_err(|reason| err(input, reason))?;
+                Ok(Self::Wsl {
+                    distro: rest.to_string(),
                 })
             }
             "dev-container" => {
@@ -195,11 +244,28 @@ impl RemoteAuthority {
             }
             "tcp" => {
                 let (host, port) = split_host_port(rest);
+                if host.is_empty() {
+                    return Err(err(input, "missing host"));
+                }
                 let port = port
                     .ok_or_else(|| err(input, "tcp authority requires a port"))?
                     .parse::<u16>()
                     .map_err(|_| err(input, "invalid port"))?;
                 Ok(Self::Tcp {
+                    host: host.to_string(),
+                    port,
+                })
+            }
+            "tls" => {
+                let (host, port) = split_host_port(rest);
+                if host.is_empty() {
+                    return Err(err(input, "missing host"));
+                }
+                let port = port
+                    .ok_or_else(|| err(input, "tls authority requires a port"))?
+                    .parse::<u16>()
+                    .map_err(|_| err(input, "invalid port"))?;
+                Ok(Self::Tls {
                     host: host.to_string(),
                     port,
                 })
@@ -223,6 +289,7 @@ impl RemoteAuthority {
                 }
                 s
             }
+            Self::Wsl { distro } => format!("wsl+{distro}"),
             Self::DevContainer {
                 local_folder,
                 config_file,
@@ -245,17 +312,20 @@ impl RemoteAuthority {
                 format!("attached-container+{}", hex_encode(json.to_string().as_bytes()))
             }
             Self::Tcp { host, port } => format!("tcp+{host}:{port}"),
+            Self::Tls { host, port } => format!("tls+{host}:{port}"),
             Self::LocalServer => "local-server".to_string(),
         }
     }
 
-    /// Short kind name as shown by VS Code (`ssh-remote`, `dev-container`, ...).
+    /// Short kind name as shown by VS Code (`ssh-remote`, `wsl`, `dev-container`, ...).
     pub fn kind(&self) -> &'static str {
         match self {
             Self::SshRemote { .. } => "ssh-remote",
+            Self::Wsl { .. } => "wsl",
             Self::DevContainer { .. } => "dev-container",
             Self::AttachedContainer { .. } => "attached-container",
             Self::Tcp { .. } => "tcp",
+            Self::Tls { .. } => "tls",
             Self::LocalServer => "local-server",
         }
     }
@@ -264,6 +334,7 @@ impl RemoteAuthority {
     pub fn label(&self) -> String {
         match self {
             Self::SshRemote { host, .. } => format!("SSH: {host}"),
+            Self::Wsl { distro } => format!("WSL: {distro}"),
             Self::DevContainer { local_folder, .. } => {
                 let name = local_folder
                     .file_name()
@@ -273,6 +344,7 @@ impl RemoteAuthority {
             }
             Self::AttachedContainer { container } => format!("Container: {container}"),
             Self::Tcp { host, port } => format!("Tunnel: {host}:{port}"),
+            Self::Tls { host, port } => format!("Tunnel (TLS): {host}:{port}"),
             Self::LocalServer => "Local Server".to_string(),
         }
     }
@@ -429,7 +501,61 @@ mod tests {
         );
         assert!(RemoteAuthority::parse("ssh-remote+h:notaport").is_ok_and(|a| matches!(a, RemoteAuthority::SshRemote { port: None, .. })));
         assert!(RemoteAuthority::parse("ssh-remote+").is_err());
-        assert!(RemoteAuthority::parse("wsl+Ubuntu").is_err());
+        assert!(RemoteAuthority::parse("unknown+Ubuntu").is_err());
+    }
+
+    #[test]
+    fn parses_wsl_authorities_and_rejects_injection() {
+        let ubuntu = RemoteAuthority::parse("wsl+Ubuntu").unwrap();
+        assert_eq!(
+            ubuntu,
+            RemoteAuthority::Wsl {
+                distro: "Ubuntu".into()
+            }
+        );
+        assert_eq!(ubuntu.kind(), "wsl");
+        assert_eq!(ubuntu.label(), "WSL: Ubuntu");
+        assert_eq!(ubuntu.to_authority_string(), "wsl+Ubuntu");
+
+        let uri = RemoteUri::parse("vscode-remote://wsl+Ubuntu-22.04/home/user/proj").unwrap();
+        assert_eq!(
+            uri.authority,
+            RemoteAuthority::Wsl {
+                distro: "Ubuntu-22.04".into()
+            }
+        );
+        assert_eq!(uri.remote_path(), "/home/user/proj");
+        assert_eq!(
+            RemoteUri::parse("vscode-remote://wsl%2BopenSUSE_Tumbleweed/srv/app")
+                .unwrap()
+                .authority,
+            RemoteAuthority::Wsl {
+                distro: "openSUSE_Tumbleweed".into()
+            }
+        );
+
+        for bad in [
+            "wsl+",
+            "wsl+-exec",
+            "wsl+--distribution",
+            "wsl+Ubuntu;id",
+            "wsl+Ubuntu|sh",
+            "wsl+Ubuntu&calc",
+            "wsl+Ubuntu$(whoami)",
+            "wsl+Ubuntu`id`",
+            "wsl+Ubuntu%00x",
+            "wsl+../etc",
+            "wsl+Ubuntu/sub",
+            "wsl+Ubuntu\\sub",
+            "wsl+Ubuntu space",
+            "wsl+.",
+            "wsl+..",
+        ] {
+            assert!(
+                RemoteAuthority::parse(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -467,6 +593,22 @@ mod tests {
             }
         );
         assert!(RemoteAuthority::parse("tcp+127.0.0.1").is_err());
+        assert_eq!(
+            RemoteAuthority::parse("tls+dev.example.com:8443").unwrap(),
+            RemoteAuthority::Tls {
+                host: "dev.example.com".into(),
+                port: 8443
+            }
+        );
+        assert_eq!(
+            RemoteAuthority::Tls {
+                host: "dev.example.com".into(),
+                port: 8443
+            }
+            .label(),
+            "Tunnel (TLS): dev.example.com:8443"
+        );
+        assert!(RemoteAuthority::parse("tls+dev.example.com").is_err());
         assert_eq!(RemoteAuthority::parse("local-server").unwrap(), RemoteAuthority::LocalServer);
     }
 

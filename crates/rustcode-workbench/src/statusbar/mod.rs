@@ -1,17 +1,35 @@
-//! Status bar item management, sorting, and GPUI StatusBarView component.
+//! Status bar item management, sorting, standard VS Code items, interactive pickers,
+//! right-click hide/show context menu, and GPUI StatusBarView component.
+
+pub mod pickers;
+
+pub use pickers::{
+    builtin_language_entries, language_display_name, EncodingPickerMode, LanguageModeEntry,
+    LineEnding, StatusBarContextMenu, StatusBarContextMenuEntry, StatusBarPicker,
+    StatusBarPickerItem, StatusBarPickerKind, StatusBarPickerResult,
+};
 
 use parking_lot::RwLock;
+use rustcode_editor::document::TextEncoding;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
-    InputEvent, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 pub const STATUS_GIT_BRANCH_ID: &str = "workbench.status.gitBranch";
+pub const STATUS_GIT_SYNC_ID: &str = "workbench.status.gitSync";
 pub const STATUS_GIT_BLAME_ID: &str = "workbench.status.gitBlame";
 pub const STATUS_TASKS_ID: &str = "workbench.status.tasks";
 pub const STATUS_PROBLEMS_ID: &str = "workbench.status.problems";
+pub const STATUS_CURSOR_POSITION_ID: &str = "workbench.status.cursorPosition";
+pub const STATUS_INDENTATION_ID: &str = "workbench.status.indentation";
+pub const STATUS_ENCODING_ID: &str = "workbench.status.encoding";
+pub const STATUS_EOL_ID: &str = "workbench.status.eol";
+pub const STATUS_LANGUAGE_MODE_ID: &str = "workbench.status.languageMode";
+pub const STATUS_NOTIFICATIONS_ID: &str = "workbench.status.notifications";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StatusBarAlignment {
@@ -32,11 +50,15 @@ pub struct StatusBarItem {
 #[derive(Default, Clone)]
 pub struct StatusBar {
     items: Vec<StatusBarItem>,
+    hidden_items: HashSet<String>,
 }
 
 impl StatusBar {
     pub fn new() -> Self {
-        Self { items: Vec::new() }
+        Self {
+            items: Vec::new(),
+            hidden_items: HashSet::new(),
+        }
     }
 
     pub fn set_item(&mut self, item: StatusBarItem) {
@@ -55,6 +77,45 @@ impl StatusBar {
         self.items.iter().find(|i| i.id == id)
     }
 
+    /// Returns all registered items (including those hidden via right-click context menu).
+    pub fn all_items(&self) -> &[StatusBarItem] {
+        &self.items
+    }
+
+    pub fn hide_item(&mut self, id: &str) {
+        self.hidden_items.insert(id.to_string());
+    }
+
+    pub fn show_item(&mut self, id: &str) {
+        self.hidden_items.remove(id);
+    }
+
+    /// Toggle visibility of a status bar item; returns `true` if now visible, `false` if hidden.
+    pub fn toggle_item_visibility(&mut self, id: &str) -> bool {
+        if self.hidden_items.remove(id) {
+            true
+        } else {
+            self.hidden_items.insert(id.to_string());
+            false
+        }
+    }
+
+    pub fn is_item_hidden(&self, id: &str) -> bool {
+        self.hidden_items.contains(id)
+    }
+
+    /// Sorted list of hidden item IDs suitable for persisting in workbench state/settings.
+    pub fn hidden_item_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self.hidden_items.iter().cloned().collect();
+        ids.sort();
+        ids
+    }
+
+    /// Restore persisted hidden item IDs.
+    pub fn set_hidden_item_ids(&mut self, ids: impl IntoIterator<Item = String>) {
+        self.hidden_items = ids.into_iter().collect();
+    }
+
     /// Updates or removes the built-in Git branch status bar item (`"workbench.status.gitBranch"`).
     pub fn set_git_branch(&mut self, branch: Option<&str>, dirty: bool) {
         if let Some(name) = branch.map(str::trim).filter(|s| !s.is_empty()) {
@@ -69,6 +130,54 @@ impl StatusBar {
             });
         } else {
             self.remove_item(STATUS_GIT_BRANCH_ID);
+        }
+    }
+
+    /// Updates or removes the Git Sync / Publish Branch status bar item (`"workbench.status.gitSync"`).
+    /// When `has_upstream` is `false`, renders `$(cloud-upload) Publish Branch` (`git.publish`);
+    /// when `syncing` is `true`, renders `$(sync~spin)`; otherwise renders `$(sync) ↓N ↑M` (`git.sync`).
+    pub fn set_git_sync(
+        &mut self,
+        active_repo: bool,
+        ahead: usize,
+        behind: usize,
+        has_upstream: bool,
+        syncing: bool,
+    ) {
+        if !active_repo {
+            self.remove_item(STATUS_GIT_SYNC_ID);
+            return;
+        }
+        if !has_upstream {
+            self.set_item(StatusBarItem {
+                id: STATUS_GIT_SYNC_ID.to_string(),
+                text: "$(cloud-upload) Publish Branch".to_string(),
+                tooltip: Some("Publish Branch to Remote".to_string()),
+                command: Some("git.publish".to_string()),
+                alignment: StatusBarAlignment::Left,
+                priority: 195,
+            });
+        } else if syncing {
+            self.set_item(StatusBarItem {
+                id: STATUS_GIT_SYNC_ID.to_string(),
+                text: "$(sync~spin)".to_string(),
+                tooltip: Some("Synchronizing Changes...".to_string()),
+                command: Some("git.sync".to_string()),
+                alignment: StatusBarAlignment::Left,
+                priority: 195,
+            });
+        } else {
+            let text = format!("$(sync) ↓{} ↑{}", behind, ahead);
+            self.set_item(StatusBarItem {
+                id: STATUS_GIT_SYNC_ID.to_string(),
+                text,
+                tooltip: Some(format!(
+                    "Synchronize Changes ({behind} behind, {ahead} ahead)"
+                )),
+                command: Some("git.sync".to_string()),
+                alignment: StatusBarAlignment::Left,
+                priority: 195,
+            });
         }
     }
 
@@ -105,23 +214,162 @@ impl StatusBar {
         }
     }
 
-    /// Returns left-aligned items sorted by priority (higher priority first).
+    /// Updates the Cursor Position & Selection readout (`"workbench.status.cursorPosition"`).
+    /// - Single cursor: `"Ln X, Col Y"`
+    /// - Single-line selection: `"Ln X, Col Y (N selected)"`
+    /// - Multi-line selection: `"Ln X, Col Y (M lines, N characters selected)"`
+    /// - Multi-cursor: `"N selections"` or `"N selections (M characters selected)"`
+    pub fn set_cursor_position(
+        &mut self,
+        line_1based: usize,
+        column_1based: usize,
+        selected_chars: usize,
+        selected_lines: usize,
+        selection_count: usize,
+    ) {
+        let text = if selection_count > 1 {
+            if selected_chars > 0 {
+                format!("{selection_count} selections ({selected_chars} characters selected)")
+            } else {
+                format!("{selection_count} selections")
+            }
+        } else if selected_chars > 0 {
+            if selected_lines > 1 {
+                format!(
+                    "Ln {line_1based}, Col {column_1based} ({selected_lines} lines, {selected_chars} characters selected)"
+                )
+            } else {
+                format!("Ln {line_1based}, Col {column_1based} ({selected_chars} selected)")
+            }
+        } else {
+            format!("Ln {line_1based}, Col {column_1based}")
+        };
+        self.set_item(StatusBarItem {
+            id: STATUS_CURSOR_POSITION_ID.to_string(),
+            text,
+            tooltip: Some("Go to Line/Column".to_string()),
+            command: Some("workbench.action.gotoLine".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 100,
+        });
+    }
+
+    pub fn clear_cursor_position(&mut self) {
+        self.remove_item(STATUS_CURSOR_POSITION_ID);
+    }
+
+    /// Updates the Indentation status item (`"Spaces: 4"` or `"Tab Size: 4"`).
+    pub fn set_indentation(&mut self, insert_spaces: bool, tab_size: usize) {
+        let size = tab_size.max(1);
+        let text = if insert_spaces {
+            format!("Spaces: {size}")
+        } else {
+            format!("Tab Size: {size}")
+        };
+        self.set_item(StatusBarItem {
+            id: STATUS_INDENTATION_ID.to_string(),
+            text,
+            tooltip: Some("Select Indentation".to_string()),
+            command: Some("editor.action.changeIndentation".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 90,
+        });
+    }
+
+    /// Updates the Encoding status item (`"UTF-8"`, `"UTF-16 LE"`, etc. from `TextEncoding`).
+    pub fn set_encoding(&mut self, encoding: TextEncoding) {
+        self.set_item(StatusBarItem {
+            id: STATUS_ENCODING_ID.to_string(),
+            text: encoding.label().to_string(),
+            tooltip: Some("Select Encoding".to_string()),
+            command: Some("workbench.action.editor.changeEncoding".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 80,
+        });
+    }
+
+    /// Updates the End-of-Line status item (`"LF"` / `"CRLF"`).
+    pub fn set_eol(&mut self, eol: LineEnding) {
+        self.set_item(StatusBarItem {
+            id: STATUS_EOL_ID.to_string(),
+            text: eol.label().to_string(),
+            tooltip: Some("Select End of Line Sequence".to_string()),
+            command: Some("workbench.action.editor.changeEOL".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 70,
+        });
+    }
+
+    /// Updates the Language Mode status item (`"Rust"`, `"TypeScript React"`, etc.).
+    pub fn set_language_mode(&mut self, language_id: &str, display_name: Option<&str>) {
+        let label = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| language_display_name(language_id));
+        self.set_item(StatusBarItem {
+            id: STATUS_LANGUAGE_MODE_ID.to_string(),
+            text: label,
+            tooltip: Some("Select Language Mode".to_string()),
+            command: Some("workbench.action.editor.changeLanguageMode".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 60,
+        });
+    }
+
+    /// Updates the Notifications Bell status item with unread count and Do Not Disturb icon.
+    pub fn set_notifications(&mut self, unread_count: usize, do_not_disturb: bool) {
+        let (text, tooltip) = if do_not_disturb {
+            if unread_count > 0 {
+                (
+                    format!("$(bell-slash-dot) {unread_count}"),
+                    format!("Do Not Disturb — {unread_count} unread notifications"),
+                )
+            } else {
+                (
+                    "$(bell-slash)".to_string(),
+                    "Notifications — Do Not Disturb".to_string(),
+                )
+            }
+        } else if unread_count > 0 {
+            (
+                format!("$(bell-dot) {unread_count}"),
+                format!("{unread_count} New Notifications"),
+            )
+        } else {
+            ("$(bell)".to_string(), "No Notifications".to_string())
+        };
+        self.set_item(StatusBarItem {
+            id: STATUS_NOTIFICATIONS_ID.to_string(),
+            text,
+            tooltip: Some(tooltip),
+            command: Some("notifications.showList".to_string()),
+            alignment: StatusBarAlignment::Right,
+            priority: 10,
+        });
+    }
+
+    /// Returns visible left-aligned items sorted by priority (higher priority first).
     pub fn left_items(&self) -> Vec<&StatusBarItem> {
         let mut left: Vec<_> = self
             .items
             .iter()
-            .filter(|i| i.alignment == StatusBarAlignment::Left)
+            .filter(|i| {
+                i.alignment == StatusBarAlignment::Left && !self.hidden_items.contains(&i.id)
+            })
             .collect();
         left.sort_by_key(|a| std::cmp::Reverse(a.priority));
         left
     }
 
-    /// Returns right-aligned items sorted by priority (higher priority first).
+    /// Returns visible right-aligned items sorted by priority (higher priority first).
     pub fn right_items(&self) -> Vec<&StatusBarItem> {
         let mut right: Vec<_> = self
             .items
             .iter()
-            .filter(|i| i.alignment == StatusBarAlignment::Right)
+            .filter(|i| {
+                i.alignment == StatusBarAlignment::Right && !self.hidden_items.contains(&i.id)
+            })
             .collect();
         right.sort_by_key(|a| std::cmp::Reverse(a.priority));
         right
@@ -137,6 +385,14 @@ pub struct StatusBarView {
     pub model: StatusBar,
     pub last_action: Option<StatusBarAction>,
     pub localizer: Localizer,
+    /// Open interactive Status Bar picker (Indentation / Encoding / EOL / Language Mode).
+    pub active_picker: Option<StatusBarPicker>,
+    /// Last concrete picker result produced by confirming an interactive picker.
+    pub last_picker_result: Option<StatusBarPickerResult>,
+    /// Open right-click hide/show context menu.
+    pub context_menu: Option<StatusBarContextMenu>,
+    /// Optional extra extension-contributed languages included in the Language Mode picker.
+    pub extra_languages: Vec<LanguageModeEntry>,
     last_font: RwLock<FontMetrics>,
 }
 
@@ -152,7 +408,93 @@ impl StatusBarView {
             model,
             last_action: None,
             localizer: Localizer::default(),
+            active_picker: None,
+            last_picker_result: None,
+            context_menu: None,
+            extra_languages: Vec::new(),
             last_font: RwLock::new(FontMetrics::default_monospace()),
+        }
+    }
+
+    pub fn take_picker_result(&mut self) -> Option<StatusBarPickerResult> {
+        self.last_picker_result.take()
+    }
+
+    pub fn has_overlay_open(&self) -> bool {
+        self.active_picker.is_some() || self.context_menu.is_some()
+    }
+
+    pub fn close_overlays(&mut self) {
+        self.active_picker = None;
+        self.context_menu = None;
+    }
+
+    /// Open the appropriate interactive picker for a standard Status Bar command ID.
+    /// Returns `true` if a built-in Status Bar picker was opened.
+    pub fn open_picker_for_command(&mut self, command_id: &str) -> bool {
+        self.context_menu = None;
+        match command_id {
+            "editor.action.changeIndentation" => {
+                self.active_picker = Some(StatusBarPicker::indentation());
+                true
+            }
+            "workbench.action.editor.changeEncoding" => {
+                self.active_picker = Some(StatusBarPicker::encoding_action());
+                true
+            }
+            "workbench.action.editor.changeEOL" => {
+                self.active_picker = Some(StatusBarPicker::eol());
+                true
+            }
+            "workbench.action.editor.changeLanguageMode" => {
+                self.active_picker = Some(StatusBarPicker::language_mode(&self.extra_languages));
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Open the right-click context menu allowing the user to hide/show individual items.
+    pub fn open_context_menu(&mut self, anchor: Point) {
+        self.active_picker = None;
+        let entries = self
+            .model
+            .all_items()
+            .iter()
+            .map(|item| {
+                let label = Self::friendly_item_name(item);
+                StatusBarContextMenuEntry {
+                    item_id: item.id.clone(),
+                    label,
+                    visible: !self.model.is_item_hidden(&item.id),
+                }
+            })
+            .collect();
+        self.context_menu = Some(StatusBarContextMenu {
+            anchor,
+            entries,
+            hovered_index: None,
+        });
+    }
+
+    fn friendly_item_name(item: &StatusBarItem) -> String {
+        match item.id.as_str() {
+            STATUS_GIT_BRANCH_ID => "Git Branch".to_string(),
+            STATUS_GIT_SYNC_ID => "Git Sync".to_string(),
+            STATUS_GIT_BLAME_ID => "Git Blame".to_string(),
+            STATUS_TASKS_ID => "Running Tasks".to_string(),
+            STATUS_PROBLEMS_ID => "Problems".to_string(),
+            STATUS_CURSOR_POSITION_ID => "Editor Selection".to_string(),
+            STATUS_INDENTATION_ID => "Editor Indentation".to_string(),
+            STATUS_ENCODING_ID => "Editor Encoding".to_string(),
+            STATUS_EOL_ID => "Editor End of Line".to_string(),
+            STATUS_LANGUAGE_MODE_ID => "Editor Language".to_string(),
+            STATUS_NOTIFICATIONS_ID => "Notifications".to_string(),
+            _ => item
+                .tooltip
+                .clone()
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| item.id.clone()),
         }
     }
 
@@ -224,6 +566,138 @@ impl StatusBarView {
         }
         CursorShape::Default
     }
+
+    /// Render any open interactive Status Bar picker or right-click context menu overlay.
+    pub fn render_overlay(
+        &self,
+        window_bounds: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        if let Some(picker) = &self.active_picker {
+            picker.render(window_bounds, theme, font, scene);
+        }
+        if let Some(menu) = &self.context_menu {
+            menu.render(window_bounds, theme, font, scene);
+        }
+    }
+
+    /// Dispatch input events across open pickers, right-click hide/show context menu, and the bar.
+    pub fn handle_event_with_overlay(
+        &mut self,
+        event: &InputEvent,
+        bar_bounds: Rect,
+        window_bounds: Rect,
+    ) -> EventResult {
+        if let Some(menu) = &mut self.context_menu {
+            match event {
+                InputEvent::KeyDown(k) if k.key == KeyCode::Escape => {
+                    self.context_menu = None;
+                    return EventResult::Consumed;
+                }
+                InputEvent::MouseMove(mm) => {
+                    menu.hovered_index = menu.row_index_at(mm.position, window_bounds);
+                    return EventResult::Consumed;
+                }
+                InputEvent::MouseDown(mouse) => {
+                    if let Some(idx) = menu.row_index_at(mouse.position, window_bounds) {
+                        if let Some(entry) = menu.entries.get_mut(idx) {
+                            let now_visible = self.model.toggle_item_visibility(&entry.item_id);
+                            entry.visible = now_visible;
+                        }
+                        return EventResult::Consumed;
+                    }
+                    self.context_menu = None;
+                    return EventResult::Consumed;
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(picker) = &mut self.active_picker {
+            match event {
+                InputEvent::KeyDown(k) => match k.key {
+                    KeyCode::Escape => {
+                        self.active_picker = None;
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::ArrowDown => {
+                        picker.move_selection(1);
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::ArrowUp => {
+                        picker.move_selection(-1);
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Backspace => {
+                        picker.pop_filter_char();
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Enter => {
+                        if let Some(result) = picker.confirm_selected() {
+                            self.last_picker_result = Some(result);
+                            self.active_picker = None;
+                        }
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Space if !k.modifiers.ctrl && !k.modifiers.alt && !k.modifiers.meta => {
+                        picker.push_filter_char(' ');
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Char(c) if !k.modifiers.ctrl && !k.modifiers.alt && !k.modifiers.meta => {
+                        if let Some(text) = k.text.as_deref().filter(|s| !s.is_empty()) {
+                            for ch in text.chars() {
+                                picker.push_filter_char(ch);
+                            }
+                        } else {
+                            picker.push_filter_char(c);
+                        }
+                        return EventResult::Consumed;
+                    }
+                    _ => return EventResult::Consumed,
+                },
+                InputEvent::MouseMove(mm) => {
+                    let rect = picker.bounds(window_bounds);
+                    if rect.contains(mm.position) {
+                        let rel_y = mm.position.y - (rect.min_y() + StatusBarPicker::HEADER_H + 2.0);
+                        if rel_y >= 0.0 {
+                            let row = (rel_y / StatusBarPicker::ROW_H).floor() as usize;
+                            let idx = picker.scroll_offset + row;
+                            if idx < picker.filtered_indices().len() {
+                                picker.selected_index = idx;
+                            }
+                        }
+                        return EventResult::Consumed;
+                    }
+                }
+                InputEvent::MouseDown(mouse) if mouse.button == MouseButton::Left => {
+                    let rect = picker.bounds(window_bounds);
+                    if rect.contains(mouse.position) {
+                        let rel_y =
+                            mouse.position.y - (rect.min_y() + StatusBarPicker::HEADER_H + 2.0);
+                        if rel_y >= 0.0 {
+                            let row = (rel_y / StatusBarPicker::ROW_H).floor() as usize;
+                            let idx = picker.scroll_offset + row;
+                            if idx < picker.filtered_indices().len() {
+                                picker.selected_index = idx;
+                                if let Some(result) = picker.confirm_selected() {
+                                    self.last_picker_result = Some(result);
+                                    self.active_picker = None;
+                                }
+                            }
+                        }
+                        return EventResult::Consumed;
+                    }
+                    self.active_picker = None;
+                    return EventResult::Consumed;
+                }
+                _ => {}
+            }
+        }
+
+        self.handle_event(event, bar_bounds)
+    }
 }
 
 impl View for StatusBarView {
@@ -274,12 +748,17 @@ impl View for StatusBarView {
             if !bounds.contains(mouse.position) {
                 return EventResult::Ignored;
             }
+            if mouse.button == MouseButton::Right {
+                self.open_context_menu(mouse.position);
+                return EventResult::Consumed;
+            }
             let font = self.last_font.read().clone();
             let rects = self.item_rects(bounds, &font);
 
             for (item, rect) in rects {
                 if rect.contains(mouse.position) {
                     if let Some(cmd) = item.command {
+                        let _ = self.open_picker_for_command(&cmd);
                         self.last_action = Some(StatusBarAction::ExecuteCommand(cmd));
                         return EventResult::Consumed;
                     }
@@ -295,7 +774,8 @@ impl View for StatusBarView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustcode_platform::render::MouseEvent;
+    use rustcode_platform::keybindings::Modifiers;
+    use rustcode_platform::render::{KeyEvent, MouseEvent};
 
     #[test]
     fn test_status_bar_priority_ordering() {
@@ -357,7 +837,7 @@ mod tests {
         // Click git item
         let click_ev = InputEvent::MouseDown(MouseEvent::new(
             Point::new(12.0, 585.0),
-            rustcode_platform::render::MouseButton::Left,
+            MouseButton::Left,
         ));
         let res = view.handle_event(&click_ev, bounds);
         assert_eq!(res, EventResult::Consumed);
@@ -397,9 +877,170 @@ mod tests {
         assert!(bar.item(STATUS_TASKS_ID).is_none());
 
         bar.set_git_branch(Some("feature/m5"), true);
-        assert_eq!(bar.item(STATUS_GIT_BRANCH_ID).unwrap().text, "$(git-branch) feature/m5*");
+        assert_eq!(
+            bar.item(STATUS_GIT_BRANCH_ID).unwrap().text,
+            "$(git-branch) feature/m5*"
+        );
 
         bar.set_git_branch(None, false);
         assert!(bar.item(STATUS_GIT_BRANCH_ID).is_none());
+    }
+
+    #[test]
+    fn test_status_bar_standard_items_formatting() {
+        let mut bar = StatusBar::new();
+
+        bar.set_cursor_position(12, 5, 0, 0, 1);
+        assert_eq!(bar.item(STATUS_CURSOR_POSITION_ID).unwrap().text, "Ln 12, Col 5");
+        assert_eq!(
+            bar.item(STATUS_CURSOR_POSITION_ID).unwrap().command.as_deref(),
+            Some("workbench.action.gotoLine")
+        );
+
+        bar.set_cursor_position(12, 5, 9, 1, 1);
+        assert_eq!(
+            bar.item(STATUS_CURSOR_POSITION_ID).unwrap().text,
+            "Ln 12, Col 5 (9 selected)"
+        );
+
+        bar.set_cursor_position(12, 5, 42, 3, 1);
+        assert_eq!(
+            bar.item(STATUS_CURSOR_POSITION_ID).unwrap().text,
+            "Ln 12, Col 5 (3 lines, 42 characters selected)"
+        );
+
+        bar.set_cursor_position(12, 5, 0, 0, 4);
+        assert_eq!(bar.item(STATUS_CURSOR_POSITION_ID).unwrap().text, "4 selections");
+
+        bar.set_indentation(true, 4);
+        assert_eq!(bar.item(STATUS_INDENTATION_ID).unwrap().text, "Spaces: 4");
+        bar.set_indentation(false, 2);
+        assert_eq!(bar.item(STATUS_INDENTATION_ID).unwrap().text, "Tab Size: 2");
+
+        bar.set_encoding(TextEncoding::Utf16Le);
+        assert_eq!(bar.item(STATUS_ENCODING_ID).unwrap().text, "UTF-16 LE");
+
+        bar.set_eol(LineEnding::CrLf);
+        assert_eq!(bar.item(STATUS_EOL_ID).unwrap().text, "CRLF");
+
+        bar.set_language_mode("typescriptreact", None);
+        assert_eq!(
+            bar.item(STATUS_LANGUAGE_MODE_ID).unwrap().text,
+            "TypeScript React"
+        );
+
+        bar.set_notifications(3, false);
+        assert_eq!(bar.item(STATUS_NOTIFICATIONS_ID).unwrap().text, "$(bell-dot) 3");
+        bar.set_notifications(0, true);
+        assert_eq!(bar.item(STATUS_NOTIFICATIONS_ID).unwrap().text, "$(bell-slash)");
+
+        bar.set_git_sync(true, 2, 1, true, false);
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().text, "$(sync) ↓1 ↑2");
+        assert_eq!(bar.item(STATUS_GIT_SYNC_ID).unwrap().command.as_deref(), Some("git.sync"));
+
+        bar.set_git_sync(true, 0, 0, false, false);
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().text,
+            "$(cloud-upload) Publish Branch"
+        );
+        assert_eq!(
+            bar.item(STATUS_GIT_SYNC_ID).unwrap().command.as_deref(),
+            Some("git.publish")
+        );
+    }
+
+    #[test]
+    fn test_status_bar_interactive_pickers_encoding_43_and_languages_58() {
+        let mut view = StatusBarView::default();
+        let bar_bounds = Rect::from_xywh(0.0, 578.0, 1000.0, 22.0);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+
+        // 1. Encoding picker: step 1 Reopen -> step 2 lists all 43 TextEncoding values
+        assert!(view.open_picker_for_command("workbench.action.editor.changeEncoding"));
+        let enter = InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+        view.handle_event_with_overlay(&enter, bar_bounds, win_bounds);
+        let enc_picker = view.active_picker.as_ref().unwrap();
+        assert_eq!(enc_picker.items.len(), 43);
+        view.active_picker.as_mut().unwrap().set_filter("utf16le");
+        view.handle_event_with_overlay(&enter, bar_bounds, win_bounds);
+        assert_eq!(
+            view.take_picker_result(),
+            Some(StatusBarPickerResult::ReopenWithEncoding(TextEncoding::Utf16Le))
+        );
+
+        // 2. Language Mode picker: Auto Detect + 58 built-in languages = 59+ items
+        assert!(view.open_picker_for_command("workbench.action.editor.changeLanguageMode"));
+        assert!(view.active_picker.as_ref().unwrap().items.len() >= 59);
+        view.active_picker.as_mut().unwrap().set_filter("typescriptreact");
+        view.handle_event_with_overlay(&enter, bar_bounds, win_bounds);
+        assert_eq!(
+            view.take_picker_result(),
+            Some(StatusBarPickerResult::ChangeLanguageMode(Some(
+                "typescriptreact".to_string()
+            )))
+        );
+
+        // 3. Indentation picker: Indent Using Spaces -> select width 2
+        assert!(view.open_picker_for_command("editor.action.changeIndentation"));
+        view.handle_event_with_overlay(&enter, bar_bounds, win_bounds);
+        let up = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none()));
+        view.handle_event_with_overlay(&up, bar_bounds, win_bounds); // 4 -> 3
+        view.handle_event_with_overlay(&up, bar_bounds, win_bounds); // 3 -> 2
+        view.handle_event_with_overlay(&enter, bar_bounds, win_bounds);
+        assert_eq!(
+            view.take_picker_result(),
+            Some(StatusBarPickerResult::IndentUsingSpaces(2))
+        );
+
+        // 4. EOL picker: select CRLF
+        assert!(view.open_picker_for_command("workbench.action.editor.changeEOL"));
+        let down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none()));
+        view.handle_event_with_overlay(&down, bar_bounds, win_bounds);
+        view.handle_event_with_overlay(&enter, bar_bounds, win_bounds);
+        assert_eq!(
+            view.take_picker_result(),
+            Some(StatusBarPickerResult::ChangeEol(LineEnding::CrLf))
+        );
+    }
+
+    #[test]
+    fn test_status_bar_right_click_hide_show_persistence() {
+        let mut bar = StatusBar::new();
+        bar.set_indentation(true, 4);
+        bar.set_encoding(TextEncoding::Utf8);
+        bar.set_eol(LineEnding::Lf);
+
+        let mut view = StatusBarView::new(bar);
+        let bar_bounds = Rect::from_xywh(0.0, 578.0, 1000.0, 22.0);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+
+        // Right-click on status bar opens hide/show context menu
+        let rclick = InputEvent::MouseDown(MouseEvent::new(
+            Point::new(500.0, 588.0),
+            MouseButton::Right,
+        ));
+        assert_eq!(
+            view.handle_event_with_overlay(&rclick, bar_bounds, win_bounds),
+            EventResult::Consumed
+        );
+        let menu_bounds = view.context_menu.as_ref().unwrap().bounds(win_bounds);
+        let first_id = view.context_menu.as_ref().unwrap().entries[0].item_id.clone();
+
+        // Click first menu item -> hides it
+        let click_first = InputEvent::MouseDown(MouseEvent::new(
+            Point::new(menu_bounds.min_x() + 16.0, menu_bounds.min_y() + 12.0),
+            MouseButton::Left,
+        ));
+        view.handle_event_with_overlay(&click_first, bar_bounds, win_bounds);
+        assert!(view.model.is_item_hidden(&first_id));
+        assert!(view.model.right_items().iter().all(|i| i.id != first_id));
+
+        // Hidden item IDs round-trip cleanly for persistence
+        let persisted = view.model.hidden_item_ids();
+        assert_eq!(persisted, vec![first_id.clone()]);
+        let mut restored = StatusBar::new();
+        restored.set_indentation(true, 4);
+        restored.set_hidden_item_ids(persisted);
+        assert!(restored.is_item_hidden(&first_id));
     }
 }

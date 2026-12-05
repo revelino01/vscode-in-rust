@@ -1,15 +1,16 @@
-//! Editor breadcrumbs bar showing workspace-relative path and enclosing symbol hierarchy.
+//! Editor breadcrumbs bar showing workspace-relative path, enclosing symbol hierarchy,
+//! and clickable sibling picker dropdowns (`Ctrl+Shift+.`).
 
 use crate::search::search_document_symbols;
 use crate::workspace::Workspace;
 use parking_lot::RwLock;
 use rustcode_platform::render::{
-    FileIcons, FILE_ICON_ADVANCE,
-    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
-    InputEvent, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FileIcons,
+    FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    Shadow, View, WorkbenchThemeStyles, FILE_ICON_ADVANCE,
 };
 use rustcode_protocols::lsp::types::SymbolKind;
-use std::path::{Component, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreadcrumbKind {
@@ -31,6 +32,126 @@ pub struct BreadcrumbItem {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BreadcrumbsAction {
     SelectItem { index: usize, item: BreadcrumbItem },
+    NavigateToFile(PathBuf),
+    NavigateToSymbol {
+        path: Option<PathBuf>,
+        line: usize,
+        column: usize,
+    },
+}
+
+/// Cached document symbol used to populate symbol breadcrumb sibling/child pickers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreadcrumbCachedSymbol {
+    pub name: String,
+    pub kind: SymbolKind,
+    pub container_name: Option<String>,
+    pub path: Option<PathBuf>,
+    pub line: usize,
+    pub column: usize,
+}
+
+/// A single row displayed inside a Breadcrumb sibling picker dropdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BreadcrumbPickerEntry {
+    pub label: String,
+    pub kind: BreadcrumbKind,
+    pub path: Option<PathBuf>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub is_current: bool,
+    pub detail: Option<String>,
+}
+
+/// Interactive dropdown state for a clicked or `Ctrl+Shift+.`-focused breadcrumb segment.
+#[derive(Debug, Clone, Default)]
+pub struct BreadcrumbPickerState {
+    pub open: bool,
+    pub anchor_index: usize,
+    pub entries: Vec<BreadcrumbPickerEntry>,
+    pub selected_index: usize,
+    pub scroll_offset: usize,
+    pub filter_query: String,
+}
+
+impl BreadcrumbPickerState {
+    pub const WIDTH: f32 = 280.0;
+    pub const ROW_H: f32 = 22.0;
+    pub const FILTER_H: f32 = 24.0;
+    pub const MAX_VISIBLE_ROWS: usize = 12;
+
+    pub fn filtered_indices(&self) -> Vec<usize> {
+        let q = self.filter_query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return (0..self.entries.len()).collect();
+        }
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                let lower = e.label.to_ascii_lowercase();
+                if lower.contains(&q) {
+                    return true;
+                }
+                // Subsequence match fallback
+                let mut chars = q.chars().peekable();
+                for c in lower.chars() {
+                    if chars.peek() == Some(&c) {
+                        chars.next();
+                    }
+                }
+                chars.peek().is_none()
+            })
+            .map(|(idx, _)| idx)
+            .collect()
+    }
+
+    pub fn move_selection(&mut self, delta: isize) {
+        let count = self.filtered_indices().len();
+        if count == 0 {
+            self.selected_index = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let next = if delta >= 0 {
+            (self.selected_index + (delta as usize)) % count
+        } else {
+            let step = (-delta) as usize % count;
+            (self.selected_index + count - step) % count
+        };
+        self.selected_index = next;
+        if self.selected_index < self.scroll_offset {
+            self.scroll_offset = self.selected_index;
+        } else if self.selected_index >= self.scroll_offset + Self::MAX_VISIBLE_ROWS {
+            self.scroll_offset = self.selected_index + 1 - Self::MAX_VISIBLE_ROWS;
+        }
+    }
+
+    pub fn selected_entry(&self) -> Option<&BreadcrumbPickerEntry> {
+        let filtered = self.filtered_indices();
+        let &raw_idx = filtered.get(self.selected_index)?;
+        self.entries.get(raw_idx)
+    }
+
+    pub fn push_filter_char(&mut self, ch: char) {
+        self.filter_query.push(ch);
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn pop_filter_char(&mut self) {
+        self.filter_query.pop();
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.entries.clear();
+        self.filter_query.clear();
+        self.selected_index = 0;
+        self.scroll_offset = 0;
+    }
 }
 
 pub struct BreadcrumbsBar {
@@ -40,6 +161,10 @@ pub struct BreadcrumbsBar {
     pub last_action: Option<BreadcrumbsAction>,
     last_font: RwLock<FontMetrics>,
     pub file_icons: FileIcons,
+    /// Open sibling/child picker dropdown state.
+    pub picker: BreadcrumbPickerState,
+    /// Document outline symbols cached during `update(...)` for symbol sibling pickers.
+    pub cached_symbols: Vec<BreadcrumbCachedSymbol>,
 }
 
 impl Default for BreadcrumbsBar {
@@ -57,6 +182,8 @@ impl BreadcrumbsBar {
             last_action: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
             file_icons: FileIcons::default(),
+            picker: BreadcrumbPickerState::default(),
+            cached_symbols: Vec::new(),
         }
     }
 
@@ -64,6 +191,202 @@ impl BreadcrumbsBar {
         self.items.clear();
         self.selected_index = None;
         self.item_bounds.write().clear();
+        self.picker.close();
+        self.cached_symbols.clear();
+    }
+
+    pub fn is_picker_open(&self) -> bool {
+        self.picker.open
+    }
+
+    pub fn close_picker(&mut self) {
+        self.picker.close();
+    }
+
+    /// Focus breadcrumbs and open the sibling picker (`Ctrl+Shift+.`), defaulting to the
+    /// last segment when `index` is `None`.
+    pub fn focus_and_open_picker(&mut self, index: Option<usize>) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let target = index
+            .unwrap_or_else(|| self.selected_index.unwrap_or(self.items.len() - 1))
+            .min(self.items.len() - 1);
+        self.open_picker_for_index(target)
+    }
+
+    /// Populate and open the sibling picker dropdown anchored at breadcrumb segment `index`.
+    pub fn open_picker_for_index(&mut self, index: usize) -> bool {
+        let Some(item) = self.items.get(index).cloned() else {
+            return false;
+        };
+        self.selected_index = Some(index);
+        let entries = self.build_picker_entries_for_item(&item);
+        let current_idx = entries.iter().position(|e| e.is_current).unwrap_or(0);
+        self.picker = BreadcrumbPickerState {
+            open: true,
+            anchor_index: index,
+            entries,
+            selected_index: current_idx,
+            scroll_offset: current_idx.saturating_sub(BreadcrumbPickerState::MAX_VISIBLE_ROWS / 2),
+            filter_query: String::new(),
+        };
+        true
+    }
+
+    fn list_directory_entries(
+        dir: &Path,
+        current_path: Option<&Path>,
+    ) -> Vec<BreadcrumbPickerEntry> {
+        let Ok(read_dir) = std::fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<(bool, String, PathBuf)> = read_dir
+            .filter_map(|e| e.ok())
+            .map(|e| {
+                let p = e.path();
+                let is_dir = e.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+                let name = e.file_name().to_string_lossy().into_owned();
+                (is_dir, name, p)
+            })
+            .filter(|(_, name, _)| name != ".git" && name != "node_modules" && name != "target")
+            .collect();
+
+        entries.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()))
+        });
+
+        entries
+            .into_iter()
+            .map(|(is_dir, name, path)| {
+                let is_current = current_path
+                    .is_some_and(|cur| rustcode_platform::paths_equivalent(&path, cur));
+                BreadcrumbPickerEntry {
+                    label: name,
+                    kind: if is_dir {
+                        BreadcrumbKind::Folder
+                    } else {
+                        BreadcrumbKind::File
+                    },
+                    path: Some(path),
+                    line: None,
+                    column: None,
+                    is_current,
+                    detail: None,
+                }
+            })
+            .collect()
+    }
+
+    fn build_picker_entries_for_item(&self, item: &BreadcrumbItem) -> Vec<BreadcrumbPickerEntry> {
+        match item.kind {
+            BreadcrumbKind::Workspace => {
+                if let Some(dir) = item.path.as_deref() {
+                    Self::list_directory_entries(dir, None)
+                } else {
+                    Vec::new()
+                }
+            }
+            BreadcrumbKind::Folder | BreadcrumbKind::File => {
+                if let Some(path) = item.path.as_deref() {
+                    if let Some(parent) = path.parent() {
+                        return Self::list_directory_entries(parent, Some(path));
+                    }
+                }
+                Vec::new()
+            }
+            BreadcrumbKind::Symbol(_) => {
+                if self.cached_symbols.is_empty() {
+                    return Vec::new();
+                }
+                let matched = self.cached_symbols.iter().find(|s| {
+                    s.name == item.label && item.line.is_none_or(|l| s.line == l)
+                });
+                let target_container = matched.and_then(|s| s.container_name.clone());
+
+                // Include siblings sharing the same container plus direct children when clicking a container symbol.
+                let mut list: Vec<&BreadcrumbCachedSymbol> = self
+                    .cached_symbols
+                    .iter()
+                    .filter(|s| {
+                        s.container_name == target_container
+                            || s.container_name.as_deref() == Some(item.label.as_str())
+                    })
+                    .collect();
+                if list.is_empty() {
+                    list = self.cached_symbols.iter().collect();
+                }
+                list.into_iter()
+                    .map(|sym| {
+                        let is_current = sym.name == item.label
+                            && item.line.is_none_or(|l| sym.line == l);
+                        BreadcrumbPickerEntry {
+                            label: sym.name.clone(),
+                            kind: BreadcrumbKind::Symbol(sym.kind),
+                            path: sym.path.clone(),
+                            line: Some(sym.line),
+                            column: Some(sym.column),
+                            is_current,
+                            detail: sym.container_name.clone(),
+                        }
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Confirm the currently selected entry inside the open sibling picker dropdown.
+    pub fn confirm_picker_selection(&mut self) -> Option<BreadcrumbsAction> {
+        let entry = self.picker.selected_entry()?.clone();
+        match entry.kind {
+            BreadcrumbKind::Folder | BreadcrumbKind::Workspace => {
+                if let Some(dir) = entry.path.as_deref() {
+                    let children = Self::list_directory_entries(dir, None);
+                    if !children.is_empty() {
+                        self.picker.entries = children;
+                        self.picker.selected_index = 0;
+                        self.picker.scroll_offset = 0;
+                        self.picker.filter_query.clear();
+                        return None;
+                    }
+                }
+                let idx = self.picker.anchor_index;
+                self.picker.close();
+                let act = BreadcrumbsAction::SelectItem {
+                    index: idx,
+                    item: BreadcrumbItem {
+                        label: entry.label,
+                        kind: entry.kind,
+                        path: entry.path,
+                        line: entry.line,
+                        column: entry.column,
+                    },
+                };
+                self.last_action = Some(act.clone());
+                Some(act)
+            }
+            BreadcrumbKind::File => {
+                self.picker.close();
+                if let Some(path) = entry.path {
+                    let act = BreadcrumbsAction::NavigateToFile(path);
+                    self.last_action = Some(act.clone());
+                    Some(act)
+                } else {
+                    None
+                }
+            }
+            BreadcrumbKind::Symbol(_) => {
+                self.picker.close();
+                let act = BreadcrumbsAction::NavigateToSymbol {
+                    path: entry.path,
+                    line: entry.line.unwrap_or(0),
+                    column: entry.column.unwrap_or(0),
+                };
+                self.last_action = Some(act.clone());
+                Some(act)
+            }
+        }
     }
 
     pub fn update(
@@ -76,6 +399,7 @@ impl BreadcrumbsBar {
         self.items.clear();
         self.selected_index = None;
         self.item_bounds.write().clear();
+        self.cached_symbols.clear();
 
         // Special non-file URIs such as rustcode://settings, untitled://..., or untitled:Untitled-1
         if (uri.contains("://") && !rustcode_platform::is_file_uri(uri))
@@ -195,6 +519,18 @@ impl BreadcrumbsBar {
 
         if let Some((content, cursor_line)) = content_and_cursor {
             let symbols = search_document_symbols(content, path);
+            self.cached_symbols = symbols
+                .iter()
+                .map(|s| BreadcrumbCachedSymbol {
+                    name: s.name.clone(),
+                    kind: s.kind,
+                    container_name: s.container_name.clone(),
+                    path: Some(path.to_path_buf()),
+                    line: s.location.range.start.line as usize,
+                    column: s.location.range.start.character as usize,
+                })
+                .collect();
+
             if let Some(sym) = symbols
                 .iter()
                 .rfind(|s| s.location.range.start.line as usize <= cursor_line)
@@ -269,6 +605,311 @@ impl BreadcrumbsBar {
             cur_x += label_w + sep_w;
         }
         rects
+    }
+
+    /// Compute the viewport-clamped dropdown overlay rectangle for the open sibling picker.
+    pub fn picker_rect(
+        &self,
+        bar_bounds: Rect,
+        window_bounds: Rect,
+        font: &FontMetrics,
+    ) -> Option<Rect> {
+        if !self.picker.open || !bar_bounds.is_finite_positive() {
+            return None;
+        }
+        let rects = self.compute_item_rects(bar_bounds, font);
+        let anchor = rects
+            .iter()
+            .find(|(idx, _)| *idx == self.picker.anchor_index)
+            .map(|(_, r)| *r)
+            .unwrap_or(bar_bounds);
+
+        let visible_rows = self
+            .picker
+            .filtered_indices()
+            .len()
+            .clamp(1, BreadcrumbPickerState::MAX_VISIBLE_ROWS);
+        let filter_h = if self.picker.filter_query.is_empty() {
+            0.0
+        } else {
+            BreadcrumbPickerState::FILTER_H
+        };
+        let w = BreadcrumbPickerState::WIDTH.min(window_bounds.width().max(160.0));
+        let raw_h = filter_h + (visible_rows as f32) * BreadcrumbPickerState::ROW_H + 8.0;
+        let x = anchor
+            .min_x()
+            .min((window_bounds.max_x() - w - 4.0).max(window_bounds.min_x()))
+            .max(window_bounds.min_x() + 4.0);
+        let y = bar_bounds.max_y() + 1.0;
+        let h = raw_h.min((window_bounds.max_y() - y - 4.0).max(BreadcrumbPickerState::ROW_H));
+        Some(Rect::from_xywh(x, y, w, h))
+    }
+
+    /// Render the clickable sibling picker dropdown overlay into `scene`.
+    pub fn render_picker(
+        &self,
+        bar_bounds: Rect,
+        window_bounds: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        let Some(rect) = self.picker_rect(bar_bounds, window_bounds, font) else {
+            return;
+        };
+
+        scene.push_shadow(Shadow {
+            bounds: rect,
+            offset: Point::new(0.0, 3.0),
+            blur: 10.0,
+            spread: 0.0,
+            color: Rgba::new(0.0, 0.0, 0.0, 0.4),
+        });
+        scene.push_finite_quad(
+            Quad::new(rect)
+                .with_background(theme.command_palette_bg)
+                .with_border_edges(theme.command_palette_border, Edges::all(1.0)),
+        );
+
+        let mut y = rect.min_y() + 4.0;
+        if !self.picker.filter_query.is_empty() {
+            let filter_rect = Rect::from_xywh(
+                rect.min_x() + 4.0,
+                y,
+                (rect.width() - 8.0).max(0.0),
+                BreadcrumbPickerState::FILTER_H - 4.0,
+            );
+            scene.push_finite_quad(
+                Quad::new(filter_rect)
+                    .with_background(theme.widgets.input_bg)
+                    .with_border(theme.activity_bar_active_border, 1.0),
+            );
+            let fy =
+                filter_rect.min_y() + ((filter_rect.height() - font.line_height) * 0.5).max(0.0);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    self.picker.filter_query.clone(),
+                    Point::new(filter_rect.min_x() + 6.0, fy),
+                    filter_rect,
+                    theme.command_palette_fg,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
+            y += BreadcrumbPickerState::FILTER_H;
+        }
+
+        let filtered = self.picker.filtered_indices();
+        if filtered.is_empty() {
+            let empty_y = y + ((BreadcrumbPickerState::ROW_H - font.line_height) * 0.5).max(0.0);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "No matching items".to_string(),
+                    Point::new(rect.min_x() + 10.0, empty_y),
+                    rect,
+                    theme.breadcrumb_fg,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
+            return;
+        }
+
+        let item_font_size = font.font_size * 0.9;
+        for (vis_idx, &entry_idx) in filtered
+            .iter()
+            .skip(self.picker.scroll_offset)
+            .take(BreadcrumbPickerState::MAX_VISIBLE_ROWS)
+            .enumerate()
+        {
+            let flat_idx = self.picker.scroll_offset + vis_idx;
+            let Some(entry) = self.picker.entries.get(entry_idx) else {
+                continue;
+            };
+            let row_rect = Rect::from_xywh(
+                rect.min_x() + 2.0,
+                y,
+                rect.width() - 4.0,
+                BreadcrumbPickerState::ROW_H,
+            );
+            if flat_idx == self.picker.selected_index {
+                scene.push_finite_quad(
+                    Quad::new(row_rect).with_background(theme.command_palette_selected_bg),
+                );
+            }
+            let ty = y + ((BreadcrumbPickerState::ROW_H - font.line_height) * 0.5).max(0.0);
+            let fg = if entry.is_current || flat_idx == self.picker.selected_index {
+                theme.breadcrumb_focus_fg
+            } else {
+                theme.command_palette_fg
+            };
+            let prefix = match entry.kind {
+                BreadcrumbKind::Folder | BreadcrumbKind::Workspace => "$(folder) ",
+                BreadcrumbKind::File => "$(file) ",
+                BreadcrumbKind::Symbol(_) => "$(symbol-method) ",
+            };
+            let _ = push_label_glyph_runs(
+                scene,
+                &format!("{prefix}{}", entry.label),
+                Point::new(row_rect.min_x() + 8.0, ty),
+                row_rect,
+                font,
+                item_font_size,
+                fg,
+                entry.is_current,
+                false,
+                false,
+            );
+            y += BreadcrumbPickerState::ROW_H;
+        }
+    }
+
+    pub fn cursor_shape_at_with_overlay(
+        &self,
+        pos: Point,
+        bar_bounds: Rect,
+        window_bounds: Rect,
+    ) -> CursorShape {
+        let font = self.last_font.read().clone();
+        if let Some(pr) = self.picker_rect(bar_bounds, window_bounds, &font) {
+            if pr.contains(pos) {
+                return CursorShape::Pointer;
+            }
+        }
+        if bar_bounds.is_finite_positive() && bar_bounds.contains(pos) {
+            CursorShape::Pointer
+        } else {
+            CursorShape::Default
+        }
+    }
+
+    /// Dispatch input events for both the Breadcrumbs bar AND its open sibling picker overlay
+    /// (including `Ctrl+Shift+.`, filter-on-type, Up/Down/Left/Right/Enter/Esc, and clicks).
+    pub fn handle_event_with_overlay(
+        &mut self,
+        event: &InputEvent,
+        bar_bounds: Rect,
+        window_bounds: Rect,
+    ) -> EventResult {
+        // Global shortcut `Ctrl+Shift+.` opens & focuses the breadcrumb picker.
+        if let InputEvent::KeyDown(k) = event {
+            if (k.modifiers.ctrl || k.modifiers.meta)
+                && k.modifiers.shift
+                && matches!(k.key, KeyCode::Char('.') | KeyCode::Char('>'))
+                && self.focus_and_open_picker(None)
+            {
+                return EventResult::Consumed;
+            }
+        }
+
+        if self.picker.open {
+            let font = self.last_font.read().clone();
+            match event {
+                InputEvent::KeyDown(k) => match k.key {
+                    KeyCode::Escape => {
+                        if !self.picker.filter_query.is_empty() {
+                            self.picker.filter_query.clear();
+                            self.picker.selected_index = 0;
+                            self.picker.scroll_offset = 0;
+                        } else {
+                            self.picker.close();
+                        }
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::ArrowDown => {
+                        self.picker.move_selection(1);
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::ArrowUp => {
+                        self.picker.move_selection(-1);
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::ArrowLeft if !self.items.is_empty() => {
+                        let prev = self.picker.anchor_index.saturating_sub(1);
+                        self.open_picker_for_index(prev);
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::ArrowRight if !self.items.is_empty() => {
+                        let next = (self.picker.anchor_index + 1).min(self.items.len() - 1);
+                        self.open_picker_for_index(next);
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Enter => {
+                        let _ = self.confirm_picker_selection();
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Backspace => {
+                        self.picker.pop_filter_char();
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Space if !k.modifiers.ctrl && !k.modifiers.alt && !k.modifiers.meta => {
+                        self.picker.push_filter_char(' ');
+                        return EventResult::Consumed;
+                    }
+                    KeyCode::Char(ch)
+                        if !k.modifiers.ctrl && !k.modifiers.alt && !k.modifiers.meta =>
+                    {
+                        if let Some(text) = k.text.as_deref().filter(|s| !s.is_empty()) {
+                            for c in text.chars() {
+                                self.picker.push_filter_char(c);
+                            }
+                        } else {
+                            self.picker.push_filter_char(ch);
+                        }
+                        return EventResult::Consumed;
+                    }
+                    _ => return EventResult::Consumed,
+                },
+                InputEvent::MouseMove(mm) => {
+                    if let Some(pr) = self.picker_rect(bar_bounds, window_bounds, &font) {
+                        if pr.contains(mm.position) {
+                            let filter_h = if self.picker.filter_query.is_empty() {
+                                0.0
+                            } else {
+                                BreadcrumbPickerState::FILTER_H
+                            };
+                            let rel_y = mm.position.y - (pr.min_y() + 4.0 + filter_h);
+                            if rel_y >= 0.0 {
+                                let row = (rel_y / BreadcrumbPickerState::ROW_H).floor() as usize;
+                                let idx = self.picker.scroll_offset + row;
+                                if idx < self.picker.filtered_indices().len() {
+                                    self.picker.selected_index = idx;
+                                }
+                            }
+                            return EventResult::Consumed;
+                        }
+                    }
+                }
+                InputEvent::MouseDown(mouse) if mouse.button == MouseButton::Left => {
+                    if let Some(pr) = self.picker_rect(bar_bounds, window_bounds, &font) {
+                        if pr.contains(mouse.position) {
+                            let filter_h = if self.picker.filter_query.is_empty() {
+                                0.0
+                            } else {
+                                BreadcrumbPickerState::FILTER_H
+                            };
+                            let rel_y = mouse.position.y - (pr.min_y() + 4.0 + filter_h);
+                            if rel_y >= 0.0 {
+                                let row = (rel_y / BreadcrumbPickerState::ROW_H).floor() as usize;
+                                let idx = self.picker.scroll_offset + row;
+                                if idx < self.picker.filtered_indices().len() {
+                                    self.picker.selected_index = idx;
+                                    let _ = self.confirm_picker_selection();
+                                }
+                            }
+                            return EventResult::Consumed;
+                        }
+                    }
+                    if !bar_bounds.contains(mouse.position) {
+                        self.picker.close();
+                        return EventResult::Consumed;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        self.handle_event(event, bar_bounds)
     }
 }
 
@@ -384,6 +1025,11 @@ impl View for BreadcrumbsBar {
                 for (idx, rect) in rects {
                     if rect.contains(mouse.position) {
                         if let Some(item) = self.items.get(idx).cloned() {
+                            if self.picker.open && self.picker.anchor_index == idx {
+                                self.picker.close();
+                            } else {
+                                self.open_picker_for_index(idx);
+                            }
                             self.selected_index = Some(idx);
                             self.last_action =
                                 Some(BreadcrumbsAction::SelectItem { index: idx, item });
@@ -402,7 +1048,7 @@ impl View for BreadcrumbsBar {
 mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
-    use rustcode_platform::render::{MouseButton, MouseEvent};
+    use rustcode_platform::render::{KeyEvent, MouseButton, MouseEvent};
 
     #[test]
     fn test_breadcrumbs_workspace_relative_and_rust_symbols() {
@@ -435,7 +1081,12 @@ mod tests {
         assert_eq!(bar.items[0].label, "Settings");
         assert!(bar.items[0].path.is_none());
 
-        bar.update("file:///tmp/demo/app.py", "app.py", None, Some(("class Runner:\n    def run(self):\n        pass\n", 2)));
+        bar.update(
+            "file:///tmp/demo/app.py",
+            "app.py",
+            None,
+            Some(("class Runner:\n    def run(self):\n        pass\n", 2)),
+        );
         let labels: Vec<&str> = bar.items.iter().map(|i| i.label.as_str()).collect();
         assert_eq!(labels, vec!["tmp", "demo", "app.py", "Runner", "run"]);
 
@@ -488,6 +1139,7 @@ mod tests {
                 assert_eq!(item.label, "alpha");
                 assert_eq!(item.line, Some(0));
             }
+            other => panic!("unexpected action: {other:?}"),
         }
     }
 
@@ -512,13 +1164,11 @@ mod tests {
         let theme = WorkbenchThemeStyles::dark_default();
         let font = FontMetrics::default_monospace();
 
-        // 1. Render initial file at bounds_a (sidebar open: x = 298.0)
         bar.update("file:///proj/a.rs", "a.rs", Some(&ws), None);
         let bounds_a = Rect::from_xywh(298.0, 35.0, 600.0, 22.0);
         bar.render(bounds_a, &theme, &font, &mut Scene::new());
         assert!(!bar.item_bounds.read().is_empty());
 
-        // 2. Update to file with symbol WITHOUT calling render() -> item_bounds cleared and click still hits symbol
         bar.update(
             "file:///proj/longer_subdir/mod_file.rs",
             "mod_file.rs",
@@ -542,9 +1192,9 @@ mod tests {
                 assert_eq!(*index, sym_idx);
                 assert_eq!(item.label, "target_fn");
             }
+            other => panic!("unexpected action: {other:?}"),
         }
 
-        // 3. Shift bounds (e.g. sidebar toggled closed: x = 48.0) WITHOUT calling render()
         bar.last_action = None;
         let bounds_shifted = Rect::from_xywh(48.0, 35.0, 850.0, 22.0);
         let rects_shifted = bar.compute_item_rects(bounds_shifted, &font);
@@ -555,12 +1205,16 @@ mod tests {
             modifiers: Modifiers::default(),
             click_count: 1,
         });
-        assert_eq!(bar.handle_event(&click_shifted, bounds_shifted), EventResult::Consumed);
+        assert_eq!(
+            bar.handle_event(&click_shifted, bounds_shifted),
+            EventResult::Consumed
+        );
         match bar.last_action.as_ref().unwrap() {
             BreadcrumbsAction::SelectItem { index, item } => {
                 assert_eq!(*index, shifted_idx);
                 assert_eq!(item.label, "target_fn");
             }
+            other => panic!("unexpected action: {other:?}"),
         }
     }
 
@@ -618,5 +1272,118 @@ mod tests {
             bar.render(bad_bounds, &theme, &font, &mut scene);
             assert!(scene.is_empty());
         }
+    }
+
+    #[test]
+    fn test_breadcrumbs_sibling_picker_files_symbols_filter_and_keyboard() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_bc_picker_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let src_dir = tmp.join("src");
+        std::fs::create_dir_all(src_dir.join("sub")).unwrap();
+        let file_a = src_dir.join("alpha.rs");
+        let file_b = src_dir.join("beta.rs");
+        let code = "pub fn first_fn() {}\npub fn second_fn() {}\npub fn third_fn() {}\n";
+        std::fs::write(&file_a, code).unwrap();
+        std::fs::write(&file_b, "pub fn other() {}\n").unwrap();
+
+        let ws = Workspace::from_folder(tmp.clone());
+        let mut bar = BreadcrumbsBar::new();
+        let uri_a = rustcode_platform::path_to_file_uri(&file_a);
+        bar.update(&uri_a, "alpha.rs", Some(&ws), Some((code, 0)));
+
+        let bar_bounds = Rect::from_xywh(0.0, 35.0, 700.0, 22.0);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // Ctrl+Shift+. opens symbol sibling picker at last segment ("first_fn")
+        let mut cs_mods = Modifiers::none();
+        cs_mods.ctrl = true;
+        cs_mods.shift = true;
+        assert_eq!(
+            bar.handle_event_with_overlay(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), cs_mods)),
+                bar_bounds,
+                win_bounds
+            ),
+            EventResult::Consumed
+        );
+        assert!(bar.is_picker_open());
+        assert_eq!(bar.picker.entries.len(), 3);
+
+        // Filter-on-type "third" -> narrows to third_fn, Enter navigates to line 2
+        for c in "third".chars() {
+            bar.handle_event_with_overlay(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(c), Modifiers::none())),
+                bar_bounds,
+                win_bounds,
+            );
+        }
+        let mut scene = Scene::new();
+        bar.render_picker(bar_bounds, win_bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("third_fn"));
+
+        bar.handle_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        assert!(!bar.is_picker_open());
+        assert_eq!(
+            bar.last_action,
+            Some(BreadcrumbsAction::NavigateToSymbol {
+                path: Some(file_a.clone()),
+                line: 2,
+                column: 7,
+            })
+        );
+
+        // Open file segment picker ("alpha.rs") -> lists sibling dirs ("sub") & files ("alpha.rs", "beta.rs")
+        let file_seg_idx = bar
+            .items
+            .iter()
+            .position(|i| i.kind == BreadcrumbKind::File)
+            .unwrap();
+        assert!(bar.open_picker_for_index(file_seg_idx));
+        let labels: Vec<&str> = bar.picker.entries.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["sub", "alpha.rs", "beta.rs"]);
+        assert!(bar.picker.entries[1].is_current);
+
+        // ArrowDown from alpha.rs -> beta.rs, Enter navigates to beta.rs
+        bar.handle_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        bar.handle_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(
+            bar.last_action,
+            Some(BreadcrumbsAction::NavigateToFile(file_b))
+        );
+
+        // Escape clears filter first, then closes picker
+        assert!(bar.open_picker_for_index(file_seg_idx));
+        bar.picker.push_filter_char('b');
+        bar.handle_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        assert!(bar.is_picker_open());
+        assert!(bar.picker.filter_query.is_empty());
+        bar.handle_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        assert!(!bar.is_picker_open());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

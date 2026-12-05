@@ -1,24 +1,46 @@
-//! File tree model, row projection, Explorer CRUD, Contributed TreeViews, and GPUI FileExplorerView.
+//! File tree model, row projection, Explorer CRUD, Contributed TreeViews, Outline,
+//! Local History Timeline, and GPUI FileExplorerView.
 
+pub mod extras;
+pub mod local_history;
+pub mod outline;
+
+pub use extras::{
+    parse_welcome_markdown, AutoRevealMode, DiagnosticCounts, ExplorerExtendedAction,
+    ExplorerFilterState, ExplorerSortOrder, IndentGuidesMode, PermanentDeleteFallback,
+    TreeItemCheckboxState, WelcomeLine,
+};
+pub use local_history::{LocalHistoryEntry, LocalHistoryStore};
+pub use outline::{
+    symbol_kind_codicon, OutlineRow, OutlineSectionState, OutlineSortOrder, OutlineSymbolNode,
+};
+
+use crate::text_input::{TextInputRenderStyle, TextInputState};
 use parking_lot::RwLock;
 use rustcode_base::context_key::ContextKeyService;
 use rustcode_ext_host::manifest::{ViewContribution, ViewWelcomeContribution};
 use rustcode_ext_host::provider::{TreeItem, TreeItemCheckbox, TreeItemCollapsibleState};
 use rustcode_ext_host::TreeViewOptionsMeta;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
+use rustcode_platform::configuration::ConfigurationService;
+use rustcode_platform::fs::{
+    extract_enabled_globs, path_matches_any_glob, permanent_delete, OsTrashBackend, TrashBackend,
+};
+#[cfg(test)]
+use rustcode_platform::fs::MockTrashBackend;
 use rustcode_platform::render::{
-    FileIcons,
-    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
-    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
+    measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FileIcons,
+    FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
     WorkbenchThemeStyles,
 };
-use rustcode_protocols::git::{format_relative_time_now, CommitInfo, GitStatusKind};
 use rustcode_platform::Localizer;
+use rustcode_protocols::git::{format_relative_time_now, CommitInfo, GitStatusKind};
 use rustcode_protocols::lsp::LspCommand;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use rustcode_platform::workspace_fs;
 
@@ -239,6 +261,9 @@ pub struct FileTreeNode {
     pub is_dir: bool,
     pub children: Option<Vec<FileTreeNode>>,
     pub is_expanded: bool,
+    pub is_symlink: bool,
+    pub is_broken_symlink: bool,
+    pub modified_time: Option<SystemTime>,
 }
 
 fn node_display_name(path: &Path) -> String {
@@ -250,26 +275,137 @@ fn node_display_name(path: &Path) -> String {
         .unwrap_or_else(|| cleaned.to_string_lossy().into_owned())
 }
 
+fn file_extension_lower(name: &str) -> String {
+    Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default()
+}
+
+fn sort_tree_children(children: &mut [FileTreeNode], sort_order: ExplorerSortOrder) {
+    children.sort_by(|a, b| match sort_order {
+        ExplorerSortOrder::Default | ExplorerSortOrder::FoldersNestsFiles => {
+            if a.is_dir != b.is_dir {
+                if a.is_dir {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            } else {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.name.cmp(&b.name))
+            }
+        }
+        ExplorerSortOrder::Mixed => a
+            .name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+            .then_with(|| a.name.cmp(&b.name)),
+        ExplorerSortOrder::FilesFirst => {
+            if a.is_dir != b.is_dir {
+                if a.is_dir {
+                    std::cmp::Ordering::Greater
+                } else {
+                    std::cmp::Ordering::Less
+                }
+            } else {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+                    .then_with(|| a.name.cmp(&b.name))
+            }
+        }
+        ExplorerSortOrder::Type => {
+            if a.is_dir != b.is_dir {
+                if a.is_dir {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            } else if !a.is_dir {
+                file_extension_lower(&a.name)
+                    .cmp(&file_extension_lower(&b.name))
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+            } else {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            }
+        }
+        ExplorerSortOrder::Modified => {
+            if a.is_dir != b.is_dir {
+                if a.is_dir {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                }
+            } else {
+                b.modified_time
+                    .cmp(&a.modified_time)
+                    .then_with(|| {
+                        a.name
+                            .to_ascii_lowercase()
+                            .cmp(&b.name.to_ascii_lowercase())
+                    })
+            }
+        }
+    });
+}
+
 impl FileTreeNode {
     pub fn new_file(path: PathBuf) -> Self {
         let name = node_display_name(&path);
+        let (is_symlink, is_broken_symlink, modified_time) = Self::probe_local_meta(&path);
         Self {
             path,
             name,
             is_dir: false,
             children: None,
             is_expanded: false,
+            is_symlink,
+            is_broken_symlink,
+            modified_time,
         }
     }
 
     pub fn new_dir(path: PathBuf) -> Self {
         let name = node_display_name(&path);
+        let (is_symlink, is_broken_symlink, modified_time) = Self::probe_local_meta(&path);
         Self {
             path,
             name,
             is_dir: true,
             children: Some(Vec::new()),
             is_expanded: false,
+            is_symlink,
+            is_broken_symlink,
+            modified_time,
+        }
+    }
+
+    fn probe_local_meta(path: &Path) -> (bool, bool, Option<SystemTime>) {
+        if workspace_fs::is_mounted_path(path) {
+            return (false, false, None);
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(sym_meta) => {
+                let is_symlink = sym_meta.file_type().is_symlink();
+                if is_symlink {
+                    match std::fs::metadata(path) {
+                        Ok(target_meta) => (true, false, target_meta.modified().ok()),
+                        Err(_) => (true, true, sym_meta.modified().ok()),
+                    }
+                } else {
+                    (false, false, sym_meta.modified().ok())
+                }
+            }
+            Err(_) => (false, false, None),
         }
     }
 
@@ -278,19 +414,68 @@ impl FileTreeNode {
     }
 
     pub fn from_path_with_depth(path: PathBuf, depth: usize, max_depth: usize) -> Self {
-        // Remote (`vscode-remote://`) folders cost a round trip per directory, so they are
-        // loaded a few levels deep and expanded lazily (see `FileExplorer::toggle_expanded`).
+        let mut visited = HashSet::new();
+        let root_clone = path.clone();
+        Self::from_path_with_options(
+            path,
+            &root_clone,
+            depth,
+            max_depth,
+            &[],
+            ExplorerSortOrder::Default,
+            &mut visited,
+        )
+    }
+
+    pub fn from_path_with_options(
+        path: PathBuf,
+        root_path: &Path,
+        depth: usize,
+        max_depth: usize,
+        exclude_patterns: &[String],
+        sort_order: ExplorerSortOrder,
+        visited_dirs: &mut HashSet<PathBuf>,
+    ) -> Self {
         let max_depth = if workspace_fs::is_mounted_path(&path) {
             max_depth.min(depth + REMOTE_EAGER_DEPTH)
         } else {
             max_depth
         };
+        let (is_symlink, is_broken_symlink, modified_time) = Self::probe_local_meta(&path);
+        if is_broken_symlink {
+            return Self {
+                name: node_display_name(&path),
+                path,
+                is_dir: false,
+                children: None,
+                is_expanded: false,
+                is_symlink: true,
+                is_broken_symlink: true,
+                modified_time,
+            };
+        }
         if workspace_fs::is_dir(&path) {
             let mut node = Self::new_dir(path.clone());
+            node.is_symlink = is_symlink;
+            node.is_broken_symlink = false;
+            node.modified_time = modified_time;
             if depth >= max_depth {
                 return node;
             }
+            // Symlink loop guard using canonicalized directory paths on local filesystems.
+            let canon_key = if !workspace_fs::is_mounted_path(&path) {
+                std::fs::canonicalize(&path).ok()
+            } else {
+                None
+            };
+            if let Some(ref key) = canon_key {
+                if !visited_dirs.insert(key.clone()) {
+                    // Symlink cycle detected — stop recursing cleanly.
+                    return node;
+                }
+            }
             if let Ok(entries) = workspace_fs::read_dir(&path) {
+                let roots = [root_path];
                 let mut children = Vec::new();
                 for entry in entries {
                     let p = entry.path;
@@ -298,32 +483,63 @@ impl FileTreeNode {
                     if crate::search::engine::is_ignored_directory(&name) {
                         continue;
                     }
-                    if entry.kind == workspace_fs::WorkspaceEntryKind::Directory {
-                        children.push(Self::from_path_with_depth(p, depth + 1, max_depth));
+                    if !exclude_patterns.is_empty()
+                        && path_matches_any_glob(&p, &roots, exclude_patterns)
+                    {
+                        continue;
+                    }
+                    let (child_sym, child_broken, _) = Self::probe_local_meta(&p);
+                    if child_broken {
+                        let mut broken = Self::new_file(p);
+                        broken.is_symlink = true;
+                        broken.is_broken_symlink = true;
+                        children.push(broken);
+                    } else if entry.kind == workspace_fs::WorkspaceEntryKind::Directory
+                        || (child_sym && workspace_fs::is_dir(&p))
+                    {
+                        children.push(Self::from_path_with_options(
+                            p,
+                            root_path,
+                            depth + 1,
+                            max_depth,
+                            exclude_patterns,
+                            sort_order,
+                            visited_dirs,
+                        ));
                     } else {
                         children.push(Self::new_file(p));
                     }
                 }
-                children.sort_by(|a, b| {
-                    if a.is_dir == b.is_dir {
-                        a.name.cmp(&b.name)
-                    } else if a.is_dir {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                });
+                sort_tree_children(&mut children, sort_order);
                 node.children = Some(children);
+            }
+            if let Some(ref key) = canon_key {
+                visited_dirs.remove(key);
             }
             node
         } else {
             Self::new_file(path)
         }
     }
+
+    /// Recursively re-sort already loaded children according to `sort_order`.
+    pub fn sort_recursive(&mut self, sort_order: ExplorerSortOrder) {
+        if let Some(children) = &mut self.children {
+            sort_tree_children(children, sort_order);
+            for child in children {
+                child.sort_recursive(sort_order);
+            }
+        }
+    }
 }
 
 /// List `folder` again, keeping the subtrees already loaded.
-fn reload_children(folder: &mut FileTreeNode) {
+fn reload_children_with_options(
+    folder: &mut FileTreeNode,
+    root_path: &Path,
+    exclude_patterns: &[String],
+    sort_order: ExplorerSortOrder,
+) {
     let mut previous: std::collections::HashMap<PathBuf, FileTreeNode> = folder
         .children
         .take()
@@ -331,20 +547,39 @@ fn reload_children(folder: &mut FileTreeNode) {
         .into_iter()
         .map(|child| (child.path.clone(), child))
         .collect();
-    // A depth of 1 lists the folder without walking into its subfolders.
-    let listed = FileTreeNode::from_path_with_depth(folder.path.clone(), 0, 1)
-        .children
-        .unwrap_or_default();
-    folder.children = Some(
-        listed
-            .into_iter()
-            .map(|child| match previous.remove(&child.path) {
-                Some(kept) if kept.is_dir == child.is_dir => kept,
-                _ if child.is_dir => FileTreeNode::from_path(child.path),
-                _ => child,
-            })
-            .collect(),
-    );
+    let mut visited = HashSet::new();
+    let listed = FileTreeNode::from_path_with_options(
+        folder.path.clone(),
+        root_path,
+        0,
+        1,
+        exclude_patterns,
+        sort_order,
+        &mut visited,
+    )
+    .children
+    .unwrap_or_default();
+    let mut next_children: Vec<FileTreeNode> = listed
+        .into_iter()
+        .map(|child| match previous.remove(&child.path) {
+            Some(kept) if kept.is_dir == child.is_dir => kept,
+            _ if child.is_dir => {
+                let mut v = HashSet::new();
+                FileTreeNode::from_path_with_options(
+                    child.path,
+                    root_path,
+                    0,
+                    15,
+                    exclude_patterns,
+                    sort_order,
+                    &mut v,
+                )
+            }
+            _ => child,
+        })
+        .collect();
+    sort_tree_children(&mut next_children, sort_order);
+    folder.children = Some(next_children);
 }
 
 #[derive(Debug, Clone)]
@@ -352,6 +587,14 @@ pub struct FileExplorer {
     pub roots: Vec<FileTreeNode>,
     pub expanded_paths: HashSet<PathBuf>,
     pub selected_path: Option<PathBuf>,
+    /// Multi-selected paths (`Ctrl+Click` / `Shift+Click`).
+    pub selected_paths: Vec<PathBuf>,
+    /// Anchor path for `Shift+Click` range selection.
+    pub selection_anchor: Option<PathBuf>,
+    /// Active `files.exclude` glob patterns applied during directory enumeration & refresh.
+    pub exclude_patterns: Vec<String>,
+    /// Active `explorer.sortOrder`.
+    pub sort_order: ExplorerSortOrder,
 }
 
 impl Default for FileExplorer {
@@ -366,6 +609,10 @@ impl FileExplorer {
             roots: Vec::new(),
             expanded_paths: HashSet::new(),
             selected_path: None,
+            selected_paths: Vec::new(),
+            selection_anchor: None,
+            exclude_patterns: Vec::new(),
+            sort_order: ExplorerSortOrder::Default,
         }
     }
 
@@ -383,22 +630,172 @@ impl FileExplorer {
         self.roots.retain(|r| r.path != path);
     }
 
+    pub fn set_exclude_patterns(&mut self, patterns: Vec<String>) {
+        self.exclude_patterns = patterns;
+        self.refresh_from_disk();
+    }
+
+    /// Extract enabled `files.exclude` glob patterns from `ConfigurationService` and refresh tree.
+    pub fn apply_files_exclude_from_config(&mut self, config: &ConfigurationService) {
+        let patterns = config
+            .get_value("files.exclude")
+            .map(|v| extract_enabled_globs(&v))
+            .unwrap_or_default();
+        self.set_exclude_patterns(patterns);
+    }
+
+    pub fn set_sort_order(&mut self, order: ExplorerSortOrder) {
+        self.sort_order = order;
+        for root in &mut self.roots {
+            root.sort_recursive(order);
+        }
+    }
+
+    pub fn select_single(&mut self, path: PathBuf) {
+        self.selected_path = Some(path.clone());
+        self.selected_paths = vec![path.clone()];
+        self.selection_anchor = Some(path);
+    }
+
+    /// Toggle `path` in multi-selection (`Ctrl+Click` / `Cmd+Click`).
+    pub fn toggle_selection(&mut self, path: PathBuf) {
+        if let Some(prev) = self.selected_path.clone() {
+            if !self
+                .selected_paths
+                .iter()
+                .any(|p| p == &prev || same_entry(p, &prev))
+            {
+                self.selected_paths = vec![prev];
+            }
+        }
+        if let Some(idx) = self
+            .selected_paths
+            .iter()
+            .position(|p| rustcode_platform::paths_equivalent(p, &path))
+        {
+            self.selected_paths.remove(idx);
+            if self.selected_paths.is_empty() {
+                self.selected_path = None;
+            } else if self
+                .selected_path
+                .as_ref()
+                .is_some_and(|s| rustcode_platform::paths_equivalent(s, &path))
+            {
+                self.selected_path = self.selected_paths.last().cloned();
+            }
+        } else {
+            self.selected_paths.push(path.clone());
+            self.selected_path = Some(path.clone());
+            self.selection_anchor = Some(path);
+        }
+    }
+
+    /// Select all rows in `visible_paths` inclusively between `selection_anchor` and `target` (`Shift+Click`).
+    pub fn select_range(&mut self, visible_paths: &[PathBuf], target: &Path) {
+        let Some(target_idx) = visible_paths
+            .iter()
+            .position(|p| rustcode_platform::paths_equivalent(p, target))
+        else {
+            self.select_single(target.to_path_buf());
+            return;
+        };
+        let anchor_idx = self
+            .selection_anchor
+            .as_ref()
+            .or(self.selected_path.as_ref())
+            .and_then(|a| {
+                visible_paths
+                    .iter()
+                    .position(|p| rustcode_platform::paths_equivalent(p, a))
+            })
+            .unwrap_or(target_idx);
+        let (lo, hi) = if anchor_idx <= target_idx {
+            (anchor_idx, target_idx)
+        } else {
+            (target_idx, anchor_idx)
+        };
+        self.selected_paths = visible_paths[lo..=hi].to_vec();
+        self.selected_path = Some(visible_paths[target_idx].clone());
+        if self.selection_anchor.is_none() {
+            self.selection_anchor = Some(visible_paths[anchor_idx].clone());
+        }
+    }
+
+    pub fn is_selected(&self, path: &Path) -> bool {
+        if let Some(sp) = &self.selected_path {
+            if sp == path || same_entry(sp, path) {
+                return true;
+            }
+            // Only honor `selected_paths` when `selected_path` is consistent with it
+            // (so callers directly assigning `model.selected_path = Some(...)` replace stale multi-selection).
+            if self.selected_paths.len() > 1
+                && self
+                    .selected_paths
+                    .iter()
+                    .any(|s| s == sp || same_entry(s, sp))
+            {
+                return self
+                    .selected_paths
+                    .iter()
+                    .any(|s| s == path || same_entry(s, path));
+            }
+            return false;
+        }
+        self.selected_paths
+            .iter()
+            .any(|s| s == path || same_entry(s, path))
+    }
+
+    pub fn selected_paths_or_single(&self) -> Vec<PathBuf> {
+        if let Some(sp) = &self.selected_path {
+            if self
+                .selected_paths
+                .iter()
+                .any(|s| s == sp || same_entry(s, sp))
+            {
+                return self.selected_paths.clone();
+            }
+            return vec![sp.clone()];
+        }
+        self.selected_paths.clone()
+    }
+
     pub fn sync_from_workspace(&mut self, ws: &crate::workspace::Workspace) {
         let mut new_roots = Vec::new();
         for folder in ws.folders() {
-            new_roots.push(FileTreeNode::from_path(folder.path.clone()));
+            let mut visited = HashSet::new();
+            new_roots.push(FileTreeNode::from_path_with_options(
+                folder.path.clone(),
+                &folder.path,
+                0,
+                15,
+                &self.exclude_patterns,
+                self.sort_order,
+                &mut visited,
+            ));
         }
         self.set_roots(new_roots);
     }
 
     pub fn refresh_from_disk(&mut self) {
         if !self.roots.is_empty() {
+            let excludes = self.exclude_patterns.clone();
+            let sort_order = self.sort_order;
             let new_roots: Vec<FileTreeNode> = self
                 .roots
                 .iter()
                 .map(|r| {
                     if workspace_fs::exists(&r.path) {
-                        FileTreeNode::from_path(r.path.clone())
+                        let mut visited = HashSet::new();
+                        FileTreeNode::from_path_with_options(
+                            r.path.clone(),
+                            &r.path,
+                            0,
+                            15,
+                            &excludes,
+                            sort_order,
+                            &mut visited,
+                        )
                     } else {
                         r.clone()
                     }
@@ -412,11 +809,11 @@ impl FileExplorer {
     /// folders where an entry came or went. A full rescan of a large project takes seconds.
     pub fn sync_paths<'a>(&mut self, paths: impl IntoIterator<Item = &'a PathBuf>) {
         let mut stale: HashSet<PathBuf> = HashSet::new();
+        let root_refs: Vec<PathBuf> = self.roots.iter().map(|r| r.path.clone()).collect();
         for path in paths {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 continue;
             };
-            // Build output reports thousands of paths the tree never lists.
             let hidden = self
                 .roots
                 .iter()
@@ -428,7 +825,10 @@ impl FileExplorer {
                         )
                     })
                 });
-            if hidden || stale.contains(parent) {
+            let root_slices: Vec<&Path> = root_refs.iter().map(PathBuf::as_path).collect();
+            let excluded = !self.exclude_patterns.is_empty()
+                && path_matches_any_glob(path, &root_slices, &self.exclude_patterns);
+            if hidden || excluded || stale.contains(parent) {
                 continue;
             }
             let Some(folder) = self.find_dir_mut(parent) else {
@@ -442,9 +842,17 @@ impl FileExplorer {
                 stale.insert(parent.to_path_buf());
             }
         }
+        let excludes = self.exclude_patterns.clone();
+        let sort_order = self.sort_order;
         for dir in stale {
+            let root_path = self
+                .roots
+                .iter()
+                .find(|r| rustcode_platform::path_starts_with(&dir, &r.path))
+                .map(|r| r.path.clone())
+                .unwrap_or_else(|| dir.clone());
             if let Some(folder) = self.find_dir_mut(&dir) {
-                reload_children(folder);
+                reload_children_with_options(folder, &root_path, &excludes, sort_order);
             }
         }
     }
@@ -546,11 +954,22 @@ impl FileExplorer {
             !rustcode_platform::paths_equivalent(p, deleted_path)
                 && !rustcode_platform::path_starts_with(p, deleted_path)
         });
+        self.selected_paths.retain(|p| {
+            !rustcode_platform::paths_equivalent(p, deleted_path)
+                && !rustcode_platform::path_starts_with(p, deleted_path)
+        });
         if let Some(sel) = &self.selected_path {
             if rustcode_platform::paths_equivalent(sel, deleted_path)
                 || rustcode_platform::path_starts_with(sel, deleted_path)
             {
                 self.selected_path = deleted_path.parent().map(Path::to_path_buf);
+            }
+        }
+        if let Some(anc) = &self.selection_anchor {
+            if rustcode_platform::paths_equivalent(anc, deleted_path)
+                || rustcode_platform::path_starts_with(anc, deleted_path)
+            {
+                self.selection_anchor = self.selected_path.clone();
             }
         }
     }
@@ -646,6 +1065,9 @@ pub struct ExplorerRow {
     pub is_selected: bool,
     /// A file with other files nested under it.
     pub has_nested: bool,
+    pub is_symlink: bool,
+    pub is_broken_symlink: bool,
+    pub is_filter_match: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -705,13 +1127,33 @@ fn row_indent(depth: usize) -> f32 {
 }
 
 pub const TIMELINE_BUILTIN_VIEW_ID: &str = "__builtin__.timeline";
+pub const OUTLINE_BUILTIN_VIEW_ID: &str = "__builtin__.outline";
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct TimelineSectionState {
     pub collapsed: bool,
     pub file_path: Option<PathBuf>,
     pub commits: Vec<CommitInfo>,
     pub selected_hash: Option<String>,
+    pub local_history: Vec<LocalHistoryEntry>,
+    pub selected_history_id: Option<String>,
+    pub show_local_history: bool,
+    pub show_git_history: bool,
+}
+
+impl Default for TimelineSectionState {
+    fn default() -> Self {
+        Self {
+            collapsed: false,
+            file_path: None,
+            commits: Vec::new(),
+            selected_hash: None,
+            local_history: Vec::new(),
+            selected_history_id: None,
+            show_local_history: true,
+            show_git_history: true,
+        }
+    }
 }
 
 // --- Contributed TreeView Model ---
@@ -1060,6 +1502,7 @@ struct ContributedSectionLayout {
     section_rect: Rect,
     header_rect: Rect,
     items: Vec<(ContributedTreeNode, usize, bool, Rect)>,
+    welcome_lines: Vec<(WelcomeLine, Rect)>,
 }
 
 #[derive(Debug, Clone)]
@@ -1072,6 +1515,9 @@ struct ExplorerLayout {
     new_folder_rect: Rect,
     refresh_rect: Rect,
     collapse_rect: Rect,
+    filter_bar_rect: Option<Rect>,
+    filter_mode_btn_rect: Option<Rect>,
+    filter_close_btn_rect: Option<Rect>,
     inline_input_rect: Option<Rect>,
     inline_error_rect: Option<Rect>,
     confirm_rect: Option<Rect>,
@@ -1137,10 +1583,15 @@ fn draw_icon(
 pub struct FileExplorerView {
     pub model: FileExplorer,
     pub last_action: Option<ExplorerAction>,
+    pub last_extended_action: Option<ExplorerExtendedAction>,
     pub input_mode: ExplorerInputMode,
+    pub inline_input_state: TextInputState,
     pub scroll_top: f32,
     pub contributed_trees: SharedContributedTrees,
     pub timeline: TimelineSectionState,
+    pub outline: OutlineSectionState,
+    pub local_history_store: Option<LocalHistoryStore>,
+    pub context_keys: ContextKeyService,
     pub drag_state: Option<ExplorerDragState>,
     pub hovered_drop_dir: Option<PathBuf>,
     pub localizer: Localizer,
@@ -1149,6 +1600,19 @@ pub struct FileExplorerView {
     pub file_icons: FileIcons,
     /// Git status of changed files, by absolute path.
     pub git_decorations: HashMap<PathBuf, GitStatusKind>,
+    /// Diagnostic error/warning counts per file path (bubbled up to ancestor folders).
+    pub diagnostic_decorations: HashMap<PathBuf, DiagnosticCounts>,
+    /// `files.enableTrash`: route deletions through OS Trash / Recycle Bin.
+    pub enable_trash: bool,
+    trash_backend: Arc<dyn TrashBackend>,
+    /// Pending fallback permanent-delete confirmation when OS Trash fails.
+    pub pending_permanent_delete_fallback: Option<PermanentDeleteFallback>,
+    /// Interactive Explorer tree filter (`Ctrl+F`).
+    pub filter: ExplorerFilterState,
+    /// `explorer.autoReveal` (`True` / `False` / `FocusNoScroll`).
+    pub auto_reveal: AutoRevealMode,
+    /// `workbench.tree.renderIndentGuides`.
+    pub render_indent_guides: IndentGuidesMode,
     /// `explorer.compactFolders`: show chains of single child folders as one row.
     pub compact_folders: bool,
     /// `workbench.tree.enableStickyScroll`: keep parent folders at the top while scrolling.
@@ -1157,13 +1621,14 @@ pub struct FileExplorerView {
     pub sticky_scroll_max: usize,
     /// Empty unless `explorer.fileNesting.enabled`.
     pub file_nesting: NestingPatterns,
-    /// Copied or cut entry; `true` means cut.
-    clipboard: Option<(PathBuf, bool)>,
+    /// Copied or cut entries; `true` means cut.
+    clipboard: Option<(Vec<PathBuf>, bool)>,
     /// Open editors, set while the workbench renders.
     pub open_editors: RwLock<Vec<OpenEditorEntry>>,
     pub show_open_editors: bool,
     pub open_editors_collapsed: bool,
     pub show_folders: bool,
+    pub show_outline: bool,
     pub show_timeline: bool,
 }
 
@@ -1175,13 +1640,23 @@ impl Default for FileExplorerView {
 
 impl FileExplorerView {
     pub fn new(model: FileExplorer) -> Self {
+        #[cfg(test)]
+        let default_trash: Arc<dyn TrashBackend> = Arc::new(MockTrashBackend::new());
+        #[cfg(not(test))]
+        let default_trash: Arc<dyn TrashBackend> = Arc::new(OsTrashBackend);
+
         Self {
             model,
             last_action: None,
+            last_extended_action: None,
             input_mode: ExplorerInputMode::None,
+            inline_input_state: TextInputState::new(),
             scroll_top: 0.0,
             contributed_trees: Arc::new(RwLock::new(ContributedTreesState::default())),
             timeline: TimelineSectionState::default(),
+            outline: OutlineSectionState::new(),
+            local_history_store: None,
+            context_keys: ContextKeyService::new(),
             drag_state: None,
             hovered_drop_dir: None,
             localizer: Localizer::default(),
@@ -1189,6 +1664,13 @@ impl FileExplorerView {
             last_font: RwLock::new(FontMetrics::default_monospace()),
             file_icons: FileIcons::default(),
             git_decorations: HashMap::new(),
+            diagnostic_decorations: HashMap::new(),
+            enable_trash: true,
+            trash_backend: default_trash,
+            pending_permanent_delete_fallback: None,
+            filter: ExplorerFilterState::default(),
+            auto_reveal: AutoRevealMode::True,
+            render_indent_guides: IndentGuidesMode::Always,
             compact_folders: false,
             sticky_scroll: true,
             sticky_scroll_max: 7,
@@ -1198,12 +1680,135 @@ impl FileExplorerView {
             show_open_editors: true,
             open_editors_collapsed: false,
             show_folders: true,
+            show_outline: false,
             show_timeline: true,
         }
     }
 
+    pub fn take_extended_action(&mut self) -> Option<ExplorerExtendedAction> {
+        self.last_extended_action.take()
+    }
+
+    pub fn set_trash_backend(&mut self, backend: Arc<dyn TrashBackend>) {
+        self.trash_backend = backend;
+    }
+
+    /// Ensure production OS Trash backend is active (e.g. explicitly overriding test mock).
+    pub fn use_os_trash_backend(&mut self) {
+        self.trash_backend = Arc::new(OsTrashBackend);
+    }
+
     pub fn is_input_active(&self) -> bool {
-        !matches!(self.input_mode, ExplorerInputMode::None)
+        !matches!(self.input_mode, ExplorerInputMode::None) || self.filter.active
+    }
+
+    pub fn open_filter(&mut self) {
+        self.filter.open();
+    }
+
+    pub fn close_filter(&mut self) {
+        self.filter.close();
+    }
+
+    pub fn toggle_filter_mode(&mut self) {
+        self.filter.toggle_mode();
+    }
+
+    pub fn set_file_diagnostics(&mut self, path: PathBuf, errors: usize, warnings: usize) {
+        if errors == 0 && warnings == 0 {
+            self.diagnostic_decorations
+                .retain(|p, _| !rustcode_platform::paths_equivalent(p, &path));
+        } else {
+            self.diagnostic_decorations
+                .retain(|p, _| !rustcode_platform::paths_equivalent(p, &path));
+            self.diagnostic_decorations
+                .insert(path, DiagnosticCounts { errors, warnings });
+        }
+    }
+
+    pub fn clear_diagnostics(&mut self) {
+        self.diagnostic_decorations.clear();
+    }
+
+    /// Return diagnostic error/warning counts for a file or aggregated across all descendants
+    /// of a folder (bubbling errors/warnings up to every ancestor folder).
+    pub fn diagnostic_counts_for(&self, path: &Path, is_dir: bool) -> DiagnosticCounts {
+        if self.diagnostic_decorations.is_empty() {
+            return DiagnosticCounts::default();
+        }
+        if is_dir {
+            let mut total = DiagnosticCounts::default();
+            for (diag_path, counts) in &self.diagnostic_decorations {
+                if rustcode_platform::path_starts_with(diag_path, path) {
+                    total.add(*counts);
+                }
+            }
+            total
+        } else {
+            self.diagnostic_decorations
+                .get(path)
+                .copied()
+                .or_else(|| {
+                    self.diagnostic_decorations
+                        .iter()
+                        .find(|(p, _)| rustcode_platform::paths_equivalent(p, path))
+                        .map(|(_, c)| *c)
+                })
+                .unwrap_or_default()
+        }
+    }
+
+    /// Reveal `path` in the Explorer tree honoring `explorer.autoReveal` (`True`, `False`, `FocusNoScroll`).
+    /// Expands all ancestor folders up to the containing workspace root, selects `path`, and
+    /// adjusts `scroll_top` when `auto_reveal == AutoRevealMode::True`.
+    pub fn reveal_path(&mut self, path: &Path, bounds: Option<Rect>) -> bool {
+        if self.auto_reveal == AutoRevealMode::False {
+            return false;
+        }
+        let containing_root = self
+            .model
+            .roots
+            .iter()
+            .filter(|r| rustcode_platform::path_starts_with(path, &r.path))
+            .max_by_key(|r| r.path.as_os_str().len())
+            .map(|r| r.path.clone());
+        let Some(root_path) = containing_root else {
+            return false;
+        };
+
+        // Expand root and every ancestor directory between root and target path.
+        self.model.expanded_paths.insert(root_path.clone());
+        if let Some(rel) = rustcode_platform::path_strip_prefix(path, &root_path) {
+            let mut cur = root_path;
+            let comps: Vec<_> = rel.components().collect();
+            for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+                cur.push(comp.as_os_str());
+                self.model.expanded_paths.insert(cur.clone());
+            }
+        }
+        self.model.select_single(path.to_path_buf());
+
+        if self.auto_reveal == AutoRevealMode::True {
+            let rows = self.flattened_rows();
+            if let Some(row_idx) = rows
+                .iter()
+                .position(|r| rustcode_platform::paths_equivalent(&r.path, path))
+            {
+                let view_h = bounds
+                    .or_else(|| {
+                        let b = *self.last_bounds.read();
+                        b.is_finite_positive().then_some(b)
+                    })
+                    .map(|b| (b.height() - 60.0).max(ROW_HEIGHT))
+                    .unwrap_or(300.0);
+                let row_top = (row_idx as f32) * ROW_HEIGHT;
+                let row_bottom = row_top + ROW_HEIGHT;
+                if row_top < self.scroll_top || row_bottom > self.scroll_top + view_h {
+                    self.scroll_top = (row_top - view_h * 0.4).max(0.0);
+                }
+            }
+        }
+        true
     }
 
     pub fn set_timeline(&mut self, file_path: Option<PathBuf>, commits: Vec<CommitInfo>) {
@@ -1214,6 +1819,85 @@ impl FileExplorerView {
                 self.timeline.selected_hash = None;
             }
         }
+        self.refresh_local_history();
+    }
+
+    /// Record a Local History snapshot on save and refresh the Timeline Local History entries.
+    pub fn record_local_history_snapshot(
+        &mut self,
+        file_path: &Path,
+        content: &str,
+        source: Option<&str>,
+    ) -> Result<LocalHistoryEntry, String> {
+        let store = self
+            .local_history_store
+            .as_ref()
+            .ok_or_else(|| "LocalHistoryStore is not configured".to_string())?;
+        let entry = store.record_snapshot(file_path, content, source)?;
+        if self
+            .timeline
+            .file_path
+            .as_deref()
+            .is_some_and(|p| rustcode_platform::paths_equivalent(p, file_path))
+        {
+            self.refresh_local_history();
+        }
+        Ok(entry)
+    }
+
+    /// Reload Local History entries for the currently tracked Timeline file path.
+    pub fn refresh_local_history(&mut self) {
+        if let (Some(store), Some(fp)) = (&self.local_history_store, &self.timeline.file_path) {
+            self.timeline.local_history = store.list_entries(fp);
+        } else {
+            self.timeline.local_history.clear();
+        }
+    }
+
+    /// Restore a Local History snapshot back to disk and emit `ExplorerExtendedAction::LocalHistoryRestored`.
+    pub fn restore_local_history_entry(
+        &mut self,
+        entry: &LocalHistoryEntry,
+    ) -> Result<String, String> {
+        let store = self
+            .local_history_store
+            .as_ref()
+            .ok_or_else(|| "LocalHistoryStore is not configured".to_string())?;
+        let content = store.restore_snapshot(entry)?;
+        self.refresh_local_history();
+        self.last_extended_action = Some(ExplorerExtendedAction::LocalHistoryRestored {
+            file_path: entry.file_path.clone(),
+            entry: entry.clone(),
+            content: content.clone(),
+        });
+        Ok(content)
+    }
+
+    /// Toggle a contributed TreeView item checkbox and emit `ExplorerExtendedAction::ContributedCheckboxChanged`.
+    pub fn toggle_contributed_checkbox(
+        &mut self,
+        view_id: &str,
+        node_id: &str,
+    ) -> Option<TreeItemCheckboxState> {
+        let (rpc_id, new_state) = {
+            let mut guard = self.contributed_trees.write();
+            let view = guard.views.get_mut(view_id)?;
+            let raw = view.toggle_node_checkbox(node_id)?;
+            let rpc = view
+                .root_items
+                .iter()
+                .chain(view.children_by_parent.values().flatten())
+                .find(|n| n.node_id == node_id)
+                .map(|n| n.rpc_element_id.clone())
+                .unwrap_or_else(|| node_id.to_string());
+            (rpc, TreeItemCheckboxState::from_u8(raw))
+        };
+        self.last_extended_action = Some(ExplorerExtendedAction::ContributedCheckboxChanged {
+            view_id: view_id.to_string(),
+            element_id: rpc_id,
+            state: new_state,
+        });
+        Some(new_state)
     }
 
     /// Collapse every folder below the workspace folders.
@@ -1225,34 +1909,53 @@ impl FileExplorerView {
     }
 
     pub fn flattened_rows(&self) -> Vec<ExplorerRow> {
+        let filter_active = self.filter.active && !self.filter.query.trim().is_empty();
         let mut rows = Vec::new();
         for root in &self.model.roots {
             Self::flatten_node(
                 root,
                 0,
                 &self.model.expanded_paths,
-                &self.model.selected_path,
+                &self.model,
                 self.compact_folders,
                 &self.file_nesting,
+                filter_active.then_some(&self.filter),
                 &mut rows,
             );
         }
         rows
     }
 
+    fn subtree_matches_filter(node: &FileTreeNode, filter: &ExplorerFilterState) -> bool {
+        if filter.matches_name(&node.name) {
+            return true;
+        }
+        node.children
+            .as_ref()
+            .is_some_and(|kids| kids.iter().any(|k| Self::subtree_matches_filter(k, filter)))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn flatten_node(
         node: &FileTreeNode,
         depth: usize,
         expanded_paths: &HashSet<PathBuf>,
-        selected_path: &Option<PathBuf>,
+        model: &FileExplorer,
         compact: bool,
         nesting: &NestingPatterns,
+        active_filter: Option<&ExplorerFilterState>,
         rows: &mut Vec<ExplorerRow>,
     ) {
+        if let Some(filter) = active_filter {
+            if filter.filter_only && depth > 0 && !Self::subtree_matches_filter(node, filter) {
+                return;
+            }
+        }
+
         // Follow single-folder chains (never the workspace root) and act on the deepest one.
         let mut node = node;
         let mut name = node.name.clone();
-        if compact && depth > 0 && node.is_dir {
+        if compact && depth > 0 && node.is_dir && active_filter.is_none() {
             while let Some([only]) = node.children.as_deref() {
                 if !only.is_dir {
                     break;
@@ -1261,11 +1964,19 @@ impl FileExplorerView {
                 node = only;
             }
         }
-        let is_expanded = expanded_paths.contains(&node.path)
+        let force_expand_for_filter = active_filter.is_some_and(|f| {
+            f.filter_only
+                && node.is_dir
+                && node
+                    .children
+                    .as_ref()
+                    .is_some_and(|kids| kids.iter().any(|k| Self::subtree_matches_filter(k, f)))
+        });
+        let is_expanded = force_expand_for_filter
+            || expanded_paths.contains(&node.path)
             || expanded_paths.iter().any(|p| same_entry(p, &node.path));
-        let is_selected = selected_path
-            .as_ref()
-            .is_some_and(|sel| sel == &node.path || same_entry(sel, &node.path));
+        let is_selected = model.is_selected(&node.path);
+        let is_filter_match = active_filter.is_some_and(|f| f.matches_name(&name));
 
         rows.push(ExplorerRow {
             path: node.path.clone(),
@@ -1275,22 +1986,47 @@ impl FileExplorerView {
             is_expanded,
             is_selected,
             has_nested: false,
+            is_symlink: node.is_symlink,
+            is_broken_symlink: node.is_broken_symlink,
+            is_filter_match,
         });
 
         if node.is_dir && is_expanded {
             if let Some(children) = &node.children {
-                for (child, nested) in nest_siblings(children, nesting) {
+                let mut paired = nest_siblings(children, nesting);
+                if model.sort_order == ExplorerSortOrder::FoldersNestsFiles {
+                    paired.sort_by(|(a, a_nested), (b, b_nested)| {
+                        let rank = |n: &FileTreeNode, has_kids: bool| {
+                            if n.is_dir {
+                                0u8
+                            } else if has_kids {
+                                1u8
+                            } else {
+                                2u8
+                            }
+                        };
+                        rank(a, !a_nested.is_empty())
+                            .cmp(&rank(b, !b_nested.is_empty()))
+                            .then_with(|| {
+                                a.name
+                                    .to_ascii_lowercase()
+                                    .cmp(&b.name.to_ascii_lowercase())
+                            })
+                    });
+                }
+                for (child, nested) in paired {
                     let row = rows.len();
                     Self::flatten_node(
                         child,
                         depth + 1,
                         expanded_paths,
-                        selected_path,
+                        model,
                         compact,
                         nesting,
+                        active_filter,
                         rows,
                     );
-                    if nested.is_empty() {
+                    if nested.is_empty() || row >= rows.len() {
                         continue;
                     }
                     rows[row].has_nested = true;
@@ -1302,9 +2038,10 @@ impl FileExplorerView {
                             file,
                             depth + 2,
                             expanded_paths,
-                            selected_path,
+                            model,
                             compact,
                             nesting,
+                            active_filter,
                             rows,
                         );
                     }
@@ -1330,48 +2067,80 @@ impl FileExplorerView {
         self.model.roots.first().map(|r| r.path.clone())
     }
 
-    /// Remember the selected entry for pasting (Ctrl+C, or Ctrl+X with `cut`).
+    /// Remember the selected entry (or all multi-selected entries) for pasting (Ctrl+C / Ctrl+X).
     pub fn copy_selected(&mut self, cut: bool) -> bool {
-        let Some(selected) = self.model.selected_path.clone() else {
-            return false;
-        };
-        let is_root = self.model.roots.iter().any(|r| r.path == selected);
-        if is_root || !workspace_fs::exists(&selected) {
+        let sources: Vec<PathBuf> = self
+            .model
+            .selected_paths_or_single()
+            .into_iter()
+            .filter(|p| !self.model.is_root_path(p) && workspace_fs::exists(p))
+            .collect();
+        if sources.is_empty() {
             return false;
         }
-        self.clipboard = Some((selected, cut));
+        self.clipboard = Some((sources, cut));
         true
     }
 
-    /// Paste into the selected folder (Ctrl+V). Existing entries are never overwritten.
+    /// Paste copied or cut entries into the selected folder (Ctrl+V). Existing entries are never overwritten.
     pub fn paste_entry(&mut self) -> bool {
-        let Some((source, cut)) = self.clipboard.clone() else {
+        let Some((sources, cut)) = self.clipboard.clone() else {
             return false;
         };
         let Some(target_dir) = self.resolve_target_dir() else {
             return false;
         };
-        if cut {
-            if self.move_entry(&source, &target_dir).is_err() {
-                return false;
+        let mut last_dest = None;
+        let mut any_ok = false;
+        for source in sources {
+            if cut {
+                if let Ok(dest) = self.move_entry(&source, &target_dir) {
+                    last_dest = Some(dest);
+                    any_ok = true;
+                }
+                continue;
             }
-            self.clipboard = None;
-            return true;
+            if rustcode_platform::path_starts_with(&target_dir, &source) {
+                continue;
+            }
+            let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
+            let destination = free_destination(&target_dir, &name);
+            if copy_tree(&source, &destination, 0).is_ok() {
+                last_dest = Some(destination);
+                any_ok = true;
+            }
         }
-        if rustcode_platform::path_starts_with(&target_dir, &source) {
-            return false;
+        if any_ok {
+            if cut {
+                self.clipboard = None;
+            } else {
+                self.model.expanded_paths.insert(target_dir);
+                self.model.refresh_from_disk();
+                if let Some(dest) = last_dest {
+                    self.model.select_single(dest);
+                }
+            }
         }
-        let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            return false;
-        };
-        let destination = free_destination(&target_dir, &name);
-        if copy_tree(&source, &destination, 0).is_err() {
-            return false;
+        any_ok
+    }
+
+    /// Move all currently selected non-root entries into `target_dir`.
+    pub fn move_selected_entries(&mut self, target_dir: &Path) -> Vec<PathBuf> {
+        let sources: Vec<PathBuf> = self
+            .model
+            .selected_paths_or_single()
+            .into_iter()
+            .filter(|p| !self.model.is_root_path(p))
+            .collect();
+        let mut moved = Vec::new();
+        for src in sources {
+            if let Ok(dest) = self.move_entry(&src, target_dir) {
+                moved.push(dest);
+            }
         }
-        self.model.expanded_paths.insert(target_dir);
-        self.model.refresh_from_disk();
-        self.model.selected_path = Some(destination);
-        true
+        moved
     }
 
     /// Status shown on a row: the file's own, or "modified" for a folder with changes inside.
@@ -1395,6 +2164,7 @@ impl FileExplorerView {
         let Some(target_dir) = self.resolve_target_dir() else {
             return false;
         };
+        self.inline_input_state.reset_to_end("");
         self.input_mode = ExplorerInputMode::NewFile {
             target_dir,
             buffer: String::new(),
@@ -1407,6 +2177,7 @@ impl FileExplorerView {
         let Some(target_dir) = self.resolve_target_dir() else {
             return false;
         };
+        self.inline_input_state.reset_to_end("");
         self.input_mode = ExplorerInputMode::NewFolder {
             target_dir,
             buffer: String::new(),
@@ -1423,6 +2194,8 @@ impl FileExplorerView {
             return false;
         }
         let existing_name = node_display_name(&target_path);
+        self.inline_input_state.reset_to_end(&existing_name);
+        self.inline_input_state.select_all(&existing_name);
         self.input_mode = ExplorerInputMode::Rename {
             target_path,
             buffer: existing_name,
@@ -1432,6 +2205,54 @@ impl FileExplorerView {
         true
     }
 
+    /// Live-validate the current inline CRUD filename (`NewFile` / `NewFolder` / `Rename`),
+    /// catching invalid characters, empty names, reserved names, and duplicate names.
+    pub fn validate_inline_input(&mut self) -> Option<String> {
+        let err = match &self.input_mode {
+            ExplorerInputMode::NewFile { target_dir, buffer, .. }
+            | ExplorerInputMode::NewFolder { target_dir, buffer, .. } => {
+                if let Err(msg) = validate_entry_name(buffer) {
+                    Some(msg.to_string())
+                } else {
+                    let candidate = join_entry(target_dir, buffer);
+                    if entry_exists(&candidate) {
+                        Some("Already exists".to_string())
+                    } else {
+                        None
+                    }
+                }
+            }
+            ExplorerInputMode::Rename {
+                target_path, buffer, ..
+            } => {
+                if let Err(msg) = validate_entry_name(buffer) {
+                    Some(msg.to_string())
+                } else if let Some(parent) = target_path.parent() {
+                    let candidate = join_entry(parent, buffer);
+                    if !rustcode_platform::paths_equivalent(target_path, &candidate)
+                        && entry_exists(&candidate)
+                    {
+                        Some("Already exists".to_string())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        match &mut self.input_mode {
+            ExplorerInputMode::NewFile { error, .. }
+            | ExplorerInputMode::NewFolder { error, .. }
+            | ExplorerInputMode::Rename { error, .. } => {
+                *error = err.clone();
+            }
+            _ => {}
+        }
+        err
+    }
+
     pub fn start_delete(&mut self) -> bool {
         let Some(target_path) = self.model.selected_path.clone() else {
             return false;
@@ -1439,6 +2260,7 @@ impl FileExplorerView {
         if self.model.is_root_path(&target_path) {
             return false;
         }
+        self.pending_permanent_delete_fallback = None;
         let is_dir = self
             .model
             .find_node(&target_path)
@@ -1451,6 +2273,24 @@ impl FileExplorerView {
         true
     }
 
+    fn delete_single_path(&self, path: &Path, is_dir: bool) -> Result<(), String> {
+        if workspace_fs::is_mounted_path(path) {
+            let res = if is_dir || workspace_fs::is_dir(path) {
+                workspace_fs::remove_dir_all(path)
+            } else {
+                workspace_fs::remove_file(path)
+            };
+            return res.map_err(|e| e.to_string());
+        }
+        if self.enable_trash {
+            self.trash_backend
+                .move_to_trash(path)
+                .map_err(|e| e.to_string())
+        } else {
+            permanent_delete(path).map_err(|e| e.to_string())
+        }
+    }
+
     fn execute_confirm_delete(&mut self) -> bool {
         let ExplorerInputMode::ConfirmDelete {
             target_path,
@@ -1460,21 +2300,104 @@ impl FileExplorerView {
             return false;
         };
 
-        let res = if is_dir || workspace_fs::is_dir(&target_path) {
-            workspace_fs::remove_dir_all(&target_path)
-        } else {
-            workspace_fs::remove_file(&target_path)
-        };
+        // Gather all multi-selected non-root targets (defaulting to `target_path`).
+        let mut targets: Vec<PathBuf> = self
+            .model
+            .selected_paths_or_single()
+            .into_iter()
+            .filter(|p| !self.model.is_root_path(p))
+            .collect();
+        if !targets
+            .iter()
+            .any(|p| rustcode_platform::paths_equivalent(p, &target_path))
+        {
+            targets.push(target_path.clone());
+        }
+
+        let mut deleted = Vec::new();
+        let mut trash_failed = Vec::new();
+        let mut last_error = String::new();
+
+        for path in targets {
+            let path_is_dir = if rustcode_platform::paths_equivalent(&path, &target_path) {
+                is_dir
+            } else {
+                self.model
+                    .find_node(&path)
+                    .map(|n| n.is_dir)
+                    .unwrap_or_else(|| workspace_fs::is_dir(&path))
+            };
+            match self.delete_single_path(&path, path_is_dir) {
+                Ok(()) => {
+                    self.model.remove_deleted_paths(&path);
+                    deleted.push(path);
+                }
+                Err(err) => {
+                    last_error = err;
+                    trash_failed.push(path);
+                }
+            }
+        }
 
         self.input_mode = ExplorerInputMode::None;
-        if res.is_ok() {
-            self.model.remove_deleted_paths(&target_path);
+        if !deleted.is_empty() {
             self.model.refresh_from_disk();
-            self.last_action = Some(ExplorerAction::Deleted(target_path));
+            self.last_action = Some(ExplorerAction::Deleted(deleted[0].clone()));
+            if deleted.len() > 1 {
+                self.last_extended_action = Some(ExplorerExtendedAction::BulkDeleted(deleted));
+            }
+        }
+
+        if !trash_failed.is_empty() && self.enable_trash {
+            self.pending_permanent_delete_fallback = Some(PermanentDeleteFallback {
+                paths: trash_failed.clone(),
+                error: last_error.clone(),
+            });
+            self.last_extended_action = Some(ExplorerExtendedAction::TrashDeleteFailed {
+                paths: trash_failed,
+                error: last_error,
+            });
+            return false;
+        }
+
+        !self.last_action.is_none()
+    }
+
+    /// Execute confirmed permanent deletion after OS Trash failed.
+    pub fn confirm_permanent_delete_fallback(&mut self) -> bool {
+        let Some(fallback) = self.pending_permanent_delete_fallback.take() else {
+            return false;
+        };
+        let mut deleted = Vec::new();
+        for path in fallback.paths {
+            let res = if workspace_fs::is_mounted_path(&path) {
+                if workspace_fs::is_dir(&path) {
+                    workspace_fs::remove_dir_all(&path).map_err(|e| e.to_string())
+                } else {
+                    workspace_fs::remove_file(&path).map_err(|e| e.to_string())
+                }
+            } else {
+                permanent_delete(&path).map_err(|e| e.to_string())
+            };
+            if res.is_ok() {
+                self.model.remove_deleted_paths(&path);
+                deleted.push(path);
+            }
+        }
+        if !deleted.is_empty() {
+            self.model.refresh_from_disk();
+            self.last_action = Some(ExplorerAction::Deleted(deleted[0].clone()));
+            if deleted.len() > 1 {
+                self.last_extended_action = Some(ExplorerExtendedAction::BulkDeleted(deleted));
+            }
             true
         } else {
             false
         }
+    }
+
+    pub fn cancel_permanent_delete_fallback(&mut self) {
+        self.pending_permanent_delete_fallback = None;
     }
 
     fn submit_inline_input(&mut self) {
@@ -1725,7 +2648,14 @@ impl FileExplorerView {
         }
         let font = self.last_font.read().clone();
         let layout = self.compute_layout(bounds, &font);
-        if layout.inline_input_rect.is_some_and(|r| r.contains(pos)) {
+        if layout.inline_input_rect.is_some_and(|r| r.contains(pos))
+            || layout.filter_bar_rect.is_some_and(|r| r.contains(pos))
+        {
+            if layout.filter_mode_btn_rect.is_some_and(|r| r.contains(pos))
+                || layout.filter_close_btn_rect.is_some_and(|r| r.contains(pos))
+            {
+                return CursorShape::Pointer;
+            }
             return CursorShape::Text;
         }
         if layout.new_file_rect.contains(pos)
@@ -1738,6 +2668,14 @@ impl FileExplorerView {
             || layout.confirm_delete_btn_rect.is_some_and(|r| r.contains(pos))
             || layout.confirm_cancel_btn_rect.is_some_and(|r| r.contains(pos))
             || layout.file_rows.iter().any(|(_, r)| r.contains(pos))
+            || layout.contrib_sections.iter().any(|sec| {
+                sec.header_rect.contains(pos)
+                    || sec.items.iter().any(|(_, _, _, r)| r.contains(pos))
+                    || sec
+                        .welcome_lines
+                        .iter()
+                        .any(|(w, r)| matches!(w, WelcomeLine::Button { .. }) && r.contains(pos))
+            })
         {
             return CursorShape::Pointer;
         }
@@ -1757,6 +2695,9 @@ impl FileExplorerView {
                 new_folder_rect: Rect::zero(),
                 refresh_rect: Rect::zero(),
                 collapse_rect: Rect::zero(),
+                filter_bar_rect: None,
+                filter_mode_btn_rect: None,
+                filter_close_btn_rect: None,
                 inline_input_rect: None,
                 inline_error_rect: None,
                 confirm_rect: None,
@@ -1793,11 +2734,28 @@ impl FileExplorerView {
         .clamp_to_bounds(header_rect);
 
         let mut cur_y = header_rect.max_y();
+        let mut filter_bar_rect = None;
+        let mut filter_mode_btn_rect = None;
+        let mut filter_close_btn_rect = None;
         let mut inline_input_rect = None;
         let mut inline_error_rect = None;
         let mut confirm_rect = None;
         let mut confirm_delete_btn_rect = None;
         let mut confirm_cancel_btn_rect = None;
+
+        if self.filter.active && cur_y < safe_bounds.max_y() {
+            let fh = 26.0f32.min((safe_bounds.max_y() - cur_y).max(0.0));
+            let fr = Rect::from_xywh(safe_bounds.min_x(), cur_y, safe_bounds.width(), fh)
+                .clamp_to_bounds(safe_bounds);
+            let close_r = Rect::from_xywh((fr.max_x() - 22.0).max(fr.min_x()), fr.min_y() + 2.0, 20.0, (fh - 4.0).max(0.0))
+                .clamp_to_bounds(fr);
+            let mode_r = Rect::from_xywh((close_r.min_x() - 24.0).max(fr.min_x()), fr.min_y() + 2.0, 22.0, (fh - 4.0).max(0.0))
+                .clamp_to_bounds(fr);
+            filter_bar_rect = Some(fr);
+            filter_mode_btn_rect = Some(mode_r);
+            filter_close_btn_rect = Some(close_r);
+            cur_y = fr.max_y();
+        }
 
         match &self.input_mode {
             ExplorerInputMode::NewFile { error, .. }
@@ -1824,6 +2782,22 @@ impl FileExplorerView {
                 let btn_row_h = 20.0f32.min((ch * 0.5).max(0.0));
                 let btn_row_y = cr.min_y() + (ch - btn_row_h - 2.0).max(0.0);
                 let bw = ((cr.width() - 18.0) * 0.5).clamp(0.0, 72.0);
+                let del_r = Rect::from_xywh(cr.min_x() + 6.0, btn_row_y, bw, btn_row_h)
+                    .clamp_to_bounds(cr);
+                let cancel_r = Rect::from_xywh(del_r.max_x() + 6.0, btn_row_y, bw, btn_row_h)
+                    .clamp_to_bounds(cr);
+                confirm_rect = Some(cr);
+                confirm_delete_btn_rect = Some(del_r);
+                confirm_cancel_btn_rect = Some(cancel_r);
+                cur_y = cr.max_y();
+            }
+            ExplorerInputMode::None if self.pending_permanent_delete_fallback.is_some() => {
+                let ch = 50.0f32.min((safe_bounds.max_y() - cur_y).max(0.0));
+                let cr = Rect::from_xywh(safe_bounds.min_x(), cur_y, safe_bounds.width(), ch)
+                    .clamp_to_bounds(safe_bounds);
+                let btn_row_h = 20.0f32.min((ch * 0.5).max(0.0));
+                let btn_row_y = cr.min_y() + (ch - btn_row_h - 2.0).max(0.0);
+                let bw = ((cr.width() - 18.0) * 0.5).clamp(0.0, 110.0);
                 let del_r = Rect::from_xywh(cr.min_x() + 6.0, btn_row_y, bw, btn_row_h)
                     .clamp_to_bounds(cr);
                 let cancel_r = Rect::from_xywh(del_r.max_x() + 6.0, btn_row_y, bw, btn_row_h)
@@ -1875,6 +2849,7 @@ impl FileExplorerView {
             bool,
             Option<String>,
             Vec<(ContributedTreeNode, usize, bool)>,
+            Vec<WelcomeLine>,
         );
         let mut contrib_snapshots: Vec<ContribSnapshot> = {
             let guard = self.contributed_trees.read();
@@ -1882,50 +2857,130 @@ impl FileExplorerView {
                 .visible_views()
                 .into_iter()
                 .map(|v| {
+                    let items = if v.collapsed {
+                        Vec::new()
+                    } else {
+                        v.flattened_items()
+                    };
+                    let welcome = if !v.collapsed && items.is_empty() {
+                        v.active_welcome_contents(&self.context_keys)
+                            .iter()
+                            .flat_map(|md| parse_welcome_markdown(md))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
                     (
                         v.descriptor.id.clone(),
                         v.descriptor.name.clone(),
                         v.collapsed,
                         v.selected_item_id.clone(),
-                        if v.collapsed {
-                            Vec::new()
-                        } else {
-                            v.flattened_items()
-                        },
+                        items,
+                        welcome,
                     )
                 })
                 .collect()
         };
 
+        if self.show_outline {
+            let flat_outline = if self.outline.collapsed {
+                Vec::new()
+            } else {
+                let rows = self.outline.flattened_rows();
+                if rows.is_empty() {
+                    vec![(
+                        ContributedTreeNode {
+                            node_id: "__outline_empty__".to_string(),
+                            rpc_element_id: "__outline_empty__".to_string(),
+                            label: "No symbols found".to_string(),
+                            description: None,
+                            tooltip: None,
+                            collapsible_state: TreeItemCollapsibleState::None,
+                            command: None,
+                            resource_uri: None,
+                            checkbox_state: None,
+                        },
+                        0usize,
+                        false,
+                    )]
+                } else {
+                    rows.into_iter()
+                        .map(|r| {
+                            let icon = symbol_kind_codicon(r.kind);
+                            (
+                                ContributedTreeNode {
+                                    node_id: r.id.clone(),
+                                    rpc_element_id: r.id,
+                                    label: format!("$({icon}) {}", r.name),
+                                    description: r.detail,
+                                    tooltip: None,
+                                    collapsible_state: if r.has_children {
+                                        if r.is_expanded {
+                                            TreeItemCollapsibleState::Expanded
+                                        } else {
+                                            TreeItemCollapsibleState::Collapsed
+                                        }
+                                    } else {
+                                        TreeItemCollapsibleState::None
+                                    },
+                                    command: None,
+                                    resource_uri: None,
+                                    checkbox_state: None,
+                                },
+                                r.depth,
+                                r.is_expanded,
+                            )
+                        })
+                        .collect()
+                }
+            };
+            contrib_snapshots.push((
+                OUTLINE_BUILTIN_VIEW_ID.to_string(),
+                "OUTLINE".to_string(),
+                self.outline.collapsed,
+                self.outline.selected_id.clone(),
+                flat_outline,
+                Vec::new(),
+            ));
+        }
+
         if self.show_timeline
-            && (self.timeline.file_path.is_some() || !self.timeline.commits.is_empty())
+            && (self.timeline.file_path.is_some()
+                || !self.timeline.commits.is_empty()
+                || !self.timeline.local_history.is_empty())
         {
             let flat_items = if self.timeline.collapsed {
                 Vec::new()
-            } else if self.timeline.commits.is_empty() {
-                vec![(
-                    ContributedTreeNode {
-                        node_id: "__empty__".to_string(),
-                        rpc_element_id: "__empty__".to_string(),
-                        label: "No commits yet".to_string(),
-                        description: None,
-                        tooltip: None,
-                        collapsible_state: TreeItemCollapsibleState::None,
-                        command: None,
-                        resource_uri: None,
-                        checkbox_state: None,
-                    },
-                    0usize,
-                    false,
-                )]
             } else {
-                self.timeline
-                    .commits
-                    .iter()
-                    .map(|c| {
+                let mut entries: Vec<(ContributedTreeNode, usize, bool)> = Vec::new();
+                if self.timeline.show_local_history {
+                    for hist in &self.timeline.local_history {
+                        let rel = format_relative_time_now(hist.timestamp_secs);
+                        entries.push((
+                            ContributedTreeNode {
+                                node_id: format!("local_history:{}", hist.id),
+                                rpc_element_id: hist.id.clone(),
+                                label: format!("$(history) {}  •  Local History, {}", hist.label, rel),
+                                description: Some(format!("Local History • {rel}")),
+                                tooltip: Some(format!(
+                                    "{} ({} bytes)",
+                                    hist.label, hist.size_bytes
+                                )),
+                                collapsible_state: TreeItemCollapsibleState::None,
+                                command: None,
+                                resource_uri: None,
+                                checkbox_state: None,
+                            },
+                            0usize,
+                            false,
+                        ));
+                    }
+                }
+                if self.timeline.show_git_history {
+                    for c in &self.timeline.commits {
                         let rel = format_relative_time_now(c.timestamp);
                         let short_msg = c.message.lines().next().unwrap_or(&c.message);
-                        (
+                        entries.push((
                             ContributedTreeNode {
                                 node_id: c.hash.clone(),
                                 rpc_element_id: c.hash.clone(),
@@ -1939,16 +2994,41 @@ impl FileExplorerView {
                             },
                             0usize,
                             false,
-                        )
-                    })
-                    .collect()
+                        ));
+                    }
+                }
+                if entries.is_empty() {
+                    entries.push((
+                        ContributedTreeNode {
+                            node_id: "__empty__".to_string(),
+                            rpc_element_id: "__empty__".to_string(),
+                            label: "No commits yet".to_string(),
+                            description: None,
+                            tooltip: None,
+                            collapsible_state: TreeItemCollapsibleState::None,
+                            command: None,
+                            resource_uri: None,
+                            checkbox_state: None,
+                        },
+                        0usize,
+                        false,
+                    ));
+                }
+                entries
             };
+            let selected_tl = self
+                .timeline
+                .selected_history_id
+                .as_ref()
+                .map(|id| format!("local_history:{id}"))
+                .or_else(|| self.timeline.selected_hash.clone());
             contrib_snapshots.push((
                 TIMELINE_BUILTIN_VIEW_ID.to_string(),
                 "TIMELINE".to_string(),
                 self.timeline.collapsed,
-                self.timeline.selected_hash.clone(),
+                selected_tl,
                 flat_items,
+                Vec::new(),
             ));
         }
 
@@ -1958,11 +3038,12 @@ impl FileExplorerView {
             let file_desired = (all_file_rows.len().max(1) as f32) * row_h;
             let contrib_desired: Vec<f32> = contrib_snapshots
                 .iter()
-                .map(|(_, _, collapsed, _, items)| {
+                .map(|(_, _, collapsed, _, items, welcome)| {
                     if *collapsed {
                         24.0
                     } else {
-                        24.0 + (items.len().max(1) as f32) * row_h
+                        let rows = items.len().max(welcome.len()).max(1);
+                        24.0 + (rows as f32) * row_h + 6.0
                     }
                 })
                 .collect();
@@ -2065,8 +3146,10 @@ impl FileExplorerView {
         }
 
         let mut contrib_sections = Vec::with_capacity(contrib_snapshots.len());
-        for ((view_id, view_name, collapsed, selected_item_id, flat_items), section_rect) in
-            contrib_snapshots.into_iter().zip(contrib_rects)
+        for (
+            (view_id, view_name, collapsed, selected_item_id, flat_items, welcome_src),
+            section_rect,
+        ) in contrib_snapshots.into_iter().zip(contrib_rects)
         {
             let sec_header_h = 24.0f32.min(section_rect.height());
             let sec_header_rect = Rect::from_xywh(
@@ -2100,6 +3183,29 @@ impl FileExplorerView {
                 item_layouts.push((node, depth, is_expanded, ir));
             }
 
+            let mut welcome_lines = Vec::new();
+            if item_layouts.is_empty() && !collapsed {
+                let mut wy = sec_body_rect.min_y() + 4.0;
+                for wline in welcome_src {
+                    let lh: f32 = match &wline {
+                        WelcomeLine::Button { .. } => 24.0,
+                        WelcomeLine::Text(_) => 20.0,
+                    };
+                    if wy >= sec_body_rect.max_y() {
+                        break;
+                    }
+                    let wr = Rect::from_xywh(
+                        sec_body_rect.min_x() + 10.0,
+                        wy,
+                        (sec_body_rect.width() - 20.0).max(0.0),
+                        lh.min((sec_body_rect.max_y() - wy).max(0.0)),
+                    )
+                    .clamp_to_bounds(sec_body_rect);
+                    welcome_lines.push((wline, wr));
+                    wy += lh + 4.0;
+                }
+            }
+
             contrib_sections.push(ContributedSectionLayout {
                 view_id,
                 view_name,
@@ -2108,6 +3214,7 @@ impl FileExplorerView {
                 section_rect,
                 header_rect: sec_header_rect,
                 items: item_layouts,
+                welcome_lines,
             });
         }
 
@@ -2141,6 +3248,9 @@ impl FileExplorerView {
             new_folder_rect,
             refresh_rect,
             collapse_rect,
+            filter_bar_rect,
+            filter_mode_btn_rect,
+            filter_close_btn_rect,
             inline_input_rect,
             inline_error_rect,
             confirm_rect,
@@ -2407,7 +3517,55 @@ impl View for FileExplorerView {
             );
         }
 
-        // Inline input or ConfirmDelete banner
+        // Interactive Explorer filter bar (`Ctrl+F`)
+        if let Some(fr) = layout.filter_bar_rect {
+            if fr.width() > 0.0 && fr.height() > 0.0 {
+                scene.push_finite_quad(
+                    Quad::new(fr)
+                        .with_background(theme.widgets.input_bg)
+                        .with_border(theme.activity_bar_active_border, 1.0),
+                );
+                let input_max_x = layout
+                    .filter_mode_btn_rect
+                    .map(|r| r.min_x() - 4.0)
+                    .unwrap_or(fr.max_x() - 4.0);
+                let text_rect = Rect::from_xywh(
+                    fr.min_x() + 6.0,
+                    fr.min_y() + 2.0,
+                    (input_max_x - (fr.min_x() + 6.0)).max(0.0),
+                    (fr.height() - 4.0).max(0.0),
+                );
+                let style = TextInputRenderStyle {
+                    placeholder: "Filter files...",
+                    font_size: font.font_size * 0.9,
+                    text_color: theme.sidebar_fg,
+                    placeholder_color: theme.breadcrumb_fg,
+                    selection_bg: theme.list_active_selection_bg,
+                    selection_fg: theme.sidebar_fg,
+                    caret_color: theme.sidebar_fg,
+                    focused: true,
+                    caret_visible: true,
+                };
+                self.filter
+                    .input_state
+                    .render(&self.filter.query, text_rect, font, &style, scene);
+                if let Some(mr) = layout.filter_mode_btn_rect {
+                    if self.filter.filter_only {
+                        scene.push_finite_quad(
+                            Quad::new(mr)
+                                .with_background(theme.list_active_selection_bg)
+                                .with_corner_radius(3.0),
+                        );
+                    }
+                    draw_icon(scene, "filter", mr, theme, font);
+                }
+                if let Some(cr) = layout.filter_close_btn_rect {
+                    draw_icon(scene, "close", cr, theme, font);
+                }
+            }
+        }
+
+        // Inline input or ConfirmDelete / Trash Fallback banner
         match &self.input_mode {
             ExplorerInputMode::NewFile { buffer, error, .. }
             | ExplorerInputMode::NewFolder { buffer, error, .. }
@@ -2420,30 +3578,56 @@ impl View for FileExplorerView {
                             ExplorerInputMode::Rename { .. } => "Rename: ",
                             _ => "",
                         };
+                        let border_col = if error.is_some() {
+                            theme.editor_error_foreground
+                        } else {
+                            theme.activity_bar_active_border
+                        };
                         scene.push_finite_quad(
                             Quad::new(ir)
                                 .with_background(theme.command_palette_bg)
-                                .with_border(theme.activity_bar_active_border, 1.0),
+                                .with_border(border_col, 1.0),
                         );
                         let tx = (ir.min_x() + 8.0).min(ir.max_x());
                         let ty = ir.min_y() + ((ir.height() - font.line_height) * 0.5).max(0.0);
-                        let tr = Rect::from_xywh(
+                        let prefix_w = font.text_width_sized(prefix, font.font_size * 0.9);
+                        let prefix_rect = Rect::from_xywh(
                             tx,
                             ty,
-                            (ir.max_x() - tx - 4.0).max(0.0),
+                            prefix_w.min((ir.max_x() - tx - 4.0).max(0.0)),
                             font.line_height.min(ir.height()),
                         )
                         .clamp_to_bounds(ir);
                         scene.push_finite_text(
                             GlyphRun::new(
-                                format!("{}{}", prefix, buffer),
+                                prefix.to_string(),
                                 Point::new(tx, ty),
-                                tr,
-                                theme.sidebar_fg,
+                                prefix_rect,
+                                theme.breadcrumb_fg,
                                 font.font_size * 0.9,
                             )
                             .with_font_metrics(font),
                         );
+                        let field_x = (tx + prefix_w).min(ir.max_x());
+                        let field_rect = Rect::from_xywh(
+                            field_x,
+                            ir.min_y() + 1.0,
+                            (ir.max_x() - field_x - 4.0).max(0.0),
+                            (ir.height() - 2.0).max(0.0),
+                        );
+                        let style = TextInputRenderStyle {
+                            placeholder: "",
+                            font_size: font.font_size * 0.9,
+                            text_color: theme.sidebar_fg,
+                            placeholder_color: theme.breadcrumb_fg,
+                            selection_bg: theme.list_active_selection_bg,
+                            selection_fg: theme.sidebar_fg,
+                            caret_color: theme.sidebar_fg,
+                            focused: true,
+                            caret_visible: true,
+                        };
+                        self.inline_input_state
+                            .render(buffer, field_rect, font, &style, scene);
                     }
                 }
                 if let (Some(err), Some(er)) = (error, layout.inline_error_rect) {
@@ -2470,6 +3654,77 @@ impl View for FileExplorerView {
                             )
                             .with_font_metrics(font),
                         );
+                    }
+                }
+            }
+            ExplorerInputMode::None if self.pending_permanent_delete_fallback.is_some() => {
+                if let (Some(fb), Some(cr)) =
+                    (&self.pending_permanent_delete_fallback, layout.confirm_rect)
+                {
+                    if cr.width() > 0.0 && cr.height() > 0.0 {
+                        scene.push_finite_quad(
+                            Quad::new(cr)
+                                .with_background(theme.command_palette_bg)
+                                .with_border(theme.editor_error_foreground, 1.0),
+                        );
+                        let prompt = format!(
+                            "Trash failed ({}). Permanently delete {} item(s)?",
+                            fb.error,
+                            fb.paths.len()
+                        );
+                        let px = (cr.min_x() + 6.0).min(cr.max_x());
+                        let py = cr.min_y() + 2.0;
+                        let pr = Rect::from_xywh(
+                            px,
+                            py,
+                            (cr.max_x() - px - 4.0).max(0.0),
+                            font.line_height.min(cr.height()),
+                        )
+                        .clamp_to_bounds(cr);
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                prompt,
+                                Point::new(px, py),
+                                pr,
+                                theme.editor_warning_foreground,
+                                font.font_size * 0.82,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        if let Some(dr) = layout.confirm_delete_btn_rect {
+                            scene.push_finite_quad(
+                                Quad::new(dr)
+                                    .with_background(theme.editor_error_foreground)
+                                    .with_corner_radius(3.0),
+                            );
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    "Delete Permanently".to_string(),
+                                    Point::new(dr.min_x() + 4.0, dr.min_y() + 2.0),
+                                    dr,
+                                    theme.activity_bar_fg,
+                                    font.font_size * 0.8,
+                                )
+                                .with_font_metrics(font),
+                            );
+                        }
+                        if let Some(cancel_r) = layout.confirm_cancel_btn_rect {
+                            scene.push_finite_quad(
+                                Quad::new(cancel_r)
+                                    .with_background(theme.tab_inactive_bg)
+                                    .with_corner_radius(3.0),
+                            );
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    "Cancel".to_string(),
+                                    Point::new(cancel_r.min_x() + 4.0, cancel_r.min_y() + 2.0),
+                                    cancel_r,
+                                    theme.sidebar_fg,
+                                    font.font_size * 0.8,
+                                )
+                                .with_font_metrics(font),
+                            );
+                        }
                     }
                 }
             }
@@ -2605,9 +3860,9 @@ impl View for FileExplorerView {
             let indent_offset = row_indent(row.depth).min(max_indent);
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
 
-            // Subtle vertical tree indent guides for nested entries
-            if row.depth > 1 {
-                for guide_depth in 1..row.depth {
+            // Subtle vertical tree indent guides rendered per nesting depth
+            if self.render_indent_guides != IndentGuidesMode::None && row.depth >= 1 {
+                for guide_depth in 1..=row.depth {
                     let gx = row_rect.min_x() + row_indent(guide_depth) + 6.0;
                     if gx < row_rect.max_x() && gx.is_finite() {
                         scene.push_finite_quad(
@@ -2616,6 +3871,11 @@ impl View for FileExplorerView {
                         );
                     }
                 }
+            }
+            if row.is_filter_match && !self.filter.filter_only && !row.is_selected {
+                scene.push_finite_quad(
+                    Quad::new(row_rect).with_background(theme.list_hover_bg),
+                );
             }
 
             let hide_arrows = self.file_icons.hides_explorer_arrows();
@@ -2685,18 +3945,73 @@ impl View for FileExplorerView {
             };
             let label_x = name_x + icon_advance;
             let decoration = self.decoration_for(&row.path, row.is_dir);
-            let label_color =
-                decoration.map_or(theme.sidebar_fg, |status| git_color(status, theme));
+            let diag = self.diagnostic_counts_for(&row.path, row.is_dir);
+            let label_color = if row.is_broken_symlink || diag.errors > 0 {
+                theme.editor_error_foreground
+            } else if diag.warnings > 0 {
+                theme.editor_warning_foreground
+            } else {
+                decoration.map_or(theme.sidebar_fg, |status| git_color(status, theme))
+            };
+            let mut right_badge_x = row_rect.max_x() - 18.0;
             if let Some(status) = decoration {
                 let badge = if row.is_dir { "\u{2022}" } else { status.badge_str() };
-                let badge_x = (row_rect.max_x() - 18.0).max(label_x);
+                let badge_x = right_badge_x.max(label_x);
                 scene.push_finite_text(
                     GlyphRun::new(
                         badge.to_string(),
                         Point::new(badge_x, row_rect.min_y()),
                         Rect::from_xywh(badge_x, row_rect.min_y(), 14.0, row_rect.height()),
-                        label_color,
+                        git_color(status, theme),
                         font.font_size * 0.9,
+                    )
+                    .with_font_metrics(font),
+                );
+                right_badge_x -= 16.0;
+            }
+            if !diag.is_empty() {
+                let count = if diag.errors > 0 {
+                    diag.errors
+                } else {
+                    diag.warnings
+                };
+                let diag_color = if diag.errors > 0 {
+                    theme.editor_error_foreground
+                } else {
+                    theme.editor_warning_foreground
+                };
+                let count_str = if count > 9 {
+                    "9+".to_string()
+                } else {
+                    count.to_string()
+                };
+                let dx = right_badge_x.max(label_x);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        count_str,
+                        Point::new(dx, row_rect.min_y()),
+                        Rect::from_xywh(dx, row_rect.min_y(), 18.0, row_rect.height()),
+                        diag_color,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
+                right_badge_x -= 18.0;
+            }
+            if row.is_symlink {
+                let sym_marker = if row.is_broken_symlink { "↪!" } else { "↪" };
+                let sx = right_badge_x.max(label_x);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        sym_marker.to_string(),
+                        Point::new(sx, row_rect.min_y()),
+                        Rect::from_xywh(sx, row_rect.min_y(), 18.0, row_rect.height()),
+                        if row.is_broken_symlink {
+                            theme.editor_error_foreground
+                        } else {
+                            theme.breadcrumb_fg
+                        },
+                        font.font_size * 0.85,
                     )
                     .with_font_metrics(font),
                 );
@@ -2840,6 +4155,49 @@ impl View for FileExplorerView {
                     false,
                 );
             }
+            // Render viewsWelcome Markdown text & clickable action buttons when tree is empty
+            for (wline, wrect) in sec.welcome_lines {
+                if !wrect.is_finite_positive() {
+                    continue;
+                }
+                match wline {
+                    WelcomeLine::Text(text) => {
+                        let ty = wrect.min_y()
+                            + ((wrect.height() - font.line_height) * 0.5).max(0.0);
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                text,
+                                Point::new(wrect.min_x(), ty),
+                                wrect,
+                                theme.breadcrumb_fg,
+                                font.font_size * 0.9,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                    WelcomeLine::Button { label, .. } => {
+                        scene.push_finite_quad(
+                            Quad::new(wrect)
+                                .with_background(theme.activity_bar_active_border)
+                                .with_corner_radius(3.0),
+                        );
+                        let lw = font.text_width_sized(&label, font.font_size * 0.9);
+                        let lx = wrect.min_x() + ((wrect.width() - lw) * 0.5).max(6.0);
+                        let ly = wrect.min_y()
+                            + ((wrect.height() - font.line_height) * 0.5).max(0.0);
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                label,
+                                Point::new(lx, ly),
+                                wrect,
+                                theme.activity_bar_fg,
+                                font.font_size * 0.9,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                }
+            }
         }
     }
 
@@ -2898,6 +4256,18 @@ impl View for FileExplorerView {
                     return EventResult::Consumed;
                 }
 
+                if layout.filter_mode_btn_rect.is_some_and(|r| r.contains(mouse.position)) {
+                    self.toggle_filter_mode();
+                    return EventResult::Consumed;
+                }
+                if layout.filter_close_btn_rect.is_some_and(|r| r.contains(mouse.position)) {
+                    self.close_filter();
+                    return EventResult::Consumed;
+                }
+                if layout.filter_bar_rect.is_some_and(|r| r.contains(mouse.position)) {
+                    return EventResult::Consumed;
+                }
+
                 if matches!(self.input_mode, ExplorerInputMode::ConfirmDelete { .. }) {
                     if layout
                         .confirm_delete_btn_rect
@@ -2919,9 +4289,30 @@ impl View for FileExplorerView {
                     {
                         return EventResult::Consumed;
                     }
+                } else if self.pending_permanent_delete_fallback.is_some() {
+                    if layout
+                        .confirm_delete_btn_rect
+                        .is_some_and(|r| r.contains(mouse.position))
+                    {
+                        self.confirm_permanent_delete_fallback();
+                        return EventResult::Consumed;
+                    }
+                    if layout
+                        .confirm_cancel_btn_rect
+                        .is_some_and(|r| r.contains(mouse.position))
+                    {
+                        self.cancel_permanent_delete_fallback();
+                        return EventResult::Consumed;
+                    }
+                    if layout
+                        .confirm_rect
+                        .is_some_and(|r| r.contains(mouse.position))
+                    {
+                        return EventResult::Consumed;
+                    }
                 }
 
-                if self.is_input_active() {
+                if !matches!(self.input_mode, ExplorerInputMode::None) {
                     if layout
                         .inline_input_rect
                         .is_some_and(|r| r.contains(mouse.position))
@@ -2931,8 +4322,32 @@ impl View for FileExplorerView {
                     self.input_mode = ExplorerInputMode::None;
                 }
 
-                // Contributed TreeView sections
+                // Contributed TreeView, Outline & Timeline sections
                 for sec in &layout.contrib_sections {
+                    if sec.view_id == OUTLINE_BUILTIN_VIEW_ID {
+                        if sec.header_rect.contains(mouse.position) {
+                            self.outline.collapsed = !self.outline.collapsed;
+                            return EventResult::Consumed;
+                        }
+                        for (node, _depth, _expanded, item_rect) in &sec.items {
+                            if item_rect.contains(mouse.position) {
+                                if node.collapsible_state != TreeItemCollapsibleState::None {
+                                    self.outline.toggle_expanded(&node.node_id);
+                                }
+                                self.outline.selected_id = Some(node.node_id.clone());
+                                if let Some(sym) = self.outline.find_symbol(&node.node_id).cloned() {
+                                    self.last_extended_action =
+                                        Some(ExplorerExtendedAction::OutlineSelectSymbol {
+                                            name: sym.name,
+                                            range: sym.range,
+                                            selection_range: sym.selection_range,
+                                        });
+                                }
+                                return EventResult::Consumed;
+                            }
+                        }
+                        continue;
+                    }
                     if sec.view_id == TIMELINE_BUILTIN_VIEW_ID {
                         if sec.header_rect.contains(mouse.position) {
                             self.timeline.collapsed = !self.timeline.collapsed;
@@ -2940,6 +4355,24 @@ impl View for FileExplorerView {
                         }
                         for (node, _depth, _expanded, item_rect) in &sec.items {
                             if item_rect.contains(mouse.position) {
+                                if let Some(hist_id) = node.node_id.strip_prefix("local_history:") {
+                                    if let Some(entry) = self
+                                        .timeline
+                                        .local_history
+                                        .iter()
+                                        .find(|e| e.id == hist_id)
+                                        .cloned()
+                                    {
+                                        self.timeline.selected_history_id = Some(entry.id.clone());
+                                        self.timeline.selected_hash = None;
+                                        self.last_extended_action =
+                                            Some(ExplorerExtendedAction::LocalHistoryOpenDiff {
+                                                file_path: entry.file_path.clone(),
+                                                entry,
+                                            });
+                                    }
+                                    return EventResult::Consumed;
+                                }
                                 if let Some(commit) = self
                                     .timeline
                                     .commits
@@ -2949,6 +4382,7 @@ impl View for FileExplorerView {
                                 {
                                     if let Some(fp) = self.timeline.file_path.clone() {
                                         self.timeline.selected_hash = Some(commit.hash.clone());
+                                        self.timeline.selected_history_id = None;
                                         self.last_action =
                                             Some(ExplorerAction::SelectTimelineCommit {
                                                 file_path: fp,
@@ -2968,8 +4402,50 @@ impl View for FileExplorerView {
                         }
                         return EventResult::Consumed;
                     }
-                    for (node, _depth, _expanded, item_rect) in &sec.items {
+                    // Clickable viewsWelcome action buttons
+                    for (wline, wrect) in &sec.welcome_lines {
+                        if let WelcomeLine::Button {
+                            command, arguments, ..
+                        } = wline
+                        {
+                            if wrect.contains(mouse.position) {
+                                self.last_action =
+                                    Some(ExplorerAction::ExecuteContributedCommand {
+                                        command: command.clone(),
+                                        arguments: arguments.clone(),
+                                    });
+                                self.last_extended_action =
+                                    Some(ExplorerExtendedAction::WelcomeActionClicked {
+                                        view_id: sec.view_id.clone(),
+                                        command: command.clone(),
+                                        arguments: arguments.clone(),
+                                    });
+                                return EventResult::Consumed;
+                            }
+                        }
+                    }
+                    for (node, depth, _expanded, item_rect) in &sec.items {
                         if item_rect.contains(mouse.position) {
+                            // Hit-test contributed TreeView checkbox hitbox first
+                            if node.checkbox_state.is_some() {
+                                let max_indent = (item_rect.width() - 48.0).max(0.0);
+                                let indent_x = (item_rect.min_x()
+                                    + (8.0 + *depth as f32 * 14.0).min(max_indent))
+                                .min(item_rect.max_x());
+                                let prefix_w = font.text_width("v ");
+                                let cb_min_x = indent_x + prefix_w;
+                                let cb_max_x = cb_min_x + font.text_width("[x] ") + 4.0;
+                                if mouse.position.x >= cb_min_x && mouse.position.x <= cb_max_x {
+                                    {
+                                        let mut guard = self.contributed_trees.write();
+                                        if let Some(view) = guard.views.get_mut(&sec.view_id) {
+                                            view.selected_item_id = Some(node.node_id.clone());
+                                        }
+                                    }
+                                    self.toggle_contributed_checkbox(&sec.view_id, &node.node_id);
+                                    return EventResult::Consumed;
+                                }
+                            }
                             let mut pending_expand = None;
                             {
                                 let mut guard = self.contributed_trees.write();
@@ -3010,12 +4486,23 @@ impl View for FileExplorerView {
                     }
                 }
 
-                // Workspace file tree rows. Pressing only selects: the row opens or toggles on
-                // release, so that dragging it does neither.
+                // Workspace file tree rows. Pressing selects (with Ctrl/Shift multi-select support):
+                // plain clicks open/toggle on release so dragging does neither.
                 for (index, (row, row_rect)) in layout.file_rows.iter().enumerate() {
                     if row_rect.contains(mouse.position) {
                         *self.last_bounds.write() = bounds;
-                        self.model.selected_path = Some(row.path.clone());
+                        let is_toggle_mod = mouse.modifiers.ctrl || mouse.modifiers.meta;
+                        if mouse.button == MouseButton::Left && mouse.modifiers.shift {
+                            let visible_paths: Vec<PathBuf> =
+                                self.flattened_rows().into_iter().map(|r| r.path).collect();
+                            self.model.select_range(&visible_paths, &row.path);
+                            return EventResult::Consumed;
+                        } else if mouse.button == MouseButton::Left && is_toggle_mod {
+                            self.model.toggle_selection(row.path.clone());
+                            return EventResult::Consumed;
+                        } else {
+                            self.model.select_single(row.path.clone());
+                        }
                         if mouse.button == MouseButton::Left {
                             self.drag_state = Some(ExplorerDragState {
                                 source_path: row.path.clone(),
@@ -3082,7 +4569,21 @@ impl View for FileExplorerView {
                     return EventResult::Consumed;
                 }
 
-                // Inline input keys (NewFile / NewFolder / Rename)
+                // Permanent-delete fallback confirmation after OS Trash failure
+                if self.pending_permanent_delete_fallback.is_some() {
+                    match key.key {
+                        KeyCode::Enter => {
+                            self.confirm_permanent_delete_fallback();
+                        }
+                        KeyCode::Escape => {
+                            self.cancel_permanent_delete_fallback();
+                        }
+                        _ => {}
+                    }
+                    return EventResult::Consumed;
+                }
+
+                // Inline input keys (NewFile / NewFolder / Rename) powered by TextInputState
                 if !matches!(self.input_mode, ExplorerInputMode::None) {
                     match key.key {
                         KeyCode::Escape => {
@@ -3091,46 +4592,18 @@ impl View for FileExplorerView {
                         KeyCode::Enter => {
                             self.submit_inline_input();
                         }
-                        KeyCode::Backspace => match &mut self.input_mode {
-                            ExplorerInputMode::NewFile { buffer, error, .. }
-                            | ExplorerInputMode::NewFolder { buffer, error, .. } => {
-                                buffer.pop();
-                                *error = None;
-                            }
-                            ExplorerInputMode::Rename {
-                                buffer,
-                                select_all,
-                                error,
-                                ..
-                            } => {
-                                if *select_all {
-                                    buffer.clear();
-                                    *select_all = false;
-                                } else {
-                                    buffer.pop();
-                                }
-                                *error = None;
-                            }
-                            _ => {}
-                        },
-                        KeyCode::ArrowLeft
-                        | KeyCode::ArrowRight
-                        | KeyCode::Home
-                        | KeyCode::End => {
-                            if let ExplorerInputMode::Rename { select_all, .. } =
-                                &mut self.input_mode
-                            {
-                                *select_all = false;
-                            }
-                        }
-                        KeyCode::Space
-                            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
-                        {
+                        _ => {
+                            let mut changed = false;
                             match &mut self.input_mode {
                                 ExplorerInputMode::NewFile { buffer, error, .. }
                                 | ExplorerInputMode::NewFolder { buffer, error, .. } => {
-                                    buffer.push(' ');
-                                    *error = None;
+                                    let out = self
+                                        .inline_input_state
+                                        .handle_key_down(buffer, key, None);
+                                    changed = out.changed;
+                                    if changed {
+                                        *error = None;
+                                    }
                                 }
                                 ExplorerInputMode::Rename {
                                     buffer,
@@ -3139,49 +4612,79 @@ impl View for FileExplorerView {
                                     ..
                                 } => {
                                     if *select_all {
-                                        buffer.clear();
+                                        self.inline_input_state.select_all(buffer);
                                         *select_all = false;
                                     }
-                                    buffer.push(' ');
-                                    *error = None;
+                                    let out = self
+                                        .inline_input_state
+                                        .handle_key_down(buffer, key, None);
+                                    changed = out.changed;
+                                    if changed {
+                                        *error = None;
+                                    }
                                 }
                                 _ => {}
                             }
-                        }
-                        KeyCode::Char(ch)
-                            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
-                        {
-                            let append_str = key
-                                .text
-                                .as_deref()
-                                .filter(|s| !s.is_empty())
-                                .map(ToString::to_string)
-                                .unwrap_or_else(|| ch.to_string());
-                            match &mut self.input_mode {
-                                ExplorerInputMode::NewFile { buffer, error, .. }
-                                | ExplorerInputMode::NewFolder { buffer, error, .. } => {
-                                    buffer.push_str(&append_str);
-                                    *error = None;
-                                }
-                                ExplorerInputMode::Rename {
-                                    buffer,
-                                    select_all,
-                                    error,
-                                    ..
-                                } => {
-                                    if *select_all {
-                                        buffer.clear();
-                                        *select_all = false;
-                                    }
-                                    buffer.push_str(&append_str);
-                                    *error = None;
-                                }
-                                _ => {}
+                            if changed {
+                                let _ = self.validate_inline_input();
                             }
                         }
-                        _ => {}
                     }
                     return EventResult::Consumed;
+                }
+
+                // Interactive tree filter (`Ctrl+F` opens; when active routes to filter TextInputState)
+                if matches!(key.key, KeyCode::Char('f') | KeyCode::Char('F'))
+                    && (key.modifiers.ctrl || key.modifiers.meta)
+                    && !key.modifiers.alt
+                {
+                    self.open_filter();
+                    return EventResult::Consumed;
+                }
+                if self.filter.active {
+                    match key.key {
+                        KeyCode::Escape => {
+                            self.close_filter();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown | KeyCode::ArrowUp | KeyCode::Enter => {
+                            // Allow tree navigation while filter bar stays visible
+                        }
+                        _ => {
+                            let out = self.filter.input_state.handle_key_down(
+                                &mut self.filter.query,
+                                key,
+                                None,
+                            );
+                            if out.consumed {
+                                return EventResult::Consumed;
+                            }
+                        }
+                    }
+                }
+
+                // Space toggles checkbox on the selected contributed TreeView item if it has one
+                if key.key == KeyCode::Space
+                    && !key.modifiers.ctrl
+                    && !key.modifiers.alt
+                    && !key.modifiers.meta
+                {
+                    let target = {
+                        let guard = self.contributed_trees.read();
+                        guard.visible_views().into_iter().find_map(|v| {
+                            let sel_id = v.selected_item_id.as_ref()?;
+                            let has_cb = v
+                                .root_items
+                                .iter()
+                                .chain(v.children_by_parent.values().flatten())
+                                .any(|n| &n.node_id == sel_id && n.checkbox_state.is_some());
+                            has_cb.then(|| (v.descriptor.id.clone(), sel_id.clone()))
+                        })
+                    };
+                    if let Some((view_id, node_id)) = target {
+                        self.toggle_contributed_checkbox(&view_id, &node_id);
+                        return EventResult::Consumed;
+                    }
                 }
 
                 // Normal mode Explorer keyboard shortcuts & navigation
@@ -4113,5 +5616,489 @@ mod tests {
             .glyph_runs()
             .iter()
             .any(|r| r.text.contains("main.rs") && r.color == theme.git.modified));
+    }
+
+    #[test]
+    fn test_explorer_files_exclude_sort_order_filter_and_auto_reveal() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_m52_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("src").join("nested")).unwrap();
+        std::fs::create_dir_all(tmp.join("dist")).unwrap();
+        std::fs::write(tmp.join("dist").join("bundle.js"), "ignored").unwrap();
+        std::fs::write(tmp.join("zebra.txt"), "z").unwrap();
+        std::fs::write(tmp.join("alpha.rs"), "a").unwrap();
+        std::fs::write(tmp.join("beta.md"), "b").unwrap();
+        std::fs::write(tmp.join("secret.log"), "log").unwrap();
+        let deep_file = tmp.join("src").join("nested").join("deep.rs");
+        std::fs::write(&deep_file, "fn deep() {}").unwrap();
+
+        let cfg = ConfigurationService::new();
+        cfg.load_workspace_settings(
+            r#"{ "files.exclude": { "**/dist": true, "**/*.log": true } }"#,
+        )
+        .unwrap();
+
+        let mut model = FileExplorer::new();
+        model.roots = vec![FileTreeNode::from_path(tmp.clone())];
+        model.apply_files_exclude_from_config(&cfg);
+        model.expanded_paths.insert(tmp.clone());
+
+        // Excluded entries (`dist`, `secret.log`) are absent from tree
+        let root_children: Vec<String> = model.roots[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert!(!root_children.contains(&"dist".to_string()));
+        assert!(!root_children.contains(&"secret.log".to_string()));
+        assert_eq!(root_children, vec!["src", "alpha.rs", "beta.md", "zebra.txt"]);
+
+        // explorer.sortOrder modes: FilesFirst, Mixed, Type
+        model.set_sort_order(ExplorerSortOrder::FilesFirst);
+        let files_first: Vec<String> = model.roots[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(files_first, vec!["alpha.rs", "beta.md", "zebra.txt", "src"]);
+
+        model.set_sort_order(ExplorerSortOrder::Mixed);
+        let mixed: Vec<String> = model.roots[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(mixed, vec!["alpha.rs", "beta.md", "src", "zebra.txt"]);
+
+        model.set_sort_order(ExplorerSortOrder::Type);
+        let by_type: Vec<String> = model.roots[0]
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|c| c.name.clone())
+            .collect();
+        assert_eq!(by_type, vec!["src", "beta.md", "alpha.rs", "zebra.txt"]);
+
+        let mut view = FileExplorerView::new(model);
+
+        // explorer.autoReveal: False -> no-op; FocusNoScroll -> expands & selects without scrolling; True -> reveals
+        view.auto_reveal = AutoRevealMode::False;
+        assert!(!view.reveal_path(&deep_file, None));
+        assert!(!view.model.expanded_paths.contains(&tmp.join("src")));
+
+        view.auto_reveal = AutoRevealMode::FocusNoScroll;
+        view.scroll_top = 88.0;
+        assert!(view.reveal_path(&deep_file, None));
+        assert!(view.model.expanded_paths.contains(&tmp.join("src")));
+        assert!(view.model.expanded_paths.contains(&tmp.join("src").join("nested")));
+        assert_eq!(view.model.selected_path.as_deref(), Some(deep_file.as_path()));
+        assert_eq!(view.scroll_top, 88.0); // unchanged!
+
+        // Interactive Ctrl+F filter: filter-only hides non-matches while preserving ancestors
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        let mut ctrl = rustcode_platform::keybindings::Modifiers::none();
+        ctrl.ctrl = true;
+        view.handle_event(
+            &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                KeyCode::Char('f'),
+                ctrl,
+            )),
+            bounds,
+        );
+        assert!(view.filter.active);
+        for c in "deep".chars() {
+            view.handle_event(
+                &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                    KeyCode::Char(c),
+                    rustcode_platform::keybindings::Modifiers::none(),
+                )),
+                bounds,
+            );
+        }
+        let filtered_names: Vec<String> = view
+            .flattened_rows()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        assert!(filtered_names.contains(&"deep.rs".to_string()));
+        assert!(filtered_names.contains(&"src".to_string()));
+        assert!(!filtered_names.contains(&"zebra.txt".to_string()));
+
+        // Toggle highlight mode shows all rows with match flag on deep.rs
+        view.toggle_filter_mode();
+        let all_rows = view.flattened_rows();
+        assert!(all_rows.iter().any(|r| r.name == "zebra.txt" && !r.is_filter_match));
+        assert!(all_rows.iter().any(|r| r.name == "deep.rs" && r.is_filter_match));
+
+        // Escape clears and closes filter
+        view.handle_event(
+            &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                KeyCode::Escape,
+                rustcode_platform::keybindings::Modifiers::none(),
+            )),
+            bounds,
+        );
+        assert!(!view.filter.active);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_trash_delete_fallback_multi_select_diagnostics_and_inline_text_input() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_trash_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sandbox = tmp.join("_sandbox_trash");
+        let root_dir = tmp.join("workspace");
+        std::fs::create_dir_all(root_dir.join("pkg")).unwrap();
+        let f1 = root_dir.join("pkg").join("a.rs");
+        let f2 = root_dir.join("pkg").join("b.rs");
+        let f3 = root_dir.join("pkg").join("c.rs");
+        std::fs::write(&f1, "a").unwrap();
+        std::fs::write(&f2, "b").unwrap();
+        std::fs::write(&f3, "c").unwrap();
+
+        let mut model = FileExplorer::new();
+        model.roots = vec![FileTreeNode::from_path(root_dir.clone())];
+        model.expanded_paths.insert(root_dir.clone());
+        model.expanded_paths.insert(root_dir.join("pkg"));
+
+        let mut view = FileExplorerView::new(model);
+        let mock_trash = Arc::new(MockTrashBackend::with_sandbox_dir(sandbox.clone()));
+        view.set_trash_backend(mock_trash.clone());
+
+        // Diagnostic decorations bubble up to ancestor folders
+        view.set_file_diagnostics(f1.clone(), 2, 1);
+        view.set_file_diagnostics(f2.clone(), 0, 3);
+        let pkg_diag = view.diagnostic_counts_for(&root_dir.join("pkg"), true);
+        assert_eq!(pkg_diag, DiagnosticCounts { errors: 2, warnings: 4 });
+        let root_diag = view.diagnostic_counts_for(&root_dir, true);
+        assert_eq!(root_diag, DiagnosticCounts { errors: 2, warnings: 4 });
+
+        // Multi-select f1 & f2 -> bulk delete routes both through OS Trash backend
+        view.model.select_single(f1.clone());
+        view.model.toggle_selection(f2.clone());
+        assert_eq!(view.model.selected_paths.len(), 2);
+        assert!(view.start_delete());
+        assert!(view.execute_confirm_delete());
+        assert!(!f1.exists());
+        assert!(!f2.exists());
+        assert_eq!(mock_trash.trashed_paths().len(), 2);
+        assert!(matches!(
+            view.take_extended_action(),
+            Some(ExplorerExtendedAction::BulkDeleted(paths)) if paths.len() == 2
+        ));
+
+        // Trash failure triggers explicit permanent-delete fallback confirmation instead of silent loss
+        mock_trash.set_failure(Some("Recycle Bin unavailable".to_string()));
+        view.model.select_single(f3.clone());
+        assert!(view.start_delete());
+        assert!(!view.execute_confirm_delete());
+        assert!(f3.exists()); // NOT silently deleted!
+        assert!(view.pending_permanent_delete_fallback.is_some());
+        assert!(matches!(
+            view.take_extended_action(),
+            Some(ExplorerExtendedAction::TrashDeleteFailed { .. })
+        ));
+        // Confirming permanent delete fallback removes f3
+        assert!(view.confirm_permanent_delete_fallback());
+        assert!(!f3.exists());
+
+        // Inline CRUD powered by TextInputState with live filename validation errors
+        view.model.select_single(root_dir.join("pkg"));
+        assert!(view.start_new_file());
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        // Type invalid character '?' -> immediate validation error
+        view.handle_event(
+            &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                KeyCode::Char('?'),
+                rustcode_platform::keybindings::Modifiers::none(),
+            )),
+            bounds,
+        );
+        match &view.input_mode {
+            ExplorerInputMode::NewFile { error, .. } => assert!(error.is_some()),
+            other => panic!("unexpected mode: {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_outline_local_history_checkboxes_and_views_welcome() {
+        use rustcode_protocols::lsp::types::{DocumentSymbol, LspPosition, LspRange, SymbolKind};
+
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_outline_hist_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let hist_root = tmp.join("history");
+        let file_path = tmp.join("demo.rs");
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(&file_path, "fn v1() {}\n").unwrap();
+
+        let mut view = FileExplorerView {
+            show_outline: true,
+            local_history_store: Some(LocalHistoryStore::new(hist_root)),
+            ..Default::default()
+        };
+        view.set_timeline(Some(file_path.clone()), Vec::new());
+
+        // 1. Local History snapshots: record v1 & v2, diff v1 vs v2, restore v1
+        let e1 = view
+            .record_local_history_snapshot(&file_path, "fn v1() {}\n", Some("Save"))
+            .unwrap();
+        std::fs::write(&file_path, "fn v2() { println!(\"new\"); }\n").unwrap();
+        let _e2 = view
+            .record_local_history_snapshot(&file_path, "fn v2() { println!(\"new\"); }\n", Some("Save"))
+            .unwrap();
+        assert_eq!(view.timeline.local_history.len(), 2);
+
+        let (orig, curr) = view
+            .local_history_store
+            .as_ref()
+            .unwrap()
+            .diff_snapshot(&e1, "fn v2() { println!(\"new\"); }\n")
+            .unwrap();
+        assert_eq!(orig, "fn v1() {}\n");
+        assert!(curr.contains("v2"));
+
+        let restored = view.restore_local_history_entry(&e1).unwrap();
+        assert_eq!(restored, "fn v1() {}\n");
+        assert_eq!(std::fs::read_to_string(&file_path).unwrap(), "fn v1() {}\n");
+        assert!(matches!(
+            view.take_extended_action(),
+            Some(ExplorerExtendedAction::LocalHistoryRestored { .. })
+        ));
+
+        // 2. Explorer Outline pane: hierarchical DocumentSymbols, sort orders, follow cursor, filter
+        view.outline.set_document_symbols(vec![
+            DocumentSymbol {
+                name: "Zeta".to_string(),
+                detail: None,
+                kind: SymbolKind::Struct,
+                tags: None,
+                deprecated: None,
+                range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(10, 1)),
+                selection_range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 4)),
+                children: Some(vec![DocumentSymbol {
+                    name: "run".to_string(),
+                    detail: None,
+                    kind: SymbolKind::Method,
+                    tags: None,
+                    deprecated: None,
+                    range: LspRange::new(LspPosition::new(3, 4), LspPosition::new(8, 5)),
+                    selection_range: LspRange::new(LspPosition::new(3, 4), LspPosition::new(3, 7)),
+                    children: None,
+                }]),
+            },
+            DocumentSymbol {
+                name: "alpha".to_string(),
+                detail: None,
+                kind: SymbolKind::Function,
+                tags: None,
+                deprecated: None,
+                range: LspRange::new(LspPosition::new(12, 0), LspPosition::new(15, 1)),
+                selection_range: LspRange::new(LspPosition::new(12, 0), LspPosition::new(12, 5)),
+                children: None,
+            },
+        ]);
+        // Follow cursor at line 5 selects nested method `run`
+        let followed = view.outline.update_cursor_position(5, 6);
+        assert!(followed.as_deref().is_some_and(|id| id.contains("run")));
+        // Sort by Name puts `alpha` before `Zeta`
+        view.outline.set_sort_order(OutlineSortOrder::ByName);
+        let rows = view.outline.flattened_rows();
+        assert_eq!(rows[0].name, "alpha");
+        assert_eq!(rows[1].name, "Zeta");
+        assert_eq!(rows[2].name, "run");
+
+        // 3. Contributed TreeView checkboxes (Space toggle) + viewsWelcome clickable button
+        {
+            let mut guard = view.contributed_trees.write();
+            let mut cb_view = ContributedViewState::new(ContributedViewDescriptor {
+                id: "ext.tasks".to_string(),
+                name: "Tasks".to_string(),
+                when: None,
+            });
+            cb_view.set_root_items(vec![TreeItem {
+                id: Some("t1".to_string()),
+                label: "Build".to_string(),
+                description: None,
+                tooltip: None,
+                collapsible_state: TreeItemCollapsibleState::None,
+                command: None,
+                resource_uri: None,
+                context_value: None,
+                icon_path: None,
+                checkbox_state: Some(TreeItemCheckbox {
+                    state: 0,
+                    tooltip: None,
+                }),
+            }]);
+            cb_view.selected_item_id = Some("t1".to_string());
+
+            let mut welcome_view = ContributedViewState::new(ContributedViewDescriptor {
+                id: "ext.empty".to_string(),
+                name: "Welcome Demo".to_string(),
+                when: None,
+            });
+            welcome_view.welcome_views.push(ViewWelcomeContribution {
+                view: "ext.empty".to_string(),
+                contents: "No items configured yet.\n[Create Item](command:ext.createItem)".to_string(),
+                when: None,
+                group: None,
+            });
+
+            guard.order = vec!["ext.tasks".to_string(), "ext.empty".to_string()];
+            guard.views.insert("ext.tasks".to_string(), cb_view);
+            guard.views.insert("ext.empty".to_string(), welcome_view);
+        }
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 500.0);
+        // Pressing Space toggles checkbox on selected contributed item `t1`
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+                    KeyCode::Space,
+                    rustcode_platform::keybindings::Modifiers::none()
+                )),
+                bounds
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            view.take_extended_action(),
+            Some(ExplorerExtendedAction::ContributedCheckboxChanged {
+                view_id: "ext.tasks".to_string(),
+                element_id: "t1".to_string(),
+                state: TreeItemCheckboxState::Checked,
+            })
+        );
+
+        // Render and click the viewsWelcome action button "[Create Item](command:ext.createItem)"
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("No items configured yet."));
+        assert!(scene.contains_text("Create Item"));
+
+        let layout = view.compute_layout(bounds, &font);
+        let btn_rect = layout
+            .contrib_sections
+            .iter()
+            .find(|s| s.view_id == "ext.empty")
+            .unwrap()
+            .welcome_lines
+            .iter()
+            .find_map(|(w, r)| matches!(w, WelcomeLine::Button { .. }).then_some(*r))
+            .expect("welcome button rect");
+        view.handle_event(
+            &InputEvent::MouseDown(rustcode_platform::render::MouseEvent::new(
+                Point::new(btn_rect.min_x() + 10.0, btn_rect.min_y() + 10.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(
+            view.last_action,
+            Some(ExplorerAction::ExecuteContributedCommand {
+                command: "ext.createItem".to_string(),
+                arguments: Vec::new(),
+            })
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_symlink_indicators_and_loop_guard() {
+        let mut root = FileTreeNode::new_dir(PathBuf::from("/workspace"));
+        root.is_expanded = true;
+        let mut valid_sym = FileTreeNode::new_file(PathBuf::from("/workspace/link.rs"));
+        valid_sym.is_symlink = true;
+        let mut broken_sym = FileTreeNode::new_file(PathBuf::from("/workspace/broken_link"));
+        broken_sym.is_symlink = true;
+        broken_sym.is_broken_symlink = true;
+        root.children = Some(vec![valid_sym, broken_sym]);
+
+        let mut model = FileExplorer::new();
+        model.roots = vec![root];
+        model.expanded_paths.insert(PathBuf::from("/workspace"));
+
+        let view = FileExplorerView::new(model);
+        let rows = view.flattened_rows();
+        assert!(rows.iter().any(|r| r.name == "link.rs" && r.is_symlink && !r.is_broken_symlink));
+        assert!(rows.iter().any(|r| r.name == "broken_link" && r.is_symlink && r.is_broken_symlink));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 300.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        // Valid symlink renders arrow badge and broken symlink renders broken-link badge.
+        assert!(scene.contains_text("\u{21aa}"));
+        assert!(scene.contains_text("!"));
+
+        // Symlink loop guard: when a directory's canonical path is already visited,
+        // `from_path_with_options` stops recursing instead of overflowing the stack.
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_symloop_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(tmp.join("sub")).unwrap();
+        std::fs::write(tmp.join("sub").join("inside.txt"), "ok").unwrap();
+        let canonical_tmp = std::fs::canonicalize(&tmp).unwrap();
+        let mut pre_visited = HashSet::new();
+        pre_visited.insert(canonical_tmp);
+        let guarded = FileTreeNode::from_path_with_options(
+            tmp.clone(),
+            &tmp,
+            0,
+            15,
+            &[],
+            ExplorerSortOrder::Default,
+            &mut pre_visited,
+        );
+        // Because `tmp` was already in `visited_dirs`, recursion was halted immediately.
+        assert!(guarded.is_dir);
+        assert!(guarded.children.as_ref().is_some_and(|c| c.is_empty()));
+
+        // Also exercise real OS symlink / broken symlink detection if the host permits creating symlinks.
+        let link_target = tmp.join("sub").join("inside.txt");
+        let real_link = tmp.join("real_link.txt");
+        let dangling_link = tmp.join("dangling_link.txt");
+        let loop_link = tmp.join("sub").join("loop_to_root");
+        #[cfg(unix)]
+        let sym_ok = std::os::unix::fs::symlink(&link_target, &real_link).is_ok()
+            && std::os::unix::fs::symlink(tmp.join("missing.txt"), &dangling_link).is_ok()
+            && std::os::unix::fs::symlink(&tmp, &loop_link).is_ok();
+        #[cfg(windows)]
+        let sym_ok = std::os::windows::fs::symlink_file(&link_target, &real_link).is_ok()
+            && std::os::windows::fs::symlink_file(tmp.join("missing.txt"), &dangling_link).is_ok()
+            && std::os::windows::fs::symlink_dir(&tmp, &loop_link).is_ok();
+        if sym_ok {
+            let tree = FileTreeNode::from_path(tmp.clone());
+            let kids = tree.children.as_ref().unwrap();
+            assert!(kids.iter().any(|n| n.name == "real_link.txt" && n.is_symlink && !n.is_broken_symlink));
+            assert!(kids.iter().any(|n| n.name == "dangling_link.txt" && n.is_symlink && n.is_broken_symlink));
+            let sub = kids.iter().find(|n| n.name == "sub").unwrap();
+            let loop_node = sub.children.as_ref().unwrap().iter().find(|n| n.name == "loop_to_root").unwrap();
+            assert!(loop_node.is_symlink);
+            assert!(loop_node.children.as_ref().is_some_and(|c| c.is_empty()));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

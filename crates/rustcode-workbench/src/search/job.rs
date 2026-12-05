@@ -1,6 +1,8 @@
 //! Cancellable background workspace search job so typing stays responsive on large repositories.
 
-use crate::search::engine::{try_search_text_cancellable, SearchQuery, SearchResults};
+use crate::search::engine::{
+    try_search_text_with_open_buffers, OpenEditorBuffer, SearchQuery, SearchResults,
+};
 use crate::workspace::WorkspaceFolder;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -26,11 +28,27 @@ impl SearchJob {
         query: SearchQuery,
         wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Self {
+        Self::spawn_with_buffers(generation, folders, query, Vec::new(), wake)
+    }
+
+    /// Spawn a background search including live open/dirty/untitled editor buffers.
+    pub fn spawn_with_buffers(
+        generation: u64,
+        folders: Vec<WorkspaceFolder>,
+        query: SearchQuery,
+        open_buffers: Vec<OpenEditorBuffer>,
+        wake: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> Self {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_flag = Arc::clone(&cancelled);
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let result = try_search_text_cancellable(&folders, &query, Some(&cancel_flag));
+            let result = try_search_text_with_open_buffers(
+                &folders,
+                &query,
+                &open_buffers,
+                Some(&cancel_flag),
+            );
             if !cancel_flag.load(Ordering::Relaxed) {
                 let _ = tx.send(result);
             }

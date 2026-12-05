@@ -4,18 +4,28 @@
 pub mod engine;
 pub mod job;
 pub(crate) mod layout;
+pub mod search_editor;
 pub mod symbols;
 
 pub use engine::{
-    apply_preserve_case, collect_workspace_search_files, parse_glob_list,
-    preview_replacement_for_match, replace_in_file, replace_in_text, replace_in_text_with_options,
-    replace_in_workspace, replace_in_workspace_with_options, replace_single_match_in_file,
-    replace_single_match_in_text, search_files, search_text, try_search_text,
-    try_search_text_cancellable, FileSearchResult, ReplaceFileOutcome, SearchQuery, SearchResults,
-    TextSearchMatch, WorkspaceReplaceResult,
+    apply_preserve_case, collect_workspace_search_files, merge_exclude_patterns, parse_glob_list,
+    preview_replacement_for_match, replace_in_file, replace_in_text,
+    replace_in_text_excluding_matches, replace_in_text_with_options, replace_in_workspace,
+    replace_in_workspace_with_dismissals, replace_in_workspace_with_options,
+    replace_single_match_in_file, replace_single_match_in_text, resolve_search_config_excludes,
+    search_files, search_in_buffer, search_text, try_search_text, try_search_text_cancellable,
+    try_search_text_with_open_buffers, DismissedMatch, FileSearchResult, OpenEditorBuffer,
+    ReplaceFileOutcome, SearchQuery, SearchResults, TextSearchMatch, WorkspaceReplaceResult,
 };
 pub use job::SearchJob;
-pub use symbols::{search_document_symbols, search_workspace_symbols};
+pub use search_editor::{
+    SearchEditorAction, SearchEditorDocument, SearchEditorFlags, SearchEditorFocus,
+    SearchEditorResultTarget, SearchEditorView, SEARCH_EDITOR_EXTENSION, SEARCH_EDITOR_URI_PREFIX,
+};
+pub use symbols::{
+    merge_and_rank_workspace_symbols, parse_lsp_workspace_symbols, search_document_symbols,
+    search_workspace_symbols, search_workspace_symbols_with_lsp,
+};
 
 use crate::search::layout::{
     build_visible_rows, collect_tree_folder_keys, compute_layout, draw_codicon, draw_icon_button,
@@ -25,6 +35,7 @@ use crate::search::layout::{
 use crate::text_input::{TextInputRenderStyle, TextInputState};
 use crate::workspace::WorkspaceFolder;
 use parking_lot::RwLock;
+use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::os_ux::{ClipboardBackend, InMemoryClipboardBackend};
 use rustcode_platform::render::{
     CursorShape, Edges, EventResult, FileIcons, FontMetrics, GlyphRun, InputEvent, KeyCode,
@@ -125,6 +136,14 @@ pub struct SearchView {
     pub collapsed_files: HashSet<PathBuf>,
     pub collapsed_folders: HashSet<PathBuf>,
     pub dismissed_files: HashSet<PathBuf>,
+    pub dismissed_matches: HashSet<DismissedMatch>,
+    pub query_history: Vec<String>,
+    pub replace_history: Vec<String>,
+    query_history_index: Option<usize>,
+    query_draft: String,
+    replace_history_index: Option<usize>,
+    replace_draft: String,
+    config_excludes: Vec<String>,
     pub selected_item: Option<usize>, // flat index across visible result rows
     pub focused_input: SearchInputFocus,
     pub last_action: Option<SearchAction>,
@@ -170,6 +189,14 @@ impl SearchView {
             collapsed_files: HashSet::new(),
             collapsed_folders: HashSet::new(),
             dismissed_files: HashSet::new(),
+            dismissed_matches: HashSet::new(),
+            query_history: Vec::new(),
+            replace_history: Vec::new(),
+            query_history_index: None,
+            query_draft: String::new(),
+            replace_history_index: None,
+            replace_draft: String::new(),
+            config_excludes: Vec::new(),
             selected_item: None,
             focused_input: SearchInputFocus::Query,
             last_action: None,
@@ -292,6 +319,7 @@ impl SearchView {
     pub fn schedule_debounced_search_at(&mut self, now: Instant) {
         self.search_generation = self.search_generation.wrapping_add(1);
         self.dismissed_files.clear();
+        self.dismissed_matches.clear();
         if self.query.query.trim().is_empty() {
             self.pending_search_deadline = None;
             self.is_searching = false;
@@ -359,12 +387,29 @@ impl SearchView {
         self.is_searching = false;
         match outcome {
             Ok(mut results) => {
-                if !self.dismissed_files.is_empty() {
-                    results.file_results.retain(|f| {
-                        !self
+                if !self.dismissed_files.is_empty() || !self.dismissed_matches.is_empty() {
+                    results.file_results.retain_mut(|f| {
+                        if self
                             .dismissed_files
                             .iter()
                             .any(|d| rustcode_platform::paths_equivalent(d, &f.file_path))
+                        {
+                            return false;
+                        }
+                        if !self.dismissed_matches.is_empty() {
+                            f.matches.retain(|m| {
+                                !self.dismissed_matches.iter().any(|dm| {
+                                    dm.line_number == m.line_number
+                                        && dm.start_col == m.start_col
+                                        && dm.end_col == m.end_col
+                                        && rustcode_platform::paths_equivalent(
+                                            &dm.file_path,
+                                            &f.file_path,
+                                        )
+                                })
+                            });
+                        }
+                        !f.matches.is_empty()
                     });
                     results.total_matches = results
                         .file_results
@@ -395,27 +440,196 @@ impl SearchView {
         true
     }
 
+    /// Apply `files.exclude` + `search.exclude` (respecting `false` overrides) and
+    /// `search.useIgnoreFiles` from `ConfigurationService` onto this view's active query.
+    pub fn apply_config(&mut self, config: &ConfigurationService, resource: Option<&Path>) {
+        let (excludes, use_ignore) = resolve_search_config_excludes(config, resource);
+        self.config_excludes = excludes;
+        self.query.use_gitignore = use_ignore;
+        self.rebuild_effective_excludes();
+    }
+
+    fn rebuild_effective_excludes(&mut self) {
+        let mut combined = if self.query.use_exclude_settings {
+            self.config_excludes.clone()
+        } else {
+            Vec::new()
+        };
+        for pat in parse_glob_list(&self.exclude_text) {
+            if !combined.contains(&pat) {
+                combined.push(pat);
+            }
+        }
+        self.query.files_to_exclude = combined;
+    }
+
+    /// Configure surrounding context lines before/after each match.
+    pub fn set_context_lines(&mut self, before: usize, after: usize) {
+        self.query.context_lines_before = before.min(50);
+        self.query.context_lines_after = after.min(50);
+    }
+
+    /// Record a non-empty query in search history (most recent at the end, deduplicated).
+    pub fn push_query_history(&mut self, q: &str) {
+        let trimmed = q.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.query_history.retain(|h| h != q);
+        self.query_history.push(q.to_string());
+        if self.query_history.len() > 50 {
+            let excess = self.query_history.len() - 50;
+            self.query_history.drain(0..excess);
+        }
+        self.query_history_index = None;
+    }
+
+    /// Record a replace string in replace history (most recent at the end, deduplicated).
+    pub fn push_replace_history(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.replace_history.retain(|h| h != text);
+        self.replace_history.push(text.to_string());
+        if self.replace_history.len() > 50 {
+            let excess = self.replace_history.len() - 50;
+            self.replace_history.drain(0..excess);
+        }
+        self.replace_history_index = None;
+    }
+
+    /// Cycle through query history (`older = true` for Up, `older = false` for Down).
+    pub fn cycle_query_history(&mut self, older: bool) -> bool {
+        if self.query_history.is_empty() {
+            return false;
+        }
+        if older {
+            let next_idx = match self.query_history_index {
+                None => {
+                    self.query_draft = self.query.query.clone();
+                    self.query_history.len() - 1
+                }
+                Some(0) => 0,
+                Some(i) => i - 1,
+            };
+            self.query_history_index = Some(next_idx);
+            self.query.query = self.query_history[next_idx].clone();
+            self.query_input.reset_to_end(&self.query.query);
+            true
+        } else {
+            let Some(cur) = self.query_history_index else {
+                return false;
+            };
+            if cur + 1 < self.query_history.len() {
+                let next_idx = cur + 1;
+                self.query_history_index = Some(next_idx);
+                self.query.query = self.query_history[next_idx].clone();
+            } else {
+                self.query_history_index = None;
+                self.query.query = self.query_draft.clone();
+            }
+            self.query_input.reset_to_end(&self.query.query);
+            true
+        }
+    }
+
+    /// Cycle through replace history (`older = true` for Up, `older = false` for Down).
+    pub fn cycle_replace_history(&mut self, older: bool) -> bool {
+        if self.replace_history.is_empty() {
+            return false;
+        }
+        if older {
+            let next_idx = match self.replace_history_index {
+                None => {
+                    self.replace_draft = self.replace_text.clone();
+                    self.replace_history.len() - 1
+                }
+                Some(0) => 0,
+                Some(i) => i - 1,
+            };
+            self.replace_history_index = Some(next_idx);
+            self.replace_text = self.replace_history[next_idx].clone();
+            self.replace_input.reset_to_end(&self.replace_text);
+            true
+        } else {
+            let Some(cur) = self.replace_history_index else {
+                return false;
+            };
+            if cur + 1 < self.replace_history.len() {
+                let next_idx = cur + 1;
+                self.replace_history_index = Some(next_idx);
+                self.replace_text = self.replace_history[next_idx].clone();
+            } else {
+                self.replace_history_index = None;
+                self.replace_text = self.replace_draft.clone();
+            }
+            self.replace_input.reset_to_end(&self.replace_text);
+            true
+        }
+    }
+
+    /// Build a live `.code-search` [`SearchEditorDocument`] snapshot from this sidebar search state.
+    pub fn to_search_editor_document(&self) -> SearchEditorDocument {
+        let mut doc = SearchEditorDocument {
+            query: self.query.query.clone(),
+            flags: SearchEditorFlags {
+                case_sensitive: self.query.match_case,
+                whole_word: self.query.match_whole_word,
+                is_regex: self.query.is_regex,
+                ignore_exclude_settings: !self.query.use_exclude_settings,
+                only_open_editors: self.query.only_open_editors,
+            },
+            including: self.include_text.clone(),
+            excluding: self.exclude_text.clone(),
+            context_lines: self
+                .query
+                .context_lines_before
+                .max(self.query.context_lines_after),
+            results: self.results.clone(),
+            last_error: self.last_error.clone(),
+            result_line_map: std::collections::HashMap::new(),
+        };
+        let _ = doc.serialize();
+        doc
+    }
+
     /// Execute the current search synchronously across the given workspace folders.
     pub fn execute_search(&mut self, folders: &[WorkspaceFolder]) {
+        self.execute_search_with_buffers(folders, &[]);
+    }
+
+    /// Execute the current search synchronously across workspace folders and open/dirty/untitled buffers.
+    pub fn execute_search_with_buffers(
+        &mut self,
+        folders: &[WorkspaceFolder],
+        open_buffers: &[OpenEditorBuffer],
+    ) {
         self.pending_search_deadline = None;
+        let q_snap = self.query.query.clone();
+        self.push_query_history(&q_snap);
         self.search_generation = self.search_generation.wrapping_add(1);
         let gen = self.search_generation;
-        let outcome = try_search_text(folders, &self.query);
+        let outcome = try_search_text_with_open_buffers(folders, &self.query, open_buffers, None);
         self.apply_search_result(gen, outcome);
     }
 
-    /// Replace all matches across the workspace (honoring `preserve_case` & dismissed files)
-    /// and refresh results.
+    /// Replace all matches across the workspace (honoring `preserve_case`, dismissed files,
+    /// AND individually dismissed matches) and refresh results.
     pub fn execute_replace(
         &mut self,
         folders: &[WorkspaceFolder],
     ) -> Result<WorkspaceReplaceResult, String> {
-        match replace_in_workspace_with_options(
+        let q_snap = self.query.query.clone();
+        let r_snap = self.replace_text.clone();
+        self.push_query_history(&q_snap);
+        self.push_replace_history(&r_snap);
+        match replace_in_workspace_with_dismissals(
             folders,
             &self.query,
             &self.replace_text,
             self.preserve_case,
             &self.dismissed_files,
+            &self.dismissed_matches,
         ) {
             Ok(outcome) => {
                 self.last_error = None;
@@ -501,6 +715,9 @@ impl SearchView {
         self.collapsed_files.clear();
         self.collapsed_folders.clear();
         self.dismissed_files.clear();
+        self.dismissed_matches.clear();
+        self.query_history_index = None;
+        self.replace_history_index = None;
         self.selected_item = None;
         self.last_error = None;
         self.last_replace_result = None;
@@ -529,7 +746,7 @@ impl SearchView {
     pub fn set_exclude_text(&mut self, text: &str) {
         self.exclude_text = text.to_string();
         self.exclude_input.reset_to_end(&self.exclude_text);
-        self.query.files_to_exclude = parse_glob_list(&self.exclude_text);
+        self.rebuild_effective_excludes();
     }
 
     /// Dismiss a file from the current search results.
@@ -539,8 +756,14 @@ impl SearchView {
         self.recount_total_matches();
     }
 
-    /// Dismiss a single match line from the current search results.
+    /// Dismiss a single match line from the current search results AND exclude it from Replace All.
     pub fn dismiss_match(&mut self, path: &Path, line: usize, start_col: usize, end_col: usize) {
+        self.dismissed_matches.insert(DismissedMatch {
+            file_path: path.to_path_buf(),
+            line_number: line,
+            start_col,
+            end_col,
+        });
         if let Some(file_res) = self
             .results
             .file_results
@@ -1443,6 +1666,7 @@ impl View for SearchView {
                     SearchClickTarget::HeaderRefresh => {
                         if !self.query.query.trim().is_empty() {
                             self.dismissed_files.clear();
+                            self.dismissed_matches.clear();
                             self.pending_search_deadline = None;
                             self.last_action = Some(SearchAction::Refresh);
                         }
@@ -1504,6 +1728,10 @@ impl View for SearchView {
                     }
                     SearchClickTarget::ReplaceAllButton => {
                         if !self.query.query.trim().is_empty() {
+                            let q_snap = self.query.query.clone();
+                            let r_snap = self.replace_text.clone();
+                            self.push_query_history(&q_snap);
+                            self.push_replace_history(&r_snap);
                             self.last_action = Some(SearchAction::ExecuteReplace);
                         }
                         EventResult::Consumed
@@ -1793,7 +2021,7 @@ impl View for SearchView {
                             .exclude_input
                             .handle_ime_commit(&mut self.exclude_text, text);
                         if c {
-                            self.query.files_to_exclude = parse_glob_list(&self.exclude_text);
+                            self.rebuild_effective_excludes();
                             self.schedule_debounced_search();
                         }
                         c
@@ -1864,13 +2092,20 @@ impl View for SearchView {
                         SearchInputFocus::Query
                         | SearchInputFocus::Include
                         | SearchInputFocus::Exclude => {
+                            let q_snap = self.query.query.clone();
+                            self.push_query_history(&q_snap);
                             self.pending_search_deadline = None;
                             self.dismissed_files.clear();
+                            self.dismissed_matches.clear();
                             self.last_action = Some(SearchAction::ExecuteSearch);
                             return EventResult::Consumed;
                         }
                         SearchInputFocus::Replace => {
                             if !self.query.query.trim().is_empty() {
+                                let q_snap = self.query.query.clone();
+                                let r_snap = self.replace_text.clone();
+                                self.push_query_history(&q_snap);
+                                self.push_replace_history(&r_snap);
                                 self.last_action = Some(SearchAction::ExecuteReplace);
                             }
                             return EventResult::Consumed;
@@ -1924,6 +2159,19 @@ impl View for SearchView {
                         }
                     },
                     KeyCode::ArrowDown => {
+                        if self.focused_input == SearchInputFocus::Query
+                            && (self.query_history_index.is_some() || key.modifiers.alt)
+                            && self.cycle_query_history(false)
+                        {
+                            self.schedule_debounced_search();
+                            return EventResult::Consumed;
+                        }
+                        if self.focused_input == SearchInputFocus::Replace
+                            && (self.replace_history_index.is_some() || key.modifiers.alt)
+                            && self.cycle_replace_history(false)
+                        {
+                            return EventResult::Consumed;
+                        }
                         let rows = self.visible_rows();
                         if !rows.is_empty() {
                             let next = self
@@ -1937,6 +2185,17 @@ impl View for SearchView {
                         return EventResult::Ignored;
                     }
                     KeyCode::ArrowUp => {
+                        if self.focused_input == SearchInputFocus::Query
+                            && self.cycle_query_history(true)
+                        {
+                            self.schedule_debounced_search();
+                            return EventResult::Consumed;
+                        }
+                        if self.focused_input == SearchInputFocus::Replace
+                            && self.cycle_replace_history(true)
+                        {
+                            return EventResult::Consumed;
+                        }
                         let rows = self.visible_rows();
                         if !rows.is_empty() {
                             match self.selected_item {
@@ -1969,6 +2228,7 @@ impl View for SearchView {
                             self.query_input
                                 .handle_key_down(&mut self.query.query, key, Some(cb));
                         if out.changed {
+                            self.query_history_index = None;
                             self.schedule_debounced_search();
                         }
                         if out.consumed {
@@ -1983,6 +2243,9 @@ impl View for SearchView {
                             key,
                             Some(cb),
                         );
+                        if out.changed {
+                            self.replace_history_index = None;
+                        }
                         if out.consumed {
                             EventResult::Consumed
                         } else {
@@ -2012,7 +2275,7 @@ impl View for SearchView {
                             Some(cb),
                         );
                         if out.changed {
-                            self.query.files_to_exclude = parse_glob_list(&self.exclude_text);
+                            self.rebuild_effective_excludes();
                             self.schedule_debounced_search();
                         }
                         if out.consumed {
@@ -2061,12 +2324,12 @@ mod tests {
                 folder_path: PathBuf::from("/workspace/core"),
                 file_path: PathBuf::from("/workspace/core/math.rs"),
                 relative_path: PathBuf::from("src/math.rs"),
-                matches: vec![TextSearchMatch {
-                    line_number: 15,
-                    start_col: 4,
-                    end_col: 13,
-                    line_content: "    calculate_sum();".to_string(),
-                }],
+                matches: vec![TextSearchMatch::single_line(
+                    15,
+                    4,
+                    13,
+                    "    calculate_sum();",
+                )],
             }],
             total_matches: 1,
         };
@@ -2159,18 +2422,18 @@ mod tests {
                     file_path: PathBuf::from("/proj/sketch_nov1a/sketch_nov1a.ino"),
                     relative_path: PathBuf::from("sketch_nov1a/sketch_nov1a.ino"),
                     matches: vec![
-                        TextSearchMatch {
-                            line_number: 2,
-                            start_col: 2,
-                            end_col: 11,
-                            line_content: "* ESP32-CAM Single-File IP Camera".to_string(),
-                        },
-                        TextSearchMatch {
-                            line_number: 3,
-                            start_col: 27,
-                            end_col: 36,
-                            line_content: "* * This sketch turns your ESP32-CAM into...".to_string(),
-                        },
+                        TextSearchMatch::single_line(
+                            2,
+                            2,
+                            11,
+                            "* ESP32-CAM Single-File IP Camera",
+                        ),
+                        TextSearchMatch::single_line(
+                            3,
+                            27,
+                            36,
+                            "* * This sketch turns your ESP32-CAM into...",
+                        ),
                     ],
                 },
                 FileSearchResult {
@@ -2178,12 +2441,7 @@ mod tests {
                     folder_path: PathBuf::from("/proj"),
                     file_path: PathBuf::from("/proj/docs/readme.md"),
                     relative_path: PathBuf::from("docs/readme.md"),
-                    matches: vec![TextSearchMatch {
-                        line_number: 1,
-                        start_col: 0,
-                        end_col: 9,
-                        line_content: "ESP32-CAM guide".to_string(),
-                    }],
+                    matches: vec![TextSearchMatch::single_line(1, 0, 9, "ESP32-CAM guide")],
                 },
             ],
             total_matches: 3,
@@ -2795,12 +3053,7 @@ mod tests {
                 folder_path: PathBuf::from("/ws"),
                 file_path: PathBuf::from("/ws/a.rs"),
                 relative_path: PathBuf::from("a.rs"),
-                matches: vec![TextSearchMatch {
-                    line_number: 1,
-                    start_col: 0,
-                    end_col: 5,
-                    line_content: "hello world".to_string(),
-                }],
+                matches: vec![TextSearchMatch::single_line(1, 0, 5, "hello world")],
             }],
             total_matches: 1,
         };
@@ -2861,5 +3114,73 @@ mod tests {
         // ArrowUp while already at row 0 returns focus to Query
         assert_eq!(window.dispatch_event(&up, bounds), EventResult::Consumed);
         assert_eq!(window.view.search_view.focused_input, SearchInputFocus::Query);
+    }
+
+    #[test]
+    fn test_search_view_query_replace_history_and_dismiss_match_in_replace_all() {
+        let mut view = SearchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 500.0);
+        let up = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none()));
+        let down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none()));
+        let enter = InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+
+        // Populate query history via Enter
+        view.set_query("first_query");
+        view.focused_input = SearchInputFocus::Query;
+        view.handle_event(&enter, bounds);
+        view.set_query("second_query");
+        view.handle_event(&enter, bounds);
+        view.set_query("draft_query");
+
+        // Up cycles back to second_query -> first_query; Down cycles forward -> draft_query
+        assert_eq!(view.handle_event(&up, bounds), EventResult::Consumed);
+        assert_eq!(view.query.query, "second_query");
+        assert_eq!(view.handle_event(&up, bounds), EventResult::Consumed);
+        assert_eq!(view.query.query, "first_query");
+        assert_eq!(view.handle_event(&down, bounds), EventResult::Consumed);
+        assert_eq!(view.query.query, "second_query");
+        assert_eq!(view.handle_event(&down, bounds), EventResult::Consumed);
+        assert_eq!(view.query.query, "draft_query");
+
+        // Replace history cycling
+        view.is_replace_expanded = true;
+        view.focused_input = SearchInputFocus::Replace;
+        view.set_replace_text("rep_one");
+        view.handle_event(&enter, bounds);
+        view.set_replace_text("rep_two");
+        view.handle_event(&enter, bounds);
+        view.set_replace_text("rep_draft");
+        assert_eq!(view.handle_event(&up, bounds), EventResult::Consumed);
+        assert_eq!(view.replace_text, "rep_two");
+        assert_eq!(view.handle_event(&up, bounds), EventResult::Consumed);
+        assert_eq!(view.replace_text, "rep_one");
+        assert_eq!(view.handle_event(&down, bounds), EventResult::Consumed);
+        assert_eq!(view.replace_text, "rep_two");
+        assert_eq!(view.handle_event(&down, bounds), EventResult::Consumed);
+        assert_eq!(view.replace_text, "rep_draft");
+
+        // Per-match dismiss excluded from SearchView::execute_replace
+        let temp_dir =
+            std::env::temp_dir().join(format!("rustcode_sview_dismiss_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let f = temp_dir.join("code.rs");
+        std::fs::write(&f, "token one\ntoken two\ntoken three\n").unwrap();
+        let folders = vec![WorkspaceFolder::new(temp_dir.clone(), None, 0)];
+
+        view.set_query("token");
+        view.set_replace_text("REPL");
+        view.execute_search(&folders);
+        assert_eq!(view.results.total_matches, 3);
+        view.dismiss_match(&f, 2, 0, 5);
+        assert_eq!(view.results.total_matches, 2);
+
+        let res = view.execute_replace(&folders).unwrap();
+        assert_eq!(res.total_replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "REPL one\ntoken two\nREPL three\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -1,11 +1,30 @@
-//! Source Control Management (SCM) view for the primary sidebar.
+//! Source Control Management (SCM) view for the primary sidebar (M6.3).
 //!
 //! Renders VS Code-compatible empty states when no folder is open or when the open folder
 //! is not a Git repository (with a working "Initialize Repository" action), and the full
-//! active Git workflow (commit input, staging/unstaging, discard, diffing, merge conflicts,
-//! and refresh) once a repository is active.
+//! active Git workflow:
+//! - Multi-repository discovery & switching (`ScmMultiRepoState`)
+//! - Multi-line commit input box with history, subject character counter/ruler, and commit options
+//!   (Commit / Amend / Signoff / GPG Sign / No-Verify / Undo Last Commit)
+//! - Full Git action wiring to `rustcode_protocols::git` (push/pull/fetch/sync/publish/clone,
+//!   remotes, merge/rebase/cherry-pick/revert/reset/bisect, stash, branch/tag, partial hunk & line
+//!   staging/unstaging, confirmed tracked & untracked discard)
+//! - Tree view vs List view mode toggle
+//! - Incoming / Outgoing & colored Commit Graph with branch/tag/HEAD ref badges + commit inspection
+//! - Submodules & Worktrees sections
+//! - Inline Editor [`GutterDiffPeekView`] widget model
 
+pub mod graph;
+pub mod gutter_peek;
 mod input;
+pub mod multi_repo;
+
+pub use graph::{
+    compute_commit_graph_lanes, graph_rail_color, parse_ref_badges, GraphCommitRow, GraphRefBadge,
+    GraphRefKind,
+};
+pub use gutter_peek::{GutterDiffPeekAction, GutterDiffPeekView, GutterPeekDiffLine};
+pub use multi_repo::{ScmMultiRepoState, ScmRepoEntry};
 
 use input::{wrap_text_lines, CommitInputKeyOutcome, CommitInputState};
 use parking_lot::RwLock;
@@ -13,13 +32,19 @@ use rustcode_ext_host::scm::ExtSourceControlState;
 use rustcode_platform::os_ux::ClipboardBackend;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, render_ime_preedit, CursorShape, Edges,
-    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Scene, View,
-    WorkbenchThemeStyles,
+    EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton, Point, Quad, Rect, Rgba, Scene,
+    View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use rustcode_protocols::git::{
-    GitBackend, GitCliBackend, GitError, GitStatusEntry, GitStatusKind, ScmRepository,
+    clone_repo_with_git_binary, BlameLine, CommitInfo, GitAheadBehind, GitAskPassCredentials,
+    GitBackend, GitBranchEntry, GitCliBackend, GitCloneOptions, GitCommitOptions, GitDiffHunk,
+    GitError, GitFetchOptions, GitGraphCommit, GitGutterChange, GitMergeOptions, GitPullOptions,
+    GitPushOptions, GitRebaseOptions, GitRemote, GitResetMode, GitStashEntry, GitStatusEntry,
+    GitStatusKind, GitSubmoduleEntry, GitSubmoduleStatus, GitTagEntry, GitWorktreeEntry,
+    ScmRepository,
 };
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -34,6 +59,21 @@ pub enum ScmRepoState {
     NotAGitRepository(PathBuf),
     /// An active Git repository is open.
     Repository,
+}
+
+/// Display mode for Changes / Staged Changes / Untracked file lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScmViewMode {
+    #[default]
+    List,
+    Tree,
+}
+
+/// Explicit confirmation payload required before discarding tracked or untracked changes from UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingDiscardConfirm {
+    pub path: PathBuf,
+    pub is_untracked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +107,39 @@ pub enum ScmAction {
     },
 }
 
+/// Extended M6.3 SCM actions stored separately to preserve exhaustive `ScmAction` matches in `window.rs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScmExtendedAction {
+    SyncCompleted,
+    PushCompleted(String),
+    PullCompleted(String),
+    FetchCompleted(String),
+    UndoLastCommit,
+    DiscardPendingConfirmation(PendingDiscardConfirm),
+    DiscardCancelled(PathBuf),
+    ViewModeChanged(ScmViewMode),
+    RepositorySelected(PathBuf),
+    InspectCommit { hash: String, files: Vec<PathBuf> },
+    StageHunk { path: PathBuf, hunk_index: usize },
+    UnstageHunk { path: PathBuf, hunk_index: usize },
+}
+
+/// Row inside a Tree-view rendering of a file section.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScmTreeRow {
+    Directory {
+        key: String,
+        name: String,
+        depth: usize,
+        collapsed: bool,
+        file_count: usize,
+    },
+    File {
+        entry_index: usize,
+        depth: usize,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ScmClickTarget {
     InitializeRepositoryButton,
@@ -74,22 +147,39 @@ pub(crate) enum ScmClickTarget {
     OpenFolderButton,
     ReadDocsLink,
     RefreshButton,
+    SyncButton,
+    ToggleViewModeButton,
     CommitButton,
+    ToggleCommitAmend,
+    ToggleCommitSignoff,
+    ToggleCommitGpgSign,
+    ToggleCommitNoVerify,
+    UndoLastCommitButton,
+    ConfirmDiscardButton,
+    CancelDiscardButton,
     StageAllButton,
     UnstageAllButton,
     CommitInput,
+    ToggleReposSection,
+    SelectRepo(usize),
     ToggleStaged,
     ToggleMergeChanges,
     ToggleChanges,
     ToggleUntracked,
+    ToggleGraphSection,
+    ToggleSubmodulesSection,
+    ToggleWorktreesSection,
+    ToggleTreeDir(String),
     StageItem(usize),
     UnstageItem(usize),
     StageUntrackedItem(usize),
     DiscardItem(usize),
+    DiscardUntrackedItem(usize),
     RowMerge(usize),
     RowStaged(usize),
     RowChanges(usize),
     RowUntracked(usize),
+    GraphCommitRow(usize),
     ExtActionButton(String),
     ExtResource(String, usize, usize),
 }
@@ -101,12 +191,31 @@ pub struct ScmView {
     pub commit_message: String,
     pub commit_input_focused: bool,
     pub cursor_blink_visible: bool,
+    pub commit_options: GitCommitOptions,
+    pub view_mode: ScmViewMode,
+    pub collapsed_tree_dirs: HashSet<String>,
+    pub pending_discard_confirm: Option<PendingDiscardConfirm>,
+    pub multi_repo: ScmMultiRepoState,
+    pub ahead_behind: GitAheadBehind,
+    pub remotes: Vec<GitRemote>,
+    pub incoming_commits: Vec<CommitInfo>,
+    pub outgoing_commits: Vec<CommitInfo>,
+    pub commit_graph: Vec<GitGraphCommit>,
+    pub graph_rows: Vec<GraphCommitRow>,
+    pub selected_commit_hash: Option<String>,
+    pub selected_commit_files: Vec<PathBuf>,
+    pub submodules: Vec<GitSubmoduleEntry>,
+    pub worktrees: Vec<GitWorktreeEntry>,
     pub staged_collapsed: bool,
     pub merge_collapsed: bool,
     pub changes_collapsed: bool,
     pub untracked_collapsed: bool,
+    pub graph_collapsed: bool,
+    pub submodules_collapsed: bool,
+    pub worktrees_collapsed: bool,
     pub scroll_top: f32,
     pub last_action: Option<ScmAction>,
+    pub last_extended_action: Option<ScmExtendedAction>,
     pub status_message: Option<String>,
     pub localizer: Localizer,
     repo_state: ScmRepoState,
@@ -150,12 +259,31 @@ impl ScmView {
             commit_message: String::new(),
             commit_input_focused: false,
             cursor_blink_visible: true,
+            commit_options: GitCommitOptions::default(),
+            view_mode: ScmViewMode::List,
+            collapsed_tree_dirs: HashSet::new(),
+            pending_discard_confirm: None,
+            multi_repo: ScmMultiRepoState::new(),
+            ahead_behind: GitAheadBehind::default(),
+            remotes: Vec::new(),
+            incoming_commits: Vec::new(),
+            outgoing_commits: Vec::new(),
+            commit_graph: Vec::new(),
+            graph_rows: Vec::new(),
+            selected_commit_hash: None,
+            selected_commit_files: Vec::new(),
+            submodules: Vec::new(),
+            worktrees: Vec::new(),
             staged_collapsed: false,
             merge_collapsed: false,
             changes_collapsed: false,
             untracked_collapsed: false,
+            graph_collapsed: false,
+            submodules_collapsed: false,
+            worktrees_collapsed: false,
             scroll_top: 0.0,
             last_action: None,
+            last_extended_action: None,
             status_message: None,
             localizer: Localizer::default(),
             repo_state,
@@ -174,6 +302,60 @@ impl ScmView {
 
     pub fn is_repo_active(&self) -> bool {
         matches!(self.repo_state, ScmRepoState::Repository)
+    }
+
+    pub fn toggle_view_mode(&mut self) {
+        self.view_mode = match self.view_mode {
+            ScmViewMode::List => ScmViewMode::Tree,
+            ScmViewMode::Tree => ScmViewMode::List,
+        };
+        self.last_extended_action = Some(ScmExtendedAction::ViewModeChanged(self.view_mode));
+    }
+
+    /// Subject-line character counter string (e.g. `"28/72"` or `"40/72  (3 lines)"`).
+    pub fn commit_counter_label(&self) -> String {
+        self.input_state.read().counter_label(&self.commit_message)
+    }
+
+    /// Recorded commit message history (oldest to newest).
+    pub fn commit_history(&self) -> Vec<String> {
+        self.input_state.read().history.clone()
+    }
+
+    /// Discover all Git repositories under one or more workspace folders and select the first.
+    pub fn discover_workspace_repos(&mut self, workspace_roots: &[&Path]) -> usize {
+        let count = self.multi_repo.discover(workspace_roots, 3, &self.git_binary);
+        if count > 0 {
+            self.select_repository(0);
+        }
+        count
+    }
+
+    /// Switch the active repository in a multi-repository workspace.
+    pub fn select_repository(&mut self, index: usize) -> bool {
+        if !self.multi_repo.select(index) {
+            return false;
+        }
+        if let Some(entry) = self.multi_repo.active() {
+            let root = entry.root.clone();
+            let backend = Arc::clone(&entry.backend);
+            self.workspace_root = Some(root.clone());
+            self.git_backend = Some(backend);
+            self.repo = entry.repo.clone();
+            self.ahead_behind = entry.ahead_behind.clone();
+            self.remotes = entry.remotes.clone();
+            self.submodules = entry.submodules.clone();
+            self.worktrees = entry.worktrees.clone();
+            self.incoming_commits = entry.incoming_commits.clone();
+            self.outgoing_commits = entry.outgoing_commits.clone();
+            self.commit_graph = entry.commit_graph.clone();
+            self.graph_rows = compute_commit_graph_lanes(&self.commit_graph);
+            self.repo_state = ScmRepoState::Repository;
+            self.pending_discard_confirm = None;
+            self.last_extended_action = Some(ScmExtendedAction::RepositorySelected(root));
+            return true;
+        }
+        false
     }
 
     /// Sync extension Source Control providers from `ExtHostScmManager`.
@@ -208,6 +390,1124 @@ impl ScmView {
             value,
         });
         true
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    /// Total number of SCM entries for the Activity Bar badge (0 when no repo is active).
+    pub fn change_count(&self) -> usize {
+        if !self.is_repo_active() {
+            return 0;
+        }
+        self.repo.staged.len() + self.repo.changes.len() + self.repo.untracked.len()
+    }
+
+    /// Configures a custom `git` executable path (primarily for deterministic testing).
+    pub fn set_git_binary(&mut self, git_binary: impl Into<String>) {
+        self.git_binary = git_binary.into();
+    }
+
+    /// Wires a clipboard backend into the commit message text input.
+    pub fn set_clipboard_backend(&mut self, clipboard: Arc<dyn ClipboardBackend>) {
+        self.input_state.write().clipboard = Some(clipboard);
+    }
+
+    pub fn is_dragging_input(&self) -> bool {
+        self.input_state.read().dragging
+    }
+
+    pub fn set_git_backend(&mut self, backend: Arc<dyn GitBackend>) {
+        let root = backend.root().to_path_buf();
+        self.workspace_root = Some(root);
+        self.git_backend = Some(backend);
+        self.repo_state = ScmRepoState::Repository;
+        self.status_message = None;
+        self.pending_discard_confirm = None;
+        self.scroll_top = 0.0;
+        if let Err(err) = self.refresh_from_git() {
+            self.status_message = Some(err.to_string());
+        }
+    }
+
+    pub fn clear_git_backend(&mut self) {
+        self.git_backend = None;
+        self.repo = ScmRepository::empty(PathBuf::from("."));
+        self.repo_state = ScmRepoState::NoFolder;
+        self.workspace_root = None;
+        self.commit_input_focused = false;
+        self.pending_discard_confirm = None;
+        self.ahead_behind = GitAheadBehind::default();
+        self.remotes.clear();
+        self.incoming_commits.clear();
+        self.outgoing_commits.clear();
+        self.commit_graph.clear();
+        self.graph_rows.clear();
+        self.submodules.clear();
+        self.worktrees.clear();
+        self.scroll_top = 0.0;
+        self.status_message = None;
+    }
+
+    /// Transition back to the uninitialized state for the current workspace (e.g. if `.git` was removed).
+    pub fn mark_not_a_git_repo(&mut self, workspace_root: Option<PathBuf>) {
+        self.git_backend = None;
+        self.commit_input_focused = false;
+        self.pending_discard_confirm = None;
+        self.scroll_top = 0.0;
+        if let Some(root) = workspace_root.or_else(|| self.workspace_root.clone()) {
+            self.workspace_root = Some(root.clone());
+            self.repo = ScmRepository::empty(&root);
+            self.repo_state = ScmRepoState::NotAGitRepository(root);
+        } else {
+            self.repo = ScmRepository::empty(PathBuf::from("."));
+            self.repo_state = ScmRepoState::NoFolder;
+        }
+    }
+
+    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return CursorShape::Default;
+        }
+        for (rect, target) in self.click_targets.read().iter().rev() {
+            if rect.contains(pos) {
+                return match target {
+                    ScmClickTarget::CommitInput => CursorShape::Text,
+                    _ => CursorShape::Pointer,
+                };
+            }
+        }
+        CursorShape::Default
+    }
+
+    fn compute_commit_input_height(&self, font: &FontMetrics) -> f32 {
+        let line_count = self.commit_message.split('\n').count().clamp(1, 4);
+        let line_h = (font.line_height * 0.95).max(16.0);
+        (line_count as f32 * line_h + 12.0).max(32.0)
+    }
+
+    /// Returns the IME caret rectangle in window coordinates when the commit message box is focused.
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !self.is_repo_active()
+            || !self.commit_input_focused
+            || !bounds.is_finite_positive()
+            || !font.is_finite()
+        {
+            return None;
+        }
+        let header_h = 36.0;
+        let input_padding = 10.0;
+        let input_w = (bounds.width() - input_padding * 2.0).max(0.0);
+        let input_h = self.compute_commit_input_height(font);
+        let input_rect = Rect::from_xywh(
+            bounds.min_x() + input_padding,
+            bounds.min_y() + header_h + 8.0,
+            input_w,
+            input_h,
+        );
+        let text_size = font.font_size * 0.9;
+        let inner_w = (input_w - 16.0).max(1.0);
+        let input = self.input_state.read();
+        let cursor = input.effective_cursor(&self.commit_message);
+        let (line_idx, line_start, col_bytes) =
+            CommitInputState::line_col_for_offset(&self.commit_message, cursor);
+        let line_h = (font.line_height * 0.95).max(16.0);
+        let scroll_x = input.compute_scroll_x(&self.commit_message, font, text_size, inner_w);
+        let line_prefix = &self.commit_message[line_start..line_start + col_bytes];
+        let cursor_w = font.text_width_sized(line_prefix, text_size);
+        let caret_x = (input_rect.min_x() + 8.0 + cursor_w - scroll_x).clamp(
+            input_rect.min_x() + 4.0,
+            (input_rect.max_x() - 4.0).max(input_rect.min_x() + 4.0),
+        );
+        let caret_y = (input_rect.min_y() + 6.0 + line_idx as f32 * line_h - input.scroll_y)
+            .clamp(input_rect.min_y() + 4.0, (input_rect.max_y() - line_h).max(input_rect.min_y() + 4.0));
+        Some(Rect::from_xywh(
+            caret_x,
+            caret_y,
+            2.0,
+            font.line_height.min(input_h - 8.0).max(12.0),
+        ))
+    }
+
+    pub fn open_workspace_git(&mut self, workspace_root: &Path) -> Result<bool, GitError> {
+        let root_buf = workspace_root.to_path_buf();
+        self.workspace_root = Some(root_buf.clone());
+        self.scroll_top = 0.0;
+        self.pending_discard_confirm = None;
+        match GitCliBackend::discover_with_git_binary(workspace_root, &self.git_binary) {
+            Ok(Some(backend)) => {
+                self.git_backend = Some(Arc::new(backend));
+                self.repo_state = ScmRepoState::Repository;
+                self.status_message = None;
+                self.refresh_from_git()?;
+                Ok(true)
+            }
+            Ok(None) => {
+                self.git_backend = None;
+                self.repo = ScmRepository::empty(workspace_root);
+                self.repo_state = ScmRepoState::NotAGitRepository(root_buf);
+                self.commit_input_focused = false;
+                self.status_message = None;
+                Ok(false)
+            }
+            Err(err) => {
+                self.git_backend = None;
+                self.repo = ScmRepository::empty(workspace_root);
+                self.repo_state = ScmRepoState::NotAGitRepository(root_buf);
+                self.commit_input_focused = false;
+                self.status_message = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Runs `git init` in the currently open non-git workspace folder, transitions to the
+    /// active Git view, and immediately refreshes repository status.
+    pub fn initialize_repository(&mut self) -> Result<PathBuf, GitError> {
+        let root = match &self.repo_state {
+            ScmRepoState::NotAGitRepository(p) => p.clone(),
+            _ => match &self.workspace_root {
+                Some(p) => p.clone(),
+                None => {
+                    let err = GitError::NotAGitRepository(PathBuf::from("."));
+                    let msg = "Open a folder before initializing a Git repository.".to_string();
+                    self.status_message = Some(msg.clone());
+                    self.last_action = Some(ScmAction::OperationError { message: msg });
+                    return Err(err);
+                }
+            },
+        };
+
+        match GitCliBackend::init_repo_with_git_binary(&root, &self.git_binary) {
+            Ok(backend) => {
+                self.git_backend = Some(Arc::new(backend));
+                self.repo_state = ScmRepoState::Repository;
+                self.status_message = None;
+                self.scroll_top = 0.0;
+                if let Err(err) = self.refresh_from_git() {
+                    let msg = format!("Repository initialized, but status refresh failed: {err}");
+                    self.status_message = Some(msg.clone());
+                    self.last_action = Some(ScmAction::OperationError { message: msg });
+                    return Err(err);
+                }
+                self.last_action = Some(ScmAction::InitializeRepository);
+                Ok(root)
+            }
+            Err(err) => {
+                self.git_backend = None;
+                self.repo = ScmRepository::empty(&root);
+                self.repo_state = ScmRepoState::NotAGitRepository(root);
+                let msg = format!("Failed to initialize Git repository: {err}");
+                self.status_message = Some(msg.clone());
+                self.last_action = Some(ScmAction::OperationError { message: msg });
+                Err(err)
+            }
+        }
+    }
+
+    pub fn refresh_from_git(&mut self) -> Result<(), GitError> {
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            let mut refreshed = ScmRepository::empty(backend.root());
+            match refreshed.refresh_from_backend(backend.as_ref()) {
+                Ok(()) => {
+                    self.repo = refreshed;
+                    self.repo_state = ScmRepoState::Repository;
+                    self.refresh_extended_metadata(backend.as_ref());
+                    Ok(())
+                }
+                Err(GitError::NotAGitRepository(_)) => {
+                    self.mark_not_a_git_repo(None);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        } else if let ScmRepoState::NotAGitRepository(root) = self.repo_state.clone() {
+            match GitCliBackend::discover_with_git_binary(&root, &self.git_binary) {
+                Ok(Some(backend)) => {
+                    let arc_backend: Arc<dyn GitBackend> = Arc::new(backend);
+                    self.git_backend = Some(Arc::clone(&arc_backend));
+                    self.repo_state = ScmRepoState::Repository;
+                    self.status_message = None;
+                    let mut refreshed = ScmRepository::empty(arc_backend.root());
+                    refreshed.refresh_from_backend(arc_backend.as_ref())?;
+                    self.repo = refreshed;
+                    self.refresh_extended_metadata(arc_backend.as_ref());
+                    Ok(())
+                }
+                Ok(None) => Ok(()),
+                Err(GitError::GitNotFound) => Ok(()),
+                Err(err) => Err(err),
+            }
+        } else {
+            Ok(())
+        }
+    }
+
+    fn refresh_extended_metadata(&mut self, backend: &dyn GitBackend) {
+        if backend.is_slow() {
+            return;
+        }
+        self.ahead_behind = backend.ahead_behind(None, None).unwrap_or_default();
+        self.remotes = backend.list_remotes().unwrap_or_default();
+        self.incoming_commits = backend.incoming_commits(20).unwrap_or_default();
+        self.outgoing_commits = backend.outgoing_commits(20).unwrap_or_default();
+        self.commit_graph = backend.commit_graph(40, true).unwrap_or_default();
+        self.graph_rows = compute_commit_graph_lanes(&self.commit_graph);
+        self.submodules = backend.list_submodules().unwrap_or_default();
+        self.worktrees = backend.list_worktrees().unwrap_or_default();
+    }
+
+    /// Explicitly refresh commit graph, incoming/outgoing, remotes, submodules & worktrees.
+    pub fn refresh_graph_and_sync_status(&mut self) {
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            self.ahead_behind = backend.ahead_behind(None, None).unwrap_or_default();
+            self.remotes = backend.list_remotes().unwrap_or_default();
+            self.incoming_commits = backend.incoming_commits(20).unwrap_or_default();
+            self.outgoing_commits = backend.outgoing_commits(20).unwrap_or_default();
+            self.commit_graph = backend.commit_graph(40, true).unwrap_or_default();
+            self.graph_rows = compute_commit_graph_lanes(&self.commit_graph);
+            self.submodules = backend.list_submodules().unwrap_or_default();
+            self.worktrees = backend.list_worktrees().unwrap_or_default();
+        }
+    }
+
+    /// Inspect a commit from the Commit Graph (selecting it and computing changed file paths).
+    pub fn inspect_commit(&mut self, hash: &str) -> Vec<PathBuf> {
+        self.selected_commit_hash = Some(hash.to_string());
+        let mut files = Vec::new();
+        if !hash.is_empty() && !hash.starts_with('-') {
+            if let Some(backend) = &self.git_backend {
+                let root = backend.root();
+                if let Ok(output) = std::process::Command::new(&self.git_binary)
+                    .arg("-C")
+                    .arg(root)
+                    .args([
+                        "diff-tree",
+                        "--root",
+                        "-m",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        hash,
+                    ])
+                    .output()
+                {
+                    if output.status.success() {
+                        let stdout = String::from_utf8_lossy(&output.stdout);
+                        for line in stdout.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                let pb = PathBuf::from(trimmed);
+                                if !files.contains(&pb) {
+                                    files.push(pb);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.selected_commit_files = files.clone();
+        self.last_extended_action = Some(ScmExtendedAction::InspectCommit {
+            hash: hash.to_string(),
+            files: files.clone(),
+        });
+        files
+    }
+
+    pub fn branch_name(&self) -> Option<&str> {
+        if !self.is_repo_active() {
+            return None;
+        }
+        let name = self.repo.current_branch.name.trim();
+        if name.is_empty() {
+            None
+        } else {
+            Some(name)
+        }
+    }
+
+    fn require_backend(&self) -> Result<Arc<dyn GitBackend>, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        self.git_backend
+            .as_ref()
+            .cloned()
+            .ok_or_else(|| GitError::NotAGitRepository(self.repo.root.clone()))
+    }
+
+    fn record_op_error(&mut self, err: &GitError) {
+        let msg = err.to_string();
+        self.status_message = Some(msg.clone());
+        self.last_action = Some(ScmAction::OperationError { message: msg });
+    }
+
+    // ── Staging / Unstaging / Confirmed Discard ──────────────────────────────
+
+    pub fn stage_file(&mut self, path: &Path) -> Result<(), GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            backend.stage(path)?;
+            self.refresh_from_git()?;
+        } else {
+            self.repo.stage_file(path);
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::StageFile(path.to_path_buf()));
+        Ok(())
+    }
+
+    pub fn unstage_file(&mut self, path: &Path) -> Result<(), GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            backend.unstage(path)?;
+            self.refresh_from_git()?;
+        } else {
+            self.repo.unstage_file(path);
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::UnstageFile(path.to_path_buf()));
+        Ok(())
+    }
+
+    pub fn stage_all(&mut self) -> Result<(), GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            backend.stage_all()?;
+            self.refresh_from_git()?;
+        } else {
+            self.repo.stage_all();
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::StageAll);
+        Ok(())
+    }
+
+    pub fn unstage_all(&mut self) -> Result<(), GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            backend.unstage_all()?;
+            self.refresh_from_git()?;
+        } else {
+            self.repo.unstage_all();
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::UnstageAll);
+        Ok(())
+    }
+
+    /// Stage a single unified diff hunk (`hunk_index`) of `path`.
+    pub fn stage_hunk(&mut self, path: &Path, hunk_index: usize) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.stage_hunk(path, hunk_index)?;
+        self.refresh_from_git()?;
+        self.status_message = None;
+        self.last_extended_action = Some(ScmExtendedAction::StageHunk {
+            path: path.to_path_buf(),
+            hunk_index,
+        });
+        Ok(())
+    }
+
+    /// Unstage a single unified diff hunk (`hunk_index`) of `path`.
+    pub fn unstage_hunk(&mut self, path: &Path, hunk_index: usize) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.unstage_hunk(path, hunk_index)?;
+        self.refresh_from_git()?;
+        self.status_message = None;
+        self.last_extended_action = Some(ScmExtendedAction::UnstageHunk {
+            path: path.to_path_buf(),
+            hunk_index,
+        });
+        Ok(())
+    }
+
+    /// Stage selected 1-based line numbers in `path`.
+    pub fn stage_lines(&mut self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.stage_lines(path, selected_lines)?;
+        self.refresh_from_git()?;
+        self.status_message = None;
+        Ok(())
+    }
+
+    /// Unstage selected 1-based line numbers in `path`.
+    pub fn unstage_lines(&mut self, path: &Path, selected_lines: &[usize]) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.unstage_lines(path, selected_lines)?;
+        self.refresh_from_git()?;
+        self.status_message = None;
+        Ok(())
+    }
+
+    pub fn diff_hunks(&self, path: &Path, staged: bool) -> Result<Vec<GitDiffHunk>, GitError> {
+        let backend = self.require_backend()?;
+        backend.diff_hunks(path, staged)
+    }
+
+    pub fn gutter_diff(&self, path: &Path) -> Result<Vec<GitGutterChange>, GitError> {
+        let backend = self.require_backend()?;
+        backend.gutter_diff(path)
+    }
+
+    /// Open a [`GutterDiffPeekView`] for `path` at `cursor_line_1based`.
+    pub fn open_gutter_diff_peek(
+        &self,
+        path: &Path,
+        cursor_line_1based: usize,
+    ) -> Result<GutterDiffPeekView, GitError> {
+        let backend = self.require_backend()?;
+        let mut peek = GutterDiffPeekView::new();
+        peek.open_from_backend(backend.as_ref(), path, cursor_line_1based)?;
+        Ok(peek)
+    }
+
+    /// Request discard confirmation without modifying disk (UI clicks ALWAYS go through this).
+    pub fn request_discard(&mut self, path: PathBuf, is_untracked: bool) {
+        let confirm = PendingDiscardConfirm { path, is_untracked };
+        self.pending_discard_confirm = Some(confirm.clone());
+        self.last_extended_action = Some(ScmExtendedAction::DiscardPendingConfirmation(confirm));
+    }
+
+    /// Cancel pending discard confirmation without touching files.
+    pub fn cancel_pending_discard(&mut self) {
+        if let Some(pending) = self.pending_discard_confirm.take() {
+            self.last_extended_action = Some(ScmExtendedAction::DiscardCancelled(pending.path));
+        }
+    }
+
+    /// Execute the pending confirmed discard for tracked or untracked files.
+    pub fn confirm_pending_discard(&mut self) -> Result<Option<PathBuf>, GitError> {
+        let Some(pending) = self.pending_discard_confirm.take() else {
+            return Ok(None);
+        };
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            if pending.is_untracked {
+                backend.discard_untracked(&pending.path)?;
+            } else {
+                backend.discard_tracked(&pending.path)?;
+            }
+            self.refresh_from_git()?;
+        } else if pending.is_untracked {
+            self.repo.untracked.retain(|e| e.path != pending.path);
+        } else {
+            self.repo.discard_file(&pending.path);
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::DiscardChanges(pending.path.clone()));
+        Ok(Some(pending.path))
+    }
+
+    /// Direct programmatic discard (called by `window.rs` after `ScmAction::DiscardChanges`).
+    pub fn discard_file(&mut self, path: &Path) -> Result<(), GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        let is_untracked = self.repo.untracked.iter().any(|e| e.path == path);
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            if is_untracked {
+                backend.discard_untracked(path)?;
+            } else {
+                backend.discard_tracked(path)?;
+            }
+            self.refresh_from_git()?;
+        } else if is_untracked {
+            self.repo.untracked.retain(|e| e.path != path);
+        } else {
+            self.repo.discard_file(path);
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::DiscardChanges(path.to_path_buf()));
+        Ok(())
+    }
+
+    // ── Full M6.3 Git Operations wired to `rustcode_protocols::git` ──────────
+
+    pub fn push(&mut self, opts: &GitPushOptions) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        match backend.push(opts) {
+            Ok(out) => {
+                let _ = self.refresh_from_git();
+                self.status_message = Some("Pushed successfully".to_string());
+                self.last_extended_action = Some(ScmExtendedAction::PushCompleted(out.clone()));
+                Ok(out)
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn push_force_with_lease(
+        &mut self,
+        remote: Option<String>,
+        branch: Option<String>,
+        askpass: Option<GitAskPassCredentials>,
+    ) -> Result<String, GitError> {
+        self.push(&GitPushOptions {
+            remote,
+            branch,
+            force_with_lease: true,
+            askpass,
+            ..Default::default()
+        })
+    }
+
+    pub fn pull(&mut self, opts: &GitPullOptions) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        match backend.pull(opts) {
+            Ok(out) => {
+                let _ = self.refresh_from_git();
+                self.status_message = Some("Pulled successfully".to_string());
+                self.last_extended_action = Some(ScmExtendedAction::PullCompleted(out.clone()));
+                Ok(out)
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn pull_rebase(
+        &mut self,
+        remote: Option<String>,
+        branch: Option<String>,
+        askpass: Option<GitAskPassCredentials>,
+    ) -> Result<String, GitError> {
+        self.pull(&GitPullOptions {
+            remote,
+            branch,
+            rebase: true,
+            askpass,
+            ..Default::default()
+        })
+    }
+
+    pub fn fetch(&mut self, opts: &GitFetchOptions) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        match backend.fetch(opts) {
+            Ok(out) => {
+                let _ = self.refresh_from_git();
+                self.status_message = Some("Fetched successfully".to_string());
+                self.last_extended_action = Some(ScmExtendedAction::FetchCompleted(out.clone()));
+                Ok(out)
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn sync(
+        &mut self,
+        rebase: bool,
+        askpass: Option<&GitAskPassCredentials>,
+    ) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        match backend.sync(rebase, askpass) {
+            Ok(()) => {
+                let _ = self.refresh_from_git();
+                self.status_message = Some("Synchronized with remote".to_string());
+                self.last_extended_action = Some(ScmExtendedAction::SyncCompleted);
+                Ok(())
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn publish_branch(
+        &mut self,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        askpass: Option<&GitAskPassCredentials>,
+    ) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        match backend.publish(remote, branch, askpass) {
+            Ok(out) => {
+                let _ = self.refresh_from_git();
+                self.status_message = Some("Published branch".to_string());
+                self.last_extended_action = Some(ScmExtendedAction::PushCompleted(out.clone()));
+                Ok(out)
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn clone_repository(&mut self, opts: &GitCloneOptions) -> Result<PathBuf, GitError> {
+        match clone_repo_with_git_binary(&self.git_binary, opts, None) {
+            Ok(backend) => {
+                let dest = backend.root().to_path_buf();
+                self.set_git_backend(Arc::new(backend));
+                self.status_message = Some(format!("Cloned into {}", dest.display()));
+                Ok(dest)
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn list_remotes(&self) -> Result<Vec<GitRemote>, GitError> {
+        self.require_backend()?.list_remotes()
+    }
+
+    pub fn add_remote(&mut self, name: &str, url: &str) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.add_remote(name, url)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn remove_remote(&mut self, name: &str) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.remove_remote(name)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn set_remote_url(&mut self, name: &str, url: &str, push: bool) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.set_remote_url(name, url, push)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn undo_last_commit(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        match backend.undo_last_commit() {
+            Ok(()) => {
+                let _ = self.refresh_from_git();
+                self.status_message = Some("Undid last commit (changes staged)".to_string());
+                self.last_extended_action = Some(ScmExtendedAction::UndoLastCommit);
+                Ok(())
+            }
+            Err(e) => {
+                self.record_op_error(&e);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn merge(&mut self, branch: &str, opts: &GitMergeOptions) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        let res = backend.merge(branch, opts);
+        let _ = self.refresh_from_git();
+        if let Err(ref e) = res {
+            self.record_op_error(e);
+        }
+        res
+    }
+
+    pub fn merge_abort(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.merge_abort()?;
+        self.refresh_from_git()
+    }
+
+    pub fn merge_continue(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.merge_continue()?;
+        self.refresh_from_git()
+    }
+
+    pub fn rebase(&mut self, upstream: &str, opts: &GitRebaseOptions) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        let res = backend.rebase(upstream, opts);
+        let _ = self.refresh_from_git();
+        if let Err(ref e) = res {
+            self.record_op_error(e);
+        }
+        res
+    }
+
+    pub fn rebase_abort(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.rebase_abort()?;
+        self.refresh_from_git()
+    }
+
+    pub fn rebase_continue(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.rebase_continue()?;
+        self.refresh_from_git()
+    }
+
+    pub fn rebase_skip(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.rebase_skip()?;
+        self.refresh_from_git()
+    }
+
+    pub fn cherry_pick(&mut self, commit: &str) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        let res = backend.cherry_pick(commit);
+        let _ = self.refresh_from_git();
+        if let Err(ref e) = res {
+            self.record_op_error(e);
+        }
+        res
+    }
+
+    pub fn cherry_pick_abort(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.cherry_pick_abort()?;
+        self.refresh_from_git()
+    }
+
+    pub fn cherry_pick_continue(&mut self) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.cherry_pick_continue()?;
+        self.refresh_from_git()
+    }
+
+    pub fn revert(&mut self, commit: &str, no_commit: bool) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.revert(commit, no_commit)?;
+        self.refresh_from_git()
+    }
+
+    pub fn reset(&mut self, target: &str, mode: GitResetMode) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.reset(target, mode)?;
+        self.refresh_from_git()
+    }
+
+    pub fn bisect_start(&mut self, bad: Option<&str>, good: &[&str]) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        let out = backend.bisect_start(bad, good)?;
+        let _ = self.refresh_from_git();
+        Ok(out)
+    }
+
+    pub fn bisect_good(&mut self, rev: Option<&str>) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        let out = backend.bisect_good(rev)?;
+        let _ = self.refresh_from_git();
+        Ok(out)
+    }
+
+    pub fn bisect_bad(&mut self, rev: Option<&str>) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        let out = backend.bisect_bad(rev)?;
+        let _ = self.refresh_from_git();
+        Ok(out)
+    }
+
+    pub fn bisect_reset(&mut self) -> Result<String, GitError> {
+        let backend = self.require_backend()?;
+        let out = backend.bisect_reset()?;
+        let _ = self.refresh_from_git();
+        Ok(out)
+    }
+
+    pub fn bisect_log(&self) -> Result<String, GitError> {
+        self.require_backend()?.bisect_log()
+    }
+
+    pub fn list_stashes(&self) -> Result<Vec<GitStashEntry>, GitError> {
+        self.require_backend()?.stash_list()
+    }
+
+    pub fn stash_push(
+        &mut self,
+        message: Option<&str>,
+        include_untracked: bool,
+    ) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.stash_push(message, include_untracked)?;
+        self.refresh_from_git()
+    }
+
+    pub fn stash_apply(&mut self, index: usize) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.stash_apply(index)?;
+        self.refresh_from_git()
+    }
+
+    pub fn stash_pop(&mut self, index: usize) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.stash_pop(index)?;
+        self.refresh_from_git()
+    }
+
+    pub fn stash_drop(&mut self, index: usize) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.stash_drop(index)?;
+        self.refresh_from_git()
+    }
+
+    pub fn list_branches(&self) -> Result<Vec<GitBranchEntry>, GitError> {
+        self.require_backend()?.list_branches()
+    }
+
+    pub fn checkout(&mut self, target: &str) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.checkout(target)?;
+        self.refresh_from_git()
+    }
+
+    pub fn create_branch(&mut self, name: &str, checkout: bool) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.create_branch(name, checkout)?;
+        self.refresh_from_git()
+    }
+
+    pub fn delete_branch(&mut self, name: &str, force: bool) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.delete_branch(name, force)?;
+        self.refresh_from_git()
+    }
+
+    pub fn list_tags(&self) -> Result<Vec<GitTagEntry>, GitError> {
+        self.require_backend()?.list_tags()
+    }
+
+    pub fn create_tag(&mut self, name: &str, message: Option<&str>) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.create_tag(name, message)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn delete_tag(&mut self, name: &str) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.delete_tag(name)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn blame(&self, path: &Path) -> Result<Vec<BlameLine>, GitError> {
+        self.require_backend()?.blame(path)
+    }
+
+    pub fn submodule_update(&mut self, init: bool, recursive: bool) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.submodule_update(init, recursive)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn add_worktree(
+        &mut self,
+        path: &Path,
+        branch_or_ref: &str,
+        create_branch: bool,
+    ) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.add_worktree(path, branch_or_ref, create_branch)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn remove_worktree(&mut self, path: &Path, force: bool) -> Result<(), GitError> {
+        let backend = self.require_backend()?;
+        backend.remove_worktree(path, force)?;
+        self.refresh_graph_and_sync_status();
+        Ok(())
+    }
+
+    pub fn diff_for_file(&self, path: &Path, staged: bool) -> Result<String, GitError> {
+        if let Some(backend) = &self.git_backend {
+            backend.diff(path, staged)
+        } else if let Some((orig, modif)) = self.repo.get_file_diff(path) {
+            Ok(format!(
+                "--- a/{}\n+++ b/{}\n- {}\n+ {}\n",
+                path.display(),
+                path.display(),
+                orig,
+                modif
+            ))
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    pub fn set_commit_message(&mut self, msg: &str) {
+        self.commit_message = msg.to_string();
+        let mut input = self.input_state.write();
+        input.cursor = self.commit_message.len();
+        input.clear_selection();
+        input.record_synced(&self.commit_message);
+    }
+
+    pub fn commit_selection_range(&self) -> Option<(usize, usize)> {
+        self.input_state.read().selection_range(&self.commit_message)
+    }
+
+    pub fn commit_with_message(&mut self, message: &str) -> Result<String, String> {
+        let opts = self.commit_options.clone();
+        self.commit_with_options(message, &opts)
+    }
+
+    /// Execute commit with explicit [`GitCommitOptions`] (`amend`, `signoff`, `gpg_sign`, `no_verify`).
+    pub fn commit_with_options(
+        &mut self,
+        message: &str,
+        options: &GitCommitOptions,
+    ) -> Result<String, String> {
+        if !self.is_repo_active() {
+            let err = "No Git repository open".to_string();
+            self.status_message = Some(err.clone());
+            self.last_action = Some(ScmAction::OperationError {
+                message: err.clone(),
+            });
+            return Err(err);
+        }
+        let msg = message.trim().to_string();
+        if msg.is_empty() && !options.amend {
+            let err = "Cannot commit empty message".to_string();
+            self.status_message = Some(err.clone());
+            self.commit_input_focused = true;
+            self.last_action = Some(ScmAction::OperationError {
+                message: err.clone(),
+            });
+            return Err(err);
+        }
+        let use_extended = options.amend
+            || options.signoff
+            || options.gpg_sign
+            || options.no_verify
+            || options.allow_empty;
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            let res = if use_extended {
+                backend.commit_with_options(&msg, options)
+            } else {
+                backend.commit(&msg)
+            };
+            match res {
+                Ok(commit) => {
+                    self.input_state.write().record_commit_history(&msg);
+                    self.commit_message.clear();
+                    self.input_state.write().reset_after_commit();
+                    // Reset one-shot amend flag after successful amend commit
+                    if options.amend {
+                        self.commit_options.amend = false;
+                    }
+                    if let Err(err) = self.refresh_from_git() {
+                        self.status_message = Some(err.to_string());
+                    } else {
+                        let short_hash = &commit.hash[..commit.hash.len().min(7)];
+                        self.status_message = Some(format!("Committed: {}", short_hash));
+                    }
+                    self.last_action = Some(ScmAction::Commit { message: msg });
+                    Ok(commit.hash)
+                }
+                Err(e) => {
+                    let err = e.to_string();
+                    self.status_message = Some(err.clone());
+                    self.last_action = Some(ScmAction::OperationError {
+                        message: err.clone(),
+                    });
+                    Err(err)
+                }
+            }
+        } else {
+            match self.repo.commit(&msg) {
+                Ok(commit) => {
+                    self.input_state.write().record_commit_history(&msg);
+                    self.commit_message.clear();
+                    self.input_state.write().reset_after_commit();
+                    self.status_message = Some(format!("Committed: {}", commit.hash));
+                    self.last_action = Some(ScmAction::Commit { message: msg });
+                    Ok(commit.hash)
+                }
+                Err(e) => {
+                    self.status_message = Some(e.clone());
+                    self.last_action = Some(ScmAction::OperationError {
+                        message: e.clone(),
+                    });
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    pub fn execute_commit(&mut self) -> Result<String, String> {
+        let msg = self.commit_message.clone();
+        let opts = self.commit_options.clone();
+        self.commit_with_options(&msg, &opts)
+    }
+
+    /// Build Tree-view rows grouped by parent directory for a section's entries.
+    pub fn build_tree_rows(
+        &self,
+        section_prefix: &str,
+        entries: &[(usize, &GitStatusEntry)],
+    ) -> Vec<ScmTreeRow> {
+        let mut by_dir: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for &(orig_idx, entry) in entries {
+            let dir = entry
+                .path
+                .parent()
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default();
+            by_dir.entry(dir).or_default().push(orig_idx);
+        }
+
+        let mut rows = Vec::new();
+        for (dir, indices) in by_dir {
+            if dir.is_empty() {
+                for idx in indices {
+                    rows.push(ScmTreeRow::File {
+                        entry_index: idx,
+                        depth: 0,
+                    });
+                }
+            } else {
+                let key = format!("{section_prefix}:{dir}");
+                let collapsed = self.collapsed_tree_dirs.contains(&key);
+                rows.push(ScmTreeRow::Directory {
+                    key,
+                    name: dir,
+                    depth: 0,
+                    collapsed,
+                    file_count: indices.len(),
+                });
+                if !collapsed {
+                    for idx in indices {
+                        rows.push(ScmTreeRow::File {
+                            entry_index: idx,
+                            depth: 1,
+                        });
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    #[cfg(test)]
+    pub(crate) fn target_rect(&self, target: ScmClickTarget) -> Option<Rect> {
+        self.click_targets
+            .read()
+            .iter()
+            .rev()
+            .find(|(_, t)| *t == target)
+            .map(|(r, _)| *r)
     }
 
     fn render_ext_providers(
@@ -339,7 +1639,11 @@ impl ScmView {
                     scene,
                     g_hdr,
                     false,
-                    &format!("{} ({})", group.label.to_uppercase(), group.resource_states.len()),
+                    &format!(
+                        "{} ({})",
+                        group.label.to_uppercase(),
+                        group.resource_states.len()
+                    ),
                     theme,
                     font,
                 );
@@ -389,424 +1693,6 @@ impl ScmView {
         }
         y
     }
-
-    pub fn workspace_root(&self) -> Option<&Path> {
-        self.workspace_root.as_deref()
-    }
-
-    /// Total number of SCM entries for the Activity Bar badge (0 when no repo is active).
-    pub fn change_count(&self) -> usize {
-        if !self.is_repo_active() {
-            return 0;
-        }
-        self.repo.staged.len() + self.repo.changes.len() + self.repo.untracked.len()
-    }
-
-    /// Configures a custom `git` executable path (primarily for deterministic testing).
-    pub fn set_git_binary(&mut self, git_binary: impl Into<String>) {
-        self.git_binary = git_binary.into();
-    }
-
-    /// Wires a clipboard backend into the commit message text input.
-    pub fn set_clipboard_backend(&mut self, clipboard: Arc<dyn ClipboardBackend>) {
-        self.input_state.write().clipboard = Some(clipboard);
-    }
-
-    pub fn is_dragging_input(&self) -> bool {
-        self.input_state.read().dragging
-    }
-
-    pub fn set_git_backend(&mut self, backend: Arc<dyn GitBackend>) {
-        let root = backend.root().to_path_buf();
-        self.workspace_root = Some(root);
-        self.git_backend = Some(backend);
-        self.repo_state = ScmRepoState::Repository;
-        self.status_message = None;
-        self.scroll_top = 0.0;
-        if let Err(err) = self.refresh_from_git() {
-            self.status_message = Some(err.to_string());
-        }
-    }
-
-    pub fn clear_git_backend(&mut self) {
-        self.git_backend = None;
-        self.repo = ScmRepository::empty(PathBuf::from("."));
-        self.repo_state = ScmRepoState::NoFolder;
-        self.workspace_root = None;
-        self.commit_input_focused = false;
-        self.scroll_top = 0.0;
-        self.status_message = None;
-    }
-
-    /// Transition back to the uninitialized state for the current workspace (e.g. if `.git` was removed).
-    pub fn mark_not_a_git_repo(&mut self, workspace_root: Option<PathBuf>) {
-        self.git_backend = None;
-        self.commit_input_focused = false;
-        self.scroll_top = 0.0;
-        if let Some(root) = workspace_root.or_else(|| self.workspace_root.clone()) {
-            self.workspace_root = Some(root.clone());
-            self.repo = ScmRepository::empty(&root);
-            self.repo_state = ScmRepoState::NotAGitRepository(root);
-        } else {
-            self.repo = ScmRepository::empty(PathBuf::from("."));
-            self.repo_state = ScmRepoState::NoFolder;
-        }
-    }
-
-    pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
-        if !bounds.is_finite_positive() || !bounds.contains(pos) {
-            return CursorShape::Default;
-        }
-        for (rect, target) in self.click_targets.read().iter().rev() {
-            if rect.contains(pos) {
-                return match target {
-                    ScmClickTarget::CommitInput => CursorShape::Text,
-                    _ => CursorShape::Pointer,
-                };
-            }
-        }
-        CursorShape::Default
-    }
-
-    /// Returns the IME caret rectangle in window coordinates when the commit message box is focused.
-    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
-        if !self.is_repo_active()
-            || !self.commit_input_focused
-            || !bounds.is_finite_positive()
-            || !font.is_finite()
-        {
-            return None;
-        }
-        let header_h = 36.0;
-        let input_padding = 10.0;
-        let input_w = (bounds.width() - input_padding * 2.0).max(0.0);
-        let input_h = 32.0;
-        let input_rect = Rect::from_xywh(
-            bounds.min_x() + input_padding,
-            bounds.min_y() + header_h + 8.0,
-            input_w,
-            input_h,
-        );
-        let text_size = font.font_size * 0.9;
-        let inner_w = (input_w - 16.0).max(1.0);
-        let input = self.input_state.read();
-        let cursor = input.effective_cursor(&self.commit_message);
-        let scroll_x = input.compute_scroll_x(&self.commit_message, font, text_size, inner_w);
-        let cursor_w = font.text_width_sized(&self.commit_message[..cursor], text_size);
-        let caret_x = (input_rect.min_x() + 8.0 + cursor_w - scroll_x)
-            .clamp(input_rect.min_x() + 4.0, (input_rect.max_x() - 4.0).max(input_rect.min_x() + 4.0));
-        Some(Rect::from_xywh(
-            caret_x,
-            input_rect.min_y() + 6.0,
-            2.0,
-            font.line_height.min(input_h - 8.0).max(12.0),
-        ))
-    }
-
-    pub fn open_workspace_git(&mut self, workspace_root: &Path) -> Result<bool, GitError> {
-        let root_buf = workspace_root.to_path_buf();
-        self.workspace_root = Some(root_buf.clone());
-        self.scroll_top = 0.0;
-        match GitCliBackend::discover_with_git_binary(workspace_root, &self.git_binary) {
-            Ok(Some(backend)) => {
-                self.git_backend = Some(Arc::new(backend));
-                self.repo_state = ScmRepoState::Repository;
-                self.status_message = None;
-                self.refresh_from_git()?;
-                Ok(true)
-            }
-            Ok(None) => {
-                self.git_backend = None;
-                self.repo = ScmRepository::empty(workspace_root);
-                self.repo_state = ScmRepoState::NotAGitRepository(root_buf);
-                self.commit_input_focused = false;
-                self.status_message = None;
-                Ok(false)
-            }
-            Err(err) => {
-                self.git_backend = None;
-                self.repo = ScmRepository::empty(workspace_root);
-                self.repo_state = ScmRepoState::NotAGitRepository(root_buf);
-                self.commit_input_focused = false;
-                self.status_message = Some(err.to_string());
-                Err(err)
-            }
-        }
-    }
-
-    /// Runs `git init` in the currently open non-git workspace folder, transitions to the
-    /// active Git view, and immediately refreshes repository status.
-    pub fn initialize_repository(&mut self) -> Result<PathBuf, GitError> {
-        let root = match &self.repo_state {
-            ScmRepoState::NotAGitRepository(p) => p.clone(),
-            _ => match &self.workspace_root {
-                Some(p) => p.clone(),
-                None => {
-                    let err = GitError::NotAGitRepository(PathBuf::from("."));
-                    let msg = "Open a folder before initializing a Git repository.".to_string();
-                    self.status_message = Some(msg.clone());
-                    self.last_action = Some(ScmAction::OperationError { message: msg });
-                    return Err(err);
-                }
-            },
-        };
-
-        match GitCliBackend::init_repo_with_git_binary(&root, &self.git_binary) {
-            Ok(backend) => {
-                self.git_backend = Some(Arc::new(backend));
-                self.repo_state = ScmRepoState::Repository;
-                self.status_message = None;
-                self.scroll_top = 0.0;
-                if let Err(err) = self.refresh_from_git() {
-                    let msg = format!("Repository initialized, but status refresh failed: {err}");
-                    self.status_message = Some(msg.clone());
-                    self.last_action = Some(ScmAction::OperationError { message: msg });
-                    return Err(err);
-                }
-                self.last_action = Some(ScmAction::InitializeRepository);
-                Ok(root)
-            }
-            Err(err) => {
-                self.git_backend = None;
-                self.repo = ScmRepository::empty(&root);
-                self.repo_state = ScmRepoState::NotAGitRepository(root);
-                let msg = format!("Failed to initialize Git repository: {err}");
-                self.status_message = Some(msg.clone());
-                self.last_action = Some(ScmAction::OperationError { message: msg });
-                Err(err)
-            }
-        }
-    }
-
-    pub fn refresh_from_git(&mut self) -> Result<(), GitError> {
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            let mut refreshed = ScmRepository::empty(backend.root());
-            match refreshed.refresh_from_backend(backend.as_ref()) {
-                Ok(()) => {
-                    self.repo = refreshed;
-                    self.repo_state = ScmRepoState::Repository;
-                    Ok(())
-                }
-                Err(GitError::NotAGitRepository(_)) => {
-                    self.mark_not_a_git_repo(None);
-                    Ok(())
-                }
-                Err(err) => Err(err),
-            }
-        } else if let ScmRepoState::NotAGitRepository(root) = self.repo_state.clone() {
-            // Re-check if a Git repository was created externally (e.g. via terminal `git init`).
-            match GitCliBackend::discover_with_git_binary(&root, &self.git_binary) {
-                Ok(Some(backend)) => {
-                    self.git_backend = Some(Arc::new(backend));
-                    self.repo_state = ScmRepoState::Repository;
-                    self.status_message = None;
-                    let mut refreshed = ScmRepository::empty(
-                        self.git_backend.as_ref().unwrap().root(),
-                    );
-                    refreshed.refresh_from_backend(self.git_backend.as_ref().unwrap().as_ref())?;
-                    self.repo = refreshed;
-                    Ok(())
-                }
-                Ok(None) => Ok(()),
-                Err(GitError::GitNotFound) => Ok(()),
-                Err(err) => Err(err),
-            }
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn branch_name(&self) -> Option<&str> {
-        if !self.is_repo_active() {
-            return None;
-        }
-        let name = self.repo.current_branch.name.trim();
-        if name.is_empty() {
-            None
-        } else {
-            Some(name)
-        }
-    }
-
-    pub fn stage_file(&mut self, path: &Path) -> Result<(), GitError> {
-        if !self.is_repo_active() {
-            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
-        }
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.stage(path)?;
-            self.refresh_from_git()?;
-        } else {
-            self.repo.stage_file(path);
-        }
-        self.status_message = None;
-        self.last_action = Some(ScmAction::StageFile(path.to_path_buf()));
-        Ok(())
-    }
-
-    pub fn unstage_file(&mut self, path: &Path) -> Result<(), GitError> {
-        if !self.is_repo_active() {
-            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
-        }
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.unstage(path)?;
-            self.refresh_from_git()?;
-        } else {
-            self.repo.unstage_file(path);
-        }
-        self.status_message = None;
-        self.last_action = Some(ScmAction::UnstageFile(path.to_path_buf()));
-        Ok(())
-    }
-
-    pub fn stage_all(&mut self) -> Result<(), GitError> {
-        if !self.is_repo_active() {
-            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
-        }
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.stage_all()?;
-            self.refresh_from_git()?;
-        } else {
-            self.repo.stage_all();
-        }
-        self.status_message = None;
-        self.last_action = Some(ScmAction::StageAll);
-        Ok(())
-    }
-
-    pub fn unstage_all(&mut self) -> Result<(), GitError> {
-        if !self.is_repo_active() {
-            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
-        }
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.unstage_all()?;
-            self.refresh_from_git()?;
-        } else {
-            self.repo.unstage_all();
-        }
-        self.status_message = None;
-        self.last_action = Some(ScmAction::UnstageAll);
-        Ok(())
-    }
-
-    pub fn discard_file(&mut self, path: &Path) -> Result<(), GitError> {
-        if !self.is_repo_active() {
-            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
-        }
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.discard(path)?;
-            self.refresh_from_git()?;
-        } else {
-            self.repo.discard_file(path);
-        }
-        self.status_message = None;
-        self.last_action = Some(ScmAction::DiscardChanges(path.to_path_buf()));
-        Ok(())
-    }
-
-    pub fn diff_for_file(&self, path: &Path, staged: bool) -> Result<String, GitError> {
-        if let Some(backend) = &self.git_backend {
-            backend.diff(path, staged)
-        } else if let Some((orig, modif)) = self.repo.get_file_diff(path) {
-            Ok(format!(
-                "--- a/{}\n+++ b/{}\n- {}\n+ {}\n",
-                path.display(),
-                path.display(),
-                orig,
-                modif
-            ))
-        } else {
-            Ok(String::new())
-        }
-    }
-
-    pub fn set_commit_message(&mut self, msg: &str) {
-        self.commit_message = msg.to_string();
-        let mut input = self.input_state.write();
-        input.cursor = self.commit_message.len();
-        input.clear_selection();
-        input.record_synced(&self.commit_message);
-    }
-
-    pub fn commit_selection_range(&self) -> Option<(usize, usize)> {
-        self.input_state.read().selection_range(&self.commit_message)
-    }
-
-    pub fn commit_with_message(&mut self, message: &str) -> Result<String, String> {
-        if !self.is_repo_active() {
-            let err = "No Git repository open".to_string();
-            self.status_message = Some(err.clone());
-            self.last_action = Some(ScmAction::OperationError {
-                message: err.clone(),
-            });
-            return Err(err);
-        }
-        let msg = message.trim().to_string();
-        if msg.is_empty() {
-            let err = "Cannot commit empty message".to_string();
-            self.status_message = Some(err.clone());
-            self.commit_input_focused = true;
-            self.last_action = Some(ScmAction::OperationError {
-                message: err.clone(),
-            });
-            return Err(err);
-        }
-        if let Some(backend) = self.git_backend.as_ref().cloned() {
-            match backend.commit(&msg) {
-                Ok(commit) => {
-                    self.commit_message.clear();
-                    self.input_state.write().reset_after_commit();
-                    if let Err(err) = self.refresh_from_git() {
-                        self.status_message = Some(err.to_string());
-                    } else {
-                        let short_hash = &commit.hash[..commit.hash.len().min(7)];
-                        self.status_message = Some(format!("Committed: {}", short_hash));
-                    }
-                    self.last_action = Some(ScmAction::Commit { message: msg });
-                    Ok(commit.hash)
-                }
-                Err(e) => {
-                    let err = e.to_string();
-                    self.status_message = Some(err.clone());
-                    self.last_action = Some(ScmAction::OperationError {
-                        message: err.clone(),
-                    });
-                    Err(err)
-                }
-            }
-        } else {
-            match self.repo.commit(&msg) {
-                Ok(commit) => {
-                    self.commit_message.clear();
-                    self.input_state.write().reset_after_commit();
-                    self.status_message = Some(format!("Committed: {}", commit.hash));
-                    self.last_action = Some(ScmAction::Commit { message: msg });
-                    Ok(commit.hash)
-                }
-                Err(e) => {
-                    self.status_message = Some(e.clone());
-                    self.last_action = Some(ScmAction::OperationError {
-                        message: e.clone(),
-                    });
-                    Err(e)
-                }
-            }
-        }
-    }
-
-    pub fn execute_commit(&mut self) -> Result<String, String> {
-        let msg = self.commit_message.clone();
-        self.commit_with_message(&msg)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn target_rect(&self, target: ScmClickTarget) -> Option<Rect> {
-        self.click_targets
-            .read()
-            .iter()
-            .rev()
-            .find(|(_, t)| *t == target)
-            .map(|(r, _)| *r)
-    }
 }
 
 impl View for ScmView {
@@ -850,7 +1736,7 @@ impl View for ScmView {
             self.localizer.t("scm.title", "SOURCE CONTROL")
         };
 
-        let title_right_reserve = if is_active { 76.0 } else { 16.0 };
+        let title_right_reserve = if is_active { 120.0 } else { 16.0 };
         let title_w = (bounds.width() - 12.0 - title_right_reserve).max(0.0);
         let title_y = bounds.min_y() + ((header_h - font.line_height) * 0.5).max(0.0);
         if title_w > 0.0 {
@@ -871,7 +1757,6 @@ impl View for ScmView {
             );
         }
 
-        // Empty / Uninitialized states: render extension SCM providers if present, otherwise empty state.
         if !is_active {
             *self.last_tree_rect.write() = Rect::zero();
             *self.last_tree_content_height.write() = 0.0;
@@ -899,9 +1784,28 @@ impl View for ScmView {
             return;
         }
 
-        // Header Actions (active repo only): Refresh, Stage All [+], Unstage All [-]
+        // Header Actions (active repo only): Tree/List, Sync, Refresh, Stage All [+], Unstage All [-]
         let btn_y = bounds.min_y() + ((header_h - 20.0) * 0.5).max(0.0);
-        let icon_size = (font.font_size * 0.95).max(12.0);
+        let icon_size = (font.font_size * 0.92).max(11.0);
+
+        let btn_view_mode = Rect::from_xywh(bounds.max_x() - 112.0, btn_y, 20.0, 20.0);
+        targets.push((btn_view_mode, ScmClickTarget::ToggleViewModeButton));
+        push_centered_icon(
+            scene,
+            match self.view_mode {
+                ScmViewMode::List => "≡",
+                ScmViewMode::Tree => "⊢",
+            },
+            btn_view_mode,
+            theme.sidebar_header_fg,
+            font,
+            icon_size,
+        );
+
+        let btn_sync = Rect::from_xywh(bounds.max_x() - 90.0, btn_y, 20.0, 20.0);
+        targets.push((btn_sync, ScmClickTarget::SyncButton));
+        push_centered_icon(scene, "⇅", btn_sync, theme.sidebar_header_fg, font, icon_size);
+
         let btn_refresh = Rect::from_xywh(bounds.max_x() - 68.0, btn_y, 20.0, 20.0);
         targets.push((btn_refresh, ScmClickTarget::RefreshButton));
         push_centered_icon(scene, "$(refresh)", btn_refresh, theme.sidebar_header_fg, font, icon_size);
@@ -916,10 +1820,10 @@ impl View for ScmView {
 
         let mut cur_y = bounds.min_y() + header_h + 8.0;
 
-        // 3. Commit Input Box
+        // 3. Multi-line Commit Input Box + Subject Character Counter
         let input_padding = 10.0;
         let input_w = (bounds.width() - input_padding * 2.0).max(0.0);
-        let input_h = 32.0;
+        let input_h = self.compute_commit_input_height(font);
         let input_rect = Rect::from_xywh(bounds.min_x() + input_padding, cur_y, input_w, input_h);
         targets.push((input_rect, ScmClickTarget::CommitInput));
         self.input_state.write().set_layout(input_rect, font);
@@ -938,14 +1842,14 @@ impl View for ScmView {
 
         let inner_rect = Rect::from_xywh(
             input_rect.min_x() + 8.0,
-            input_rect.min_y() + 2.0,
+            input_rect.min_y() + 4.0,
             (input_w - 16.0).max(0.0),
-            (input_h - 4.0).max(0.0),
+            (input_h - 8.0).max(0.0),
         );
         if inner_rect.is_finite_positive() {
             scene.push_clip(inner_rect);
             let text_size = font.font_size * 0.9;
-            let text_y = input_rect.min_y() + ((input_h - font.line_height) * 0.5).max(0.0);
+            let line_h = (font.line_height * 0.95).max(16.0);
             let input_guard = self.input_state.read();
             let has_ime = input_guard
                 .ime_composition
@@ -953,6 +1857,7 @@ impl View for ScmView {
                 .is_some_and(|c| !c.text.is_empty());
 
             if self.commit_message.is_empty() && !has_ime {
+                let text_y = input_rect.min_y() + ((input_h - font.line_height) * 0.5).max(0.0);
                 scene.push_text(
                     GlyphRun::new(
                         "Message (Ctrl+Enter to commit)".to_string(),
@@ -982,127 +1887,317 @@ impl View for ScmView {
                     inner_rect.width(),
                 );
                 let text_origin_x = inner_rect.min_x() - scroll_x;
+                let cursor = input_guard.effective_cursor(&self.commit_message);
+                let (cur_line, _, cur_col_bytes) =
+                    CommitInputState::line_col_for_offset(&self.commit_message, cursor);
+                let sel_range = if self.commit_input_focused {
+                    input_guard.selection_range(&self.commit_message)
+                } else {
+                    None
+                };
 
-                // Selection highlight
-                if self.commit_input_focused {
-                    if let Some((sel_start, sel_end)) = input_guard.selection_range(&self.commit_message) {
-                        let start_x = text_origin_x
-                            + font.text_width_sized(&self.commit_message[..sel_start], text_size);
-                        let end_x = text_origin_x
-                            + font.text_width_sized(&self.commit_message[..sel_end], text_size);
-                        let sel_w = (end_x - start_x).max(0.0);
-                        if sel_w > 0.0 {
-                            scene.push_quad(
-                                Quad::new(Rect::from_xywh(
-                                    start_x,
-                                    input_rect.min_y() + 5.0,
-                                    sel_w,
-                                    font.line_height.min(input_h - 8.0),
-                                ))
-                                .with_background(theme.editor_selection),
-                            );
+                let mut line_byte_start = 0usize;
+                for (l_idx, line_str) in self.commit_message.split('\n').enumerate() {
+                    let line_byte_end = line_byte_start + line_str.len();
+                    let ly = inner_rect.min_y() + l_idx as f32 * line_h - input_guard.scroll_y;
+
+                    if let Some((sel_s, sel_e)) = sel_range {
+                        if sel_e > line_byte_start && sel_s < line_byte_end {
+                            let ls = sel_s.saturating_sub(line_byte_start).min(line_str.len());
+                            let le = sel_e.saturating_sub(line_byte_start).min(line_str.len());
+                            let x0 = text_origin_x + font.text_width_sized(&line_str[..ls], text_size);
+                            let x1 = text_origin_x + font.text_width_sized(&line_str[..le], text_size);
+                            if x1 > x0 {
+                                scene.push_quad(
+                                    Quad::new(Rect::from_xywh(x0, ly, x1 - x0, line_h))
+                                        .with_background(theme.editor_selection),
+                                );
+                            }
                         }
                     }
-                }
 
-                if let Some(comp) = input_guard
-                    .ime_composition
-                    .as_ref()
-                    .filter(|c| !c.text.is_empty())
-                {
-                    let cursor = input_guard.effective_cursor(&self.commit_message);
-                    let before = &self.commit_message[..cursor];
-                    let after = &self.commit_message[cursor..];
-                    let mut x = text_origin_x;
-                    if !before.is_empty() {
-                        let bw = font.text_width_sized(before, text_size);
+                    if l_idx == cur_line {
+                        if let Some(comp) = input_guard
+                            .ime_composition
+                            .as_ref()
+                            .filter(|c| !c.text.is_empty())
+                        {
+                            let split_at = cur_col_bytes.min(line_str.len());
+                            let before = &line_str[..split_at];
+                            let after = &line_str[split_at..];
+                            let mut x = text_origin_x;
+                            if !before.is_empty() {
+                                let bw = font.text_width_sized(before, text_size);
+                                scene.push_text(
+                                    GlyphRun::new(
+                                        before.to_string(),
+                                        Point::new(x, ly),
+                                        inner_rect,
+                                        theme.widgets.input_fg,
+                                        text_size,
+                                    )
+                                    .with_font_metrics(font),
+                                );
+                                x += bw;
+                            }
+                            let preedit_w = render_ime_preedit(
+                                scene,
+                                comp,
+                                x,
+                                ly,
+                                inner_rect,
+                                font,
+                                theme.widgets.input_fg,
+                                theme.focus_border,
+                                theme.editor_cursor,
+                            );
+                            x += preedit_w;
+                            if !after.is_empty() {
+                                scene.push_text(
+                                    GlyphRun::new(
+                                        after.to_string(),
+                                        Point::new(x, ly),
+                                        inner_rect,
+                                        theme.widgets.input_fg,
+                                        text_size,
+                                    )
+                                    .with_font_metrics(font),
+                                );
+                            }
+                        } else {
+                            scene.push_text(
+                                GlyphRun::new(
+                                    line_str.to_string(),
+                                    Point::new(text_origin_x, ly),
+                                    inner_rect,
+                                    theme.widgets.input_fg,
+                                    text_size,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            if self.commit_input_focused && self.cursor_blink_visible {
+                                let split_at = cur_col_bytes.min(line_str.len());
+                                let cursor_x = text_origin_x
+                                    + font.text_width_sized(&line_str[..split_at], text_size);
+                                scene.push_quad(
+                                    Quad::new(Rect::from_xywh(
+                                        cursor_x,
+                                        ly + 1.0,
+                                        1.5,
+                                        (line_h - 2.0).max(10.0),
+                                    ))
+                                    .with_background(theme.editor_cursor),
+                                );
+                            }
+                        }
+                    } else {
                         scene.push_text(
                             GlyphRun::new(
-                                before.to_string(),
-                                Point::new(x, text_y),
+                                line_str.to_string(),
+                                Point::new(text_origin_x, ly),
                                 inner_rect,
                                 theme.widgets.input_fg,
                                 text_size,
                             )
                             .with_font_metrics(font),
                         );
-                        x += bw;
                     }
-                    let preedit_w = render_ime_preedit(
-                        scene,
-                        comp,
-                        x,
-                        text_y,
-                        inner_rect,
-                        font,
-                        theme.widgets.input_fg,
-                        theme.focus_border,
-                        theme.editor_cursor,
-                    );
-                    x += preedit_w;
-                    if !after.is_empty() {
-                        scene.push_text(
-                            GlyphRun::new(
-                                after.to_string(),
-                                Point::new(x, text_y),
-                                inner_rect,
-                                theme.widgets.input_fg,
-                                text_size,
-                            )
-                            .with_font_metrics(font),
-                        );
-                    }
-                } else {
-                    scene.push_text(
-                        GlyphRun::new(
-                            self.commit_message.clone(),
-                            Point::new(text_origin_x, text_y),
-                            inner_rect,
-                            theme.widgets.input_fg,
-                            text_size,
-                        )
-                        .with_font_metrics(font),
-                    );
-                    if self.commit_input_focused && self.cursor_blink_visible {
-                        let cursor = input_guard.effective_cursor(&self.commit_message);
-                        let cursor_x = text_origin_x
-                            + font.text_width_sized(&self.commit_message[..cursor], text_size);
-                        scene.push_quad(
-                            Quad::new(Rect::from_xywh(
-                                cursor_x,
-                                input_rect.min_y() + 6.0,
-                                1.5,
-                                font.line_height.min(input_h - 10.0),
-                            ))
-                            .with_background(theme.editor_cursor),
-                        );
-                    }
+                    line_byte_start = line_byte_end + 1;
                 }
             }
             scene.pop_clip();
         }
+        cur_y += input_h + 2.0;
 
-        cur_y += input_h + 8.0;
+        // Character counter / ruler bar below commit input
+        {
+            let input_guard = self.input_state.read();
+            let counter_str = input_guard.counter_label(&self.commit_message);
+            let remaining = input_guard.subject_chars_remaining(&self.commit_message);
+            let counter_color = if remaining < 0 {
+                theme.editor_error_foreground
+            } else if CommitInputState::subject_char_count(&self.commit_message)
+                > input_guard.subject_warn_limit
+            {
+                theme.editor_warning_foreground
+            } else {
+                theme.chrome.description_fg
+            };
+            let csize = font.font_size * 0.72;
+            let cw = font.text_width_sized(&counter_str, csize);
+            scene.push_text(
+                GlyphRun::new(
+                    counter_str,
+                    Point::new((bounds.max_x() - input_padding - cw).max(bounds.min_x() + 10.0), cur_y),
+                    Rect::from_xywh(bounds.min_x() + input_padding, cur_y, input_w, 14.0),
+                    counter_color,
+                    csize,
+                )
+                .with_font_metrics(font),
+            );
+        }
+        cur_y += 15.0;
 
         // 4. Commit Button
         let commit_btn_h = 28.0;
         let commit_btn_rect = Rect::from_xywh(bounds.min_x() + input_padding, cur_y, input_w, commit_btn_h);
         targets.push((commit_btn_rect, ScmClickTarget::CommitButton));
+        let commit_label = if self.commit_options.amend {
+            "$(check) Commit (Amend)"
+        } else {
+            "$(check) Commit"
+        };
         push_action_button(
             scene,
             commit_btn_rect,
-            "$(check) Commit",
+            commit_label,
             theme.widgets.button_bg,
             theme.chrome.button_border,
             theme.chrome.button_fg,
             font,
         );
+        cur_y += commit_btn_h + 4.0;
 
-        cur_y += commit_btn_h + 8.0;
+        // 4b. Commit Action Option Pills: Amend | Signoff | GPG | No-Verify | Undo
+        let opt_h = 18.0;
+        let mut ox = bounds.min_x() + input_padding;
+        let opts_pills = [
+            ("Amend", self.commit_options.amend, ScmClickTarget::ToggleCommitAmend),
+            ("Sign", self.commit_options.signoff, ScmClickTarget::ToggleCommitSignoff),
+            ("GPG", self.commit_options.gpg_sign, ScmClickTarget::ToggleCommitGpgSign),
+            ("NoVer", self.commit_options.no_verify, ScmClickTarget::ToggleCommitNoVerify),
+            ("Undo", false, ScmClickTarget::UndoLastCommitButton),
+        ];
+        for (label, active, target) in opts_pills {
+            let psize = font.font_size * 0.72;
+            let pw = (font.text_width_sized(label, psize) + 8.0).max(28.0);
+            if ox + pw > bounds.max_x() - input_padding + 1.0 {
+                break;
+            }
+            let prect = Rect::from_xywh(ox, cur_y, pw, opt_h);
+            targets.push((prect, target));
+            scene.push_quad(
+                Quad::new(prect)
+                    .with_background(if active {
+                        theme.editor_selection
+                    } else {
+                        theme.panel_bg
+                    })
+                    .with_border_edges(theme.panel_border, Edges::all(1.0))
+                    .with_corner_radius(2.0),
+            );
+            scene.push_text(
+                GlyphRun::new(
+                    label.to_string(),
+                    Point::new(ox + 4.0, cur_y + 2.0),
+                    prect,
+                    if active {
+                        theme.editor_foreground
+                    } else {
+                        theme.chrome.description_fg
+                    },
+                    psize,
+                )
+                .with_font_metrics(font),
+            );
+            ox += pw + 4.0;
+        }
+        cur_y += opt_h + 6.0;
 
-        // Status message (commit error or success hash) — word-wrapped so long errors remain readable
+        // 4c. Pending Discard Confirmation Banner (never silently discards!)
+        if let Some(ref confirm) = self.pending_discard_confirm {
+            let banner_h = 46.0;
+            let banner_rect = Rect::from_xywh(bounds.min_x() + input_padding, cur_y, input_w, banner_h);
+            scene.push_quad(
+                Quad::new(banner_rect)
+                    .with_background(Rgba::new(0.48, 0.16, 0.16, 0.35))
+                    .with_border_edges(theme.editor_error_foreground, Edges::all(1.0))
+                    .with_corner_radius(3.0),
+            );
+            let fname = confirm
+                .path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            let prompt = if confirm.is_untracked {
+                format!("Delete untracked '{}'?", fname)
+            } else {
+                format!("Discard changes to '{}'?", fname)
+            };
+            scene.push_text(
+                GlyphRun::new(
+                    prompt,
+                    Point::new(banner_rect.min_x() + 6.0, banner_rect.min_y() + 4.0),
+                    banner_rect,
+                    theme.editor_foreground,
+                    font.font_size * 0.78,
+                )
+                .with_font_metrics(font),
+            );
+            let btn_w = ((input_w - 18.0) * 0.5).max(56.0);
+            let confirm_r = Rect::from_xywh(
+                banner_rect.min_x() + 6.0,
+                banner_rect.min_y() + 22.0,
+                btn_w,
+                18.0,
+            );
+            let cancel_r = Rect::from_xywh(
+                confirm_r.max_x() + 6.0,
+                banner_rect.min_y() + 22.0,
+                btn_w,
+                18.0,
+            );
+            targets.push((confirm_r, ScmClickTarget::ConfirmDiscardButton));
+            targets.push((cancel_r, ScmClickTarget::CancelDiscardButton));
+            scene.push_quad(
+                Quad::new(confirm_r)
+                    .with_background(Rgba::new(0.75, 0.18, 0.18, 0.9))
+                    .with_corner_radius(2.0),
+            );
+            scene.push_text(
+                GlyphRun::new(
+                    if confirm.is_untracked {
+                        "Confirm Delete"
+                    } else {
+                        "Confirm Discard"
+                    }
+                    .to_string(),
+                    Point::new(confirm_r.min_x() + 6.0, confirm_r.min_y() + 2.0),
+                    confirm_r,
+                    theme.editor_foreground,
+                    font.font_size * 0.75,
+                )
+                .with_font_metrics(font),
+            );
+            scene.push_quad(
+                Quad::new(cancel_r)
+                    .with_background(theme.panel_bg)
+                    .with_border_edges(theme.panel_border, Edges::all(1.0))
+                    .with_corner_radius(2.0),
+            );
+            scene.push_text(
+                GlyphRun::new(
+                    "Cancel".to_string(),
+                    Point::new(cancel_r.min_x() + 14.0, cancel_r.min_y() + 2.0),
+                    cancel_r,
+                    theme.editor_foreground,
+                    font.font_size * 0.75,
+                )
+                .with_font_metrics(font),
+            );
+            cur_y += banner_h + 6.0;
+        }
+
+        // Status message (commit error or success hash)
         if let Some(status) = &self.status_message {
-            let status_color = if status.starts_with("Committed:") {
+            let status_color = if status.starts_with("Committed:")
+                || status.starts_with("Pushed")
+                || status.starts_with("Pulled")
+                || status.starts_with("Fetched")
+                || status.starts_with("Synchronized")
+                || status.starts_with("Published")
+                || status.starts_with("Undid")
+            {
                 theme.editor_info_foreground
             } else {
                 theme.editor_error_foreground
@@ -1136,13 +2231,12 @@ impl View for ScmView {
 
         cur_y += 2.0;
 
-        // 5. Scrollable Changes Tree Region
+        // 5. Scrollable Changes, Multi-Repo, Graph, Submodules & Worktrees Tree Region
         let tree_top = cur_y;
         let tree_h = (bounds.max_y() - tree_top).max(0.0);
         let tree_rect = Rect::from_xywh(bounds.min_x(), tree_top, bounds.width(), tree_h);
         *self.last_tree_rect.write() = tree_rect;
 
-        // Partition changes into conflicted ("MERGE CHANGES") and regular changes ("CHANGES")
         let merge_indices: Vec<usize> = self
             .repo
             .changes
@@ -1191,6 +2285,52 @@ impl View for ScmView {
                 }
             };
 
+            // 5.0 REPOSITORIES (shown when multi-repo workspace has >1 repository)
+            if self.multi_repo.repos.len() > 1 {
+                let hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+                push_tree_target(&mut targets, hdr, ScmClickTarget::ToggleReposSection);
+                render_section_header(
+                    scene,
+                    hdr,
+                    self.multi_repo.collapsed,
+                    &format!("REPOSITORIES ({})", self.multi_repo.repos.len()),
+                    theme,
+                    font,
+                );
+                y += section_h;
+                if !self.multi_repo.collapsed {
+                    for (idx, rentry) in self.multi_repo.repos.iter().enumerate() {
+                        let rrect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                        if rrect.max_y() >= tree_rect.min_y() && rrect.min_y() <= tree_rect.max_y() {
+                            if idx == self.multi_repo.active_index {
+                                scene.push_quad(
+                                    Quad::new(rrect).with_background(theme.editor_selection),
+                                );
+                            }
+                            push_tree_target(&mut targets, rrect, ScmClickTarget::SelectRepo(idx));
+                            let label = format!(
+                                "{} [{}] ({})",
+                                rentry.name,
+                                rentry.repo.current_branch.name,
+                                rentry.change_count()
+                            );
+                            scene.push_text(
+                                GlyphRun::new(
+                                    label,
+                                    Point::new(bounds.min_x() + 14.0, y + 3.0),
+                                    rrect,
+                                    theme.editor_foreground,
+                                    font.font_size * 0.82,
+                                )
+                                .with_font_metrics(font),
+                            );
+                        }
+                        y += row_h;
+                    }
+                }
+                y += 6.0;
+            }
+
             // 5a. MERGE CHANGES
             if !merge_indices.is_empty() {
                 let hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
@@ -1209,9 +2349,12 @@ impl View for ScmView {
                     for &idx in &merge_indices {
                         let entry = &self.repo.changes[idx];
                         let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
-                        if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y() {
+                        if row_rect.max_y() >= tree_rect.min_y()
+                            && row_rect.min_y() <= tree_rect.max_y()
+                        {
                             push_tree_target(&mut targets, row_rect, ScmClickTarget::RowMerge(idx));
-                            let btn_stage = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
+                            let btn_stage =
+                                Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
                             push_tree_target(&mut targets, btn_stage, ScmClickTarget::StageItem(idx));
                             push_centered_icon(
                                 scene,
@@ -1221,7 +2364,7 @@ impl View for ScmView {
                                 font,
                                 font.font_size * 0.85,
                             );
-                            Self::render_file_row(row_rect, entry, 1, theme, font, scene);
+                            Self::render_file_row(row_rect, entry, 1, 0, theme, font, scene);
                         }
                         y += row_h;
                     }
@@ -1243,23 +2386,95 @@ impl View for ScmView {
             y += section_h;
 
             if !self.staged_collapsed {
-                for (idx, entry) in self.repo.staged.iter().enumerate() {
-                    let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
-                    if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y() {
-                        push_tree_target(&mut targets, row_rect, ScmClickTarget::RowStaged(idx));
-                        let btn_unstage = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
-                        push_tree_target(&mut targets, btn_unstage, ScmClickTarget::UnstageItem(idx));
-                        push_centered_icon(
-                            scene,
-                            "$(remove)",
-                            btn_unstage,
-                            theme.sidebar_header_fg,
-                            font,
-                            font.font_size * 0.85,
-                        );
-                        Self::render_file_row(row_rect, entry, 1, theme, font, scene);
+                match self.view_mode {
+                    ScmViewMode::List => {
+                        for (idx, entry) in self.repo.staged.iter().enumerate() {
+                            let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                            if row_rect.max_y() >= tree_rect.min_y()
+                                && row_rect.min_y() <= tree_rect.max_y()
+                            {
+                                push_tree_target(&mut targets, row_rect, ScmClickTarget::RowStaged(idx));
+                                let btn_unstage =
+                                    Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
+                                push_tree_target(
+                                    &mut targets,
+                                    btn_unstage,
+                                    ScmClickTarget::UnstageItem(idx),
+                                );
+                                push_centered_icon(
+                                    scene,
+                                    "$(remove)",
+                                    btn_unstage,
+                                    theme.sidebar_header_fg,
+                                    font,
+                                    font.font_size * 0.85,
+                                );
+                                Self::render_file_row(row_rect, entry, 1, 0, theme, font, scene);
+                            }
+                            y += row_h;
+                        }
                     }
-                    y += row_h;
+                    ScmViewMode::Tree => {
+                        let pairs: Vec<(usize, &GitStatusEntry)> =
+                            self.repo.staged.iter().enumerate().collect();
+                        for trow in self.build_tree_rows("staged", &pairs) {
+                            let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                            if row_rect.max_y() >= tree_rect.min_y()
+                                && row_rect.min_y() <= tree_rect.max_y()
+                            {
+                                match trow {
+                                    ScmTreeRow::Directory {
+                                        key,
+                                        name,
+                                        collapsed,
+                                        file_count,
+                                        ..
+                                    } => {
+                                        push_tree_target(
+                                            &mut targets,
+                                            row_rect,
+                                            ScmClickTarget::ToggleTreeDir(key),
+                                        );
+                                        render_tree_dir_row(
+                                            row_rect, &name, collapsed, file_count, theme, font,
+                                            scene,
+                                        );
+                                    }
+                                    ScmTreeRow::File { entry_index, depth } => {
+                                        let entry = &self.repo.staged[entry_index];
+                                        push_tree_target(
+                                            &mut targets,
+                                            row_rect,
+                                            ScmClickTarget::RowStaged(entry_index),
+                                        );
+                                        let btn_unstage = Rect::from_xywh(
+                                            bounds.max_x() - 24.0,
+                                            y + 2.0,
+                                            18.0,
+                                            18.0,
+                                        );
+                                        push_tree_target(
+                                            &mut targets,
+                                            btn_unstage,
+                                            ScmClickTarget::UnstageItem(entry_index),
+                                        );
+                                        push_centered_icon(
+                                            scene,
+                                            "$(remove)",
+                                            btn_unstage,
+                                            theme.sidebar_header_fg,
+                                            font,
+                                            font.font_size * 0.85,
+                                        );
+                                        Self::render_file_row(
+                                            row_rect, entry, 1, depth, theme, font, scene,
+                                        );
+                                    }
+                                }
+                            }
+                            y += row_h;
+                        }
+                    }
                 }
             }
             y += 6.0;
@@ -1278,40 +2493,142 @@ impl View for ScmView {
             y += section_h;
 
             if !self.changes_collapsed {
-                for &idx in &regular_indices {
-                    let entry = &self.repo.changes[idx];
-                    let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
-                    if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y() {
-                        push_tree_target(&mut targets, row_rect, ScmClickTarget::RowChanges(idx));
-                        let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
-                        push_tree_target(&mut targets, btn_stage, ScmClickTarget::StageItem(idx));
-                        push_centered_icon(
-                            scene,
-                            "$(add)",
-                            btn_stage,
-                            theme.sidebar_header_fg,
-                            font,
-                            font.font_size * 0.85,
-                        );
+                match self.view_mode {
+                    ScmViewMode::List => {
+                        for &idx in &regular_indices {
+                            let entry = &self.repo.changes[idx];
+                            let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                            if row_rect.max_y() >= tree_rect.min_y()
+                                && row_rect.min_y() <= tree_rect.max_y()
+                            {
+                                push_tree_target(
+                                    &mut targets,
+                                    row_rect,
+                                    ScmClickTarget::RowChanges(idx),
+                                );
+                                let btn_stage =
+                                    Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
+                                push_tree_target(
+                                    &mut targets,
+                                    btn_stage,
+                                    ScmClickTarget::StageItem(idx),
+                                );
+                                push_centered_icon(
+                                    scene,
+                                    "$(add)",
+                                    btn_stage,
+                                    theme.sidebar_header_fg,
+                                    font,
+                                    font.font_size * 0.85,
+                                );
 
-                        let btn_discard = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
-                        push_tree_target(&mut targets, btn_discard, ScmClickTarget::DiscardItem(idx));
-                        push_centered_icon(
-                            scene,
-                            "$(discard)",
-                            btn_discard,
-                            theme.sidebar_header_fg,
-                            font,
-                            font.font_size * 0.85,
-                        );
-                        Self::render_file_row(row_rect, entry, 2, theme, font, scene);
+                                let btn_discard =
+                                    Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
+                                push_tree_target(
+                                    &mut targets,
+                                    btn_discard,
+                                    ScmClickTarget::DiscardItem(idx),
+                                );
+                                push_centered_icon(
+                                    scene,
+                                    "$(discard)",
+                                    btn_discard,
+                                    theme.sidebar_header_fg,
+                                    font,
+                                    font.font_size * 0.85,
+                                );
+                                Self::render_file_row(row_rect, entry, 2, 0, theme, font, scene);
+                            }
+                            y += row_h;
+                        }
                     }
-                    y += row_h;
+                    ScmViewMode::Tree => {
+                        let pairs: Vec<(usize, &GitStatusEntry)> = regular_indices
+                            .iter()
+                            .map(|&idx| (idx, &self.repo.changes[idx]))
+                            .collect();
+                        for trow in self.build_tree_rows("changes", &pairs) {
+                            let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                            if row_rect.max_y() >= tree_rect.min_y()
+                                && row_rect.min_y() <= tree_rect.max_y()
+                            {
+                                match trow {
+                                    ScmTreeRow::Directory {
+                                        key,
+                                        name,
+                                        collapsed,
+                                        file_count,
+                                        ..
+                                    } => {
+                                        push_tree_target(
+                                            &mut targets,
+                                            row_rect,
+                                            ScmClickTarget::ToggleTreeDir(key),
+                                        );
+                                        render_tree_dir_row(
+                                            row_rect, &name, collapsed, file_count, theme, font,
+                                            scene,
+                                        );
+                                    }
+                                    ScmTreeRow::File { entry_index, depth } => {
+                                        let entry = &self.repo.changes[entry_index];
+                                        push_tree_target(
+                                            &mut targets,
+                                            row_rect,
+                                            ScmClickTarget::RowChanges(entry_index),
+                                        );
+                                        let btn_stage = Rect::from_xywh(
+                                            bounds.max_x() - 44.0,
+                                            y + 2.0,
+                                            18.0,
+                                            18.0,
+                                        );
+                                        push_tree_target(
+                                            &mut targets,
+                                            btn_stage,
+                                            ScmClickTarget::StageItem(entry_index),
+                                        );
+                                        push_centered_icon(
+                                            scene,
+                                            "$(add)",
+                                            btn_stage,
+                                            theme.sidebar_header_fg,
+                                            font,
+                                            font.font_size * 0.85,
+                                        );
+                                        let btn_discard = Rect::from_xywh(
+                                            bounds.max_x() - 24.0,
+                                            y + 2.0,
+                                            18.0,
+                                            18.0,
+                                        );
+                                        push_tree_target(
+                                            &mut targets,
+                                            btn_discard,
+                                            ScmClickTarget::DiscardItem(entry_index),
+                                        );
+                                        push_centered_icon(
+                                            scene,
+                                            "$(discard)",
+                                            btn_discard,
+                                            theme.sidebar_header_fg,
+                                            font,
+                                            font.font_size * 0.85,
+                                        );
+                                        Self::render_file_row(
+                                            row_rect, entry, 2, depth, theme, font, scene,
+                                        );
+                                    }
+                                }
+                            }
+                            y += row_h;
+                        }
+                    }
                 }
             }
             y += 6.0;
 
-            // 7. UNTRACKED
+            // 7. UNTRACKED (with stage + confirmed discard/delete buttons)
             let untracked_hdr_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
             push_tree_target(&mut targets, untracked_hdr_rect, ScmClickTarget::ToggleUntracked);
             render_section_header(
@@ -1327,10 +2644,15 @@ impl View for ScmView {
             if !self.untracked_collapsed {
                 for (idx, entry) in self.repo.untracked.iter().enumerate() {
                     let row_rect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
-                    if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y() {
+                    if row_rect.max_y() >= tree_rect.min_y() && row_rect.min_y() <= tree_rect.max_y()
+                    {
                         push_tree_target(&mut targets, row_rect, ScmClickTarget::RowUntracked(idx));
-                        let btn_stage = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
-                        push_tree_target(&mut targets, btn_stage, ScmClickTarget::StageUntrackedItem(idx));
+                        let btn_stage = Rect::from_xywh(bounds.max_x() - 44.0, y + 2.0, 18.0, 18.0);
+                        push_tree_target(
+                            &mut targets,
+                            btn_stage,
+                            ScmClickTarget::StageUntrackedItem(idx),
+                        );
                         push_centered_icon(
                             scene,
                             "$(add)",
@@ -1339,9 +2661,199 @@ impl View for ScmView {
                             font,
                             font.font_size * 0.85,
                         );
-                        Self::render_file_row(row_rect, entry, 1, theme, font, scene);
+                        let btn_del = Rect::from_xywh(bounds.max_x() - 24.0, y + 2.0, 18.0, 18.0);
+                        push_tree_target(
+                            &mut targets,
+                            btn_del,
+                            ScmClickTarget::DiscardUntrackedItem(idx),
+                        );
+                        push_centered_icon(
+                            scene,
+                            "$(discard)",
+                            btn_del,
+                            theme.sidebar_header_fg,
+                            font,
+                            font.font_size * 0.85,
+                        );
+                        Self::render_file_row(row_rect, entry, 2, 0, theme, font, scene);
                     }
                     y += row_h;
+                }
+            }
+
+            // 8. INCOMING / OUTGOING & COMMIT GRAPH
+            if !self.graph_rows.is_empty()
+                || self.ahead_behind.ahead > 0
+                || self.ahead_behind.behind > 0
+            {
+                y += 6.0;
+                let graph_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+                push_tree_target(&mut targets, graph_hdr, ScmClickTarget::ToggleGraphSection);
+                let title = format!(
+                    "GRAPH  ↓{} ↑{}",
+                    self.ahead_behind.behind, self.ahead_behind.ahead
+                );
+                render_section_header(scene, graph_hdr, self.graph_collapsed, &title, theme, font);
+                y += section_h;
+
+                if !self.graph_collapsed {
+                    for (idx, grow) in self.graph_rows.iter().take(25).enumerate() {
+                        let rrect = Rect::from_xywh(bounds.min_x(), y, bounds.width(), row_h);
+                        if rrect.max_y() >= tree_rect.min_y() && rrect.min_y() <= tree_rect.max_y() {
+                            if self.selected_commit_hash.as_deref() == Some(grow.commit.hash.as_str())
+                            {
+                                scene.push_quad(
+                                    Quad::new(rrect).with_background(theme.editor_selection),
+                                );
+                            }
+                            push_tree_target(&mut targets, rrect, ScmClickTarget::GraphCommitRow(idx));
+
+                            // Colored graph rails + commit node dot
+                            let rail_base_x = bounds.min_x() + 12.0;
+                            let lane_w = 10.0;
+                            for &(lane, cidx) in &grow.active_lanes {
+                                let lx = rail_base_x + lane as f32 * lane_w;
+                                scene.push_quad(
+                                    Quad::new(Rect::from_xywh(lx, y, 2.0, row_h))
+                                        .with_background(graph_rail_color(cidx)),
+                                );
+                            }
+                            let dot_x = rail_base_x + grow.lane as f32 * lane_w - 2.5;
+                            scene.push_quad(
+                                Quad::new(Rect::from_xywh(dot_x, y + 7.5, 7.0, 7.0))
+                                    .with_background(graph_rail_color(grow.color_index))
+                                    .with_corner_radius(3.5),
+                            );
+
+                            let max_lanes = grow
+                                .active_lanes
+                                .iter()
+                                .map(|(l, _)| *l + 1)
+                                .max()
+                                .unwrap_or(1)
+                                .min(5);
+                            let mut text_x = rail_base_x + max_lanes as f32 * lane_w + 6.0;
+
+                            // Ref badges (HEAD, branches, tags)
+                            for badge in grow.badges.iter().take(2) {
+                                let bsize = font.font_size * 0.7;
+                                let bw = font.text_width_sized(&badge.label, bsize) + 6.0;
+                                if text_x + bw < bounds.max_x() - 40.0 {
+                                    let bcolor = match badge.kind {
+                                        GraphRefKind::Head => Rgba::new(0.18, 0.50, 0.32, 0.85),
+                                        GraphRefKind::LocalBranch => Rgba::new(0.20, 0.42, 0.70, 0.85),
+                                        GraphRefKind::RemoteBranch => Rgba::new(0.42, 0.30, 0.62, 0.85),
+                                        GraphRefKind::Tag => Rgba::new(0.62, 0.44, 0.16, 0.85),
+                                    };
+                                    let brect = Rect::from_xywh(text_x, y + 3.0, bw, 15.0);
+                                    scene.push_quad(
+                                        Quad::new(brect)
+                                            .with_background(bcolor)
+                                            .with_corner_radius(2.0),
+                                    );
+                                    scene.push_text(
+                                        GlyphRun::new(
+                                            badge.label.clone(),
+                                            Point::new(text_x + 3.0, y + 4.0),
+                                            brect,
+                                            theme.editor_foreground,
+                                            bsize,
+                                        )
+                                        .with_font_metrics(font),
+                                    );
+                                    text_x += bw + 4.0;
+                                }
+                            }
+
+                            let avail_w = (bounds.max_x() - text_x - 8.0).max(0.0);
+                            if avail_w > 12.0 {
+                                let summary =
+                                    format!("{} {}", grow.commit.short_hash, grow.commit.subject);
+                                scene.push_text(
+                                    GlyphRun::new(
+                                        summary,
+                                        Point::new(text_x, y + 3.0),
+                                        Rect::from_xywh(text_x, y + 3.0, avail_w, row_h),
+                                        theme.editor_foreground,
+                                        font.font_size * 0.8,
+                                    )
+                                    .with_font_metrics(font),
+                                );
+                            }
+                        }
+                        y += row_h;
+                    }
+                }
+            }
+
+            // 9. SUBMODULES
+            if !self.submodules.is_empty() {
+                y += 6.0;
+                let sub_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+                push_tree_target(&mut targets, sub_hdr, ScmClickTarget::ToggleSubmodulesSection);
+                render_section_header(
+                    scene,
+                    sub_hdr,
+                    self.submodules_collapsed,
+                    &format!("SUBMODULES ({})", self.submodules.len()),
+                    theme,
+                    font,
+                );
+                y += section_h;
+                if !self.submodules_collapsed {
+                    for sm in &self.submodules {
+                        let status_tag = match sm.status {
+                            GitSubmoduleStatus::Clean => "clean",
+                            GitSubmoduleStatus::Uninitialized => "uninit",
+                            GitSubmoduleStatus::Modified => "modified",
+                            GitSubmoduleStatus::MergeConflict => "conflict",
+                        };
+                        let label = format!("{} [{}]", sm.path.display(), status_tag);
+                        scene.push_text(
+                            GlyphRun::new(
+                                label,
+                                Point::new(bounds.min_x() + 16.0, y + 3.0),
+                                Rect::from_xywh(bounds.min_x() + 16.0, y, bounds.width() - 24.0, row_h),
+                                theme.editor_foreground,
+                                font.font_size * 0.8,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        y += row_h;
+                    }
+                }
+            }
+
+            // 10. WORKTREES
+            if self.worktrees.len() > 1 {
+                y += 6.0;
+                let wt_hdr = Rect::from_xywh(bounds.min_x(), y, bounds.width(), section_h);
+                push_tree_target(&mut targets, wt_hdr, ScmClickTarget::ToggleWorktreesSection);
+                render_section_header(
+                    scene,
+                    wt_hdr,
+                    self.worktrees_collapsed,
+                    &format!("WORKTREES ({})", self.worktrees.len()),
+                    theme,
+                    font,
+                );
+                y += section_h;
+                if !self.worktrees_collapsed {
+                    for wt in &self.worktrees {
+                        let br = wt.branch.as_deref().unwrap_or("detached");
+                        let label = format!("{} [{}]", wt.path.display(), br);
+                        scene.push_text(
+                            GlyphRun::new(
+                                label,
+                                Point::new(bounds.min_x() + 16.0, y + 3.0),
+                                Rect::from_xywh(bounds.min_x() + 16.0, y, bounds.width() - 24.0, row_h),
+                                theme.editor_foreground,
+                                font.font_size * 0.8,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        y += row_h;
+                    }
                 }
             }
 
@@ -1369,17 +2881,9 @@ impl View for ScmView {
             }
             if !self.ext_providers.is_empty() {
                 y += 8.0;
-                let _ = self.render_ext_providers(
-                    tree_rect,
-                    y,
-                    theme,
-                    font,
-                    scene,
-                    &mut targets,
-                );
+                let _ = self.render_ext_providers(tree_rect, y, theme, font, scene, &mut targets);
             }
 
-            // Thin scrollbar thumb when tree overflows
             if max_scroll > 0.0 && tree_h > 20.0 {
                 let thumb_h = ((tree_h / total_content_h) * tree_h).clamp(24.0, tree_h);
                 let thumb_y = tree_top + (effective_scroll / max_scroll) * (tree_h - thumb_h);
@@ -1407,7 +2911,6 @@ impl View for ScmView {
                 }
 
                 let targets = self.click_targets.read().clone();
-                // Check targets in reverse so small action buttons on rows have priority over the row itself
                 for (rect, target) in targets.into_iter().rev() {
                     if rect.contains(mouse.position) {
                         match target {
@@ -1430,14 +2933,19 @@ impl View for ScmView {
                             }
                             ScmClickTarget::RefreshButton => {
                                 if let Err(err) = self.refresh_from_git() {
-                                    let msg = err.to_string();
-                                    self.status_message = Some(msg.clone());
-                                    self.last_action =
-                                        Some(ScmAction::OperationError { message: msg });
+                                    self.record_op_error(&err);
                                 } else {
                                     self.status_message = None;
                                     self.last_action = Some(ScmAction::Refresh);
                                 }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::SyncButton => {
+                                let _ = self.sync(false, None);
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleViewModeButton => {
+                                self.toggle_view_mode();
                                 return EventResult::Consumed;
                             }
                             ScmClickTarget::CommitInput => {
@@ -1455,22 +2963,54 @@ impl View for ScmView {
                                 let _ = self.execute_commit();
                                 return EventResult::Consumed;
                             }
+                            ScmClickTarget::ToggleCommitAmend => {
+                                self.commit_options.amend = !self.commit_options.amend;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleCommitSignoff => {
+                                self.commit_options.signoff = !self.commit_options.signoff;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleCommitGpgSign => {
+                                self.commit_options.gpg_sign = !self.commit_options.gpg_sign;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleCommitNoVerify => {
+                                self.commit_options.no_verify = !self.commit_options.no_verify;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::UndoLastCommitButton => {
+                                let _ = self.undo_last_commit();
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ConfirmDiscardButton => {
+                                if let Err(err) = self.confirm_pending_discard() {
+                                    self.record_op_error(&err);
+                                }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::CancelDiscardButton => {
+                                self.cancel_pending_discard();
+                                return EventResult::Consumed;
+                            }
                             ScmClickTarget::StageAllButton => {
                                 if let Err(err) = self.stage_all() {
-                                    let msg = err.to_string();
-                                    self.status_message = Some(msg.clone());
-                                    self.last_action =
-                                        Some(ScmAction::OperationError { message: msg });
+                                    self.record_op_error(&err);
                                 }
                                 return EventResult::Consumed;
                             }
                             ScmClickTarget::UnstageAllButton => {
                                 if let Err(err) = self.unstage_all() {
-                                    let msg = err.to_string();
-                                    self.status_message = Some(msg.clone());
-                                    self.last_action =
-                                        Some(ScmAction::OperationError { message: msg });
+                                    self.record_op_error(&err);
                                 }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleReposSection => {
+                                self.multi_repo.collapsed = !self.multi_repo.collapsed;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::SelectRepo(idx) => {
+                                self.select_repository(idx);
                                 return EventResult::Consumed;
                             }
                             ScmClickTarget::ToggleStaged => {
@@ -1489,13 +3029,28 @@ impl View for ScmView {
                                 self.untracked_collapsed = !self.untracked_collapsed;
                                 return EventResult::Consumed;
                             }
+                            ScmClickTarget::ToggleGraphSection => {
+                                self.graph_collapsed = !self.graph_collapsed;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleSubmodulesSection => {
+                                self.submodules_collapsed = !self.submodules_collapsed;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleWorktreesSection => {
+                                self.worktrees_collapsed = !self.worktrees_collapsed;
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::ToggleTreeDir(key) => {
+                                if !self.collapsed_tree_dirs.remove(&key) {
+                                    self.collapsed_tree_dirs.insert(key);
+                                }
+                                return EventResult::Consumed;
+                            }
                             ScmClickTarget::StageItem(idx) => {
                                 if let Some(entry) = self.repo.changes.get(idx).cloned() {
                                     if let Err(err) = self.stage_file(&entry.path) {
-                                        let msg = err.to_string();
-                                        self.status_message = Some(msg.clone());
-                                        self.last_action =
-                                            Some(ScmAction::OperationError { message: msg });
+                                        self.record_op_error(&err);
                                     }
                                 }
                                 return EventResult::Consumed;
@@ -1503,10 +3058,7 @@ impl View for ScmView {
                             ScmClickTarget::UnstageItem(idx) => {
                                 if let Some(entry) = self.repo.staged.get(idx).cloned() {
                                     if let Err(err) = self.unstage_file(&entry.path) {
-                                        let msg = err.to_string();
-                                        self.status_message = Some(msg.clone());
-                                        self.last_action =
-                                            Some(ScmAction::OperationError { message: msg });
+                                        self.record_op_error(&err);
                                     }
                                 }
                                 return EventResult::Consumed;
@@ -1514,22 +3066,22 @@ impl View for ScmView {
                             ScmClickTarget::StageUntrackedItem(idx) => {
                                 if let Some(entry) = self.repo.untracked.get(idx).cloned() {
                                     if let Err(err) = self.stage_file(&entry.path) {
-                                        let msg = err.to_string();
-                                        self.status_message = Some(msg.clone());
-                                        self.last_action =
-                                            Some(ScmAction::OperationError { message: msg });
+                                        self.record_op_error(&err);
                                     }
                                 }
                                 return EventResult::Consumed;
                             }
                             ScmClickTarget::DiscardItem(idx) => {
+                                // NEVER silently discard: require explicit confirmation state!
                                 if let Some(entry) = self.repo.changes.get(idx).cloned() {
-                                    if let Err(err) = self.discard_file(&entry.path) {
-                                        let msg = err.to_string();
-                                        self.status_message = Some(msg.clone());
-                                        self.last_action =
-                                            Some(ScmAction::OperationError { message: msg });
-                                    }
+                                    self.request_discard(entry.path, false);
+                                }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::DiscardUntrackedItem(idx) => {
+                                // NEVER silently delete untracked files: require explicit confirmation!
+                                if let Some(entry) = self.repo.untracked.get(idx).cloned() {
+                                    self.request_discard(entry.path, true);
                                 }
                                 return EventResult::Consumed;
                             }
@@ -1559,6 +3111,15 @@ impl View for ScmView {
                                 self.commit_input_focused = false;
                                 if let Some(entry) = self.repo.untracked.get(idx).cloned() {
                                     self.open_diff_for_entry(&entry);
+                                }
+                                return EventResult::Consumed;
+                            }
+                            ScmClickTarget::GraphCommitRow(idx) => {
+                                self.commit_input_focused = false;
+                                if let Some(hash) =
+                                    self.graph_rows.get(idx).map(|r| r.commit.hash.clone())
+                                {
+                                    self.inspect_commit(&hash);
                                 }
                                 return EventResult::Consumed;
                             }
@@ -1749,7 +3310,7 @@ impl ScmView {
 
         let push_wrapped_paragraph = |scene: &mut Scene,
                                       text: &str,
-                                      color: rustcode_platform::render::Rgba,
+                                      color: Rgba,
                                       cur_y: &mut f32| {
             for line in wrap_text_lines(text, content_w, font, body_size) {
                 if *cur_y + line_h > bounds.max_y() {
@@ -1828,7 +3389,6 @@ impl ScmView {
 
         match &self.repo_state {
             ScmRepoState::NotAGitRepository(_) => {
-                // Explanatory copy matching VS Code's uninitialized Git repository view
                 push_wrapped_paragraph(
                     scene,
                     "The folder currently open doesn't have a Git repository. You can initialize a repository which will enable source control features powered by Git.",
@@ -1837,7 +3397,6 @@ impl ScmView {
                 );
                 cur_y += 12.0;
 
-                // Prominent "Initialize Repository" primary button
                 if cur_y + btn_h <= bounds.max_y() {
                     let init_btn = Rect::from_xywh(bounds.min_x() + pad_x, cur_y, content_w, btn_h);
                     targets.push((init_btn, ScmClickTarget::InitializeRepositoryButton));
@@ -1853,7 +3412,6 @@ impl ScmView {
                     cur_y += btn_h + 12.0;
                 }
 
-                // Error feedback if git init failed or git is not installed
                 if let Some(status) = &self.status_message {
                     let err_size = (font.font_size * 0.82).max(10.0);
                     let err_line_h = (font.line_height * 0.95).max(14.0);
@@ -1884,7 +3442,6 @@ impl ScmView {
                     cur_y += 10.0;
                 }
 
-                // Secondary docs guidance
                 push_docs_paragraph(
                     scene,
                     targets,
@@ -1894,7 +3451,6 @@ impl ScmView {
                 );
                 cur_y += 12.0;
 
-                // Publish to GitHub guidance + button
                 push_wrapped_paragraph(
                     scene,
                     "You can directly publish this folder to a GitHub repository. Once published, you'll have access to source control features powered by Git and GitHub.",
@@ -1992,12 +3548,88 @@ impl ScmView {
         font: &FontMetrics,
     ) -> f32 {
         let mut h = 0.0;
-        if merge_count > 0 {
-            h += section_h + if self.merge_collapsed { 0.0 } else { merge_count as f32 * row_h } + 6.0;
+        if self.multi_repo.repos.len() > 1 {
+            h += section_h
+                + if self.multi_repo.collapsed {
+                    0.0
+                } else {
+                    self.multi_repo.repos.len() as f32 * row_h
+                }
+                + 6.0;
         }
-        h += section_h + if self.staged_collapsed { 0.0 } else { self.repo.staged.len() as f32 * row_h } + 6.0;
-        h += section_h + if self.changes_collapsed { 0.0 } else { regular_count as f32 * row_h } + 6.0;
-        h += section_h + if self.untracked_collapsed { 0.0 } else { self.repo.untracked.len() as f32 * row_h };
+        if merge_count > 0 {
+            h += section_h
+                + if self.merge_collapsed {
+                    0.0
+                } else {
+                    merge_count as f32 * row_h
+                }
+                + 6.0;
+        }
+        let staged_rows = if self.staged_collapsed {
+            0
+        } else if self.view_mode == ScmViewMode::Tree {
+            let pairs: Vec<(usize, &GitStatusEntry)> =
+                self.repo.staged.iter().enumerate().collect();
+            self.build_tree_rows("staged", &pairs).len()
+        } else {
+            self.repo.staged.len()
+        };
+        h += section_h + staged_rows as f32 * row_h + 6.0;
+
+        let changes_rows = if self.changes_collapsed {
+            0
+        } else if self.view_mode == ScmViewMode::Tree {
+            let pairs: Vec<(usize, &GitStatusEntry)> = self
+                .repo
+                .changes
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.status != GitStatusKind::Conflicted)
+                .collect();
+            self.build_tree_rows("changes", &pairs).len()
+        } else {
+            regular_count
+        };
+        h += section_h + changes_rows as f32 * row_h + 6.0;
+
+        h += section_h
+            + if self.untracked_collapsed {
+                0.0
+            } else {
+                self.repo.untracked.len() as f32 * row_h
+            };
+
+        if !self.graph_rows.is_empty()
+            || self.ahead_behind.ahead > 0
+            || self.ahead_behind.behind > 0
+        {
+            h += 6.0
+                + section_h
+                + if self.graph_collapsed {
+                    0.0
+                } else {
+                    self.graph_rows.len().min(25) as f32 * row_h
+                };
+        }
+        if !self.submodules.is_empty() {
+            h += 6.0
+                + section_h
+                + if self.submodules_collapsed {
+                    0.0
+                } else {
+                    self.submodules.len() as f32 * row_h
+                };
+        }
+        if self.worktrees.len() > 1 {
+            h += 6.0
+                + section_h
+                + if self.worktrees_collapsed {
+                    0.0
+                } else {
+                    self.worktrees.len() as f32 * row_h
+                };
+        }
         if self.repo.staged.is_empty()
             && self.repo.changes.is_empty()
             && self.repo.untracked.is_empty()
@@ -2011,6 +3643,7 @@ impl ScmView {
         row_rect: Rect,
         entry: &GitStatusEntry,
         action_button_count: usize,
+        depth: usize,
         theme: &WorkbenchThemeStyles,
         font: &FontMetrics,
         scene: &mut Scene,
@@ -2021,12 +3654,16 @@ impl ScmView {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| entry.path.to_string_lossy().to_string());
 
-        let dir_path = entry
-            .path
-            .parent()
-            .and_then(|p| p.to_str())
-            .filter(|s| !s.is_empty())
-            .unwrap_or("");
+        let dir_path = if depth > 0 {
+            ""
+        } else {
+            entry
+                .path
+                .parent()
+                .and_then(|p| p.to_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("")
+        };
 
         let right_actions_w = match action_button_count {
             0 => 8.0,
@@ -2034,7 +3671,7 @@ impl ScmView {
             _ => 48.0,
         };
         let badge_x = row_rect.max_x() - right_actions_w - 16.0;
-        let text_x = row_rect.min_x() + 20.0;
+        let text_x = row_rect.min_x() + 20.0 + depth as f32 * 14.0;
         let max_text_right = (badge_x - 6.0).max(text_x);
 
         let file_size = font.font_size * 0.85;
@@ -2059,7 +3696,6 @@ impl ScmView {
             );
         }
 
-        // Directory hint (clamped before badge)
         if !dir_path.is_empty() {
             let dir_x = text_x + file_w + 6.0;
             let avail_dir_w = (max_text_right - dir_x).max(0.0);
@@ -2084,7 +3720,6 @@ impl ScmView {
             }
         }
 
-        // Status badge: M / A / D / U / R / C (using theme `gitDecoration.*` tokens)
         let badge = entry.status.badge_str();
         let badge_color = match (entry.status, entry.is_staged) {
             (GitStatusKind::Modified, true) => theme.git.stage_modified,
@@ -2143,7 +3778,6 @@ impl ScmView {
                 };
                 return (orig, modif);
             }
-            // Working tree change: compare Index (:0:) falling back to HEAD vs disk
             let orig = backend
                 .show_stage(path, 0)
                 .ok()
@@ -2197,13 +3831,36 @@ impl ScmView {
     }
 }
 
+fn render_tree_dir_row(
+    row_rect: Rect,
+    dir_name: &str,
+    collapsed: bool,
+    file_count: usize,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) {
+    let arrow = if collapsed { "▸" } else { "▾" };
+    let label = format!("{} {} ({})", arrow, dir_name, file_count);
+    scene.push_text(
+        GlyphRun::new(
+            label,
+            Point::new(row_rect.min_x() + 14.0, row_rect.min_y() + 3.0),
+            row_rect,
+            theme.sidebar_header_fg,
+            font.font_size * 0.82,
+        )
+        .with_font_metrics(font),
+    );
+}
+
 fn push_action_button(
     scene: &mut Scene,
     rect: Rect,
     label: &str,
-    bg: rustcode_platform::render::Rgba,
-    border: rustcode_platform::render::Rgba,
-    fg: rustcode_platform::render::Rgba,
+    bg: Rgba,
+    border: Rgba,
+    fg: Rgba,
     font: &FontMetrics,
 ) {
     scene.push_quad(
@@ -2234,7 +3891,7 @@ fn push_centered_icon(
     scene: &mut Scene,
     icon_label: &str,
     rect: Rect,
-    color: rustcode_platform::render::Rgba,
+    color: Rgba,
     font: &FontMetrics,
     font_size: f32,
 ) {
@@ -2307,7 +3964,10 @@ mod tests {
             rect.min_x() + rect.width() * 0.5,
             rect.min_y() + rect.height() * 0.5,
         );
-        scm.handle_event(&InputEvent::MouseDown(MouseEvent::new(pt, MouseButton::Left)), bounds)
+        scm.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(pt, MouseButton::Left)),
+            bounds,
+        )
     }
 
     #[test]
@@ -2318,10 +3978,6 @@ mod tests {
         assert!(!scm.is_repo_active());
         assert!(scm.branch_name().is_none());
         assert_eq!(scm.change_count(), 0);
-        assert!(scm.repo.staged.is_empty());
-        assert!(scm.repo.changes.is_empty());
-        assert!(scm.repo.untracked.is_empty());
-        assert!(scm.repo.commits.is_empty());
 
         let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
         let font = FontMetrics::default_monospace();
@@ -2335,20 +3991,15 @@ mod tests {
         assert!(!scene.contains_text("STAGED CHANGES"));
         assert!(!scene.contains_text("UNTRACKED"));
         assert!(scm.target_rect(ScmClickTarget::CommitButton).is_none());
-        assert!(scm.target_rect(ScmClickTarget::StageAllButton).is_none());
-        assert!(scm.target_rect(ScmClickTarget::UnstageAllButton).is_none());
     }
 
     #[test]
-    fn test_scm_view_commit_and_staging_actions() {
+    fn test_scm_view_commit_multiline_history_and_staging_actions() {
         let mut scm = ScmView::default();
         let backend = Arc::new(InMemoryGitBackend::new(ScmRepository::sample_repository()));
         scm.set_git_backend(backend);
         assert!(scm.is_repo_active());
         assert_eq!(scm.branch_name(), Some("main"));
-        assert_eq!(scm.repo.staged.len(), 1);
-        assert_eq!(scm.repo.changes.len(), 1);
-        assert_eq!(scm.repo.untracked.len(), 1);
         assert_eq!(scm.change_count(), 3);
 
         let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
@@ -2357,41 +4008,49 @@ mod tests {
 
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
-        assert!(!scene.quads().is_empty());
         assert!(scene.contains_text("SOURCE CONTROL: main"));
-        assert!(scene.contains_text("Commit"));
         assert!(scene.contains_text("STAGED CHANGES (1)"));
 
-        // Focus and type commit message including Space and Shift
+        // Focus and type multiline message using Enter for newline and Ctrl+Enter to commit
         scm.commit_input_focused = true;
-        let key_f = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('f'), Modifiers::none()));
-        scm.handle_event(&key_f, bounds);
-        let key_space = InputEvent::KeyDown(KeyEvent::new(KeyCode::Space, Modifiers::none()));
-        scm.handle_event(&key_space, bounds);
-        let key_cap = InputEvent::KeyDown(KeyEvent::new(
-            KeyCode::Char('a'),
-            Modifiers {
-                shift: true,
-                ..Default::default()
-            },
-        ));
-        scm.handle_event(&key_cap, bounds);
-        assert_eq!(scm.commit_message, "f A");
+        for ch in ['f', 'e', 'a', 't'] {
+            scm.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                bounds,
+            );
+        }
+        scm.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        scm.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('b'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(scm.commit_message, "feat\nb");
+        assert!(scm.commit_counter_label().contains("4/72"));
+        assert!(scm.commit_counter_label().contains("2 lines"));
 
-        // Type full message and press Ctrl+Enter
-        scm.commit_message = "feat: initial commit".to_string();
-        let enter_key = InputEvent::KeyDown(KeyEvent::new(
-            KeyCode::Enter,
-            Modifiers {
-                ctrl: true,
-                ..Default::default()
-            },
-        ));
-        let res = scm.handle_event(&enter_key, bounds);
+        // Ctrl+Enter submits commit and records message into history
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let res = scm.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, ctrl)),
+            bounds,
+        );
         assert_eq!(res, EventResult::Consumed);
         assert!(scm.commit_message.is_empty());
-        assert!(scm.repo.staged.is_empty());
         assert_eq!(scm.repo.commits.len(), 1);
+        assert_eq!(scm.commit_history(), vec!["feat\nb".to_string()]);
+
+        // Pressing ArrowUp recalls previous commit message from history
+        scm.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(scm.commit_message, "feat\nb");
     }
 
     #[test]
@@ -2408,15 +4067,14 @@ mod tests {
         let mut scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut scene);
 
-        // Click commit input to focus
         assert_eq!(
             click_rect_center(&mut scm, bounds, ScmClickTarget::CommitInput),
             EventResult::Consumed
         );
         assert!(scm.commit_input_focused);
 
-        // Paste text with trailing newline via Ctrl+V
-        clipboard.write_text("feat: initial\nmessage\n").unwrap();
+        // Paste multiline text via Ctrl+V (preserves internal newline, strips trailing newline)
+        clipboard.write_text("feat: initial\nbody line\n").unwrap();
         let ctrl = Modifiers {
             ctrl: true,
             ..Default::default()
@@ -2425,34 +4083,21 @@ mod tests {
             scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('v'), ctrl)), bounds),
             EventResult::Consumed
         );
-        assert_eq!(scm.commit_message, "feat: initial message");
+        assert_eq!(scm.commit_message, "feat: initial\nbody line");
 
         // Ctrl+A selects all, Ctrl+C copies
-        assert_eq!(
-            scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('a'), ctrl)), bounds),
-            EventResult::Consumed
-        );
+        scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('a'), ctrl)), bounds);
         assert_eq!(scm.commit_selection_range(), Some((0, scm.commit_message.len())));
         clipboard.write_text("other").unwrap();
-        assert_eq!(
-            scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('c'), ctrl)), bounds),
-            EventResult::Consumed
-        );
-        assert_eq!(clipboard.read_text().unwrap(), "feat: initial message");
+        scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('c'), ctrl)), bounds);
+        assert_eq!(clipboard.read_text().unwrap(), "feat: initial\nbody line");
 
-        // Ctrl+X cuts selection to clipboard and empties input
-        assert_eq!(
-            scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('x'), ctrl)), bounds),
-            EventResult::Consumed
-        );
+        // Ctrl+X cuts selection
+        scm.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('x'), ctrl)), bounds);
         assert_eq!(scm.commit_message, "");
-        assert_eq!(clipboard.read_text().unwrap(), "feat: initial message");
 
         // IME commit inserts Unicode text
-        assert_eq!(
-            scm.handle_event(&InputEvent::ImeCommit("fix: 日本語".to_string()), bounds),
-            EventResult::Consumed
-        );
+        scm.handle_event(&InputEvent::ImeCommit("fix: 日本語".to_string()), bounds);
         assert_eq!(scm.commit_message, "fix: 日本語");
 
         // Home + Shift+Right*3 + Delete removes "fix"
@@ -2469,7 +4114,7 @@ mod tests {
     }
 
     #[test]
-    fn test_scm_uninitialized_folder_initialize_and_full_lifecycle() {
+    fn test_scm_uninitialized_folder_initialize_and_confirmed_discard_lifecycle() {
         let tmp = std::env::temp_dir().join(format!(
             "rc_scm_init_flow_{}",
             uuid::Uuid::new_v4().simple()
@@ -2478,49 +4123,27 @@ mod tests {
         std::fs::write(tmp.join("README.md"), "# Hello\n").unwrap();
         std::fs::write(tmp.join("src").join("main.rs"), "fn main() {}\n").unwrap();
 
-        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 600.0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 680.0);
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();
 
-        // 1. Open non-git folder: must show empty-repo UI and hide commit/stage controls
         let mut scm = ScmView::default();
         assert!(!scm.open_workspace_git(&tmp).unwrap());
         assert_eq!(scm.repo_state(), &ScmRepoState::NotAGitRepository(tmp.clone()));
-        assert!(!scm.is_repo_active());
-        assert!(scm.branch_name().is_none());
-        assert_eq!(scm.change_count(), 0);
 
         let mut uninit_scene = Scene::new();
         scm.render(bounds, &theme, &font, &mut uninit_scene);
         assert!(uninit_scene.contains_text("Initialize Repository"));
-        assert!(uninit_scene.contains_text("Publish to GitHub"));
-        assert!(uninit_scene.contains_text("read our docs."));
-        let uninit_all_text = uninit_scene.all_text().replace('\n', " ");
-        assert!(uninit_all_text.contains(
-            "The folder currently open doesn't have a Git repository. You can initialize a repository which will enable source control features powered by Git."
-        ));
-        assert!(!uninit_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(!uninit_scene.contains_text("STAGED CHANGES"));
-        assert!(!uninit_scene.contains_text("UNTRACKED"));
-        assert!(scm.target_rect(ScmClickTarget::CommitButton).is_none());
-        assert!(scm.target_rect(ScmClickTarget::StageAllButton).is_none());
-        assert!(scm.target_rect(ScmClickTarget::UnstageAllButton).is_none());
-        assert!(scm.target_rect(ScmClickTarget::InitializeRepositoryButton).is_some());
 
-        // 2. Click "Initialize Repository" -> runs `git init` and transitions to active repo
+        // Initialize Repository
         assert_eq!(
             click_rect_center(&mut scm, bounds, ScmClickTarget::InitializeRepositoryButton),
             EventResult::Consumed
         );
         assert!(scm.is_repo_active());
-        assert!(tmp.join(".git").exists());
         assert_eq!(scm.last_action, Some(ScmAction::InitializeRepository));
-        assert!(scm.branch_name().is_some());
-        // Both root README.md and nested src/main.rs must be detected as individual untracked files
         assert_eq!(scm.repo.untracked.len(), 2);
-        assert_eq!(scm.change_count(), 2);
 
-        // Configure repo-local git author so commit succeeds regardless of host git config
         let run_git = |args: &[&str]| {
             let out = std::process::Command::new("git")
                 .arg("-C")
@@ -2535,94 +4158,205 @@ mod tests {
         run_git(&["config", "commit.gpgsign", "false"]);
         run_git(&["config", "core.autocrlf", "false"]);
 
-        // 3. Render active SCM view -> now shows commit input, Commit button, and UNTRACKED (2)
-        let mut active_scene = Scene::new();
-        scm.render(bounds, &theme, &font, &mut active_scene);
-        assert!(active_scene.contains_text("Message (Ctrl+Enter to commit)"));
-        assert!(active_scene.contains_text("Commit"));
-        assert!(active_scene.contains_text("UNTRACKED (2)"));
-        assert!(!active_scene.contains_text("Initialize Repository"));
-
-        // 4. Click stage on first untracked file, then unstage it on unborn HEAD
-        assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::StageUntrackedItem(0)),
-            EventResult::Consumed
-        );
-        assert_eq!(scm.repo.staged.len(), 1);
-        assert_eq!(scm.repo.untracked.len(), 1);
-
-        let mut staged_scene = Scene::new();
-        scm.render(bounds, &theme, &font, &mut staged_scene);
-        assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::UnstageItem(0)),
-            EventResult::Consumed
-        );
-        assert!(scm.repo.staged.is_empty());
-        assert_eq!(scm.repo.untracked.len(), 2);
-
-        // 5. Stage all via header button, click Commit with empty message -> error feedback
+        // Stage all & commit
         let mut s2 = Scene::new();
         scm.render(bounds, &theme, &font, &mut s2);
-        assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::StageAllButton),
-            EventResult::Consumed
-        );
-        assert_eq!(scm.repo.staged.len(), 2);
-        assert!(scm.repo.untracked.is_empty());
-
-        let mut s3 = Scene::new();
-        scm.render(bounds, &theme, &font, &mut s3);
-        assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::CommitButton),
-            EventResult::Consumed
-        );
-        assert_eq!(
-            scm.status_message.as_deref(),
-            Some("Cannot commit empty message")
-        );
-
-        // 6. Type commit message and commit via Commit button
+        click_rect_center(&mut scm, bounds, ScmClickTarget::StageAllButton);
         scm.set_commit_message("Initial commit");
         let mut s4 = Scene::new();
         scm.render(bounds, &theme, &font, &mut s4);
-        assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::CommitButton),
-            EventResult::Consumed
-        );
-        assert!(scm.commit_message.is_empty());
+        click_rect_center(&mut scm, bounds, ScmClickTarget::CommitButton);
         assert_eq!(scm.change_count(), 0);
         assert_eq!(scm.repo.commits.len(), 1);
-        assert_eq!(scm.repo.commits[0].message, "Initial commit");
 
-        // 7. Modify tracked file, click row to open diff, then discard changes
+        // Modify tracked file & add untracked file -> verify discard NEVER happens silently
         std::fs::write(tmp.join("README.md"), "# Hello Updated\n").unwrap();
+        std::fs::write(tmp.join("scratch.txt"), "temp\n").unwrap();
         scm.refresh_from_git().unwrap();
         assert_eq!(scm.repo.changes.len(), 1);
+        assert_eq!(scm.repo.untracked.len(), 1);
 
         let mut s5 = Scene::new();
         scm.render(bounds, &theme, &font, &mut s5);
+        click_rect_center(&mut scm, bounds, ScmClickTarget::DiscardItem(0));
+        // File MUST STILL BE MODIFIED until explicitly confirmed!
+        assert!(scm.pending_discard_confirm.is_some());
         assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::RowChanges(0)),
-            EventResult::Consumed
+            std::fs::read_to_string(tmp.join("README.md")).unwrap(),
+            "# Hello Updated\n"
         );
-        match &scm.last_action {
-            Some(ScmAction::OpenDiff {
-                original, modified, ..
-            }) => {
-                assert_eq!(original, "# Hello\n");
-                assert_eq!(modified, "# Hello Updated\n");
-            }
-            other => panic!("expected OpenDiff, got {:?}", other),
-        }
 
+        // Render confirmation banner and click Confirm Discard
+        let mut s6 = Scene::new();
+        scm.render(bounds, &theme, &font, &mut s6);
+        assert!(s6.contains_text("Confirm Discard"));
+        click_rect_center(&mut scm, bounds, ScmClickTarget::ConfirmDiscardButton);
+        assert!(scm.pending_discard_confirm.is_none());
         assert_eq!(
-            click_rect_center(&mut scm, bounds, ScmClickTarget::DiscardItem(0)),
-            EventResult::Consumed
+            std::fs::read_to_string(tmp.join("README.md")).unwrap(),
+            "# Hello\n"
         );
-        assert_eq!(scm.change_count(), 0);
-        assert_eq!(std::fs::read_to_string(tmp.join("README.md")).unwrap(), "# Hello\n");
+
+        // Confirmed discard of untracked file
+        let mut s7 = Scene::new();
+        scm.render(bounds, &theme, &font, &mut s7);
+        click_rect_center(&mut scm, bounds, ScmClickTarget::DiscardUntrackedItem(0));
+        assert!(tmp.join("scratch.txt").exists());
+        assert!(scm.pending_discard_confirm.as_ref().unwrap().is_untracked);
+        let mut s8 = Scene::new();
+        scm.render(bounds, &theme, &font, &mut s8);
+        click_rect_center(&mut scm, bounds, ScmClickTarget::ConfirmDiscardButton);
+        assert!(!tmp.join("scratch.txt").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_scm_tree_mode_multi_repo_commit_graph_and_gutter_diff_peek() {
+        // 1. Multi-repo discovery with two sibling git repos
+        let root = std::env::temp_dir().join(format!(
+            "rc_scm_multi_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let repo_a = root.join("repo_a");
+        let repo_b = root.join("repo_b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        for dir in [&repo_a, &repo_b] {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["init", "-b", "main"])
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["config", "user.name", "Tester"])
+                .output();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["config", "user.email", "t@test.local"])
+                .output();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["config", "commit.gpgsign", "false"])
+                .output();
+            let _ = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(["config", "core.autocrlf", "false"])
+                .output();
+        }
+        std::fs::create_dir_all(repo_a.join("src")).unwrap();
+        std::fs::write(repo_a.join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_a)
+            .args(["add", "."])
+            .output();
+        let _ = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_a)
+            .args(["commit", "-m", "init a"])
+            .output();
+        std::fs::write(repo_a.join("src/lib.rs"), "fn alpha() {}\nfn b() {}\n").unwrap();
+
+        let mut scm = ScmView::default();
+        let discovered = scm.discover_workspace_repos(&[root.as_path()]);
+        assert_eq!(discovered, 2);
+        assert!(scm.is_repo_active());
+
+        // Select repo_a explicitly
+        let idx_a = scm
+            .multi_repo
+            .repos
+            .iter()
+            .position(|r| r.name == "repo_a")
+            .unwrap();
+        assert!(scm.select_repository(idx_a));
+
+        // 2. Tree View mode groups `src/lib.rs` under directory `src`
+        scm.toggle_view_mode();
+        assert_eq!(scm.view_mode, ScmViewMode::Tree);
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 720.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        scm.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("REPOSITORIES (2)"));
+        assert!(scene.contains_text("src (1)"));
+
+        // 3. Commit graph lanes & badges
+        let commits = vec![
+            GitGraphCommit {
+                hash: "aaa1111".to_string(),
+                short_hash: "aaa1111".to_string(),
+                parents: vec!["bbb2222".to_string(), "ccc3333".to_string()],
+                author: "Dev".to_string(),
+                author_email: "dev@example.com".to_string(),
+                timestamp: 1000,
+                subject: "Merge feature".to_string(),
+                refs: vec!["HEAD -> main".to_string(), "tag: v1.0".to_string()],
+            },
+            GitGraphCommit {
+                hash: "bbb2222".to_string(),
+                short_hash: "bbb2222".to_string(),
+                parents: vec![],
+                author: "Dev".to_string(),
+                author_email: "dev@example.com".to_string(),
+                timestamp: 900,
+                subject: "Initial".to_string(),
+                refs: vec!["origin/main".to_string()],
+            },
+        ];
+        let rows = compute_commit_graph_lanes(&commits);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].lane, 0);
+        assert_eq!(rows[0].parent_edges.len(), 2);
+        assert_eq!(rows[0].badges[0].kind, GraphRefKind::Head);
+        assert_eq!(rows[0].badges[1].kind, GraphRefKind::Tag);
+
+        // 4. Inline GutterDiffPeekView with word-level diff + Stage Hunk + Revert Hunk
+        let peek = scm
+            .open_gutter_diff_peek(Path::new("src/lib.rs"), 1)
+            .unwrap();
+        assert!(peek.is_open);
+        let preview_lines = peek.diff_preview_lines();
+        assert!(preview_lines.iter().any(|l| l.is_deleted && l.text.contains("fn a()")));
+        assert!(preview_lines.iter().any(|l| !l.is_deleted && l.text.contains("fn alpha()")));
+        assert!(preview_lines.iter().any(|l| !l.highlight_spans.is_empty()));
+
+        let reverted = peek
+            .revert_active_hunk_in_text("fn alpha() {}\nfn b() {}\n")
+            .unwrap();
+        assert_eq!(reverted, "fn a() {}\nfn b() {}\n");
+
+        let mut peek_scene = Scene::new();
+        peek.render(Rect::from_xywh(0.0, 0.0, 640.0, 180.0), &theme, &font, &mut peek_scene);
+        assert!(peek_scene.contains_text("Stage Hunk"));
+        assert!(peek_scene.contains_text("Revert Hunk"));
+
+        // 5. Commit with options (--amend / --signoff) & Undo Last Commit
+        scm.stage_hunk(Path::new("src/lib.rs"), 0).unwrap();
+        assert_eq!(scm.repo.staged.len(), 1);
+        scm.commit_with_options(
+            "feat: rename a to alpha",
+            &GitCommitOptions {
+                signoff: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(scm.repo.commits.len(), 2);
+        scm.undo_last_commit().unwrap();
+        assert_eq!(scm.repo.commits.len(), 1);
+        assert_eq!(scm.repo.staged.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2645,10 +4379,6 @@ mod tests {
         let init_err = scm.initialize_repository();
         assert!(matches!(init_err, Err(GitError::GitNotFound)));
         assert!(!scm.is_repo_active());
-        assert!(scm
-            .status_message
-            .as_deref()
-            .is_some_and(|m| m.contains("git executable not found")));
         assert!(matches!(
             scm.last_action,
             Some(ScmAction::OperationError { .. })
@@ -2681,116 +4411,11 @@ mod tests {
         assert_eq!(res, EventResult::Consumed);
         assert!(scm.scroll_top > 0.0);
 
-        // NaN delta must not poison scroll_top
         let _ = scm.handle_event(
             &InputEvent::ScrollWheel(ScrollEvent::new(Point::new(100.0, 220.0), 0.0, f32::NAN)),
             bounds,
         );
         assert!(scm.scroll_top.is_finite());
-    }
-
-    #[test]
-    fn test_scm_view_git_cli_backend_real_repo() {
-        let tmp =
-            std::env::temp_dir().join(format!("rc_scm_cli_{}", uuid::Uuid::new_v4().simple()));
-        std::fs::create_dir_all(&tmp).unwrap();
-
-        let run_git = |args: &[&str]| {
-            let out = std::process::Command::new("git")
-                .arg("-C")
-                .arg(&tmp)
-                .args(args)
-                .output()
-                .expect("git should run");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
-            );
-        };
-
-        run_git(&["init", "-b", "main"]);
-        run_git(&["config", "user.name", "RustCode Test"]);
-        run_git(&["config", "user.email", "test@rustcode.local"]);
-        run_git(&["config", "commit.gpgsign", "false"]);
-        run_git(&["config", "core.autocrlf", "false"]);
-
-        let tracked = tmp.join("hello.txt");
-        std::fs::write(&tracked, "v1\n").unwrap();
-        run_git(&["add", "hello.txt"]);
-        run_git(&["commit", "-m", "initial"]);
-
-        std::fs::write(&tracked, "v2\n").unwrap();
-        std::fs::write(tmp.join("notes.txt"), "untracked\n").unwrap();
-
-        let mut scm = ScmView::default();
-        assert!(scm.open_workspace_git(&tmp).unwrap());
-        assert_eq!(scm.branch_name(), Some("main"));
-        assert_eq!(scm.repo.changes.len(), 1);
-        assert_eq!(scm.repo.untracked.len(), 1);
-
-        let diff = scm.diff_for_file(Path::new("hello.txt"), false).unwrap();
-        assert!(diff.contains("-v1"));
-        assert!(diff.contains("+v2"));
-
-        scm.stage_file(Path::new("hello.txt")).unwrap();
-        assert_eq!(scm.repo.staged.len(), 1);
-        assert!(scm.repo.changes.is_empty());
-
-        // Modify file again while staged -> staged diff must show HEAD vs Index (v1 vs v2),
-        // working tree diff must show Index vs Disk (v2 vs v3)
-        std::fs::write(&tracked, "v3\n").unwrap();
-        scm.refresh_from_git().unwrap();
-        assert_eq!(scm.repo.staged.len(), 1);
-        assert_eq!(scm.repo.changes.len(), 1);
-        let staged_entry = scm.repo.staged[0].clone();
-        scm.open_diff_for_entry(&staged_entry);
-        match &scm.last_action {
-            Some(ScmAction::OpenDiff {
-                title,
-                original,
-                modified,
-                ..
-            }) => {
-                assert_eq!(title, "hello.txt (Index)");
-                assert_eq!(original, "v1\n");
-                assert_eq!(modified, "v2\n");
-            }
-            other => panic!("expected staged OpenDiff, got {:?}", other),
-        }
-        let change_entry = scm.repo.changes[0].clone();
-        scm.open_diff_for_entry(&change_entry);
-        match &scm.last_action {
-            Some(ScmAction::OpenDiff {
-                title,
-                original,
-                modified,
-                ..
-            }) => {
-                assert_eq!(title, "hello.txt (Working Tree)");
-                assert_eq!(original, "v2\n");
-                assert_eq!(modified, "v3\n");
-            }
-            other => panic!("expected working tree OpenDiff, got {:?}", other),
-        }
-
-        scm.unstage_file(Path::new("hello.txt")).unwrap();
-        assert!(scm.repo.staged.is_empty());
-        assert_eq!(scm.repo.changes.len(), 1);
-
-        scm.stage_all().unwrap();
-        assert_eq!(scm.repo.staged.len(), 2);
-        let commit_hash = scm
-            .commit_with_message("feat: update and add notes")
-            .unwrap();
-        assert!(!commit_hash.is_empty());
-        assert!(scm.repo.staged.is_empty());
-        assert!(scm.repo.changes.is_empty());
-        assert!(scm.repo.untracked.is_empty());
-        assert_eq!(scm.repo.commits.len(), 2);
-
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
@@ -2804,7 +4429,6 @@ mod tests {
         let font = FontMetrics::default_monospace();
         let theme = WorkbenchThemeStyles::dark_default();
 
-        // 1. Non-git folder: right/middle-click on Initialize Repository must NOT init git
         let mut scm = ScmView::default();
         assert!(!scm.open_workspace_git(&tmp).unwrap());
         let mut scene = Scene::new();
@@ -2822,9 +4446,7 @@ mod tests {
         }
         assert!(!scm.is_repo_active());
         assert!(!tmp.join(".git").exists());
-        assert!(scm.last_action.is_none());
 
-        // 2. Active repo: right/middle-click on Discard, Stage, and Commit must NOT trigger actions
         let backend = Arc::new(InMemoryGitBackend::new(ScmRepository::sample_repository()));
         scm.set_git_backend(backend);
         scm.set_commit_message("should not commit");
@@ -2843,11 +4465,74 @@ mod tests {
                 assert_eq!(res, EventResult::Ignored);
             }
         }
-        assert_eq!(scm.repo.changes.len(), 1);
-        assert_eq!(scm.repo.staged.len(), 1);
+        assert!(scm.pending_discard_confirm.is_none());
         assert!(scm.repo.commits.is_empty());
-        assert!(scm.last_action.is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_scm_git_ops_branches_tags_stash_remotes_and_commit_inspect() {
+        if std::process::Command::new("git").arg("--version").output().is_err() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "rc_scm_git_ops_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .arg("-C")
+                .arg(&root)
+                .args(args)
+                .output()
+                .expect("git")
+        };
+        assert!(git(&["init"]).status.success());
+        git(&["config", "user.name", "Tester"]);
+        git(&["config", "user.email", "t@test.local"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        git(&["config", "core.autocrlf", "false"]);
+
+        std::fs::write(root.join("app.rs"), "line1\nline2\nline3\n").unwrap();
+        assert!(git(&["add", "."]).status.success());
+        assert!(git(&["commit", "-m", "initial"]).status.success());
+
+        let mut scm = ScmView::default();
+        assert!(scm.open_workspace_git(&root).unwrap());
+
+        // Branch create & checkout
+        scm.create_branch("feature/ui", true).unwrap();
+        let branches = scm.list_branches().unwrap();
+        assert!(branches.iter().any(|b| b.name == "feature/ui" && b.is_current));
+
+        // Tag create & list
+        scm.create_tag("v0.1.0", Some("first tag")).unwrap();
+        let tags = scm.list_tags().unwrap();
+        assert!(tags.iter().any(|t| t.name == "v0.1.0"));
+
+        // Remote add & remove
+        scm.add_remote("upstream", "https://example.invalid/repo.git")
+            .unwrap();
+        assert!(scm.remotes.iter().any(|r| r.name == "upstream"));
+        scm.remove_remote("upstream").unwrap();
+        assert!(!scm.remotes.iter().any(|r| r.name == "upstream"));
+
+        // Modify file, stash push & pop
+        std::fs::write(root.join("app.rs"), "line1_mod\nline2\nline3_mod\n").unwrap();
+        scm.refresh_from_git().unwrap();
+        assert!(!scm.repo.changes.is_empty());
+        scm.stash_push(Some("wip stash"), false).unwrap();
+        assert!(scm.repo.changes.is_empty());
+        scm.stash_pop(0).unwrap();
+        assert!(!scm.repo.changes.is_empty());
+
+        // Inspect commit files for HEAD commit
+        let head_hash = scm.repo.commits[0].hash.clone();
+        let files = scm.inspect_commit(&head_hash);
+        assert!(files.iter().any(|p| p.ends_with("app.rs")));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

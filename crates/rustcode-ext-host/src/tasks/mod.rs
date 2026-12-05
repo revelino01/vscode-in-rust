@@ -2,8 +2,8 @@
 
 pub mod problem_matcher;
 pub use problem_matcher::{
-    BackgroundMatcher, BackgroundPatternSpec, ProblemMatcherContribution, ProblemMatcherRegistry,
-    ProblemPattern, ProblemPatternSpec,
+    strip_ansi_sequences, BackgroundMatcher, BackgroundPatternSpec, ProblemMatcherContribution,
+    ProblemMatcherRegistry, ProblemPattern, ProblemPatternSpec,
 };
 
 use crate::rpc::RpcBridge;
@@ -73,6 +73,140 @@ pub enum ExtTaskEvent {
         id: String,
         exit_code: Option<i32>,
     },
+    TerminalBound {
+        id: String,
+        terminal_id: String,
+    },
+}
+
+/// Parsed presentation options carried by an extension `vscode.Task` (`presentationOptions`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTaskPresentationSpec {
+    #[serde(default)]
+    pub reveal: Option<String>,
+    #[serde(default)]
+    pub panel: Option<String>,
+    #[serde(default)]
+    pub clear: Option<bool>,
+    #[serde(default)]
+    pub echo: Option<bool>,
+    #[serde(default)]
+    pub focus: Option<bool>,
+    #[serde(default)]
+    pub close: Option<bool>,
+    #[serde(default)]
+    pub show_reuse_message: Option<bool>,
+    #[serde(default)]
+    pub group: Option<String>,
+}
+
+/// Normalized execution specification extracted from an extension task definition.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtTaskExecutionSpec {
+    pub kind: String,
+    pub command: Option<String>,
+    pub args: Vec<String>,
+    pub cwd: Option<String>,
+    pub env: HashMap<String, String>,
+    pub is_background: bool,
+    pub problem_matchers: Vec<String>,
+    pub presentation: ExtTaskPresentationSpec,
+    pub detail: Option<String>,
+}
+
+impl ExtTaskExecutionState {
+    /// Extract a normalized execution specification (shell / process / custom, presentation,
+    /// problem matchers, cwd, env) from this task's definition payload.
+    pub fn execution_spec(&self) -> ExtTaskExecutionSpec {
+        let def = &self.definition;
+        let exec = def.get("execution").unwrap_or(def);
+        let kind = exec
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| {
+                if exec.get("process").is_some() || self.task_type.eq_ignore_ascii_case("process") {
+                    "process".to_string()
+                } else {
+                    "shell".to_string()
+                }
+            });
+        let command = exec
+            .get("commandLine")
+            .or_else(|| exec.get("command"))
+            .or_else(|| exec.get("process"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let args = exec
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| {
+                        a.as_str()
+                            .or_else(|| a.get("value").and_then(Value::as_str))
+                            .map(ToString::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let cwd = exec
+            .get("options")
+            .and_then(|o| o.get("cwd"))
+            .or_else(|| exec.get("cwd"))
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let env = exec
+            .get("options")
+            .and_then(|o| o.get("env"))
+            .or_else(|| exec.get("env"))
+            .and_then(Value::as_object)
+            .map(|obj| {
+                obj.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let is_background = def
+            .get("isBackground")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let problem_matchers = def
+            .get("problemMatchers")
+            .or_else(|| def.get("problemMatcher"))
+            .map(|v| match v {
+                Value::String(s) => vec![s.clone()],
+                Value::Array(arr) => arr
+                    .iter()
+                    .filter_map(|item| item.as_str().map(ToString::to_string))
+                    .collect(),
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        let presentation = def
+            .get("presentationOptions")
+            .or_else(|| def.get("presentation"))
+            .and_then(|v| serde_json::from_value::<ExtTaskPresentationSpec>(v.clone()).ok())
+            .unwrap_or_default();
+        let detail = def
+            .get("detail")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+
+        ExtTaskExecutionSpec {
+            kind,
+            command,
+            args,
+            cwd,
+            env,
+            is_background,
+            problem_matchers,
+            presentation,
+            detail,
+        }
+    }
 }
 
 pub type TaskEventListener = Arc<dyn Fn(&ExtTaskEvent) + Send + Sync>;
@@ -82,6 +216,7 @@ pub struct ExtHostTaskManager {
     providers: Arc<RwLock<HashMap<String, ExtTaskProviderInfo>>>,
     executions: Arc<RwLock<HashMap<String, ExtTaskExecutionState>>>,
     execution_outputs: Arc<RwLock<HashMap<String, String>>>,
+    terminal_bindings: Arc<RwLock<HashMap<String, String>>>,
     execution_order: Arc<RwLock<Vec<String>>>,
     listeners: Arc<RwLock<Vec<TaskEventListener>>>,
     pending_events: Arc<RwLock<Vec<ExtTaskEvent>>>,
@@ -104,6 +239,32 @@ impl ExtHostTaskManager {
 
     pub fn execution_output(&self, id: &str) -> Option<String> {
         self.execution_outputs.read().get(id).cloned()
+    }
+
+    pub fn append_execution_output(&self, id: &str, data: &str) {
+        if !data.is_empty() {
+            self.execution_outputs
+                .write()
+                .entry(id.to_string())
+                .or_default()
+                .push_str(data);
+        }
+    }
+
+    /// Associates an extension task execution with the Integrated Terminal instance running it.
+    pub fn bind_terminal(&self, id: &str, terminal_id: impl Into<String>) {
+        let tid = terminal_id.into();
+        self.terminal_bindings
+            .write()
+            .insert(id.to_string(), tid.clone());
+        self.emit(ExtTaskEvent::TerminalBound {
+            id: id.to_string(),
+            terminal_id: tid,
+        });
+    }
+
+    pub fn terminal_for_execution(&self, id: &str) -> Option<String> {
+        self.terminal_bindings.read().get(id).cloned()
     }
 
     pub fn revision(&self) -> u64 {
@@ -381,7 +542,28 @@ impl ExtHostTaskManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Workspace")
                     .to_string();
-                let definition = task.get("definition").cloned().unwrap_or(Value::Null);
+                let mut definition = task.get("definition").cloned().unwrap_or(Value::Null);
+                if let Some(pres) = task
+                    .get("presentationOptions")
+                    .or_else(|| task.get("presentation"))
+                {
+                    if let Some(obj) = definition.as_object_mut() {
+                        obj.entry("presentationOptions".to_string())
+                            .or_insert_with(|| pres.clone());
+                    }
+                }
+                if let Some(pms) = task.get("problemMatchers") {
+                    if let Some(obj) = definition.as_object_mut() {
+                        obj.entry("problemMatchers".to_string())
+                            .or_insert_with(|| pms.clone());
+                    }
+                }
+                if let Some(bg) = task.get("isBackground") {
+                    if let Some(obj) = definition.as_object_mut() {
+                        obj.entry("isBackground".to_string())
+                            .or_insert_with(|| bg.clone());
+                    }
+                }
                 let task_type = definition
                     .get("type")
                     .and_then(|v| v.as_str())
@@ -726,5 +908,67 @@ mod tests {
             .handle_rpc_call("tasks.terminateTask", &json!({ "id": "ex2" }))
             .is_err());
         assert!(mgr.take_pending_events().is_empty());
+    }
+
+    #[test]
+    fn test_task_execution_spec_and_terminal_binding() {
+        let mgr = ExtHostTaskManager::new();
+        mgr.handle_rpc_call(
+            "tasks.executeTask",
+            &json!({
+                "id": "term_exec_1",
+                "task": {
+                    "name": "Build TS",
+                    "source": "Workspace",
+                    "isBackground": true,
+                    "problemMatchers": ["$tsc-watch"],
+                    "presentationOptions": {
+                        "panel": "dedicated",
+                        "reveal": "silent",
+                        "clear": true,
+                        "close": false,
+                        "group": "build-group"
+                    },
+                    "definition": {
+                        "type": "shell",
+                        "execution": {
+                            "kind": "shell",
+                            "command": "tsc",
+                            "args": ["-w"],
+                            "options": { "cwd": "/repo", "env": { "NODE_ENV": "development" } }
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+
+        let state = mgr.get_execution("term_exec_1").unwrap();
+        let spec = state.execution_spec();
+        assert_eq!(spec.kind, "shell");
+        assert_eq!(spec.command.as_deref(), Some("tsc"));
+        assert_eq!(spec.args, vec!["-w"]);
+        assert_eq!(spec.cwd.as_deref(), Some("/repo"));
+        assert_eq!(
+            spec.env.get("NODE_ENV").map(String::as_str),
+            Some("development")
+        );
+        assert!(spec.is_background);
+        assert_eq!(spec.problem_matchers, vec!["$tsc-watch"]);
+        assert_eq!(spec.presentation.panel.as_deref(), Some("dedicated"));
+        assert_eq!(spec.presentation.reveal.as_deref(), Some("silent"));
+        assert_eq!(spec.presentation.clear, Some(true));
+        assert_eq!(spec.presentation.group.as_deref(), Some("build-group"));
+
+        mgr.bind_terminal("term_exec_1", "term-42");
+        assert_eq!(
+            mgr.terminal_for_execution("term_exec_1").as_deref(),
+            Some("term-42")
+        );
+        mgr.append_execution_output("term_exec_1", "\x1b[32mok\x1b[0m\n");
+        assert_eq!(
+            mgr.execution_output("term_exec_1").as_deref(),
+            Some("\x1b[32mok\x1b[0m\n")
+        );
     }
 }

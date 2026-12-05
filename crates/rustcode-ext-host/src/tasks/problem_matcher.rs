@@ -1,4 +1,6 @@
-//! Task Problem Matcher registry and parser (`contributes.problemMatchers`, `$tsc`, `$rustc`, `$gcc`, `$eslint-compact`).
+//! Task Problem Matcher registry and parser (`contributes.problemMatchers`, plus built-ins
+//! `$tsc`, `$tsc-watch`, `$rustc`, `$gcc`, `$msCompile`, `$eslint-compact`, `$eslint-stylish`,
+//! `$jshint`, `$jshint-stylish`, `$go`, `$lessCompile`, `$node-sass`, `$python`).
 
 use crate::provider::DiagnosticCollectionManager;
 use parking_lot::RwLock;
@@ -12,6 +14,75 @@ use std::path::Path;
 use std::sync::Arc;
 
 const REGEX_SIZE_LIMIT_BYTES: usize = 256 * 1024;
+const MAX_TRACEBACK_SKIP_LINES: usize = 8;
+
+/// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and simple 2-byte `ESC` sequences
+/// so problem matchers evaluate clean text even when tasks execute inside a live TTY.
+pub fn strip_ansi_sequences(input: &str) -> String {
+    if !input.as_bytes().contains(&0x1b) {
+        return input.to_string();
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            i += 1;
+            if i >= bytes.len() {
+                break;
+            }
+            match bytes[i] {
+                b'[' => {
+                    // CSI: ESC [ params intermediates final (0x40..=0x7E)
+                    i += 1;
+                    while i < bytes.len() {
+                        let b = bytes[i];
+                        i += 1;
+                        if (0x40..=0x7e).contains(&b) {
+                            break;
+                        }
+                    }
+                }
+                b']' => {
+                    // OSC: ESC ] ... (BEL 0x07 | ST ESC \)
+                    i += 1;
+                    while i < bytes.len() {
+                        if bytes[i] == 0x07 {
+                            i += 1;
+                            break;
+                        }
+                        if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                b'(' | b')' | b'*' | b'+' => {
+                    // Charset designation ESC ( X — advance past full UTF-8 scalar if non-ASCII.
+                    i += 1;
+                    if let Some(ch) = input[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                }
+                _ => {
+                    if let Some(ch) = input[i..].chars().next() {
+                        i += ch.len_utf8();
+                    } else {
+                        i = bytes.len();
+                    }
+                }
+            }
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] != 0x1b {
+            i += 1;
+        }
+        out.push_str(&input[start..i]);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -172,7 +243,7 @@ impl ProblemMatcherRegistry {
                 source: Some("gcc".to_string()),
                 severity: Some("error".to_string()),
                 pattern: Some(ProblemPatternSpec::Single(ProblemPattern {
-                    regexp: r"^([^:\s][^:]*):(\d+):(\d+):\s+(fatal error|error|warning|note):\s+(.*)$"
+                    regexp: r"^((?:[A-Za-z]:)?[^:\s][^:]*):(\d+)(?::(\d+))?:\s+(fatal error|error|warning|note):\s+(.*)$"
                         .to_string(),
                     file: Some(1),
                     line: Some(2),
@@ -184,20 +255,179 @@ impl ProblemMatcherRegistry {
                 ..Default::default()
             },
             ProblemMatcherContribution {
+                name: Some("msCompile".to_string()),
+                owner: Some("msCompile".to_string()),
+                source: Some("msCompile".to_string()),
+                severity: Some("error".to_string()),
+                pattern: Some(ProblemPatternSpec::Single(ProblemPattern {
+                    regexp: r"^\s*(?:\d+>)?([^\s].*?)\((\d+(?:,\d+(?:,\d+,\d+)?)?)\)\s*:\s+(?:fatal\s+)?(error|warning|info)\s+([A-Za-z_]*\d+)?\s*:\s*(.*)$"
+                        .to_string(),
+                    file: Some(1),
+                    location: Some(2),
+                    severity: Some(3),
+                    code: Some(4),
+                    message: Some(5),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
                 name: Some("eslint-compact".to_string()),
                 owner: Some("eslint".to_string()),
                 source: Some("eslint".to_string()),
                 severity: Some("warning".to_string()),
                 pattern: Some(ProblemPatternSpec::Single(ProblemPattern {
-                    regexp: r"^(.+):\s+line\s+(\d+),\s+col\s+(\d+),\s+(Error|Warning)\s+-\s+(.*)$"
+                    regexp: r"^(.+):\s+line\s+(\d+),\s+col\s+(\d+),\s+(Error|Warning)\s+-\s+(.+?)(?:\s+\(([^)]+)\))?\s*$"
                         .to_string(),
                     file: Some(1),
                     line: Some(2),
                     column: Some(3),
                     severity: Some(4),
                     message: Some(5),
+                    code: Some(6),
                     ..Default::default()
                 })),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("eslint-stylish".to_string()),
+                owner: Some("eslint".to_string()),
+                source: Some("eslint".to_string()),
+                severity: Some("warning".to_string()),
+                pattern: Some(ProblemPatternSpec::MultiLine(vec![
+                    ProblemPattern {
+                        regexp: r"^([^\s].*)$".to_string(),
+                        file: Some(1),
+                        ..Default::default()
+                    },
+                    ProblemPattern {
+                        regexp: r"^\s+(\d+):(\d+)\s+(error|warning)\s+(.+?)(?:\s{2,}(\S+))?\s*$"
+                            .to_string(),
+                        line: Some(1),
+                        column: Some(2),
+                        severity: Some(3),
+                        message: Some(4),
+                        code: Some(5),
+                        r#loop: Some(true),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("jshint".to_string()),
+                owner: Some("jshint".to_string()),
+                source: Some("jshint".to_string()),
+                severity: Some("warning".to_string()),
+                pattern: Some(ProblemPatternSpec::Single(ProblemPattern {
+                    regexp: r"^((?:[A-Za-z]:)?[^:\r\n]+):\s+line\s+(\d+),\s+col\s+(\d+),\s+(.+?)(?:\s+\(([EW]\d+)\))?\.?\s*$"
+                        .to_string(),
+                    file: Some(1),
+                    line: Some(2),
+                    column: Some(3),
+                    message: Some(4),
+                    code: Some(5),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("jshint-stylish".to_string()),
+                owner: Some("jshint".to_string()),
+                source: Some("jshint".to_string()),
+                severity: Some("warning".to_string()),
+                pattern: Some(ProblemPatternSpec::MultiLine(vec![
+                    ProblemPattern {
+                        regexp: r"^([^\s].*)$".to_string(),
+                        file: Some(1),
+                        ..Default::default()
+                    },
+                    ProblemPattern {
+                        regexp: r"^\s+line\s+(\d+)\s+col\s+(\d+)\s+(.+?)\s*$".to_string(),
+                        line: Some(1),
+                        column: Some(2),
+                        message: Some(3),
+                        r#loop: Some(true),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("go".to_string()),
+                owner: Some("go".to_string()),
+                source: Some("go".to_string()),
+                severity: Some("error".to_string()),
+                pattern: Some(ProblemPatternSpec::Single(ProblemPattern {
+                    regexp: r"^\s*((?:[A-Za-z]:)?[^:\s][^:]*\.go):(\d+)(?::(\d+))?:\s*(.*)$"
+                        .to_string(),
+                    file: Some(1),
+                    line: Some(2),
+                    column: Some(3),
+                    message: Some(4),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("lessCompile".to_string()),
+                owner: Some("less".to_string()),
+                source: Some("less".to_string()),
+                severity: Some("error".to_string()),
+                pattern: Some(ProblemPatternSpec::Single(ProblemPattern {
+                    regexp: r"^\s*(.+?)\s+in\s+(.+?)\s+on\s+line\s+(\d+),\s+column\s+(\d+):?\s*$"
+                        .to_string(),
+                    message: Some(1),
+                    file: Some(2),
+                    line: Some(3),
+                    column: Some(4),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("node-sass".to_string()),
+                owner: Some("scss".to_string()),
+                source: Some("node-sass".to_string()),
+                severity: Some("error".to_string()),
+                pattern: Some(ProblemPatternSpec::MultiLine(vec![
+                    ProblemPattern {
+                        regexp: r"^(?:(Error|Warning):\s+)(.*)$".to_string(),
+                        severity: Some(1),
+                        message: Some(2),
+                        ..Default::default()
+                    },
+                    ProblemPattern {
+                        regexp: r"^\s+on\s+line\s+(\d+)(?::(\d+))?\s+of\s+(.+?)\s*$".to_string(),
+                        line: Some(1),
+                        column: Some(2),
+                        file: Some(3),
+                        ..Default::default()
+                    },
+                ])),
+                ..Default::default()
+            },
+            ProblemMatcherContribution {
+                name: Some("python".to_string()),
+                owner: Some("python".to_string()),
+                source: Some("python".to_string()),
+                severity: Some("error".to_string()),
+                pattern: Some(ProblemPatternSpec::MultiLine(vec![
+                    ProblemPattern {
+                        regexp: r#"^\s*File "([^"]+)", line (\d+)(?:, in .*)?$"#.to_string(),
+                        kind: Some("traceback".to_string()),
+                        file: Some(1),
+                        line: Some(2),
+                        ..Default::default()
+                    },
+                    ProblemPattern {
+                        regexp: r"^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Warning))(?::\s*(.*))?$"
+                            .to_string(),
+                        code: Some(1),
+                        message: Some(2),
+                        ..Default::default()
+                    },
+                ])),
                 ..Default::default()
             },
             ProblemMatcherContribution {
@@ -461,20 +691,102 @@ impl ProblemMatcherRegistry {
             return Ok((compiled.owner, by_uri));
         }
 
-        let lines: Vec<&str> = output.lines().collect();
+        let cleaned_output = strip_ansi_sequences(output);
+        let lines: Vec<&str> = cleaned_output.lines().collect();
         let pat_count = compiled.patterns.len();
+        let last_loops = pat_count >= 2 && compiled.patterns[pat_count - 1].0.r#loop == Some(true);
+        let is_traceback =
+            pat_count == 2 && compiled.patterns[0].0.kind.as_deref() == Some("traceback");
         let mut idx = 0usize;
 
         while idx < lines.len() {
-            let mut acc_file: Option<String> = None;
-            let mut acc_line: u32 = 1;
-            let mut acc_col: u32 = 1;
-            let mut acc_end_line: Option<u32> = None;
-            let mut acc_end_col: Option<u32> = None;
-            let mut acc_severity: DiagnosticSeverity = compiled.default_severity;
-            let mut acc_code: Option<String> = None;
-            let mut acc_msg: Option<String> = None;
+            if is_traceback {
+                let (head_pat, head_re) = &compiled.patterns[0];
+                let head_line = lines[idx].trim_end_matches('\r');
+                if let Some(head_caps) = head_re.captures(head_line) {
+                    let mut acc = ProblemAccumulator::new(compiled.default_severity);
+                    acc.apply(head_pat, &head_caps);
+                    // Scan ahead skipping indented source/caret lines (Python 3.8–3.13 tracebacks)
+                    let (tail_pat, tail_re) = &compiled.patterns[1];
+                    let mut found_end = None;
+                    let limit = (idx + 1 + MAX_TRACEBACK_SKIP_LINES).min(lines.len());
+                    for (probe, raw_probe) in lines.iter().enumerate().take(limit).skip(idx + 1) {
+                        let probe_line = raw_probe.trim_end_matches('\r');
+                        if head_re.is_match(probe_line) {
+                            // Another frame starts before the exception — advance to that frame.
+                            break;
+                        }
+                        if let Some(tail_caps) = tail_re.captures(probe_line) {
+                            acc.apply(tail_pat, &tail_caps);
+                            if acc.message.as_deref().is_none_or(|m| m.is_empty()) {
+                                acc.message = acc.code.clone();
+                            }
+                            if let Some(code) = acc.code.as_deref() {
+                                if code.ends_with("Warning") {
+                                    acc.severity = DiagnosticSeverity::Warning;
+                                }
+                            }
+                            found_end = Some(probe + 1);
+                            break;
+                        }
+                        // Only skip indented source/caret lines or blank lines within a frame.
+                        if !probe_line.is_empty() && !probe_line.starts_with([' ', '\t']) {
+                            break;
+                        }
+                    }
+                    if let Some(next_idx) = found_end {
+                        acc.push_into(&compiled, effective_base.as_deref(), &mut by_uri);
+                        idx = next_idx;
+                        continue;
+                    }
+                }
+                idx += 1;
+                continue;
+            }
 
+            if last_loops {
+                let header_count = pat_count - 1;
+                if idx + header_count >= lines.len() {
+                    break;
+                }
+                let mut header_acc = ProblemAccumulator::new(compiled.default_severity);
+                let mut header_ok = true;
+                for offset in 0..header_count {
+                    let (pat, re) = &compiled.patterns[offset];
+                    let line_str = lines[idx + offset].trim_end_matches('\r');
+                    if let Some(caps) = re.captures(line_str) {
+                        header_acc.apply(pat, &caps);
+                    } else {
+                        header_ok = false;
+                        break;
+                    }
+                }
+                if header_ok {
+                    let (loop_pat, loop_re) = &compiled.patterns[pat_count - 1];
+                    let mut cursor = idx + header_count;
+                    let mut matched_any = 0usize;
+                    while cursor < lines.len() {
+                        let line_str = lines[cursor].trim_end_matches('\r');
+                        if let Some(caps) = loop_re.captures(line_str) {
+                            let mut item_acc = header_acc.clone();
+                            item_acc.apply(loop_pat, &caps);
+                            item_acc.push_into(&compiled, effective_base.as_deref(), &mut by_uri);
+                            matched_any += 1;
+                            cursor += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if matched_any > 0 {
+                        idx = cursor;
+                        continue;
+                    }
+                }
+                idx += 1;
+                continue;
+            }
+
+            let mut acc = ProblemAccumulator::new(compiled.default_severity);
             let mut matched_all = true;
             for offset in 0..pat_count {
                 if idx + offset >= lines.len() {
@@ -487,71 +799,11 @@ impl ProblemMatcherRegistry {
                     matched_all = false;
                     break;
                 };
-                if let Some(g) = pat.file.and_then(|i| caps.get(i)) {
-                    acc_file = Some(g.as_str().trim().to_string());
-                }
-                if let Some(g) = pat.location.and_then(|i| caps.get(i)) {
-                    let nums: Vec<u32> = g
-                        .as_str()
-                        .split(|c: char| !c.is_ascii_digit())
-                        .filter(|s| !s.is_empty())
-                        .filter_map(|s| s.parse::<u32>().ok())
-                        .collect();
-                    if let Some(&l) = nums.first() {
-                        acc_line = l.max(1);
-                    }
-                    if let Some(&c) = nums.get(1) {
-                        acc_col = c.max(1);
-                    }
-                    if let Some(&el) = nums.get(2) {
-                        acc_end_line = Some(el.max(1));
-                    }
-                    if let Some(&ec) = nums.get(3) {
-                        acc_end_col = Some(ec.max(1));
-                    }
-                }
-                if let Some(g) = pat.line.and_then(|i| caps.get(i)) {
-                    acc_line = g.as_str().parse::<u32>().unwrap_or(1).max(1);
-                }
-                if let Some(g) = pat.column.and_then(|i| caps.get(i)) {
-                    acc_col = g.as_str().parse::<u32>().unwrap_or(1).max(1);
-                }
-                if let Some(g) = pat.end_line.and_then(|i| caps.get(i)) {
-                    acc_end_line = g.as_str().parse::<u32>().ok().map(|v| v.max(1));
-                }
-                if let Some(g) = pat.end_column.and_then(|i| caps.get(i)) {
-                    acc_end_col = g.as_str().parse::<u32>().ok().map(|v| v.max(1));
-                }
-                if let Some(g) = pat.severity.and_then(|i| caps.get(i)) {
-                    acc_severity = parse_severity_str(Some(g.as_str()));
-                }
-                if let Some(g) = pat.code.and_then(|i| caps.get(i)) {
-                    let c = g.as_str().trim();
-                    if !c.is_empty() {
-                        acc_code = Some(c.to_string());
-                    }
-                }
-                if let Some(g) = pat.message.and_then(|i| caps.get(i)) {
-                    acc_msg = Some(g.as_str().trim().to_string());
-                }
+                acc.apply(pat, &caps);
             }
 
             if matched_all {
-                if let (Some(file_str), Some(message)) = (acc_file, acc_msg) {
-                    let uri = resolve_problem_file_uri(&file_str, effective_base.as_deref());
-                    let start = LspPosition::new(acc_line.saturating_sub(1), acc_col.saturating_sub(1));
-                    let end = LspPosition::new(
-                        acc_end_line.unwrap_or(acc_line).saturating_sub(1),
-                        acc_end_col.unwrap_or(acc_col).saturating_sub(1),
-                    );
-                    by_uri.entry(uri).or_default().push(LspDiagnostic {
-                        range: LspRange::new(start, end),
-                        severity: Some(acc_severity),
-                        message: message.clone(),
-                        source: Some(compiled.source.clone()),
-                        code: acc_code.map(DiagnosticCode::String),
-                    });
-                }
+                acc.push_into(&compiled, effective_base.as_deref(), &mut by_uri);
                 idx += pat_count;
             } else {
                 idx += 1;
@@ -592,6 +844,119 @@ impl ProblemMatcherRegistry {
             diagnostics.set_diagnostics(&owner, &uri, diags);
         }
         Ok((owner, total))
+    }
+}
+
+#[derive(Clone)]
+struct ProblemAccumulator {
+    file: Option<String>,
+    line: u32,
+    col: u32,
+    end_line: Option<u32>,
+    end_col: Option<u32>,
+    severity: DiagnosticSeverity,
+    explicit_severity: bool,
+    code: Option<String>,
+    message: Option<String>,
+}
+
+impl ProblemAccumulator {
+    fn new(default_severity: DiagnosticSeverity) -> Self {
+        Self {
+            file: None,
+            line: 1,
+            col: 1,
+            end_line: None,
+            end_col: None,
+            severity: default_severity,
+            explicit_severity: false,
+            code: None,
+            message: None,
+        }
+    }
+
+    fn apply(&mut self, pat: &ProblemPattern, caps: &regex::Captures<'_>) {
+        if let Some(g) = pat.file.and_then(|i| caps.get(i)) {
+            self.file = Some(g.as_str().trim().to_string());
+        }
+        if let Some(g) = pat.location.and_then(|i| caps.get(i)) {
+            let nums: Vec<u32> = g
+                .as_str()
+                .split(|c: char| !c.is_ascii_digit())
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<u32>().ok())
+                .collect();
+            if let Some(&l) = nums.first() {
+                self.line = l.max(1);
+            }
+            if let Some(&c) = nums.get(1) {
+                self.col = c.max(1);
+            }
+            if let Some(&el) = nums.get(2) {
+                self.end_line = Some(el.max(1));
+            }
+            if let Some(&ec) = nums.get(3) {
+                self.end_col = Some(ec.max(1));
+            }
+        }
+        if let Some(g) = pat.line.and_then(|i| caps.get(i)) {
+            self.line = g.as_str().parse::<u32>().unwrap_or(1).max(1);
+        }
+        if let Some(g) = pat.column.and_then(|i| caps.get(i)) {
+            self.col = g.as_str().parse::<u32>().unwrap_or(1).max(1);
+        }
+        if let Some(g) = pat.end_line.and_then(|i| caps.get(i)) {
+            self.end_line = g.as_str().parse::<u32>().ok().map(|v| v.max(1));
+        }
+        if let Some(g) = pat.end_column.and_then(|i| caps.get(i)) {
+            self.end_col = g.as_str().parse::<u32>().ok().map(|v| v.max(1));
+        }
+        if let Some(g) = pat.severity.and_then(|i| caps.get(i)) {
+            self.severity = parse_severity_str(Some(g.as_str()));
+            self.explicit_severity = true;
+        }
+        if let Some(g) = pat.code.and_then(|i| caps.get(i)) {
+            let c = g.as_str().trim();
+            if !c.is_empty() {
+                self.code = Some(c.to_string());
+                if !self.explicit_severity {
+                    if c.starts_with('E') && c[1..].bytes().all(|b| b.is_ascii_digit()) {
+                        self.severity = DiagnosticSeverity::Error;
+                    } else if c.starts_with('W') && c[1..].bytes().all(|b| b.is_ascii_digit()) {
+                        self.severity = DiagnosticSeverity::Warning;
+                    }
+                }
+            }
+        }
+        if let Some(g) = pat.message.and_then(|i| caps.get(i)) {
+            self.message = Some(g.as_str().trim().to_string());
+        }
+    }
+
+    fn push_into(
+        self,
+        compiled: &CompiledMatcher,
+        effective_base: Option<&Path>,
+        by_uri: &mut HashMap<String, Vec<LspDiagnostic>>,
+    ) {
+        if let (Some(file_str), Some(message)) = (self.file, self.message) {
+            if file_str.is_empty() {
+                return;
+            }
+            let uri = resolve_problem_file_uri(&file_str, effective_base);
+            let start = LspPosition::new(self.line.saturating_sub(1), self.col.saturating_sub(1));
+            let end = LspPosition::new(
+                self.end_line.unwrap_or(self.line).saturating_sub(1),
+                self.end_col.unwrap_or(self.col).saturating_sub(1),
+            );
+            by_uri.entry(uri).or_default().push(LspDiagnostic {
+                range: LspRange::new(start, end),
+                severity: Some(self.severity),
+                message,
+                source: Some(compiled.source.clone()),
+                code: self.code.map(DiagnosticCode::String),
+            });
+        }
     }
 }
 
@@ -692,5 +1057,163 @@ error[E0308]: mismatched types\n \
         assert_eq!(main_diags.len(), 1);
         assert_eq!(main_diags[0].range.start.line, 7);
         assert_eq!(main_diags[0].range.start.character, 11);
+    }
+
+    #[test]
+    fn test_expanded_builtin_problem_matchers_and_ansi_stripping() {
+        let reg = ProblemMatcherRegistry::new();
+        let ws = Path::new("/repo");
+
+        // All 13 required built-in matchers are registered
+        for name in [
+            "tsc",
+            "tsc-watch",
+            "rustc",
+            "gcc",
+            "msCompile",
+            "eslint-compact",
+            "eslint-stylish",
+            "jshint",
+            "jshint-stylish",
+            "go",
+            "lessCompile",
+            "node-sass",
+            "python",
+        ] {
+            assert!(
+                reg.get(name).is_some(),
+                "missing built-in problem matcher ${name}"
+            );
+        }
+
+        // $msCompile with 1> prefix and 4-part location range
+        let (_, ms) = reg
+            .parse_output(
+                "$msCompile",
+                Some(ws),
+                "  1>src/Program.cs(14,3,14,18): error CS0103: The name 'foo' does not exist\n",
+            )
+            .unwrap();
+        let cs_diags = &ms[&rustcode_platform::path_to_file_uri(&ws.join("src/Program.cs"))];
+        assert_eq!(cs_diags.len(), 1);
+        assert_eq!(cs_diags[0].range.start, LspPosition::new(13, 2));
+        assert_eq!(cs_diags[0].range.end, LspPosition::new(13, 17));
+        assert_eq!(cs_diags[0].code, Some(DiagnosticCode::String("CS0103".into())));
+
+        // $eslint-compact with rule code and ANSI colors
+        let (_, ec) = reg
+            .parse_output(
+                "$eslint-compact",
+                Some(ws),
+                "\x1b[31msrc/a.js: line 3, col 9, Error - Unexpected var (no-var)\x1b[0m\n",
+            )
+            .unwrap();
+        let ec_d = &ec[&rustcode_platform::path_to_file_uri(&ws.join("src/a.js"))][0];
+        assert_eq!(ec_d.range.start, LspPosition::new(2, 8));
+        assert_eq!(ec_d.code, Some(DiagnosticCode::String("no-var".into())));
+
+        // $eslint-stylish multi-line looping matcher
+        let stylish = concat!(
+            "src/app.ts\n",
+            "  10:5  error    Unexpected console statement  no-console\n",
+            "  14:1  warning  Missing semicolon             semi\n",
+            "\n",
+            "src/util.ts\n",
+            "  2:3   error    Unused variable               no-unused-vars\n",
+        );
+        let (_, es) = reg.parse_output("$eslint-stylish", Some(ws), stylish).unwrap();
+        assert_eq!(
+            es[&rustcode_platform::path_to_file_uri(&ws.join("src/app.ts"))].len(),
+            2
+        );
+        assert_eq!(
+            es[&rustcode_platform::path_to_file_uri(&ws.join("src/util.ts"))].len(),
+            1
+        );
+
+        // $jshint single-line with E/W code severity inference
+        let (_, jh) = reg
+            .parse_output(
+                "$jshint",
+                Some(ws),
+                "src/legacy.js: line 7, col 12, Missing semicolon. (W033)\nsrc/legacy.js: line 9, col 1, Unclosed string. (E015)\n",
+            )
+            .unwrap();
+        let jh_list = &jh[&rustcode_platform::path_to_file_uri(&ws.join("src/legacy.js"))];
+        assert_eq!(jh_list.len(), 2);
+        assert_eq!(jh_list[0].severity, Some(DiagnosticSeverity::Warning));
+        assert_eq!(jh_list[1].severity, Some(DiagnosticSeverity::Error));
+
+        // $jshint-stylish looping matcher
+        let (_, jhs) = reg
+            .parse_output(
+                "$jshint-stylish",
+                Some(ws),
+                "src/old.js\n  line 4  col 8  'x' is not defined.\n  line 9  col 2  Missing semicolon.\n",
+            )
+            .unwrap();
+        assert_eq!(
+            jhs[&rustcode_platform::path_to_file_uri(&ws.join("src/old.js"))].len(),
+            2
+        );
+
+        // $go
+        let (_, go) = reg
+            .parse_output(
+                "$go",
+                Some(ws),
+                "cmd/main.go:22:14: undefined: fmt.Printl\ncmd/main.go:30: syntax error\n",
+            )
+            .unwrap();
+        let go_list = &go[&rustcode_platform::path_to_file_uri(&ws.join("cmd/main.go"))];
+        assert_eq!(go_list.len(), 2);
+        assert_eq!(go_list[0].range.start, LspPosition::new(21, 13));
+        assert_eq!(go_list[1].range.start, LspPosition::new(29, 0));
+
+        // $lessCompile
+        let (_, less) = reg
+            .parse_output(
+                "$lessCompile",
+                Some(ws),
+                "NameError: variable @accent is undefined in styles/site.less on line 18, column 4:\n",
+            )
+            .unwrap();
+        let less_d = &less[&rustcode_platform::path_to_file_uri(&ws.join("styles/site.less"))][0];
+        assert_eq!(less_d.range.start, LspPosition::new(17, 3));
+
+        // $node-sass
+        let (_, sass) = reg
+            .parse_output(
+                "$node-sass",
+                Some(ws),
+                "Error: Undefined variable: \"$primary\".\n        on line 6:12 of styles/theme.scss\n",
+            )
+            .unwrap();
+        let sass_d = &sass[&rustcode_platform::path_to_file_uri(&ws.join("styles/theme.scss"))][0];
+        assert_eq!(sass_d.range.start, LspPosition::new(5, 11));
+
+        // $python traceback (including Python 3.11+ caret lines)
+        let py_tb = concat!(
+            "Traceback (most recent call last):\n",
+            "  File \"src/runner.py\", line 42, in run\n",
+            "    return compute(0)\n",
+            "  File \"src/math_ops.py\", line 12, in compute\n",
+            "    return 1 / x\n",
+            "           ~~^~~\n",
+            "ZeroDivisionError: division by zero\n",
+        );
+        let (_, py) = reg.parse_output("$python", Some(ws), py_tb).unwrap();
+        let py_d = &py[&rustcode_platform::path_to_file_uri(&ws.join("src/math_ops.py"))][0];
+        assert_eq!(py_d.range.start.line, 11);
+        assert_eq!(
+            py_d.code,
+            Some(DiagnosticCode::String("ZeroDivisionError".into()))
+        );
+        assert_eq!(py_d.message, "division by zero");
+
+        // UTF-8 safety: ESC followed by multi-byte UTF-8 characters must never panic
+        assert_eq!(strip_ansi_sequences("\x1béok"), "ok");
+        assert_eq!(strip_ansi_sequences("\x1b(éok"), "ok");
+        assert_eq!(strip_ansi_sequences("\x1b[31mhél\x1b[0mlo\x1b"), "héllo");
     }
 }

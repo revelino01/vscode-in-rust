@@ -87,13 +87,35 @@ fn strip_webview_uri_prefix(raw: &str) -> Option<String> {
             .is_some_and(|scheme| scheme.eq_ignore_ascii_case(prefix))
         {
             let rest = &raw[prefix.len()..];
-            // Expect `<authority>/<path...>`
+            // Expect `<authority>/<path...>[?query][#fragment]`
             let slash = rest.find('/')?;
-            let path_part = &rest[slash..];
+            let path_with_query = &rest[slash..];
+            let path_part = path_with_query
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(path_with_query);
             return Some(format!("file://{}", path_part));
         }
     }
     None
+}
+
+fn contains_encoded_traversal(raw: &str) -> bool {
+    if has_raw_traversal_segment(raw) {
+        return true;
+    }
+    let mut cur = raw.to_string();
+    for _ in 0..4 {
+        let next = percent_decode_utf8(&cur);
+        if next.contains('\0') || has_raw_traversal_segment(&next) {
+            return true;
+        }
+        if next == cur {
+            break;
+        }
+        cur = next;
+    }
+    false
 }
 
 fn canonicalize_existing_ancestor_checked(path: &Path) -> Result<(PathBuf, Vec<std::ffi::OsString>), String> {
@@ -148,7 +170,7 @@ pub fn resolve_webview_local_resource(raw_path_or_uri: &str, roots: &[PathBuf]) 
         return Err("EINVAL: Invalid empty or NUL webview resource path".to_string());
     }
     let decoded_probe = percent_decode_utf8(trimmed);
-    if decoded_probe.contains('\0') || has_raw_traversal_segment(trimmed) || has_raw_traversal_segment(&decoded_probe) {
+    if decoded_probe.contains('\0') || contains_encoded_traversal(trimmed) {
         return Err(format!(
             "EACCES: Webview resource '{}' rejected due to path traversal",
             trimmed
@@ -284,6 +306,97 @@ pub enum WebviewEvent {
 
 pub type WebviewEventListener = Arc<dyn Fn(&WebviewEvent) + Send + Sync>;
 
+/// Registration record for `vscode.window.registerWebviewPanelSerializer`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebviewPanelSerializerInfo {
+    pub view_type: String,
+}
+
+/// Serializable snapshot of a webview panel and its persisted `vscode.setState` value.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct SerializedWebviewPanel {
+    pub id: String,
+    pub view_type: String,
+    pub title: String,
+    #[serde(default)]
+    pub state: Value,
+    #[serde(default)]
+    pub options: WebviewOptions,
+    #[serde(default)]
+    pub retain_context_when_hidden: bool,
+}
+
+/// Supplemental lifecycle events for serializers, persisted state, ready handshakes,
+/// and `retainContextWhenHidden` (kept separate from [`WebviewEvent`] for wire compatibility).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum WebviewLifecycleEvent {
+    SerializerRegistered {
+        view_type: String,
+    },
+    SerializerUnregistered {
+        view_type: String,
+    },
+    StateUpdated {
+        id: String,
+        state: Value,
+    },
+    PanelReady {
+        id: String,
+        flushed_messages: usize,
+    },
+    RetainContextChanged {
+        id: String,
+        retain_context_when_hidden: bool,
+    },
+}
+
+/// Persistent JSON-serializable store for webview panel states across reload.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct WebviewStatePersistenceStore {
+    #[serde(default)]
+    pub panels: Vec<SerializedWebviewPanel>,
+}
+
+impl WebviewStatePersistenceStore {
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize webview persistence store: {e}"))
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self, String> {
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str(raw)
+            .map_err(|e| format!("Failed to deserialize webview persistence store: {e}"))
+    }
+
+    pub fn save_to_file(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create webview state dir '{}': {e}", parent.display()))?;
+        }
+        let json = self.to_json_pretty()?;
+        std::fs::write(path, json)
+            .map_err(|e| format!("Failed to write webview state file '{}': {e}", path.display()))
+    }
+
+    pub fn load_from_file(path: &Path) -> Result<Self, String> {
+        match std::fs::read_to_string(path) {
+            Ok(raw) => Self::from_json(&raw),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(format!(
+                "Failed to read webview state file '{}': {e}",
+                path.display()
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct ExtHostWebviewManager {
     panels: Arc<RwLock<HashMap<String, WebviewPanelState>>>,
@@ -295,7 +408,13 @@ pub struct ExtHostWebviewManager {
     outbound_listeners: Arc<RwLock<HashMap<String, Vec<WebviewMessageListener>>>>,
     event_listeners: Arc<RwLock<Vec<WebviewEventListener>>>,
     pending_events: Arc<RwLock<Vec<WebviewEvent>>>,
+    pending_lifecycle_events: Arc<RwLock<Vec<WebviewLifecycleEvent>>>,
     pending_title_updates: Arc<RwLock<Vec<(String, String)>>>,
+    retain_context: Arc<RwLock<HashMap<String, bool>>>,
+    panel_states: Arc<RwLock<HashMap<String, Value>>>,
+    serializers: Arc<RwLock<HashMap<String, WebviewPanelSerializerInfo>>>,
+    ready_panels: Arc<RwLock<std::collections::HashSet<String>>>,
+    queued_outbound: Arc<RwLock<HashMap<String, Vec<Value>>>>,
     revision: Arc<AtomicU64>,
 }
 
@@ -314,6 +433,228 @@ impl ExtHostWebviewManager {
 
     pub fn take_pending_title_updates(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.pending_title_updates.write())
+    }
+
+    pub fn take_lifecycle_events(&self) -> Vec<WebviewLifecycleEvent> {
+        std::mem::take(&mut *self.pending_lifecycle_events.write())
+    }
+
+    fn emit_lifecycle(&self, event: WebviewLifecycleEvent) {
+        self.revision.fetch_add(1, Ordering::SeqCst);
+        self.pending_lifecycle_events.write().push(event);
+    }
+
+    pub fn set_retain_context_when_hidden(&self, id: &str, retain: bool) {
+        self.retain_context.write().insert(id.to_string(), retain);
+        self.emit_lifecycle(WebviewLifecycleEvent::RetainContextChanged {
+            id: id.to_string(),
+            retain_context_when_hidden: retain,
+        });
+    }
+
+    pub fn retain_context_when_hidden(&self, id: &str) -> bool {
+        self.retain_context.read().get(id).copied().unwrap_or(false)
+    }
+
+    pub fn set_persisted_state(&self, id: &str, state: Value) -> Result<(), String> {
+        let guard = self.panels.read();
+        let panel = guard
+            .get(id)
+            .ok_or_else(|| format!("Webview panel '{}' not found", id))?;
+        if panel.is_disposed {
+            return Err(format!("Webview panel '{}' is disposed", id));
+        }
+        drop(guard);
+        self.panel_states.write().insert(id.to_string(), state.clone());
+        self.emit_lifecycle(WebviewLifecycleEvent::StateUpdated {
+            id: id.to_string(),
+            state,
+        });
+        Ok(())
+    }
+
+    pub fn get_persisted_state(&self, id: &str) -> Option<Value> {
+        self.panel_states.read().get(id).cloned()
+    }
+
+    pub fn clear_persisted_state(&self, id: &str) -> Option<Value> {
+        self.panel_states.write().remove(id)
+    }
+
+    pub fn register_panel_serializer(&self, view_type: &str) -> WebviewPanelSerializerInfo {
+        let info = WebviewPanelSerializerInfo {
+            view_type: view_type.to_string(),
+        };
+        self.serializers
+            .write()
+            .insert(view_type.to_string(), info.clone());
+        self.emit_lifecycle(WebviewLifecycleEvent::SerializerRegistered {
+            view_type: view_type.to_string(),
+        });
+        info
+    }
+
+    pub fn unregister_panel_serializer(&self, view_type: &str) -> bool {
+        let removed = self.serializers.write().remove(view_type).is_some();
+        if removed {
+            self.emit_lifecycle(WebviewLifecycleEvent::SerializerUnregistered {
+                view_type: view_type.to_string(),
+            });
+        }
+        removed
+    }
+
+    pub fn has_panel_serializer(&self, view_type: &str) -> bool {
+        self.serializers.read().contains_key(view_type)
+    }
+
+    pub fn list_panel_serializers(&self) -> Vec<WebviewPanelSerializerInfo> {
+        let mut out: Vec<_> = self.serializers.read().values().cloned().collect();
+        out.sort_by(|a, b| a.view_type.cmp(&b.view_type));
+        out
+    }
+
+    /// Export all active webview panels that have persisted state or a registered serializer.
+    pub fn export_persistence_store(&self) -> WebviewStatePersistenceStore {
+        let panels = self.panels.read();
+        let states = self.panel_states.read();
+        let retain = self.retain_context.read();
+        let serializers = self.serializers.read();
+        let mut out = Vec::new();
+        for panel in panels.values() {
+            if panel.is_disposed {
+                continue;
+            }
+            let has_state = states.contains_key(&panel.id);
+            let has_ser = serializers.contains_key(&panel.view_type);
+            if has_state || has_ser {
+                out.push(SerializedWebviewPanel {
+                    id: panel.id.clone(),
+                    view_type: panel.view_type.clone(),
+                    title: panel.title.clone(),
+                    state: states.get(&panel.id).cloned().unwrap_or(Value::Null),
+                    options: panel.options.clone(),
+                    retain_context_when_hidden: retain.get(&panel.id).copied().unwrap_or(false),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        WebviewStatePersistenceStore { panels: out }
+    }
+
+    /// Recreate panel shells and restore persisted `vscode.getState()` payloads after reload.
+    pub fn restore_from_persistence_store(
+        &self,
+        store: &WebviewStatePersistenceStore,
+    ) -> Vec<SerializedWebviewPanel> {
+        let mut restored = Vec::new();
+        for entry in &store.panels {
+            self.create_panel(
+                &entry.id,
+                &entry.view_type,
+                &entry.title,
+                entry.options.clone(),
+            );
+            if entry.retain_context_when_hidden {
+                self.set_retain_context_when_hidden(&entry.id, true);
+            }
+            if !entry.state.is_null() {
+                let _ = self.set_persisted_state(&entry.id, entry.state.clone());
+            }
+            restored.push(entry.clone());
+        }
+        restored
+    }
+
+    /// Ask a registered JS `WebviewPanelSerializer` to revive a panel with its saved state.
+    pub async fn request_deserialize_webview_panel(
+        &self,
+        rpc_bridge: &RpcBridge,
+        view_type: &str,
+        panel_id: &str,
+        title: &str,
+        state: &Value,
+    ) -> Result<Value, String> {
+        if !self.has_panel_serializer(view_type) {
+            return Err(format!(
+                "No WebviewPanelSerializer registered for viewType '{view_type}'"
+            ));
+        }
+        rpc_bridge
+            .request(
+                "window.deserializeWebviewPanel",
+                json!({
+                    "viewType": view_type,
+                    "id": panel_id,
+                    "title": title,
+                    "state": state,
+                }),
+                std::time::Duration::from_millis(1000),
+            )
+            .await
+    }
+
+    /// Mark a panel's page ready (`__rustcode_ready`) and flush any queued outbound messages FIFO.
+    pub fn mark_panel_ready(&self, id: &str) -> Result<Vec<Value>, String> {
+        {
+            let guard = self.panels.read();
+            let panel = guard
+                .get(id)
+                .ok_or_else(|| format!("Webview panel '{}' not found", id))?;
+            if panel.is_disposed {
+                return Err(format!("Webview panel '{}' is disposed", id));
+            }
+        }
+        self.ready_panels.write().insert(id.to_string());
+        let queued = self.queued_outbound.write().remove(id).unwrap_or_default();
+        for msg in &queued {
+            self.post_message_to_webview(id, msg.clone())?;
+        }
+        self.emit_lifecycle(WebviewLifecycleEvent::PanelReady {
+            id: id.to_string(),
+            flushed_messages: queued.len(),
+        });
+        Ok(queued)
+    }
+
+    /// Clear ready status (e.g. on HTML reload or non-retained hide).
+    pub fn reset_panel_ready(&self, id: &str) {
+        self.ready_panels.write().remove(id);
+    }
+
+    pub fn is_panel_ready(&self, id: &str) -> bool {
+        self.ready_panels.read().contains(id)
+    }
+
+    pub fn queued_message_count(&self, id: &str) -> usize {
+        self.queued_outbound
+            .read()
+            .get(id)
+            .map_or(0, Vec::len)
+    }
+
+    /// Post a message to a panel if ready, or queue it in FIFO order until `mark_panel_ready`.
+    pub fn post_message_when_ready(&self, id: &str, message: Value) -> Result<bool, String> {
+        {
+            let guard = self.panels.read();
+            let panel = guard
+                .get(id)
+                .ok_or_else(|| format!("Webview panel '{}' not found", id))?;
+            if panel.is_disposed {
+                return Err(format!("Webview panel '{}' is disposed", id));
+            }
+        }
+        if self.is_panel_ready(id) {
+            self.post_message_to_webview(id, message)?;
+            Ok(true)
+        } else {
+            self.queued_outbound
+                .write()
+                .entry(id.to_string())
+                .or_default()
+                .push(message);
+            Ok(false)
+        }
     }
 
     pub fn on_webview_event<F>(&self, listener: F)
@@ -364,6 +705,10 @@ impl ExtHostWebviewManager {
             }
             panel.is_disposed = true;
             drop(guard);
+            self.ready_panels.write().remove(id);
+            self.queued_outbound.write().remove(id);
+            self.retain_context.write().remove(id);
+            self.panel_states.write().remove(id);
             self.emit_event(WebviewEvent::PanelDisposed { id: id.to_string() });
             true
         } else {
@@ -534,7 +879,22 @@ impl ExtHostWebviewManager {
                     _ => WebviewOptions::default(),
                 };
 
+                let retain_context = params
+                    .get("options")
+                    .and_then(|o| o.get("retainContextWhenHidden"))
+                    .and_then(|v| v.as_bool())
+                    .or_else(|| {
+                        params
+                            .get("panelOptions")
+                            .and_then(|o| o.get("retainContextWhenHidden"))
+                            .and_then(|v| v.as_bool())
+                    })
+                    .unwrap_or(false);
+
                 let state = self.create_panel(id, view_type, title, options);
+                if retain_context {
+                    self.set_retain_context_when_hidden(id, true);
+                }
                 serde_json::to_value(state).map_err(|e| e.to_string())
             }
             "window.setWebviewHtml" => {
@@ -626,6 +986,10 @@ impl ExtHostWebviewManager {
                     }
                     panel.is_disposed = true;
                 }
+                self.ready_panels.write().remove(id);
+                self.queued_outbound.write().remove(id);
+                self.retain_context.write().remove(id);
+                self.panel_states.write().remove(id);
                 self.emit_event(WebviewEvent::PanelDisposed { id: id.to_string() });
                 Ok(Value::Bool(true))
             }
@@ -677,6 +1041,48 @@ impl ExtHostWebviewManager {
                     .ok_or("Missing uri/path")?;
                 let uri = self.as_webview_uri(id, resource)?;
                 Ok(json!({ "uri": uri }))
+            }
+            "window.registerWebviewPanelSerializer" => {
+                let view_type = params
+                    .get("viewType")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Missing or empty viewType")?;
+                let info = self.register_panel_serializer(view_type);
+                serde_json::to_value(info).map_err(|e| e.to_string())
+            }
+            "window.unregisterWebviewPanelSerializer" => {
+                let view_type = params
+                    .get("viewType")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or("Missing or empty viewType")?;
+                let removed = self.unregister_panel_serializer(view_type);
+                Ok(json!({ "unregistered": removed, "viewType": view_type }))
+            }
+            "window.setWebviewState" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing id")?;
+                let state = params.get("state").cloned().unwrap_or(Value::Null);
+                self.set_persisted_state(id, state)?;
+                Ok(Value::Bool(true))
+            }
+            "window.getWebviewState" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing id")?;
+                Ok(self.get_persisted_state(id).unwrap_or(Value::Null))
+            }
+            "window.markWebviewReady" => {
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or("Missing id")?;
+                let flushed = self.mark_panel_ready(id)?;
+                Ok(json!({ "ready": true, "flushed": flushed.len() }))
             }
             _ => Err(format!("Unknown webview RPC method '{}'", method)),
         }
@@ -1816,5 +2222,88 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_webview_serializer_state_persistence_and_ready_queue() {
+        let mgr = ExtHostWebviewManager::new();
+        mgr.handle_rpc_call(
+            "window.registerWebviewPanelSerializer",
+            json!({ "viewType": "catCoding" }),
+        )
+        .unwrap();
+        assert!(mgr.has_panel_serializer("catCoding"));
+
+        mgr.handle_rpc_call(
+            "window.createWebviewPanel",
+            json!({
+                "id": "p_persist",
+                "viewType": "catCoding",
+                "title": "Cat Coding",
+                "options": { "enableScripts": true, "retainContextWhenHidden": true }
+            }),
+        )
+        .unwrap();
+        assert!(mgr.retain_context_when_hidden("p_persist"));
+
+        // Queue messages before ready handshake
+        let delivered = Arc::new(RwLock::new(Vec::<Value>::new()));
+        let delivered_clone = Arc::clone(&delivered);
+        mgr.on_post_message("p_persist", move |m| delivered_clone.write().push(m));
+        assert!(!mgr.post_message_when_ready("p_persist", json!({ "seq": 1 })).unwrap());
+        assert!(!mgr.post_message_when_ready("p_persist", json!({ "seq": 2 })).unwrap());
+        assert_eq!(mgr.queued_message_count("p_persist"), 2);
+        assert!(delivered.read().is_empty());
+
+        // Ready flushes FIFO
+        let res = mgr
+            .handle_rpc_call("window.markWebviewReady", json!({ "id": "p_persist" }))
+            .unwrap();
+        assert_eq!(res["flushed"], 2);
+        assert_eq!(delivered.read().len(), 2);
+        assert_eq!(delivered.read()[0]["seq"], 1);
+        assert_eq!(delivered.read()[1]["seq"], 2);
+        assert!(mgr.post_message_when_ready("p_persist", json!({ "seq": 3 })).unwrap());
+        assert_eq!(delivered.read()[2]["seq"], 3);
+
+        // Save/restore state round-trip
+        mgr.handle_rpc_call(
+            "window.setWebviewState",
+            json!({ "id": "p_persist", "state": { "tab": "preview", "zoom": 1.25 } }),
+        )
+        .unwrap();
+        let store = mgr.export_persistence_store();
+        let raw_json = store.to_json_pretty().unwrap();
+        let reloaded_store = WebviewStatePersistenceStore::from_json(&raw_json).unwrap();
+
+        let mgr2 = ExtHostWebviewManager::new();
+        let restored = mgr2.restore_from_persistence_store(&reloaded_store);
+        assert_eq!(restored.len(), 1);
+        assert!(mgr2.retain_context_when_hidden("p_persist"));
+        assert_eq!(
+            mgr2.get_persisted_state("p_persist").unwrap(),
+            json!({ "tab": "preview", "zoom": 1.25 })
+        );
+    }
+
+    #[test]
+    fn test_webview_resource_query_fragment_and_double_encoded_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_wv_qfrag_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("doc.pdf");
+        std::fs::write(&file, b"%PDF-1.4").unwrap();
+
+        let uri = path_to_webview_uri(&file.to_string_lossy(), std::slice::from_ref(&dir)).unwrap();
+        let with_query = format!("{uri}?page=2#zoom=100");
+        let resolved = resolve_webview_local_resource(&with_query, std::slice::from_ref(&dir)).unwrap();
+        assert!(resolved.ends_with("doc.pdf"));
+
+        let double_enc = format!("rustcode-webview://local/{}/%252e%252e/secret.txt", dir.display());
+        assert!(resolve_webview_local_resource(&double_enc, std::slice::from_ref(&dir)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

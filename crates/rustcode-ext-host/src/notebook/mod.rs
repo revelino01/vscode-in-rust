@@ -31,7 +31,59 @@ impl ExtNotebookCellOutputItem {
     pub fn stdout(value: impl Into<String>) -> Self {
         Self::text(value, "application/vnd.code.notebook.stdout")
     }
+
+    pub fn stderr(value: impl Into<String>) -> Self {
+        Self::text(value, "application/vnd.code.notebook.stderr")
+    }
+
+    pub fn binary(data: Vec<u8>, mime: impl Into<String>) -> Self {
+        Self {
+            mime: mime.into(),
+            data,
+        }
+    }
 }
+
+/// Canonical VS Code notebook cell URI (`vscode-notebook-cell:<notebook-path>#<cell-id>`).
+pub fn notebook_cell_uri(notebook_uri: &str, cell_id: &str) -> String {
+    let trimmed = notebook_uri.trim();
+    let without_scheme = trimmed
+        .strip_prefix("file://")
+        .or_else(|| trimmed.strip_prefix("untitled:"))
+        .or_else(|| trimmed.strip_prefix("vscode-notebook-cell:"))
+        .unwrap_or(trimmed);
+    let base = without_scheme.split('#').next().unwrap_or(without_scheme);
+    format!("vscode-notebook-cell:{base}#{cell_id}")
+}
+
+/// Parse a `vscode-notebook-cell:<path>#<cell-id>` URI back into `(path, cell_id)`.
+pub fn parse_notebook_cell_uri(uri: &str) -> Option<(String, String)> {
+    let rest = uri.strip_prefix("vscode-notebook-cell:")?;
+    let (path, fragment) = rest.split_once('#')?;
+    if fragment.is_empty() {
+        return None;
+    }
+    Some((path.to_string(), fragment.to_string()))
+}
+
+/// Extension-contributed or built-in notebook output renderer descriptor.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtNotebookRendererInfo {
+    pub id: String,
+    pub display_name: String,
+    #[serde(default)]
+    pub mime_types: Vec<String>,
+    #[serde(default)]
+    pub entrypoint: Option<String>,
+    #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
+    pub is_builtin: bool,
+}
+
+/// nbformat v4 cell `attachments` map: `attachment_name -> { mime_type -> base64_or_lines }`.
+pub type ExtNotebookCellAttachments = HashMap<String, HashMap<String, Value>>;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ExtNotebookCellOutput {
@@ -107,8 +159,12 @@ type RendererMessageRecord = (String, Option<String>, Value);
 pub struct ExtHostNotebookManager {
     serializers: Arc<RwLock<HashMap<String, NotebookSerializerInfo>>>,
     controllers: Arc<RwLock<HashMap<String, NotebookControllerInfo>>>,
+    selected_controllers: Arc<RwLock<HashMap<String, String>>>,
+    renderers: Arc<RwLock<HashMap<String, ExtNotebookRendererInfo>>>,
+    preferred_renderers: Arc<RwLock<HashMap<String, String>>>,
     executions: Arc<RwLock<HashMap<(String, usize), NotebookCellExecutionState>>>,
     cell_outputs: Arc<RwLock<CellOutputMap>>,
+    cell_attachments: Arc<RwLock<HashMap<(String, String), ExtNotebookCellAttachments>>>,
     cell_status_bar_providers: Arc<RwLock<HashMap<String, String>>>,
     renderer_messages: Arc<RwLock<Vec<RendererMessageRecord>>>,
     listeners: Arc<RwLock<Vec<NotebookEventListener>>>,
@@ -218,6 +274,134 @@ impl ExtHostNotebookManager {
             .filter(|c| !c.is_disposed)
             .cloned()
             .collect()
+    }
+
+    pub fn select_controller(&self, notebook_uri: &str, controller_id: &str) -> Result<(), String> {
+        {
+            let guard = self.controllers.read();
+            let ctrl = guard
+                .get(controller_id)
+                .ok_or_else(|| format!("Notebook controller '{}' not found", controller_id))?;
+            if ctrl.is_disposed {
+                return Err(format!("Notebook controller '{}' is disposed", controller_id));
+            }
+        }
+        self.selected_controllers
+            .write()
+            .insert(notebook_uri.to_string(), controller_id.to_string());
+        self.emit_event(
+            "notebooks.selectKernel",
+            json!({ "notebookUri": notebook_uri, "controllerId": controller_id }),
+        );
+        Ok(())
+    }
+
+    pub fn selected_controller(&self, notebook_uri: &str) -> Option<String> {
+        self.selected_controllers.read().get(notebook_uri).cloned()
+    }
+
+    pub fn register_renderer(&self, info: ExtNotebookRendererInfo) {
+        self.renderers.write().insert(info.id.clone(), info.clone());
+        self.emit_event(
+            "notebooks.registerRenderer",
+            serde_json::to_value(info).unwrap_or(Value::Null),
+        );
+    }
+
+    pub fn unregister_renderer(&self, id: &str) -> Option<ExtNotebookRendererInfo> {
+        let removed = self.renderers.write().remove(id);
+        if removed.is_some() {
+            self.emit_event("notebooks.unregisterRenderer", json!({ "id": id }));
+        }
+        removed
+    }
+
+    pub fn list_renderers(&self) -> Vec<ExtNotebookRendererInfo> {
+        let mut out: Vec<_> = self.renderers.read().values().cloned().collect();
+        out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+
+    pub fn renderers_for_mime(&self, mime: &str) -> Vec<ExtNotebookRendererInfo> {
+        let preferred = self.preferred_renderers.read().get(mime).cloned();
+        let mut matching: Vec<_> = self
+            .renderers
+            .read()
+            .values()
+            .filter(|r| {
+                r.mime_types
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(mime) || m == "*/*")
+            })
+            .cloned()
+            .collect();
+        matching.sort_by(|a, b| {
+            let a_pref = preferred.as_deref() == Some(a.id.as_str());
+            let b_pref = preferred.as_deref() == Some(b.id.as_str());
+            b_pref
+                .cmp(&a_pref)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        matching
+    }
+
+    pub fn set_preferred_renderer(&self, mime: &str, renderer_id: &str) {
+        self.preferred_renderers
+            .write()
+            .insert(mime.to_string(), renderer_id.to_string());
+        self.emit_event(
+            "notebooks.setPreferredRenderer",
+            json!({ "mime": mime, "rendererId": renderer_id }),
+        );
+    }
+
+    pub fn preferred_renderer(&self, mime: &str) -> Option<String> {
+        self.preferred_renderers.read().get(mime).cloned()
+    }
+
+    pub fn set_cell_attachments(
+        &self,
+        notebook_uri: &str,
+        cell_id: &str,
+        attachments: ExtNotebookCellAttachments,
+    ) {
+        let key = (notebook_uri.to_string(), cell_id.to_string());
+        if attachments.is_empty() {
+            self.cell_attachments.write().remove(&key);
+        } else {
+            self.cell_attachments.write().insert(key, attachments);
+        }
+    }
+
+    pub fn get_cell_attachments(
+        &self,
+        notebook_uri: &str,
+        cell_id: &str,
+    ) -> ExtNotebookCellAttachments {
+        self.cell_attachments
+            .read()
+            .get(&(notebook_uri.to_string(), cell_id.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub fn notify_cell_breakpoints_changed(
+        &self,
+        rpc_bridge: &RpcBridge,
+        notebook_uri: &str,
+        cell_id: &str,
+        lines: &[usize],
+    ) {
+        rpc_bridge.notify(
+            "notebooks.onDidChangeCellBreakpoints",
+            json!({
+                "notebookUri": notebook_uri,
+                "cellUri": notebook_cell_uri(notebook_uri, cell_id),
+                "cellId": cell_id,
+                "lines": lines,
+            }),
+        );
     }
 
     pub fn list_cell_status_bar_providers(&self) -> Vec<(String, String)> {
@@ -652,6 +836,79 @@ impl ExtHostNotebookManager {
                 );
                 Ok(json!({ "unregistered": removed, "id": id }))
             }
+            "notebooks.registerRenderer" => {
+                let info: ExtNotebookRendererInfo = serde_json::from_value(params.clone())
+                    .map_err(|e| format!("Invalid renderer info: {e}"))?;
+                if info.id.trim().is_empty() {
+                    return Err("Missing renderer id".to_string());
+                }
+                let id = info.id.clone();
+                self.register_renderer(info);
+                Ok(json!({ "registered": true, "id": id }))
+            }
+            "notebooks.unregisterRenderer" => {
+                let id = params
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing renderer id".to_string())?;
+                let removed = self.unregister_renderer(id).is_some();
+                Ok(json!({ "unregistered": removed, "id": id }))
+            }
+            "notebooks.setPreferredRenderer" => {
+                let mime = params
+                    .get("mime")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "Missing mime".to_string())?;
+                let renderer_id = params
+                    .get("rendererId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| "Missing rendererId".to_string())?;
+                self.set_preferred_renderer(mime, renderer_id);
+                Ok(json!({ "updated": true, "mime": mime, "rendererId": renderer_id }))
+            }
+            "notebooks.selectKernel" => {
+                let notebook_uri = params
+                    .get("notebookUri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing notebookUri".to_string())?;
+                let controller_id = params
+                    .get("controllerId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing controllerId".to_string())?;
+                self.select_controller(notebook_uri, controller_id)?;
+                Ok(json!({ "selected": true, "controllerId": controller_id }))
+            }
+            "notebooks.setCellAttachments" => {
+                let notebook_uri = params
+                    .get("notebookUri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing notebookUri".to_string())?;
+                let cell_id = params
+                    .get("cellId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing cellId".to_string())?;
+                let attachments: ExtNotebookCellAttachments = match params.get("attachments") {
+                    Some(v) if !v.is_null() => serde_json::from_value(v.clone())
+                        .map_err(|e| format!("Invalid attachments: {e}"))?,
+                    _ => HashMap::new(),
+                };
+                self.set_cell_attachments(notebook_uri, cell_id, attachments);
+                Ok(json!({ "updated": true }))
+            }
+            "notebooks.getCellAttachments" => {
+                let notebook_uri = params
+                    .get("notebookUri")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing notebookUri".to_string())?;
+                let cell_id = params
+                    .get("cellId")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "Missing cellId".to_string())?;
+                let attachments = self.get_cell_attachments(notebook_uri, cell_id);
+                serde_json::to_value(attachments).map_err(|e| e.to_string())
+            }
             _ => Err(format!("Unknown notebook RPC method: {}", method)),
         }
     }
@@ -923,5 +1180,65 @@ mod tests {
         assert_eq!(restarted.state, "running");
         assert_eq!(restarted.start_time, Some(300));
         assert_eq!(restarted.end_time, None);
+    }
+
+    #[test]
+    fn test_ext_host_notebook_renderers_attachments_and_cell_uri() {
+        let mgr = ExtHostNotebookManager::new();
+        mgr.handle_rpc_call(
+            "notebooks.registerRenderer",
+            &json!({
+                "id": "builtin.json",
+                "displayName": "JSON Tree",
+                "mimeTypes": ["application/json"],
+                "priority": 10,
+                "isBuiltin": true
+            }),
+        )
+        .unwrap();
+        mgr.handle_rpc_call(
+            "notebooks.registerRenderer",
+            &json!({
+                "id": "ext.vega",
+                "displayName": "Vega Viewer",
+                "mimeTypes": ["application/json", "application/vnd.vega.v5+json"],
+                "priority": 50,
+                "isBuiltin": false
+            }),
+        )
+        .unwrap();
+
+        let ranked = mgr.renderers_for_mime("application/json");
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].id, "ext.vega");
+
+        mgr.handle_rpc_call(
+            "notebooks.setPreferredRenderer",
+            &json!({ "mime": "application/json", "rendererId": "builtin.json" }),
+        )
+        .unwrap();
+        let reranked = mgr.renderers_for_mime("application/json");
+        assert_eq!(reranked[0].id, "builtin.json");
+
+        mgr.handle_rpc_call(
+            "notebooks.setCellAttachments",
+            &json!({
+                "notebookUri": "file:///ws/demo.ipynb",
+                "cellId": "c1",
+                "attachments": {
+                    "plot.png": { "image/png": "iVBORw0KGgo=" }
+                }
+            }),
+        )
+        .unwrap();
+        let got = mgr.get_cell_attachments("file:///ws/demo.ipynb", "c1");
+        assert_eq!(got["plot.png"]["image/png"], "iVBORw0KGgo=");
+
+        let cell_uri = notebook_cell_uri("file:///ws/demo.ipynb", "c1");
+        assert_eq!(cell_uri, "vscode-notebook-cell:/ws/demo.ipynb#c1");
+        assert_eq!(
+            parse_notebook_cell_uri(&cell_uri),
+            Some(("/ws/demo.ipynb".to_string(), "c1".to_string()))
+        );
     }
 }

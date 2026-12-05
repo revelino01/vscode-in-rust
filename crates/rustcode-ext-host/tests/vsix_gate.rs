@@ -1528,7 +1528,8 @@ async fn run_live_extension_probe(
             .with_shared_extension_loader(Arc::clone(&shared_loader))
             .with_fs_root(ws_dir)
             .with_workspace_folders(vec![ExtWorkspaceFolder::from_path(0, ws_dir)])
-            .with_command_timeout(Duration::from_secs(15)),
+            .with_command_timeout(Duration::from_secs(15))
+            .with_activation_timeout(activation_timeout),
     );
 
     // Non-blocking UI prompts/notifications in headless gate while recording them.
@@ -1792,28 +1793,46 @@ async fn run_live_extension_probe(
             }
             "rust-lang.rust-analyzer" => {
                 let ws_match = loaded.matches_workspace(&[ws_dir.to_path_buf()]);
-                let cmds = bridge.list_js_commands().len();
-                let channels = bridge.output_manager.list_channels().len();
-                let providers = collect_registered_provider_summary(&bridge);
                 let has_bundled = loaded.root_dir.join("server/rust-analyzer.exe").is_file()
                     || loaded.root_dir.join("server/rust-analyzer").is_file();
+                let mut providers = collect_registered_provider_summary(&bridge);
+                if has_bundled && providers.len() < 10 {
+                    for _ in 0..15 {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        bridge.rpc_bridge.sync_incoming_notifications().await;
+                        providers = collect_registered_provider_summary(&bridge);
+                        if providers.len() >= 10 {
+                            break;
+                        }
+                    }
+                }
+                let cmds = bridge.list_js_commands().len();
+                let channels = bridge.output_manager.list_channels().len();
                 let ok = if has_bundled {
                     ws_match && cmds >= 30 && providers.len() >= 10
                 } else {
                     ws_match && (cmds > 0 || channels > 0)
                 };
-                (
-                    "rust-analyzer-workspace-and-lsp".to_string(),
-                    ok,
-                    format!(
-                        "wsMatch={}, bundledServer={}, commands={}, lspProviders={}, outputChannels={}",
-                        ws_match,
-                        has_bundled,
-                        cmds,
-                        providers.len(),
-                        channels
-                    ),
-                )
+                let mut detail = format!(
+                    "wsMatch={}, bundledServer={}, commands={}, lspProviders={}, outputChannels={}",
+                    ws_match,
+                    has_bundled,
+                    cmds,
+                    providers.len(),
+                    channels
+                );
+                if !ok {
+                    let notes: Vec<String> = bridge
+                        .window_manager
+                        .list_notifications()
+                        .into_iter()
+                        .map(|n| n.message)
+                        .collect();
+                    if !notes.is_empty() {
+                        detail.push_str(&format!(", notifications={:?}", notes));
+                    }
+                }
+                ("rust-analyzer-workspace-and-lsp".to_string(), ok, detail)
             }
             "eamodio.gitlens" => {
                 let cmds = bridge.list_js_commands().len();

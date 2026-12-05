@@ -1988,8 +1988,8 @@ mod linux_keyring {
             return Err(format!("{NO_KEYRING_MSG} (DBUS_SESSION_BUS_ADDRESS unset)"));
         }
         match secret_tool_get(service, account) {
-            ProbeOutcome::Ok(v) => return Ok(v),
-            ProbeOutcome::Failed(e) => return Err(e),
+            ProbeOutcome::Ok(v) => Ok(v),
+            ProbeOutcome::Failed(e) => Err(e),
             ProbeOutcome::Unavailable(r1) => match kwallet_get(service, account) {
                 ProbeOutcome::Ok(v) => Ok(v),
                 ProbeOutcome::Failed(e) => Err(e),
@@ -2003,8 +2003,8 @@ mod linux_keyring {
             return Err(format!("{NO_KEYRING_MSG} (DBUS_SESSION_BUS_ADDRESS unset)"));
         }
         match secret_tool_set(service, account, value) {
-            ProbeOutcome::Ok(()) => return Ok(()),
-            ProbeOutcome::Failed(e) => return Err(e),
+            ProbeOutcome::Ok(()) => Ok(()),
+            ProbeOutcome::Failed(e) => Err(e),
             ProbeOutcome::Unavailable(r1) => match kwallet_set(service, account, value) {
                 ProbeOutcome::Ok(()) => Ok(()),
                 ProbeOutcome::Failed(e) => Err(e),
@@ -2018,8 +2018,8 @@ mod linux_keyring {
             return Err(format!("{NO_KEYRING_MSG} (DBUS_SESSION_BUS_ADDRESS unset)"));
         }
         match secret_tool_delete(service, account) {
-            ProbeOutcome::Ok(()) => return Ok(()),
-            ProbeOutcome::Failed(e) => return Err(e),
+            ProbeOutcome::Ok(()) => Ok(()),
+            ProbeOutcome::Failed(e) => Err(e),
             ProbeOutcome::Unavailable(r1) => match kwallet_delete_dbus(service, account) {
                 ProbeOutcome::Ok(()) => Ok(()),
                 ProbeOutcome::Failed(e) => Err(e),

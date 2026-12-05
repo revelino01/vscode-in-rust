@@ -194,7 +194,7 @@ jobs:
           node-version: '22'
 
       - name: Cache downloaded Top-50 .vsix packages
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ${{ runner.temp }}/vsix-cache
           key: vsix-50-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/vsix-gate/catalog.json') }}

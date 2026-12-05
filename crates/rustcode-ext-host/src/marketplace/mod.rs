@@ -908,6 +908,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&temp_root);
     }
 
+    #[test]
+    fn test_vsix_unix_mode_sanitization_and_executable_preservation() {
+        use super::downloader::sanitize_vsix_unix_mode;
+
+        assert_eq!(sanitize_vsix_unix_mode(0), None);
+        assert_eq!(sanitize_vsix_unix_mode(0o100_000), None);
+        assert_eq!(sanitize_vsix_unix_mode(0o100_755), Some(0o755));
+        assert_eq!(sanitize_vsix_unix_mode(0o755), Some(0o755));
+        assert_eq!(sanitize_vsix_unix_mode(0o100_700), Some(0o700));
+        assert_eq!(sanitize_vsix_unix_mode(0o100_644), Some(0o644));
+        assert_eq!(sanitize_vsix_unix_mode(0o100_600), Some(0o600));
+        // Strip SUID/SGID/sticky and group/world write bits; guarantee owner rw.
+        assert_eq!(sanitize_vsix_unix_mode(0o104_755), Some(0o755));
+        assert_eq!(sanitize_vsix_unix_mode(0o102_755), Some(0o755));
+        assert_eq!(sanitize_vsix_unix_mode(0o101_777), Some(0o755));
+        assert_eq!(sanitize_vsix_unix_mode(0o100_555), Some(0o755));
+        assert_eq!(sanitize_vsix_unix_mode(0o100_444), Some(0o644));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let mut buffer = std::io::Cursor::new(Vec::new());
+            {
+                let mut zip = zip::ZipWriter::new(&mut buffer);
+                let data_opts = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored)
+                    .unix_permissions(0o644);
+                let exec_opts = SimpleFileOptions::default()
+                    .compression_method(zip::CompressionMethod::Stored)
+                    .unix_permissions(0o4777);
+                zip.start_file("extension/package.json", data_opts).unwrap();
+                zip.write_all(br#"{"name":"native","publisher":"pub","version":"1.0.0"}"#)
+                    .unwrap();
+                zip.start_file("extension/server/helper", exec_opts)
+                    .unwrap();
+                zip.write_all(b"#!/bin/sh\nexit 0\n").unwrap();
+                zip.finish().unwrap();
+            }
+
+            let tmp = tempfile::tempdir().unwrap();
+            let out_dir = tmp.path().join("pub.native-1.0.0");
+            ExtensionDownloader::unpack_vsix(&buffer.into_inner(), &out_dir).unwrap();
+
+            let helper_mode = std::fs::metadata(out_dir.join("server/helper"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(helper_mode, 0o755);
+
+            let pkg_mode = std::fs::metadata(out_dir.join("package.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(pkg_mode, 0o644);
+        }
+    }
+
     #[tokio::test]
     async fn test_marketplace_sha256_verification_and_identifier_sanitisation() {
         use super::downloader::sha256_hex;

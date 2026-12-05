@@ -127,6 +127,22 @@ fn is_zip_entry_symlink<R: Read>(file: &zip::read::ZipFile<'_, R>) -> bool {
         .is_some_and(|mode| (mode & 0o170_000) == 0o120_000)
 }
 
+/// Sanitize POSIX permission bits recorded in a `.vsix` ZIP entry before applying them on Unix.
+///
+/// Strips file-type and special bits (SUID/SGID/sticky), strips group/world write bits (`0o022`),
+/// and guarantees owner read/write (`0o600`) so unpacked extensions remain readable, updatable,
+/// and removable while preserving executable bits (`0o755` / `0o700`) on bundled native binaries
+/// such as `server/rust-analyzer`. Returns `None` when the entry records zero permission bits.
+#[cfg(any(unix, test))]
+pub(crate) fn sanitize_vsix_unix_mode(raw_mode: u32) -> Option<u32> {
+    let perm_bits = raw_mode & 0o777;
+    if perm_bits == 0 {
+        None
+    } else {
+        Some((perm_bits & !0o022) | 0o600)
+    }
+}
+
 fn check_compression_ratio(
     entry_name: &str,
     uncompressed: u64,
@@ -394,6 +410,8 @@ impl ExtensionDownloader {
                 if let Some(parent) = dest.parent() {
                     std::fs::create_dir_all(parent)?;
                 }
+                #[cfg(unix)]
+                let entry_unix_mode = file.unix_mode();
                 let mut outfile = std::fs::File::create(&dest)?;
                 let mut limited = (&mut file).take(remaining.saturating_add(1));
                 let written = std::io::copy(&mut limited, &mut outfile)?;
@@ -404,6 +422,11 @@ impl ExtensionDownloader {
                     )));
                 }
                 check_compression_ratio(&raw_name, written, compressed_size, &limits)?;
+                #[cfg(unix)]
+                if let Some(mode) = entry_unix_mode.and_then(sanitize_vsix_unix_mode) {
+                    use std::os::unix::fs::PermissionsExt;
+                    outfile.set_permissions(std::fs::Permissions::from_mode(mode))?;
+                }
                 total_uncompressed = total_uncompressed.saturating_add(written);
             }
         }

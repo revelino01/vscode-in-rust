@@ -751,6 +751,7 @@ pub struct LanguageFeatureBridge {
     command_mutation_lock: Arc<Mutex<()>>,
     active_js_commands: Arc<Mutex<HashMap<String, usize>>>,
     command_timeout: Duration,
+    activation_timeout: Duration,
     config_subscription: Arc<Mutex<Option<Box<dyn Disposable>>>>,
     next_untitled_id: AtomicU64,
     next_editor_id: AtomicU64,
@@ -822,6 +823,7 @@ impl LanguageFeatureBridge {
             command_mutation_lock: Arc::new(Mutex::new(())),
             active_js_commands: Arc::new(Mutex::new(HashMap::new())),
             command_timeout: Duration::from_millis(500),
+            activation_timeout: Duration::from_secs(10),
             config_subscription: Arc::new(Mutex::new(None)),
             next_untitled_id: AtomicU64::new(1),
             next_editor_id: AtomicU64::new(1),
@@ -1398,6 +1400,11 @@ impl LanguageFeatureBridge {
         self
     }
 
+    pub fn with_activation_timeout(mut self, timeout: Duration) -> Self {
+        self.activation_timeout = timeout;
+        self
+    }
+
     pub fn with_configuration_service(mut self, cs: ConfigurationService) -> Self {
         self.configuration_service = cs;
         self.attach_configuration_listener();
@@ -1895,7 +1902,7 @@ impl LanguageFeatureBridge {
                     .request(
                         "extensions.activate",
                         Value::Object(payload),
-                        Duration::from_secs(10),
+                        self.activation_timeout,
                     )
                     .await
                     .map_err(|e| RpcError::new("EXTENSION_ACTIVATION_FAILED", e))?;

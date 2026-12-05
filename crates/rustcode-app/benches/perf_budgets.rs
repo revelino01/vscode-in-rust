@@ -217,25 +217,19 @@ fn generate_source_payload(ext: &str, target_bytes: usize, seed: usize) -> Strin
     out
 }
 
-fn find_release_rustcode_binary() -> Option<PathBuf> {
+fn release_rustcode_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
     if let Some(explicit) = std::env::var_os("RUSTCODE_BIN").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(explicit);
-        if p.is_file() {
-            return Some(p);
-        }
+        candidates.push(PathBuf::from(explicit));
     }
     let exe_name = format!("rustcode{}", std::env::consts::EXE_SUFFIX);
-    let mut candidates = Vec::new();
     if let Ok(curr) = std::env::current_exe() {
-        if let Some(deps_dir) = curr.parent() {
-            if deps_dir.file_name() == Some(OsStr::new("deps")) {
-                if let Some(profile_dir) = deps_dir.parent() {
-                    if profile_dir.file_name() == Some(OsStr::new("release")) {
-                        candidates.push(profile_dir.join(&exe_name));
-                    }
-                }
-            } else if deps_dir.file_name() == Some(OsStr::new("release")) {
-                candidates.push(deps_dir.join(&exe_name));
+        // Supports `<target>/release/<bin>`, `<target>/release/deps/<bin>`,
+        // Cargo 1.100+ `<target>/release/build/<pkg>/<hash>/out/<bin>`, and
+        // `<target>/<triple>/release/...`.
+        for ancestor in curr.ancestors() {
+            if ancestor.file_name() == Some(OsStr::new("release")) {
+                candidates.push(ancestor.join(&exe_name));
             }
         }
     }
@@ -243,7 +237,34 @@ fn find_release_rustcode_binary() -> Option<PathBuf> {
         candidates.push(PathBuf::from(target_dir).join("release").join(&exe_name));
     }
     candidates.push(PathBuf::from("target").join("release").join(&exe_name));
-    candidates.into_iter().find(|p| p.is_file())
+    // `cargo bench` sets CWD to `CARGO_MANIFEST_DIR` (`crates/rustcode-app`),
+    // so also probe the workspace root's `target/release/<exe>`.
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("release")
+            .join(&exe_name),
+    );
+    candidates
+}
+
+fn find_release_rustcode_binary() -> Option<PathBuf> {
+    release_rustcode_candidates()
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+fn format_missing_release_bin_error(context: &str) -> String {
+    let searched: Vec<String> = release_rustcode_candidates()
+        .into_iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    format!(
+        "RUSTCODE_REQUIRE_RELEASE_BIN=1 but release `rustcode` binary was not found {context} (set RUSTCODE_BIN or build --release; searched: [{}]).",
+        searched.join(", ")
+    )
 }
 
 fn bench_release_binary_size(
@@ -253,10 +274,7 @@ fn bench_release_binary_size(
     let budget_mb = parse_binary_budget_mb()?;
     let Some(bin_path) = find_release_rustcode_binary() else {
         if require_release_bin {
-            return Err(
-                "RUSTCODE_REQUIRE_RELEASE_BIN=1 but release `rustcode` binary was not found (set RUSTCODE_BIN or build --release)."
-                    .to_string(),
-            );
+            return Err(format_missing_release_bin_error("for size check"));
         }
         println!("Release binary size: release `rustcode` binary not found; skipping.");
         report.skip(
@@ -327,10 +345,7 @@ fn bench_cold_start_real_binary(
 ) -> Result<(), String> {
     let Some(bin_path) = find_release_rustcode_binary() else {
         if require_release_bin {
-            return Err(
-                "RUSTCODE_REQUIRE_RELEASE_BIN=1 but release `rustcode` binary was not found for cold-start timing."
-                    .to_string(),
-            );
+            return Err(format_missing_release_bin_error("for cold-start timing"));
         }
         println!("Real-binary cold start: release `rustcode` binary not found; skipping.");
         report.skip(
@@ -754,13 +769,20 @@ fn run_all(opts: &CliOptions) -> Result<(), String> {
     let mut report = BudgetReport::new("perf_budgets");
 
     bench_cold_start_headless_and_idle_rss(&mut report);
-    bench_cold_start_real_binary(tmp_dir.path(), &mut report, opts.require_release_bin)?;
-    bench_rss_20_open_files(tmp_dir.path(), &mut report);
-    bench_memory_footprint_stress(&mut report);
-    bench_keystroke_and_frame_pacing(tmp_dir.path(), &mut report);
-    bench_open_1mb_file(tmp_dir.path(), &mut report);
-    bench_workspace_search_100k(tmp_dir.path(), &mut report);
-    bench_release_binary_size(&mut report, opts.require_release_bin)?;
+    let mut fatal_err: Option<String> = None;
+    if let Err(err) = bench_cold_start_real_binary(tmp_dir.path(), &mut report, opts.require_release_bin) {
+        fatal_err = Some(err);
+    }
+    if fatal_err.is_none() {
+        bench_rss_20_open_files(tmp_dir.path(), &mut report);
+        bench_memory_footprint_stress(&mut report);
+        bench_keystroke_and_frame_pacing(tmp_dir.path(), &mut report);
+        bench_open_1mb_file(tmp_dir.path(), &mut report);
+        bench_workspace_search_100k(tmp_dir.path(), &mut report);
+        if let Err(err) = bench_release_binary_size(&mut report, opts.require_release_bin) {
+            fatal_err = Some(err);
+        }
+    }
 
     if let Some(extra_json) = &opts.json_out {
         report
@@ -769,7 +791,11 @@ fn run_all(opts: &CliOptions) -> Result<(), String> {
         println!("Wrote extra performance budget JSON: {}", extra_json.display());
     }
 
-    match report.emit_and_check() {
+    let emit_res = report.emit_and_check();
+    if let Some(err) = fatal_err {
+        return Err(err);
+    }
+    match emit_res {
         Ok(()) => Ok(()),
         Err(err) if opts.enforce_budgets => Err(err),
         Err(err) => {

@@ -219,7 +219,28 @@ pub fn normalize_uri_key(uri_or_path: &str) -> String {
     }
     let path = rustcode_platform::file_uri_to_path(trimmed);
     let mut norm = path.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) || (norm.len() >= 2 && norm.as_bytes()[1] == b':') {
+    // On non-Windows hosts, `file_uri_to_path("file:///C:/repo/file.rs")` retains the
+    // leading slash (`/C:/repo/file.rs`). Strip it when it denotes a Windows drive root
+    // so drive-letter URIs normalize identically across Windows, macOS, and Linux.
+    let has_leading_slash_drive = {
+        let b = norm.as_bytes();
+        b.len() >= 3
+            && b[0] == b'/'
+            && b[1].is_ascii_alphabetic()
+            && b[2] == b':'
+            && (b.len() == 3 || b[3] == b'/')
+    };
+    if has_leading_slash_drive {
+        norm.remove(0);
+    }
+    let is_windows_drive = {
+        let b = norm.as_bytes();
+        b.len() >= 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b.len() == 2 || b[2] == b'/')
+    };
+    if cfg!(windows) || is_windows_drive {
         norm.make_ascii_lowercase();
     }
     norm
@@ -282,6 +303,19 @@ mod tests {
             &item,
             None,
             Some("file:///c:/repo/tests/auth.rs")
+        ));
+        assert!(uris_refer_to_same_file(
+            "file:///C:/repo/tests/auth.rs",
+            r"c:\repo\tests\auth.rs"
+        ));
+        assert!(uris_refer_to_same_file(
+            "file:///repo/tests/auth.rs",
+            "/repo/tests/auth.rs"
+        ));
+        #[cfg(not(windows))]
+        assert!(!uris_refer_to_same_file(
+            "file:///repo/tests/Auth.rs",
+            "file:///repo/tests/auth.rs"
         ));
         assert!(!ParsedTestFilter::parse("@executed").matches_item(&item, None, None));
         assert!(ParsedTestFilter::parse("@unexecuted").matches_item(&item, None, None));

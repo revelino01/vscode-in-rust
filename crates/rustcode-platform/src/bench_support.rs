@@ -306,10 +306,18 @@ pub fn resolve_perf_budgets_dir_from(
                 return ancestor.join("perf-budgets");
             }
         }
-        // Fallback when Cargo target-dir was renamed outside `target/`: `<target>/<profile>/deps/<bin>`
-        if let Some(deps_dir) = exe.ancestors().find(|p| p.file_name() == Some(OsStr::new("deps")))
-        {
-            if let Some(target_root) = deps_dir.parent().and_then(|profile| profile.parent()) {
+        // Fallback when Cargo target-dir was renamed outside `target/`:
+        // - legacy layout: `<target>/<profile>/deps/<bin>`
+        // - Cargo 1.100+ layout: `<target>/<profile>/build/<pkg>/<hash>/out/<bin>`
+        if let Some(sub_dir) = exe.ancestors().find(|p| {
+            let name = p.file_name();
+            name == Some(OsStr::new("deps"))
+                || (name == Some(OsStr::new("build"))
+                    && p.parent().and_then(Path::file_name).is_some_and(|prof| {
+                        prof == OsStr::new("release") || prof == OsStr::new("debug")
+                    }))
+        }) {
+            if let Some(target_root) = sub_dir.parent().and_then(|profile| profile.parent()) {
                 return target_root.join("perf-budgets");
             }
         }
@@ -695,6 +703,25 @@ RssAnon:\t  64 mB
         assert_eq!(
             from_target_triple_exe,
             PathBuf::from("/repo/target/perf-budgets")
+        );
+
+        let from_build_dir_exe = resolve_perf_budgets_dir_from(
+            None,
+            Some(Path::new(
+                "/repo/target/release/build/rustcode-app/49179fdff0f68a66/out/perf_budgets-49179fdff0f68a66",
+            )),
+        );
+        assert_eq!(from_build_dir_exe, PathBuf::from("/repo/target/perf-budgets"));
+
+        let from_renamed_build_dir_exe = resolve_perf_budgets_dir_from(
+            None,
+            Some(Path::new(
+                "/repo/out-artifacts/release/build/rustcode-app/49179fdff0f68a66/out/perf_budgets-49179fdff0f68a66",
+            )),
+        );
+        assert_eq!(
+            from_renamed_build_dir_exe,
+            PathBuf::from("/repo/out-artifacts/perf-budgets")
         );
 
         let fallback = resolve_perf_budgets_dir_from(None, None);

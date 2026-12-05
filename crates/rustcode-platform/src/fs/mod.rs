@@ -11,7 +11,7 @@ pub use trash::{
 };
 
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use rustcode_base::disposable::Disposable;
 use rustcode_base::event::Emitter;
 use std::collections::hash_map::DefaultHasher;
@@ -821,6 +821,12 @@ struct PollEntryMeta {
     is_dir: bool,
 }
 
+struct PollSnapshotState {
+    snapshot: Option<HashMap<PathBuf, PollEntryMeta>>,
+    last_poll_at: Instant,
+    generation: u64,
+}
+
 fn coalesce_change(prev: FileChangeType, next: FileChangeType) -> Option<FileChangeType> {
     match (prev, next) {
         (FileChangeType::Created, FileChangeType::Changed) => Some(FileChangeType::Created),
@@ -891,6 +897,14 @@ fn remap_watched_path(path: PathBuf, roots: &[WatchedRoot]) -> PathBuf {
     best.map_or(cleaned, |(_, mapped)| mapped)
 }
 
+fn is_covered_by_roots(path: &Path, roots: &[WatchedRoot]) -> bool {
+    roots.iter().any(|root| {
+        watched_root_strip_prefix_exact(path, &root.path).is_some_and(|rel| {
+            !rel.as_os_str().is_empty() && (root.recursive || rel.components().count() == 1)
+        })
+    })
+}
+
 fn snapshot_watched_roots(
     roots: &[WatchedRoot],
     exclude_patterns: &[String],
@@ -949,6 +963,7 @@ pub struct FileSystemWatcher {
     watcher: Option<RecommendedWatcher>,
     watched_roots: Arc<RwLock<Vec<WatchedRoot>>>,
     exclude_patterns: Arc<RwLock<Vec<String>>>,
+    poll_state: Arc<Mutex<PollSnapshotState>>,
     using_polling: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     pub on_did_create: Emitter<PathBuf>,
@@ -971,6 +986,11 @@ impl FileSystemWatcher {
         let watched_roots: Arc<RwLock<Vec<WatchedRoot>>> = Arc::new(RwLock::new(Vec::new()));
         let exclude_patterns: Arc<RwLock<Vec<String>>> =
             Arc::new(RwLock::new(config.exclude_patterns));
+        let poll_state = Arc::new(Mutex::new(PollSnapshotState {
+            snapshot: None,
+            last_poll_at: Instant::now(),
+            generation: 0,
+        }));
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let (watcher, initial_polling) = if config.force_polling {
@@ -1002,6 +1022,7 @@ impl FileSystemWatcher {
         let any_emitter = on_any_event.clone();
         let roots_bg = Arc::clone(&watched_roots);
         let excludes_bg = Arc::clone(&exclude_patterns);
+        let poll_state_bg = Arc::clone(&poll_state);
         let polling_bg = Arc::clone(&using_polling);
         let stop_bg = Arc::clone(&stop_flag);
         let debounce = config.debounce;
@@ -1011,8 +1032,6 @@ impl FileSystemWatcher {
             .name("rustcode-fs-watcher".to_string())
             .spawn(move || {
                 let mut pending: HashMap<PathBuf, (FileChangeType, Instant)> = HashMap::new();
-                let mut last_poll_snapshot: Option<HashMap<PathBuf, PollEntryMeta>> = None;
-                let mut last_poll_at = Instant::now();
                 let tick = debounce
                     .min(poll_interval)
                     .min(Duration::from_millis(20))
@@ -1078,50 +1097,68 @@ impl FileSystemWatcher {
                     // Polling fallback loop when native OS watcher is unavailable or disabled.
                     if polling_bg.load(Ordering::SeqCst) {
                         let now = Instant::now();
-                        if last_poll_snapshot.is_none() {
-                            let roots = roots_bg.read().clone();
-                            let excludes = excludes_bg.read().clone();
-                            if !roots.is_empty() {
-                                last_poll_snapshot =
-                                    Some(snapshot_watched_roots(&roots, &excludes));
-                                last_poll_at = now;
+                        let poll_job = {
+                            let roots = roots_bg.read();
+                            let ps = poll_state_bg.lock();
+                            let has_snapshot = ps.snapshot.is_some();
+                            if (!has_snapshot && !roots.is_empty())
+                                || (has_snapshot
+                                    && now.duration_since(ps.last_poll_at) >= poll_interval)
+                            {
+                                Some((roots.clone(), has_snapshot, ps.generation))
+                            } else {
+                                None
                             }
-                        } else if now.duration_since(last_poll_at) >= poll_interval {
-                            let roots = roots_bg.read().clone();
+                        };
+                        if let Some((roots, has_snapshot, start_gen)) = poll_job {
                             let excludes = excludes_bg.read().clone();
-                            let next_snap = snapshot_watched_roots(&roots, &excludes);
-                            if let Some(ref prev_snap) = last_poll_snapshot {
-                                for (p, meta) in &next_snap {
-                                    match prev_snap.get(p) {
-                                        None => {
-                                            enqueue_event(
-                                                p.clone(),
-                                                FileChangeType::Created,
-                                                &mut pending,
-                                            );
+                            if has_snapshot {
+                                let next_snap = snapshot_watched_roots(&roots, &excludes);
+                                let diffs = {
+                                    let mut ps = poll_state_bg.lock();
+                                    let mut changes = Vec::new();
+                                    if ps.generation == start_gen {
+                                        if let Some(ref prev_snap) = ps.snapshot {
+                                            for (p, meta) in &next_snap {
+                                                match prev_snap.get(p) {
+                                                    None => {
+                                                        changes.push((
+                                                            p.clone(),
+                                                            FileChangeType::Created,
+                                                        ));
+                                                    }
+                                                    Some(old_meta) if old_meta != meta => {
+                                                        changes.push((
+                                                            p.clone(),
+                                                            FileChangeType::Changed,
+                                                        ));
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                            for p in prev_snap.keys() {
+                                                if !next_snap.contains_key(p) {
+                                                    changes
+                                                        .push((p.clone(), FileChangeType::Deleted));
+                                                }
+                                            }
                                         }
-                                        Some(old_meta) if old_meta != meta => {
-                                            enqueue_event(
-                                                p.clone(),
-                                                FileChangeType::Changed,
-                                                &mut pending,
-                                            );
-                                        }
-                                        _ => {}
+                                        ps.snapshot = Some(next_snap);
+                                        ps.last_poll_at = Instant::now();
                                     }
+                                    changes
+                                };
+                                for (p, kind) in diffs {
+                                    enqueue_event(p, kind, &mut pending);
                                 }
-                                for p in prev_snap.keys() {
-                                    if !next_snap.contains_key(p) {
-                                        enqueue_event(
-                                            p.clone(),
-                                            FileChangeType::Deleted,
-                                            &mut pending,
-                                        );
-                                    }
+                            } else {
+                                let snap = snapshot_watched_roots(&roots, &excludes);
+                                let mut ps = poll_state_bg.lock();
+                                if ps.snapshot.is_none() && ps.generation == start_gen {
+                                    ps.snapshot = Some(snap);
+                                    ps.last_poll_at = Instant::now();
                                 }
                             }
-                            last_poll_snapshot = Some(next_snap);
-                            last_poll_at = now;
                         }
                     }
 
@@ -1150,6 +1187,7 @@ impl FileSystemWatcher {
             watcher,
             watched_roots,
             exclude_patterns,
+            poll_state,
             using_polling,
             stop_flag,
             on_did_create,
@@ -1188,10 +1226,29 @@ impl FileSystemWatcher {
         self.using_polling.load(Ordering::SeqCst)
     }
 
+    fn seed_full_poll_snapshot(&self) {
+        let excludes = self.exclude_patterns.read().clone();
+        let roots = self.watched_roots.read().clone();
+        if roots.is_empty() {
+            return;
+        }
+        let snap = snapshot_watched_roots(&roots, &excludes);
+        let mut ps = self.poll_state.lock();
+        ps.snapshot = Some(snap);
+        ps.last_poll_at = Instant::now();
+        ps.generation = ps.generation.wrapping_add(1);
+    }
+
     /// Explicitly switch to polling fallback mode (dropping any native OS watcher handles).
     pub fn enable_polling_fallback(&mut self) {
-        self.watcher.take();
+        let needs_seed = self.poll_state.lock().snapshot.is_none();
+        if needs_seed {
+            self.seed_full_poll_snapshot();
+        }
+        // Set `using_polling` before dropping `self.watcher` so the worker thread cannot exit
+        // on `RecvTimeoutError::Disconnected` while transitioning into polling mode.
         self.using_polling.store(true, Ordering::SeqCst);
+        self.watcher.take();
     }
 
     pub fn watch<P: AsRef<Path>>(&mut self, path: P, recursive: bool) -> Result<(), FileSystemError> {
@@ -1205,25 +1262,62 @@ impl FileSystemWatcher {
             .ok()
             .map(strip_windows_verbatim_prefix)
             .filter(|c| !watched_root_matches_exact(c, &p));
+        let new_root = WatchedRoot {
+            path: p.clone(),
+            canonical,
+            recursive,
+        };
+        if self.using_polling.load(Ordering::SeqCst) {
+            let excludes = self.exclude_patterns.read().clone();
+            let (candidate_roots, needs_full) = {
+                let roots = self.watched_roots.read();
+                let ps = self.poll_state.lock();
+                let mut candidate = roots.clone();
+                candidate.retain(|existing| !watched_root_matches_exact(&existing.path, &p));
+                candidate.push(new_root.clone());
+                (candidate, ps.snapshot.is_none())
+            };
+            let scanned = if needs_full {
+                snapshot_watched_roots(&candidate_roots, &excludes)
+            } else {
+                let root_refs: Vec<&Path> =
+                    candidate_roots.iter().map(|r| r.path.as_path()).collect();
+                let mut added = HashMap::new();
+                scan_poll_dir(&p, recursive, &root_refs, &excludes, &mut added);
+                added
+            };
+            let mut roots = self.watched_roots.write();
+            let mut ps = self.poll_state.lock();
+            roots.retain(|existing| !watched_root_matches_exact(&existing.path, &p));
+            roots.push(new_root);
+            if let Some(snap) = ps.snapshot.as_mut() {
+                snap.retain(|existing, _| is_covered_by_roots(existing, &roots));
+                for (path, meta) in scanned {
+                    snap.entry(path).or_insert(meta);
+                }
+            } else {
+                ps.snapshot = Some(scanned);
+                ps.last_poll_at = Instant::now();
+            }
+            ps.generation = ps.generation.wrapping_add(1);
+            return Ok(());
+        }
         let previous = {
             let mut roots = self.watched_roots.write();
             let prev = roots
                 .iter()
                 .position(|existing| watched_root_matches_exact(&existing.path, &p))
                 .map(|idx| roots.remove(idx));
-            roots.push(WatchedRoot {
-                path: p.clone(),
-                canonical,
-                recursive,
-            });
+            roots.push(new_root);
             prev
         };
         if let Some(Err(err)) = self.watcher.as_mut().map(|w| w.watch(&p, mode)) {
             // If native watch fails (e.g. inotify ENOSPC / unsupported network share) on an
             // existing path, seamlessly degrade to polling fallback instead of failing hard.
             if p.exists() {
-                self.watcher.take();
+                self.seed_full_poll_snapshot();
                 self.using_polling.store(true, Ordering::SeqCst);
+                self.watcher.take();
             } else {
                 let mut roots = self.watched_roots.write();
                 roots.retain(|existing| !watched_root_matches_exact(&existing.path, &p));
@@ -1242,9 +1336,17 @@ impl FileSystemWatcher {
             w.unwatch(&p)
                 .map_err(|e| FileSystemError::WatcherError(e.to_string()))?;
         }
-        self.watched_roots
-            .write()
-            .retain(|existing| !watched_root_matches_exact(&existing.path, &p));
+        let mut roots = self.watched_roots.write();
+        roots.retain(|existing| !watched_root_matches_exact(&existing.path, &p));
+        if self.using_polling.load(Ordering::SeqCst) {
+            let mut ps = self.poll_state.lock();
+            if roots.is_empty() {
+                ps.snapshot = None;
+            } else if let Some(ref mut snap) = ps.snapshot {
+                snap.retain(|existing, _| is_covered_by_roots(existing, &roots));
+            }
+            ps.generation = ps.generation.wrapping_add(1);
+        }
         Ok(())
     }
 }
@@ -1352,9 +1454,19 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
 
+        let after_init = events.lock().len();
         std::fs::write(&test_file, "updated content").unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let update_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < update_deadline && events.lock().len() == after_init {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let after_update = events.lock().len();
         std::fs::remove_file(&test_file).unwrap();
+        let remove_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < remove_deadline && events.lock().len() == after_update {
+            std::thread::sleep(Duration::from_millis(25));
+        }
 
         let captured = events.lock().clone();
         assert!(
@@ -1472,16 +1584,15 @@ mod tests {
             events_bg.lock().push(ev.clone());
         });
 
-        // Allow initial polling snapshot to settle
-        std::thread::sleep(Duration::from_millis(80));
-
+        // Write immediately after `watch()` returns (no blind sleep): polling mode must seed
+        // its baseline snapshot synchronously during `watch()`.
         // Write inside excluded node_modules -> must NOT fire
         std::fs::write(ignored_dir.join("ignored.js"), "ignored").unwrap();
         // Write inside watched src -> MUST fire
         let src_file = src_dir.join("main.rs");
         std::fs::write(&src_file, "fn main() {}").unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             if events
                 .lock()
@@ -1510,6 +1621,98 @@ mod tests {
 
         watcher.dispose();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_watcher_polling_seeds_added_root_and_prunes_unwatched_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root_a = tmp.path().join("root_a");
+        let root_b = tmp.path().join("root_b");
+        std::fs::create_dir_all(&root_a).unwrap();
+        std::fs::create_dir_all(&root_b).unwrap();
+        let a_existing = root_a.join("a_existing.rs");
+        let b_existing = root_b.join("b_existing.rs");
+        std::fs::write(&a_existing, "fn a() {}").unwrap();
+        std::fs::write(&b_existing, "fn b() {}").unwrap();
+
+        let mut watcher = FileSystemWatcher::with_config(FileSystemWatcherConfig {
+            debounce: Duration::from_millis(25),
+            poll_interval: Duration::from_millis(30),
+            force_polling: true,
+            exclude_patterns: Vec::new(),
+        })
+        .unwrap();
+
+        let events = Arc::new(Mutex::new(Vec::<FileChangeEvent>::new()));
+        let events_bg = Arc::clone(&events);
+        let _sub = watcher.on_any_event.event().attach(move |ev| {
+            events_bg.lock().push(ev.clone());
+        });
+
+        watcher.watch(&root_a, true).unwrap();
+        watcher.watch(&root_b, true).unwrap();
+
+        let b_new = root_b.join("b_new.rs");
+        std::fs::write(&b_new, "fn b_new() {}").unwrap();
+
+        let add_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < add_deadline {
+            if events
+                .lock()
+                .iter()
+                .any(|e| paths_equivalent(&e.path, &b_new) && e.change_type == FileChangeType::Created)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let after_add = events.lock().clone();
+        assert!(
+            after_add
+                .iter()
+                .any(|e| paths_equivalent(&e.path, &b_new) && e.change_type == FileChangeType::Created),
+            "expected Created for newly added root_b/b_new.rs, got: {after_add:?}"
+        );
+        assert!(
+            !after_add.iter().any(|e| paths_equivalent(&e.path, &a_existing)
+                || paths_equivalent(&e.path, &b_existing)),
+            "pre-existing files seeded by watch() must not emit spurious events: {after_add:?}"
+        );
+
+        watcher.unwatch(&root_b).unwrap();
+        let a_new = root_a.join("a_new.rs");
+        std::fs::write(&a_new, "fn a_new() {}").unwrap();
+
+        let unwatch_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < unwatch_deadline {
+            if events
+                .lock()
+                .iter()
+                .any(|e| paths_equivalent(&e.path, &a_new) && e.change_type == FileChangeType::Created)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let after_unwatch = events.lock().clone();
+        assert!(
+            after_unwatch
+                .iter()
+                .any(|e| paths_equivalent(&e.path, &a_new) && e.change_type == FileChangeType::Created),
+            "expected Created for root_a/a_new.rs after unwatching root_b, got: {after_unwatch:?}"
+        );
+        assert!(
+            !after_unwatch.iter().any(|e| {
+                e.change_type == FileChangeType::Deleted
+                    && (paths_equivalent(&e.path, &b_existing)
+                        || paths_equivalent(&e.path, &b_new))
+            }),
+            "unwatch() must not emit spurious Deleted events: {after_unwatch:?}"
+        );
+
+        watcher.dispose();
     }
 
     #[test]

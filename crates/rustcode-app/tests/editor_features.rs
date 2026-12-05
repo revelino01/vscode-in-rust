@@ -468,7 +468,7 @@ fn test_end_to_end_notebook_editor_kernel_and_save() {
                 "execution_count": null,
                 "metadata": {},
                 "outputs": [],
-                "source": ["let base = 20\n", "print(\"ok\")"]
+                "source": ["base = 20\n", "print(\"ok\")"]
             }
         ],
         "metadata": { "language_info": { "name": "python" } },
@@ -497,7 +497,7 @@ fn test_end_to_end_notebook_editor_kernel_and_save() {
     // 3. Render and click [+ Code] button to add a second code cell
     let scene = window.render(&mut surface);
     assert!(scene.contains_text("e2e_notebook.ipynb"));
-    assert!(scene.contains_text("let base = 20"));
+    assert!(scene.contains_text("base = 20"));
 
     let add_code_rect = window
         .view

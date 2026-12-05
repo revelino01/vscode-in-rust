@@ -2040,6 +2040,10 @@ const rpc = {
         cleanup();
       }
     }
+    if (method === 'tests.cancelTestRun' || method === 'TestController.cancelTestRun') {
+      const { controllerId, providerId, runId } = params || {};
+      return await this.invokeProvider('TestController', controllerId || providerId, 'cancelTestRun', runId);
+    }
     if (method === 'tests.loadDetailedCoverage' || method === 'TestController.loadDetailedCoverage') {
       const { controllerId, providerId, testRun, fileCoverage } = params;
       const { token, cleanup } = createRpcCancellationToken(params);

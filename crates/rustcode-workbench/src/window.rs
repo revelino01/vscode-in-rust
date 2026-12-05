@@ -16,7 +16,6 @@ use crate::merge_editor::{
     MergeEditorAction, MergeEditorModel, MergeEditorView,
 };
 use crate::notifications::{NotificationUiAction, PromptUiAction};
-use crate::output_panel::OutputAction;
 use crate::quickinput::{CommandPalette, CommandPaletteView, PaletteItem};
 use crate::refactor_preview::{RefactorPreviewAction, WorkspaceEditUndoStack};
 use crate::scm::ScmAction;
@@ -211,7 +210,14 @@ mod phase4_editor;
 mod phase5_workbench;
 mod phase6_dev_git;
 mod remote_views;
-pub use notebooks::NotebookRun;
+pub(crate) mod tasks_testing;
+pub(crate) mod terminal_wiring;
+pub(crate) mod webviews;
+pub use notebooks::{NotebookRun, PendingNotebookDebugCell};
+pub use tasks_testing::DispatchedTestRequest;
+pub use terminal_wiring::{
+    editor_uri_for_terminal, terminal_id_from_editor_uri, TERMINAL_EDITOR_URI_PREFIX,
+};
 use marketplace_jobs::MarketplaceJobs;
 use crate::notifications::{CONFIRM_DIALOG_PREFIX, TRUST_PROMPT_ID};
 use close_editors::{PendingCloses, SaveAllPrompt};
@@ -452,6 +458,11 @@ pub struct WorkbenchWindow {
     inline_debug_values_cache: Option<(String, Option<u32>, u32, u64, u64)>,
     /// Phase 6: Editor URIs currently carrying `"debug.inlineValues"` decorations so they clear cleanly on resume/stop.
     inline_debug_value_uris: HashSet<String>,
+    /// Live native child WebView Z-order occlusion coordinator.
+    pub webview_occlusion: crate::webview::OverlayOcclusionCoordinator,
+    terminal_wiring: terminal_wiring::TerminalWiringState,
+    tasks_testing: tasks_testing::TasksTestingState,
+    webview_wiring: webviews::WebviewWiringState,
 }
 
 type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
@@ -588,6 +599,9 @@ enum PendingLocalPrompt {
     GitResetTargetInput,
     GitAddWorktreePathInput,
     DapInputValue { input_id: String },
+    TaskInputString { input_id: String },
+    TaskInputPick { input_id: String },
+    SimpleBrowserUrlInput,
 }
 
 impl Default for WorkbenchWindow {
@@ -814,6 +828,10 @@ impl WorkbenchWindow {
             git_sync_in_progress: false,
             inline_debug_values_cache: None,
             inline_debug_value_uris: HashSet::new(),
+            webview_occlusion: crate::webview::OverlayOcclusionCoordinator::new(),
+            terminal_wiring: terminal_wiring::TerminalWiringState::default(),
+            tasks_testing: tasks_testing::TasksTestingState::default(),
+            webview_wiring: webviews::WebviewWiringState::default(),
         };
         // Seed built-in snippets so `open_file()` / snippet propagation never wipes out builtins.
         win.view.editor_area.snippet_registry = rustcode_editor::SnippetRegistry::with_builtins();
@@ -837,6 +855,7 @@ impl WorkbenchWindow {
         win.register_phase_builtin_commands();
         win.register_phase4_default_keybindings();
         win.register_phase5_default_keybindings();
+        win.install_task_input_resolver();
         win.sync_configuration();
         win.sync_workspace_trust();
         win.sync_focus_context_keys();
@@ -845,19 +864,64 @@ impl WorkbenchWindow {
     }
 
     fn register_phase_builtin_commands(&mut self) {
+        const LIVE_WIRING_COMMAND_IDS: &[&str] = &[
+            "workbench.action.terminal.moveToEditor",
+            "workbench.action.terminal.moveToTerminalPanel",
+            "workbench.action.terminal.createTerminalEditor",
+            "workbench.action.terminal.relaunch",
+            "workbench.action.terminal.focusFind",
+            "workbench.action.terminal.toggleTabsVisibility",
+            "workbench.action.reloadWindow",
+            "testing.runAtCursor",
+            "testing.debugAtCursor",
+            "testing.runWithCoverage",
+            "testing.coverageAll",
+            "testing.debugAll",
+            "testing.showMostRecentOutput",
+            "workbench.panel.testResults.view.focus",
+            "simpleBrowser.show",
+            "simpleBrowser.api.open",
+        ];
         let all_ids = phase4_editor::PHASE4_COMMAND_IDS
             .iter()
             .chain(phase5_workbench::PHASE5_COMMAND_IDS.iter())
-            .chain(phase6_dev_git::PHASE6_COMMAND_IDS.iter());
+            .chain(phase6_dev_git::PHASE6_COMMAND_IDS.iter())
+            .chain(LIVE_WIRING_COMMAND_IDS.iter());
         for &cmd_id in all_ids {
             if self.commands.has_command(cmd_id) {
                 continue;
             }
             let sink = Arc::clone(&self.command_sink);
             let id_owned = cmd_id.to_string();
-            let disp = self.commands.register(cmd_id, move |_args| {
+            let disp = self.commands.register(cmd_id, move |args| {
                 let suppressed = sink.suppress_command.lock().as_deref() == Some(id_owned.as_str());
                 if !suppressed {
+                    if matches!(
+                        id_owned.as_str(),
+                        "simpleBrowser.show" | "simpleBrowser.api.open"
+                    ) {
+                        if let Some(url) = args.as_ref().and_then(|v| {
+                            v.as_str().or_else(|| {
+                                v.as_array()
+                                    .and_then(|arr| arr.first())
+                                    .and_then(serde_json::Value::as_str)
+                            })
+                        }) {
+                            let trimmed = url.trim();
+                            if !trimmed.is_empty() {
+                                let target = if crate::webview::is_simple_browser_uri(trimmed) {
+                                    trimmed.to_string()
+                                } else {
+                                    format!(
+                                        "{}{trimmed}",
+                                        crate::webview::SIMPLE_BROWSER_URI_PREFIX
+                                    )
+                                };
+                                sink.pending_commands.lock().push(target);
+                                return Ok(serde_json::Value::Null);
+                            }
+                        }
+                    }
                     sink.pending_commands.lock().push(id_owned.clone());
                 }
                 Ok(serde_json::Value::Null)
@@ -2460,6 +2524,9 @@ impl WorkbenchWindow {
         self.sync_phase4_editor_settings();
         self.sync_phase5_configuration();
         self.sync_font_and_zoom_config();
+        self.sync_terminal_settings();
+        self.sync_terminal_theme_palette();
+        self.apply_theme_to_all_webviews();
         self.sync_window_title();
         self.sync_live_status_bar_items();
         if self.config.revision() != self.synced_config_revision {
@@ -2883,6 +2950,8 @@ impl WorkbenchWindow {
                     let is_ext_pty = ext_state
                         .as_ref()
                         .is_some_and(|s| s.is_extension_terminal);
+                    let (effective_env, env_rev) =
+                        self.compute_ext_terminal_effective_env(&bridge, &id);
                     let local_id = if is_ext_pty {
                         let rows = ext_state.as_ref().and_then(|s| s.rows);
                         let cols = ext_state.as_ref().and_then(|s| s.cols);
@@ -2911,24 +2980,25 @@ impl WorkbenchWindow {
                         lid
                     } else {
                         self.sync_terminal_pty_mode();
-                        let lid = self.view.terminal_panel.create_terminal_with_args(
-                            Some(&name),
+                        self.spawn_ext_terminal_with_effective_env(
+                            &bridge,
+                            &name,
                             shell_path.as_deref(),
                             &shell_args,
                             cwd.map(PathBuf::from),
-                        );
-                        if let Some(ext_st) = &ext_state {
-                            if let (Some(rows), Some(cols)) = (ext_st.rows, ext_st.cols) {
-                                if let Some(term) =
-                                    self.view.terminal_panel.manager.terminal_mut(&lid)
-                                {
-                                    let _ = term.resize(rows.max(1), cols.max(1));
-                                }
-                            }
-                        }
-                        lid
+                            ext_state.as_ref(),
+                            &effective_env,
+                        )
                     };
-                    self.ext_terminal_map.insert(id, local_id);
+                    self.ext_terminal_map.insert(id.clone(), local_id.clone());
+                    self.apply_ext_terminal_creation_metadata(
+                        &bridge,
+                        &id,
+                        &local_id,
+                        ext_state.as_ref(),
+                        effective_env,
+                        env_rev,
+                    );
                 }
                 ExtTerminalEvent::Shown { id, preserve_focus } => {
                     if let Some(local_id) = self.ext_terminal_map.get(&id).cloned() {
@@ -3207,6 +3277,7 @@ impl WorkbenchWindow {
         };
         let rev = bridge.webview_manager.revision();
         if rev == self.synced_webview_revision {
+            self.drain_webview_lifecycle_events(&bridge);
             self.sync_webview_outbound_messages();
             return;
         }
@@ -3256,6 +3327,13 @@ impl WorkbenchWindow {
                         panel.options,
                         Some((*bridge.webview_manager).clone()),
                     );
+                    let active_theme = self.theme.resolved_theme_for_config(&self.config);
+                    let font = self.font_metrics.clone();
+                    self.view
+                        .editor_area
+                        .for_each_webview_for_uri_mut(&key, |wv| {
+                            wv.apply_theme(&active_theme, &font);
+                        });
                 }
             }
         } else {
@@ -3292,6 +3370,13 @@ impl WorkbenchWindow {
                                 options,
                                 Some((*bridge.webview_manager).clone()),
                             );
+                            let active_theme = self.theme.resolved_theme_for_config(&self.config);
+                            let font = self.font_metrics.clone();
+                            self.view
+                                .editor_area
+                                .for_each_webview_for_uri_mut(&key, |wv| {
+                                    wv.apply_theme(&active_theme, &font);
+                                });
                         }
                     }
                     WebviewEvent::HtmlUpdated { id, html } => {
@@ -3344,6 +3429,7 @@ impl WorkbenchWindow {
             }
         }
 
+        self.drain_webview_lifecycle_events(&bridge);
         self.synced_webview_revision = rev;
         self.sync_webview_outbound_messages();
     }
@@ -3879,6 +3965,9 @@ impl WorkbenchWindow {
                 }
             }
             self.tracked_active_uri = active_uri.clone();
+            self.view
+                .testing_view
+                .set_active_document_uri(active_uri.clone());
             if let Some(bridge) = &self.language_bridge {
                 bridge.did_change_active_editor(active_uri.as_deref());
             }
@@ -4282,12 +4371,22 @@ impl WorkbenchWindow {
         self.sync_terminal_pty_mode();
         let _ = self.flush_pending_settings_writes();
         let mut changed = !self.poll_terminal_ptys().is_empty();
+        if self.drain_terminal_panel_events() {
+            changed = true;
+        }
+        self.sync_editor_terminal_tabs();
         let nb_active_before = self.notebook_runs.is_active();
         if !self.view.editor_area.notebooks.is_empty() || nb_active_before {
             self.poll_notebooks();
             if nb_active_before || self.notebook_runs.is_active() {
                 changed = true;
             }
+        }
+        if self.poll_builtin_webview_tabs() {
+            changed = true;
+        }
+        if self.drain_testing_extended_actions() {
+            changed = true;
         }
         let containers_before = self.remote_views.is_listing_containers();
         let remote_before = self.view.remote_explorer.current.clone();
@@ -4393,6 +4492,8 @@ impl WorkbenchWindow {
         if !self.view.editor_area.webviews.is_empty()
             || !self.view.editor_area.split_webviews.is_empty()
             || !self.view.sidebar_webview_editors.is_empty()
+            || !self.view.simple_browsers.is_empty()
+            || !self.view.pdf_previews.is_empty()
         {
             return true;
         }
@@ -4491,6 +4592,7 @@ impl WorkbenchWindow {
                 self.synced_terminal_revision = bridge.terminal_manager.revision();
             }
             self.poll_ext_pseudoterminals(&bridge);
+            let _ = self.forward_terminal_shell_integration_events(&bridge);
         }
         updated
     }
@@ -4743,6 +4845,7 @@ impl WorkbenchWindow {
             .expanded_paths
             .insert(root_buf.clone());
         self.view.terminal_panel.default_cwd = Some(root_buf.clone());
+        self.sync_terminal_workspace_paths();
         let ws_uri = rustcode_platform::path_to_file_uri(&root_buf);
         self.view
             .terminal_panel
@@ -4795,6 +4898,9 @@ impl WorkbenchWindow {
             && cleaned.is_file()
         {
             return self.open_workspace_file(&cleaned).is_ok();
+        }
+        if crate::webview::is_pdf_path(&cleaned.to_string_lossy()) && cleaned.is_file() {
+            return self.open_pdf_file(&cleaned, is_preview);
         }
         if cleaned
             .extension()
@@ -4963,6 +5069,11 @@ impl WorkbenchWindow {
             .find_open_tab_uri_for_path(&target_path)
             .unwrap_or_else(|| rustcode_platform::path_to_file_uri(&target_path));
 
+        if let Some(nb) = self.view.editor_area.notebooks.get_mut(&new_uri) {
+            nb.mark_saved_baseline();
+            self.drain_notebook_lsp_sync_events();
+        }
+        self.notify_testing_file_saved(&new_uri);
         if renamed {
             self.view
                 .editor_area
@@ -5696,6 +5807,8 @@ impl WorkbenchWindow {
     pub fn handle_terminal_action(&mut self, action: &TerminalAction) -> bool {
         let ok = self.view.terminal_panel.handle_terminal_action(action);
         self.view.terminal_panel.last_action = None;
+        self.drain_terminal_panel_events();
+        self.sync_editor_terminal_tabs();
         self.poll_terminal_ptys();
         if matches!(action, TerminalAction::CloseTerminal { .. })
             && !self.view.terminal_panel.has_active_terminal()
@@ -7601,6 +7714,11 @@ impl WorkbenchWindow {
         if saved {
             if let Some(uri) = active_uri {
                 self.backup_service.remove_backup(&uri);
+                if let Some(nb) = self.view.editor_area.notebooks.get_mut(&uri) {
+                    nb.mark_saved_baseline();
+                    self.drain_notebook_lsp_sync_events();
+                }
+                self.notify_testing_file_saved(&uri);
                 self.validate_json_document_if_applicable(&uri);
                 let saved_info = self
                     .view
@@ -7726,78 +7844,15 @@ impl WorkbenchWindow {
         scene
     }
 
-    /// Synchronizes bounds, z-order visibility, and OS focus for all editor and sidebar webviews.
+    /// Synchronizes bounds, z-order visibility, occlusion, and OS focus for all editor,
+    /// split, sidebar, Simple Browser, and PDF Preview webviews.
     pub fn sync_webview_presentation(
         &mut self,
         bounds: Rect,
         window_visible: bool,
         force_bounds: bool,
     ) {
-        if self.view.editor_area.webviews.is_empty()
-            && self.view.editor_area.split_webviews.is_empty()
-            && self.view.sidebar_webview_editors.is_empty()
-        {
-            return;
-        }
-        if !bounds.is_finite_positive() {
-            self.view
-                .editor_area
-                .sync_webview_presentation(Rect::zero(), false, false, false);
-            for wv in self.view.sidebar_webview_editors.values_mut() {
-                wv.set_focused(false);
-                wv.set_visible(false);
-            }
-            return;
-        }
-        let regions = self.view.compute_regions(bounds);
-        let (_, eff_editor_rect) = self.view.split_trust_banner_rect(regions.editor_area);
-        let modal_overlay = self.view.has_modal_overlay();
-        let allow_visible = window_visible && !modal_overlay;
-        let allow_editor_focus =
-            allow_visible && self.view.focused_region == FocusedRegion::Editor;
-
-        self.view.editor_area.sync_webview_presentation(
-            eff_editor_rect,
-            allow_visible,
-            allow_editor_focus,
-            force_bounds,
-        );
-
-        let active_sidebar = self.view.layout.active_sidebar_view.clone();
-        let sidebar_allows = allow_visible
-            && self.view.layout.sidebar_visible
-            && regions.sidebar.is_finite_positive()
-            && !matches!(
-                active_sidebar.as_str(),
-                "explorer"
-                    | "workbench.view.explorer"
-                    | "scm"
-                    | "workbench.view.scm"
-                    | "debug"
-                    | "workbench.view.debug"
-                    | "search"
-                    | "workbench.view.search"
-                    | "extensions"
-                    | "workbench.view.extensions"
-                    | "testing"
-                    | "workbench.view.testing"
-                    | "hierarchy"
-                    | "workbench.view.hierarchy"
-            );
-        for (id, wv) in &mut self.view.sidebar_webview_editors {
-            if sidebar_allows && id == &active_sidebar {
-                if force_bounds {
-                    wv.force_sync_backend_bounds(regions.sidebar);
-                } else {
-                    wv.sync_backend_bounds(regions.sidebar);
-                }
-                wv.set_visible(true);
-                wv.set_focused(self.view.focused_region == FocusedRegion::Sidebar);
-            } else {
-                wv.set_focused(false);
-                wv.set_visible(false);
-            }
-        }
+        self.sync_webview_occlusion_and_presentation(bounds, window_visible, force_bounds);
     }
 
     /// Renders the workbench window into the given render surface and returns the display list.
@@ -8375,6 +8430,9 @@ impl WorkbenchWindow {
         self.process_keybindings_extended_actions();
         self.drain_scm_extended_actions();
         self.drain_hierarchy_lazy_requests();
+        self.drain_terminal_panel_events();
+        self.sync_editor_terminal_tabs();
+        self.drain_testing_extended_actions();
         self.poll_dap_extended();
 
         if let Some(search_act) = self.view.search_view.last_action.take() {
@@ -8636,16 +8694,7 @@ impl WorkbenchWindow {
                 self.handle_extension_detail_action(&act);
             }
             WorkbenchAction::OutputAction(act) => {
-                if let OutputAction::ClearChannel(id) = act {
-                    self.sync_output_channels();
-                    self.view.output_panel.clear_channel(&id);
-                    if let Some(bridge) = &self.language_bridge {
-                        if bridge.output_manager.clear(&id).is_ok() {
-                            let _ = bridge.output_manager.take_pending_events();
-                            self.synced_output_revision = bridge.output_manager.revision();
-                        }
-                    }
-                }
+                self.handle_output_action(act);
             }
             WorkbenchAction::TerminalAction(act) => {
                 let needs_exec = match &act {
@@ -9221,6 +9270,12 @@ impl WorkbenchWindow {
 
     pub fn handle_builtin_command_effects(&mut self, command_id: &str) {
         self.sync_terminal_pty_mode();
+        if self.handle_terminal_wiring_command(command_id)
+            || self.handle_testing_wiring_command(command_id)
+            || self.handle_webview_wiring_command(command_id)
+        {
+            return;
+        }
         match command_id {
             "workbench.action.toggleSidebar" | "workbench.action.toggleSidebarVisibility" => {
                 self.view.toggle_sidebar();
@@ -10195,6 +10250,16 @@ impl WorkbenchWindow {
     }
 
     pub fn open_file(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
+        if crate::webview::is_simple_browser_uri(uri) {
+            self.open_simple_browser(Some(uri));
+            return;
+        }
+        if crate::webview::is_pdf_path(uri) && rustcode_platform::is_file_uri(uri) {
+            let path = rustcode_platform::file_uri_to_path(uri);
+            if path.is_file() && self.open_pdf_file(&path, is_preview) {
+                return;
+            }
+        }
         if let Some(nb) = self.find_matching_notebook_contribution(uri).cloned() {
             self.queue_activation_event(format!("onNotebook:{}", nb.notebook_type));
             self.queue_activation_event(format!("onNotebookSerializer:{}", nb.notebook_type));
@@ -10733,6 +10798,7 @@ impl WorkbenchWindow {
                 }
             }
         }
+        self.drain_task_terminal_events();
         self.view
             .status_bar
             .model
@@ -10746,37 +10812,24 @@ impl WorkbenchWindow {
         if !self.is_workspace_trusted() {
             return;
         }
-        let folder_open_labels: Vec<String> = self
-            .task_runner
-            .list_tasks()
-            .iter()
-            .filter(|t| {
-                t.run_options
-                    .as_ref()
-                    .and_then(|o| o.run_on.as_deref())
-                    .is_some_and(|r| r.eq_ignore_ascii_case("folderOpen"))
-            })
-            .map(|t| t.label.clone())
-            .collect();
-        for label in folder_open_labels {
-            self.run_task_by_label(&label);
+        let ctx = self.build_task_variable_context();
+        let results = self.task_runner.run_folder_open_tasks(&ctx);
+        for res in results {
+            if let Err(err) = res {
+                self.view
+                    .output_panel
+                    .ensure_channel("workbench.tasks", "Tasks");
+                self.view.output_panel.append(
+                    "workbench.tasks",
+                    &format!("Failed to start folderOpen task: {err}\n"),
+                );
+            }
         }
+        self.poll_tasks();
     }
 
     fn run_task_by_label(&mut self, label: &str) {
-        if !self.is_workspace_trusted() {
-            self.pending_trust_action = Some(PendingTrustAction::RunTask(label.to_string()));
-            self.push_restricted_action_prompt(&format!("Task '{}'", label));
-            return;
-        }
-        let ctx = self.build_task_variable_context();
-        if let Err(err) = self.task_runner.start_task(label, &ctx) {
-            self.view.output_panel.ensure_channel("workbench.tasks", "Tasks");
-            self.view
-                .output_panel
-                .append("workbench.tasks", &format!("Failed to start task '{label}': {err}\n"));
-        }
-        self.poll_tasks();
+        self.run_picked_task(label);
     }
 
     /// Queue a remote operation for the app runtime.
@@ -10897,20 +10950,12 @@ impl WorkbenchWindow {
                     return;
                 }
                 self.load_workspace_tasks();
-                let tasks = self.task_runner.list_tasks();
+                let tasks = self.task_runner.list_all_tasks();
                 if tasks.is_empty() {
                     self.handle_task_command("workbench.action.tasks.configureTaskRunner");
                     return;
                 }
-                let items: Vec<serde_json::Value> = tasks
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "label": t.label,
-                            "description": t.detail.as_deref().unwrap_or(t.command.as_deref().unwrap_or("")),
-                        })
-                    })
-                    .collect();
+                let items = self.populate_task_picker_items(&tasks);
                 self.pending_local_prompt = Some(PendingLocalPrompt::TaskRunPick);
                 self.view.prompt_overlay.open_local_quick_pick(
                     "tasks.run",
@@ -10943,7 +10988,7 @@ impl WorkbenchWindow {
                     .map(|c| c.build_tasks().into_iter().cloned().collect::<Vec<_>>())
                     .unwrap_or_default();
                 let candidates = if builds.is_empty() {
-                    self.task_runner.list_tasks()
+                    self.task_runner.list_all_tasks()
                 } else {
                     builds
                 };
@@ -10951,10 +10996,7 @@ impl WorkbenchWindow {
                     self.handle_task_command("workbench.action.tasks.configureDefaultBuildTask");
                     return;
                 }
-                let items = candidates
-                    .iter()
-                    .map(|t| serde_json::json!({ "label": t.label, "description": t.detail.as_deref().unwrap_or("") }))
-                    .collect();
+                let items = self.populate_task_picker_items(&candidates);
                 self.pending_local_prompt = Some(PendingLocalPrompt::TaskBuildPick);
                 self.view.prompt_overlay.open_local_quick_pick(
                     "tasks.build",
@@ -10987,17 +11029,14 @@ impl WorkbenchWindow {
                     .map(|c| c.test_tasks().into_iter().cloned().collect::<Vec<_>>())
                     .unwrap_or_default();
                 let candidates = if tests.is_empty() {
-                    self.task_runner.list_tasks()
+                    self.task_runner.list_all_tasks()
                 } else {
                     tests
                 };
                 if candidates.is_empty() {
                     return;
                 }
-                let items = candidates
-                    .iter()
-                    .map(|t| serde_json::json!({ "label": t.label, "description": t.detail.as_deref().unwrap_or("") }))
-                    .collect();
+                let items = self.populate_task_picker_items(&candidates);
                 self.pending_local_prompt = Some(PendingLocalPrompt::TaskTestPick);
                 self.view.prompt_overlay.open_local_quick_pick(
                     "tasks.test",
@@ -11555,6 +11594,15 @@ impl WorkbenchWindow {
         self.view.prompt_overlay.close_local_prompt();
         match act {
             PromptUiAction::Cancel { .. } => {
+                if matches!(
+                    self.pending_local_prompt,
+                    Some(
+                        PendingLocalPrompt::TaskInputString { .. }
+                            | PendingLocalPrompt::TaskInputPick { .. }
+                    )
+                ) {
+                    self.cancel_task_input_prompt();
+                }
                 self.pending_local_prompt = None;
             }
             PromptUiAction::SubmitQuickPick { value, .. } => {
@@ -11667,6 +11715,15 @@ impl WorkbenchWindow {
                             });
                         }
                     }
+                    Some(PendingLocalPrompt::TaskInputPick { input_id }) => {
+                        if let Some(answer) = value
+                            .get("value")
+                            .or_else(|| value.get("label"))
+                            .and_then(|v| v.as_str())
+                        {
+                            self.complete_task_input_prompt(input_id, answer.to_string());
+                        }
+                    }
                     Some(PendingLocalPrompt::RemoteContainerPick) => {
                         if let Some(name) = value.get("container").and_then(|v| v.as_str()) {
                             self.request_remote(crate::remote::RemoteRequest::AttachContainer {
@@ -11764,6 +11821,14 @@ impl WorkbenchWindow {
                         }
                         _ => {}
                     },
+                    Some(PendingLocalPrompt::TaskInputString { input_id }) => {
+                        self.complete_task_input_prompt(input_id, value);
+                    }
+                    Some(PendingLocalPrompt::SimpleBrowserUrlInput) => {
+                        if !trimmed.is_empty() {
+                            self.open_simple_browser(Some(trimmed));
+                        }
+                    }
                     Some(PendingLocalPrompt::RemoteTunnelInput) => {
                         match crate::remote::parse_tunnel_target(trimmed) {
                             Some((host, port)) => self.request_remote(

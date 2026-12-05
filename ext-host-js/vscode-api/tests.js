@@ -347,6 +347,7 @@ function _normalizeMessages(message) {
 
 let nextRunId = 1;
 let nextProfileId = 1;
+const _activeTestRuns = new Map();
 
 class TestRun {
   constructor(controllerId, name, persist = true) {
@@ -358,6 +359,7 @@ class TestRun {
     this.token = this._cts.token;
     this._onDidDispose = new EventEmitter();
     this.onDidDispose = this._onDidDispose.event;
+    _activeTestRuns.set(this._id, this);
     this._ended = false;
     this._coverage = [];
   }
@@ -427,6 +429,7 @@ class TestRun {
   end() {
     if (this._ended) return;
     this._ended = true;
+    _activeTestRuns.delete(this._id);
     rpc.fireAndForget('tests.endTestRun', {
       runId: this._id,
       controllerId: this._controllerId,
@@ -584,6 +587,23 @@ const tests = {
         runTests: (request, token) => {
           const req = request || {};
           let profile = req.profileId ? controller._profiles.get(req.profileId) : undefined;
+          const requestedKind = typeof req.kind === 'number' ? req.kind : undefined;
+          if (!profile && requestedKind !== undefined) {
+            for (const p of controller._profiles.values()) {
+              if (p.kind === requestedKind && p.isDefault) {
+                profile = p;
+                break;
+              }
+            }
+          }
+          if (!profile && requestedKind !== undefined) {
+            for (const p of controller._profiles.values()) {
+              if (p.kind === requestedKind) {
+                profile = p;
+                break;
+              }
+            }
+          }
           if (!profile) {
             for (const p of controller._profiles.values()) {
               if (p.isDefault) {
@@ -600,6 +620,15 @@ const tests = {
           }
           return undefined;
         },
+        cancelTestRun: (runId) => {
+          const targetId = typeof runId === 'string' ? runId : (runId && runId.runId);
+          const run = targetId ? _activeTestRuns.get(targetId) : undefined;
+          if (run && !run._ended && run._controllerId === id) {
+            run._cts.cancel();
+            return { cancelled: true, runId: targetId };
+          }
+          return { cancelled: false, runId: targetId || null };
+        },
         loadDetailedCoverage: (testRun, fileCoverage, token) => {
           for (const p of controller._profiles.values()) {
             if (typeof p.loadDetailedCoverage === 'function') {
@@ -609,7 +638,7 @@ const tests = {
           return [];
         },
       },
-      ['resolveChildren', 'refreshTests', 'runTests', 'loadDetailedCoverage'],
+      ['resolveChildren', 'refreshTests', 'runTests', 'cancelTestRun', 'loadDetailedCoverage'],
       { selector: id, id, label }
     );
 

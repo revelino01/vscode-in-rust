@@ -4083,6 +4083,38 @@ impl LanguageFeatureBridge {
             .await
     }
 
+    pub async fn request_run_tests_with_options(
+        &self,
+        controller_id: &str,
+        options: &crate::testing::ExtTestRunRequestOptions,
+    ) -> Result<serde_json::Value, String> {
+        self.test_manager
+            .request_run_tests_with_options(&self.rpc_bridge, controller_id, options)
+            .await
+    }
+
+    pub async fn request_cancel_test_run(
+        &self,
+        controller_id: &str,
+        run_id: &str,
+    ) -> Result<serde_json::Value, String> {
+        self.test_manager
+            .request_cancel_test_run(&self.rpc_bridge, controller_id, run_id)
+            .await
+    }
+
+    pub async fn request_deserialize_webview_panel(
+        &self,
+        view_type: &str,
+        panel_id: &str,
+        title: &str,
+        state: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        self.webview_manager
+            .request_deserialize_webview_panel(&self.rpc_bridge, view_type, panel_id, title, state)
+            .await
+    }
+
     pub async fn request_auth_sessions(
         &self,
         provider_id: &str,
@@ -4579,6 +4611,13 @@ impl LanguageFeatureBridge {
                         }
                     }
                 }
+                if matches!(
+                    method,
+                    "window.registerWebviewPanelSerializer"
+                        | "window.unregisterWebviewPanelSerializer"
+                ) {
+                    let _ = self.webview_manager.handle_rpc_call(method, params.clone());
+                }
                 return self
                     .window_manager
                     .handle_rpc_call(method, params)
@@ -4650,7 +4689,8 @@ impl LanguageFeatureBridge {
             | "window.writeTerminalPty"
             | "window.closeTerminalPty"
             | "window.overrideTerminalPtyDimensions"
-            | "window.changeTerminalPtyName" => {
+            | "window.changeTerminalPtyName"
+            | "window.setTerminalAppearance" => {
                 return self
                     .terminal_manager
                     .handle_rpc_call(method, params)
@@ -4660,10 +4700,14 @@ impl LanguageFeatureBridge {
             | "window.setWebviewHtml"
             | "window.setWebviewTitle"
             | "window.postMessageToWebview"
+            | "window.receiveMessageFromWebview"
             | "window.disposeWebviewPanel"
             | "window.revealWebviewPanel"
             | "window.resolveWebviewResource"
-            | "window.asWebviewUri" => {
+            | "window.asWebviewUri"
+            | "window.setWebviewState"
+            | "window.getWebviewState"
+            | "window.markWebviewReady" => {
                 return self
                     .webview_manager
                     .handle_rpc_call(method, params.clone())

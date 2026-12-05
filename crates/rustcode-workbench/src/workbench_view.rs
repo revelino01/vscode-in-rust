@@ -31,10 +31,15 @@ use crate::search::{SearchAction, SearchEditorView, SearchInputFocus, SearchView
 use crate::settings_ui::{SettingsFocus, SettingsUiView};
 use crate::statusbar::{StatusBar, StatusBarAction, StatusBarAlignment, StatusBarItem, StatusBarView};
 use crate::terminal_panel::{TerminalAction, TerminalPanelView};
-use crate::testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView};
+use crate::testing::{
+    decode_test_uri_to_path, LineCoverageStatus, TestingAction, TestingSidebarView,
+};
 use crate::titlebar::{TitleBarAction, TitleBarView};
 use crate::trust_ui::TrustManagerAction;
-use crate::webview::{WebviewEditorView, WebviewElementKind};
+use crate::webview::{
+    PdfPreviewView, SimpleBrowserView, WebviewEditorView, WebviewElementKind,
+};
+use crate::window::terminal_wiring::terminal_id_from_editor_uri;
 use crate::workspace::Workspace;
 use parking_lot::RwLock;
 use rustcode_base::context_key::ContextKeyService;
@@ -144,6 +149,10 @@ pub struct WorkbenchView {
     pub disassembly_views: HashMap<String, DisassemblyView>,
     /// Open Debug Binary Memory Hex tab views keyed by tab URI.
     pub memory_views: HashMap<String, MemoryHexView>,
+    /// Open built-in Simple Browser tab views keyed by `simple-browser://` tab URI.
+    pub simple_browsers: HashMap<String, SimpleBrowserView>,
+    /// Open built-in read-only PDF Preview tab views keyed by `file://*.pdf` tab URI.
+    pub pdf_previews: HashMap<String, PdfPreviewView>,
     /// Inline Peek Call/Type Hierarchy widget rendered over the active editor.
     pub peek_hierarchy: PeekHierarchyWidget,
     /// Inline Git Gutter Diff Peek widget rendered over the active editor.
@@ -227,6 +236,8 @@ impl WorkbenchView {
             search_editors: HashMap::new(),
             disassembly_views: HashMap::new(),
             memory_views: HashMap::new(),
+            simple_browsers: HashMap::new(),
+            pdf_previews: HashMap::new(),
             peek_hierarchy: PeekHierarchyWidget::new(),
             gutter_diff_peek: GutterDiffPeekView::new(),
             debug_hover: DebugHoverModel::new(),
@@ -297,6 +308,10 @@ impl WorkbenchView {
                             self.search_editors.contains_key(&t.uri)
                                 || self.editor_area.diff_editors.contains_key(&t.uri)
                                 || self.editor_area.merge_editors.contains_key(&t.uri)
+                                || self.editor_area.notebooks.contains_key(&t.uri)
+                                || self.simple_browsers.contains_key(&t.uri)
+                                || self.pdf_previews.contains_key(&t.uri)
+                                || terminal_id_from_editor_uri(&t.uri).is_some()
                         })
             }
             FocusedRegion::Panel => {
@@ -357,6 +372,30 @@ impl WorkbenchView {
             }
             FocusedRegion::Editor => {
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                if let Some(tab) = self.editor_area.model.current_group_ref().active_tab() {
+                    if let Some(nb) = self.editor_area.notebooks.get(&tab.uri) {
+                        if let Some(area) = nb.active_ime_cursor_area() {
+                            return Some(area);
+                        }
+                    }
+                    if terminal_id_from_editor_uri(&tab.uri).is_some() {
+                        let gid = self.editor_area.model.active_group_id();
+                        let group_rect = self
+                            .editor_area
+                            .model
+                            .compute_group_rects(eff_editor_rect)
+                            .into_iter()
+                            .find(|(id, _)| *id == gid)
+                            .map(|(_, r)| r)
+                            .unwrap_or(eff_editor_rect);
+                        let content_rect = self
+                            .editor_area
+                            .content_rect_for_group(gid, group_rect);
+                        return self
+                            .terminal_panel
+                            .ime_cursor_area(content_rect, &eff_terminal);
+                    }
+                }
                 self.editor_area
                     .ime_cursor_area(eff_editor_rect, &eff_editor)
             }
@@ -559,6 +598,7 @@ impl WorkbenchView {
             || self.status_bar.has_overlay_open()
             || self.peek_hierarchy.is_open
             || self.gutter_diff_peek.is_open
+            || self.testing_view.is_peek_open()
             || (self.layout.title_bar_visible && self.title_bar.is_dropdown_open())
     }
 
@@ -729,7 +769,10 @@ impl WorkbenchView {
         if self.status_bar.has_overlay_open() {
             return CursorShape::Pointer;
         }
-        if self.peek_hierarchy.is_open || self.gutter_diff_peek.is_open {
+        if self.peek_hierarchy.is_open
+            || self.gutter_diff_peek.is_open
+            || self.testing_view.is_peek_open()
+        {
             return CursorShape::Pointer;
         }
 
@@ -1272,9 +1315,13 @@ impl WorkbenchView {
                 "debug_console" => 2,
                 "terminal" => 3,
                 "ports" => 4,
+                "test_results" => 5,
                 _ => 10,
             }
         };
+        if !placed.iter().any(|(id, _)| id == "test_results") {
+            placed.push(("test_results".to_string(), "TEST RESULTS".to_string()));
+        }
         placed.sort_by_key(|(id, _)| priority(id));
 
         let active_norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
@@ -1328,6 +1375,9 @@ impl WorkbenchView {
                 .terminal_panel
                 .render_with_fonts(rect, theme, ui_font, terminal_font, scene),
             "ports" => self.ports_view.render(rect, theme, ui_font, scene),
+            "test_results" => self
+                .testing_view
+                .render_results_panel(rect, theme, ui_font, scene),
             "outline" => {
                 scene.push_finite_quad(Quad::new(rect).with_background(theme.sidebar_bg));
                 let symbols = self.secondary_sidebar_outline_items();
@@ -1650,6 +1700,7 @@ impl WorkbenchView {
                 }
                 res
             }
+            "test_results" => self.testing_view.handle_results_panel_event(event, rect),
             "outline" => {
                 if let InputEvent::MouseDown(mouse) = event {
                     if rect.contains(mouse.position) {
@@ -1757,6 +1808,9 @@ impl WorkbenchView {
         if self.search_editors.contains_key(&uri)
             || self.disassembly_views.contains_key(&uri)
             || self.memory_views.contains_key(&uri)
+            || self.simple_browsers.contains_key(&uri)
+            || self.pdf_previews.contains_key(&uri)
+            || terminal_id_from_editor_uri(&uri).is_some()
         {
             Some(uri)
         } else {
@@ -1809,6 +1863,18 @@ impl WorkbenchView {
         }
         if let Some(mv) = self.memory_views.get_mut(&uri) {
             return Some(mv.handle_event(event, content_rect));
+        }
+        if let Some(sb) = self.simple_browsers.get_mut(&uri) {
+            return Some(sb.handle_event(event, content_rect));
+        }
+        if let Some(pdf) = self.pdf_previews.get_mut(&uri) {
+            return Some(pdf.handle_event(event, content_rect));
+        }
+        if let Some(term_id) = terminal_id_from_editor_uri(&uri).map(str::to_string) {
+            return Some(
+                self.terminal_panel
+                    .handle_editor_terminal_event(&term_id, event, content_rect),
+            );
         }
         None
     }
@@ -3068,12 +3134,67 @@ impl View for WorkbenchView {
         self.editor_area
             .render_with_fonts(eff_editor_rect, theme, ui_font, &eff_editor_font, scene);
 
-        // 4b. Render Phase 5/6 custom editor tab views (Search Editor, Disassembly, Memory Hex)
+        // 4a-cov. Render editor gutter code coverage bars (Covered=green, Uncovered=red, Partial=amber)
+        if eff_editor_rect.is_finite_positive() {
+            let line_h = eff_editor_font.line_height.max(1.0);
+            for (group_id, group_rect) in self.editor_area.model.compute_group_rects(eff_editor_rect)
+            {
+                let Some(tab_uri) = self
+                    .editor_area
+                    .model
+                    .group_by_id(group_id)
+                    .and_then(|g| g.active_tab())
+                    .map(|t| t.uri.clone())
+                else {
+                    continue;
+                };
+                let markers = self.testing_view.gutter_coverage_for_uri(&tab_uri);
+                if markers.is_empty() {
+                    continue;
+                }
+                let scroll_top = self
+                    .editor_area
+                    .split_editors
+                    .get(&(group_id, tab_uri.clone()))
+                    .or_else(|| self.editor_area.editors.get(&tab_uri))
+                    .map(|ed| ed.scroll_top)
+                    .unwrap_or(0.0);
+                let content_rect = self
+                    .editor_area
+                    .content_rect_for_group(group_id, group_rect);
+                if !content_rect.is_finite_positive() {
+                    continue;
+                }
+                let bar_x = content_rect.min_x() + 2.0;
+                let bar_w = 3.0f32.min(content_rect.width());
+                for marker in markers {
+                    let y = content_rect.min_y() + (marker.line_0based as f32) * line_h - scroll_top;
+                    if y + line_h <= content_rect.min_y() || y >= content_rect.max_y() {
+                        continue;
+                    }
+                    let color = match marker.status {
+                        LineCoverageStatus::Covered => Rgba::new(0.24, 0.72, 0.36, 0.90),
+                        LineCoverageStatus::Uncovered => Rgba::new(0.86, 0.28, 0.28, 0.90),
+                        LineCoverageStatus::Partial => Rgba::new(0.90, 0.72, 0.20, 0.90),
+                    };
+                    let top = y.max(content_rect.min_y());
+                    let bottom = (y + line_h).min(content_rect.max_y());
+                    let bar_rect = Rect::from_xywh(bar_x, top, bar_w, (bottom - top).max(0.0));
+                    scene.push_finite_quad(Quad::new(bar_rect).with_background(color));
+                }
+            }
+        }
+
+        // 4b. Render custom editor tab views (Search Editor, Disassembly, Memory Hex, Simple Browser, PDF, Terminal)
         if eff_editor_rect.is_finite_positive()
             && (!self.search_editors.is_empty()
                 || !self.disassembly_views.is_empty()
-                || !self.memory_views.is_empty())
+                || !self.memory_views.is_empty()
+                || !self.simple_browsers.is_empty()
+                || !self.pdf_previews.is_empty()
+                || !self.terminal_panel.editor_terminal_descriptors().is_empty())
         {
+            let active_group_id = self.editor_area.model.active_group_id();
             for (group_id, group_rect) in self.editor_area.model.compute_group_rects(eff_editor_rect)
             {
                 let Some(uri) = self.active_special_tab_uri(group_id) else {
@@ -3091,11 +3212,26 @@ impl View for WorkbenchView {
                     dv.render(content_rect, theme, &eff_editor_font, scene);
                 } else if let Some(mv) = self.memory_views.get(&uri) {
                     mv.render(content_rect, theme, &eff_editor_font, scene);
+                } else if let Some(sb) = self.simple_browsers.get(&uri) {
+                    sb.render(content_rect, theme, ui_font, scene);
+                } else if let Some(pdf) = self.pdf_previews.get(&uri) {
+                    pdf.render(content_rect, theme, ui_font, scene);
+                } else if let Some(term_id) = terminal_id_from_editor_uri(&uri) {
+                    let focused =
+                        self.focused_region == FocusedRegion::Editor && group_id == active_group_id;
+                    self.terminal_panel.render_editor_terminal(
+                        term_id,
+                        content_rect,
+                        focused,
+                        theme,
+                        &eff_terminal_font,
+                        scene,
+                    );
                 }
             }
         }
 
-        // 4c. Inline editor overlays (Peek Hierarchy, Git Gutter Diff Peek, Debug Hover)
+        // 4c. Inline editor overlays (Peek Hierarchy, Git Gutter Diff Peek, Test Failure Peek, Debug Hover)
         if self.peek_hierarchy.is_open && eff_editor_rect.is_finite_positive() {
             let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
             self.peek_hierarchy
@@ -3105,6 +3241,11 @@ impl View for WorkbenchView {
             let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
             self.gutter_diff_peek
                 .render(peek_rect, theme, &eff_editor_font, scene);
+        }
+        if self.testing_view.is_peek_open() && eff_editor_rect.is_finite_positive() {
+            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            self.testing_view
+                .render_peek(peek_rect, theme, &eff_editor_font, scene);
         }
         if self.debug_hover.is_visible && eff_editor_rect.is_finite_positive() {
             self.debug_hover
@@ -3721,6 +3862,14 @@ impl View for WorkbenchView {
             let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
             let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
             let res = self.gutter_diff_peek.handle_event(event, peek_rect);
+            if res == EventResult::Consumed {
+                return EventResult::Consumed;
+            }
+        }
+        if self.testing_view.is_peek_open() {
+            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            let res = self.testing_view.handle_peek_event(event, peek_rect);
             if res == EventResult::Consumed {
                 return EventResult::Consumed;
             }

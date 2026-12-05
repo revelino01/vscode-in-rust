@@ -549,6 +549,34 @@ pub struct ExpandedSnippet {
     pub tabstops: Vec<TabstopGroup>,
 }
 
+/// Normalize bare `\n` newlines inside an [`ExpandedSnippet`] to `\r\n` while keeping
+/// every tabstop byte offset strictly synchronized.
+pub fn convert_expanded_snippet_to_crlf(expanded: &mut ExpandedSnippet) {
+    if !expanded.text.contains('\n') {
+        return;
+    }
+    let src = expanded.text.as_str();
+    let mut map = vec![0usize; src.len() + 1];
+    let mut out = String::with_capacity(src.len() + 16);
+    let mut prev_cr = false;
+    for (idx, ch) in src.char_indices() {
+        map[idx] = out.len();
+        if ch == '\n' && !prev_cr {
+            out.push('\r');
+        }
+        out.push(ch);
+        prev_cr = ch == '\r';
+    }
+    map[src.len()] = out.len();
+    for group in &mut expanded.tabstops {
+        for site in &mut group.sites {
+            site.start = map[site.start.min(src.len())];
+            site.end = map[site.end.min(src.len())];
+        }
+    }
+    expanded.text = out;
+}
+
 /// Interactive session managing tabstops, linked mirrors, transforms, and choice dropdown UI state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SnippetSession {
@@ -1368,6 +1396,179 @@ fn parse_snippet_entries(json_str: &str, label: &str) -> Result<Vec<SnippetDefin
 impl SnippetRegistry {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct a [`SnippetRegistry`] pre-populated with built-in language snippets
+    /// (Rust, TypeScript/JavaScript/JSX/TSX, Python, Go, HTML, etc.) supporting tabstops,
+    /// linked mirrors, choices, multiline indentation, and `$TM_*` variables.
+    pub fn with_builtins() -> Self {
+        let mut reg = Self::new();
+        let add = |reg: &mut Self, lang: &str, name: &str, prefix: &str, body: &str, desc: &str| {
+            reg.register_snippet(
+                lang,
+                SnippetDefinition {
+                    name: name.to_string(),
+                    prefixes: vec![prefix.to_string()],
+                    body: body.to_string(),
+                    description: Some(desc.to_string()),
+                    scope: Some(lang.to_string()),
+                },
+            );
+        };
+
+        // Rust built-in snippets
+        add(
+            &mut reg,
+            "rust",
+            "Function",
+            "fn",
+            "fn ${1:name}(${2:arg}: ${3:Type}) {\n    $0\n}",
+            "Define a Rust function",
+        );
+        add(
+            &mut reg,
+            "rust",
+            "Public Function",
+            "pfn",
+            "pub fn ${1:name}(${2:arg}: ${3|i32,u64,usize,String,&str|}) -> ${4:()} {\n    $0\n}",
+            "Define a public Rust function with choice return/param types",
+        );
+        add(
+            &mut reg,
+            "rust",
+            "Test Function",
+            "test",
+            "#[test]\nfn ${1:test_name}() {\n    $0\n}",
+            "Define a Rust unit test",
+        );
+        add(
+            &mut reg,
+            "rust",
+            "Struct & Impl",
+            "struct",
+            "#[derive(Debug, Clone)]\npub struct ${1:Name} {\n    pub ${2:field}: ${3:String},\n}\n\nimpl $1 {\n    pub fn new(${2}: ${3}) -> Self {\n        Self { ${2} }\n    }\n    $0\n}",
+            "Define a Rust struct with mirrored impl block",
+        );
+        add(
+            &mut reg,
+            "rust",
+            "Println",
+            "pln",
+            "println!(\"${1:{:?}}\", ${2:value});$0",
+            "Print formatted line to stdout",
+        );
+        add(
+            &mut reg,
+            "rust",
+            "Match Expression",
+            "match",
+            "match ${1:expr} {\n    ${2:pattern} => ${3:todo!()},\n    _ => $0,\n}",
+            "Match expression",
+        );
+
+        // JavaScript / TypeScript / JSX / TSX built-in snippets
+        for lang in ["javascript", "typescript", "javascriptreact", "typescriptreact"] {
+            add(
+                &mut reg,
+                lang,
+                "Function Declaration",
+                "fn",
+                "function ${1:name}(${2:params}) {\n  $0\n}",
+                "Declare a function",
+            );
+            add(
+                &mut reg,
+                lang,
+                "Arrow Function",
+                "afn",
+                "const ${1:name} = (${2:params}) => {\n  $0\n};",
+                "Declare an arrow function",
+            );
+            add(
+                &mut reg,
+                lang,
+                "Console Log",
+                "clg",
+                "console.${1|log,warn,error,debug|}(${2:value});$0",
+                "Log output to console",
+            );
+            add(
+                &mut reg,
+                lang,
+                "If Else",
+                "ife",
+                "if (${1:condition}) {\n  ${2}\n} else {\n  $0\n}",
+                "If-else block",
+            );
+        }
+        for lang in ["javascriptreact", "typescriptreact"] {
+            add(
+                &mut reg,
+                lang,
+                "React Function Component",
+                "rfc",
+                "export function ${1:${TM_FILENAME_BASE}}() {\n  return (\n    <div>$0</div>\n  );\n}",
+                "Create a React function component named after the current file",
+            );
+        }
+
+        // Python built-in snippets
+        add(
+            &mut reg,
+            "python",
+            "Function Definition",
+            "def",
+            "def ${1:name}(${2:args}):\n    ${3:pass}$0",
+            "Define a Python function",
+        );
+        add(
+            &mut reg,
+            "python",
+            "Class Definition",
+            "class",
+            "class ${1:ClassName}:\n    def __init__(self${2:, arg}):\n        $0",
+            "Define a Python class",
+        );
+        add(
+            &mut reg,
+            "python",
+            "Main Guard",
+            "ifmain",
+            "if __name__ == \"__main__\":\n    $0",
+            "Python main entry point guard",
+        );
+
+        // Go built-in snippets
+        add(
+            &mut reg,
+            "go",
+            "Function",
+            "func",
+            "func ${1:name}(${2:params}) ${3:error} {\n\t$0\n}",
+            "Define a Go function",
+        );
+        add(
+            &mut reg,
+            "go",
+            "If Err != Nil",
+            "iferr",
+            "if err != nil {\n\treturn ${1:err}\n}$0",
+            "Check Go error",
+        );
+
+        reg
+    }
+
+    /// Merge all user or extension snippets from `other` into this registry.
+    pub fn merge_from(&mut self, other: &SnippetRegistry) {
+        for (lang, defs) in &other.by_language {
+            self.by_language
+                .entry(lang.clone())
+                .or_default()
+                .extend(defs.iter().cloned());
+        }
+        self.global_snippets
+            .extend(other.global_snippets.iter().cloned());
     }
 
     pub fn register_snippet(&mut self, language_id: &str, def: SnippetDefinition) {

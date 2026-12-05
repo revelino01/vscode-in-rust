@@ -1062,9 +1062,7 @@ impl TextDocument {
             .map(|s| s.to_string())
             .or_else(|| {
                 path.as_ref()
-                    .and_then(|p| p.extension())
-                    .and_then(|e| e.to_str())
-                    .map(rustcode_base::map_ext_to_lang_id)
+                    .map(|p| rustcode_base::map_path_to_lang_id(&p.to_string_lossy()).to_string())
             })
             .unwrap_or_else(|| "plaintext".to_string());
 
@@ -1122,6 +1120,16 @@ impl TextDocument {
 
     pub fn set_encoding(&mut self, encoding: TextEncoding) {
         self.encoding = encoding;
+    }
+
+    /// Update the document's file path and re-detect its canonical VS Code language ID
+    /// from the filename/extension via [`rustcode_base::map_path_to_lang_id`].
+    pub fn set_path(&mut self, path: Option<PathBuf>) {
+        self.language_id = path
+            .as_ref()
+            .map(|p| rustcode_base::map_path_to_lang_id(&p.to_string_lossy()).to_string())
+            .unwrap_or_else(|| "plaintext".to_string());
+        self.path = path;
     }
 
     pub fn eol(&self) -> EndOfLine {
@@ -1486,18 +1494,18 @@ mod tests {
         for (filename, expected) in [
             ("main.rs", "rust"),
             ("app.js", "javascript"),
-            ("app.jsx", "javascript"),
+            ("app.jsx", "javascriptreact"),
             ("app.mjs", "javascript"),
             ("app.cjs", "javascript"),
             ("app.ts", "typescript"),
-            ("app.tsx", "typescript"),
+            ("app.tsx", "typescriptreact"),
             ("app.mts", "typescript"),
             ("app.cts", "typescript"),
             ("script.py", "python"),
             ("script.pyw", "python"),
             ("stubs.pyi", "python"),
             ("data.json", "json"),
-            ("settings.jsonc", "json"),
+            ("settings.jsonc", "jsonc"),
             ("README.md", "markdown"),
             ("notes.markdown", "markdown"),
             ("server.go", "go"),
@@ -1512,8 +1520,8 @@ mod tests {
             ("page.html", "html"),
             ("page.htm", "html"),
             ("style.css", "css"),
-            ("theme.scss", "css"),
-            ("base.less", "css"),
+            ("theme.scss", "scss"),
+            ("base.less", "less"),
             ("Cargo.toml", "toml"),
             ("deploy.yaml", "yaml"),
             ("deploy.yml", "yaml"),
@@ -1526,12 +1534,63 @@ mod tests {
             ("NOTES.TXT", "plaintext"),
             ("WIDGET.CPP", "cpp"),
             ("archive.xyz", "plaintext"),
-            ("Makefile", "plaintext"),
+            ("Makefile", "makefile"),
+            ("Dockerfile", "dockerfile"),
+            ("CMakeLists.txt", "cmake"),
+            (".gitignore", "ignore"),
+            (".env", "properties"),
+            ("Cargo.lock", "toml"),
+            ("Jenkinsfile", "groovy"),
         ] {
             let doc = TextDocument::new("", Some(PathBuf::from(filename)), None);
             assert_eq!(doc.language_id, expected, "mismatch for {filename}");
         }
         assert_eq!(TextDocument::new("", None, None).language_id, "plaintext");
+    }
+
+    #[test]
+    fn test_document_filename_detection_open_sync_async_and_set_path() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rustcode_doc_lang_test_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let fs = FileSystemService::new();
+
+        let dockerfile = tmp_dir.join("Dockerfile");
+        std::fs::write(&dockerfile, "FROM rust:1.80\n").unwrap();
+        let doc_sync = TextDocument::open_sync(&fs, &dockerfile).unwrap();
+        assert_eq!(doc_sync.language_id, "dockerfile");
+
+        let cmake = tmp_dir.join("CMakeLists.txt");
+        std::fs::write(&cmake, "cmake_minimum_required(VERSION 3.20)\n").unwrap();
+        let doc_async = {
+            let waker = std::task::Waker::noop();
+            let mut cx = std::task::Context::from_waker(waker);
+            let mut fut = std::pin::pin!(TextDocument::open_async(&cmake));
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(res) => res.unwrap(),
+                std::task::Poll::Pending => panic!("open_async should resolve immediately"),
+            }
+        };
+        assert_eq!(doc_async.language_id, "cmake");
+
+        let mut doc = TextDocument::new("body {}", None, None);
+        assert_eq!(doc.language_id, "plaintext");
+        doc.set_path(Some(PathBuf::from("src/App.tsx")));
+        assert_eq!(doc.language_id, "typescriptreact");
+        doc.set_path(Some(PathBuf::from("Cargo.lock")));
+        assert_eq!(doc.language_id, "toml");
+        doc.set_path(Some(PathBuf::from(".gitignore")));
+        assert_eq!(doc.language_id, "ignore");
+        doc.set_path(Some(PathBuf::from(".env")));
+        assert_eq!(doc.language_id, "properties");
+        doc.set_path(Some(PathBuf::from("Jenkinsfile")));
+        assert_eq!(doc.language_id, "groovy");
+        doc.set_path(None);
+        assert_eq!(doc.language_id, "plaintext");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]

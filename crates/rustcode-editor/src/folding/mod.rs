@@ -84,12 +84,19 @@ impl FoldingPersistenceState {
     pub const CURRENT_VERSION: u32 = 1;
 }
 
+#[derive(Debug, Clone)]
+struct RegexFoldingMarkers {
+    start: std::sync::Arc<fancy_regex::Regex>,
+    end: std::sync::Arc<fancy_regex::Regex>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FoldingModel {
     ranges: Vec<FoldingRange>,
     lsp_ranges: Vec<FoldingRange>,
     manual_ranges: Vec<FoldingRange>,
     custom_markers: Option<FoldingMarkers>,
+    regex_markers: Option<RegexFoldingMarkers>,
     pub collapsed: BTreeSet<usize>,
 }
 
@@ -131,9 +138,37 @@ impl FoldingModel {
         !self.collapsed.is_empty()
     }
 
-    /// Set custom marker folding pairs (from `language-configuration.json` `folding.markers`).
+    /// Set custom marker folding pairs (substring match).
     pub fn set_custom_markers(&mut self, markers: Option<FoldingMarkers>) {
         self.custom_markers = markers;
+    }
+
+    /// Set regex-based folding start/end markers (from `language-configuration.json` `folding.markers`).
+    pub fn set_regex_markers(&mut self, start_pattern: Option<&str>, end_pattern: Option<&str>) {
+        self.regex_markers = match (start_pattern, end_pattern) {
+            (Some(s), Some(e)) if !s.is_empty() && !e.is_empty() => {
+                match (fancy_regex::Regex::new(s), fancy_regex::Regex::new(e)) {
+                    (Ok(start), Ok(end)) => Some(RegexFoldingMarkers {
+                        start: std::sync::Arc::new(start),
+                        end: std::sync::Arc::new(end),
+                    }),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+    }
+
+    /// Sync folding markers directly from a [`crate::language_config::FoldingMarkers`] definition.
+    pub fn set_language_folding_markers(
+        &mut self,
+        markers: Option<&crate::language_config::FoldingMarkers>,
+    ) {
+        let Some(m) = markers else {
+            self.regex_markers = None;
+            return;
+        };
+        self.set_regex_markers(m.start.as_deref(), m.end.as_deref());
     }
 
     /// Supply ranges received from LSP `textDocument/foldingRange`.
@@ -652,7 +687,12 @@ impl FoldingModel {
                 .cloned()
                 .collect()
         } else {
-            detect_ranges(buf, language_id, self.custom_markers.as_ref())
+            detect_ranges(
+                buf,
+                language_id,
+                self.custom_markers.as_ref(),
+                self.regex_markers.as_ref(),
+            )
         };
         for mr in &self.manual_ranges {
             if mr.end_line < line_count && mr.end_line > mr.start_line {
@@ -719,6 +759,7 @@ fn detect_ranges(
     buf: &PieceTable,
     language_id: Option<&str>,
     custom_markers: Option<&FoldingMarkers>,
+    regex_markers: Option<&RegexFoldingMarkers>,
 ) -> Vec<FoldingRange> {
     let lang = language_id.unwrap_or("plaintext").to_ascii_lowercase();
     let line_count = buf.line_count();
@@ -744,7 +785,12 @@ fn detect_ranges(
         }
     };
 
-    ranges.extend(detect_marker_ranges(buf, line_count, custom_markers));
+    ranges.extend(detect_marker_ranges(
+        buf,
+        line_count,
+        custom_markers,
+        regex_markers,
+    ));
     ranges
 }
 
@@ -752,12 +798,27 @@ fn detect_marker_ranges(
     buf: &PieceTable,
     line_count: usize,
     custom: Option<&FoldingMarkers>,
+    regex: Option<&RegexFoldingMarkers>,
 ) -> Vec<FoldingRange> {
     let mut ranges = Vec::new();
     let mut stack: Vec<usize> = Vec::new();
 
     for line_idx in 0..line_count {
         let line = buf.get_line_content(line_idx).unwrap_or_default();
+        if let Some(rm) = regex {
+            if rm.start.is_match(&line).unwrap_or(false) {
+                stack.push(line_idx);
+                continue;
+            }
+            if rm.end.is_match(&line).unwrap_or(false) {
+                if let Some(start) = stack.pop() {
+                    if line_idx > start {
+                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                    }
+                }
+                continue;
+            }
+        }
         let trimmed = line.trim();
         if let Some(m) = custom {
             if !m.start_marker.is_empty() && trimmed.contains(&m.start_marker) {

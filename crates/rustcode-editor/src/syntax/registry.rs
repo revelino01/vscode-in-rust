@@ -66,6 +66,7 @@ pub struct GrammarRegistry {
     grammars_by_ext: RwLock<HashMap<String, Arc<dyn Grammar>>>,
     grammars_by_scope: RwLock<HashMap<String, Arc<dyn Grammar>>>,
     builtin_tm_by_scope: RwLock<HashMap<String, Arc<TextMateGrammar>>>,
+    language_configs: RwLock<HashMap<String, crate::language_config::LanguageConfiguration>>,
     tm_repository: Arc<TextMateRepository>,
     default_grammar: Arc<dyn Grammar>,
 }
@@ -85,6 +86,7 @@ impl GrammarRegistry {
             grammars_by_ext: RwLock::new(HashMap::new()),
             grammars_by_scope: RwLock::new(HashMap::new()),
             builtin_tm_by_scope: RwLock::new(HashMap::new()),
+            language_configs: RwLock::new(HashMap::new()),
             tm_repository,
             default_grammar,
         };
@@ -330,6 +332,60 @@ impl GrammarRegistry {
             }
         }
         self.default_grammar.clone()
+    }
+
+    /// Register an extension or user-provided `language-configuration.json` override for `language_id`.
+    pub fn register_language_config(
+        &self,
+        language_id: &str,
+        cfg: crate::language_config::LanguageConfiguration,
+    ) {
+        self.language_configs
+            .write()
+            .insert(language_id.to_string(), cfg);
+    }
+
+    /// Parse and register a `language-configuration.json` (JSONC) string for `language_id`.
+    pub fn register_language_config_from_json(
+        &self,
+        language_id: &str,
+        json: &str,
+    ) -> Result<(), String> {
+        let cfg = crate::language_config::LanguageConfiguration::from_json_str(json)?;
+        self.register_language_config(language_id, cfg);
+        Ok(())
+    }
+
+    /// Load and register a `language-configuration.json` file from disk for `language_id`.
+    pub fn register_language_config_from_file(
+        &self,
+        language_id: &str,
+        path: &Path,
+    ) -> Result<(), String> {
+        let cfg = crate::language_config::LanguageConfiguration::from_file(path)?;
+        self.register_language_config(language_id, cfg);
+        Ok(())
+    }
+
+    /// Look up the effective [`LanguageConfiguration`] for `language_id`, checking
+    /// extension-registered overrides first and falling back to built-in language configs.
+    pub fn language_config(
+        &self,
+        language_id: &str,
+    ) -> Option<crate::language_config::LanguageConfiguration> {
+        if let Some(cfg) = self.language_configs.read().get(language_id) {
+            return Some(cfg.clone());
+        }
+        crate::language_config::LanguageConfigurationRegistry::get_builtin(language_id).cloned()
+    }
+
+    /// Look up the effective [`LanguageConfiguration`] for a file path or filename.
+    pub fn language_config_for_path(
+        &self,
+        path: &Path,
+    ) -> Option<crate::language_config::LanguageConfiguration> {
+        let lang_id = rustcode_base::map_path_to_lang_id(&path.to_string_lossy());
+        self.language_config(lang_id)
     }
 }
 

@@ -960,6 +960,14 @@ impl FindReplaceWidget {
                     }
                 }
             }
+            KeyCode::Space if !ctrl_or_meta && !key.modifiers.alt => {
+                if self.insert_into_active(" ") {
+                    match self.focus {
+                        FindReplaceFocus::FindInput => outcome.query_changed = true,
+                        FindReplaceFocus::ReplaceInput => outcome.replacement_changed = true,
+                    }
+                }
+            }
             KeyCode::Char(c) if !ctrl_or_meta && !key.modifiers.alt => {
                 let s = match &key.text {
                     Some(t) if !t.is_empty() => t.clone(),

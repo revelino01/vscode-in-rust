@@ -17,41 +17,53 @@ pub mod syntax;
 pub mod view;
 pub mod viewmodel;
 
-pub const LARGE_FILE_BYTE_THRESHOLD: usize = 4 * 1024 * 1024;
-pub const LARGE_FILE_LINE_THRESHOLD: usize = 50_000;
+pub const LARGE_FILE_BYTE_THRESHOLD: usize = 20 * 1024 * 1024;
+pub const LARGE_FILE_LINE_THRESHOLD: usize = 300_000;
 
 pub use completion::{
-    expand_snippet, fuzzy_match, AutocompleteWidget, CompletionItem, CompletionItemKind,
-    CompletionList,
+    expand_snippet, fuzzy_match, should_trigger_quick_suggest, AutocompleteWidget, CompletionItem,
+    CompletionItemExtras, CompletionItemKind, CompletionList, CompletionResolveHook,
+    CompletionTextEdit, QuickSuggestionsConfig, ResolvedCompletionItem,
 };
 pub use cursor::{CursorState, Position, Range, RangeEdit, Selection};
 pub use diff::{
-    myers_diff, DiffCell, DiffChange, DiffEditorView, DiffModel, DiffOpKind, DiffViewMode, EditOp,
-    InlineDiffRow, SideBySideDiffRow,
+    compute_full_diff, compute_hidden_regions, compute_line_diff, compute_line_hunks,
+    compute_word_diff, detect_moved_blocks, myers_diff, myers_linear_hunks, split_diff_lines,
+    DiffCell, DiffChange, DiffEditorView, DiffHunkAction, DiffModel, DiffOpKind, DiffPane,
+    DiffViewMode, EditOp, FullDiffResult, HiddenRegion, HunkStagePatch, InlineDiffRow, LineHunk,
+    LineWordDiff, MovedBlock, SideBySideDiffRow, WordSpan,
 };
 pub use document::{
     AutoSaveConfig, AutoSaveMode, AutoSaveService, EndOfLine, TextDocument, TextEncoding,
 };
 pub use find_replace::{
-    FindMatch, FindReplaceClickTarget, FindReplaceFocus, FindReplaceLayout, FindReplaceWidget,
+    FindInputState, FindMatch, FindMatchMarker, FindReplaceAction, FindReplaceClickTarget,
+    FindReplaceFocus, FindReplaceKeyOutcome, FindReplaceLayout, FindReplaceWidget,
 };
-pub use folding::{FoldingModel, FoldingRange, FoldingRangeKind};
-pub use merge::{
-    parse_merge_conflicts, ConflictErrorKind, ConflictLineRange, ConflictParseError,
-    ConflictParseResult, ConflictRegion,
+pub use folding::{
+    FoldingMarkers, FoldingModel, FoldingPersistenceState, FoldingRange, FoldingRangeKind,
+    LspFoldingRange,
 };
 pub use language_config::{
     AutoClosingPair, CommentRule, EnterActionSpec, EnterIndentKind, IndentationRule,
     LanguageConfiguration, LanguageConfigurationRegistry, OnEnterRule,
 };
+pub use merge::{
+    apply_merge_resolutions, parse_merge_conflicts, parse_result_to_chunks,
+    synthesize_conflict_markers, synthesize_conflict_markers_with_labels, ConflictErrorKind,
+    ConflictLineRange, ConflictParseError, ConflictParseResult, ConflictRegion,
+    ConflictResolution, MergeChunk, MergeEditor, ThreeWayMergeEngine, ThreeWayMergeResult,
+};
 pub use model::{
     byte_offset_to_utf16_col, display_col_to_utf16_col, display_x_col_to_utf16_col,
     grapheme_display_width, str_display_width, utf16_col_to_byte_offset, utf16_col_to_display_col,
-    Piece, PieceSource, PieceTable, TextEdit, UndoElement, UndoRedoStack,
+    Piece, PieceSource, PieceTable, TextEdit, TypingEditKind, UndoElement, UndoRedoStack,
+    WorkspaceFileEdit, WorkspaceUndoElement, WorkspaceUndoOutcome, WorkspaceUndoStack,
 };
 pub use snippets::{
-    expand_snippet_with_context, SnippetContext, SnippetDefinition, SnippetNode, SnippetRegistry,
-    SnippetSession, SnippetTransform, TabstopGroup, TabstopSite,
+    convert_expanded_snippet_to_crlf, expand_snippet_with_context, ExpandedSnippet,
+    SnippetContext, SnippetDefinition, SnippetNode, SnippetRegistry, SnippetSession,
+    SnippetTransform, TabstopGroup, TabstopSite,
 };
 pub use syntax::{
     load_textmate_contribution, map_semantic_token_to_scope, map_tm_scope_to_syntax_scope,
@@ -64,16 +76,26 @@ pub use syntax::{
 #[cfg(feature = "desktop")]
 pub use syntax::{TreeSitterDocument, TreeSitterEngine};
 pub use view::{
-    hit_test_codelens, parse_markdown_hover, render_inline_annotations,
-    render_markdown_hover_popover, ClipboardReadFn, ClipboardWriteFn, CommentConfig,
-    ContextMenuAction, ContextMenuItem, DecorationAttachmentStyle, DecorationTypeOptions,
-    EditorAction, EditorCodeLens, EditorCommentThread, EditorContextMenu, EditorDecorationItem,
-    EditorDocumentLink, EditorGutterAction, EditorInlayHint, EditorView, LspHoverInfo,
-    MarkdownBlock, MarkdownSpan, MinimapState, PeekKind, PeekLocationItem, PeekViewWidget,
-    RenameInputWidget, ScrollbarAxis, SignatureEntry, SignatureHelpWidget, SignatureParamInfo,
-    WordWrapMode,
+    codelens_vertical_offset_for_line, compute_codelens_view_zones, compute_sticky_scroll_from_symbols,
+    compute_sticky_scroll_lines, compute_visible_brackets, compute_visible_brackets_with_cursor,
+    hit_test_codelens, hit_test_codelens_above_line, hit_test_sticky_scroll, parse_markdown_hover,
+    render_codelens_view_zone_above_line, render_inline_annotations,
+    render_inline_annotations_themed, render_line_with_inlay_hints, render_markdown_hover_popover,
+    render_sticky_scroll, render_sticky_scroll_with_hover, ActiveBracketGuide, BracketAnalysis,
+    BracketColorConfig, BracketGuide, BracketSpan, ClipboardReadFn, ClipboardWriteFn,
+    CodeLensPlacement, CodeLensViewZone, CommentConfig, ContextMenuAction, ContextMenuItem,
+    DecorationAttachmentStyle, DecorationTypeOptions, EditorAction, EditorCodeLens,
+    EditorCommentThread, EditorContextMenu, EditorDecorationItem, EditorDocumentLink,
+    EditorGutterAction, EditorInlayHint, EditorView, HorizontalBracketGuide, InlayLineLayout,
+    InlayLineSegment, LspHoverInfo, MarkdownBlock, MarkdownSpan, MinimapAutohide,
+    MinimapGitChangeKind, MinimapMarkers, MinimapRenderMode, MinimapSectionHeader, MinimapSide,
+    MinimapState, PeekKind, PeekLocationItem, PeekPreviewEdit, PeekViewWidget, RenameInputWidget,
+    ScrollbarAxis, SignatureEntry, SignatureHelpWidget, SignatureParamInfo, StickyScrollConfig,
+    StickyScrollLine, StickyScrollModel, StickyScrollScopeSource, StickyScrollSymbol,
+    StickyScrollSymbolKind, WordWrapMode, WrappingIndent,
 };
 pub use viewmodel::{
     DecorationKind, DecorationModel, DiagnosticSeverity, EditorDiagnostic, LineDecoration,
+    OverviewRulerMarker, TextEditorDecorationType, VisualLayout, WrapSegment,
 };
 

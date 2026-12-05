@@ -854,6 +854,9 @@ pub struct ThreeWayMergeEngine {
     undo_stack: Vec<Vec<(usize, ConflictResolution)>>,
 }
 
+/// Canonical alias for [`ThreeWayMergeEngine`] used by workbench merge editor integrations.
+pub type MergeEditor = ThreeWayMergeEngine;
+
 impl ThreeWayMergeEngine {
     /// Build a 3-way merge engine directly from stage texts (`base`, `current`, `incoming`).
     pub fn from_stages(base: Option<&str>, current: &str, incoming: &str) -> Self {

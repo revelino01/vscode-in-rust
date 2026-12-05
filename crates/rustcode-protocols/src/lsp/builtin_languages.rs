@@ -128,17 +128,21 @@ pub fn default_language_server_configs() -> Vec<LspServerConfig> {
 }
 
 fn candidate_executable_names(command: &str) -> Vec<String> {
-    let mut names = vec![command.to_string()];
     #[cfg(windows)]
     {
+        let mut names = vec![command.to_string()];
         let lower = command.to_ascii_lowercase();
         if !lower.ends_with(".exe") && !lower.ends_with(".cmd") && !lower.ends_with(".bat") {
             names.push(format!("{}.exe", command));
             names.push(format!("{}.cmd", command));
             names.push(format!("{}.bat", command));
         }
+        names
     }
-    names
+    #[cfg(not(windows))]
+    {
+        vec![command.to_string()]
+    }
 }
 
 fn find_in_dir(dir: &Path, command: &str) -> Option<PathBuf> {

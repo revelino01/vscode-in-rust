@@ -11,7 +11,7 @@ use rustcode_platform::render::Rgba;
 use rustcode_platform::theme::{
     ColorTheme, FontStyle, SemanticTokenMatcher, TextMateThemeMatcher,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 const MAX_LINE_CACHE_ENTRIES: usize = 4096;
@@ -28,6 +28,7 @@ pub struct SyntaxHighlighter {
     theme: ColorTheme,
     tm_matcher: TextMateThemeMatcher,
     sem_matcher: SemanticTokenMatcher,
+    scope_style_cache: HashMap<SyntaxScope, (Rgba, Option<Rgba>, Option<FontStyle>)>,
     cache: BTreeMap<usize, LineCacheEntry>,
     semantic_overlay: Option<SemanticTokenOverlay>,
     /// Optional explicit override for TextMate vs `tree-sitter` tokenization precedence.
@@ -50,6 +51,7 @@ impl SyntaxHighlighter {
             theme,
             tm_matcher,
             sem_matcher,
+            scope_style_cache: HashMap::new(),
             cache: BTreeMap::new(),
             semantic_overlay: None,
             prefer_textmate: None,
@@ -79,6 +81,19 @@ impl SyntaxHighlighter {
     pub fn uses_textmate_precedence(&self) -> bool {
         self.prefer_textmate
             .unwrap_or_else(|| self.grammar.prefer_over_tree_sitter())
+    }
+
+    /// Returns `true` when tokenizing line `N` depends on sequential `GrammarState` from lines `0..N`.
+    /// When `tree-sitter` is active, any line can be queried directly in random access without warming
+    /// up preceding lines.
+    pub fn requires_sequential_warmup(&self) -> bool {
+        #[cfg(feature = "desktop")]
+        {
+            if !self.uses_textmate_precedence() && self.tree_sitter.is_some() {
+                return false;
+            }
+        }
+        true
     }
 
     #[cfg(feature = "desktop")]
@@ -133,6 +148,7 @@ impl SyntaxHighlighter {
 
     pub fn set_grammar(&mut self, grammar: Arc<dyn Grammar>) {
         self.grammar = grammar;
+        self.scope_style_cache.clear();
         self.cache.clear();
         #[cfg(feature = "desktop")]
         {
@@ -149,6 +165,7 @@ impl SyntaxHighlighter {
     pub fn set_theme(&mut self, theme: ColorTheme) {
         self.tm_matcher = theme.build_textmate_matcher();
         self.sem_matcher = theme.build_semantic_matcher();
+        self.scope_style_cache.clear();
         self.theme = theme;
         let lang_id = self.grammar.language_id();
         for entry in self.cache.values_mut() {
@@ -250,13 +267,29 @@ impl SyntaxHighlighter {
         // Resolve foreground, background, and fontStyle for each token span via scope_matcher
         let lang_id = self.grammar.language_id();
         for span in &mut tokens {
-            Self::apply_span_theme_style(
-                &self.theme,
-                &self.tm_matcher,
-                &self.sem_matcher,
-                lang_id,
-                span,
-            );
+            if span.tm_scope.is_none() && span.semantic_token.is_none() {
+                let (fg, bg, fs_opt) = *self.scope_style_cache.entry(span.scope).or_insert_with(|| {
+                    Self::resolve_base_scope_style(&self.tm_matcher, lang_id, span.scope)
+                });
+                span.color = Some(fg);
+                span.background = bg;
+                if let Some(fs) = fs_opt {
+                    span.metadata = span.metadata.with_font_style(
+                        fs.bold,
+                        fs.italic,
+                        fs.underline,
+                        fs.strikethrough,
+                    );
+                }
+            } else {
+                Self::apply_span_theme_style(
+                    &self.theme,
+                    &self.tm_matcher,
+                    &self.sem_matcher,
+                    lang_id,
+                    span,
+                );
+            }
         }
 
         // Bound cache capacity for 100 MB+ files by evicting the farthest cached line
@@ -308,6 +341,40 @@ impl SyntaxHighlighter {
             }
         }
         stack
+    }
+
+    fn resolve_base_scope_style(
+        tm_matcher: &TextMateThemeMatcher,
+        lang_id: &str,
+        scope: SyntaxScope,
+    ) -> (Rgba, Option<Rgba>, Option<FontStyle>) {
+        let mut stack = Vec::with_capacity(2);
+        if !lang_id.is_empty() && lang_id != "plaintext" {
+            stack.push(format!("source.{lang_id}"));
+        }
+        let base = scope.as_scope_str();
+        if base != "text" {
+            stack.push(base.to_string());
+        }
+        let tm_without_defaults = tm_matcher.match_scope_stack_without_defaults(&stack);
+        let resolved = tm_matcher.match_scope_stack(&stack);
+        let matched_theme_fg = tm_without_defaults.foreground.is_some();
+        let matched_theme_fs = tm_without_defaults.font_style.is_some();
+        let fg = if matched_theme_fg || scope == SyntaxScope::Plain {
+            resolved
+                .foreground
+                .as_deref()
+                .and_then(Rgba::from_hex)
+                .unwrap_or_else(|| Self::fallback_palette_color(scope))
+        } else {
+            Self::fallback_palette_color(scope)
+        };
+        let bg = tm_without_defaults
+            .background
+            .as_deref()
+            .and_then(Rgba::from_hex);
+        let fs_opt = matched_theme_fs.then(|| resolved.font_style.unwrap_or(FontStyle::NONE));
+        (fg, bg, fs_opt)
     }
 
     fn apply_span_theme_style(

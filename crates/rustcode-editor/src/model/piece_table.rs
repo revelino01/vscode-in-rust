@@ -84,6 +84,7 @@ pub struct PieceTable {
     orig_lf_offsets: Vec<usize>,
     add_lf_offsets: Vec<usize>,
     root: Option<Box<Node>>,
+    revision: u64,
 }
 
 impl Default for PieceTable {
@@ -345,6 +346,7 @@ impl PieceTable {
             orig_lf_offsets: Vec::new(),
             add_lf_offsets: Vec::new(),
             root: None,
+            revision: 0,
         }
     }
 
@@ -361,6 +363,7 @@ impl PieceTable {
             orig_lf_offsets,
             add_lf_offsets: Vec::new(),
             root: None,
+            revision: 0,
         };
         if len > 0 {
             table.root = Some(Box::new(Node::new(Piece::new(
@@ -371,6 +374,11 @@ impl PieceTable {
             ))));
         }
         table
+    }
+
+    /// Monotonically increasing content revision bumped on every mutation.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     pub fn tree_height(&self) -> usize {
@@ -757,6 +765,7 @@ impl PieceTable {
             left = Some(Node::join_avl(left, mid, None));
         }
         self.root = Node::concat_avl(left, right);
+        self.revision = self.revision.wrapping_add(1);
         target_offset
     }
 
@@ -826,6 +835,7 @@ impl PieceTable {
         }
 
         self.root = Node::concat_avl(left, right);
+        self.revision = self.revision.wrapping_add(1);
         (start, deleted_text)
     }
 
@@ -1190,6 +1200,7 @@ impl PieceTable {
         self.add_buffer.clear();
         self.orig_lf_offsets = orig_lf_offsets;
         self.add_lf_offsets.clear();
+        self.revision = self.revision.wrapping_add(1);
         self.root = if len > 0 {
             Some(Box::new(Node::new(Piece::new(
                 PieceSource::Original,

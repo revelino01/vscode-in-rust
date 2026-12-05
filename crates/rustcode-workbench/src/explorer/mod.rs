@@ -3651,8 +3651,14 @@ impl View for FileExplorerView {
                             focused: true,
                             caret_visible: true,
                         };
-                        self.inline_input_state
-                            .render(buffer, field_rect, font, &style, scene);
+                        if buffer.contains('\0') {
+                            let display = buffer.replace('\0', "\u{2400}");
+                            self.inline_input_state
+                                .render(&display, field_rect, font, &style, scene);
+                        } else {
+                            self.inline_input_state
+                                .render(buffer, field_rect, font, &style, scene);
+                        }
                     }
                 }
                 if let (Some(err), Some(er)) = (error, layout.inline_error_rect) {
@@ -4625,16 +4631,48 @@ impl View for FileExplorerView {
                             self.submit_inline_input();
                         }
                         _ => {
+                            let primary = key.modifiers.ctrl || key.modifiers.meta;
+                            let nul_chunk: Option<String> = if !primary && !key.modifiers.alt {
+                                if let Some(ref t) = key.text {
+                                    if t.contains('\0') {
+                                        Some(
+                                            t.chars()
+                                                .filter(|&c| c == '\0' || !c.is_control())
+                                                .collect(),
+                                        )
+                                    } else {
+                                        None
+                                    }
+                                } else if matches!(key.key, KeyCode::Char('\0')) {
+                                    Some("\0".to_string())
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            };
                             let mut changed = false;
                             match &mut self.input_mode {
                                 ExplorerInputMode::NewFile { buffer, error, .. }
                                 | ExplorerInputMode::NewFolder { buffer, error, .. } => {
-                                    let out = self
-                                        .inline_input_state
-                                        .handle_key_down(buffer, key, None);
-                                    changed = out.changed;
-                                    if changed {
-                                        *error = None;
+                                    if let Some(chunk) = nul_chunk {
+                                        if !chunk.is_empty() {
+                                            insert_inline_chunk_preserving_nul(
+                                                &mut self.inline_input_state,
+                                                buffer,
+                                                &chunk,
+                                            );
+                                            changed = true;
+                                            *error = None;
+                                        }
+                                    } else {
+                                        let out = self
+                                            .inline_input_state
+                                            .handle_key_down(buffer, key, None);
+                                        changed = out.changed;
+                                        if changed {
+                                            *error = None;
+                                        }
                                     }
                                 }
                                 ExplorerInputMode::Rename {
@@ -4647,12 +4685,24 @@ impl View for FileExplorerView {
                                         self.inline_input_state.select_all(buffer);
                                         *select_all = false;
                                     }
-                                    let out = self
-                                        .inline_input_state
-                                        .handle_key_down(buffer, key, None);
-                                    changed = out.changed;
-                                    if changed {
-                                        *error = None;
+                                    if let Some(chunk) = nul_chunk {
+                                        if !chunk.is_empty() {
+                                            insert_inline_chunk_preserving_nul(
+                                                &mut self.inline_input_state,
+                                                buffer,
+                                                &chunk,
+                                            );
+                                            changed = true;
+                                            *error = None;
+                                        }
+                                    } else {
+                                        let out = self
+                                            .inline_input_state
+                                            .handle_key_down(buffer, key, None);
+                                        changed = out.changed;
+                                        if changed {
+                                            *error = None;
+                                        }
                                     }
                                 }
                                 _ => {}
@@ -4862,6 +4912,72 @@ impl View for FileExplorerView {
                     _ => EventResult::Ignored,
                 }
             }
+            InputEvent::ImeCommit(commit)
+                if !matches!(
+                    self.input_mode,
+                    ExplorerInputMode::None | ExplorerInputMode::ConfirmDelete { .. }
+                ) =>
+            {
+                let mut changed = false;
+                let has_nul = commit.contains('\0');
+                match &mut self.input_mode {
+                    ExplorerInputMode::NewFile { buffer, error, .. }
+                    | ExplorerInputMode::NewFolder { buffer, error, .. } => {
+                        if has_nul {
+                            let chunk: String = commit
+                                .chars()
+                                .filter(|&c| c == '\0' || !c.is_control())
+                                .collect();
+                            if !chunk.is_empty() {
+                                insert_inline_chunk_preserving_nul(
+                                    &mut self.inline_input_state,
+                                    buffer,
+                                    &chunk,
+                                );
+                                changed = true;
+                                *error = None;
+                            }
+                        } else if self.inline_input_state.handle_ime_commit(buffer, commit) {
+                            changed = true;
+                            *error = None;
+                        }
+                    }
+                    ExplorerInputMode::Rename {
+                        buffer,
+                        select_all,
+                        error,
+                        ..
+                    } => {
+                        if *select_all {
+                            self.inline_input_state.select_all(buffer);
+                            *select_all = false;
+                        }
+                        if has_nul {
+                            let chunk: String = commit
+                                .chars()
+                                .filter(|&c| c == '\0' || !c.is_control())
+                                .collect();
+                            if !chunk.is_empty() {
+                                insert_inline_chunk_preserving_nul(
+                                    &mut self.inline_input_state,
+                                    buffer,
+                                    &chunk,
+                                );
+                                changed = true;
+                                *error = None;
+                            }
+                        } else if self.inline_input_state.handle_ime_commit(buffer, commit) {
+                            changed = true;
+                            *error = None;
+                        }
+                    }
+                    _ => {}
+                }
+                if changed {
+                    let _ = self.validate_inline_input();
+                }
+                EventResult::Consumed
+            }
             InputEvent::ScrollWheel(scroll) => {
                 if !bounds.contains(scroll.position) {
                     return EventResult::Ignored;
@@ -4874,6 +4990,27 @@ impl View for FileExplorerView {
                 EventResult::Consumed
             }
             _ => EventResult::Ignored,
+        }
+    }
+}
+
+/// Insert raw text containing NUL bytes (`\0`) into Explorer's inline CRUD buffer without
+/// silently stripping `\0`, so filename validation flags and rejects the invalid name instead
+/// of creating a sanitized filename on disk.
+fn insert_inline_chunk_preserving_nul(state: &mut TextInputState, buffer: &mut String, chunk: &str) {
+    state.sync(buffer);
+    let (start, end) = state.selection_range(buffer);
+    buffer.replace_range(start..end, chunk);
+    let target_cursor = start + chunk.len();
+    state.sync(buffer);
+    if target_cursor < buffer.len() {
+        let trailing_chars = buffer[target_cursor..].chars().count();
+        let left_key = rustcode_platform::render::KeyEvent::new(
+            KeyCode::ArrowLeft,
+            rustcode_platform::keybindings::Modifiers::none(),
+        );
+        for _ in 0..trailing_chars {
+            let _ = state.handle_key_down(buffer, &left_key, None);
         }
     }
 }
@@ -5862,6 +5999,79 @@ mod tests {
             ExplorerInputMode::NewFile { error, .. } => assert!(error.is_some()),
             other => panic!("unexpected mode: {other:?}"),
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_inline_crud_rejects_nul_byte_in_new_file_and_rename() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_nul_reject_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let anchor = tmp.join("anchor.rs");
+        std::fs::write(&anchor, "fn anchor() {}\n").unwrap();
+
+        let mut explorer = FileExplorer::new();
+        explorer.set_roots(vec![FileTreeNode::from_path(tmp.clone())]);
+        let mut view = FileExplorerView::new(explorer);
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+
+        let type_chars = |v: &mut FileExplorerView, s: &str| {
+            for ch in s.chars() {
+                let mut utf8 = [0u8; 4];
+                let txt = ch.encode_utf8(&mut utf8).to_string();
+                v.handle_event(
+                    &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(txt)),
+                    bounds,
+                );
+            }
+        };
+
+        // 1. New File with embedded NUL byte must show an inline validation error and never create "badname.rs"
+        assert!(view.start_new_file());
+        type_chars(&mut view, "bad\0name.rs");
+        match &view.input_mode {
+            ExplorerInputMode::NewFile { buffer, error, .. } => {
+                assert!(buffer.contains('\0'), "NUL byte must not be silently stripped");
+                assert_eq!(error.as_deref(), Some("Name contains invalid characters"));
+            }
+            other => panic!("expected NewFile mode, got {other:?}"),
+        }
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        // Must remain in inline mode with error and NOT create any file on disk
+        assert!(matches!(
+            view.input_mode,
+            ExplorerInputMode::NewFile { error: Some(_), .. }
+        ));
+        assert!(!tmp.join("badname.rs").exists());
+        assert!(!tmp.join("bad").exists());
+
+        // Cancel and verify Rename also rejects NUL bytes
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        view.model.selected_path = Some(anchor.clone());
+        assert!(view.start_rename());
+        type_chars(&mut view, "ren\0amed.rs");
+        match &view.input_mode {
+            ExplorerInputMode::Rename { buffer, error, .. } => {
+                assert!(buffer.contains('\0'));
+                assert_eq!(error.as_deref(), Some("Name contains invalid characters"));
+            }
+            other => panic!("expected Rename mode, got {other:?}"),
+        }
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert!(anchor.exists(), "original file must not be renamed");
+        assert!(!tmp.join("renamed.rs").exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -314,6 +314,24 @@ struct CachedVisualLayout {
 }
 
 #[derive(Debug, Clone)]
+struct CachedMaxLineWidth {
+    buf_revision: u64,
+    buffer_epoch: u64,
+    buf_len: usize,
+    line_count: usize,
+    tab_size: usize,
+    font_family: String,
+    font_size_bits: u32,
+    char_width_bits: u32,
+    font_weight: u16,
+    letter_spacing_bits: u32,
+    font_ligatures: rustcode_platform::render::FontLigatures,
+    is_fixed_grid: bool,
+    large_window_bucket: Option<usize>,
+    max_width: f32,
+}
+
+#[derive(Debug, Clone)]
 struct CursorUndoSnapshot {
     pre_sels: Vec<Selection>,
     post_sels: Vec<Selection>,
@@ -442,6 +460,7 @@ pub struct EditorView {
     pub workspace_folder: Option<std::path::PathBuf>,
     pub workspace_name: Option<String>,
     visual_layout_cache: Mutex<Option<CachedVisualLayout>>,
+    max_line_width_cache: Mutex<Option<CachedMaxLineWidth>>,
     visual_layout_rebuilds: AtomicUsize,
     buffer_layout_epoch: AtomicU64,
     folding_layout_epoch: AtomicU64,
@@ -581,6 +600,7 @@ impl EditorView {
             workspace_folder: None,
             workspace_name: None,
             visual_layout_cache: Mutex::new(None),
+            max_line_width_cache: Mutex::new(None),
             visual_layout_rebuilds: AtomicUsize::new(0),
             buffer_layout_epoch: AtomicU64::new(0),
             folding_layout_epoch: AtomicU64::new(0),
@@ -7119,6 +7139,16 @@ impl EditorView {
         gutter_w: f32,
         font: &FontMetrics,
     ) -> Option<Rect> {
+        self.horizontal_scrollbar_rect_with_max_scroll(bounds, gutter_w, font)
+            .map(|(rect, _)| rect)
+    }
+
+    fn horizontal_scrollbar_rect_with_max_scroll(
+        &self,
+        bounds: Rect,
+        gutter_w: f32,
+        font: &FontMetrics,
+    ) -> Option<(Rect, f32)> {
         const SCROLLBAR_H: f32 = 12.0;
         if matches!(self.word_wrap, WordWrapMode::On | WordWrapMode::Bounded)
             || !bounds.is_finite_positive()
@@ -7140,12 +7170,150 @@ impl EditorView {
         if track_w < 24.0 {
             return None;
         }
-        Some(Rect::from_xywh(
-            track_x,
-            bounds.max_y() - SCROLLBAR_H,
-            track_w,
-            SCROLLBAR_H,
+        Some((
+            Rect::from_xywh(
+                track_x,
+                bounds.max_y() - SCROLLBAR_H,
+                track_w,
+                SCROLLBAR_H,
+            ),
+            max_sl,
         ))
+    }
+
+    fn cached_max_line_width(&self, buf: &PieceTable, font: &FontMetrics) -> f32 {
+        let line_count = buf.line_count();
+        if line_count == 0 {
+            return 0.0;
+        }
+        let buf_revision = buf.revision();
+        let buffer_epoch = self.buffer_layout_epoch.load(Ordering::Relaxed);
+        let buf_len = buf.len();
+        let tab_size = self.tab_size.max(1);
+        let is_large = buf_len >= self.large_file_byte_threshold
+            || line_count >= self.large_file_line_threshold;
+        let large_window_bucket = if is_large {
+            let start_l = if self.scroll_top.is_finite() {
+                (self.scroll_top.max(0.0).floor() as usize).min(line_count.saturating_sub(1))
+            } else {
+                0
+            };
+            Some(start_l / 128)
+        } else {
+            None
+        };
+
+        let font_size_bits = font.font_size.to_bits();
+        let char_width_bits = font.char_width.to_bits();
+        let letter_spacing_bits = if font.letter_spacing.is_finite() {
+            font.letter_spacing.to_bits()
+        } else {
+            0.0_f32.to_bits()
+        };
+        let is_fixed_grid = font.is_fixed_grid();
+
+        {
+            let cache = self.max_line_width_cache.lock();
+            if let Some(entry) = cache.as_ref() {
+                if entry.buf_revision == buf_revision
+                    && entry.buffer_epoch == buffer_epoch
+                    && entry.buf_len == buf_len
+                    && entry.line_count == line_count
+                    && entry.tab_size == tab_size
+                    && entry.font_size_bits == font_size_bits
+                    && entry.char_width_bits == char_width_bits
+                    && entry.font_weight == font.font_weight
+                    && entry.letter_spacing_bits == letter_spacing_bits
+                    && entry.is_fixed_grid == is_fixed_grid
+                    && entry.large_window_bucket == large_window_bucket
+                    && entry.font_family == font.font_family
+                    && entry.font_ligatures == font.font_ligatures
+                {
+                    return entry.max_width;
+                }
+            }
+        }
+
+        let (scan_start, scan_end) = if let Some(bucket) = large_window_bucket {
+            let start = (bucket * 128).min(line_count.saturating_sub(1));
+            let end = start.saturating_add(256).min(line_count);
+            (start, end)
+        } else {
+            (0, line_count.min(2000))
+        };
+
+        let mut max_w = 0.0_f32;
+        if scan_end.saturating_sub(scan_start) <= 16 {
+            for l in scan_start..scan_end {
+                if let Some(line) = buf.get_line_content(l) {
+                    let w = font.line_full_width(&line, tab_size);
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+            }
+        } else {
+            // Shortlist at most 8 widest candidate lines using zero-shaping pure-Rust width
+            // estimation (top 4 by visual columns + top 4 by proportional-weighted width) so
+            // computing max_scroll_left never thrashes the desktop text-shaping cache.
+            const TOP_K: usize = 4;
+            let mut top_cols: Vec<(usize, usize, String)> = Vec::with_capacity(TOP_K + 1);
+            let mut top_weighted: Vec<(usize, usize, String)> = Vec::with_capacity(TOP_K + 1);
+            let mut min_cols = 0usize;
+            let mut min_weighted = 0usize;
+
+            for l in scan_start..scan_end {
+                let Some(line) = buf.get_line_content(l) else {
+                    continue;
+                };
+                if line.is_empty() {
+                    continue;
+                }
+                let (cols, weighted) = estimate_line_width_candidates(&line, tab_size);
+                if top_cols.len() < TOP_K || cols > min_cols {
+                    top_cols.push((cols, l, line.clone()));
+                    top_cols.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                    top_cols.truncate(TOP_K);
+                    min_cols = top_cols.last().map_or(0, |x| x.0);
+                }
+                if top_weighted.len() < TOP_K || weighted > min_weighted {
+                    top_weighted.push((weighted, l, line));
+                    top_weighted.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+                    top_weighted.truncate(TOP_K);
+                    min_weighted = top_weighted.last().map_or(0, |x| x.0);
+                }
+            }
+
+            let mut measured_lines: Vec<usize> = Vec::with_capacity(TOP_K * 2);
+            for (_, l, line) in top_cols.into_iter().chain(top_weighted) {
+                if measured_lines.contains(&l) {
+                    continue;
+                }
+                measured_lines.push(l);
+                let w = font.line_full_width(&line, tab_size);
+                if w > max_w {
+                    max_w = w;
+                }
+            }
+        }
+
+        *self.max_line_width_cache.lock() = Some(CachedMaxLineWidth {
+            buf_revision,
+            buffer_epoch,
+            buf_len,
+            line_count,
+            tab_size,
+            font_family: font.font_family.clone(),
+            font_size_bits,
+            char_width_bits,
+            font_weight: font.font_weight,
+            letter_spacing_bits,
+            font_ligatures: font.font_ligatures.clone(),
+            is_fixed_grid,
+            large_window_bucket,
+            max_width: max_w,
+        });
+        max_w
     }
 
     fn max_scroll_left(&self, bounds: Rect, gutter_w: f32, font: &FontMetrics) -> f32 {
@@ -7161,36 +7329,7 @@ impl EditorView {
         let text_area_x = code_min_x + 8.0;
         let visible_cols = ((code_right - text_area_x).max(0.0) / char_w).floor();
         let buf = self.buffer.read();
-        let mut max_w = 0.0_f32;
-        let line_count = buf.line_count();
-        let is_large = buf.len() >= self.large_file_byte_threshold
-            || line_count >= self.large_file_line_threshold;
-        if is_large {
-            let start_l = if self.scroll_top.is_finite() {
-                (self.scroll_top.max(0.0).floor() as usize).min(line_count.saturating_sub(1))
-            } else {
-                0
-            };
-            let end_l = start_l.saturating_add(256).min(line_count);
-            for l in start_l..end_l {
-                if let Some(line) = buf.get_line_content(l) {
-                    let w = font.line_full_width(&line, self.tab_size);
-                    if w > max_w {
-                        max_w = w;
-                    }
-                }
-            }
-        } else {
-            let sample_limit = line_count.min(2000);
-            for l in 0..sample_limit {
-                if let Some(line) = buf.get_line_content(l) {
-                    let w = font.line_full_width(&line, self.tab_size);
-                    if w > max_w {
-                        max_w = w;
-                    }
-                }
-            }
-        }
+        let max_w = self.cached_max_line_width(&buf, font);
         ((max_w / char_w + 4.0) - visible_cols).max(0.0)
     }
 
@@ -7491,10 +7630,21 @@ impl View for EditorView {
         {
             let mut highlighter_guard = self.syntax_highlighter.lock();
             if let Some(highlighter) = highlighter_guard.as_mut() {
-                if !is_large_doc && max_warmup_line <= 4096 {
-                    let last_cached = highlighter.cache_len();
-                    if last_cached < max_warmup_line {
-                        for l in last_cached..max_warmup_line {
+                if highlighter.requires_sequential_warmup() || line_count <= 512 {
+                    if !is_large_doc && max_warmup_line <= 4096 {
+                        let last_cached = highlighter.cache_len();
+                        if last_cached < max_warmup_line {
+                            for l in last_cached..max_warmup_line {
+                                if buf.line_len_bytes(l).is_some_and(|len| len <= max_tok_len) {
+                                    if let Some(content) = buf.get_line_content(l) {
+                                        highlighter.get_line_tokens(l, &content);
+                                    }
+                                }
+                            }
+                        }
+                    } else if !segments.is_empty() {
+                        let win_start = segments[0].buffer_line.saturating_sub(64);
+                        for l in win_start..max_warmup_line {
                             if buf.line_len_bytes(l).is_some_and(|len| len <= max_tok_len) {
                                 if let Some(content) = buf.get_line_content(l) {
                                     highlighter.get_line_tokens(l, &content);
@@ -7502,18 +7652,25 @@ impl View for EditorView {
                             }
                         }
                     }
-                } else if !segments.is_empty() {
-                    let win_start = segments[0].buffer_line.saturating_sub(64);
-                    for l in win_start..max_warmup_line {
-                        if buf.line_len_bytes(l).is_some_and(|len| len <= max_tok_len) {
-                            if let Some(content) = buf.get_line_content(l) {
-                                highlighter.get_line_tokens(l, &content);
-                            }
-                        }
-                    }
                 }
             }
         }
+
+        // Measure ASCII digit widths once per frame (10 cached single-char lookups instead of
+        // shaping thousands of distinct multi-digit gutter line numbers on scroll).
+        let gutter_digit_widths: Option<[f32; 10]> = if self.line_numbers != LineNumbersMode::Off {
+            const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
+            let mut w = [font.char_width; 10];
+            for (i, d) in DIGITS.iter().enumerate() {
+                let mw = font.text_width(d);
+                if mw.is_finite() && mw > 0.0 {
+                    w[i] = mw;
+                }
+            }
+            Some(w)
+        } else {
+            None
+        };
 
         // 4. Gutter pass (breakpoints, execution arrow, line numbers, fold chevrons)
         for seg in &segments {
@@ -7615,7 +7772,20 @@ impl View for EditorView {
                 }
             };
             if let Some(line_num_str) = line_num_opt {
-                let num_w = font.text_width(&line_num_str);
+                let num_w = if let Some(dw) = gutter_digit_widths {
+                    line_num_str
+                        .bytes()
+                        .map(|b| {
+                            if b.is_ascii_digit() {
+                                dw[(b - b'0') as usize]
+                            } else {
+                                font.char_width
+                            }
+                        })
+                        .sum()
+                } else {
+                    font.text_width(&line_num_str)
+                };
                 let num_x = bounds.min_x() + gutter_w - 16.0 - num_w - 2.0;
                 let num_color = if line_idx == primary_pos.line {
                     theme.editor_line_number_active
@@ -8662,12 +8832,37 @@ impl View for EditorView {
                                     continue;
                                 }
                                 let end = slice.find('\t').map_or(p1, |rel| pos + rel);
-                                let local_dx = font.line_prefix_width(
-                                    &line_content[p0..p1],
-                                    pos - p0,
-                                    self.tab_size,
-                                );
-                                push_clipped_code_glyph_run(
+                                let local_dx = if pos == p0 {
+                                    0.0
+                                } else {
+                                    font.line_prefix_width(
+                                        &line_content[p0..p1],
+                                        pos - p0,
+                                        self.tab_size,
+                                    )
+                                };
+                                let known_w = if line_inlay_layout.is_none()
+                                    && !bold
+                                    && !italic
+                                    && pos >= seg.byte_start
+                                    && end <= seg.byte_end
+                                {
+                                    let x_s = font.line_prefix_width(
+                                        seg_text,
+                                        pos - seg.byte_start,
+                                        self.tab_size,
+                                    );
+                                    let x_e = font.line_prefix_width(
+                                        seg_text,
+                                        end - seg.byte_start,
+                                        self.tab_size,
+                                    );
+                                    let dx = x_e - x_s;
+                                    (dx.is_finite() && dx > 0.0).then_some(dx)
+                                } else {
+                                    None
+                                };
+                                push_clipped_code_glyph_run_with_width(
                                     scene,
                                     &line_content[pos..end],
                                     piece_x + local_dx,
@@ -8680,6 +8875,7 @@ impl View for EditorView {
                                     eff_strikethrough,
                                     code_clip_rect,
                                     self.tab_size,
+                                    known_w,
                                 );
                                 pos = end;
                             }
@@ -10140,8 +10336,9 @@ impl View for EditorView {
                 }
             }
         }
-        if let Some(htrack) = self.horizontal_scrollbar_rect(bounds, gutter_w, font) {
-            let max_sl = self.max_scroll_left(bounds, gutter_w, font);
+        if let Some((htrack, max_sl)) =
+            self.horizontal_scrollbar_rect_with_max_scroll(bounds, gutter_w, font)
+        {
             let char_w = font.char_width.max(1.0);
             let visible_cols = ((code_area_w - 8.0).max(0.0) / char_w).max(1.0);
             let thumb_bg = if self
@@ -10751,9 +10948,10 @@ impl EditorView {
                 }
 
                 // Horizontal scrollbar track/thumb hit test
-                if let Some(htrack) = self.horizontal_scrollbar_rect(bounds, gutter_w, &font) {
+                if let Some((htrack, max_sl)) =
+                    self.horizontal_scrollbar_rect_with_max_scroll(bounds, gutter_w, &font)
+                {
                     if htrack.contains(mouse.position) {
-                        let max_sl = self.max_scroll_left(bounds, gutter_w, &font);
                         let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
                         let code_right = mm_rect.map_or(bounds.max_x(), |mm| mm.min_x());
                         let visible_cols = ((code_right - (bounds.min_x() + gutter_w + 8.0))
@@ -11991,10 +12189,9 @@ impl EditorView {
                             }
                         }
                         ScrollbarAxis::Horizontal => {
-                            if let Some(htrack) =
-                                self.horizontal_scrollbar_rect(bounds, gutter_w, &font)
+                            if let Some((htrack, max_sl)) = self
+                                .horizontal_scrollbar_rect_with_max_scroll(bounds, gutter_w, &font)
                             {
-                                let max_sl = self.max_scroll_left(bounds, gutter_w, &font);
                                 let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
                                 let code_right =
                                     mm_rect.map_or(bounds.max_x(), |mm| mm.min_x());
@@ -12409,6 +12606,48 @@ fn clamp_selection_to_buffer(buf: &PieceTable, sel: &Selection) -> Selection {
 }
 
 
+/// Zero-shaping visual-width candidate estimator returning `(visual_cols, proportional_weighted_units)`.
+fn estimate_line_width_candidates(line: &str, tab_size: usize) -> (usize, usize) {
+    let tab = tab_size.max(1);
+    if line.is_ascii() {
+        let bytes = line.as_bytes();
+        let mut cols = 0usize;
+        let mut weighted = 0usize;
+        for &b in bytes {
+            if b == b'\t' {
+                let step = tab - (cols % tab);
+                cols += step;
+                weighted += step * 10;
+            } else {
+                cols += 1;
+                weighted += match b {
+                    b'W' | b'M' | b'@' | b'%' | b'm' | b'w' => 15,
+                    b'i' | b'l' | b'I' | b'1' | b'.' | b',' | b':' | b';' | b'|' | b'!' | b'\''
+                    | b' ' => 6,
+                    _ => 10,
+                };
+            }
+        }
+        return (cols, weighted);
+    }
+    let mut cols = 0usize;
+    let mut weighted = 0usize;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let step = tab - (cols % tab);
+            cols += step;
+            weighted += step * 10;
+        } else {
+            let w = unicode_width::UnicodeWidthChar::width(ch)
+                .unwrap_or(1)
+                .max(1);
+            cols += w;
+            weighted += if w >= 2 { 22 } else { 10 };
+        }
+    }
+    (cols, weighted)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn push_clipped_code_glyph_run(
     scene: &mut Scene,
@@ -12423,6 +12662,39 @@ fn push_clipped_code_glyph_run(
     strikethrough: bool,
     clip_rect: Rect,
     tab_size: usize,
+) {
+    push_clipped_code_glyph_run_with_width(
+        scene,
+        text,
+        x,
+        y,
+        color,
+        font,
+        bold,
+        italic,
+        underline,
+        strikethrough,
+        clip_rect,
+        tab_size,
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_clipped_code_glyph_run_with_width(
+    scene: &mut Scene,
+    text: &str,
+    x: f32,
+    y: f32,
+    color: Rgba,
+    font: &FontMetrics,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    clip_rect: Rect,
+    tab_size: usize,
+    known_width: Option<f32>,
 ) {
     if text.is_empty()
         || !x.is_finite()
@@ -12461,7 +12733,11 @@ fn push_clipped_code_glyph_run(
     }
 
     let rest = &text[byte_start..];
-    let rest_w = font.line_full_width(rest, tab_size);
+    let rest_w = if byte_start == 0 {
+        known_width.unwrap_or_else(|| font.line_full_width(rest, tab_size))
+    } else {
+        font.line_full_width(rest, tab_size)
+    };
     let (end_byte, measured_w) = if rest_w.is_finite() && rest_w <= avail_w {
         (rest.len(), rest_w)
     } else {
@@ -19368,6 +19644,82 @@ mod tests {
             cv.text(),
             "let v = c10;",
             "clicking windowed row 6 (win_start=4) must pick c10, not c6"
+        );
+    }
+
+    #[test]
+    fn test_long_rs_2000_line_render_performance() {
+        let long_rs: String = (0..2000)
+            .map(|i| format!("fn item_{i}() -> usize {{ {i} }}\n"))
+            .collect();
+        let mut view = EditorView::from_str(&long_rs).with_minimap(true);
+        let registry = GrammarRegistry::new();
+        let theme_obj = rustcode_platform::theme::ThemeService::default_dark_theme();
+        view.set_language("rust", theme_obj.clone(), &registry);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::from_theme(&theme_obj);
+        #[cfg(feature = "desktop")]
+        let font = FontMetrics::default_monospace()
+            .with_measurer(rustcode_platform::render::desktop_text_measurer());
+        #[cfg(not(feature = "desktop"))]
+        let font = FontMetrics::default_monospace();
+
+        // Warm-up frame (populates syntax + max_line_width + text shaping caches)
+        let mut warm_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut warm_scene);
+        assert!(!warm_scene.glyph_runs().is_empty());
+        let rebuilds_after_warmup = view.visual_layout_rebuild_count();
+
+        // Repeated steady-state renders MUST NOT thrash text shaping or rebuild layout
+        let steady_start = Instant::now();
+        for _ in 0..5 {
+            let mut scene = Scene::new();
+            view.render(bounds, &theme, &font, &mut scene);
+            assert!(!scene.glyph_runs().is_empty());
+        }
+        let steady_avg_ms = steady_start.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        assert!(
+            steady_avg_ms < 100.0,
+            "2,000-line steady render regressed: avg {steady_avg_ms:.2} ms/frame (expected < 100 ms in debug)"
+        );
+        assert_eq!(
+            view.visual_layout_rebuild_count(),
+            rebuilds_after_warmup,
+            "steady frames must not rebuild VisualLayout"
+        );
+
+        // Scrolling frames across new lines must remain well below interactive budget
+        for step in 1..=4 {
+            view.scroll_top = (step * 10) as f32;
+            let scroll_start = Instant::now();
+            let mut scene = Scene::new();
+            view.render(bounds, &theme, &font, &mut scene);
+            let scroll_ms = scroll_start.elapsed().as_secs_f64() * 1000.0;
+            assert!(!scene.glyph_runs().is_empty());
+            assert!(
+                scroll_ms < 250.0,
+                "2,000-line scroll frame {step} took {scroll_ms:.2} ms (expected < 250 ms in debug)"
+            );
+        }
+
+        // Editing the buffer to add a wide line at line 1500 must invalidate max_line_width_cache
+        let gutter_w = view.gutter_width(&font);
+        assert!(view.horizontal_scrollbar_rect(bounds, gutter_w, &font).is_none());
+        let wide_comment = format!("// {}\n", "W".repeat(240));
+        {
+            let mut buf = view.buffer.write();
+            let off = buf.position_to_offset(1500, 0);
+            buf.insert(off, &wide_comment);
+        }
+        assert!(
+            view.horizontal_scrollbar_rect(bounds, gutter_w, &font).is_some(),
+            "horizontal scrollbar must appear immediately after inserting a 240-col line"
+        );
+        let max_sl = view.max_scroll_left(bounds, gutter_w, &font);
+        assert!(
+            max_sl > 50.0,
+            "max_scroll_left should reflect the newly inserted wide line, got {max_sl}"
         );
     }
 }

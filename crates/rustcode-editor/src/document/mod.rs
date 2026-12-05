@@ -770,8 +770,146 @@ fn looks_like_iso2022_jp(bytes: &[u8]) -> bool {
     })
 }
 
+fn count_shift_jis_sequences(raw: &[u8]) -> (i32, i32, i32) {
+    // Returns (kana_pairs, level1_kanji_pairs, halfwidth_kana_low)
+    let sample = &raw[..raw.len().min(8192)];
+    let mut kana_pairs = 0i32;
+    let mut level1_kanji_pairs = 0i32;
+    let mut halfwidth_kana_low = 0i32;
+    let mut i = 0usize;
+    while i < sample.len() {
+        let b = sample[i];
+        if b < 0x80 {
+            i += 1;
+        } else if (0xA1..=0xDF).contains(&b) {
+            if (0xA6..=0xBF).contains(&b) {
+                halfwidth_kana_low += 1;
+            }
+            i += 1;
+        } else if ((0x81..=0x9F).contains(&b) || (0xE0..=0xFC).contains(&b))
+            && i + 1 < sample.len()
+        {
+            let b2 = sample[i + 1];
+            if (b == 0x82 && (0x9F..=0xF1).contains(&b2))
+                || (b == 0x83 && (0x40..=0x96).contains(&b2))
+            {
+                kana_pairs += 1;
+            } else if (0x88..=0x9F).contains(&b)
+                && ((0x40..=0x7E).contains(&b2) || (0x80..=0xFC).contains(&b2))
+            {
+                level1_kanji_pairs += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (kana_pairs, level1_kanji_pairs, halfwidth_kana_low)
+}
+
+fn count_euc_jp_kana_pairs(raw: &[u8]) -> i32 {
+    let sample = &raw[..raw.len().min(8192)];
+    let mut kana = 0i32;
+    let mut i = 0usize;
+    while i < sample.len() {
+        let b = sample[i];
+        if b < 0x80 {
+            i += 1;
+        } else if b == 0x8E && i + 1 < sample.len() {
+            i += 2;
+        } else if b == 0x8F && i + 2 < sample.len() {
+            i += 3;
+        } else if i + 1 < sample.len() {
+            let b2 = sample[i + 1];
+            if (b == 0xA4 || b == 0xA5) && (0xA1..=0xFE).contains(&b2) {
+                kana += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    kana
+}
+
+fn count_euc_kr_hangul_pairs(raw: &[u8]) -> (i32, i32) {
+    // Standard KS X 1001 Hangul syllables live in lead 0xB0..=0xC8 + trail 0xA1..=0xFE.
+    // CP949 / UHC extended Hangul (lead 0x81..=0xA0 or trail < 0xA1) overlaps heavily
+    // with Shift-JIS primary lead bytes (0x81..=0x9F) and ASCII trail bytes.
+    let sample = &raw[..raw.len().min(8192)];
+    let mut ks_hangul = 0i32;
+    let mut uhc_hangul = 0i32;
+    let mut i = 0usize;
+    while i < sample.len() {
+        let b = sample[i];
+        if b < 0x80 {
+            i += 1;
+        } else if i + 1 < sample.len() {
+            let b2 = sample[i + 1];
+            if (0xB0..=0xC8).contains(&b) && (0xA1..=0xFE).contains(&b2) {
+                ks_hangul += 1;
+            } else if (0x81..=0xA0).contains(&b)
+                || ((0xA1..=0xC6).contains(&b) && b2 < 0xA1)
+            {
+                uhc_hangul += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (ks_hangul, uhc_hangul)
+}
+
+fn count_gb2312_hanzi_pairs(raw: &[u8]) -> (i32, i32) {
+    // Returns (gb2312_common_hanzi, gbk_ext_pairs)
+    let sample = &raw[..raw.len().min(8192)];
+    let mut gb2312 = 0i32;
+    let mut gbk_ext = 0i32;
+    let mut i = 0usize;
+    while i < sample.len() {
+        let b = sample[i];
+        if b < 0x80 {
+            i += 1;
+        } else if i + 1 < sample.len() {
+            let b2 = sample[i + 1];
+            if (0xB0..=0xF7).contains(&b) && (0xA1..=0xFE).contains(&b2) {
+                gb2312 += 1;
+            } else if (0x81..=0xFE).contains(&b) && (0x40..=0xFE).contains(&b2) && b2 != 0x7F {
+                gbk_ext += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    (gb2312, gbk_ext)
+}
+
+fn count_big5_low_trail_pairs(raw: &[u8]) -> i32 {
+    let sample = &raw[..raw.len().min(8192)];
+    let mut count = 0i32;
+    let mut i = 0usize;
+    while i < sample.len() {
+        let b = sample[i];
+        if b < 0x80 {
+            i += 1;
+        } else if i + 1 < sample.len() {
+            let b2 = sample[i + 1];
+            if (0xA1..=0xF9).contains(&b) && (0x40..=0x7E).contains(&b2) {
+                count += 1;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
 fn score_cjk_candidate(enc: TextEncoding, raw: &[u8], decoded: &str) -> i32 {
     let mut hiragana_katakana = 0i32;
+    let mut halfwidth_katakana = 0i32;
     let mut cjk_ideographs = 0i32;
     let mut hangul = 0i32;
     let mut cjk_punct = 0i32;
@@ -780,6 +918,7 @@ fn score_cjk_candidate(enc: TextEncoding, raw: &[u8], decoded: &str) -> i32 {
     for c in decoded.chars().take(4096) {
         match c {
             '\u{3040}'..='\u{30FF}' => hiragana_katakana += 1,
+            '\u{FF66}'..='\u{FF9F}' => halfwidth_katakana += 1,
             '\u{4E00}'..='\u{9FFF}' => cjk_ideographs += 1,
             '\u{AC00}'..='\u{D7AF}' => hangul += 1,
             '\u{3000}'..='\u{303F}' | '\u{FF01}'..='\u{FF60}' => cjk_punct += 1,
@@ -790,46 +929,73 @@ fn score_cjk_candidate(enc: TextEncoding, raw: &[u8], decoded: &str) -> i32 {
 
     match enc {
         TextEncoding::ShiftJis => {
-            if !looks_like_shift_jis(raw, decoded) {
+            let (kana_pairs, level1_kanji_pairs, halfwidth_kana_low) =
+                count_shift_jis_sequences(raw);
+            let valid_halfwidth_only = halfwidth_katakana >= 2
+                && halfwidth_kana_low > 0
+                && !matches!(
+                    guess_single_byte_encoding(raw),
+                    Some(TextEncoding::Koi8R | TextEncoding::Windows1251)
+                );
+            if !looks_like_shift_jis(raw, decoded) && !valid_halfwidth_only {
                 return 0;
             }
-            let score = hiragana_katakana * 12 + cjk_ideographs * 4 + cjk_punct * 3 - control_penalty;
-            if hiragana_katakana > 0 || cjk_ideographs >= 2 {
-                score
+            let other_kanji = (cjk_ideographs - level1_kanji_pairs).max(0);
+            if hiragana_katakana > 0 || kana_pairs > 0 {
+                hiragana_katakana * 18
+                    + level1_kanji_pairs * 10
+                    + other_kanji * 4
+                    + halfwidth_katakana * 4
+                    + cjk_punct * 3
+                    - control_penalty
+            } else if level1_kanji_pairs >= 2 {
+                level1_kanji_pairs * 10
+                    + other_kanji * 4
+                    + halfwidth_katakana * 4
+                    + cjk_punct * 3
+                    - control_penalty
+            } else if cjk_ideographs >= 2 && looks_like_shift_jis(raw, decoded) {
+                cjk_ideographs * 4 + halfwidth_katakana * 4 + cjk_punct * 3 - control_penalty
+            } else if valid_halfwidth_only {
+                halfwidth_katakana * 4 + cjk_punct * 2 - control_penalty
             } else {
                 0
             }
         }
         TextEncoding::EucJp => {
-            let has_euc_kana_prefix = raw.windows(2).any(|w| (w[0] == 0xA4 || w[0] == 0xA5) && w[1] >= 0xA1);
-            if !has_euc_kana_prefix && hiragana_katakana == 0 {
+            let euc_kana = count_euc_jp_kana_pairs(raw);
+            if euc_kana == 0 && hiragana_katakana == 0 {
                 return 0;
             }
-            hiragana_katakana * 14 + cjk_ideographs * 4 + cjk_punct * 2 - control_penalty
+            hiragana_katakana * 18 + cjk_ideographs * 4 + cjk_punct * 2 - control_penalty
         }
         TextEncoding::EucKr => {
-            if hangul < 2 {
+            let (ks_hangul, uhc_hangul) = count_euc_kr_hangul_pairs(raw);
+            if hangul < 2 || ks_hangul == 0 || ks_hangul < uhc_hangul || cjk_ideographs >= ks_hangul
+            {
                 return 0;
             }
-            hangul * 15 + cjk_punct * 2 - control_penalty
+            ks_hangul * 16 + uhc_hangul * 3 + cjk_punct * 2 - cjk_ideographs * 4 - control_penalty
         }
         TextEncoding::Gb18030 => {
             if cjk_ideographs < 2 {
                 return 0;
             }
-            // Prefer GB18030 for Simplified Chinese when no kana/hangul dominate
-            cjk_ideographs * 6 + cjk_punct * 2 - control_penalty
+            let (gb2312, gbk_ext) = count_gb2312_hanzi_pairs(raw);
+            // Prefer GB18030 for standard GB2312 Simplified Chinese when no kana/hangul dominate
+            gb2312 * 8 + gbk_ext * 2 + cjk_punct * 2 - control_penalty
         }
         TextEncoding::Big5 => {
             if cjk_ideographs < 2 {
                 return 0;
             }
-            // Big5 lead bytes 0xA1..=0xF9 with trail 0x40..=0x7E or 0xA1..=0xFE
-            let has_big5_low_trail = raw
-                .windows(2)
-                .any(|w| (0xA1..=0xF9).contains(&w[0]) && (0x40..=0x7E).contains(&w[1]));
-            let bonus = if has_big5_low_trail { 12 } else { 0 };
-            cjk_ideographs * 5 + bonus + cjk_punct - control_penalty
+            // Aligned Big5 pairs with lead 0xA1..=0xF9 and low trail 0x40..=0x7E
+            let low_trail_pairs = count_big5_low_trail_pairs(raw);
+            if low_trail_pairs > 0 {
+                cjk_ideographs * 10 + 12 + cjk_punct - control_penalty
+            } else {
+                cjk_ideographs * 5 + cjk_punct - control_penalty
+            }
         }
         _ => 0,
     }
@@ -1776,6 +1942,62 @@ mod tests {
         let (_, enc_no_guess) =
             TextEncoding::decode_with_options(&w1251_bytes, None, false).unwrap();
         assert_eq!(enc_no_guess, TextEncoding::Utf8);
+    }
+
+    #[test]
+    fn test_auto_guess_shift_jis_vs_euc_kr_and_cjk_disambiguation() {
+        // Short Shift-JIS katakana/hiragana/kanji/halfwidth katakana MUST NOT be misclassified as EUC-KR
+        // (CP949/UHC extended Hangul overlaps Shift-JIS 0x81..=0x9F lead bytes with ASCII trails).
+        for sample in ["テスト", "こんにちは", "日本語", "東京", "ﾃｽﾄ"] {
+            let bytes = TextEncoding::ShiftJis.encode(sample);
+            let (decoded, enc) = TextEncoding::decode_with_options(&bytes, None, true).unwrap();
+            assert_eq!(
+                enc,
+                TextEncoding::ShiftJis,
+                "expected ShiftJis for {sample:?}, bytes={bytes:02X?}"
+            );
+            assert_eq!(decoded, sample);
+        }
+
+        // Genuine EUC-KR Korean text must still be detected as EucKr
+        for sample in ["안녕하세요 테스트", "한글", "대한민국"] {
+            let bytes = TextEncoding::EucKr.encode(sample);
+            let (decoded, enc) = TextEncoding::decode_with_options(&bytes, None, true).unwrap();
+            assert_eq!(
+                enc,
+                TextEncoding::EucKr,
+                "expected EucKr for {sample:?}, bytes={bytes:02X?}"
+            );
+            assert_eq!(decoded, sample);
+        }
+
+        // GB18030, Big5, EUC-JP, Windows-1252, and UTF-8 must remain accurate
+        let gb_text = "中文编码测试";
+        let (dec_gb, enc_gb) =
+            TextEncoding::decode_with_options(&TextEncoding::Gb18030.encode(gb_text), None, true)
+                .unwrap();
+        assert_eq!(enc_gb, TextEncoding::Gb18030);
+        assert_eq!(dec_gb, gb_text);
+
+        let big5_text = "繁體中文測試";
+        let (dec_big5, enc_big5) =
+            TextEncoding::decode_with_options(&TextEncoding::Big5.encode(big5_text), None, true)
+                .unwrap();
+        assert_eq!(enc_big5, TextEncoding::Big5);
+        assert_eq!(dec_big5, big5_text);
+
+        let eucjp_text = "日本語のテスト";
+        let (dec_ejp, enc_ejp) =
+            TextEncoding::decode_with_options(&TextEncoding::EucJp.encode(eucjp_text), None, true)
+                .unwrap();
+        assert_eq!(enc_ejp, TextEncoding::EucJp);
+        assert_eq!(dec_ejp, eucjp_text);
+
+        let utf8_text = "テスト 안녕하세요 中文";
+        let (dec_u8, enc_u8) =
+            TextEncoding::decode_with_options(utf8_text.as_bytes(), None, true).unwrap();
+        assert_eq!(enc_u8, TextEncoding::Utf8);
+        assert_eq!(dec_u8, utf8_text);
     }
 
     #[test]

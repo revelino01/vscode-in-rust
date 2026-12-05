@@ -1623,6 +1623,22 @@ pub trait PtySpawner: Send + Sync {
         cols: u16,
     ) -> Result<Box<dyn PtyBackend>, String>;
 
+    /// Spawn a PTY forwarding explicit `args` and optional runtime [`ShellIntegrationConfig`].
+    /// Defaults to [`Self::spawn_pty`] so existing spawner implementations remain compatible.
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_pty_with_options(
+        &self,
+        shell: Option<&str>,
+        _args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+        _integration: Option<&ShellIntegrationConfig>,
+    ) -> Result<Box<dyn PtyBackend>, String> {
+        self.spawn_pty(shell, cwd, env, rows, cols)
+    }
+
     /// Label for terminals created by this spawner (e.g. `SSH: build-box`), if any.
     fn label(&self) -> Option<String> {
         None
@@ -1670,14 +1686,36 @@ impl PtySpawner for LocalPtySpawner {
         rows: u16,
         cols: u16,
     ) -> Result<Box<dyn PtyBackend>, String> {
-        let backend = PortablePtyBackend::spawn_shell_with_integration(
+        self.spawn_pty_with_options(
             shell,
             &[],
-            Some(cwd),
+            cwd,
             env,
             rows,
             cols,
             self.shell_integration.as_ref(),
+        )
+    }
+
+    fn spawn_pty_with_options(
+        &self,
+        shell: Option<&str>,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+        integration: Option<&ShellIntegrationConfig>,
+    ) -> Result<Box<dyn PtyBackend>, String> {
+        let effective_integration = integration.or(self.shell_integration.as_ref());
+        let backend = PortablePtyBackend::spawn_shell_with_integration(
+            shell,
+            args,
+            Some(cwd),
+            env,
+            rows,
+            cols,
+            effective_integration,
         )?;
         Ok(Box::new(backend))
     }
@@ -1832,8 +1870,18 @@ impl TerminalManager {
                 let rows = rows.max(1);
                 let cols = cols.max(1);
                 let shell = (!inst.shell.trim().is_empty()).then(|| inst.shell.clone());
-                let backend =
-                    spawner.spawn_pty(shell.as_deref(), &inst.cwd, &inst.env_vars, rows, cols)?;
+                let backend = spawner.spawn_pty_with_options(
+                    shell.as_deref(),
+                    &inst.shell_args,
+                    &inst.cwd,
+                    &inst.env_vars,
+                    rows,
+                    cols,
+                    Some(&si_cfg),
+                )?;
+                if let Some(ref nonce) = si_cfg.nonce {
+                    inst.shell_integration.expected_nonce = Some(nonce.clone());
+                }
                 let _ = inst.resize(rows, cols);
                 inst.attach_pty(backend);
                 Ok(())
@@ -1917,15 +1965,37 @@ impl TerminalManager {
         rows: u16,
         cols: u16,
     ) -> Result<&TerminalInstance, String> {
+        self.create_pty_terminal_with_options(title, shell, &[], cwd, env, rows, cols)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_pty_terminal_with_options(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        shell_args: &[String],
+        cwd: Option<PathBuf>,
+        env: BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+    ) -> Result<&TerminalInstance, String> {
         let resolved_cwd = cwd.unwrap_or_else(|| PathBuf::from("."));
         let mut injected_script_path = None;
         let backend: Box<dyn PtyBackend> = match self.active_pty_spawner() {
-            Some(spawner) => spawner.spawn_pty(shell, &resolved_cwd, &env, rows, cols)?,
+            Some(spawner) => spawner.spawn_pty_with_options(
+                shell,
+                shell_args,
+                &resolved_cwd,
+                &env,
+                rows,
+                cols,
+                Some(&self.shell_integration_config),
+            )?,
             None => {
                 let resolved_prog = resolve_shell_program(shell.unwrap_or(""));
                 let launch = prepare_shell_integration_launch(
                     &resolved_prog,
-                    &[],
+                    shell_args,
                     &env,
                     &self.shell_integration_config,
                 );
@@ -1949,6 +2019,7 @@ impl TerminalManager {
         let shell_str = shell.unwrap_or(&default_sh);
 
         let mut inst = TerminalInstance::new(&id, title, shell_str, resolved_cwd);
+        inst.shell_args = shell_args.to_vec();
         inst.shell_integration_script_path = injected_script_path;
         if let Some(ref nonce) = self.shell_integration_config.nonce {
             inst.shell_integration.expected_nonce = Some(nonce.clone());
@@ -3307,5 +3378,72 @@ mod tests {
         let snap2 = term.grid_snapshot();
         assert_eq!(snap2.cell(0, 0).unwrap().fg, [250, 10, 20, 255]);
         assert_eq!(snap2.cell(0, 1).unwrap().fg, [7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn test_pty_spawner_forwards_shell_args_and_runtime_shell_integration_opt_out() {
+        #[derive(Default)]
+        struct OptionsCapturingSpawner {
+            captured_args: FastMutex<Vec<String>>,
+            captured_si_enabled: FastMutex<Option<bool>>,
+        }
+        impl PtySpawner for OptionsCapturingSpawner {
+            fn spawn_pty(
+                &self,
+                _shell: Option<&str>,
+                _cwd: &Path,
+                _env: &BTreeMap<String, String>,
+                rows: u16,
+                cols: u16,
+            ) -> Result<Box<dyn PtyBackend>, String> {
+                Ok(Box::new(HeadlessPtyBackend::new(rows, cols)))
+            }
+
+            fn spawn_pty_with_options(
+                &self,
+                _shell: Option<&str>,
+                args: &[String],
+                _cwd: &Path,
+                _env: &BTreeMap<String, String>,
+                rows: u16,
+                cols: u16,
+                integration: Option<&ShellIntegrationConfig>,
+            ) -> Result<Box<dyn PtyBackend>, String> {
+                *self.captured_args.lock() = args.to_vec();
+                *self.captured_si_enabled.lock() = integration.map(|c| c.enabled);
+                Ok(Box::new(HeadlessPtyBackend::new(rows, cols)))
+            }
+        }
+
+        let spawner = Arc::new(OptionsCapturingSpawner::default());
+        let mut mgr = TerminalManager::new();
+        mgr.set_default_pty_spawner(Some(spawner.clone()));
+        mgr.set_shell_integration_enabled(false);
+
+        let args = vec!["--login".to_string(), "-i".to_string()];
+        let tid = mgr
+            .create_pty_terminal_with_options(
+                Some("Git Bash"),
+                Some("bash"),
+                &args,
+                None,
+                BTreeMap::new(),
+                24,
+                80,
+            )
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(*spawner.captured_args.lock(), args);
+        assert_eq!(*spawner.captured_si_enabled.lock(), Some(false));
+        assert_eq!(mgr.terminal(&tid).unwrap().shell_args, args);
+
+        // Re-enabling shell integration reflects live in spawn_pty_for_terminal
+        mgr.set_shell_integration_enabled(true);
+        let t2 = mgr.create_terminal(Some("zsh"), Some("zsh"), None).id.clone();
+        mgr.terminal_mut(&t2).unwrap().shell_args = vec!["-l".to_string()];
+        mgr.spawn_pty_for_terminal(&t2, 24, 80).unwrap();
+        assert_eq!(*spawner.captured_args.lock(), vec!["-l".to_string()]);
+        assert_eq!(*spawner.captured_si_enabled.lock(), Some(true));
     }
 }

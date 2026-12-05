@@ -69,12 +69,16 @@ fn strip_ansi(input: &str) -> String {
                     continue;
                 }
                 _ => {
-                    i += 2;
+                    let step = input
+                        .get(i + 1..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(1, char::len_utf8);
+                    i += 1 + step;
                     continue;
                 }
             }
         }
-        if let Some(ch) = input[i..].chars().next() {
+        if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
             out.push(ch);
             i += ch.len_utf8();
         } else {
@@ -82,6 +86,55 @@ fn strip_ansi(input: &str) -> String {
         }
     }
     out
+}
+
+fn is_safe_git_ref(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-'))
+}
+
+fn is_safe_npm_segment(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_safe_npm_pkg(s: &str) -> bool {
+    if let Some(rest) = s.strip_prefix('@') {
+        match rest.split_once('/') {
+            Some((scope, name)) => is_safe_npm_segment(scope) && is_safe_npm_segment(name),
+            None => false,
+        }
+    } else {
+        is_safe_npm_segment(s)
+    }
+}
+
+fn is_safe_npm_script(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn is_safe_subcmd(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn contains_shell_metachars(s: &str) -> bool {
+    s.chars().any(|c| {
+        matches!(
+            c,
+            ';' | '&' | '|' | '$' | '`' | '>' | '<' | '(' | ')' | '{' | '}' | '\n' | '\r' | '\0'
+        )
+    })
 }
 
 /// Detect actionable terminal quick fixes for a completed command.
@@ -113,13 +166,20 @@ pub fn detect_quick_fixes(
             .next()
             .unwrap_or("")
             .trim()
-            .trim_matches(['`', '\'', '"'])
-            .to_string();
-        if suggested.split_whitespace().count() >= 5 {
+            .trim_matches(['`', '\'', '"']);
+        let tokens: Vec<&str> = suggested.split_whitespace().collect();
+        if tokens.len() == 5
+            && tokens[0] == "git"
+            && tokens[1] == "push"
+            && tokens[2] == "--set-upstream"
+            && is_safe_git_ref(tokens[3])
+            && is_safe_git_ref(tokens[4])
+        {
+            let cmd = format!("git push --set-upstream {} {}", tokens[3], tokens[4]);
             push_unique(TerminalQuickFix {
                 id: "git.setUpstream".to_string(),
-                title: format!("Run: {suggested}"),
-                command: suggested,
+                title: format!("Run: {cmd}"),
+                command: cmd,
                 kind: QuickFixKind::GitSetUpstream,
                 detail: Some("Set remote upstream tracking branch and push".to_string()),
                 add_newline: true,
@@ -129,7 +189,7 @@ pub fn detect_quick_fixes(
         let rest = &clean[idx + "The current branch ".len()..];
         if let Some((branch, _)) = rest.split_once(" has no upstream branch") {
             let branch = branch.trim();
-            if !branch.is_empty() && !branch.contains(char::is_whitespace) {
+            if is_safe_git_ref(branch) {
                 let cmd = format!("git push --set-upstream origin {branch}");
                 push_unique(TerminalQuickFix {
                     id: "git.setUpstream".to_string(),
@@ -161,16 +221,21 @@ pub fn detect_quick_fixes(
                     }
                     continue;
                 }
-                if trimmed
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-')
+                if !trimmed.starts_with('-')
+                    && trimmed
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-')
                 {
                     let suggestion = if let Some(bad) = bad_cmd {
-                        let replaced = command_line.replacen(bad, trimmed, 1);
-                        if replaced == command_line {
-                            format!("git {trimmed}")
+                        if !bad.is_empty() && !contains_shell_metachars(command_line) {
+                            let replaced = command_line.replacen(bad, trimmed, 1);
+                            if replaced == command_line {
+                                format!("git {trimmed}")
+                            } else {
+                                replaced
+                            }
                         } else {
-                            replaced
+                            format!("git {trimmed}")
                         }
                     } else {
                         format!("git {trimmed}")
@@ -216,7 +281,7 @@ pub fn detect_quick_fixes(
     if let Some(module) = extract_between(&clean, "Cannot find module '", "'") {
         if !module.starts_with('.') && !module.starts_with('/') && !module.contains('\\') {
             let pkg = normalize_npm_package_name(module);
-            if !pkg.is_empty() {
+            if is_safe_npm_pkg(&pkg) {
                 let cmd = format!("npm install {pkg}");
                 push_unique(TerminalQuickFix {
                     id: format!("npm.install.{pkg}"),
@@ -241,8 +306,9 @@ pub fn detect_quick_fixes(
             }
             if saw_hint {
                 if let Some(rest) = trimmed.strip_prefix("npm run ") {
-                    let script = rest.split_whitespace().next().unwrap_or("");
-                    if !script.is_empty() {
+                    let tokens: Vec<&str> = rest.split_whitespace().collect();
+                    if tokens.len() == 1 && is_safe_npm_script(tokens[0]) {
+                        let script = tokens[0];
                         let cmd = format!("npm run {script}");
                         push_unique(TerminalQuickFix {
                             id: format!("npm.script.{script}"),
@@ -265,19 +331,24 @@ pub fn detect_quick_fixes(
         if let Some(good) = extract_between(&clean, "Did you mean `", "`")
             .or_else(|| extract_between(&clean, "a command with a similar name exists: `", "`"))
         {
-            let cmd = if command_line.contains(bad) {
-                command_line.replacen(bad, good, 1)
-            } else {
-                format!("cargo {good}")
-            };
-            push_unique(TerminalQuickFix {
-                id: format!("cargo.similar.{good}"),
-                title: format!("Run: {cmd}"),
-                command: cmd,
-                kind: QuickFixKind::CargoSimilarCommand,
-                detail: Some("Fix mistyped cargo subcommand".to_string()),
-                add_newline: true,
-            });
+            if is_safe_subcmd(good) {
+                let cmd = if !bad.is_empty()
+                    && command_line.contains(bad)
+                    && !contains_shell_metachars(command_line)
+                {
+                    command_line.replacen(bad, good, 1)
+                } else {
+                    format!("cargo {good}")
+                };
+                push_unique(TerminalQuickFix {
+                    id: format!("cargo.similar.{good}"),
+                    title: format!("Run: {cmd}"),
+                    command: cmd,
+                    kind: QuickFixKind::CargoSimilarCommand,
+                    detail: Some("Fix mistyped cargo subcommand".to_string()),
+                    add_newline: true,
+                });
+            }
         } else if matches!(bad, "clippy" | "fmt") {
             let comp = if bad == "fmt" { "rustfmt" } else { "clippy" };
             push_unique(TerminalQuickFix {
@@ -296,10 +367,7 @@ pub fn detect_quick_fixes(
         extract_between(&clean, "failed to resolve: use of undeclared crate or module `", "`")
             .or_else(|| extract_between(&clean, "use of unresolved module or unlinked crate `", "`"))
     {
-        if !crate_name.is_empty()
-            && crate_name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        if is_safe_subcmd(crate_name)
             && !matches!(crate_name, "crate" | "super" | "self" | "std" | "core" | "alloc")
         {
             push_unique(TerminalQuickFix {
@@ -318,6 +386,7 @@ pub fn detect_quick_fixes(
     if (lower.contains("permission denied") || lower.contains("eacces"))
         && !command_line.trim().is_empty()
         && !command_line.trim_start().starts_with("sudo ")
+        && !contains_shell_metachars(command_line)
     {
         let cmd = format!("sudo {}", command_line.trim());
         push_unique(TerminalQuickFix {
@@ -332,7 +401,7 @@ pub fn detect_quick_fixes(
 
     // 9. Generic shell command typo hint (`Command 'foo' not found, did you mean:`)
     if let Some(hint) = extract_between(&clean, "command '", "' from deb") {
-        if !hint.is_empty() && hint.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        if is_safe_subcmd(hint) {
             push_unique(TerminalQuickFix {
                 id: format!("shell.similar.{hint}"),
                 title: format!("Run: {hint}"),
@@ -438,5 +507,53 @@ The most similar command is\n\tstatus\n";
         let crate_out = "error[E0433]: failed to resolve: use of undeclared crate or module `serde_yaml`";
         let crate_fixes = detect_quick_fixes("cargo check", crate_out, Some(101));
         assert!(crate_fixes.iter().any(|f| f.command == "cargo add serde_yaml"));
+    }
+
+    #[test]
+    fn test_quick_fix_strip_ansi_multibyte_and_rejects_shell_injection() {
+        // ESC followed by multi-byte UTF-8 must not panic on continuation byte boundary.
+        let cleaned = strip_ansi("\x1béok\x1b🦀end");
+        assert_eq!(cleaned, "okend");
+
+        // Shell metacharacters / extra tokens must be rejected in every quick-fix extractor.
+        assert!(detect_quick_fixes(
+            "git push",
+            "git push --set-upstream origin main; rm -rf /\n",
+            Some(128)
+        )
+        .is_empty());
+        assert!(detect_quick_fixes(
+            "git push",
+            "The current branch main;id has no upstream branch",
+            Some(128)
+        )
+        .is_empty());
+        assert!(detect_quick_fixes(
+            "node index.js",
+            "Error: Cannot find module 'foo;id'",
+            Some(1)
+        )
+        .is_empty());
+        assert!(detect_quick_fixes(
+            "npm run bld",
+            "npm ERR! Missing script: \"bld\"\nDid you mean this?\n  npm run build;id\n",
+            Some(1)
+        )
+        .is_empty());
+        assert!(detect_quick_fixes(
+            "cargo tset",
+            "error: no such command: `tset`\nDid you mean `test;id`?\n",
+            Some(101)
+        )
+        .is_empty());
+
+        // Safe npm script with colon is accepted.
+        let ok_script = detect_quick_fixes(
+            "npm run bld",
+            "npm ERR! Missing script: \"bld\"\nDid you mean this?\n  npm run build:prod\n",
+            Some(1),
+        );
+        assert_eq!(ok_script.len(), 1);
+        assert_eq!(ok_script[0].command, "npm run build:prod");
     }
 }

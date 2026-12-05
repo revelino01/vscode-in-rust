@@ -176,9 +176,9 @@ impl TerminalShellIntegrationState {
                 }
             }
             ShellIntegrationEvent::CommandLine { command_line } => {
-                // If a nonce was configured, ignore spoofed E sequences that carry a mismatched nonce.
-                if let (Some(expected), Some(got)) = (&self.expected_nonce, &nonce) {
-                    if expected != got {
+                // If a nonce was configured, reject spoofed E sequences with a missing or mismatched nonce.
+                if let Some(expected) = &self.expected_nonce {
+                    if nonce.as_deref() != Some(expected.as_str()) {
                         return;
                     }
                 }
@@ -772,10 +772,10 @@ __vsc_escape_value() {
   for (( i = 0; i < ${#str}; i++ )); do
     ch="${str:i:1}"
     case "$ch" in
-      '\\') out+='\\\\' ;;
-      ';') out+='\\x3b' ;;
-      $'\n') out+='\\x0a' ;;
-      $'\r') out+='\\x0d' ;;
+      '\') out+='\\' ;;
+      ';') out+='\x3b' ;;
+      $'\n') out+='\x0a' ;;
+      $'\r') out+='\x0d' ;;
       *) out+="$ch" ;;
     esac
   done
@@ -786,6 +786,9 @@ __vsc_in_command_execution="0"
 __vsc_current_command=""
 
 __vsc_preexec() {
+  case "$BASH_COMMAND" in
+    __vsc_prompt_cmd|__vsc_prompt_cmd\ *) return ;;
+  esac
   if [ "$__vsc_in_command_execution" = "0" ]; then
     __vsc_in_command_execution="1"
     __vsc_current_command="$BASH_COMMAND"
@@ -801,15 +804,14 @@ __vsc_preexec() {
 }
 
 __vsc_prompt_cmd() {
-  local status="$?"
+  local __vsc_status="$?"
   if [ "$__vsc_in_command_execution" = "1" ]; then
-    printf '\033]633;D;%s\007' "$status"
+    printf '\033]633;D;%s\007' "$__vsc_status"
     __vsc_in_command_execution="0"
   else
     printf '\033]633;D\007'
   fi
   printf '\033]633;P;Cwd=%s\007' "$(__vsc_escape_value "$PWD")"
-  printf '\033]633;A\007'
 }
 
 if [[ "$PS1" != *"633;B"* ]]; then
@@ -855,15 +857,14 @@ __vsc_preexec() {
 }
 
 __vsc_precmd() {
-  local status="$?"
+  local __vsc_status="$?"
   if [[ "$__vsc_in_command_execution" == "1" ]]; then
-    builtin printf '\e]633;D;%s\a' "$status"
+    builtin printf '\e]633;D;%s\a' "$__vsc_status"
     __vsc_in_command_execution="0"
   else
     builtin printf '\e]633;D\a'
   fi
   builtin printf '\e]633;P;Cwd=%s\a' "$(__vsc_escape_value "$PWD")"
-  builtin printf '\e]633;A\a'
 }
 
 if [[ "$PROMPT" != *"633;B"* ]]; then
@@ -1389,5 +1390,40 @@ mod tests {
         assert!(non_interactive.injected_shell.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_osc633_nonce_rejects_omitted_and_mismatched_and_scripts_syntax() {
+        let mut parser = Osc633Parser::new();
+        let mut state = TerminalShellIntegrationState {
+            expected_nonce: Some("secret-nonce".to_string()),
+            ..Default::default()
+        };
+
+        // Omitted nonce must be rejected when expected_nonce is set
+        parser.feed_bytes(b"\x1b]633;E;spoofed_no_nonce\x07\x1b]633;C\x07\x1b]633;D;0\x07", &mut state);
+        assert_eq!(state.executions.len(), 1);
+        assert_eq!(state.executions[0].command_line, "");
+
+        // Mismatched nonce must also be rejected
+        parser.feed_bytes(b"\x1b]633;E;spoofed_bad;wrong\x07\x1b]633;C\x07\x1b]633;D;0\x07", &mut state);
+        assert_eq!(state.executions.len(), 2);
+        assert_eq!(state.executions[1].command_line, "");
+
+        // Exact matching nonce is accepted
+        parser.feed_bytes(b"\x1b]633;E;real cmd;secret-nonce\x07\x1b]633;C\x07\x1b]633;D;0\x07", &mut state);
+        assert_eq!(state.executions.len(), 3);
+        assert_eq!(state.executions[2].command_line, "real cmd");
+
+        // Bash single-quote escaping, DEBUG trap prompt-cmd guard, and single 633;A emission
+        assert!(BASH_INTEGRATION_SCRIPT.contains(r#"'\') out+='\\'"#));
+        assert!(BASH_INTEGRATION_SCRIPT.contains(r#"';') out+='\x3b'"#));
+        assert!(BASH_INTEGRATION_SCRIPT.contains("__vsc_prompt_cmd|__vsc_prompt_cmd"));
+        assert_eq!(BASH_INTEGRATION_SCRIPT.matches("633;A").count(), 1);
+
+        // Zsh must not assign read-only `local status` and emits single 633;A via PROMPT
+        assert!(!ZSH_INTEGRATION_SCRIPT.contains("local status="));
+        assert!(ZSH_INTEGRATION_SCRIPT.contains("local __vsc_status="));
+        assert_eq!(ZSH_INTEGRATION_SCRIPT.matches("633;A").count(), 1);
     }
 }

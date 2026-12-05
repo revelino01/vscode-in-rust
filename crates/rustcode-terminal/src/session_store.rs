@@ -659,10 +659,13 @@ impl JsonVal {
     }
 }
 
+const MAX_JSON_DEPTH: usize = 64;
+
 struct JsonParser<'a> {
     bytes: &'a [u8],
     src: &'a str,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> JsonParser<'a> {
@@ -671,6 +674,7 @@ impl<'a> JsonParser<'a> {
             bytes: src.as_bytes(),
             src,
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -701,8 +705,9 @@ impl<'a> JsonParser<'a> {
     }
 
     fn expect_lit(&mut self, lit: &str) -> Result<(), String> {
-        if self.src[self.pos..].starts_with(lit) {
-            self.pos += lit.len();
+        let lit_bytes = lit.as_bytes();
+        if self.bytes.get(self.pos..self.pos + lit_bytes.len()) == Some(lit_bytes) {
+            self.pos += lit_bytes.len();
             Ok(())
         } else {
             Err(format!("Expected '{lit}' at offset {}", self.pos))
@@ -778,9 +783,10 @@ impl<'a> JsonParser<'a> {
                     _ => return Err(format!("Invalid escape '\\{}'", esc as char)),
                 }
             } else {
-                let ch = self.src[self.pos..]
-                    .chars()
-                    .next()
+                let ch = self
+                    .src
+                    .get(self.pos..)
+                    .and_then(|s| s.chars().next())
                     .ok_or_else(|| "Invalid UTF-8 in JSON string".to_string())?;
                 out.push(ch);
                 self.pos += ch.len_utf8();
@@ -790,20 +796,31 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
-        if self.pos + 4 > self.bytes.len() {
+        let Some(slice) = self.bytes.get(self.pos..self.pos + 4) else {
             return Err("Truncated \\uXXXX escape".to_string());
+        };
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err(format!("Invalid \\u escape at offset {}", self.pos));
         }
-        let hex = &self.src[self.pos..self.pos + 4];
+        let hex = self
+            .src
+            .get(self.pos..self.pos + 4)
+            .ok_or_else(|| format!("Invalid UTF-8 in \\u escape at offset {}", self.pos))?;
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|_| format!("Invalid \\u escape '{hex}'"))
     }
 
     fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("Session JSON exceeds max nesting depth ({MAX_JSON_DEPTH})"));
+        }
+        self.depth += 1;
         self.pos += 1;
         let mut items = Vec::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Arr(items));
         }
         loop {
@@ -813,6 +830,7 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Arr(items));
                 }
                 _ => return Err(format!("Expected ',' or ']' at offset {}", self.pos)),
@@ -821,11 +839,16 @@ impl<'a> JsonParser<'a> {
     }
 
     fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("Session JSON exceeds max nesting depth ({MAX_JSON_DEPTH})"));
+        }
+        self.depth += 1;
         self.pos += 1;
         let mut map = HashMap::new();
         self.skip_ws();
         if self.bytes.get(self.pos) == Some(&b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonVal::Obj(map));
         }
         loop {
@@ -843,6 +866,7 @@ impl<'a> JsonParser<'a> {
                 Some(&b',') => self.pos += 1,
                 Some(&b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonVal::Obj(map));
                 }
                 _ => return Err(format!("Expected ',' or '}}' at offset {}", self.pos)),
@@ -1014,4 +1038,34 @@ fn decode_store_json(raw: &str) -> Result<PersistedTerminalStore, String> {
         sessions,
         tabs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_session_json_rejects_multibyte_unicode_escape_and_deep_nesting() {
+        // Multi-byte UTF-8 inside `\uXXXX` must return Err instead of panicking on char boundary.
+        assert!(decode_store_json(r#"{"activeTerminalId":"\u00é"}"#).is_err());
+        assert!(decode_store_json(r#"{"activeTerminalId":"\u🦀"}"#).is_err());
+
+        // Valid `\uXXXX` and surrogate pairs still decode cleanly.
+        let ok = decode_store_json(r#"{"activeTerminalId":"hi\u0020\uD83D\uDE80"}"#).unwrap();
+        assert_eq!(ok.active_terminal_id.as_deref(), Some("hi 🚀"));
+
+        // Excessive array and object nesting returns Err instead of overflowing the stack.
+        let deep_arr = format!("{}{}", "[".repeat(MAX_JSON_DEPTH + 10), "]".repeat(MAX_JSON_DEPTH + 10));
+        assert!(decode_store_json(&deep_arr).is_err());
+
+        let mut deep_obj = String::new();
+        for _ in 0..(MAX_JSON_DEPTH + 10) {
+            deep_obj.push_str(r#"{"a":"#);
+        }
+        deep_obj.push('1');
+        for _ in 0..(MAX_JSON_DEPTH + 10) {
+            deep_obj.push('}');
+        }
+        assert!(decode_store_json(&deep_obj).is_err());
+    }
 }

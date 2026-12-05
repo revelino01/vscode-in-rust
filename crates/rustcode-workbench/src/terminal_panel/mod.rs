@@ -119,6 +119,28 @@ impl PtySpawner for EnvMutatingPtySpawner {
         self.inner.spawn_pty(shell, cwd, &merged, rows, cols)
     }
 
+    fn spawn_pty_with_options(
+        &self,
+        shell: Option<&str>,
+        args: &[String],
+        cwd: &Path,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+        integration: Option<&rustcode_terminal::ShellIntegrationConfig>,
+    ) -> Result<Box<dyn PtyBackend>, String> {
+        let mgr = self.env_mgr.read().clone();
+        let scope = self.workspace_scope.read().clone();
+        let merged = apply_ext_env_vars(
+            mgr.as_deref(),
+            scope.as_deref(),
+            env,
+            self.inherit_host_env,
+        );
+        self.inner
+            .spawn_pty_with_options(shell, args, cwd, &merged, rows, cols, integration)
+    }
+
     fn label(&self) -> Option<String> {
         self.inner.label()
     }
@@ -1400,9 +1422,9 @@ impl TerminalPanelView {
                 if !is_safe_osc8_uri(&uri) {
                     return false;
                 }
-                if let Some(rest) = uri.strip_prefix("file://") {
+                if let Some(path) = normalize_file_uri_to_path(&uri) {
                     self.pending_events.push(TerminalPanelEvent::OpenFileLink {
-                        path: rest.to_string(),
+                        path,
                         line: None,
                         column: None,
                     });
@@ -1953,8 +1975,13 @@ impl TerminalPanelView {
                 }
                 id
             } else {
-                match self.spawn_pty_shell_inner(title, resolved_shell, resolved_cwd.clone(), false)
-                {
+                match self.spawn_pty_shell_inner_with_args(
+                    title,
+                    resolved_shell,
+                    shell_args,
+                    resolved_cwd.clone(),
+                    false,
+                ) {
                     Ok(id) => id,
                     Err(err) => {
                         let id = self
@@ -2071,6 +2098,17 @@ impl TerminalPanelView {
         cwd: Option<PathBuf>,
         record_action: bool,
     ) -> Result<String, String> {
+        self.spawn_pty_shell_inner_with_args(title, shell, &[], cwd, record_action)
+    }
+
+    fn spawn_pty_shell_inner_with_args(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        shell_args: &[String],
+        cwd: Option<PathBuf>,
+        record_action: bool,
+    ) -> Result<String, String> {
         let resolved_cwd = cwd.or_else(|| self.default_cwd.clone());
         let resolved_shell = shell.or(self.default_shell.as_deref());
         let (rows, cols) = self.current_grid_size(None);
@@ -2081,9 +2119,10 @@ impl TerminalPanelView {
         };
         let id = self
             .manager
-            .create_pty_terminal_with_env(
+            .create_pty_terminal_with_options(
                 title.or(Some("sh")),
                 resolved_shell,
+                shell_args,
                 resolved_cwd,
                 env_vars,
                 rows,
@@ -2851,6 +2890,62 @@ fn mouse_button_to_terminal(btn: MouseButton) -> TerminalMouseButton {
         MouseButton::Left => TerminalMouseButton::Left,
         MouseButton::Middle => TerminalMouseButton::Middle,
         MouseButton::Right => TerminalMouseButton::Right,
+    }
+}
+
+fn normalize_file_uri_to_path(uri: &str) -> Option<String> {
+    let bytes = uri.as_bytes();
+    if bytes.len() < 7 || !bytes[..7].eq_ignore_ascii_case(b"file://") {
+        return None;
+    }
+    let rest = &uri[7..];
+    let after_host = if rest.len() >= 10
+        && rest.as_bytes()[..9].eq_ignore_ascii_case(b"localhost")
+        && rest.as_bytes()[9] == b'/'
+    {
+        &rest[9..]
+    } else {
+        rest
+    };
+    let decoded = percent_decode_uri_path(after_host);
+    let db = decoded.as_bytes();
+    // Strip leading `/` before a Windows drive prefix (`file:///C:/foo` -> `C:/foo`).
+    if db.len() >= 3
+        && db[0] == b'/'
+        && db[1].is_ascii_alphabetic()
+        && db[2] == b':'
+        && (db.len() == 3 || db[3] == b'/' || db[3] == b'\\')
+    {
+        Some(decoded[1..].to_string())
+    } else {
+        Some(decoded)
+    }
+}
+
+fn percent_decode_uri_path(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_digit(bytes[i + 1]), hex_digit(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -5675,5 +5770,20 @@ mod tests {
 
         // Toggle tabs sidebar off
         assert!(!panel.toggle_tabs_sidebar());
+
+        // Windows & case-insensitive `file://` OSC 8 URI normalization
+        assert_eq!(
+            normalize_file_uri_to_path("file:///C:/Users/dev/my%20file.rs").as_deref(),
+            Some("C:/Users/dev/my file.rs")
+        );
+        assert_eq!(
+            normalize_file_uri_to_path("FILE://localhost/D:/work/app.rs").as_deref(),
+            Some("D:/work/app.rs")
+        );
+        assert_eq!(
+            normalize_file_uri_to_path("file:///workspace/src/main.rs").as_deref(),
+            Some("/workspace/src/main.rs")
+        );
+        assert_eq!(normalize_file_uri_to_path("https://example.com"), None);
     }
 }

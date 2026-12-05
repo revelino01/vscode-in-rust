@@ -44,11 +44,15 @@ pub mod window;
 pub mod workbench_view;
 pub mod workspace;
 
-pub use activitybar::{ActivityBar, ActivityBarAction, ActivityBarItem, ActivityBarView};
+pub use activitybar::{
+    ActivityBar, ActivityBarAction, ActivityBarItem, ActivityBarMenuAction, ActivityBarPopupKind,
+    ActivityBarView,
+};
 pub use breadcrumbs::{BreadcrumbItem, BreadcrumbKind, BreadcrumbsAction, BreadcrumbsBar};
+pub use debug::views::{DebugHoverModel, DisassemblyView, MemoryHexView};
 pub use debug::{
-    DebugConsoleView, DebugOutputEntry, DebugSessionState, DebugSidebarView, DebugToolbarAction,
-    DebugToolbarView, DebugViewAction,
+    DapBridgeEvent, DebugConsoleView, DebugExtendedAction, DebugOutputEntry, DebugSessionState,
+    DebugSidebarView, DebugToolbarAction, DebugToolbarView, DebugViewAction,
 };
 pub use editor_area::{
     EditorArea, EditorAreaAction, EditorAreaView, EditorGridNode, EditorGroup, EditorSash,
@@ -62,8 +66,15 @@ pub use extensions_view::{
     ExtensionsViewAction, InstalledExtensionItem, MarketplaceExtensionItem, ParsedExtensionQuery,
     SearchTextInput, TextInputOutcome,
 };
-pub use hierarchy::{FlatHierarchyRow, HierarchyAction, HierarchyItemNode, HierarchyMode, HierarchyView};
-pub use layout::WorkbenchLayout;
+pub use hierarchy::{
+    FlatHierarchyRow, HierarchyAction, HierarchyItemNode, HierarchyMode, HierarchyView,
+    PeekHierarchyAction, PeekHierarchyWidget,
+};
+pub use layout::{
+    ActivityBarLocation, AuxiliaryWindowBounds, AuxiliaryWindowEvent, AuxiliaryWindowId,
+    AuxiliaryWindowManager, CenteredLayoutConfig, PanelDockPosition, SideBarLocation,
+    ViewLocation, ViewPlacementRegistry, WorkbenchLayout, ZenModeConfig,
+};
 pub use markdown_preview::{
     is_markdown_preview_uri, MarkdownPreviewAction, MarkdownPreviewView, MARKDOWN_PREVIEW_SCHEME,
     RELEASE_NOTES_URI,
@@ -89,14 +100,19 @@ pub use output_panel::{
 };
 pub use problems::{ProblemEntry, ProblemsAction, ProblemsPanel};
 pub use quickinput::{CommandPalette, CommandPaletteView, PaletteAction, PaletteItem};
-pub use scm::{ScmAction, ScmRepoState, ScmView};
-pub use search::{SearchAction, SearchQuery, SearchResults, SearchView};
+pub use scm::gutter_peek::{GutterDiffPeekAction, GutterDiffPeekView};
+pub use scm::{ScmAction, ScmExtendedAction, ScmRepoState, ScmView};
+pub use search::{
+    SearchAction, SearchEditorAction, SearchEditorDocument, SearchEditorView, SearchQuery,
+    SearchResults, SearchView,
+};
 pub use settings_ui::{
     SettingsCategory, SettingsFocus, SettingsHitTarget, SettingsItem, SettingsUiAction,
     SettingsUiState, SettingsUiView, SettingsValueType,
 };
 pub use statusbar::{
-    StatusBar, StatusBarAction, StatusBarAlignment, StatusBarItem, StatusBarView,
+    StatusBar, StatusBarAction, StatusBarAlignment, StatusBarItem, StatusBarPickerResult,
+    StatusBarView,
 };
 pub use tasks::{
     default_tasks_json_template, expand_task_variables, load_tasks_json, parse_tasks_json,

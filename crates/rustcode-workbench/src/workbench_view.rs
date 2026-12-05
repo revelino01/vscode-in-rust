@@ -1,17 +1,21 @@
 //! GPUI WorkbenchView coordinator composing all UI shell regions into a cohesive presentation tree.
 
-use crate::activitybar::{ActivityBarAction, ActivityBarView};
+use crate::activitybar::{ActivityBarAction, ActivityBarMenuAction, ActivityBarView};
 use crate::context_menu::{
     ContextMenuRegistry, MenuDisplayEntry, MenuLocation, WorkbenchContextMenu,
 };
+use crate::debug::views::{DebugHoverModel, DisassemblyView, MemoryHexView};
 use crate::debug::{
     DebugConsoleView, DebugSidebarView, DebugToolbarAction, DebugToolbarView, DebugViewAction,
 };
 use crate::editor_area::{EditorAreaAction, EditorAreaView};
 use crate::explorer::{ExplorerAction, FileExplorerView};
 use crate::extensions_view::{ExtensionDetailAction, ExtensionsSidebarView, ExtensionsViewAction};
-use crate::hierarchy::{HierarchyAction, HierarchyView};
-use crate::layout::{PanelPosition, SharedWorkbenchLayout};
+use crate::hierarchy::{HierarchyAction, HierarchyView, PeekHierarchyWidget};
+use crate::layout::{
+    LayoutSashKind, SharedWorkbenchLayout, ViewLocation,
+    ViewPlacementRegistry,
+};
 use crate::merge_editor::MergeEditorAction;
 use crate::notifications::{
     NotificationUiAction, NotificationsOverlay, PromptOverlay, PromptUiAction,
@@ -20,9 +24,10 @@ use crate::output_panel::{OutputAction, OutputPanelView};
 use crate::problems::{ProblemsAction, ProblemsPanel};
 use crate::quickinput::{CommandPaletteView, PaletteAction, QuickInputMode};
 use crate::refactor_preview::{RefactorPreviewAction, RefactorPreviewOverlay};
+use crate::scm::gutter_peek::GutterDiffPeekView;
 use crate::scm::{ScmAction, ScmRepoState, ScmView};
 use crate::search::symbols::search_document_symbols;
-use crate::search::{SearchAction, SearchInputFocus, SearchView};
+use crate::search::{SearchAction, SearchEditorView, SearchInputFocus, SearchView};
 use crate::settings_ui::{SettingsFocus, SettingsUiView};
 use crate::statusbar::{StatusBar, StatusBarAction, StatusBarAlignment, StatusBarItem, StatusBarView};
 use crate::terminal_panel::{TerminalAction, TerminalPanelView};
@@ -131,6 +136,22 @@ pub struct WorkbenchView {
     pub ports_view: crate::remote::PortsView,
     pub remote_explorer: crate::remote::RemoteExplorerView,
     pub panel_tab_bounds: RwLock<Vec<(String, Rect)>>,
+    pub secondary_tab_bounds: RwLock<Vec<(String, Rect)>>,
+    pub secondary_sidebar_focused: bool,
+    /// Open `.code-search` Search Editor tab views keyed by tab URI.
+    pub search_editors: HashMap<String, SearchEditorView>,
+    /// Open Debug Disassembly tab views keyed by tab URI.
+    pub disassembly_views: HashMap<String, DisassemblyView>,
+    /// Open Debug Binary Memory Hex tab views keyed by tab URI.
+    pub memory_views: HashMap<String, MemoryHexView>,
+    /// Inline Peek Call/Type Hierarchy widget rendered over the active editor.
+    pub peek_hierarchy: PeekHierarchyWidget,
+    /// Inline Git Gutter Diff Peek widget rendered over the active editor.
+    pub gutter_diff_peek: GutterDiffPeekView,
+    /// Debug hover expression evaluation tooltip model.
+    pub debug_hover: DebugHoverModel,
+    /// 1-based line clicked on a Git gutter diff indicator (consumed by `WorkbenchWindow`).
+    pub pending_git_gutter_peek_line: Option<usize>,
     pub command_palette: Option<CommandPaletteView>,
     pub is_command_palette_open: bool,
     pub notifications: NotificationsOverlay,
@@ -201,6 +222,15 @@ impl WorkbenchView {
             ports_view: Default::default(),
             remote_explorer: Default::default(),
             panel_tab_bounds: RwLock::new(Vec::new()),
+            secondary_tab_bounds: RwLock::new(Vec::new()),
+            secondary_sidebar_focused: false,
+            search_editors: HashMap::new(),
+            disassembly_views: HashMap::new(),
+            memory_views: HashMap::new(),
+            peek_hierarchy: PeekHierarchyWidget::new(),
+            gutter_diff_peek: GutterDiffPeekView::new(),
+            debug_hover: DebugHoverModel::new(),
+            pending_git_gutter_peek_line: None,
             command_palette: None,
             is_command_palette_open: false,
             notifications: NotificationsOverlay::new(),
@@ -256,25 +286,45 @@ impl WorkbenchView {
             return true;
         }
         match self.focused_region {
-            FocusedRegion::Editor => self.editor_area.active_editor().is_some(),
+            FocusedRegion::Editor => {
+                self.editor_area.active_editor().is_some()
+                    || self
+                        .editor_area
+                        .model
+                        .current_group_ref()
+                        .active_tab()
+                        .is_some_and(|t| {
+                            self.search_editors.contains_key(&t.uri)
+                                || self.editor_area.diff_editors.contains_key(&t.uri)
+                                || self.editor_area.merge_editors.contains_key(&t.uri)
+                        })
+            }
             FocusedRegion::Panel => {
                 self.layout.panel_visible
-                    && self.layout.active_panel_tab == "terminal"
-                    && self.terminal_panel.is_focused
+                    && ((self.layout.active_panel_tab == "terminal"
+                        && self.terminal_panel.is_focused)
+                        || (self.layout.active_panel_tab == "debug_console"
+                            && self.debug_console.input_focused))
             }
             FocusedRegion::Sidebar => {
-                self.layout.sidebar_visible
-                    && (self.explorer.is_input_active()
-                        || (matches!(
-                            self.layout.active_sidebar_view.as_str(),
-                            "scm" | "workbench.view.scm"
-                        ) && self.scm_view.is_repo_active()
-                            && self.scm_view.commit_input_focused)
-                        || self.is_extensions_search_focused()
-                        || (matches!(
-                            self.layout.active_sidebar_view.as_str(),
-                            "search" | "workbench.view.search"
-                        ) && self.search_view.is_text_input_focused()))
+                let active_view = if self.secondary_sidebar_focused
+                    && self.layout.secondary_sidebar_visible
+                {
+                    self.layout.active_secondary_sidebar_view.as_str()
+                } else if self.layout.sidebar_visible {
+                    self.layout.active_sidebar_view.as_str()
+                } else {
+                    return false;
+                };
+                match ViewPlacementRegistry::normalize_view_id(active_view) {
+                    "explorer" => self.explorer.is_input_active(),
+                    "scm" => self.scm_view.is_repo_active() && self.scm_view.commit_input_focused,
+                    "extensions" => self.extensions_view.search_focused,
+                    "search" => self.search_view.is_text_input_focused(),
+                    "terminal" => self.terminal_panel.is_focused,
+                    "debug_console" => self.debug_console.input_focused,
+                    _ => false,
+                }
             }
             _ => false,
         }
@@ -439,6 +489,17 @@ impl WorkbenchView {
     }
 
     pub fn update_problems(&mut self, uri: &str, diags: Vec<rustcode_editor::viewmodel::EditorDiagnostic>) {
+        let file_errors = diags
+            .iter()
+            .filter(|d| d.severity == rustcode_editor::viewmodel::DiagnosticSeverity::Error)
+            .count();
+        let file_warnings = diags
+            .iter()
+            .filter(|d| d.severity == rustcode_editor::viewmodel::DiagnosticSeverity::Warning)
+            .count();
+        let file_path = rustcode_platform::file_uri_to_path(uri);
+        self.explorer
+            .set_file_diagnostics(file_path, file_errors, file_warnings);
         self.editor_area
             .for_each_editor_for_uri_mut(uri, |editor| editor.set_diagnostics(diags.clone()));
         self.problems_panel.set_file_diagnostics(uri, diags);
@@ -492,7 +553,12 @@ impl WorkbenchView {
             || self.prompt_overlay.is_open()
             || self.refactor_preview.is_visible
             || self.notifications.has_modal()
+            || self.notifications.is_center_open()
             || self.context_menu.is_open
+            || self.activity_bar.is_popup_open()
+            || self.status_bar.has_overlay_open()
+            || self.peek_hierarchy.is_open
+            || self.gutter_diff_peek.is_open
             || (self.layout.title_bar_visible && self.title_bar.is_dropdown_open())
     }
 
@@ -581,10 +647,13 @@ impl WorkbenchView {
         if let Some(sash) = self.active_sash {
             return match sash {
                 WorkbenchSash::Sidebar | WorkbenchSash::SecondarySidebar => CursorShape::ColResize,
-                WorkbenchSash::Panel => match self.layout.panel_position {
-                    PanelPosition::Bottom => CursorShape::RowResize,
-                    PanelPosition::Left | PanelPosition::Right => CursorShape::ColResize,
-                },
+                WorkbenchSash::Panel => {
+                    if self.layout.effective_panel_position().is_horizontal() {
+                        CursorShape::RowResize
+                    } else {
+                        CursorShape::ColResize
+                    }
+                }
             };
         }
         if self.editor_area.active_tab_drag.as_ref().is_some_and(|d| d.active) {
@@ -652,15 +721,30 @@ impl WorkbenchView {
             return CursorShape::Default;
         }
 
+        if self.activity_bar.is_popup_open() {
+            return self
+                .activity_bar
+                .cursor_shape_at_with_overlay(pos, regions.activity_bar, bounds);
+        }
+        if self.status_bar.has_overlay_open() {
+            return CursorShape::Pointer;
+        }
+        if self.peek_hierarchy.is_open || self.gutter_diff_peek.is_open {
+            return CursorShape::Pointer;
+        }
+
         // Hovered workbench sashes
-        for (sash_kind, sash_rect) in self.compute_sashes(&regions) {
+        for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
             if sash_rect.contains(pos) {
                 return match sash_kind {
                     WorkbenchSash::Sidebar | WorkbenchSash::SecondarySidebar => CursorShape::ColResize,
-                    WorkbenchSash::Panel => match self.layout.panel_position {
-                        PanelPosition::Bottom => CursorShape::RowResize,
-                        PanelPosition::Left | PanelPosition::Right => CursorShape::ColResize,
-                    },
+                    WorkbenchSash::Panel => {
+                        if self.layout.effective_panel_position().is_horizontal() {
+                            CursorShape::RowResize
+                        } else {
+                            CursorShape::ColResize
+                        }
+                    }
                 };
             }
         }
@@ -1074,110 +1158,44 @@ impl WorkbenchView {
         self.effective_font_metrics(self.terminal_font_metrics.as_ref().unwrap_or(fallback))
     }
 
-    fn compute_sashes(&self, regions: &WorkbenchRegions) -> Vec<(WorkbenchSash, Rect)> {
-        let mut sashes = Vec::new();
-        if self.layout.sidebar_visible && regions.sidebar.width() > 0.0 {
-            sashes.push((
-                WorkbenchSash::Sidebar,
-                Rect::from_xywh(
-                    regions.sidebar.max_x() - 2.0,
-                    regions.sidebar.min_y(),
-                    4.0,
-                    regions.sidebar.height(),
-                ),
-            ));
-        }
-        if self.layout.secondary_sidebar_visible && regions.secondary_sidebar.width() > 0.0 {
-            sashes.push((
-                WorkbenchSash::SecondarySidebar,
-                Rect::from_xywh(
-                    regions.secondary_sidebar.min_x() - 2.0,
-                    regions.secondary_sidebar.min_y(),
-                    4.0,
-                    regions.secondary_sidebar.height(),
-                ),
-            ));
-        }
-        if self.layout.panel_visible && regions.panel.width() > 0.0 && regions.panel.height() > 0.0 {
-            let rect = match self.layout.panel_position {
-                PanelPosition::Bottom => Rect::from_xywh(
-                    regions.panel.min_x(),
-                    regions.panel.min_y() - 2.0,
-                    regions.panel.width(),
-                    4.0,
-                ),
-                PanelPosition::Left => Rect::from_xywh(
-                    regions.panel.max_x() - 2.0,
-                    regions.panel.min_y(),
-                    4.0,
-                    regions.panel.height(),
-                ),
-                PanelPosition::Right => Rect::from_xywh(
-                    regions.panel.min_x() - 2.0,
-                    regions.panel.min_y(),
-                    4.0,
-                    regions.panel.height(),
-                ),
-            };
-            sashes.push((WorkbenchSash::Panel, rect));
-        }
-        sashes
+    fn compute_sashes_for_bounds(&self, bounds: Rect) -> Vec<(WorkbenchSash, Rect)> {
+        self.layout
+            .compute_sashes(bounds)
+            .into_iter()
+            .map(|s| {
+                let kind = match s.kind {
+                    LayoutSashKind::PrimarySidebar => WorkbenchSash::Sidebar,
+                    LayoutSashKind::SecondarySidebar => WorkbenchSash::SecondarySidebar,
+                    LayoutSashKind::Panel => WorkbenchSash::Panel,
+                };
+                (kind, s.rect)
+            })
+            .collect()
     }
 
     fn update_sash_drag(&mut self, sash: WorkbenchSash, pos: Point, bounds: Rect) {
         if !pos.x.is_finite() || !pos.y.is_finite() || !bounds.is_finite_positive() {
             return;
         }
-        let regions = self.compute_regions(bounds);
-        match sash {
-            WorkbenchSash::Sidebar => {
-                let act_w = regions.activity_bar.width();
-                let sec_w = regions.secondary_sidebar.width();
-                let max_w = (bounds.width() - act_w - sec_w - 160.0).max(120.0);
-                let raw_w = pos.x - (bounds.min_x() + act_w);
-                self.layout
-                    .mutate(|l| l.sidebar_width = raw_w.clamp(120.0, max_w));
-            }
-            WorkbenchSash::SecondarySidebar => {
-                let act_w = regions.activity_bar.width();
-                let sb_w = regions.sidebar.width();
-                let max_w = (bounds.width() - act_w - sb_w - 160.0).max(120.0);
-                let raw_w = bounds.max_x() - pos.x;
-                self.layout
-                    .mutate(|l| l.secondary_sidebar_width = raw_w.clamp(120.0, max_w));
-            }
-            WorkbenchSash::Panel => {
-                let top_y = regions.title_bar.max_y();
-                let status_h = regions.status_bar.height();
-                let main_h = (bounds.height() - regions.title_bar.height() - status_h).max(0.0);
-                let center_x = regions.activity_bar.width() + regions.sidebar.width() + bounds.min_x();
-                let center_w =
-                    (bounds.width() - regions.activity_bar.width() - regions.sidebar.width() - regions.secondary_sidebar.width()).max(0.0);
-                match self.layout.panel_position {
-                    PanelPosition::Bottom => {
-                        let max_h = (main_h - 80.0).max(80.0);
-                        let raw_h = top_y + main_h - pos.y;
-                        self.layout
-                            .mutate(|l| l.panel_height = raw_h.clamp(80.0, max_h));
-                    }
-                    PanelPosition::Left => {
-                        let max_w = (center_w - 160.0).max(120.0);
-                        let raw_w = pos.x - center_x;
-                        self.layout
-                            .mutate(|l| l.panel_width = raw_w.clamp(120.0, max_w));
-                    }
-                    PanelPosition::Right => {
-                        let max_w = (center_w - 160.0).max(120.0);
-                        let raw_w = (center_x + center_w) - pos.x;
-                        self.layout
-                            .mutate(|l| l.panel_width = raw_w.clamp(120.0, max_w));
-                    }
-                }
-            }
-        }
+        let kind = match sash {
+            WorkbenchSash::Sidebar => LayoutSashKind::PrimarySidebar,
+            WorkbenchSash::SecondarySidebar => LayoutSashKind::SecondarySidebar,
+            WorkbenchSash::Panel => LayoutSashKind::Panel,
+        };
+        self.layout.mutate(|l| l.apply_sash_drag(kind, pos, bounds));
     }
 
     fn secondary_sidebar_outline_items(&self) -> Vec<(String, u32)> {
+        let outline_rows = self.explorer.outline.flattened_rows();
+        if !outline_rows.is_empty() {
+            return outline_rows
+                .into_iter()
+                .map(|r| {
+                    let indent = "  ".repeat(r.depth);
+                    (format!("{}{}", indent, r.name), r.selection_range.start.line)
+                })
+                .collect();
+        }
         let Some(tab) = self.editor_area.model.current_group_ref().active_tab() else {
             return Vec::new();
         };
@@ -1199,6 +1217,515 @@ impl WorkbenchView {
             .collect()
     }
 
+    /// Return ordered `(view_id, display_label)` tabs currently placed in the Secondary Sidebar.
+    pub fn secondary_sidebar_tabs(&self) -> Vec<(String, String)> {
+        let mut tabs: Vec<(String, String)> = self
+            .layout
+            .view_placements
+            .views_in(ViewLocation::SecondarySidebar)
+            .into_iter()
+            .map(|e| (e.view_id.clone(), e.title.to_ascii_uppercase()))
+            .collect();
+        let active_norm = ViewPlacementRegistry::normalize_view_id(
+            &self.layout.active_secondary_sidebar_view,
+        );
+        if !active_norm.is_empty() && !tabs.iter().any(|(id, _)| id == active_norm) {
+            let label = self
+                .layout
+                .view_placements
+                .entries()
+                .iter()
+                .find(|e| e.view_id == active_norm)
+                .map(|e| e.title.to_ascii_uppercase())
+                .unwrap_or_else(|| active_norm.to_ascii_uppercase());
+            tabs.push((active_norm.to_string(), label));
+        }
+        if tabs.is_empty() {
+            tabs.push(("outline".to_string(), "OUTLINE".to_string()));
+            tabs.push(("hierarchy".to_string(), "HIERARCHY".to_string()));
+        }
+        tabs
+    }
+
+    /// Return ordered `(tab_id, display_label)` tabs currently placed in the Panel.
+    pub fn panel_tabs(&self) -> Vec<(String, String)> {
+        let mut placed: Vec<(String, String)> = self
+            .layout
+            .view_placements
+            .views_in(ViewLocation::Panel)
+            .into_iter()
+            .map(|e| {
+                let label = if e.view_id == "problems" {
+                    format!("PROBLEMS {}", self.problems_panel.total_count())
+                } else {
+                    e.title.to_ascii_uppercase()
+                };
+                (e.view_id.clone(), label)
+            })
+            .collect();
+
+        // Keep standard VS Code panel tab order for built-in panel tabs.
+        let priority = |id: &str| -> usize {
+            match id {
+                "problems" => 0,
+                "output" => 1,
+                "debug_console" => 2,
+                "terminal" => 3,
+                "ports" => 4,
+                _ => 10,
+            }
+        };
+        placed.sort_by_key(|(id, _)| priority(id));
+
+        let active_norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
+        if !active_norm.is_empty() && !placed.iter().any(|(id, _)| id == active_norm) {
+            let label = if active_norm == "problems" {
+                format!("PROBLEMS {}", self.problems_panel.total_count())
+            } else {
+                self.layout
+                    .view_placements
+                    .entries()
+                    .iter()
+                    .find(|e| e.view_id == active_norm)
+                    .map(|e| e.title.to_ascii_uppercase())
+                    .unwrap_or_else(|| active_norm.to_ascii_uppercase())
+            };
+            placed.push((active_norm.to_string(), label));
+        }
+        placed
+    }
+
+    /// Render any built-in or extension-contributed view into `rect`, enabling flexible
+    /// view placement across Primary Sidebar, Secondary Sidebar, and Panel.
+    #[allow(clippy::too_many_arguments)]
+    fn render_placed_view(
+        &self,
+        view_id: &str,
+        rect: Rect,
+        theme: &WorkbenchThemeStyles,
+        ui_font: &FontMetrics,
+        terminal_font: &FontMetrics,
+        scene: &mut Scene,
+        fallback_to_explorer: bool,
+    ) {
+        if !rect.is_finite_positive() {
+            return;
+        }
+        let norm = ViewPlacementRegistry::normalize_view_id(view_id);
+        match norm {
+            "explorer" => self.explorer.render(rect, theme, ui_font, scene),
+            "scm" => self.scm_view.render(rect, theme, ui_font, scene),
+            "debug" => self.debug_sidebar.render(rect, theme, ui_font, scene),
+            "search" => self.search_view.render(rect, theme, ui_font, scene),
+            "extensions" => self.extensions_view.render(rect, theme, ui_font, scene),
+            "testing" => self.testing_view.render(rect, theme, ui_font, scene),
+            "hierarchy" => self.hierarchy_view.render(rect, theme, ui_font, scene),
+            "remote" => self.remote_explorer.render(rect, theme, ui_font, scene),
+            "problems" => self.problems_panel.render(rect, theme, ui_font, scene),
+            "output" => self.output_panel.render(rect, theme, ui_font, scene),
+            "debug_console" => self.debug_console.render(rect, theme, ui_font, scene),
+            "terminal" => self
+                .terminal_panel
+                .render_with_fonts(rect, theme, ui_font, terminal_font, scene),
+            "ports" => self.ports_view.render(rect, theme, ui_font, scene),
+            "outline" => {
+                scene.push_finite_quad(Quad::new(rect).with_background(theme.sidebar_bg));
+                let symbols = self.secondary_sidebar_outline_items();
+                if symbols.is_empty() {
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            "No symbols in active editor".to_string(),
+                            Point::new(rect.min_x() + 10.0, rect.min_y() + 10.0),
+                            rect,
+                            theme.breadcrumb_fg,
+                            ui_font.font_size * 0.9,
+                        )
+                        .with_font_metrics(ui_font),
+                    );
+                } else {
+                    for (idx, (sym_name, sym_line)) in symbols.iter().enumerate() {
+                        let ry = rect.min_y() + 4.0 + (idx as f32) * 22.0;
+                        if ry + 20.0 > rect.max_y() {
+                            break;
+                        }
+                        let row_rect = Rect::from_xywh(
+                            rect.min_x() + 4.0,
+                            ry,
+                            (rect.width() - 8.0).max(0.0),
+                            20.0,
+                        );
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                format!("{} :{}", sym_name, sym_line + 1),
+                                Point::new(row_rect.min_x() + 6.0, ry + 3.0),
+                                row_rect,
+                                theme.sidebar_fg,
+                                ui_font.font_size * 0.9,
+                            )
+                            .with_font_metrics(ui_font),
+                        );
+                    }
+                }
+            }
+            "timeline" => {
+                scene.push_finite_quad(Quad::new(rect).with_background(theme.sidebar_bg));
+                let local_len = self.explorer.timeline.local_history.len();
+                let commit_len = self.explorer.timeline.commits.len();
+                if local_len == 0 && commit_len == 0 {
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            "No timeline entries".to_string(),
+                            Point::new(rect.min_x() + 10.0, rect.min_y() + 10.0),
+                            rect,
+                            theme.breadcrumb_fg,
+                            ui_font.font_size * 0.9,
+                        )
+                        .with_font_metrics(ui_font),
+                    );
+                } else {
+                    let labels = self
+                        .explorer
+                        .timeline
+                        .local_history
+                        .iter()
+                        .map(|h| h.label.clone())
+                        .chain(
+                            self.explorer
+                                .timeline
+                                .commits
+                                .iter()
+                                .map(|c| c.message.clone()),
+                        );
+                    for (idx, label) in labels.enumerate() {
+                        let ry = rect.min_y() + 4.0 + (idx as f32) * 22.0;
+                        if ry + 20.0 > rect.max_y() {
+                            break;
+                        }
+                        let row_rect = Rect::from_xywh(
+                            rect.min_x() + 4.0,
+                            ry,
+                            (rect.width() - 8.0).max(0.0),
+                            20.0,
+                        );
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                label,
+                                Point::new(row_rect.min_x() + 6.0, ry + 3.0),
+                                row_rect,
+                                theme.sidebar_fg,
+                                ui_font.font_size * 0.9,
+                            )
+                            .with_font_metrics(ui_font),
+                        );
+                    }
+                }
+            }
+            other => {
+                if let Some(wv_ed) = self
+                    .sidebar_webview_editors
+                    .get(view_id)
+                    .or_else(|| self.sidebar_webview_editors.get(other))
+                {
+                    wv_ed.render(rect, theme, ui_font, scene);
+                } else if fallback_to_explorer {
+                    self.explorer.render(rect, theme, ui_font, scene);
+                } else {
+                    scene.push_finite_quad(Quad::new(rect).with_background(theme.panel_bg));
+                }
+            }
+        }
+    }
+
+    fn process_problems_action(&mut self) {
+        if let Some(act) = self.problems_panel.last_action.take() {
+            match act {
+                ProblemsAction::JumpToLocation { uri, position } => {
+                    let path = rustcode_platform::file_uri_to_path(&uri);
+                    let title = path
+                        .file_name()
+                        .map_or("untitled", |n| n.to_str().unwrap_or(""));
+                    let target_uri = if !uri.contains("://") && !path.is_absolute() {
+                        uri.clone()
+                    } else {
+                        self.editor_area
+                            .find_open_tab_uri_for_path(&path)
+                            .unwrap_or_else(|| uri.clone())
+                    };
+                    let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
+                        String::new()
+                    } else {
+                        std::fs::read_to_string(&path).unwrap_or_default()
+                    };
+                    self.editor_area.open_file(&target_uri, title, &content, true);
+                    if let Some(active_editor) = self.editor_area.active_editor_mut() {
+                        active_editor.jump_to_position_and_unfold(position);
+                        if let Some(file_diags) = self.problems_panel.files.get(&uri) {
+                            active_editor.set_diagnostics(file_diags.clone());
+                        }
+                    }
+                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+                    self.focused_region = FocusedRegion::Editor;
+                    self.secondary_sidebar_focused = false;
+                    self.last_action = Some(WorkbenchAction::JumpToDiagnostic {
+                        uri,
+                        line: position.line,
+                        column: position.column,
+                    });
+                }
+                other => {
+                    // Leave non-jump actions (RequestQuickFix, CopyMessage, CopyAll) for
+                    // `WorkbenchWindow` which has LSP and clipboard access.
+                    self.problems_panel.last_action = Some(other);
+                }
+            }
+        }
+    }
+
+    fn process_debug_sidebar_action(&mut self) {
+        if let Some(act) = self.debug_sidebar.last_action.take() {
+            match &act {
+                DebugViewAction::SelectFrame {
+                    path: Some(p),
+                    line,
+                    ..
+                } => {
+                    let path_buf = PathBuf::from(p);
+                    let title = path_buf
+                        .file_name()
+                        .map_or("untitled", |n| n.to_str().unwrap_or(""));
+                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
+                    self.editor_area.open_file(p, title, &content, true);
+                    if let Some(active_editor) = self.editor_area.active_editor_mut() {
+                        active_editor.set_primary_position(rustcode_editor::Position::new(
+                            (*line as usize).saturating_sub(1),
+                            0,
+                        ));
+                        active_editor.set_execution_line(Some(*line as usize));
+                        if let Some(bps) = self.debug_sidebar.session.breakpoints.get(p) {
+                            for bp in bps {
+                                active_editor.add_breakpoint(bp.line as usize);
+                            }
+                        }
+                    }
+                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+                }
+                DebugViewAction::SelectFrame { path: None, .. } => {}
+                DebugViewAction::JumpToBreakpoint { path, line } => {
+                    let path_buf = PathBuf::from(path);
+                    let title = path_buf
+                        .file_name()
+                        .map_or("untitled", |n| n.to_str().unwrap_or(""));
+                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
+                    self.editor_area.open_file(path, title, &content, true);
+                    if let Some(active_editor) = self.editor_area.active_editor_mut() {
+                        active_editor.set_primary_position(rustcode_editor::Position::new(
+                            (*line as usize).saturating_sub(1),
+                            0,
+                        ));
+                        if let Some(bps) = self.debug_sidebar.session.breakpoints.get(path) {
+                            for bp in bps {
+                                active_editor.add_breakpoint(bp.line as usize);
+                            }
+                        }
+                    }
+                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+                }
+                _ => {}
+            }
+            self.last_action = Some(WorkbenchAction::DebugAction(act));
+        }
+    }
+
+    /// Route an input event to any view placed in Primary Sidebar, Secondary Sidebar, or Panel.
+    fn handle_placed_view_event(
+        &mut self,
+        view_id: &str,
+        event: &InputEvent,
+        rect: Rect,
+        fallback_to_explorer: bool,
+    ) -> EventResult {
+        let norm = ViewPlacementRegistry::normalize_view_id(view_id);
+        match norm {
+            "explorer" => {
+                let res = self.explorer.handle_event(event, rect);
+                self.process_explorer_action();
+                res
+            }
+            "scm" => {
+                let res = self.scm_view.handle_event(event, rect);
+                self.sync_scm_status_bar();
+                if let Some(scm_act) = self.scm_view.last_action.take() {
+                    if let ScmAction::OpenDiff {
+                        path,
+                        title,
+                        original,
+                        modified,
+                    } = &scm_act
+                    {
+                        let norm_path = path.to_string_lossy().replace('\\', "/");
+                        let path_str = if title.ends_with("(Index)") {
+                            format!("diff://staged/{norm_path}")
+                        } else {
+                            format!("diff://{norm_path}")
+                        };
+                        self.editor_area
+                            .open_diff(&path_str, title, original, modified);
+                        self.editor_area.sync_breadcrumbs(Some(&self.workspace));
+                        self.last_action = Some(WorkbenchAction::OpenDiff {
+                            path: path.clone(),
+                            title: title.clone(),
+                            original: original.clone(),
+                            modified: modified.clone(),
+                        });
+                    } else {
+                        self.last_action = Some(WorkbenchAction::ScmAction(scm_act));
+                    }
+                }
+                res
+            }
+            "debug" => {
+                let res = self.debug_sidebar.handle_event(event, rect);
+                self.process_debug_sidebar_action();
+                res
+            }
+            "search" => {
+                let res = self.search_view.handle_event(event, rect);
+                self.process_search_action();
+                res
+            }
+            "extensions" => {
+                let res = self.extensions_view.handle_event(event, rect);
+                self.process_extensions_action();
+                res
+            }
+            "testing" => {
+                let res = self.testing_view.handle_event(event, rect);
+                self.process_testing_action();
+                res
+            }
+            "hierarchy" => {
+                let res = self.hierarchy_view.handle_event(event, rect);
+                if let Some(act) = self.hierarchy_view.last_action.take() {
+                    self.last_action = Some(WorkbenchAction::HierarchyAction(act));
+                }
+                res
+            }
+            "remote" => {
+                let res = self.remote_explorer.handle_event(event, rect);
+                if let Some(act) = self.remote_explorer.take_last_action() {
+                    self.last_action = Some(WorkbenchAction::RemoteViewAction(act));
+                }
+                res
+            }
+            "problems" => {
+                let res = self.problems_panel.handle_event(event, rect);
+                self.process_problems_action();
+                res
+            }
+            "debug_console" => {
+                let res = self.debug_console.handle_event(event, rect);
+                if let Some(act) = self.debug_console.last_action.take() {
+                    self.last_action = Some(WorkbenchAction::DebugAction(act));
+                }
+                res
+            }
+            "terminal" => {
+                let res = self.terminal_panel.handle_event(event, rect);
+                if let Some(act) = self.terminal_panel.last_action.take() {
+                    self.last_action = Some(WorkbenchAction::TerminalAction(act));
+                }
+                res
+            }
+            "output" => {
+                let res = self.output_panel.handle_event(event, rect);
+                if let Some(act) = self.output_panel.last_action.take() {
+                    self.last_action = Some(WorkbenchAction::OutputAction(act));
+                }
+                res
+            }
+            "ports" => {
+                let res = self.ports_view.handle_event(event, rect);
+                if let Some(act) = self.ports_view.take_last_action() {
+                    self.last_action = Some(WorkbenchAction::RemoteViewAction(act));
+                }
+                res
+            }
+            "outline" => {
+                if let InputEvent::MouseDown(mouse) = event {
+                    if rect.contains(mouse.position) {
+                        let rel_y = mouse.position.y - (rect.min_y() + 4.0);
+                        if rel_y >= 0.0 {
+                            let idx = (rel_y / 22.0).floor() as usize;
+                            let syms = self.secondary_sidebar_outline_items();
+                            if let Some((_, line)) = syms.get(idx) {
+                                if let Some(ed) = self.editor_area.active_editor_mut() {
+                                    ed.jump_to_position_and_unfold(rustcode_editor::Position::new(
+                                        *line as usize,
+                                        0,
+                                    ));
+                                }
+                                self.focused_region = FocusedRegion::Editor;
+                                self.secondary_sidebar_focused = false;
+                            }
+                        }
+                        return EventResult::Consumed;
+                    }
+                }
+                EventResult::Ignored
+            }
+            "timeline" => {
+                if let InputEvent::MouseDown(mouse) = event {
+                    if rect.contains(mouse.position) {
+                        let rel_y = mouse.position.y - (rect.min_y() + 4.0);
+                        if rel_y >= 0.0 {
+                            let idx = (rel_y / 22.0).floor() as usize;
+                            let local_len = self.explorer.timeline.local_history.len();
+                            if idx < local_len {
+                                if let Some(entry) =
+                                    self.explorer.timeline.local_history.get(idx).cloned()
+                                {
+                                    self.explorer.last_extended_action = Some(
+                                        crate::explorer::ExplorerExtendedAction::LocalHistoryOpenDiff {
+                                            file_path: entry.file_path.clone(),
+                                            entry,
+                                        },
+                                    );
+                                }
+                            } else if let (Some(fp), Some(commit)) = (
+                                self.explorer.timeline.file_path.clone(),
+                                self.explorer
+                                    .timeline
+                                    .commits
+                                    .get(idx - local_len)
+                                    .cloned(),
+                            ) {
+                                self.last_action = Some(WorkbenchAction::ExplorerAction(
+                                    ExplorerAction::SelectTimelineCommit {
+                                        file_path: fp,
+                                        commit,
+                                    },
+                                ));
+                            }
+                        }
+                        return EventResult::Consumed;
+                    }
+                }
+                EventResult::Ignored
+            }
+            _ => {
+                if let Some(wv_ed) = self.sidebar_webview_editors.get_mut(view_id) {
+                    wv_ed.handle_event(event, rect)
+                } else if fallback_to_explorer {
+                    let res = self.explorer.handle_event(event, rect);
+                    self.process_explorer_action();
+                    res
+                } else {
+                    EventResult::Ignored
+                }
+            }
+        }
+    }
+
     fn secondary_sidebar_rects(sec_rect: Rect) -> (Rect, Rect, Rect, Rect) {
         let hdr_h = 26.0f32.min(sec_rect.height());
         let tab_outline = Rect::from_xywh(sec_rect.min_x() + 6.0, sec_rect.min_y(), 66.0, hdr_h);
@@ -1216,6 +1743,90 @@ impl WorkbenchView {
             (sec_rect.height() - hdr_h).max(0.0),
         );
         (tab_outline, tab_hierarchy, close_rect, content_rect)
+    }
+
+    /// Return whether the active editor tab in `group_id` is backed by a Phase 5/6 custom tab
+    /// (`SearchEditorView`, `DisassemblyView`, or `MemoryHexView`).
+    fn active_special_tab_uri(&self, group_id: usize) -> Option<String> {
+        let uri = self
+            .editor_area
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .map(|t| t.uri.clone())?;
+        if self.search_editors.contains_key(&uri)
+            || self.disassembly_views.contains_key(&uri)
+            || self.memory_views.contains_key(&uri)
+        {
+            Some(uri)
+        } else {
+            None
+        }
+    }
+
+    /// Route an event to a Phase 5/6 custom tab view if the active tab in the target group is one.
+    fn try_route_special_editor_tab(
+        &mut self,
+        event: &InputEvent,
+        eff_editor_rect: Rect,
+    ) -> Option<EventResult> {
+        let group_rects = self.editor_area.model.compute_group_rects(eff_editor_rect);
+        let target_gid = match event {
+            InputEvent::MouseDown(m) => self
+                .editor_area
+                .group_id_at_point(eff_editor_rect, m.position)
+                .unwrap_or_else(|| self.editor_area.model.active_group_id()),
+            InputEvent::ScrollWheel(s) => self
+                .editor_area
+                .group_id_at_point(eff_editor_rect, s.position)
+                .unwrap_or_else(|| self.editor_area.model.active_group_id()),
+            InputEvent::MouseMove(m) => self
+                .editor_area
+                .group_id_at_point(eff_editor_rect, m.position)
+                .unwrap_or_else(|| self.editor_area.model.active_group_id()),
+            _ => self.editor_area.model.active_group_id(),
+        };
+        let uri = self.active_special_tab_uri(target_gid)?;
+        let group_rect = group_rects
+            .iter()
+            .find(|(gid, _)| *gid == target_gid)
+            .map(|(_, r)| *r)
+            .unwrap_or(eff_editor_rect);
+        let content_rect = self
+            .editor_area
+            .content_rect_for_group(target_gid, group_rect);
+        match event {
+            InputEvent::MouseDown(m) if !content_rect.contains(m.position) => return None,
+            InputEvent::ScrollWheel(s) if !content_rect.contains(s.position) => return None,
+            InputEvent::MouseMove(m) if !content_rect.contains(m.position) => return None,
+            _ => {}
+        }
+        if let Some(se) = self.search_editors.get_mut(&uri) {
+            return Some(se.handle_event(event, content_rect));
+        }
+        if let Some(dv) = self.disassembly_views.get_mut(&uri) {
+            return Some(dv.handle_event(event, content_rect));
+        }
+        if let Some(mv) = self.memory_views.get_mut(&uri) {
+            return Some(mv.handle_event(event, content_rect));
+        }
+        None
+    }
+
+    fn compute_inline_peek_rect(eff_editor_rect: Rect) -> Rect {
+        let margin = 20.0f32.min(eff_editor_rect.width() * 0.08);
+        let w = (eff_editor_rect.width() - margin * 2.0)
+            .max(200.0)
+            .min(eff_editor_rect.width());
+        let h = (eff_editor_rect.height() * 0.48)
+            .clamp(160.0, 360.0)
+            .min(eff_editor_rect.height());
+        let x = eff_editor_rect.min_x() + ((eff_editor_rect.width() - w) * 0.5).max(0.0);
+        let y = eff_editor_rect.min_y()
+            + ((eff_editor_rect.height() - h) * 0.35)
+                .max(36.0)
+                .min((eff_editor_rect.height() - h).max(0.0));
+        Rect::from_xywh(x, y, w, h)
     }
 
     /// The explorer's `...` menu: which of its sections are shown.
@@ -1307,113 +1918,14 @@ impl WorkbenchView {
             }
         };
 
-        let title_bar_h = if self.layout.title_bar_visible {
-            TitleBarView::HEIGHT.min(bounds.height())
+        let g = self.layout.compute_regions(bounds);
+        let use_centered = self.layout.centered_layout.enabled
+            && (!self.layout.centered_layout.auto_resize
+                || self.editor_area.model.groups.len() <= 1);
+        let editor_area = if use_centered {
+            g.centered_editor_area
         } else {
-            0.0
-        };
-        let title_bar = sanitize(Rect::from_xywh(
-            bounds.min_x(),
-            bounds.min_y(),
-            bounds.width(),
-            title_bar_h,
-        ));
-
-        let status_bar_h = if self.layout.status_bar_visible { 22.0 } else { 0.0 };
-        let status_bar = sanitize(Rect::from_xywh(
-            bounds.min_x(),
-            bounds.max_y() - status_bar_h,
-            bounds.width(),
-            status_bar_h,
-        ));
-
-        let top_y = bounds.min_y() + title_bar_h;
-        let main_h = (bounds.height() - title_bar_h - status_bar_h).max(0.0);
-        let act_bar_w = if self.layout.activity_bar_visible { 48.0 } else { 0.0 };
-        let activity_bar = sanitize(Rect::from_xywh(
-            bounds.min_x(),
-            top_y,
-            act_bar_w,
-            main_h,
-        ));
-
-        let sidebar_w = if self.layout.sidebar_visible {
-            self.layout
-                .sidebar_width
-                .min((bounds.width() - act_bar_w - 100.0).max(0.0))
-        } else {
-            0.0
-        };
-        let sidebar = sanitize(Rect::from_xywh(
-            bounds.min_x() + act_bar_w,
-            top_y,
-            sidebar_w,
-            main_h,
-        ));
-
-        let secondary_sidebar_w = if self.layout.secondary_sidebar_visible {
-            self.layout
-                .secondary_sidebar_width
-                .min((bounds.width() - act_bar_w - sidebar_w - 160.0).max(0.0))
-        } else {
-            0.0
-        };
-        let secondary_sidebar = sanitize(Rect::from_xywh(
-            (bounds.max_x() - secondary_sidebar_w).max(bounds.min_x()),
-            top_y,
-            secondary_sidebar_w,
-            main_h,
-        ));
-
-        let center_x = bounds.min_x() + act_bar_w + sidebar_w;
-        let rem_w = (bounds.width() - act_bar_w - sidebar_w - secondary_sidebar_w).max(0.0);
-        let (panel, editor_area) = match self.layout.panel_position {
-            PanelPosition::Bottom => {
-                let panel_h = if self.layout.panel_visible {
-                    self.layout.panel_height.min((main_h - 100.0).max(0.0))
-                } else {
-                    0.0
-                };
-                let p = sanitize(Rect::from_xywh(
-                    center_x,
-                    top_y + main_h - panel_h,
-                    rem_w,
-                    panel_h,
-                ));
-                let e = sanitize(Rect::from_xywh(
-                    center_x,
-                    top_y,
-                    rem_w,
-                    (main_h - panel_h).max(0.0),
-                ));
-                (p, e)
-            }
-            PanelPosition::Left => {
-                let panel_w = if self.layout.panel_visible {
-                    self.layout.panel_width.min((rem_w - 160.0).max(0.0))
-                } else {
-                    0.0
-                };
-                let p = sanitize(Rect::from_xywh(center_x, top_y, panel_w, main_h));
-                let e = sanitize(Rect::from_xywh(
-                    center_x + panel_w,
-                    top_y,
-                    (rem_w - panel_w).max(0.0),
-                    main_h,
-                ));
-                (p, e)
-            }
-            PanelPosition::Right => {
-                let panel_w = if self.layout.panel_visible {
-                    self.layout.panel_width.min((rem_w - 160.0).max(0.0))
-                } else {
-                    0.0
-                };
-                let ed_w = (rem_w - panel_w).max(0.0);
-                let e = sanitize(Rect::from_xywh(center_x, top_y, ed_w, main_h));
-                let p = sanitize(Rect::from_xywh(center_x + ed_w, top_y, panel_w, main_h));
-                (p, e)
-            }
+            g.editor_area
         };
 
         let pal_w = (600.0f32).min((bounds.width() - 40.0).max(0.0));
@@ -1426,13 +1938,13 @@ impl WorkbenchView {
         ));
 
         WorkbenchRegions {
-            title_bar,
-            activity_bar,
-            sidebar,
-            secondary_sidebar,
-            editor_area,
-            panel,
-            status_bar,
+            title_bar: sanitize(g.title_bar),
+            activity_bar: sanitize(g.activity_bar),
+            sidebar: sanitize(g.primary_sidebar_content),
+            secondary_sidebar: sanitize(g.secondary_sidebar),
+            editor_area: sanitize(editor_area),
+            panel: sanitize(g.panel),
+            status_bar: sanitize(g.status_bar),
             command_palette,
         }
     }
@@ -2442,38 +2954,43 @@ impl View for WorkbenchView {
                 .render(regions.activity_bar, theme, ui_font, scene);
         }
 
-        // 3. Primary sidebar (Explorer / SCM / Debug / Search / Extensions)
+        // 3. Primary sidebar (flexible ViewPlacementRegistry host)
         *self.explorer.open_editors.write() = self.editor_area.open_editor_entries();
-        if self.layout.sidebar_visible {
-            let view_id = self.layout.active_sidebar_view.as_str();
-            if view_id == "scm" || view_id == "workbench.view.scm" {
-                self.scm_view.render(regions.sidebar, theme, ui_font, scene);
-            } else if view_id == "debug" || view_id == "workbench.view.debug" {
-                self.debug_sidebar
-                    .render(regions.sidebar, theme, ui_font, scene);
-            } else if view_id == "search" || view_id == "workbench.view.search" {
-                self.search_view
-                    .render(regions.sidebar, theme, ui_font, scene);
-            } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
-                self.extensions_view
-                    .render(regions.sidebar, theme, ui_font, scene);
-            } else if view_id == "testing" || view_id == "workbench.view.testing" {
-                self.testing_view
-                    .render(regions.sidebar, theme, ui_font, scene);
-            } else if view_id == "hierarchy" || view_id == "workbench.view.hierarchy" {
-                self.hierarchy_view
-                    .render(regions.sidebar, theme, ui_font, scene);
-            } else if view_id == "workbench.view.remote" {
-                self.remote_explorer
-                    .render(regions.sidebar, theme, ui_font, scene);
-            } else if let Some(wv_ed) = self.sidebar_webview_editors.get(view_id) {
-                wv_ed.render(regions.sidebar, theme, ui_font, scene);
-            } else {
-                self.explorer.render(regions.sidebar, theme, ui_font, scene);
-            }
+        if self.layout.sidebar_visible && regions.sidebar.is_finite_positive() {
+            let view_id = self.layout.active_sidebar_view.clone();
+            self.render_placed_view(
+                &view_id,
+                regions.sidebar,
+                theme,
+                ui_font,
+                &eff_terminal_font,
+                scene,
+                true,
+            );
         }
 
-        // 4. Editor area (with optional Restricted Mode banner) & Floating Debug Toolbar
+        // 4. Editor area (with optional Centered Layout margins & Restricted Mode banner)
+        if self.layout.centered_layout.enabled
+            && (!self.layout.centered_layout.auto_resize
+                || self.editor_area.model.groups.len() <= 1)
+            && regions.editor_area.is_finite_positive()
+        {
+            let g = self.layout.compute_regions(bounds);
+            if g.centered_left_margin.is_finite_positive() {
+                scene.push_finite_quad(
+                    Quad::new(g.centered_left_margin)
+                        .with_background(theme.editor_background)
+                        .with_border_edges(theme.panel_border, Edges::new(0.0, 1.0, 0.0, 0.0)),
+                );
+            }
+            if g.centered_right_margin.is_finite_positive() {
+                scene.push_finite_quad(
+                    Quad::new(g.centered_right_margin)
+                        .with_background(theme.editor_background)
+                        .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 0.0, 1.0)),
+                );
+            }
+        }
         let (banner_opt, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
         if let Some(banner_rect) = banner_opt {
             scene.push_finite_quad(
@@ -2551,6 +3068,49 @@ impl View for WorkbenchView {
         self.editor_area
             .render_with_fonts(eff_editor_rect, theme, ui_font, &eff_editor_font, scene);
 
+        // 4b. Render Phase 5/6 custom editor tab views (Search Editor, Disassembly, Memory Hex)
+        if eff_editor_rect.is_finite_positive()
+            && (!self.search_editors.is_empty()
+                || !self.disassembly_views.is_empty()
+                || !self.memory_views.is_empty())
+        {
+            for (group_id, group_rect) in self.editor_area.model.compute_group_rects(eff_editor_rect)
+            {
+                let Some(uri) = self.active_special_tab_uri(group_id) else {
+                    continue;
+                };
+                let content_rect = self
+                    .editor_area
+                    .content_rect_for_group(group_id, group_rect);
+                if !content_rect.is_finite_positive() {
+                    continue;
+                }
+                if let Some(se) = self.search_editors.get(&uri) {
+                    se.render(content_rect, theme, ui_font, scene);
+                } else if let Some(dv) = self.disassembly_views.get(&uri) {
+                    dv.render(content_rect, theme, &eff_editor_font, scene);
+                } else if let Some(mv) = self.memory_views.get(&uri) {
+                    mv.render(content_rect, theme, &eff_editor_font, scene);
+                }
+            }
+        }
+
+        // 4c. Inline editor overlays (Peek Hierarchy, Git Gutter Diff Peek, Debug Hover)
+        if self.peek_hierarchy.is_open && eff_editor_rect.is_finite_positive() {
+            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            self.peek_hierarchy
+                .render(peek_rect, theme, ui_font, scene);
+        }
+        if self.gutter_diff_peek.is_open && eff_editor_rect.is_finite_positive() {
+            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            self.gutter_diff_peek
+                .render(peek_rect, theme, &eff_editor_font, scene);
+        }
+        if self.debug_hover.is_visible && eff_editor_rect.is_finite_positive() {
+            self.debug_hover
+                .render(eff_editor_rect, theme, ui_font, scene);
+        }
+
         if self.pending_settings_open.load(Ordering::SeqCst)
             && !self.editor_area.settings_views.contains_key("rustcode://settings")
         {
@@ -2598,10 +3158,15 @@ impl View for WorkbenchView {
             self.debug_toolbar.render(tb_bounds, theme, ui_font, scene);
         }
 
-        // 5. Panel (terminal / problems / debug_console / output)
-        if self.layout.panel_visible {
+        // 5. Panel (flexible ViewPlacementRegistry host; supports Bottom/Top/Left/Right & Maximize)
+        if self.layout.panel_visible && regions.panel.is_finite_positive() {
             let tab_h = 26.0f32;
-            let tab_bar_rect = Rect::from_xywh(regions.panel.min_x(), regions.panel.min_y(), regions.panel.width(), tab_h);
+            let tab_bar_rect = Rect::from_xywh(
+                regions.panel.min_x(),
+                regions.panel.min_y(),
+                regions.panel.width(),
+                tab_h,
+            );
             scene.push_quad(
                 Quad::new(tab_bar_rect)
                     .with_background(theme.panel_bg)
@@ -2610,22 +3175,17 @@ impl View for WorkbenchView {
 
             let mut tab_bounds = Vec::new();
             let mut cur_x = regions.panel.min_x() + 8.0;
+            let active_panel_norm =
+                ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
 
-            let tabs = [
-                ("problems", format!("PROBLEMS {}", self.problems_panel.total_count())),
-                ("output", "OUTPUT".to_string()),
-                ("debug_console", "DEBUG CONSOLE".to_string()),
-                ("terminal", "TERMINAL".to_string()),
-                ("ports", "PORTS".to_string()),
-            ];
-
+            let tabs = self.panel_tabs();
             let tab_font_size = ui_font.font_size * 0.85;
             for (tab_id, label) in tabs {
-                let is_active = self.layout.active_panel_tab == tab_id;
+                let is_active = active_panel_norm == tab_id;
                 let text_w = measure_label_width(&label, ui_font, tab_font_size);
                 let tab_w = text_w + 16.0;
                 let tab_rect = Rect::from_xywh(cur_x, regions.panel.min_y(), tab_w, tab_h);
-                tab_bounds.push((tab_id.to_string(), tab_rect));
+                tab_bounds.push((tab_id.clone(), tab_rect));
 
                 if is_active {
                     scene.push_quad(
@@ -2648,7 +3208,12 @@ impl View for WorkbenchView {
                     scene,
                     &label,
                     Point::new(cur_x + 8.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(cur_x + 8.0, regions.panel.min_y() + 5.0, text_w, ui_font.line_height),
+                    Rect::from_xywh(
+                        cur_x + 8.0,
+                        regions.panel.min_y() + 5.0,
+                        text_w,
+                        ui_font.line_height,
+                    ),
                     ui_font,
                     tab_font_size,
                     text_color,
@@ -2660,14 +3225,49 @@ impl View for WorkbenchView {
                 cur_x += tab_w + 4.0;
             }
 
+            // Maximize / Restore toggle button next to Close
+            let max_rect = Rect::from_xywh(
+                (regions.panel.max_x() - 54.0).max(regions.panel.min_x()),
+                regions.panel.min_y(),
+                24.0,
+                tab_h,
+            );
+            tab_bounds.push(("maximize".to_string(), max_rect));
+            let max_glyph = if self.layout.panel_maximized { "v" } else { "^" };
+            scene.push_text(
+                GlyphRun::new(
+                    max_glyph.to_string(),
+                    Point::new(max_rect.min_x() + 7.0, regions.panel.min_y() + 5.0),
+                    Rect::from_xywh(
+                        max_rect.min_x() + 6.0,
+                        regions.panel.min_y() + 5.0,
+                        16.0,
+                        ui_font.line_height,
+                    ),
+                    theme.sidebar_header_fg,
+                    tab_font_size,
+                )
+                .with_font_metrics(ui_font),
+            );
+
             // Close button on right edge
-            let close_rect = Rect::from_xywh(regions.panel.max_x() - 28.0, regions.panel.min_y(), 24.0, tab_h);
+            let close_rect = Rect::from_xywh(
+                (regions.panel.max_x() - 28.0).max(regions.panel.min_x()),
+                regions.panel.min_y(),
+                24.0,
+                tab_h,
+            );
             tab_bounds.push(("close".to_string(), close_rect));
             scene.push_text(
                 GlyphRun::new(
                     "✕".to_string(),
                     Point::new(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0),
-                    Rect::from_xywh(close_rect.min_x() + 6.0, regions.panel.min_y() + 5.0, 16.0, ui_font.line_height),
+                    Rect::from_xywh(
+                        close_rect.min_x() + 6.0,
+                        regions.panel.min_y() + 5.0,
+                        16.0,
+                        ui_font.line_height,
+                    ),
                     theme.sidebar_header_fg,
                     tab_font_size,
                 )
@@ -2678,25 +3278,16 @@ impl View for WorkbenchView {
 
             // Content below tab bar
             let content_rect = Self::panel_content_rect(regions.panel);
-
-            match self.layout.active_panel_tab.as_str() {
-                "problems" => self.problems_panel.render(content_rect, theme, ui_font, scene),
-                "debug_console" => self.debug_console.render(content_rect, theme, ui_font, scene),
-                "terminal" => self.terminal_panel.render_with_fonts(
-                    content_rect,
-                    theme,
-                    ui_font,
-                    &eff_terminal_font,
-                    scene,
-                ),
-                "output" => self.output_panel.render(content_rect, theme, ui_font, scene),
-                "ports" => self.ports_view.render(content_rect, theme, ui_font, scene),
-                _ => {
-                    scene.push_finite_quad(
-                        Quad::new(content_rect).with_background(theme.panel_bg),
-                    );
-                }
-            }
+            let active_tab = self.layout.active_panel_tab.clone();
+            self.render_placed_view(
+                &active_tab,
+                content_rect,
+                theme,
+                ui_font,
+                &eff_terminal_font,
+                scene,
+                false,
+            );
         }
 
         // 6. Status bar
@@ -2716,86 +3307,98 @@ impl View for WorkbenchView {
             }
         }
 
-        // 6b. Secondary Sidebar (Outline & Hierarchy switcher)
+        // 6b. Secondary Sidebar (flexible ViewPlacementRegistry host — renders ANY placed view!)
         if self.layout.secondary_sidebar_visible && regions.secondary_sidebar.is_finite_positive() {
             let sr = regions.secondary_sidebar;
+            let border_edges = match self.layout.sidebar_location {
+                crate::layout::SideBarLocation::Left => Edges::new(0.0, 0.0, 0.0, 1.0),
+                crate::layout::SideBarLocation::Right => Edges::new(0.0, 1.0, 0.0, 0.0),
+            };
             scene.push_finite_quad(
                 Quad::new(sr)
                     .with_background(theme.sidebar_bg)
-                    .with_border_edges(theme.sidebar_border, Edges::new(0.0, 0.0, 0.0, 1.0)),
+                    .with_border_edges(theme.sidebar_border, border_edges),
             );
-            let (tab_outline, tab_hierarchy, close_rect, content_rect) =
-                Self::secondary_sidebar_rects(sr);
-            let is_hier = self.layout.active_secondary_sidebar_view == "hierarchy";
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "OUTLINE".to_string(),
-                    Point::new(tab_outline.min_x() + 2.0, tab_outline.min_y() + 5.0),
-                    tab_outline,
-                    if !is_hier { theme.tab_active_fg } else { theme.tab_inactive_fg },
-                    ui_font.font_size * 0.85,
-                )
-                .with_font_metrics(ui_font),
+            let hdr_h = 26.0f32.min(sr.height());
+            let close_rect = Rect::from_xywh(
+                (sr.max_x() - 24.0).max(sr.min_x()),
+                sr.min_y(),
+                24.0_f32.min(sr.width()),
+                hdr_h,
             );
-            scene.push_finite_text(
-                GlyphRun::new(
-                    "HIERARCHY".to_string(),
-                    Point::new(tab_hierarchy.min_x() + 2.0, tab_hierarchy.min_y() + 5.0),
-                    tab_hierarchy,
-                    if is_hier { theme.tab_active_fg } else { theme.tab_inactive_fg },
-                    ui_font.font_size * 0.85,
-                )
-                .with_font_metrics(ui_font),
+            let content_rect = Rect::from_xywh(
+                sr.min_x(),
+                sr.min_y() + hdr_h,
+                sr.width(),
+                (sr.height() - hdr_h).max(0.0),
             );
+            let sec_tabs = self.secondary_sidebar_tabs();
+            let active_sec_norm = ViewPlacementRegistry::normalize_view_id(
+                &self.layout.active_secondary_sidebar_view,
+            );
+            let tab_font_size = ui_font.font_size * 0.85;
+            let mut cur_x = sr.min_x() + 6.0;
+            let mut recorded_tabs = Vec::new();
+            for (view_id, label) in &sec_tabs {
+                let text_w = measure_label_width(label, ui_font, tab_font_size);
+                let tab_w = (text_w + 10.0).min((close_rect.min_x() - cur_x).max(0.0));
+                if tab_w < 12.0 {
+                    break;
+                }
+                let tab_rect = Rect::from_xywh(cur_x, sr.min_y(), tab_w, hdr_h);
+                recorded_tabs.push((view_id.clone(), tab_rect));
+                let is_active = active_sec_norm == view_id.as_str();
+                if is_active {
+                    scene.push_finite_quad(
+                        Quad::new(tab_rect).with_border_edges(
+                            theme.chrome.panel_title_active_border,
+                            Edges::new(0.0, 0.0, 2.0, 0.0),
+                        ),
+                    );
+                }
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        label.clone(),
+                        Point::new(tab_rect.min_x() + 4.0, tab_rect.min_y() + 5.0),
+                        tab_rect,
+                        if is_active {
+                            theme.tab_active_fg
+                        } else {
+                            theme.tab_inactive_fg
+                        },
+                        tab_font_size,
+                    )
+                    .with_font_metrics(ui_font),
+                );
+                cur_x += tab_w + 4.0;
+            }
+            recorded_tabs.push(("close".to_string(), close_rect));
+            *self.secondary_tab_bounds.write() = recorded_tabs;
+
             scene.push_finite_text(
                 GlyphRun::new(
                     "x".to_string(),
                     Point::new(close_rect.min_x() + 6.0, close_rect.min_y() + 5.0),
                     close_rect,
                     theme.sidebar_header_fg,
-                    ui_font.font_size * 0.85,
+                    tab_font_size,
                 )
                 .with_font_metrics(ui_font),
             );
-            if is_hier {
-                self.hierarchy_view.render(content_rect, theme, ui_font, scene);
-            } else {
-                let symbols = self.secondary_sidebar_outline_items();
-                if symbols.is_empty() {
-                    scene.push_finite_text(
-                        GlyphRun::new(
-                            "No symbols in active editor".to_string(),
-                            Point::new(content_rect.min_x() + 10.0, content_rect.min_y() + 10.0),
-                            content_rect,
-                            theme.breadcrumb_fg,
-                            ui_font.font_size * 0.9,
-                        )
-                        .with_font_metrics(ui_font),
-                    );
-                } else {
-                    for (idx, (sym_name, sym_line)) in symbols.iter().enumerate() {
-                        let ry = content_rect.min_y() + 4.0 + (idx as f32) * 22.0;
-                        if ry + 20.0 > content_rect.max_y() {
-                            break;
-                        }
-                        let row_rect = Rect::from_xywh(content_rect.min_x() + 4.0, ry, content_rect.width() - 8.0, 20.0);
-                        scene.push_finite_text(
-                            GlyphRun::new(
-                                format!("{} :{}", sym_name, sym_line + 1),
-                                Point::new(row_rect.min_x() + 6.0, ry + 3.0),
-                                row_rect,
-                                theme.sidebar_fg,
-                                ui_font.font_size * 0.9,
-                            )
-                            .with_font_metrics(ui_font),
-                        );
-                    }
-                }
-            }
+            let active_sec = self.layout.active_secondary_sidebar_view.clone();
+            self.render_placed_view(
+                &active_sec,
+                content_rect,
+                theme,
+                ui_font,
+                &eff_terminal_font,
+                scene,
+                false,
+            );
         }
 
         // 6c. Draggable Workbench Sashes highlight
-        for (sash_kind, sash_rect) in self.compute_sashes(&regions) {
+        for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
             let color = if self.active_sash == Some(sash_kind) {
                 theme.sash_hover
             } else {
@@ -2931,7 +3534,16 @@ impl View for WorkbenchView {
             );
         }
 
-        // 11. Custom TitleBar dropdown menu & Workbench Context Menu overlays (top z-order)
+        // 11. Top-z-order shell popups: ActivityBar Manage/Accounts, StatusBar Pickers/Menu,
+        // Custom TitleBar dropdown menu & Workbench Context Menu overlays
+        if self.activity_bar.is_popup_open() {
+            self.activity_bar
+                .render_popup(regions.activity_bar, bounds, theme, ui_font, scene);
+        }
+        if self.status_bar.has_overlay_open() {
+            self.status_bar
+                .render_overlay(bounds, theme, ui_font, scene);
+        }
         if self.layout.title_bar_visible {
             self.title_bar
                 .render_dropdown(regions.title_bar, bounds, theme, ui_font, scene);
@@ -3070,6 +3682,57 @@ impl View for WorkbenchView {
             }
         }
 
+        // ActivityBar Manage / Accounts popup overlay intercept
+        if self.activity_bar.is_popup_open() {
+            let res = self
+                .activity_bar
+                .handle_event_with_overlay(event, regions.activity_bar, bounds);
+            if let Some(ActivityBarMenuAction::ExecuteCommand(cmd)) =
+                self.activity_bar.take_menu_action()
+            {
+                self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
+                return EventResult::Consumed;
+            }
+            if res == EventResult::Consumed {
+                return EventResult::Consumed;
+            }
+        }
+
+        // StatusBar interactive picker & hide/show context menu overlay intercept
+        if self.status_bar.has_overlay_open() {
+            let res = self
+                .status_bar
+                .handle_event_with_overlay(event, regions.status_bar, bounds);
+            if res == EventResult::Consumed {
+                return EventResult::Consumed;
+            }
+        }
+
+        // Inline Peek Hierarchy & Git Gutter Diff Peek & Debug Hover overlays
+        if self.peek_hierarchy.is_open {
+            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            let res = self.peek_hierarchy.handle_event(event, peek_rect);
+            if res == EventResult::Consumed {
+                return EventResult::Consumed;
+            }
+        }
+        if self.gutter_diff_peek.is_open {
+            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+            let peek_rect = Self::compute_inline_peek_rect(eff_editor_rect);
+            let res = self.gutter_diff_peek.handle_event(event, peek_rect);
+            if res == EventResult::Consumed {
+                return EventResult::Consumed;
+            }
+        }
+        if self.debug_hover.is_visible {
+            let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+            let res = self.debug_hover.handle_event(event, eff_editor_rect);
+            if res == EventResult::Consumed {
+                return EventResult::Consumed;
+            }
+        }
+
         // Custom TitleBar & Menu dropdown intercept
         if self.layout.title_bar_visible {
             let pointer_in_title = match event {
@@ -3114,7 +3777,7 @@ impl View for WorkbenchView {
             InputEvent::MouseDown(mouse) => {
                 // Priority 0: Draggable Workbench sashes (±4px hit margin)
                 if mouse.button == MouseButton::Left {
-                    for (sash_kind, sash_rect) in self.compute_sashes(&regions) {
+                    for (sash_kind, sash_rect) in self.compute_sashes_for_bounds(bounds) {
                         let hit = Rect::from_xywh(
                             sash_rect.min_x() - 4.0,
                             sash_rect.min_y() - 4.0,
@@ -3128,29 +3791,113 @@ impl View for WorkbenchView {
                     }
                 }
 
-                // Priority 0b: Right-click context menu dispatch
+                // Priority 0b: Right-click context menu dispatch across ALL VS Code menu locations
                 if mouse.button == MouseButton::Right {
                     if self.layout.sidebar_visible && regions.sidebar.contains(mouse.position) {
                         self.focused_region = FocusedRegion::Sidebar;
-                        let is_explorer = matches!(
-                            self.layout.active_sidebar_view.as_str(),
-                            "workbench.view.explorer" | "explorer" | ""
+                        self.secondary_sidebar_focused = false;
+                        let norm = ViewPlacementRegistry::normalize_view_id(
+                            &self.layout.active_sidebar_view,
                         );
-                        if is_explorer {
-                            let path = self.explorer.entry_path_at_point(regions.sidebar, mouse.position);
-                            if let Some(p) = &path {
-                                self.explorer.model.selected_path = Some(p.clone());
+                        match norm {
+                            "explorer" | "" => {
+                                let path = self
+                                    .explorer
+                                    .entry_path_at_point(regions.sidebar, mouse.position);
+                                if let Some(p) = &path {
+                                    self.explorer.model.selected_path = Some(p.clone());
+                                }
+                                self.open_context_menu_at(
+                                    MenuLocation::ExplorerContext,
+                                    mouse.position,
+                                    path,
+                                );
                             }
-                            self.open_context_menu_at(
-                                MenuLocation::ExplorerContext,
-                                mouse.position,
-                                path,
-                            );
-                            return EventResult::Consumed;
+                            "timeline" => {
+                                self.open_context_menu_at(
+                                    MenuLocation::TimelineItemContext,
+                                    mouse.position,
+                                    None,
+                                );
+                            }
+                            "scm" => {
+                                self.open_context_menu_at(
+                                    MenuLocation::ScmResourceStateContext,
+                                    mouse.position,
+                                    None,
+                                );
+                            }
+                            "debug" => {
+                                self.open_context_menu_at(
+                                    MenuLocation::DebugVariablesContext,
+                                    mouse.position,
+                                    None,
+                                );
+                            }
+                            "testing" => {
+                                self.open_context_menu_at(
+                                    MenuLocation::TestingItemContext,
+                                    mouse.position,
+                                    None,
+                                );
+                            }
+                            _ => {
+                                self.open_context_menu_at(
+                                    MenuLocation::ViewItemContext,
+                                    mouse.position,
+                                    None,
+                                );
+                            }
                         }
+                        return EventResult::Consumed;
+                    } else if self.layout.secondary_sidebar_visible
+                        && regions.secondary_sidebar.contains(mouse.position)
+                    {
+                        self.focused_region = FocusedRegion::Sidebar;
+                        self.secondary_sidebar_focused = true;
+                        let norm = ViewPlacementRegistry::normalize_view_id(
+                            &self.layout.active_secondary_sidebar_view,
+                        );
+                        let loc = match norm {
+                            "explorer" => MenuLocation::ExplorerContext,
+                            "timeline" => MenuLocation::TimelineItemContext,
+                            "scm" => MenuLocation::ScmResourceStateContext,
+                            "debug" => MenuLocation::DebugVariablesContext,
+                            "testing" => MenuLocation::TestingItemContext,
+                            "terminal" => MenuLocation::TerminalContext,
+                            _ => MenuLocation::ViewItemContext,
+                        };
+                        self.open_context_menu_at(loc, mouse.position, None);
+                        return EventResult::Consumed;
+                    } else if self.layout.panel_visible && regions.panel.contains(mouse.position) {
+                        self.focused_region = FocusedRegion::Panel;
+                        self.secondary_sidebar_focused = false;
+                        let tab_h = 26.0f32;
+                        let tab_bar_rect = Rect::from_xywh(
+                            regions.panel.min_x(),
+                            regions.panel.min_y(),
+                            regions.panel.width(),
+                            tab_h,
+                        );
+                        let loc = if tab_bar_rect.contains(mouse.position) {
+                            MenuLocation::PanelTitle
+                        } else {
+                            match ViewPlacementRegistry::normalize_view_id(
+                                &self.layout.active_panel_tab,
+                            ) {
+                                "terminal" => MenuLocation::TerminalContext,
+                                "scm" => MenuLocation::ScmResourceStateContext,
+                                "debug" => MenuLocation::DebugVariablesContext,
+                                "testing" => MenuLocation::TestingItemContext,
+                                _ => MenuLocation::ViewItemContext,
+                            }
+                        };
+                        self.open_context_menu_at(loc, mouse.position, None);
+                        return EventResult::Consumed;
                     } else if regions.editor_area.contains(mouse.position) {
                         let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                         self.focused_region = FocusedRegion::Editor;
+                        self.secondary_sidebar_focused = false;
                         if self.editor_area.tab_bar_contains(eff_editor_rect, mouse.position) {
                             let _ = self.editor_area.handle_event(event, eff_editor_rect);
                             self.open_context_menu_at(
@@ -3159,12 +3906,32 @@ impl View for WorkbenchView {
                                 None,
                             );
                         } else {
+                            let in_gutter = self
+                                .editor_area
+                                .group_id_at_point(eff_editor_rect, mouse.position)
+                                .and_then(|gid| {
+                                    self.editor_area
+                                        .model
+                                        .compute_group_rects(eff_editor_rect)
+                                        .into_iter()
+                                        .find(|(id, _)| *id == gid)
+                                        .map(|(_, gr)| {
+                                            let cr =
+                                                self.editor_area.content_rect_for_group(gid, gr);
+                                            mouse.position.x < cr.min_x() + 56.0
+                                        })
+                                })
+                                .unwrap_or(false);
                             let _ = self.editor_area.handle_event(event, eff_editor_rect);
                             if let Some(ed) = self.editor_area.active_editor_mut() {
                                 ed.context_menu.close();
                             }
                             self.open_context_menu_at(
-                                MenuLocation::EditorContext,
+                                if in_gutter {
+                                    MenuLocation::EditorLineNumberContext
+                                } else {
+                                    MenuLocation::EditorContext
+                                },
                                 mouse.position,
                                 None,
                             );
@@ -3191,12 +3958,21 @@ impl View for WorkbenchView {
 
                 if self.layout.activity_bar_visible && regions.activity_bar.contains(mouse.position) {
                     self.activity_bar.last_action = None;
-                    let res = self.activity_bar.handle_event(event, regions.activity_bar);
-                    if let Some(action) = self.activity_bar.last_action.clone() {
+                    let res = self.activity_bar.handle_event_with_overlay(
+                        event,
+                        regions.activity_bar,
+                        bounds,
+                    );
+                    if let Some(ActivityBarMenuAction::ExecuteCommand(cmd)) =
+                        self.activity_bar.take_menu_action()
+                    {
+                        self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
+                    } else if let Some(action) = self.activity_bar.last_action.clone() {
                         match action {
                             ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
                             ActivityBarAction::SelectView(v) => {
                                 self.layout.set_sidebar_view(&v);
+                                self.secondary_sidebar_focused = false;
                                 if v == "search" || v == "workbench.view.search" {
                                     self.focused_region = FocusedRegion::Sidebar;
                                     self.search_view.focused_input = SearchInputFocus::Query;
@@ -3206,125 +3982,24 @@ impl View for WorkbenchView {
                                     self.extensions_view.focus_search(true);
                                 }
                             }
-                            ActivityBarAction::Manage => {
-                                self.last_action = Some(WorkbenchAction::ExecuteCommand(
-                                    "workbench.action.openSettings".to_string(),
-                                ));
-                            }
-                            ActivityBarAction::Accounts => {
-                                self.notifications.push_builtin_info(
-                                    "builtin:accounts",
-                                    "No accounts are signed in. Authentication extensions add accounts here.",
-                                    &[],
-                                );
-                            }
+                            // Manage & Accounts popups are toggled directly by `ActivityBarView::handle_event`.
+                            ActivityBarAction::Manage | ActivityBarAction::Accounts => {}
                         }
                     }
                     res
                 } else if self.layout.sidebar_visible && regions.sidebar.contains(mouse.position) {
                     self.focused_region = FocusedRegion::Sidebar;
-                    let view_id = self.layout.active_sidebar_view.as_str();
-                    if view_id == "scm" || view_id == "workbench.view.scm" {
-                        let res = self.scm_view.handle_event(event, regions.sidebar);
-                        self.sync_scm_status_bar();
-                        if let Some(scm_act) = self.scm_view.last_action.take() {
-                            if let ScmAction::OpenDiff { path, title, original, modified } = &scm_act {
-                                let norm = path.to_string_lossy().replace('\\', "/");
-                                let path_str = if title.ends_with("(Index)") {
-                                    format!("diff://staged/{norm}")
-                                } else {
-                                    format!("diff://{norm}")
-                                };
-                                self.editor_area.open_diff(&path_str, title, original, modified);
-                                self.editor_area.sync_breadcrumbs(Some(&self.workspace));
-                                self.last_action = Some(WorkbenchAction::OpenDiff {
-                                    path: path.clone(),
-                                    title: title.clone(),
-                                    original: original.clone(),
-                                    modified: modified.clone(),
-                                });
-                            } else {
-                                self.last_action = Some(WorkbenchAction::ScmAction(scm_act));
-                            }
-                        }
-                        res
-                    } else if view_id == "debug" || view_id == "workbench.view.debug" {
-                        let res = self.debug_sidebar.handle_event(event, regions.sidebar);
-                        if let Some(act) = self.debug_sidebar.last_action.take() {
-                            match &act {
-                                DebugViewAction::SelectFrame {
-                                    path: Some(p),
-                                    line,
-                                    ..
-                                } => {
-                                    let path_buf = PathBuf::from(p);
-                                    let title = path_buf.file_name().map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
-                                    self.editor_area.open_file(p, title, &content, true);
-                                    if let Some(active_editor) = self.editor_area.active_editor_mut() {
-                                        active_editor.set_primary_position(rustcode_editor::Position::new((*line as usize).saturating_sub(1), 0));
-                                        active_editor.set_execution_line(Some(*line as usize));
-                                        if let Some(bps) = self.debug_sidebar.session.breakpoints.get(p) {
-                                            for bp in bps {
-                                                active_editor.add_breakpoint(bp.line as usize);
-                                            }
-                                        }
-                                    }
-                                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
-                                }
-                                DebugViewAction::SelectFrame { path: None, .. } => {}
-                                DebugViewAction::JumpToBreakpoint { path, line } => {
-                                    let path_buf = PathBuf::from(path);
-                                    let title = path_buf.file_name().map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                    let content = std::fs::read_to_string(&path_buf).unwrap_or_default();
-                                    self.editor_area.open_file(path, title, &content, true);
-                                    if let Some(active_editor) = self.editor_area.active_editor_mut() {
-                                        active_editor.set_primary_position(rustcode_editor::Position::new((*line as usize).saturating_sub(1), 0));
-                                        if let Some(bps) = self.debug_sidebar.session.breakpoints.get(path) {
-                                            for bp in bps {
-                                                active_editor.add_breakpoint(bp.line as usize);
-                                            }
-                                        }
-                                    }
-                                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
-                                }
-                                _ => {}
-                            }
-                            self.last_action = Some(WorkbenchAction::DebugAction(act));
-                        }
-                        res
-                    } else if view_id == "search" || view_id == "workbench.view.search" {
-                        let res = self.search_view.handle_event(event, regions.sidebar);
-                        self.process_search_action();
-                        res
-                    } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
-                        let res = self.extensions_view.handle_event(event, regions.sidebar);
-                        self.process_extensions_action();
-                        res
-                    } else if view_id == "testing" || view_id == "workbench.view.testing" {
-                        let res = self.testing_view.handle_event(event, regions.sidebar);
-                        self.process_testing_action();
-                        res
-                    } else if view_id == "hierarchy" || view_id == "workbench.view.hierarchy" {
-                        let res = self.hierarchy_view.handle_event(event, regions.sidebar);
-                        if let Some(act) = self.hierarchy_view.last_action.take() {
-                            self.last_action = Some(WorkbenchAction::HierarchyAction(act));
-                        }
-                        res
-                    } else if view_id == "workbench.view.remote" {
-                        let res = self.remote_explorer.handle_event(event, regions.sidebar);
-                        if let Some(act) = self.remote_explorer.take_last_action() {
-                            self.last_action = Some(WorkbenchAction::RemoteViewAction(act));
-                        }
-                        res
-                    } else {
-                        let res = self.explorer.handle_event(event, regions.sidebar);
-                        self.process_explorer_action();
-                        res
-                    }
+                    self.secondary_sidebar_focused = false;
+                    let view_id = self.layout.active_sidebar_view.clone();
+                    self.handle_placed_view_event(&view_id, event, regions.sidebar, true)
                 } else if self.layout.status_bar_visible && regions.status_bar.contains(mouse.position) {
-                    let res = self.status_bar.handle_event(event, regions.status_bar);
-                    if let Some(action) = &self.status_bar.last_action {
+                    self.status_bar.last_action = None;
+                    let res = self.status_bar.handle_event_with_overlay(
+                        event,
+                        regions.status_bar,
+                        bounds,
+                    );
+                    if let Some(action) = self.status_bar.last_action.take() {
                         match action {
                             StatusBarAction::ExecuteCommand(cmd) => {
                                 if cmd == "workbench.action.problems.focus" {
@@ -3333,22 +4008,30 @@ impl View for WorkbenchView {
                                         l.set_panel_tab("problems");
                                     });
                                     self.focused_region = FocusedRegion::Panel;
+                                    self.secondary_sidebar_focused = false;
                                 } else if cmd == "workbench.view.scm" {
                                     self.layout.mutate(|l| {
                                         l.sidebar_visible = true;
                                         l.set_sidebar_view("scm");
                                     });
                                     self.focused_region = FocusedRegion::Sidebar;
+                                    self.secondary_sidebar_focused = false;
                                 }
-                                self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd.clone()));
+                                self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
                             }
                         }
                     }
                     res
                 } else if self.layout.panel_visible && regions.panel.contains(mouse.position) {
                     self.focused_region = FocusedRegion::Panel;
+                    self.secondary_sidebar_focused = false;
                     let tab_h = 26.0f32;
-                    let tab_bar_rect = Rect::from_xywh(regions.panel.min_x(), regions.panel.min_y(), regions.panel.width(), tab_h);
+                    let tab_bar_rect = Rect::from_xywh(
+                        regions.panel.min_x(),
+                        regions.panel.min_y(),
+                        regions.panel.width(),
+                        tab_h,
+                    );
 
                     if tab_bar_rect.contains(mouse.position) {
                         self.output_panel.dropdown_open = false;
@@ -3356,11 +4039,21 @@ impl View for WorkbenchView {
                         for (tab_id, rect) in tabs {
                             if rect.contains(mouse.position) {
                                 if tab_id == "close" {
-                                    self.layout.mutate(|l| l.panel_visible = false);
+                                    self.layout.mutate(|l| {
+                                        l.panel_visible = false;
+                                        l.panel_maximized = false;
+                                    });
                                     if self.focused_region == FocusedRegion::Panel {
                                         self.focused_region = FocusedRegion::Editor;
                                     }
                                     self.last_action = Some(WorkbenchAction::PanelToggled(false));
+                                } else if tab_id == "maximize" {
+                                    self.layout.mutate(|l| {
+                                        l.toggle_maximized_panel();
+                                    });
+                                    self.last_action = Some(WorkbenchAction::ExecuteCommand(
+                                        crate::layout::CMD_TOGGLE_MAXIMIZED_PANEL.to_string(),
+                                    ));
                                 } else {
                                     self.layout.set_panel_tab(&tab_id);
                                     if tab_id == "terminal" {
@@ -3379,134 +4072,96 @@ impl View for WorkbenchView {
                         EventResult::Consumed
                     } else {
                         let content_rect = Self::panel_content_rect(regions.panel);
-                        match self.layout.active_panel_tab.as_str() {
-                            "problems" => {
-                                let res = self.problems_panel.handle_event(event, content_rect);
-                                if let Some(ProblemsAction::JumpToLocation { uri, position }) =
-                                    self.problems_panel.last_action.take()
-                                {
-                                    let path = rustcode_platform::file_uri_to_path(&uri);
-                                    let title = path
-                                        .file_name()
-                                        .map_or("untitled", |n| n.to_str().unwrap_or(""));
-                                    let target_uri = if !uri.contains("://") && !path.is_absolute() {
-                                        uri.clone()
-                                    } else {
-                                        self.editor_area
-                                            .find_open_tab_uri_for_path(&path)
-                                            .unwrap_or_else(|| uri.clone())
-                                    };
-                                    let content = if self.editor_area.any_editor_for_uri(&target_uri).is_some() {
-                                        String::new()
-                                    } else {
-                                        std::fs::read_to_string(&path).unwrap_or_default()
-                                    };
-                                    self.editor_area.open_file(&target_uri, title, &content, true);
-                                    if let Some(active_editor) =
-                                        self.editor_area.active_editor_mut()
-                                    {
-                                        active_editor.jump_to_position_and_unfold(position);
-                                        if let Some(file_diags) =
-                                            self.problems_panel.files.get(&uri)
-                                        {
-                                            active_editor.set_diagnostics(file_diags.clone());
-                                        }
-                                    }
-                                    self.editor_area.sync_breadcrumbs(Some(&self.workspace));
-                                    self.focused_region = FocusedRegion::Editor;
-                                    self.last_action = Some(WorkbenchAction::JumpToDiagnostic {
-                                        uri,
-                                        line: position.line,
-                                        column: position.column,
-                                    });
-                                }
-                                res
-                            }
-                            "debug_console" => {
-                                let res = self.debug_console.handle_event(event, content_rect);
-                                if let Some(act) = self.debug_console.last_action.take() {
-                                    self.last_action = Some(WorkbenchAction::DebugAction(act));
-                                }
-                                res
-                            }
-                            "terminal" => {
-                                let res = self.terminal_panel.handle_event(event, content_rect);
-                                if let Some(act) = self.terminal_panel.last_action.take() {
-                                    self.last_action = Some(WorkbenchAction::TerminalAction(act));
-                                }
-                                res
-                            }
-                            "output" => {
-                                let res = self.output_panel.handle_event(event, content_rect);
-                                if let Some(act) = self.output_panel.last_action.take() {
-                                    self.last_action = Some(WorkbenchAction::OutputAction(act));
-                                }
-                                res
-                            }
-                            "ports" => {
-                                let res = self.ports_view.handle_event(event, content_rect);
-                                if let Some(act) = self.ports_view.take_last_action() {
-                                    self.last_action = Some(WorkbenchAction::RemoteViewAction(act));
-                                }
-                                res
-                            }
-                            _ => EventResult::Consumed,
-                        }
+                        let active_tab = self.layout.active_panel_tab.clone();
+                        self.handle_placed_view_event(&active_tab, event, content_rect, false)
                     }
                 } else if self.layout.secondary_sidebar_visible
                     && regions.secondary_sidebar.contains(mouse.position)
                 {
-                    let (tab_outline, tab_hierarchy, close_rect, content_rect) =
-                        Self::secondary_sidebar_rects(regions.secondary_sidebar);
-                    if close_rect.contains(mouse.position) {
-                        self.layout.mutate(|l| l.secondary_sidebar_visible = false);
-                        self.last_action = Some(WorkbenchAction::SecondarySidebarToggled(false));
-                        return EventResult::Consumed;
-                    }
-                    if tab_outline.contains(mouse.position) {
-                        self.layout.mutate(|l| {
-                            l.active_secondary_sidebar_view = "outline".to_string();
-                            l.secondary_sidebar_visible = true;
-                        });
-                        return EventResult::Consumed;
-                    }
-                    if tab_hierarchy.contains(mouse.position) {
-                        self.layout.mutate(|l| {
-                            l.active_secondary_sidebar_view = "hierarchy".to_string();
-                            l.secondary_sidebar_visible = true;
-                        });
-                        return EventResult::Consumed;
-                    }
-                    if self.layout.active_secondary_sidebar_view == "hierarchy" {
-                        let res = self.hierarchy_view.handle_event(event, content_rect);
-                        if let Some(act) = self.hierarchy_view.last_action.take() {
-                            self.last_action = Some(WorkbenchAction::HierarchyAction(act));
-                        }
-                        return res;
-                    }
-                    if content_rect.contains(mouse.position) {
-                        let rel_y = mouse.position.y - (content_rect.min_y() + 4.0);
-                        if rel_y >= 0.0 {
-                            let idx = (rel_y / 22.0).floor() as usize;
-                            let syms = self.secondary_sidebar_outline_items();
-                            if let Some((_, line)) = syms.get(idx) {
-                                if let Some(ed) = self.editor_area.active_editor_mut() {
-                                    ed.jump_to_position_and_unfold(rustcode_editor::Position::new(
-                                        *line as usize,
-                                        0,
-                                    ));
+                    self.focused_region = FocusedRegion::Sidebar;
+                    self.secondary_sidebar_focused = true;
+                    let sr = regions.secondary_sidebar;
+                    let hdr_h = 26.0f32.min(sr.height());
+                    let header_rect = Rect::from_xywh(sr.min_x(), sr.min_y(), sr.width(), hdr_h);
+                    let content_rect = Rect::from_xywh(
+                        sr.min_x(),
+                        sr.min_y() + hdr_h,
+                        sr.width(),
+                        (sr.height() - hdr_h).max(0.0),
+                    );
+                    if header_rect.contains(mouse.position) {
+                        let tabs = self.secondary_tab_bounds.read().clone();
+                        if !tabs.is_empty() {
+                            for (tab_id, rect) in tabs {
+                                if rect.contains(mouse.position) {
+                                    if tab_id == "close" {
+                                        self.layout.mutate(|l| l.secondary_sidebar_visible = false);
+                                        self.secondary_sidebar_focused = false;
+                                        self.last_action =
+                                            Some(WorkbenchAction::SecondarySidebarToggled(false));
+                                    } else {
+                                        self.layout.mutate(|l| {
+                                            l.active_secondary_sidebar_view = tab_id.clone();
+                                            l.secondary_sidebar_visible = true;
+                                        });
+                                        if tab_id == "terminal" {
+                                            let default_cwd = self
+                                                .workspace
+                                                .folders()
+                                                .first()
+                                                .map(|f| f.path.clone());
+                                            self.terminal_panel
+                                                .ensure_default_terminal(default_cwd);
+                                            self.terminal_panel.is_focused = true;
+                                        }
+                                    }
+                                    return EventResult::Consumed;
                                 }
-                                self.focused_region = FocusedRegion::Editor;
+                            }
+                        } else {
+                            let (tab_outline, tab_hierarchy, close_rect, _) =
+                                Self::secondary_sidebar_rects(sr);
+                            if close_rect.contains(mouse.position) {
+                                self.layout.mutate(|l| l.secondary_sidebar_visible = false);
+                                self.secondary_sidebar_focused = false;
+                                self.last_action =
+                                    Some(WorkbenchAction::SecondarySidebarToggled(false));
+                                return EventResult::Consumed;
+                            }
+                            if tab_outline.contains(mouse.position) {
+                                self.layout.mutate(|l| {
+                                    l.active_secondary_sidebar_view = "outline".to_string();
+                                    l.secondary_sidebar_visible = true;
+                                });
+                                return EventResult::Consumed;
+                            }
+                            if tab_hierarchy.contains(mouse.position) {
+                                self.layout.mutate(|l| {
+                                    l.active_secondary_sidebar_view = "hierarchy".to_string();
+                                    l.secondary_sidebar_visible = true;
+                                });
+                                return EventResult::Consumed;
                             }
                         }
                         return EventResult::Consumed;
                     }
+                    if content_rect.contains(mouse.position) {
+                        let active_sec = self.layout.active_secondary_sidebar_view.clone();
+                        return self.handle_placed_view_event(
+                            &active_sec,
+                            event,
+                            content_rect,
+                            false,
+                        );
+                    }
                     EventResult::Consumed
                 } else if regions.editor_area.contains(mouse.position) {
-                    let (banner_opt, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                    let (banner_opt, eff_editor_rect) =
+                        self.split_trust_banner_rect(regions.editor_area);
                     if let Some(banner_rect) = banner_opt {
                         if banner_rect.contains(mouse.position) {
-                            if let Some((trust_rect, manage_rect)) = *self.trust_banner_rects.read() {
+                            if let Some((trust_rect, manage_rect)) = *self.trust_banner_rects.read()
+                            {
                                 if trust_rect.contains(mouse.position) {
                                     self.last_action = Some(WorkbenchAction::ExecuteCommand(
                                         "workbench.trust.grant".to_string(),
@@ -3521,6 +4176,70 @@ impl View for WorkbenchView {
                         }
                     }
                     self.focused_region = FocusedRegion::Editor;
+                    self.secondary_sidebar_focused = false;
+                    if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect) {
+                        return res;
+                    }
+                    // Detect click on a Git gutter diff indicator bar -> open GutterDiffPeekView.
+                    if mouse.button == MouseButton::Left {
+                        if let Some(gid) = self
+                            .editor_area
+                            .group_id_at_point(eff_editor_rect, mouse.position)
+                        {
+                            let group_rect = self
+                                .editor_area
+                                .model
+                                .compute_group_rects(eff_editor_rect)
+                                .into_iter()
+                                .find(|(id, _)| *id == gid)
+                                .map(|(_, r)| r)
+                                .unwrap_or(eff_editor_rect);
+                            let content_rect =
+                                self.editor_area.content_rect_for_group(gid, group_rect);
+                            if content_rect.contains(mouse.position) {
+                                if let Some(tab_uri) = self
+                                    .editor_area
+                                    .model
+                                    .group_by_id(gid)
+                                    .and_then(|g| g.active_tab())
+                                    .map(|t| t.uri.clone())
+                                {
+                                    if let Some(ed) =
+                                        self.editor_area.editor_for_group(gid, &tab_uri)
+                                    {
+                                        if !ed.git_diff_lines.is_empty() {
+                                            let font = self.effective_font_metrics(
+                                                &FontMetrics::default_monospace(),
+                                            );
+                                            let line_count = ed.buffer.read().line_count();
+                                            let digits =
+                                                line_count.max(1).to_string().len().max(2);
+                                            let gutter_w =
+                                                (digits as f32 * font.char_width + 26.0).max(46.0);
+                                            let bar_x = content_rect.min_x() + gutter_w - 3.5;
+                                            if mouse.position.x >= bar_x - 3.0
+                                                && mouse.position.x <= bar_x + 4.5
+                                            {
+                                                let rel_y =
+                                                    (mouse.position.y - content_rect.min_y())
+                                                        .max(0.0);
+                                                let vis_row =
+                                                    (rel_y / font.line_height.max(1.0)).floor()
+                                                        as usize;
+                                                let line_idx =
+                                                    (ed.scroll_top.max(0.0) as usize) + vis_row;
+                                                if ed.git_diff_lines.contains_key(&line_idx) {
+                                                    self.pending_git_gutter_peek_line =
+                                                        Some(line_idx + 1);
+                                                    return EventResult::Consumed;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let res = self.editor_area.handle_event(event, eff_editor_rect);
                     self.process_editor_area_action();
                     self.editor_area.sync_breadcrumbs(Some(&self.workspace));
@@ -3528,16 +4247,24 @@ impl View for WorkbenchView {
                     if let Some(tab) = self.editor_area.model.current_group_ref().active_tab() {
                         let uri = tab.uri.clone();
                         if let Some(editor) = self.editor_area.active_editor_mut() {
-                            if let Some(rustcode_editor::EditorGutterAction::BreakpointToggled { line, added }) = editor.last_gutter_action.take() {
+                            if let Some(rustcode_editor::EditorGutterAction::BreakpointToggled {
+                                line,
+                                added,
+                            }) = editor.last_gutter_action.take()
+                            {
                                 if added {
                                     self.debug_sidebar.session.toggle_breakpoint(&uri, line as u32);
-                                } else if let Some(bps) = self.debug_sidebar.session.breakpoints.get_mut(&uri) {
+                                } else if let Some(bps) =
+                                    self.debug_sidebar.session.breakpoints.get_mut(&uri)
+                                {
                                     bps.retain(|b| b.line != line as u32);
                                 }
-                                self.last_action = Some(WorkbenchAction::DebugAction(DebugViewAction::ToggleBreakpoint {
-                                    path: uri,
-                                    line: line as u32,
-                                }));
+                                self.last_action = Some(WorkbenchAction::DebugAction(
+                                    DebugViewAction::ToggleBreakpoint {
+                                        path: uri,
+                                        line: line as u32,
+                                    },
+                                ));
                             }
                         }
                     }
@@ -3565,44 +4292,24 @@ impl View for WorkbenchView {
                 match self.focused_region {
                     FocusedRegion::Editor => {
                         let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
+                        if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect)
+                        {
+                            return res;
+                        }
                         let res = self.editor_area.handle_event(event, eff_editor_rect);
                         self.process_editor_area_action();
                         self.editor_area.sync_breadcrumbs(Some(&self.workspace));
                         res
                     }
                     FocusedRegion::Sidebar => {
-                        let view_id = self.layout.active_sidebar_view.as_str();
-                        if view_id == "scm" || view_id == "workbench.view.scm" {
-                            let res = self.scm_view.handle_event(event, regions.sidebar);
-                            self.sync_scm_status_bar();
-                            if let Some(act) = self.scm_view.last_action.take() {
-                                self.last_action = Some(WorkbenchAction::ScmAction(act));
-                            }
-                            res
-                        } else if view_id == "debug" || view_id == "workbench.view.debug" {
-                            self.debug_sidebar.handle_event(event, regions.sidebar)
-                        } else if view_id == "search" || view_id == "workbench.view.search" {
-                            let res = self.search_view.handle_event(event, regions.sidebar);
-                            self.process_search_action();
-                            res
-                        } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
-                            let res = self.extensions_view.handle_event(event, regions.sidebar);
-                            self.process_extensions_action();
-                            res
-                        } else if view_id == "testing" || view_id == "workbench.view.testing" {
-                            let res = self.testing_view.handle_event(event, regions.sidebar);
-                            self.process_testing_action();
-                            res
-                        } else if view_id == "hierarchy" || view_id == "workbench.view.hierarchy" {
-                            let res = self.hierarchy_view.handle_event(event, regions.sidebar);
-                            if let Some(act) = self.hierarchy_view.last_action.take() {
-                                self.last_action = Some(WorkbenchAction::HierarchyAction(act));
-                            }
-                            res
+                        if self.secondary_sidebar_focused && self.layout.secondary_sidebar_visible {
+                            let (_, _, _, content_rect) =
+                                Self::secondary_sidebar_rects(regions.secondary_sidebar);
+                            let view_id = self.layout.active_secondary_sidebar_view.clone();
+                            self.handle_placed_view_event(&view_id, event, content_rect, false)
                         } else {
-                            let res = self.explorer.handle_event(event, regions.sidebar);
-                            self.process_explorer_action();
-                            res
+                            let view_id = self.layout.active_sidebar_view.clone();
+                            self.handle_placed_view_event(&view_id, event, regions.sidebar, true)
                         }
                     }
                     FocusedRegion::Panel => {
@@ -3610,31 +4317,8 @@ impl View for WorkbenchView {
                             return EventResult::Ignored;
                         }
                         let content_rect = Self::panel_content_rect(regions.panel);
-                        match self.layout.active_panel_tab.as_str() {
-                            "debug_console" => {
-                                let res = self.debug_console.handle_event(event, content_rect);
-                                if let Some(act) = self.debug_console.last_action.take() {
-                                    self.last_action = Some(WorkbenchAction::DebugAction(act));
-                                }
-                                res
-                            }
-                            "terminal" => {
-                                let res = self.terminal_panel.handle_event(event, content_rect);
-                                if let Some(act) = self.terminal_panel.last_action.take() {
-                                    self.last_action = Some(WorkbenchAction::TerminalAction(act));
-                                }
-                                res
-                            }
-                            "output" => {
-                                let res = self.output_panel.handle_event(event, content_rect);
-                                if let Some(act) = self.output_panel.last_action.take() {
-                                    self.last_action = Some(WorkbenchAction::OutputAction(act));
-                                }
-                                res
-                            }
-                            "problems" => self.problems_panel.handle_event(event, content_rect),
-                            _ => EventResult::Ignored,
-                        }
+                        let active_tab = self.layout.active_panel_tab.clone();
+                        self.handle_placed_view_event(&active_tab, event, content_rect, false)
                     }
                     _ => EventResult::Ignored,
                 }
@@ -3642,37 +4326,32 @@ impl View for WorkbenchView {
             InputEvent::KeyUp(_) => EventResult::Ignored,
             InputEvent::ScrollWheel(scroll) => {
                 if self.layout.sidebar_visible && regions.sidebar.contains(scroll.position) {
-                    let view_id = self.layout.active_sidebar_view.as_str();
-                    if view_id == "scm" || view_id == "workbench.view.scm" {
-                        self.scm_view.handle_event(event, regions.sidebar)
-                    } else if view_id == "debug" || view_id == "workbench.view.debug" {
-                        self.debug_sidebar.handle_event(event, regions.sidebar)
-                    } else if view_id == "search" || view_id == "workbench.view.search" {
-                        self.search_view.handle_event(event, regions.sidebar)
-                    } else if view_id == "extensions" || view_id == "workbench.view.extensions" {
-                        self.extensions_view.handle_event(event, regions.sidebar)
-                    } else if view_id == "testing" || view_id == "workbench.view.testing" {
-                        self.testing_view.handle_event(event, regions.sidebar)
-                    } else if view_id == "hierarchy" || view_id == "workbench.view.hierarchy" {
-                        self.hierarchy_view.handle_event(event, regions.sidebar)
-                    } else {
-                        self.explorer.handle_event(event, regions.sidebar)
+                    let view_id = self.layout.active_sidebar_view.clone();
+                    self.handle_placed_view_event(&view_id, event, regions.sidebar, true)
+                } else if self.layout.secondary_sidebar_visible
+                    && regions.secondary_sidebar.contains(scroll.position)
+                {
+                    let (_, _, _, content_rect) =
+                        Self::secondary_sidebar_rects(regions.secondary_sidebar);
+                    if !content_rect.contains(scroll.position) {
+                        return EventResult::Ignored;
                     }
+                    let view_id = self.layout.active_secondary_sidebar_view.clone();
+                    self.handle_placed_view_event(&view_id, event, content_rect, false)
                 } else if self.layout.panel_visible && regions.panel.contains(scroll.position) {
                     let content_rect = Self::panel_content_rect(regions.panel);
                     if !content_rect.contains(scroll.position) {
                         return EventResult::Ignored;
                     }
-                    match self.layout.active_panel_tab.as_str() {
-                        "problems" => self.problems_panel.handle_event(event, content_rect),
-                        "output" => self.output_panel.handle_event(event, content_rect),
-                        "debug_console" => self.debug_console.handle_event(event, content_rect),
-                        "terminal" => self.terminal_panel.handle_event(event, content_rect),
-                        _ => EventResult::Ignored,
-                    }
+                    let active_tab = self.layout.active_panel_tab.clone();
+                    self.handle_placed_view_event(&active_tab, event, content_rect, false)
                 } else {
                     let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                     if eff_editor_rect.contains(scroll.position) {
+                        if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect)
+                        {
+                            return res;
+                        }
                         self.editor_area.handle_event(event, eff_editor_rect)
                     } else {
                         EventResult::Ignored
@@ -3714,6 +4393,11 @@ impl View for WorkbenchView {
                 }
                 let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 let dragging = self.editor_area.is_minimap_or_sash_dragging();
+                if !dragging && eff_editor_rect.contains(mouse.position) {
+                    if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect) {
+                        return res;
+                    }
+                }
                 if dragging || eff_editor_rect.contains(mouse.position) {
                     self.editor_area.handle_event(event, eff_editor_rect)
                 } else {
@@ -3871,6 +4555,7 @@ impl View for WorkbenchView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::PanelPosition;
     use rustcode_platform::render::codicon;
     use crate::quickinput::{CommandPalette, PaletteItem};
 
@@ -5152,10 +5837,20 @@ mod tests {
         let zoomed_font = wb.effective_font_metrics(&base_font);
         assert!(zoomed_font.font_size > base_font.font_size);
 
-        // Zen Mode hides chrome and restores on exit
+        // Zen Mode hides chrome, applies default centered layout, and restores on exit
         wb.layout.toggle_zen_mode();
         let zen_reg = wb.compute_regions(bounds);
-        assert_eq!(zen_reg.editor_area, bounds);
+        assert_eq!(zen_reg.title_bar.height(), 0.0);
+        assert_eq!(zen_reg.activity_bar.width(), 0.0);
+        assert_eq!(zen_reg.sidebar.width(), 0.0);
+        assert_eq!(zen_reg.secondary_sidebar.width(), 0.0);
+        assert_eq!(zen_reg.panel.height(), 0.0);
+        assert_eq!(zen_reg.status_bar.height(), 0.0);
+        assert_eq!(zen_reg.editor_area.height(), bounds.height());
+        assert!(zen_reg.editor_area.width() < bounds.width());
+        wb.layout.mutate(|l| l.centered_layout.enabled = false);
+        let zen_full_reg = wb.compute_regions(bounds);
+        assert_eq!(zen_full_reg.editor_area, bounds);
         wb.layout.toggle_zen_mode();
         let restored_reg = wb.compute_regions(bounds);
         assert!(restored_reg.title_bar.height() > 0.0);

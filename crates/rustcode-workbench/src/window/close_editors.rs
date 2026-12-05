@@ -342,8 +342,22 @@ impl WorkbenchWindow {
             return;
         };
         self.view.editor_area.close_tab_in_group(group_id, index);
+        let still_open_in_any_group = self
+            .view
+            .editor_area
+            .model
+            .groups
+            .iter()
+            .any(|g| g.tabs.iter().any(|t| t.uri == uri));
+        if !still_open_in_any_group {
+            self.view.search_editors.remove(uri);
+            self.view.disassembly_views.remove(uri);
+            self.view.memory_views.remove(uri);
+            self.diff_backing_paths.remove(uri);
+        }
         if self.view.editor_area.any_editor_for_uri(uri).is_none() {
             self.backup_service.remove_backup(uri);
+            self.unregister_closed_document_for_autosave(uri);
         }
     }
 

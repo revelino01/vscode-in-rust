@@ -237,13 +237,16 @@ fn editor_grid_to_persisted(
             let mut preview_tab_index = None;
             if let Some(group) = window.view.editor_area.model.group_by_id(*group_id) {
                 locked = group.is_locked;
-                active_tab_index = group.active_tab_index;
                 for (idx, tab) in group.tabs.iter().enumerate() {
                     if tab.uri.starts_with("settings://") || tab.uri.starts_with("untitled://") {
                         continue;
                     }
+                    let persisted_idx = tabs.len();
+                    if group.active_tab_index == Some(idx) {
+                        active_tab_index = Some(persisted_idx);
+                    }
                     if tab.is_preview && preview_tab_index.is_none() {
-                        preview_tab_index = Some(idx);
+                        preview_tab_index = Some(persisted_idx);
                     }
                     let (cursor_line, cursor_col, scroll_top, scroll_left) = window
                         .view

@@ -484,6 +484,9 @@ pub struct WorkbenchWindow {
     pub accessibility_signal_sink: Arc<RecordingSignalSink>,
     /// Files outside the trusted workspace requesting a new restricted window (`untrustedFiles == "newWindow"`).
     pub pending_restricted_file_opens: Vec<PathBuf>,
+    /// Keep an empty (folderless) window in Restricted Mode even when `security.workspace.trust.emptyWindow` is `true`
+    /// (used for windows spawned via `untrustedFiles == "newWindow"` so opening the untrusted file does not loop).
+    pub force_restricted_empty_window: bool,
 }
 
 type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
@@ -870,6 +873,7 @@ impl WorkbenchWindow {
                 RecordingSignalSink::new(),
             )),
             pending_restricted_file_opens: Vec::new(),
+            force_restricted_empty_window: false,
         };
         let sink_dyn: Arc<dyn rustcode_platform::accessibility::SignalSink> =
             win.accessibility_signal_sink.clone();
@@ -1614,8 +1618,16 @@ impl WorkbenchWindow {
     }
 
     pub fn grant_workspace_trust(&mut self) -> Result<(), String> {
+        self.force_restricted_empty_window = false;
         let _ = self.trust_service.grant_active_workspace_trust()?;
         self.finish_trust_grant()
+    }
+
+    /// Force an empty (folderless) window into Restricted Mode (or release the override) and
+    /// immediately re-synchronize workspace trust state.
+    pub fn set_force_restricted_empty_window(&mut self, restricted: bool) {
+        self.force_restricted_empty_window = restricted;
+        self.sync_workspace_trust();
     }
 
     fn finish_trust_grant(&mut self) -> Result<(), String> {
@@ -1704,6 +1716,13 @@ impl WorkbenchWindow {
         let prev_trusted = self.trust_service.is_workspace_trusted();
         self.trust_service.sync_from_config(&self.config);
         let active_ids = self.active_trust_identifiers();
+        if !active_ids.is_empty() {
+            self.force_restricted_empty_window = false;
+        } else if self.force_restricted_empty_window {
+            let mut settings = self.trust_service.settings();
+            settings.empty_window = false;
+            let _ = self.trust_service.update_settings(settings);
+        }
         let trusted = self.trust_service.set_active_workspace(active_ids.iter().map(|s| s.as_str()));
 
         self.config.set_workspace_trusted(trusted);

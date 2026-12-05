@@ -944,7 +944,35 @@ fn extended_cli_diff_merge_folders_protocol_uri_and_split_layout_roundtrip() {
     );
 
     // Split editor groups and persist/restore via `save_workbench_layout` / `load_workbench_layout_recovering`.
+    // Include an `untitled://` tab preceding regular file tabs to verify `active_tab_index`
+    // and `preview_tab_index` are remapped to the filtered `tabs` slice without off-by-one shift.
+    let f3 = tmp.write_file("ws_a/preview.rs", "fn preview() {}\n");
+    app.window
+        .open_file("untitled://scratch.txt", "scratch.txt", "temp", false);
     app.window.open_path(&f1, false);
+    app.window.open_path(&f3, true);
+    let captured = rustcode_app::runtime::capture_workbench_layout(&app.window);
+    if let rustcode_platform::storage::PersistedSplitNode::Leaf { ref group } =
+        captured.editor_layout
+    {
+        assert!(
+            group
+                .tabs
+                .iter()
+                .all(|t| !t.uri.starts_with("untitled://") && !t.uri.starts_with("settings://")),
+            "untitled/settings tabs must be filtered from persisted layout"
+        );
+        let expected_preview = group
+            .tabs
+            .iter()
+            .position(|t| t.preview)
+            .expect("preview tab present in filtered list");
+        assert_eq!(group.preview_tab_index, Some(expected_preview));
+        assert_eq!(group.active_tab_index, Some(expected_preview));
+        assert!(group.active_tab_index.unwrap() < group.tabs.len());
+    } else {
+        panic!("expected single Leaf before split");
+    }
     app.window
         .view
         .editor_area
@@ -960,4 +988,94 @@ fn extended_cli_diff_merge_folders_protocol_uri_and_split_layout_roundtrip() {
         rustcode_workbench::WorkbenchWindow::default().with_storage_backend(storage);
     assert!(restore_workbench_state(&mut restored_win, Some(&ws_a)).unwrap());
     assert_eq!(restored_win.view.editor_area.model.groups.len(), 2);
+}
+
+#[test]
+fn untrusted_external_file_new_window_opens_restricted_without_loop() {
+    use rustcode_app::multi_window::OpenRequest;
+    use rustcode_app::runtime::apply_open_request;
+    use rustcode_platform::configuration::ConfigurationTarget;
+    use rustcode_platform::trust::WorkspaceTrustService;
+
+    let tmp = TempWorkspace::with_prefix("e2e_untrusted_new_win");
+    let trusted_ws = tmp.mkdir_all("trusted_ws");
+    let outside_dir = tmp.mkdir_all("outside");
+    let outside_file = outside_dir.join("external.rs");
+    std::fs::write(&outside_file, "fn external() {}\n").unwrap();
+
+    let trust_primary = WorkspaceTrustService::in_memory();
+    trust_primary
+        .trust_folder(&trusted_ws.to_string_lossy())
+        .unwrap();
+
+    let mut primary =
+        rustcode_workbench::WorkbenchWindow::default().with_trust_service(trust_primary.clone());
+    primary
+        .config
+        .update(
+            "security.workspace.trust.untrustedFiles",
+            serde_json::json!("newWindow"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    primary
+        .config
+        .update(
+            "security.workspace.trust.emptyWindow",
+            serde_json::json!(true),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    primary.open_workspace(&trusted_ws);
+    assert!(primary.is_workspace_trusted());
+
+    // Opening an external untrusted file queues a restricted secondary window instead of opening here.
+    assert!(!primary.open_path(&outside_file, false));
+    assert_eq!(primary.pending_restricted_file_opens, vec![outside_file.clone()]);
+
+    // Spawned empty secondary window forces Restricted Mode despite `emptyWindow == true`,
+    // opens the file directly, and does NOT re-queue `pending_restricted_file_opens`.
+    let mut secondary = rustcode_workbench::WorkbenchWindow::default()
+        .with_trust_service(trust_primary.for_new_window());
+    secondary
+        .config
+        .update(
+            "security.workspace.trust.untrustedFiles",
+            serde_json::json!("newWindow"),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    secondary
+        .config
+        .update(
+            "security.workspace.trust.emptyWindow",
+            serde_json::json!(true),
+            ConfigurationTarget::User,
+        )
+        .unwrap();
+    secondary.set_force_restricted_empty_window(true);
+    assert!(!secondary.is_workspace_trusted());
+
+    let req = OpenRequest {
+        paths: vec![outside_file.clone()],
+        goto: Vec::new(),
+        new_window: true,
+        reuse_window: false,
+    };
+    apply_open_request(&mut secondary, &req);
+    assert!(!secondary.is_workspace_trusted());
+    assert!(
+        secondary.pending_restricted_file_opens.is_empty(),
+        "restricted secondary window must not re-queue the file in an infinite loop"
+    );
+    let outside_uri = rustcode_platform::path_to_file_uri(&outside_file);
+    assert!(
+        secondary.view.editor_area.any_editor_for_uri(&outside_uri).is_some(),
+        "restricted secondary window must open the external file"
+    );
+
+    // Explicitly granting trust clears the empty-window restriction override.
+    secondary.grant_workspace_trust().unwrap();
+    assert!(!secondary.force_restricted_empty_window);
+    assert!(secondary.is_workspace_trusted());
 }

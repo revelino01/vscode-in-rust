@@ -19,7 +19,7 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 use rustcode_platform::accessibility::AccessKitBridge;
 use rustcode_platform::backups::BackupService;
 use rustcode_platform::keybindings::Modifiers;
-use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
+use rustcode_platform::os_ux::{ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
     compare_or_update_golden, sanitize_scale_factor, write_png_rgba, ClickTracker, CursorShape,
     EventResult, GlyphRun, GoldenOutcome, InputEvent, KeyCode, KeyEvent, MouseButton, MouseEvent,
@@ -2900,7 +2900,20 @@ impl DesktopApp {
         event_loop: &ActiveEventLoop,
         req: Option<&OpenRequest>,
     ) {
+        self.create_window_for_request_with_trust(event_loop, req, false);
+    }
+
+    fn create_window_for_request_with_trust(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        req: Option<&OpenRequest>,
+        force_restricted_empty_window: bool,
+    ) {
         let mut wb_win = self.new_secondary_window();
+        if force_restricted_empty_window {
+            wb_win.set_force_restricted_empty_window(true);
+            wb_win.sync_extension_trust_state(&self.runtime_loop.ext_loader().read());
+        }
         // Two windows on one folder would overwrite each other's backups, so the second
         // keeps its own in memory and asks before closing.
         let folder_open_already = req.is_some_and(|req| {
@@ -3203,7 +3216,7 @@ impl DesktopApp {
                 new_window: true,
                 reuse_window: false,
             };
-            self.create_window_for_request(event_loop, Some(&req));
+            self.create_window_for_request_with_trust(event_loop, Some(&req), true);
         }
         for wid in to_close {
             self.request_close_window(event_loop, wid);

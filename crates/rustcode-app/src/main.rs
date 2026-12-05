@@ -437,7 +437,12 @@ fn run_serve_web(web: &ServeWebOptions, app_paths: &AppPaths) -> ExitCode {
         .map(|s| format!("/{s}"))
         .unwrap_or_default();
 
-    let bind_addr = format!("{}:{}", web.host, web.port);
+    let trimmed_host = web.host.trim();
+    let bind_addr = if trimmed_host.contains(':') && !trimmed_host.starts_with('[') {
+        format!("[{trimmed_host}]:{}", web.port)
+    } else {
+        format!("{trimmed_host}:{}", web.port)
+    };
     let server_cfg = rustcode_remote::ServerConfig {
         connection_token: token.clone(),
         extensions_dir: Some(app_paths.extensions_dir.clone()),

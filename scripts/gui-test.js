@@ -336,8 +336,8 @@ function createWorkspace(dir) {
 }
 
 function resolveBinary() {
-  if (opts.binary) return opts.binary;
-  if (process.env.RUSTCODE_BIN) return process.env.RUSTCODE_BIN;
+  if (opts.binary) return path.resolve(opts.binary);
+  if (process.env.RUSTCODE_BIN) return path.resolve(process.env.RUSTCODE_BIN);
   const target = process.env.CARGO_TARGET_DIR || path.join(root, 'target');
   return path.join(target, 'debug', process.platform === 'win32' ? 'rustcode.exe' : 'rustcode');
 }
@@ -377,8 +377,7 @@ function renderTemplate(template, decorated, frameBudgetMs) {
 function runScenarioGroup(group, binPath, goldensRoot, frameBudget) {
   const dir = path.join(outputDir, group.name);
   fs.rmSync(dir, { recursive: true, force: true });
-  const workspace = path.join(dir, 'workspace');
-  createWorkspace(workspace);
+  fs.mkdirSync(dir, { recursive: true });
 
   const goldenOs = canonicalGoldenOs();
   const osGoldensDir = path.join(goldensRoot, goldenOs);
@@ -386,11 +385,16 @@ function runScenarioGroup(group, binPath, goldensRoot, frameBudget) {
     fs.mkdirSync(osGoldensDir, { recursive: true });
   }
 
+  // Isolate the sample workspace outside the repository tree so git status/branch
+  // indicators in the status bar and SCM badge cannot leak into golden PNGs.
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'rustcode-gui-test-'));
+  const workspace = path.join(temp, 'workspace');
+  createWorkspace(workspace);
   const results = [];
   const childEnv = {
     ...process.env,
     RUSTCODE_GOLDENS_DIR: goldensRoot,
+    GIT_CEILING_DIRECTORIES: temp,
   };
   if (opts.updateGoldens) {
     childEnv.RUSTCODE_UPDATE_GOLDENS = '1';
@@ -522,7 +526,8 @@ if (opts.syntaxCheck) {
   if (groups.length > 0) {
     const binPath = resolveBinary();
     let ready = true;
-    if (!opts.noBuild) {
+    const skipBuild = opts.noBuild || Boolean(opts.binary);
+    if (!skipBuild) {
       const build = run(
         'build desktop binary',
         'cargo',

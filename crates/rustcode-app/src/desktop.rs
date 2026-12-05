@@ -3191,7 +3191,7 @@ impl DesktopApp {
         let mut restricted_opens: Vec<PathBuf> = Vec::new();
         for (&wid, win) in &mut self.windows {
             if !win.window.pending_restricted_file_opens.is_empty() {
-                restricted_opens.extend(win.window.pending_restricted_file_opens.drain(..));
+                restricted_opens.append(&mut win.window.pending_restricted_file_opens);
             }
             if win.window.pending_quit_request {
                 win.window.pending_quit_request = false;

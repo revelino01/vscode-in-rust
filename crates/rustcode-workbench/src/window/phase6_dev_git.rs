@@ -32,8 +32,12 @@ use crate::problems::ProblemsAction;
 use crate::scm::gutter_peek::GutterDiffPeekAction;
 use crate::scm::ScmExtendedAction;
 use rustcode_editor::view::GitGutterChangeKind as EditorGitChangeKind;
-use rustcode_editor::{EditorView, LspFoldingRange, Position, Range};
+use rustcode_editor::{
+    DecorationAttachmentStyle, DecorationTypeOptions, EditorDecorationItem, EditorView,
+    LspFoldingRange, Position, Range,
+};
 use rustcode_ext_host::window::NotificationSeverity;
+use rustcode_platform::render::Rgba;
 use rustcode_protocols::dap::{
     js_debug::{launch_dap_for_config, JsDebugSearchOptions},
     DapClient, DisassembleArguments, LaunchConfiguration, LaunchInput, LaunchRequestKind,
@@ -44,12 +48,19 @@ use rustcode_protocols::git::{
     GitPullOptions, GitPushOptions, GitRebaseOptions, GitResetMode,
 };
 use rustcode_protocols::lsp::{
-    ApplyWorkspaceEditResponse, FileChangeType, FileCreate, FileDelete, FileEvent, FileRename,
-    LspClient, LspPosition, LspRange, LspRefreshKind, MessageType, WorkDoneProgressValue,
-    WorkspaceEdit,
+    ApplyWorkspaceEditResponse, DocumentHighlight, DocumentHighlightKind, FileChangeType,
+    FileCreate, FileDelete, FileEvent, FileRename, LspClient, LspPosition, LspRange,
+    LspRefreshKind, MessageType, WorkDoneProgressValue, WorkspaceEdit,
 };
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
+
+/// Dedicated decoration key for inline debug values (never collides with LSP `inlay_hints`).
+pub(super) const DEBUG_INLINE_VALUES_DECORATION_KEY: &str = "debug.inlineValues";
+/// Dedicated decoration key for LSP `textDocument/documentHighlight` occurrences.
+pub(super) const LSP_DOCUMENT_HIGHLIGHTS_DECORATION_KEY: &str = "lsp.documentHighlights";
 
 /// Server -> Client LSP events queued from background JSON-RPC callbacks onto the UI thread.
 pub(super) enum PendingLspServerEvent {
@@ -87,6 +98,10 @@ pub(super) enum PendingLspServerEvent {
     LinkedEditing {
         uri: String,
         ranges: Vec<LspRange>,
+    },
+    DocumentHighlights {
+        uri: String,
+        highlights: Vec<DocumentHighlight>,
     },
     WorkspaceSymbols {
         symbols: Vec<rustcode_protocols::lsp::SymbolInformation>,
@@ -577,6 +592,9 @@ impl WorkbenchWindow {
                         ed.set_linked_editing_ranges(ed_ranges.clone());
                     });
                 }
+                PendingLspServerEvent::DocumentHighlights { uri, highlights } => {
+                    self.apply_document_highlights(&uri, highlights);
+                }
                 PendingLspServerEvent::WorkspaceSymbols { symbols } => {
                     self.cached_lsp_workspace_symbols = symbols;
                     if self.view.is_command_palette_open {
@@ -649,6 +667,56 @@ impl WorkbenchWindow {
         true
     }
 
+    /// Apply LSP `textDocument/documentHighlight` results as editor decorations under
+    /// `"lsp.documentHighlights"` (styling Read/Text vs Write highlights distinctly).
+    pub(super) fn apply_document_highlights(
+        &mut self,
+        uri: &str,
+        highlights: Vec<DocumentHighlight>,
+    ) {
+        let items: Vec<EditorDecorationItem> = highlights
+            .into_iter()
+            .map(|h| {
+                let is_write = matches!(h.kind, Some(DocumentHighlightKind::Write));
+                let bg = if is_write {
+                    Rgba::new(0.055, 0.388, 0.612, 0.36)
+                } else {
+                    Rgba::new(0.35, 0.35, 0.35, 0.35)
+                };
+                let border = if is_write {
+                    Some(Rgba::new(0.22, 0.56, 0.85, 0.65))
+                } else {
+                    None
+                };
+                EditorDecorationItem {
+                    range: Range::new(
+                        Position::new(h.range.start.line as usize, h.range.start.character as usize),
+                        Position::new(h.range.end.line as usize, h.range.end.character as usize),
+                    ),
+                    hover_message: None,
+                    render_options_override: Some(DecorationTypeOptions {
+                        background_color: Some(bg),
+                        border_color: border,
+                        border_width: if border.is_some() { 1.0 } else { 0.0 },
+                        overview_ruler_color: Some(bg),
+                        overview_ruler_lane: Some(2),
+                        ..Default::default()
+                    }),
+                }
+            })
+            .collect();
+        self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+            ed.set_decoration_type(
+                LSP_DOCUMENT_HIGHLIGHTS_DECORATION_KEY,
+                DecorationTypeOptions {
+                    background_color: Some(Rgba::new(0.35, 0.35, 0.35, 0.35)),
+                    ..Default::default()
+                },
+            );
+            ed.set_decorations(LSP_DOCUMENT_HIGHLIGHTS_DECORATION_KEY, items.clone());
+        });
+    }
+
     /// Run built-in offline language intelligence (TS/JS, HTML, CSS, JSON, Markdown, Emmet) on
     /// `uri` whenever no external LSP server is running for that language!
     pub fn refresh_builtin_language_intel_for_uri(&mut self, uri: &str) {
@@ -656,6 +724,7 @@ impl WorkbenchWindow {
             .view
             .editor_area
             .any_editor_for_uri(uri)
+            .filter(|ed| !ed.is_large_file())
             .map(|ed| {
                 let l = ed
                     .document
@@ -752,7 +821,13 @@ impl WorkbenchWindow {
         if has_external_lsp {
             return;
         }
-        let Some(text) = self.view.editor_area.any_editor_for_uri(uri).map(EditorView::text) else {
+        let Some(text) = self
+            .view
+            .editor_area
+            .any_editor_for_uri(uri)
+            .filter(|ed| !ed.is_large_file())
+            .map(EditorView::text)
+        else {
             return;
         };
         let items = self.builtin_languages.completions_for_text(
@@ -790,7 +865,13 @@ impl WorkbenchWindow {
         if has_external_lsp {
             return;
         }
-        let Some(text) = self.view.editor_area.any_editor_for_uri(uri).map(EditorView::text) else {
+        let Some(text) = self
+            .view
+            .editor_area
+            .any_editor_for_uri(uri)
+            .filter(|ed| !ed.is_large_file())
+            .map(EditorView::text)
+        else {
             return;
         };
         let hover = self.builtin_languages.hover_for_text(
@@ -985,8 +1066,20 @@ impl WorkbenchWindow {
                 }
             }
         }
-        // Offline HTML/JSX linked-tag editing fallback
-        if let Some(text) = self.view.editor_area.any_editor_for_uri(&uri).map(EditorView::text) {
+        // Offline HTML/JSX linked-tag editing fallback (guarded for tag languages & non-large files)
+        if !matches!(
+            lang_id.as_str(),
+            "html" | "xml" | "javascriptreact" | "typescriptreact" | "jsx" | "tsx" | "vue" | "svelte"
+        ) {
+            return;
+        }
+        if let Some(text) = self
+            .view
+            .editor_area
+            .any_editor_for_uri(&uri)
+            .filter(|ed| !ed.is_large_file())
+            .map(EditorView::text)
+        {
             if let Some(res) = self.builtin_languages.linked_editing_range_for_text(
                 &lang_id,
                 &text,
@@ -1115,8 +1208,15 @@ impl WorkbenchWindow {
             .view
             .editor_area
             .any_editor_for_uri(uri)
+            .filter(|ed| !ed.is_large_file())
             .map(EditorView::text)
-            .or_else(|| std::fs::read_to_string(rustcode_platform::file_uri_to_path(uri)).ok())
+            .or_else(|| {
+                if self.view.editor_area.any_editor_for_uri(uri).is_some() {
+                    None
+                } else {
+                    std::fs::read_to_string(rustcode_platform::file_uri_to_path(uri)).ok()
+                }
+            })
             .unwrap_or_default();
         self.view
             .peek_hierarchy
@@ -1296,8 +1396,15 @@ impl WorkbenchWindow {
                 self.seed_peek_hierarchy_preview(&uri);
             }
             PeekHierarchyAction::SwitchMode(next_mode) => {
-                let anchor = self.view.peek_hierarchy.anchor_line;
-                self.trigger_peek_call_hierarchy_at(Position::new(anchor, 0), next_mode);
+                let pos = self.peek_hierarchy_switch_position();
+                match next_mode {
+                    HierarchyMode::CallIncoming | HierarchyMode::CallOutgoing => {
+                        self.trigger_peek_call_hierarchy_at(pos, next_mode);
+                    }
+                    HierarchyMode::TypeSupertypes | HierarchyMode::TypeSubtypes => {
+                        self.trigger_peek_type_hierarchy_at(pos, next_mode);
+                    }
+                }
             }
             PeekHierarchyAction::LoadChildren(_) => {
                 self.drain_hierarchy_lazy_requests();
@@ -1306,6 +1413,18 @@ impl WorkbenchWindow {
                 self.view.peek_hierarchy.close();
             }
         }
+    }
+
+    /// Compute the exact symbol position for `PeekHierarchyAction::SwitchMode`, preserving the
+    /// root item's `selection_range.start` (line AND column) when available.
+    pub(super) fn peek_hierarchy_switch_position(&self) -> Position {
+        self.view
+            .peek_hierarchy
+            .tree
+            .root
+            .as_ref()
+            .map(|r| r.selection_range.start)
+            .unwrap_or_else(|| Position::new(self.view.peek_hierarchy.anchor_line, 0))
     }
 
     /// Handle extended Problems panel actions (`TriggerQuickFix`, `CopyMessage`, `CopyJson`, etc.).
@@ -1879,8 +1998,47 @@ impl WorkbenchWindow {
         });
     }
 
+    /// Compute a deterministic fingerprint of the current paused debug scopes & variables so
+    /// `sync_inline_debug_values()` skips redundant text copies and decoration churn on poll ticks.
+    fn debug_variables_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let sess = &self.view.debug_sidebar.session;
+        sess.scopes.len().hash(&mut h);
+        for scope in &sess.scopes {
+            scope.name.hash(&mut h);
+            scope.variables_reference.hash(&mut h);
+            if let Some(vars) = sess.variables.get(&scope.variables_reference) {
+                vars.len().hash(&mut h);
+                for var in vars {
+                    var.name.hash(&mut h);
+                    var.value.hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    /// Clear all `"debug.inlineValues"` decorations previously applied to open editors without
+    /// touching unrelated LSP `inlay_hints`.
+    fn clear_inline_debug_value_decorations(&mut self) {
+        if self.inline_debug_value_uris.is_empty() && self.inline_debug_values_cache.is_none() {
+            return;
+        }
+        let uris: Vec<String> = self.inline_debug_value_uris.drain().collect();
+        for uri in uris {
+            self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed_mut| {
+                ed_mut.remove_decoration_type(DEBUG_INLINE_VALUES_DECORATION_KEY);
+            });
+        }
+        self.inline_debug_values_cache = None;
+    }
+
     /// Compute and push inline debug variable annotations into the paused source editor
     /// (resolved from the active `StackFrame.source.path`, falling back to the active editor).
+    ///
+    /// Uses dedicated `"debug.inlineValues"` EOL `after` decorations (never clobbering LSP
+    /// `inlay_hints`), caches `(uri, frame_id, stop_line, vars_fingerprint, doc_version_key)`,
+    /// and skips `is_large_file()` editors.
     fn sync_inline_debug_values(&mut self) {
         let active_frame = self
             .view
@@ -1897,6 +2055,10 @@ impl WorkbenchWindow {
             })
             .or_else(|| self.view.debug_sidebar.session.call_stack.first())
             .cloned();
+        let active_frame_id = active_frame
+            .as_ref()
+            .map(|f| f.id)
+            .or(self.view.debug_sidebar.session.active_frame_id);
         let stop_line_1based = active_frame.as_ref().map(|f| f.line).unwrap_or(1);
 
         let target_uri = active_frame
@@ -1926,8 +2088,63 @@ impl WorkbenchWindow {
             });
 
         let Some(uri) = target_uri else {
+            self.clear_inline_debug_value_decorations();
             return;
         };
+        let Some((is_large, doc_version_key)) = self
+            .view
+            .editor_area
+            .any_editor_for_uri(&uri)
+            .map(|ed| {
+                let ver = ed
+                    .document
+                    .as_ref()
+                    .map(|d| d.read().version_id)
+                    .unwrap_or(0);
+                let len = ed.buffer.read().len() as u64;
+                (ed.is_large_file(), ver.wrapping_mul(31).wrapping_add(len))
+            })
+        else {
+            self.clear_inline_debug_value_decorations();
+            return;
+        };
+
+        let vars_fp = self.debug_variables_fingerprint();
+        let cache_key = (
+            uri.clone(),
+            active_frame_id,
+            stop_line_1based,
+            vars_fp,
+            doc_version_key,
+        );
+        if self.inline_debug_values_cache.as_ref() == Some(&cache_key) {
+            return;
+        }
+
+        // Clear any stale inline debug decorations on other URIs before updating `uri`.
+        let stale_uris: Vec<String> = self
+            .inline_debug_value_uris
+            .iter()
+            .filter(|u| u.as_str() != uri.as_str())
+            .cloned()
+            .collect();
+        for stale in stale_uris {
+            self.inline_debug_value_uris.remove(&stale);
+            self.view.editor_area.for_each_editor_for_uri_mut(&stale, |ed_mut| {
+                ed_mut.remove_decoration_type(DEBUG_INLINE_VALUES_DECORATION_KEY);
+            });
+        }
+
+        if is_large {
+            if self.inline_debug_value_uris.remove(&uri) {
+                self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed_mut| {
+                    ed_mut.remove_decoration_type(DEBUG_INLINE_VALUES_DECORATION_KEY);
+                });
+            }
+            self.inline_debug_values_cache = Some(cache_key);
+            return;
+        }
+
         let Some(text) = self
             .view
             .editor_area
@@ -1943,25 +2160,50 @@ impl WorkbenchWindow {
             &self.view.debug_sidebar.session.scopes,
             &self.view.debug_sidebar.session.variables,
         );
-        let hints: Vec<EditorInlayHint> = inline_vals
+        let items: Vec<EditorDecorationItem> = inline_vals
             .into_iter()
-            .map(|v| EditorInlayHint {
-                position: Position::new(v.line, usize::MAX),
-                label: v.display_text,
-                is_type: false,
-                padding_left: true,
-                padding_right: false,
-                tooltip: Some("Inline Debug Value".to_string()),
+            .map(|v| EditorDecorationItem {
+                range: Range::new(Position::new(v.line, 0), Position::new(v.line, 0)),
+                hover_message: Some(format!("Inline Debug Value: {}", v.display_text)),
+                render_options_override: Some(DecorationTypeOptions {
+                    is_whole_line: true,
+                    after: Some(DecorationAttachmentStyle {
+                        content_text: Some(v.display_text),
+                        color: Some(Rgba::new(0.82, 0.86, 0.94, 0.88)),
+                        background_color: Some(Rgba::new(0.18, 0.24, 0.34, 0.55)),
+                        margin: Some("0 0 0 12px".to_string()),
+                        font_style: Some("italic".to_string()),
+                        font_weight: None,
+                    }),
+                    ..Default::default()
+                }),
             })
             .collect();
-        if !hints.is_empty() {
+
+        if items.is_empty() {
+            if self.inline_debug_value_uris.remove(&uri) {
+                self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed_mut| {
+                    ed_mut.remove_decoration_type(DEBUG_INLINE_VALUES_DECORATION_KEY);
+                });
+            }
+        } else {
             self.view.editor_area.for_each_editor_for_uri_mut(&uri, |ed_mut| {
-                ed_mut.set_inlay_hints(hints.clone());
+                ed_mut.set_decoration_type(
+                    DEBUG_INLINE_VALUES_DECORATION_KEY,
+                    DecorationTypeOptions {
+                        is_whole_line: true,
+                        ..Default::default()
+                    },
+                );
+                ed_mut.set_decorations(DEBUG_INLINE_VALUES_DECORATION_KEY, items.clone());
             });
+            self.inline_debug_value_uris.insert(uri);
         }
+        self.inline_debug_values_cache = Some(cache_key);
     }
 
     fn clear_inline_debug_values(&mut self) {
+        self.clear_inline_debug_value_decorations();
         if self.active_post_debug_task.is_some() && !self.view.debug_sidebar.session.is_active {
             if let Some(task_label) = self.active_post_debug_task.take() {
                 self.run_task_by_label(&task_label);
@@ -2480,17 +2722,17 @@ impl WorkbenchWindow {
                 self.sync_live_status_bar_items();
             }
             ScmExtendedAction::DiscardPendingConfirmation(pending) => {
-                let kind = if pending.is_untracked {
-                    "Delete untracked file"
+                let (kind, confirm_btn) = if pending.is_untracked {
+                    ("Delete untracked file", "Delete File")
                 } else {
-                    "Discard changes in"
+                    ("Discard changes in", "Discard Changes")
                 };
                 self.view.notifications.push_builtin_modal(
-                    "builtin:git.confirmDiscard",
+                    "builtin:scm.discardConfirm",
                     NotificationSeverity::Warning,
                     &format!("{kind} '{}'?", pending.path.display()),
                     Some("This action cannot be undone."),
-                    &["Discard Changes", "Cancel"],
+                    &[confirm_btn, "Cancel"],
                 );
             }
             ScmExtendedAction::DiscardCancelled(_) | ScmExtendedAction::ViewModeChanged(_) => {}
@@ -2649,15 +2891,22 @@ impl WorkbenchWindow {
                         self.language_bridge.clone(),
                         tokio::runtime::Handle::try_current(),
                     ) {
+                        let queue = Arc::clone(&self.pending_lsp_server_events);
                         handle.spawn(async move {
-                            let _ = bridge
+                            if let Ok(highlights) = bridge
                                 .lsp_manager
                                 .request_document_highlights(
                                     &uri,
                                     &lang_id,
                                     LspPosition::new(pos.line as u32, pos.column as u32),
                                 )
-                                .await;
+                                .await
+                            {
+                                queue.lock().push(PendingLspServerEvent::DocumentHighlights {
+                                    uri,
+                                    highlights,
+                                });
+                            }
                         });
                     }
                 }
@@ -3422,6 +3671,21 @@ mod tests {
                 evaluate_name: Some("count".to_string()),
             }],
         );
+        // Seed an unrelated LSP inlay hint BEFORE pausing to verify inline debug values NEVER clobber it!
+        let lsp_hint = EditorInlayHint {
+            position: Position::new(0, 12),
+            label: ": i32".to_string(),
+            is_type: true,
+            padding_left: false,
+            padding_right: false,
+            tooltip: Some("LSP type hint".to_string()),
+        };
+        win.view
+            .editor_area
+            .editors
+            .get_mut("file:///dbg.rs")
+            .unwrap()
+            .set_inlay_hints(vec![lsp_hint.clone()]);
 
         assert!(win.poll_dap_extended());
         assert!(!win.view.terminal_panel.manager.terminals().is_empty());
@@ -3443,14 +3707,38 @@ mod tests {
             .disassembly_views
             .contains_key("debug-disassembly://0x1000"));
         assert!(win.view.memory_views.contains_key("debug-memory://0x2000"));
-        assert!(!win
-            .view
-            .editor_area
-            .editors
-            .get("file:///dbg.rs")
-            .unwrap()
-            .inlay_hints
-            .is_empty());
+        {
+            let ed = win.view.editor_area.editors.get("file:///dbg.rs").unwrap();
+            let debug_decs = ed.decorations_for_type(DEBUG_INLINE_VALUES_DECORATION_KEY);
+            assert!(
+                !debug_decs.is_empty(),
+                "inline debug values must render via dedicated debug.inlineValues decorations"
+            );
+            assert_eq!(
+                ed.inlay_hints,
+                vec![lsp_hint.clone()],
+                "inline debug values must NEVER clobber LSP inlay_hints"
+            );
+        }
+        assert!(win.inline_debug_values_cache.is_some());
+
+        // Resuming / stopping clears debug.inlineValues decorations while preserving LSP inlay_hints!
+        win.view.debug_sidebar.session.is_paused = false;
+        let _ = win.poll_dap_extended();
+        {
+            let ed = win.view.editor_area.editors.get("file:///dbg.rs").unwrap();
+            assert!(
+                ed.decorations_for_type(DEBUG_INLINE_VALUES_DECORATION_KEY)
+                    .is_empty(),
+                "debug inline values must clear on resume/stop"
+            );
+            assert_eq!(
+                ed.inlay_hints,
+                vec![lsp_hint],
+                "LSP inlay_hints must remain intact after debug resume/stop"
+            );
+        }
+        assert!(win.inline_debug_values_cache.is_none());
 
         // 3. Compound launch & `${input:...}` QuickInput flow
         win.view.debug_sidebar.launch_configurations = vec![LaunchConfiguration {
@@ -3619,5 +3907,234 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase6_scm_discard_modal_confirm_and_merge_editor_reconcile_and_sync() {
+        let dir = make_phase6_temp_dir("discard_and_merge");
+        let run_git = |args: &[&str]| -> bool {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        if !run_git(&["init"]) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let tracked = dir.join("a.txt");
+        std::fs::write(&tracked, "committed_original\n").unwrap();
+        assert!(run_git(&["add", "."]));
+        assert!(run_git(&["commit", "-m", "initial"]));
+
+        // Modify tracked file on disk
+        std::fs::write(&tracked, "dirty_working_tree\n").unwrap();
+
+        let mut win = WorkbenchWindow::default();
+        win.set_local_history_root(dir.join(".local-history"));
+        win.open_workspace(&dir);
+        assert!(win.view.scm_view.is_repo_active());
+
+        // 1. Confirmed discard flow via `builtin:scm.discardConfirm` modal + NotificationUiAction
+        win.view
+            .scm_view
+            .request_discard(PathBuf::from("a.txt"), false);
+        win.drain_scm_extended_actions();
+        assert!(win.view.notifications.has_modal());
+        win.handle_notification_action(NotificationUiAction::SelectAction {
+            id: "builtin:scm.discardConfirm".to_string(),
+            action_title: "Discard Changes".to_string(),
+        });
+        assert_eq!(
+            std::fs::read_to_string(&tracked).unwrap().trim(),
+            "committed_original",
+            "Confirming builtin:scm.discardConfirm modal must revert the modified file"
+        );
+
+        // 2. Complete Merge preserves manual edits typed into `result_editor` (reconciles first!)
+        let merge_file_1 = dir.join("merge_manual.rs");
+        let conflict_src =
+            "top\n<<<<<<< HEAD\ncurrent_val\n=======\nincoming_val\n>>>>>>> feat\nbottom\n";
+        std::fs::write(&merge_file_1, conflict_src).unwrap();
+        let merge_uri_1 = "merge://merge_manual.rs";
+        let model_1 = crate::merge_editor::MergeEditorModel::from_conflict_text(
+            merge_file_1.clone(),
+            "merge_manual.rs",
+            conflict_src,
+        );
+        win.view.editor_area.open_merge_editor(
+            merge_uri_1,
+            "merge_manual.rs",
+            crate::merge_editor::MergeEditorView::new(model_1),
+        );
+        {
+            let mv = win
+                .view
+                .editor_area
+                .active_merge_editor_mut()
+                .expect("active merge editor");
+            *mv.result_editor.buffer.write() =
+                rustcode_editor::PieceTable::from_str("top\nmanual_hand_edit\nbottom\n");
+        }
+        win.handle_merge_command("mergeEditor.acceptMerge", None);
+        assert_eq!(
+            std::fs::read_to_string(&merge_file_1).unwrap(),
+            "top\nmanual_hand_edit\nbottom\n",
+            "complete_active_merge_editor must reconcile manual edits before complete_merge()"
+        );
+
+        // 3. `merge-conflict.accept.*` commands sync `result_editor` immediately so Ctrl+S saves resolved text!
+        let merge_file_2 = dir.join("merge_cmd.rs");
+        std::fs::write(&merge_file_2, conflict_src).unwrap();
+        let merge_uri_2 = "merge://merge_cmd.rs";
+        let model_2 = crate::merge_editor::MergeEditorModel::from_conflict_text(
+            merge_file_2.clone(),
+            "merge_cmd.rs",
+            conflict_src,
+        );
+        win.view.editor_area.open_merge_editor(
+            merge_uri_2,
+            "merge_cmd.rs",
+            crate::merge_editor::MergeEditorView::new(model_2),
+        );
+        win.handle_merge_command("merge-conflict.accept.incoming", Some(0));
+        {
+            let mv = win.view.editor_area.active_merge_editor().unwrap();
+            assert_eq!(
+                mv.result_editor.text(),
+                "top\nincoming_val\nbottom\n",
+                "merge-conflict.accept.incoming must immediately sync result_editor"
+            );
+        }
+        assert!(win.save_active_file());
+        assert_eq!(
+            std::fs::read_to_string(&merge_file_2).unwrap(),
+            "top\nincoming_val\nbottom\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase6_document_highlights_peek_hierarchy_switch_mode_and_large_file_guards() {
+        let mut win = WorkbenchWindow::default();
+        let uri = "file:///workspace/hl.rs";
+        win.open_file(uri, "hl.rs", "let x = 1;\nlet y = x + 2;\n", false);
+
+        // 1. DocumentHighlights queued via PendingLspServerEvent render via `lsp.documentHighlights`
+        win.pending_lsp_server_events
+            .lock()
+            .push(PendingLspServerEvent::DocumentHighlights {
+                uri: uri.to_string(),
+                highlights: vec![
+                    DocumentHighlight {
+                        range: LspRange::new(LspPosition::new(0, 4), LspPosition::new(0, 5)),
+                        kind: Some(DocumentHighlightKind::Write),
+                    },
+                    DocumentHighlight {
+                        range: LspRange::new(LspPosition::new(1, 8), LspPosition::new(1, 9)),
+                        kind: Some(DocumentHighlightKind::Read),
+                    },
+                ],
+            });
+        assert!(win.poll_runtime_events_reporting_change());
+        {
+            let ed = win.view.editor_area.editors.get(uri).unwrap();
+            let decs = ed.decorations_for_type(LSP_DOCUMENT_HIGHLIGHTS_DECORATION_KEY);
+            assert_eq!(decs.len(), 2);
+            assert_eq!(
+                decs[0].range,
+                Range::new(Position::new(0, 4), Position::new(0, 5))
+            );
+            assert_eq!(
+                decs[1].range,
+                Range::new(Position::new(1, 8), Position::new(1, 9))
+            );
+            // Write highlight has a border while Read does not
+            assert!(decs[0]
+                .render_options_override
+                .as_ref()
+                .and_then(|o| o.border_color)
+                .is_some());
+            assert!(decs[1]
+                .render_options_override
+                .as_ref()
+                .and_then(|o| o.border_color)
+                .is_none());
+        }
+
+        // 2. PeekHierarchyAction::SwitchMode preserves root item's exact selection_range.start (line AND column)
+        //    and routes TypeSupertypes/TypeSubtypes cleanly without panicking or losing column offset!
+        let type_root = TypeHierarchyItem {
+            name: "Widget".to_string(),
+            kind: rustcode_protocols::lsp::SymbolKind::Struct,
+            tags: None,
+            detail: None,
+            uri: uri.to_string(),
+            range: LspRange::new(LspPosition::new(7, 0), LspPosition::new(12, 1)),
+            selection_range: LspRange::new(LspPosition::new(7, 14), LspPosition::new(7, 20)),
+            data: None,
+        };
+        win.view.peek_hierarchy.open_type_hierarchy(
+            7,
+            HierarchyMode::TypeSupertypes,
+            type_root,
+            Vec::new(),
+        );
+        assert_eq!(
+            win.peek_hierarchy_switch_position(),
+            Position::new(7, 14),
+            "SwitchMode must preserve root item selection_range.start column instead of 0"
+        );
+        // Dispatching SwitchMode for both Type and Call modes executes cleanly
+        win.handle_peek_hierarchy_action(PeekHierarchyAction::SwitchMode(
+            HierarchyMode::TypeSubtypes,
+        ));
+        win.handle_peek_hierarchy_action(PeekHierarchyAction::SwitchMode(
+            HierarchyMode::CallOutgoing,
+        ));
+
+        // 3. Large-file guards on offline BuiltinLanguageService paths skip full-buffer copies
+        let big_json_uri = "file:///workspace/huge.json";
+        win.open_file(big_json_uri, "huge.json", "{ broken json content !!!", false);
+        if let Some(ed) = win.view.editor_area.editors.get_mut(big_json_uri) {
+            ed.large_file_byte_threshold = 4;
+            assert!(ed.is_large_file());
+        }
+        win.view.update_problems(big_json_uri, Vec::new());
+        win.refresh_builtin_language_intel_for_uri(big_json_uri);
+        assert!(
+            win.view
+                .problems_panel
+                .filtered_files()
+                .get(big_json_uri)
+                .is_none_or(Vec::is_empty),
+            "large JSON file must skip offline builtin diagnostics"
+        );
+        win.trigger_builtin_completions_fallback(big_json_uri, "json", Position::new(0, 2), None);
+        win.trigger_builtin_hover_fallback(big_json_uri, "json", Position::new(0, 2));
+
+        let big_html_uri = "file:///workspace/huge.html";
+        win.open_file(big_html_uri, "huge.html", "<div><span>hi</span></div>", false);
+        if let Some(ed) = win.view.editor_area.editors.get_mut(big_html_uri) {
+            ed.large_file_byte_threshold = 4;
+            assert!(ed.is_large_file());
+        }
+        win.trigger_linked_editing_at(Position::new(0, 2));
+        assert!(
+            win.view
+                .editor_area
+                .editors
+                .get(big_html_uri)
+                .unwrap()
+                .linked_editing_ranges
+                .is_empty(),
+            "large HTML file must skip offline linked-editing scan"
+        );
     }
 }

@@ -4048,9 +4048,8 @@ impl View for WorkbenchView {
                                     }
                                     self.last_action = Some(WorkbenchAction::PanelToggled(false));
                                 } else if tab_id == "maximize" {
-                                    self.layout.mutate(|l| {
-                                        l.toggle_maximized_panel();
-                                    });
+                                    // Emit command only; `WorkbenchWindow` handles the single toggle
+                                    // (avoiding a double-toggle back to the prior state).
                                     self.last_action = Some(WorkbenchAction::ExecuteCommand(
                                         crate::layout::CMD_TOGGLE_MAXIMIZED_PANEL.to_string(),
                                     ));

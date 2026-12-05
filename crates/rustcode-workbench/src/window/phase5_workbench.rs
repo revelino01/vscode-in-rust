@@ -41,11 +41,21 @@ use crate::search::search_editor::{SearchEditorAction, SearchEditorDocument, Sea
 use crate::search::symbols::search_document_symbols;
 use crate::settings_ui::SettingsScope;
 use crate::statusbar::pickers::{LineEnding, StatusBarPickerResult};
-use rustcode_editor::{DiagnosticSeverity, EditorView, EndOfLine, Position, TextEncoding};
+use rustcode_editor::{DiagnosticSeverity, EndOfLine, Position, TextEncoding};
 use rustcode_platform::configuration::watcher::{ConfigurationFileWatcher, WatchedConfigTarget};
-use rustcode_platform::keybindings::{KeyChord, KeyCombo, KeyDispatchResult, ResolvedKeybinding};
+use rustcode_platform::keybindings::{KeyCombo, KeyDispatchResult};
 use rustcode_platform::render::{EventResult, InputEvent, Rect};
 use std::time::Duration;
+
+/// Preserved unsaved/untitled editor buffer snapshot across auxiliary window detach & reattach.
+#[derive(Debug, Clone)]
+pub(super) struct AuxiliaryEditorSnapshot {
+    pub text: String,
+    pub is_dirty: bool,
+    pub language_id: Option<String>,
+    pub eol: EndOfLine,
+    pub encoding: TextEncoding,
+}
 
 /// Palette titles for Phase 5 commands handled here.
 pub(super) fn phase5_command_title(command_id: &str) -> Option<&'static str> {
@@ -158,16 +168,30 @@ impl WorkbenchWindow {
             ("ctrl+f", "explorer.openFilter", Some("explorerViewletFocus")),
             ("ctrl+q", "workbench.action.quickOpenView", None),
         ];
+        let mut entries: Vec<serde_json::Value> = Vec::new();
         for (chord_str, cmd, when) in BINDINGS {
             if self.keybindings.lookup_keybinding(cmd).is_none() {
-                if let Some(chord) = KeyChord::parse(chord_str) {
-                    self.keybindings.register(ResolvedKeybinding {
-                        chord,
-                        command: (*cmd).to_string(),
-                        args: None,
-                        when: when.and_then(|w| rustcode_base::context_key::ContextKeyExpr::parse(w).ok()),
-                    });
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "key".to_string(),
+                    serde_json::Value::String((*chord_str).to_string()),
+                );
+                obj.insert(
+                    "command".to_string(),
+                    serde_json::Value::String((*cmd).to_string()),
+                );
+                if let Some(w) = when {
+                    obj.insert(
+                        "when".to_string(),
+                        serde_json::Value::String((*w).to_string()),
+                    );
                 }
+                entries.push(serde_json::Value::Object(obj));
+            }
+        }
+        if !entries.is_empty() {
+            if let Ok(json_str) = serde_json::to_string(&entries) {
+                let _ = self.keybindings.load_keybindings_json(&json_str);
             }
         }
     }
@@ -525,7 +549,22 @@ impl WorkbenchWindow {
                 self.reopen_auxiliary_entry(entry);
             }
         } else {
+            let closed_uris: Vec<String> = self
+                .auxiliary_windows
+                .window(window_id)
+                .map(|w| w.editors.iter().map(|e| e.uri.clone()).collect())
+                .unwrap_or_default();
             let _ = self.auxiliary_windows.close_window(window_id);
+            for uri in closed_uris {
+                let still_hosted = self
+                    .auxiliary_windows
+                    .windows()
+                    .iter()
+                    .any(|w| w.editors.iter().any(|e| e.uri == uri));
+                if !still_hosted {
+                    self.auxiliary_editor_snapshots.remove(&uri);
+                }
+            }
         }
     }
 
@@ -542,12 +581,45 @@ impl WorkbenchWindow {
             .current_group_ref()
             .active_tab()?
             .clone();
-        let pos = self
+        let is_file = rustcode_platform::is_file_uri(&tab.uri);
+        let (pos, snapshot) = self
             .view
             .editor_area
             .active_editor()
-            .map(EditorView::primary_position)
-            .unwrap_or_else(|| Position::new(0, 0));
+            .map(|ed| {
+                let p = ed.primary_position();
+                let (doc_dirty, lang_id, eol, encoding) = ed
+                    .document
+                    .as_ref()
+                    .map(|d| {
+                        let g = d.read();
+                        (
+                            g.is_dirty,
+                            Some(g.language_id.clone()),
+                            g.eol,
+                            g.encoding(),
+                        )
+                    })
+                    .unwrap_or((false, None, EndOfLine::Lf, TextEncoding::Utf8));
+                let is_dirty = doc_dirty || tab.is_dirty;
+                let snap = if (!is_file || is_dirty) && !ed.is_large_file() {
+                    Some(AuxiliaryEditorSnapshot {
+                        text: ed.text(),
+                        is_dirty,
+                        language_id: lang_id,
+                        eol,
+                        encoding,
+                    })
+                } else {
+                    None
+                };
+                (p, snap)
+            })
+            .unwrap_or_else(|| (Position::new(0, 0), None));
+        if let Some(snap) = snapshot {
+            self.auxiliary_editor_snapshots
+                .insert(tab.uri.clone(), snap);
+        }
         let entry = AuxiliaryEditorEntry {
             uri: tab.uri.clone(),
             title: tab.title.clone(),
@@ -607,11 +679,76 @@ impl WorkbenchWindow {
 
     fn reopen_auxiliary_entry(&mut self, entry: AuxiliaryEditorEntry) {
         let _ = self.view.editor_area.focus_group(entry.origin_group_id);
+        let snapshot = self.auxiliary_editor_snapshots.remove(&entry.uri);
         if rustcode_platform::is_file_uri(&entry.uri) {
             let path = rustcode_platform::file_uri_to_path(&entry.uri);
             let _ = self.open_path(&path, false);
+            if let Some(snap) = snapshot {
+                if snap.is_dirty {
+                    let uri = entry.uri.clone();
+                    self.view
+                        .editor_area
+                        .for_each_editor_for_uri_mut(&uri, |ed| {
+                            *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&snap.text);
+                            if let Some(sh) = ed.syntax_highlighter.lock().as_mut() {
+                                sh.invalidate_all();
+                            }
+                            if let Some(doc) = &ed.document {
+                                let mut d = doc.write();
+                                d.version_id = d.version_id.wrapping_add(1);
+                                d.is_dirty = true;
+                                d.eol = snap.eol;
+                                d.encoding = snap.encoding;
+                            }
+                        });
+                    self.view.editor_area.sync_dirty_states();
+                }
+                if let Some(lang) = snap.language_id.as_deref() {
+                    let current_lang = self
+                        .view
+                        .editor_area
+                        .active_editor()
+                        .and_then(|ed| ed.document.as_ref())
+                        .map(|d| d.read().language_id.clone());
+                    if current_lang.as_deref() != Some(lang) {
+                        let _ = self.set_active_editor_language(lang);
+                    }
+                }
+            }
         } else {
-            self.open_file(&entry.uri, &entry.title, "", false);
+            let content = snapshot.as_ref().map(|s| s.text.as_str()).unwrap_or("");
+            self.open_file(&entry.uri, &entry.title, content, false);
+            let is_untitled = entry.uri.starts_with("untitled:");
+            if let Some(snap) = snapshot {
+                let uri = entry.uri.clone();
+                self.view
+                    .editor_area
+                    .for_each_editor_for_uri_mut(&uri, |ed| {
+                        if let Some(doc) = &ed.document {
+                            let mut d = doc.write();
+                            if is_untitled {
+                                d.path = None;
+                            }
+                            d.is_dirty = snap.is_dirty;
+                            d.eol = snap.eol;
+                            d.encoding = snap.encoding;
+                        }
+                    });
+                self.view.editor_area.sync_dirty_states();
+                if let Some(lang) = snap.language_id.as_deref() {
+                    if lang != "plaintext" {
+                        let _ = self.set_active_editor_language(lang);
+                    }
+                }
+            } else if is_untitled {
+                self.view
+                    .editor_area
+                    .for_each_editor_for_uri_mut(&entry.uri, |ed| {
+                        if let Some(doc) = &ed.document {
+                            doc.write().path = None;
+                        }
+                    });
+            }
         }
         if let Some(ed) = self.view.editor_area.active_editor_mut() {
             ed.jump_to_position_and_unfold(Position::new(entry.cursor_line, entry.cursor_column));
@@ -619,6 +756,8 @@ impl WorkbenchWindow {
         if entry.is_pinned {
             let _ = self.view.editor_area.toggle_pin_active_tab();
         }
+        self.sync_active_editor_outline();
+        self.sync_live_status_bar_items();
     }
 
     // ── Live Status Bar Synchronization & Picker Handling ───────────────────
@@ -634,19 +773,24 @@ impl WorkbenchWindow {
             let sel_count = selections.len();
             let mut selected_chars = 0usize;
             let mut selected_lines = 0usize;
-            {
+            if selections.iter().any(|s| !s.is_empty()) {
+                const MAX_EXACT_SELECTION_BYTES: usize = 256 * 1024;
+                let is_large = ed.is_large_file();
                 let buf = ed.buffer.read();
-                let full_text = buf.to_string();
+                let mut remaining_budget = MAX_EXACT_SELECTION_BYTES;
                 for sel in selections {
                     if !sel.is_empty() {
                         let start = sel.start();
                         let end = sel.end();
                         let s_off = buf.position_to_offset(start.line, start.column);
                         let e_off = buf.position_to_offset(end.line, end.column);
-                        if e_off >= s_off && e_off <= full_text.len() {
-                            if let Some(slice) = full_text.get(s_off..e_off) {
-                                selected_chars += slice.chars().count();
-                            }
+                        let byte_len = e_off.saturating_sub(s_off);
+                        if !is_large && byte_len <= remaining_budget {
+                            remaining_budget -= byte_len;
+                            selected_chars += buf.get_range(s_off, e_off).chars().count();
+                        } else {
+                            // O(1) bounded approximation for huge selections or large files.
+                            selected_chars += byte_len;
                         }
                         selected_lines += end.line.saturating_sub(start.line) + 1;
                     }
@@ -732,9 +876,6 @@ impl WorkbenchWindow {
                 .model
                 .set_git_sync(false, 0, 0, false, false);
         }
-
-        // 4. Sync Explorer Outline pane from active editor symbols
-        self.sync_active_editor_outline();
     }
 
     /// Apply a confirmed [`StatusBarPickerResult`] directly to the active editor.
@@ -1066,6 +1207,9 @@ impl WorkbenchWindow {
     }
 
     /// Sync Explorer's `OutlineSectionState` from the active editor's symbols and cursor line.
+    ///
+    /// Caches `(uri, doc_version_id, language_id, buffer_len)` so cursor moves and idle ticks
+    /// NEVER copy the full buffer or re-parse symbols, and skips `is_large_file()` editors.
     pub(super) fn sync_active_editor_outline(&mut self) {
         let Some(tab) = self
             .view
@@ -1075,25 +1219,52 @@ impl WorkbenchWindow {
             .active_tab()
             .cloned()
         else {
-            self.view.explorer.outline.clear();
+            if self.outline_sync_cache.take().is_some() {
+                self.view.explorer.outline.clear();
+            }
             return;
         };
         let Some(ed) = self.view.editor_area.active_editor() else {
-            self.view.explorer.outline.clear();
+            if self.outline_sync_cache.take().is_some() {
+                self.view.explorer.outline.clear();
+            }
             return;
         };
-        let text = ed.text();
         let pos = ed.primary_position();
+        let is_large = ed.is_large_file();
+        let buf_len = ed.buffer.read().len();
+        let (doc_version, lang_id) = ed
+            .document
+            .as_ref()
+            .map(|d| {
+                let g = d.read();
+                (g.version_id, g.language_id.clone())
+            })
+            .unwrap_or((0, "plaintext".to_string()));
+        let cache_key = (tab.uri.clone(), doc_version, lang_id.clone(), buf_len);
+
+        if is_large {
+            if self.outline_sync_cache.as_ref() != Some(&cache_key) {
+                self.view.explorer.outline.clear();
+                self.outline_sync_cache = Some(cache_key);
+            }
+            return;
+        }
+
+        if self.outline_sync_cache.as_ref() == Some(&cache_key) {
+            self.view
+                .explorer
+                .outline
+                .update_cursor_position(pos.line as u32, pos.column as u32);
+            return;
+        }
+
+        let text = ed.text();
         let path = if rustcode_platform::is_file_uri(&tab.uri) {
             rustcode_platform::file_uri_to_path(&tab.uri)
         } else {
             PathBuf::from(&tab.title)
         };
-        let lang_id = ed
-            .document
-            .as_ref()
-            .map(|d| d.read().language_id.clone())
-            .unwrap_or_else(|| "plaintext".to_string());
         let mut syms = self
             .builtin_languages
             .document_symbols_for_text(&tab.uri, &lang_id, &text);
@@ -1105,6 +1276,7 @@ impl WorkbenchWindow {
             .explorer
             .outline
             .update_cursor_position(pos.line as u32, pos.column as u32);
+        self.outline_sync_cache = Some(cache_key);
     }
 
     /// Bubble diagnostic counts for `uri` into the Explorer tree (file + ancestor folders).
@@ -1683,19 +1855,15 @@ impl WorkbenchWindow {
                 when,
             } => {
                 // Register live `-command` unbinding in KeybindingService & persist via jsonc_edit
-                if let Some(chord) = KeyChord::parse(&keys) {
-                    self.keybindings.register(ResolvedKeybinding {
-                        chord,
-                        command: format!("-{command}"),
-                        args: None,
-                        when: (!when.trim().is_empty())
-                            .then(|| rustcode_base::context_key::ContextKeyExpr::parse(&when).ok())
-                            .flatten(),
-                    });
-                }
+                let when_opt = (!when.trim().is_empty()).then_some(when.as_str());
+                let _ = self.keybindings.register_with_meta(
+                    &keys,
+                    &format!("-{command}"),
+                    when_opt,
+                    None,
+                );
                 if let Some(path) = self.user_keybindings_path.clone() {
                     let current = std::fs::read_to_string(&path).unwrap_or_else(|_| "[]\n".to_string());
-                    let when_opt = (!when.trim().is_empty()).then_some(when.as_str());
                     if let Ok(updated) = crate::keybindings_ui::remove_keybinding_jsonc(
                         &current, &command, &keys, when_opt,
                     ) {
@@ -1722,16 +1890,9 @@ impl WorkbenchWindow {
                 keys,
                 when,
             } => {
-                if let Some(chord) = KeyChord::parse(&keys) {
-                    self.keybindings.register(ResolvedKeybinding {
-                        chord,
-                        command: command.clone(),
-                        args: None,
-                        when: when
-                            .as_deref()
-                            .and_then(|w| rustcode_base::context_key::ContextKeyExpr::parse(w).ok()),
-                    });
-                }
+                let _ = self
+                    .keybindings
+                    .register_with_meta(&keys, &command, when.as_deref(), None);
                 if let Some(path) = self.user_keybindings_path.clone() {
                     let current = std::fs::read_to_string(&path).unwrap_or_else(|_| "[]\n".to_string());
                     if let Ok(updated) = crate::keybindings_ui::set_keybinding_jsonc(
@@ -1752,16 +1913,9 @@ impl WorkbenchWindow {
                 keys,
                 when,
             } => {
-                if let Some(chord) = KeyChord::parse(&keys) {
-                    self.keybindings.register(ResolvedKeybinding {
-                        chord,
-                        command: command.clone(),
-                        args: None,
-                        when: when
-                            .as_deref()
-                            .and_then(|w| rustcode_base::context_key::ContextKeyExpr::parse(w).ok()),
-                    });
-                }
+                let _ = self
+                    .keybindings
+                    .register_with_meta(&keys, &command, when.as_deref(), None);
                 if let Some(path) = self.user_keybindings_path.clone() {
                     let current = std::fs::read_to_string(&path).unwrap_or_else(|_| "[]\n".to_string());
                     if let Ok(updated) = crate::keybindings_ui::update_when_clause_jsonc(
@@ -2337,9 +2491,10 @@ impl WorkbenchWindow {
 mod tests {
     use super::*;
     use rustcode_editor::{DiagnosticSeverity, EditorDiagnostic, Range};
-    use rustcode_platform::keybindings::Modifiers;
+    use rustcode_platform::keybindings::{KeyChord, KeybindingSource, Modifiers, ResolvedKeybinding};
     use rustcode_platform::render::{
-        FontMetrics, InputEvent, KeyCode, KeyEvent, Rect, Scene, WorkbenchThemeStyles,
+        FontMetrics, InputEvent, KeyCode, KeyEvent, MouseButton, MouseEvent, Point, Rect, Scene,
+        WorkbenchThemeStyles,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2712,6 +2867,233 @@ mod tests {
         assert!(win.handle_workbench_command("workbench.action.openSettingsJson"));
         assert!(win.handle_workbench_command("notifications.toggleList"));
         assert!(win.view.notifications.is_center_open());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_phase5_status_bar_selection_outline_cache_and_large_file_guards() {
+        let mut win = WorkbenchWindow::default();
+        win.open_file(
+            "file:///workspace/perf.rs",
+            "perf.rs",
+            "fn alpha() {}\nfn beta() {}\n",
+            false,
+        );
+        // Outline parsed once on open and cached
+        assert!(win.outline_sync_cache.is_some());
+        assert!(!win.view.explorer.outline.symbols.is_empty());
+
+        // Non-empty selection updates Status Bar via bounded `get_range` without full buffer copy
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            let sel = ed.cursor_state.primary_mut();
+            sel.anchor = Position::new(0, 3);
+            sel.active = Position::new(0, 8);
+        }
+        win.sync_live_status_bar_items();
+        let pos_text = win
+            .view
+            .status_bar
+            .model
+            .right_items()
+            .into_iter()
+            .find(|i| i.id == crate::statusbar::STATUS_CURSOR_POSITION_ID)
+            .map(|i| i.text.clone())
+            .unwrap_or_default();
+        assert!(
+            pos_text.contains("5 selected"),
+            "Expected exact selection count in status bar, got: {pos_text}"
+        );
+
+        // Moving cursor does not invalidate outline cache (only updates cursor highlight)
+        let cached_before = win.outline_sync_cache.clone();
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.cursor_state.set_primary(Position::new(1, 0));
+        }
+        win.sync_active_editor_outline();
+        assert_eq!(win.outline_sync_cache, cached_before);
+
+        // `poll_runtime_events_reporting_change()` must NOT re-parse outline symbols even when outline was cleared
+        win.view.explorer.outline.clear();
+        let _ = win.poll_runtime_events_reporting_change();
+        assert!(
+            win.view.explorer.outline.symbols.is_empty(),
+            "poll_runtime_events_reporting_change() must not unconditionally re-parse outline symbols"
+        );
+
+        // Large-file guard: `sync_active_editor_outline()` skips large files cleanly
+        win.open_file(
+            "file:///workspace/huge.rs",
+            "huge.rs",
+            "fn one() {}\nfn two() {}\nfn three() {}\n",
+            false,
+        );
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.large_file_byte_threshold = 8;
+            assert!(ed.is_large_file());
+        }
+        win.outline_sync_cache = None;
+        win.sync_active_editor_outline();
+        assert!(
+            win.view.explorer.outline.symbols.is_empty(),
+            "large file must skip outline symbol parsing"
+        );
+        win.sync_live_status_bar_items();
+    }
+
+    #[test]
+    fn test_phase5_default_keybindings_survive_reset_and_panel_maximize_single_toggle() {
+        let mut win = WorkbenchWindow::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        // 1. Phase 5 default keybindings live in `KeybindingSource::Default` with intact `when`
+        //    and survive user keybindings reload/reset.
+        let active = win.keybindings.active_keybindings();
+        let pin_binding = active
+            .iter()
+            .find(|(b, _)| b.command == "workbench.action.pinEditor")
+            .expect("pinEditor default binding missing");
+        assert_eq!(pin_binding.1, KeybindingSource::Default);
+        assert_eq!(
+            win.keybindings.when_clause("breadcrumbs.focusAndSelect").as_deref(),
+            Some("editorIsOpen")
+        );
+        assert_eq!(
+            win.keybindings.when_clause("explorer.openFilter").as_deref(),
+            Some("explorerViewletFocus")
+        );
+        win.keybindings.load_user_keybindings_json("[]").unwrap();
+        assert!(win
+            .keybindings
+            .effective_keybinding("workbench.action.pinEditor")
+            .is_some());
+        assert!(win
+            .keybindings
+            .effective_keybinding("breadcrumbs.focusAndSelect")
+            .is_some());
+
+        // 2. Clicking Panel Maximize button via `WorkbenchWindow::dispatch_event()` toggles ONCE!
+        win.view.layout.mutate(|l| {
+            l.panel_visible = true;
+            l.panel_maximized = false;
+        });
+        let mut scene = Scene::new();
+        win.view.render(
+            bounds,
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_monospace(),
+            &mut scene,
+        );
+        let max_rect = win
+            .view
+            .panel_tab_bounds
+            .read()
+            .iter()
+            .find(|(id, _)| id == "maximize")
+            .map(|(_, r)| *r)
+            .expect("panel maximize button rect must be recorded on render");
+        let click = InputEvent::MouseDown(MouseEvent::new(
+            Point::new(
+                max_rect.min_x() + max_rect.width() * 0.5,
+                max_rect.min_y() + max_rect.height() * 0.5,
+            ),
+            MouseButton::Left,
+        ));
+        assert_eq!(win.dispatch_event(&click, bounds), EventResult::Consumed);
+        assert!(
+            win.view.layout.panel_maximized,
+            "First click on panel maximize button must leave panel_maximized = true (no double-toggle!)"
+        );
+
+        // Re-render to get updated button rect at maximized position, then click again to restore
+        let mut scene2 = Scene::new();
+        win.view.render(
+            bounds,
+            &WorkbenchThemeStyles::dark_default(),
+            &FontMetrics::default_monospace(),
+            &mut scene2,
+        );
+        let max_rect2 = win
+            .view
+            .panel_tab_bounds
+            .read()
+            .iter()
+            .find(|(id, _)| id == "maximize")
+            .map(|(_, r)| *r)
+            .unwrap();
+        let click2 = InputEvent::MouseDown(MouseEvent::new(
+            Point::new(
+                max_rect2.min_x() + max_rect2.width() * 0.5,
+                max_rect2.min_y() + max_rect2.height() * 0.5,
+            ),
+            MouseButton::Left,
+        ));
+        assert_eq!(win.dispatch_event(&click2, bounds), EventResult::Consumed);
+        assert!(!win.view.layout.panel_maximized);
+    }
+
+    #[test]
+    fn test_phase5_auxiliary_window_preserves_dirty_and_untitled_contents_across_reattach() {
+        let dir = make_phase5_temp_dir("aux_reattach");
+        let mut win = WorkbenchWindow::default();
+
+        // 1. Untitled tab with typed text, custom language & cursor position
+        let untitled_uri = win.new_untitled_file();
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            *ed.buffer.write() = rustcode_editor::PieceTable::from_str("draft untitled\nsecond line\n");
+            ed.cursor_state.set_primary(Position::new(1, 4));
+            if let Some(doc) = &ed.document {
+                doc.write().is_dirty = true;
+            }
+        }
+        assert!(win.set_active_editor_language("markdown"));
+        win.view.editor_area.sync_dirty_states();
+
+        let aux_id1 = win
+            .move_active_editor_to_new_window(false)
+            .expect("should detach untitled editor");
+        assert!(win.view.editor_area.any_editor_for_uri(&untitled_uri).is_none());
+        assert!(win.reattach_editor_from_auxiliary_window(aux_id1, &untitled_uri));
+        let ed_u = win
+            .view
+            .editor_area
+            .any_editor_for_uri(&untitled_uri)
+            .expect("untitled editor should be reattached");
+        assert_eq!(ed_u.text(), "draft untitled\nsecond line\n");
+        assert_eq!(ed_u.primary_position(), Position::new(1, 4));
+        assert_eq!(
+            ed_u.document.as_ref().unwrap().read().language_id,
+            "markdown"
+        );
+        assert!(ed_u.document.as_ref().unwrap().read().path.is_none());
+
+        // 2. Dirty disk-backed file keeps unsaved edits instead of reverting to stale disk text
+        let disk_path = dir.join("dirty.rs");
+        std::fs::write(&disk_path, "fn on_disk() {}\n").unwrap();
+        assert!(win.open_path(&disk_path, false));
+        let disk_uri = rustcode_platform::path_to_file_uri(&disk_path);
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            *ed.buffer.write() = rustcode_editor::PieceTable::from_str("fn unsaved_edits() {}\n");
+            if let Some(doc) = &ed.document {
+                let mut d = doc.write();
+                d.is_dirty = true;
+                d.version_id = d.version_id.wrapping_add(1);
+            }
+        }
+        win.view.editor_area.sync_dirty_states();
+
+        let _aux_id2 = win
+            .move_active_editor_to_new_window(false)
+            .expect("should detach dirty file editor");
+        assert!(win.view.editor_area.any_editor_for_uri(&disk_uri).is_none());
+        assert_eq!(win.reattach_all_auxiliary_windows(), 1);
+        let ed_d = win
+            .view
+            .editor_area
+            .any_editor_for_uri(&disk_uri)
+            .expect("dirty file editor should be reattached");
+        assert_eq!(ed_d.text(), "fn unsaved_edits() {}\n");
+        assert!(ed_d.document.as_ref().unwrap().read().is_dirty);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

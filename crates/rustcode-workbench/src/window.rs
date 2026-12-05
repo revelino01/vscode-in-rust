@@ -412,8 +412,14 @@ pub struct WorkbenchWindow {
     pub workspace_undo_stack: rustcode_editor::WorkspaceUndoStack,
     /// Mapping from editable diff tab URI -> backing disk path for save & hunk stage/revert.
     diff_backing_paths: HashMap<String, PathBuf>,
+    /// Cached built-in `LanguageConfigurationRegistry` (avoid rebuilding per `open_file()`).
+    builtin_language_configs: rustcode_editor::LanguageConfigurationRegistry,
     /// Phase 5: Floating / Auxiliary editor window manager.
     pub auxiliary_windows: crate::layout::AuxiliaryWindowManager,
+    /// Phase 5: Unsaved/untitled text snapshots preserved when detaching an editor to an auxiliary window.
+    auxiliary_editor_snapshots: HashMap<String, phase5_workbench::AuxiliaryEditorSnapshot>,
+    /// Phase 5: `(uri, doc_version_id, lang_id, buf_len)` cache for `sync_active_editor_outline()`.
+    outline_sync_cache: Option<(String, u64, String, usize)>,
     /// Phase 5: Double-`Esc` tracker to exit Zen Mode.
     zen_esc_tracker: crate::layout::ZenModeEscTracker,
     /// Saved Do-Not-Disturb notification state prior to entering Zen Mode.
@@ -442,6 +448,10 @@ pub struct WorkbenchWindow {
     cached_git_askpass: Option<rustcode_protocols::git::GitAskPassCredentials>,
     /// Whether a Git sync/push/pull/fetch operation is currently running.
     git_sync_in_progress: bool,
+    /// Phase 6: Cache key `(uri, frame_id, stop_line, vars_fingerprint, doc_version_key)` for inline debug values.
+    inline_debug_values_cache: Option<(String, Option<u32>, u32, u64, u64)>,
+    /// Phase 6: Editor URIs currently carrying `"debug.inlineValues"` decorations so they clear cleanly on resume/stop.
+    inline_debug_value_uris: HashSet<String>,
 }
 
 type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
@@ -784,7 +794,10 @@ impl WorkbenchWindow {
             closed_document_paths: Vec::new(),
             workspace_undo_stack: rustcode_editor::WorkspaceUndoStack::new(),
             diff_backing_paths: HashMap::new(),
+            builtin_language_configs: rustcode_editor::LanguageConfigurationRegistry::new(),
             auxiliary_windows: crate::layout::AuxiliaryWindowManager::new(),
+            auxiliary_editor_snapshots: HashMap::new(),
+            outline_sync_cache: None,
             zen_esc_tracker: crate::layout::ZenModeEscTracker::default(),
             zen_prev_dnd: None,
             config_file_watcher: None,
@@ -799,7 +812,11 @@ impl WorkbenchWindow {
             pending_git_credential_op: None,
             cached_git_askpass: None,
             git_sync_in_progress: false,
+            inline_debug_values_cache: None,
+            inline_debug_value_uris: HashSet::new(),
         };
+        // Seed built-in snippets so `open_file()` / snippet propagation never wipes out builtins.
+        win.view.editor_area.snippet_registry = rustcode_editor::SnippetRegistry::with_builtins();
         win.view.defer_search_execution = true;
         win.view
             .search_view
@@ -8391,6 +8408,7 @@ impl WorkbenchWindow {
         }
         if !is_high_freq_nav {
             self.sync_window_title();
+            self.sync_active_editor_outline();
             self.sync_live_status_bar_items();
         }
 
@@ -11844,8 +11862,11 @@ impl WorkbenchWindow {
         let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
             return;
         };
-        let result = if let Some(mv) = self.view.editor_area.active_merge_editor() {
-            mv.model.complete_merge(backend.as_ref()).map(|()| mv.model.file_path.clone())
+        let result = if let Some(mv) = self.view.editor_area.active_merge_editor_mut() {
+            mv.reconcile_result_editor_edits();
+            mv.model
+                .complete_merge(backend.as_ref())
+                .map(|()| mv.model.file_path.clone())
         } else {
             return;
         };
@@ -11881,18 +11902,23 @@ impl WorkbenchWindow {
             match command_id {
                 "merge-conflict.accept.current" => {
                     let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptCurrent);
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.incoming" => {
                     let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptIncoming);
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.both" => {
                     let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptBoth);
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.all-current" => {
                     mv.model.accept_all_current();
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.all-incoming" => {
                     mv.model.accept_all_incoming();
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.next" => {
                     mv.model.next_unresolved();

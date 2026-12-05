@@ -13,7 +13,6 @@ use rustcode_editor::{
     AutoSaveConfig, AutoSaveMode, DiffHunkAction, EditorView, MinimapAutohide, MinimapRenderMode,
     MinimapSide, TextEdit, WorkspaceFileEdit, WrappingIndent,
 };
-use rustcode_platform::keybindings::{KeyChord, ResolvedKeybinding};
 use std::time::Duration;
 
 fn parse_wrapping_indent(s: &str) -> WrappingIndent {
@@ -267,16 +266,30 @@ impl WorkbenchWindow {
             ("ctrl+k ctrl+x", "editor.action.trimTrailingWhitespace", Some("editorTextFocus")),
             ("ctrl+k ctrl+f", "editor.action.formatSelection", Some("editorTextFocus && editorHasSelection")),
         ];
+        let mut entries: Vec<serde_json::Value> = Vec::new();
         for (chord_str, cmd, when) in BINDINGS {
             if self.keybindings.lookup_keybinding(cmd).is_none() {
-                if let Some(chord) = KeyChord::parse(chord_str) {
-                    self.keybindings.register(ResolvedKeybinding {
-                        chord,
-                        command: (*cmd).to_string(),
-                        args: None,
-                        when: when.and_then(|w| rustcode_base::context_key::ContextKeyExpr::parse(w).ok()),
-                    });
+                let mut obj = serde_json::Map::new();
+                obj.insert(
+                    "key".to_string(),
+                    serde_json::Value::String((*chord_str).to_string()),
+                );
+                obj.insert(
+                    "command".to_string(),
+                    serde_json::Value::String((*cmd).to_string()),
+                );
+                if let Some(w) = when {
+                    obj.insert(
+                        "when".to_string(),
+                        serde_json::Value::String((*w).to_string()),
+                    );
                 }
+                entries.push(serde_json::Value::Object(obj));
+            }
+        }
+        if !entries.is_empty() {
+            if let Ok(json_str) = serde_json::to_string(&entries) {
+                let _ = self.keybindings.load_keybindings_json(&json_str);
             }
         }
     }
@@ -606,11 +619,7 @@ impl WorkbenchWindow {
             .language_configs
             .get(&lang_id)
             .cloned()
-            .or_else(|| {
-                rustcode_editor::LanguageConfigurationRegistry::new()
-                    .get(&lang_id)
-                    .cloned()
-            });
+            .or_else(|| self.builtin_language_configs.get(&lang_id).cloned());
         let has_custom_lang_cfg = self.view.editor_area.language_configs.get(&lang_id).is_some();
 
         self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
@@ -731,6 +740,7 @@ impl WorkbenchWindow {
         }
         self.ensure_lsp_for_language_and_open(&uri, &target_lang);
         self.refresh_builtin_language_intel_for_uri(&uri);
+        self.sync_active_editor_outline();
         self.sync_live_status_bar_items();
         self.sync_focus_context_keys();
         true
@@ -2065,5 +2075,79 @@ mod tests {
         let scene_folded = window.render(&mut surface);
         assert!(!scene_folded.contains_text("hidden_one"));
         assert!(scene_folded.contains_text("hidden_two"));
+    }
+
+    #[test]
+    fn test_phase4_builtin_snippets_survive_open_file_and_default_keybindings_survive_user_reload() {
+        use rustcode_platform::keybindings::KeybindingSource;
+
+        let mut win = WorkbenchWindow::default();
+
+        // 1. Built-in snippets MUST survive `open_file()` (not wiped out by empty EditorAreaView registry).
+        win.open_file("file:///workspace/snips.rs", "snips.rs", "fn main() {}\n", false);
+        let ed = win.view.editor_area.active_editor().unwrap();
+        assert!(
+            !ed.snippet_registry.matching_prefix("rust", "fn").is_empty(),
+            "built-in Rust `fn` snippet must remain available after open_file()"
+        );
+        assert!(
+            !ed.snippet_registry.matching_prefix("rust", "pfn").is_empty(),
+            "built-in Rust `pfn` snippet must remain available after open_file()"
+        );
+
+        // Adding a custom snippet keeps both built-in AND custom snippets alive across subsequent opens.
+        win.view.editor_area.snippet_registry.register_snippet(
+            "rust",
+            rustcode_editor::SnippetDefinition {
+                name: "Custom Keep Builtins".to_string(),
+                prefixes: vec!["ckb".to_string()],
+                body: "let ${1:v} = 1;".to_string(),
+                description: None,
+                scope: Some("rust".to_string()),
+            },
+        );
+        win.open_file("file:///workspace/snips2.rs", "snips2.rs", "fn two() {}\n", false);
+        let ed2 = win.view.editor_area.active_editor().unwrap();
+        assert!(!ed2.snippet_registry.matching_prefix("rust", "fn").is_empty());
+        assert!(!ed2.snippet_registry.matching_prefix("rust", "ckb").is_empty());
+
+        // 2. Phase 4 default keybindings live in `KeybindingSource::Default` with intact `when_raw`
+        //    and MUST survive `load_user_keybindings_json("[]")`!
+        let active_before = win.keybindings.active_keybindings();
+        let expand_entry = active_before
+            .iter()
+            .find(|(b, _)| b.command == "expandLineSelection")
+            .expect("expandLineSelection must be bound");
+        assert_eq!(expand_entry.1, KeybindingSource::Default);
+        assert_eq!(
+            win.keybindings.when_clause("expandLineSelection").as_deref(),
+            Some("editorTextFocus")
+        );
+        assert_eq!(
+            win.keybindings
+                .when_clause("workbench.action.compareEditor.nextChange")
+                .as_deref(),
+            Some("isInDiffEditor")
+        );
+
+        // Reload empty user keybindings (as happens on keybindings.json load or ResetKeybinding)
+        win.keybindings.load_user_keybindings_json("[]").unwrap();
+        assert!(
+            win.keybindings
+                .effective_keybinding("expandLineSelection")
+                .is_some(),
+            "Phase 4 default keybindings must survive user keybindings reload"
+        );
+        assert!(
+            win.keybindings
+                .effective_keybinding("editor.action.insertLineAfter")
+                .is_some()
+        );
+        assert_eq!(
+            win.keybindings
+                .when_clause("editor.action.formatSelection")
+                .as_deref(),
+            Some("editorTextFocus && editorHasSelection")
+        );
     }
 }

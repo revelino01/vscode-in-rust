@@ -9,11 +9,12 @@
     <p>
       RustCode keeps VS Code's layout, keybindings, settings schema and extension ecosystem
       while running on a native Rust core: GPU rendering with winit and wgpu, piece-table text
-      buffers, a Node.js extension host, real PTY terminals, Git, LSP and DAP integration, and
-      remote development over SSH and Dev Containers.
+      buffers, a Node.js extension host, real PTY terminals, Git, LSP and DAP integration,
+      hardened Workspace Trust and native OS secret storage, full AccessKit accessibility,
+      and remote development over SSH, WSL, and Dev Containers.
     </p>
   </description>
-  <launchable type="desktop-id">rustcode.desktop</launchable>
+  <launchable type="desktop-id">dev.rustcode.RustCode.desktop</launchable>
   <url type="homepage">https://github.com/revelino01/vscode-in-rust</url>
   <url type="bugtracker">https://github.com/revelino01/vscode-in-rust/issues</url>
   <developer id="dev.rustcode">
@@ -26,6 +27,10 @@
   </categories>
   <provides>
     <binary>rustcode</binary>
+    <mediatype>x-scheme-handler/rustcode</mediatype>
+    <mediatype>x-scheme-handler/rustcode-insiders</mediatype>
+    <mediatype>text/plain</mediatype>
+    <mediatype>inode/directory</mediatype>
   </provides>
   <content_rating type="oars-1.1" />
   <releases>

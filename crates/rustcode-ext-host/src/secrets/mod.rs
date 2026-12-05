@@ -1,11 +1,21 @@
 //! Extension-namespaced Secret Storage Manager (`ExtensionContext.secrets`).
+//!
+//! Delegates persistent storage to `rustcode_platform::OsKeyringSecretStorageBackend`
+//! (Windows DPAPI with SHA-256 hashed filenames, macOS native `Security.framework` Keychain C API,
+//! Linux freedesktop Secret Service / KDE KWallet over `stdin` pipes — with zero XOR obfuscation
+//! fallback). Headless and unit-test callers explicitly use [`MemorySecretBackend`].
 
 use parking_lot::RwLock;
-use rustcode_platform::{InMemorySecretStorageBackend, SecretStorageBackend};
+pub use rustcode_platform::os_ux::{encode_secret_filename, MemorySecretBackend};
+pub use rustcode_platform::{
+    InMemorySecretStorageBackend, OsKeyringSecretStorageBackend, SecretStorageBackend,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fmt;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -17,13 +27,35 @@ pub struct SecretChangeEvent {
 
 pub type SecretChangeListener = Arc<dyn Fn(&SecretChangeEvent) + Send + Sync>;
 
+/// Kind of active secret backend for diagnostics (never exposes secret values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SecretBackendKind {
+    InMemory,
+    OsNativeKeyring,
+    Custom,
+}
+
 #[derive(Clone)]
 pub struct ExtHostSecretManager {
     backend: Arc<RwLock<Arc<dyn SecretStorageBackend>>>,
+    backend_kind: Arc<RwLock<SecretBackendKind>>,
+    is_persistent: Arc<AtomicBool>,
     tracked_keys: Arc<RwLock<BTreeMap<String, BTreeSet<String>>>>,
     listeners: Arc<RwLock<Vec<SecretChangeListener>>>,
     pending_events: Arc<RwLock<Vec<SecretChangeEvent>>>,
     revision: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for ExtHostSecretManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ExtHostSecretManager")
+            .field("backend_kind", &*self.backend_kind.read())
+            .field("is_persistent", &self.is_persistent.load(Ordering::Relaxed))
+            .field("extension_count", &self.tracked_keys.read().len())
+            .field("revision", &self.revision.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl Default for ExtHostSecretManager {
@@ -33,9 +65,35 @@ impl Default for ExtHostSecretManager {
 }
 
 impl ExtHostSecretManager {
+    /// Construct a manager backed by [`MemorySecretBackend`] (headless / unit tests).
     pub fn new() -> Self {
         Self {
-            backend: Arc::new(RwLock::new(Arc::new(InMemorySecretStorageBackend::new()))),
+            backend: Arc::new(RwLock::new(Arc::new(MemorySecretBackend::new()))),
+            backend_kind: Arc::new(RwLock::new(SecretBackendKind::InMemory)),
+            is_persistent: Arc::new(AtomicBool::new(false)),
+            tracked_keys: Arc::new(RwLock::new(BTreeMap::new())),
+            listeners: Arc::new(RwLock::new(Vec::new())),
+            pending_events: Arc::new(RwLock::new(Vec::new())),
+            revision: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Explicit alias for [`Self::new`] creating an ephemeral in-memory secret manager.
+    pub fn new_memory() -> Self {
+        Self::new()
+    }
+
+    /// Construct a manager backed by the native OS keyring / Windows DPAPI backend
+    /// (fails explicitly when no OS keyring daemon is available on Unix; never downgrades to XOR).
+    pub fn new_with_os_keyring(
+        service_name: impl Into<String>,
+        secrets_dir: impl AsRef<Path>,
+    ) -> Self {
+        let backend = Arc::new(OsKeyringSecretStorageBackend::new(service_name, secrets_dir));
+        Self {
+            backend: Arc::new(RwLock::new(backend)),
+            backend_kind: Arc::new(RwLock::new(SecretBackendKind::OsNativeKeyring)),
+            is_persistent: Arc::new(AtomicBool::new(true)),
             tracked_keys: Arc::new(RwLock::new(BTreeMap::new())),
             listeners: Arc::new(RwLock::new(Vec::new())),
             pending_events: Arc::new(RwLock::new(Vec::new())),
@@ -44,12 +102,33 @@ impl ExtHostSecretManager {
     }
 
     pub fn with_backend(self, backend: Arc<dyn SecretStorageBackend>) -> Self {
-        *self.backend.write() = backend;
+        self.set_backend(backend);
         self
     }
 
     pub fn set_backend(&self, backend: Arc<dyn SecretStorageBackend>) {
         *self.backend.write() = backend;
+        *self.backend_kind.write() = SecretBackendKind::Custom;
+        self.is_persistent.store(true, Ordering::SeqCst);
+    }
+
+    pub fn set_os_keyring_backend(
+        &self,
+        service_name: impl Into<String>,
+        secrets_dir: impl AsRef<Path>,
+    ) {
+        let backend = Arc::new(OsKeyringSecretStorageBackend::new(service_name, secrets_dir));
+        *self.backend.write() = backend;
+        *self.backend_kind.write() = SecretBackendKind::OsNativeKeyring;
+        self.is_persistent.store(true, Ordering::SeqCst);
+    }
+
+    pub fn backend_kind(&self) -> SecretBackendKind {
+        *self.backend_kind.read()
+    }
+
+    pub fn is_persistent(&self) -> bool {
+        self.is_persistent.load(Ordering::SeqCst)
     }
 
     pub fn revision(&self) -> u64 {
@@ -80,17 +159,29 @@ impl ExtHostSecretManager {
     /// or overwrite secrets stored by extension B.
     pub fn namespaced_account(extension_id: &str, key: &str) -> Result<String, String> {
         let ext = extension_id.trim();
-        if ext.is_empty() || ext.chars().any(char::is_whitespace) {
-            return Err(format!("Invalid extensionId '{}'", extension_id));
+        if ext.is_empty()
+            || ext.chars().any(char::is_whitespace)
+            || ext.contains('\0')
+            || ext.contains(':')
+            || ext.contains('/')
+            || ext.contains('\\')
+        {
+            return Err(format!("Invalid extensionId '{extension_id}'"));
         }
-        if key.is_empty() {
-            return Err("Secret key cannot be empty".to_string());
+        if key.is_empty() || key.contains('\0') {
+            return Err("Secret key cannot be empty or contain NUL bytes".to_string());
         }
         Ok(format!(
             "rustcode.ext.{}:{}",
             ext.to_ascii_lowercase(),
             key
         ))
+    }
+
+    /// SHA-256 hashed on-disk filename corresponding to `(extension_id, key)`.
+    pub fn hashed_filename_for(extension_id: &str, key: &str) -> Result<String, String> {
+        let account = Self::namespaced_account(extension_id, key)?;
+        Ok(encode_secret_filename(&account))
     }
 
     pub fn get(&self, extension_id: &str, key: &str) -> Result<Option<String>, String> {
@@ -164,7 +255,7 @@ impl ExtHostSecretManager {
                 self.delete(extension_id, key)?;
                 Ok(json!({ "deleted": true }))
             }
-            _ => Err(format!("Unsupported secret RPC method: {}", method)),
+            _ => Err(format!("Unsupported secret RPC method: {method}")),
         }
     }
 }
@@ -173,9 +264,25 @@ impl ExtHostSecretManager {
 mod tests {
     use super::*;
 
+    struct FailingBackend;
+    impl SecretStorageBackend for FailingBackend {
+        fn get_secret(&self, _account: &str) -> Result<Option<String>, String> {
+            Err("keyring daemon unavailable".to_string())
+        }
+        fn set_secret(&self, _account: &str, _value: &str) -> Result<(), String> {
+            Err("keyring daemon unavailable".to_string())
+        }
+        fn delete_secret(&self, _account: &str) -> Result<(), String> {
+            Err("keyring daemon unavailable".to_string())
+        }
+    }
+
     #[test]
     fn test_secret_namespace_isolation_and_rpc() {
-        let mgr = ExtHostSecretManager::new();
+        let mgr = ExtHostSecretManager::new_memory();
+        assert_eq!(mgr.backend_kind(), SecretBackendKind::InMemory);
+        assert!(!mgr.is_persistent());
+
         mgr.handle_rpc_call(
             "secrets.store",
             &json!({ "extensionId": "GitHub.copilot", "key": "apiToken", "value": "tok_a" }),
@@ -202,6 +309,24 @@ mod tests {
         assert_eq!(got_a["value"], json!("tok_a"));
         assert_eq!(got_b["value"], json!("tok_b"));
 
+        // Debug output never contains secret values.
+        let dbg = format!("{mgr:?}");
+        assert!(!dbg.contains("tok_a"));
+        assert!(!dbg.contains("tok_b"));
+
+        // Hashed filename hides extension id & key and blocks traversal.
+        let fname =
+            ExtHostSecretManager::hashed_filename_for("github.copilot", "../../token:1").unwrap();
+        assert_eq!(fname.len(), 68);
+        assert!(fname.ends_with(".sec"));
+        assert!(!fname.contains("copilot"));
+        assert!(!fname.contains(".."));
+
+        // Rejects colon/slash/NUL in extensionId (prevents cross-extension namespace spoofing).
+        assert!(ExtHostSecretManager::namespaced_account("a.b:evil", "k").is_err());
+        assert!(ExtHostSecretManager::namespaced_account("../evil", "k").is_err());
+        assert!(ExtHostSecretManager::namespaced_account("a.b", "k\0v").is_err());
+
         mgr.handle_rpc_call(
             "secrets.delete",
             &json!({ "extensionId": "GitHub.copilot", "key": "apiToken" }),
@@ -213,5 +338,14 @@ mod tests {
             Some("tok_b")
         );
         assert_eq!(mgr.take_pending_events().len(), 3);
+    }
+
+    #[test]
+    fn test_secrets_backend_failure_does_not_track_or_emit() {
+        let mgr = ExtHostSecretManager::new().with_backend(Arc::new(FailingBackend));
+        assert!(mgr.store("pub.ext", "tok", "secret").is_err());
+        assert!(mgr.list_keys_for_extension("pub.ext").is_empty());
+        assert!(mgr.take_pending_events().is_empty());
+        assert_eq!(mgr.revision(), 0);
     }
 }

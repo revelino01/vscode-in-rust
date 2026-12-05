@@ -62,5 +62,28 @@
       </array>
     </dict>
   </array>
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleURLName</key>
+      <string>dev.rustcode.RustCode</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>rustcode</string>
+      </array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeRole</key>
+      <string>Editor</string>
+      <key>CFBundleURLName</key>
+      <string>dev.rustcode.RustCode.insiders</string>
+      <key>CFBundleURLSchemes</key>
+      <array>
+        <string>rustcode-insiders</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>

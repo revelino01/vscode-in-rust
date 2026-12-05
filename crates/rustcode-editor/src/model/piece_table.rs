@@ -4,8 +4,16 @@
 //! Backed by an original immutable buffer, an append-only add buffer, and a balanced piece tree.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
+
+static NEXT_PIECE_TABLE_REVISION: AtomicU64 = AtomicU64::new(1);
+
+#[inline]
+fn next_piece_table_revision() -> u64 {
+    NEXT_PIECE_TABLE_REVISION.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PieceSource {
@@ -346,7 +354,7 @@ impl PieceTable {
             orig_lf_offsets: Vec::new(),
             add_lf_offsets: Vec::new(),
             root: None,
-            revision: 0,
+            revision: next_piece_table_revision(),
         }
     }
 
@@ -363,7 +371,7 @@ impl PieceTable {
             orig_lf_offsets,
             add_lf_offsets: Vec::new(),
             root: None,
-            revision: 0,
+            revision: next_piece_table_revision(),
         };
         if len > 0 {
             table.root = Some(Box::new(Node::new(Piece::new(
@@ -765,7 +773,7 @@ impl PieceTable {
             left = Some(Node::join_avl(left, mid, None));
         }
         self.root = Node::concat_avl(left, right);
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_piece_table_revision();
         target_offset
     }
 
@@ -835,7 +843,7 @@ impl PieceTable {
         }
 
         self.root = Node::concat_avl(left, right);
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_piece_table_revision();
         (start, deleted_text)
     }
 
@@ -1200,7 +1208,7 @@ impl PieceTable {
         self.add_buffer.clear();
         self.orig_lf_offsets = orig_lf_offsets;
         self.add_lf_offsets.clear();
-        self.revision = self.revision.wrapping_add(1);
+        self.revision = next_piece_table_revision();
         self.root = if len > 0 {
             Some(Box::new(Node::new(Piece::new(
                 PieceSource::Original,

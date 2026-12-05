@@ -5002,15 +5002,16 @@ fn insert_inline_chunk_preserving_nul(state: &mut TextInputState, buffer: &mut S
     let (start, end) = state.selection_range(buffer);
     buffer.replace_range(start..end, chunk);
     let target_cursor = start + chunk.len();
-    state.sync(buffer);
-    if target_cursor < buffer.len() {
-        let trailing_chars = buffer[target_cursor..].chars().count();
-        let left_key = rustcode_platform::render::KeyEvent::new(
-            KeyCode::ArrowLeft,
-            rustcode_platform::keybindings::Modifiers::none(),
-        );
-        for _ in 0..trailing_chars {
-            let _ = state.handle_key_down(buffer, &left_key, None);
+    state.reset_to_end(buffer);
+    let left_key = rustcode_platform::render::KeyEvent::new(
+        KeyCode::ArrowLeft,
+        rustcode_platform::keybindings::Modifiers::none(),
+    );
+    while state.cursor(buffer) > target_cursor {
+        let prev = state.cursor(buffer);
+        let _ = state.handle_key_down(buffer, &left_key, None);
+        if state.cursor(buffer) >= prev {
+            break;
         }
     }
 }
@@ -6072,6 +6073,35 @@ mod tests {
         );
         assert!(anchor.exists(), "original file must not be renamed");
         assert!(!tmp.join("renamed.rs").exists());
+
+        // 3. Cursor positioning edge cases in `insert_inline_chunk_preserving_nul`:
+        // (a) Inserting `\0` before a combining accent sequence ("e\u{0301}x") lands right after `\0` (offset 1)
+        let mut state = TextInputState::new();
+        let mut buf = "e\u{0301}x".to_string();
+        state.reset_to_end(&buf);
+        let _ = state.handle_key_down(&mut buf, &KeyEvent::new(KeyCode::Home, Modifiers::none()), None);
+        assert_eq!(state.cursor(&buf), 0);
+        insert_inline_chunk_preserving_nul(&mut state, &mut buf, "\0");
+        assert_eq!(buf, "\0e\u{0301}x");
+        assert_eq!(state.cursor(&buf), 1);
+        assert!(!state.has_selection(&buf));
+
+        // (b) Replacing a selected slice with identical text ("a\0" in "a\0b") collapses selection to end of replacement (offset 2)
+        let mut state2 = TextInputState::new();
+        let mut buf2 = "a\0b".to_string();
+        state2.reset_to_end(&buf2);
+        let _ = state2.handle_key_down(&mut buf2, &KeyEvent::new(KeyCode::Home, Modifiers::none()), None);
+        let shift = Modifiers {
+            shift: true,
+            ..Modifiers::none()
+        };
+        let _ = state2.handle_key_down(&mut buf2, &KeyEvent::new(KeyCode::ArrowRight, shift), None);
+        let _ = state2.handle_key_down(&mut buf2, &KeyEvent::new(KeyCode::ArrowRight, shift), None);
+        assert_eq!(state2.selection_range(&buf2), (0, 2));
+        insert_inline_chunk_preserving_nul(&mut state2, &mut buf2, "a\0");
+        assert_eq!(buf2, "a\0b");
+        assert_eq!(state2.cursor(&buf2), 2);
+        assert!(!state2.has_selection(&buf2));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

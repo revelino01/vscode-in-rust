@@ -19722,5 +19722,40 @@ mod tests {
             "max_scroll_left should reflect the newly inserted wide line, got {max_sl}"
         );
     }
+
+    #[test]
+    fn test_max_line_width_cache_invalidates_on_inplace_piece_table_replacement() {
+        let initial = format!("{}\n{}", "a".repeat(105), "b".repeat(105));
+        let replaced = format!("{}\n{}", "a".repeat(200), "b".repeat(10));
+        assert_eq!(initial.len(), replaced.len());
+
+        let view = EditorView::from_str(&initial).with_minimap(false);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 400.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let gutter_w = view.gutter_width(&font);
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let before_sl = view.max_scroll_left(bounds, gutter_w, &font);
+        assert_eq!(
+            before_sl, 0.0,
+            "105-char lines should fit inside 1000px viewport without horizontal scroll"
+        );
+        assert!(view.horizontal_scrollbar_rect(bounds, gutter_w, &font).is_none());
+
+        // Replace the PieceTable in place with identical byte length & line count (without bumping EditorView epoch)
+        *view.buffer.write() = PieceTable::from_str(&replaced);
+
+        let after_sl = view.max_scroll_left(bounds, gutter_w, &font);
+        assert!(
+            after_sl > 50.0,
+            "in-place PieceTable::from_str replacement with same len/lines must invalidate max_line_width_cache, got {after_sl}"
+        );
+        assert!(
+            view.horizontal_scrollbar_rect(bounds, gutter_w, &font).is_some(),
+            "horizontal scrollbar must appear immediately after in-place PieceTable replacement"
+        );
+    }
 }
 

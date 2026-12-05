@@ -1,11 +1,16 @@
-//! The Ports panel and the Remote Explorer side bar view.
+//! The Ports panel and the Remote Explorer side bar view (WSL distros, SSH targets &
+//! auth/host-key prompt banners, Dev Containers + Compose + Rebuild, forwarded ports with
+//! `portsAttributes` labels & auto-forward status, and Local UI vs Remote extension badges).
 
-use super::RemoteRequest;
+use super::{RemoteRequest, SshAuthPromptView};
 use parking_lot::RwLock;
 use rustcode_platform::render::{
     push_label_glyph_runs, EventResult, FontMetrics, InputEvent, MouseButton, Point, Quad, Rect,
     Rgba, Scene, View, WorkbenchThemeStyles,
 };
+use rustcode_remote::{ExtHostPlacement, OnAutoForward, ResolvedPortAttributes, WslDistro};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 const ROW_H: f32 = 22.0;
 
@@ -14,6 +19,66 @@ const ROW_H: f32 = 22.0;
 pub struct ForwardedPort {
     pub remote_port: u16,
     pub local_port: u16,
+}
+
+/// Optional `portsAttributes` / auto-forward display metadata stored alongside [`ForwardedPort`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PortDisplayMetadata {
+    pub label: Option<String>,
+    pub protocol: String,
+    pub on_auto_forward: OnAutoForward,
+    pub auto_forwarded: bool,
+    pub process_name: Option<String>,
+}
+
+impl PortDisplayMetadata {
+    pub fn from_resolved(attrs: &ResolvedPortAttributes, auto_forwarded: bool) -> Self {
+        Self {
+            label: attrs.label.clone(),
+            protocol: attrs.protocol.clone(),
+            on_auto_forward: attrs.on_auto_forward,
+            auto_forwarded,
+            process_name: None,
+        }
+    }
+}
+
+/// Row representing an installed WSL distribution in [`RemoteExplorerView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WslDistroEntry {
+    pub name: String,
+    pub state: String,
+    pub version: u8,
+    pub is_default: bool,
+}
+
+impl From<&WslDistro> for WslDistroEntry {
+    fn from(d: &WslDistro) -> Self {
+        Self {
+            name: d.name.clone(),
+            state: d.state.as_label().to_string(),
+            version: d.version,
+            is_default: d.is_default,
+        }
+    }
+}
+
+/// Row representing a `dockerComposeFile` Dev Container service in [`RemoteExplorerView`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComposeTargetEntry {
+    pub name: String,
+    pub folder: PathBuf,
+    pub config_file: PathBuf,
+    pub service: String,
+}
+
+/// Row displaying whether an extension executes in the Local UI or Remote Workspace host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtensionPlacementBadge {
+    pub id: String,
+    pub label: String,
+    pub version: String,
+    pub placement: ExtHostPlacement,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,11 +157,17 @@ pub struct PortsView {
     /// Whether a remote is connected.
     pub connected: bool,
     pub ports: Vec<ForwardedPort>,
+    /// Optional `portsAttributes` label, protocol, and auto-forward status keyed by `remote_port`.
+    pub metadata: BTreeMap<u16, PortDisplayMetadata>,
     hits: Hits,
     last_action: Option<RemoteViewAction>,
 }
 
 impl PortsView {
+    pub fn set_port_metadata(&mut self, remote_port: u16, info: PortDisplayMetadata) {
+        self.metadata.insert(remote_port, info);
+    }
+
     pub fn take_last_action(&mut self) -> Option<RemoteViewAction> {
         self.last_action.take()
     }
@@ -132,7 +203,13 @@ impl View for PortsView {
             hits: Vec::new(),
         };
         if !self.connected {
-            rows.cell("Connect to a remote to forward its ports.", 0.0, 480.0, muted, None);
+            rows.cell(
+                "Connect to a remote to forward its ports.",
+                0.0,
+                480.0,
+                muted,
+                None,
+            );
         } else {
             rows.cell(
                 "$(add) Forward a Port",
@@ -144,23 +221,41 @@ impl View for PortsView {
                 )),
             );
             rows.next_row();
-            rows.cell("Port", 0.0, 90.0, muted, None);
-            rows.cell("Forwarded Address", 100.0, 220.0, muted, None);
+            rows.cell("Port", 0.0, 120.0, muted, None);
+            rows.cell("Forwarded Address", 130.0, 210.0, muted, None);
+            rows.cell("Origin / Policy", 350.0, 140.0, muted, None);
             for port in &self.ports {
                 rows.next_row();
-                rows.cell(&port.remote_port.to_string(), 0.0, 90.0, fg, None);
-                rows.cell(&format!("localhost:{}", port.local_port), 100.0, 220.0, fg, None);
+                let meta = self.metadata.get(&port.remote_port);
+                let port_label = match meta.and_then(|m| m.label.as_deref()) {
+                    Some(lbl) if !lbl.is_empty() => format!("{} ({lbl})", port.remote_port),
+                    _ => port.remote_port.to_string(),
+                };
+                let addr_label = match meta.map(|m| m.protocol.as_str()) {
+                    Some("https") => format!("https://localhost:{}", port.local_port),
+                    _ => format!("localhost:{}", port.local_port),
+                };
+                let status_label = match meta {
+                    Some(m) => {
+                        let origin = if m.auto_forwarded { "auto" } else { "user" };
+                        format!("[{origin}: {}]", m.on_auto_forward.as_badge())
+                    }
+                    None => "[user]".to_string(),
+                };
+                rows.cell(&port_label, 0.0, 120.0, fg, None);
+                rows.cell(&addr_label, 130.0, 210.0, fg, None);
+                rows.cell(&status_label, 350.0, 140.0, muted, None);
                 rows.cell(
                     "Open in Browser",
-                    330.0,
-                    130.0,
+                    500.0,
+                    120.0,
                     link,
                     Some(RemoteViewAction::OpenPort(port.local_port)),
                 );
                 rows.cell(
                     "Stop Forwarding",
-                    470.0,
-                    130.0,
+                    630.0,
+                    120.0,
                     link,
                     Some(RemoteViewAction::StopForwarding(port.remote_port)),
                 );
@@ -186,15 +281,36 @@ impl View for PortsView {
 pub struct RemoteExplorerView {
     /// Label of the connected remote.
     pub current: Option<String>,
+    /// Installed WSL distributions (`wsl.exe --list --verbose`).
+    pub wsl_distros: Vec<WslDistroEntry>,
+    /// Why WSL distributions could not be listed.
+    pub wsl_error: Option<String>,
     pub ssh_hosts: Vec<String>,
+    /// Active interactive SSH authentication / host-key verification prompt, if any.
+    pub pending_ssh_prompt: Option<SshAuthPromptView>,
     pub containers: Vec<String>,
+    /// Discovered `dockerComposeFile` services for the open workspace folder.
+    pub compose_services: Vec<ComposeTargetEntry>,
+    /// Local folder of the active or open Dev Container workspace (enables Rebuild links).
+    pub active_devcontainer_folder: Option<PathBuf>,
     /// Why running containers could not be listed.
     pub containers_error: Option<String>,
+    /// Extension placement badges (`Local UI` vs `Remote`).
+    pub extension_badges: Vec<ExtensionPlacementBadge>,
     hits: Hits,
     last_action: Option<RemoteViewAction>,
 }
 
 impl RemoteExplorerView {
+    pub fn set_wsl_distros(&mut self, distros: &[WslDistro]) {
+        self.wsl_distros = distros
+            .iter()
+            .filter(|d| !d.is_internal())
+            .map(WslDistroEntry::from)
+            .collect();
+        self.wsl_error = None;
+    }
+
     pub fn take_last_action(&mut self) -> Option<RemoteViewAction> {
         self.last_action.take()
     }
@@ -232,7 +348,13 @@ impl View for RemoteExplorerView {
         rows.cell("REMOTE EXPLORER", 0.0, width, theme.sidebar_header_fg, None);
         if let Some(current) = &self.current {
             rows.next_row();
-            rows.cell(&format!("$(remote) Connected: {current}"), 0.0, width, fg, None);
+            rows.cell(
+                &format!("$(remote) Connected: {current}"),
+                0.0,
+                width,
+                fg,
+                None,
+            );
             rows.next_row();
             rows.cell(
                 "Close Remote Connection",
@@ -242,6 +364,54 @@ impl View for RemoteExplorerView {
                 Some(RemoteViewAction::Connect(RemoteRequest::Close)),
             );
         }
+        if let Some(prompt) = &self.pending_ssh_prompt {
+            rows.next_row();
+            rows.cell(
+                &format!("$(shield) {}", prompt.title),
+                0.0,
+                width,
+                link,
+                Some(RemoteViewAction::Command(
+                    "remote-ssh.respondAuthPrompt".to_string(),
+                )),
+            );
+            if let Some(fp) = &prompt.fingerprint {
+                rows.next_row();
+                rows.cell(fp, 16.0, width, muted, None);
+            }
+        }
+        rows.next_row();
+        rows.cell("WSL TARGETS", 0.0, width, muted, None);
+        for distro in &self.wsl_distros {
+            rows.next_row();
+            let star = if distro.is_default { "* " } else { "" };
+            rows.cell(
+                &format!(
+                    "$(terminal-linux) {star}{} [WSL{} · {}]",
+                    distro.name, distro.version, distro.state
+                ),
+                16.0,
+                width,
+                fg,
+                Some(RemoteViewAction::Connect(RemoteRequest::ConnectWsl {
+                    distro: Some(distro.name.clone()),
+                })),
+            );
+        }
+        if let Some(err) = &self.wsl_error {
+            rows.next_row();
+            rows.cell(err, 16.0, width, muted, None);
+        }
+        rows.next_row();
+        rows.cell(
+            "Connect to WSL...",
+            16.0,
+            width,
+            link,
+            Some(RemoteViewAction::Command(
+                "remote-wsl.connectUsingDistro".to_string(),
+            )),
+        );
         rows.next_row();
         rows.cell("SSH", 0.0, width, muted, None);
         for host in &self.ssh_hosts {
@@ -262,10 +432,28 @@ impl View for RemoteExplorerView {
             16.0,
             width,
             link,
-            Some(RemoteViewAction::Command("remote-ssh.connectToHost".to_string())),
+            Some(RemoteViewAction::Command(
+                "remote-ssh.connectToHost".to_string(),
+            )),
         );
         rows.next_row();
         rows.cell("DEV CONTAINERS", 0.0, width, muted, None);
+        for compose in &self.compose_services {
+            rows.next_row();
+            rows.cell(
+                &format!("$(layers) {} [compose:{}]", compose.name, compose.service),
+                16.0,
+                width,
+                fg,
+                Some(RemoteViewAction::Connect(
+                    RemoteRequest::OpenComposeContainer {
+                        folder: compose.folder.clone(),
+                        config_file: compose.config_file.clone(),
+                        service: compose.service.clone(),
+                    },
+                )),
+            );
+        }
         for container in &self.containers {
             rows.next_row();
             rows.cell(
@@ -278,9 +466,47 @@ impl View for RemoteExplorerView {
                 })),
             );
         }
+        if let Some(folder) = &self.active_devcontainer_folder {
+            rows.next_row();
+            rows.cell(
+                "Rebuild Container",
+                16.0,
+                width,
+                link,
+                Some(RemoteViewAction::Connect(RemoteRequest::RebuildContainer {
+                    folder: folder.clone(),
+                    no_cache: false,
+                })),
+            );
+            rows.next_row();
+            rows.cell(
+                "Rebuild Without Cache",
+                16.0,
+                width,
+                link,
+                Some(RemoteViewAction::Connect(RemoteRequest::RebuildContainer {
+                    folder: folder.clone(),
+                    no_cache: true,
+                })),
+            );
+        }
         if let Some(error) = &self.containers_error {
             rows.next_row();
             rows.cell(error, 16.0, width, muted, None);
+        }
+        if !self.extension_badges.is_empty() {
+            rows.next_row();
+            rows.cell("EXTENSIONS (LOCAL / REMOTE)", 0.0, width, muted, None);
+            for ext in &self.extension_badges {
+                rows.next_row();
+                rows.cell(
+                    &format!("{} {} [{}]", ext.label, ext.version, ext.placement.badge()),
+                    16.0,
+                    width,
+                    fg,
+                    None,
+                );
+            }
         }
         rows.next_row();
         rows.cell("TUNNELS", 0.0, width, muted, None);
@@ -316,7 +542,7 @@ mod tests {
     use rustcode_platform::render::MouseEvent;
 
     #[test]
-    fn test_ports_view_stops_a_forwarded_port_on_click() {
+    fn test_ports_view_renders_attributes_and_stops_a_forwarded_port_on_click() {
         let mut view = PortsView {
             connected: true,
             ports: vec![ForwardedPort {
@@ -325,7 +551,17 @@ mod tests {
             }],
             ..Default::default()
         };
-        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 200.0);
+        view.set_port_metadata(
+            3000,
+            PortDisplayMetadata {
+                label: Some("Web UI".into()),
+                protocol: "https".into(),
+                on_auto_forward: OnAutoForward::OpenBrowserOnce,
+                auto_forwarded: true,
+                process_name: Some("node".into()),
+            },
+        );
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 200.0);
         let mut scene = Scene::new();
         view.render(
             bounds,
@@ -333,7 +569,9 @@ mod tests {
             &FontMetrics::default_ui(),
             &mut scene,
         );
-        assert!(scene.contains_text("localhost:3001"));
+        assert!(scene.contains_text("3000 (Web UI)"));
+        assert!(scene.contains_text("https://localhost:3001"));
+        assert!(scene.contains_text("[auto: browser-once]"));
         let (rect, action) = view.link_targets().pop().unwrap();
         assert_eq!(action, RemoteViewAction::StopForwarding(3000));
         let click = InputEvent::MouseDown(MouseEvent::new(
@@ -345,27 +583,66 @@ mod tests {
     }
 
     #[test]
-    fn test_remote_explorer_lists_hosts_and_containers() {
+    fn test_remote_explorer_lists_wsl_ssh_compose_rebuild_and_extension_badges() {
         let view = RemoteExplorerView {
+            wsl_distros: vec![WslDistroEntry {
+                name: "Ubuntu-22.04".into(),
+                state: "Running".into(),
+                version: 2,
+                is_default: true,
+            }],
             ssh_hosts: vec!["build-box".to_string()],
+            compose_services: vec![ComposeTargetEntry {
+                name: "Backend".into(),
+                folder: PathBuf::from("/proj"),
+                config_file: PathBuf::from("/proj/.devcontainer/devcontainer.json"),
+                service: "api".into(),
+            }],
             containers: vec!["web".to_string()],
+            active_devcontainer_folder: Some(PathBuf::from("/proj")),
+            extension_badges: vec![
+                ExtensionPlacementBadge {
+                    id: "dracula.theme".into(),
+                    label: "Dracula".into(),
+                    version: "2.0.0".into(),
+                    placement: ExtHostPlacement::LocalUi,
+                },
+                ExtensionPlacementBadge {
+                    id: "rust-lang.rust-analyzer".into(),
+                    label: "rust-analyzer".into(),
+                    version: "0.3.0".into(),
+                    placement: ExtHostPlacement::RemoteWorkspace,
+                },
+            ],
             ..Default::default()
         };
         let mut scene = Scene::new();
         view.render(
-            Rect::from_xywh(0.0, 0.0, 280.0, 600.0),
+            Rect::from_xywh(0.0, 0.0, 320.0, 800.0),
             &WorkbenchThemeStyles::dark_default(),
             &FontMetrics::default_ui(),
             &mut scene,
         );
+        assert!(scene.contains_text("Ubuntu-22.04"));
+        assert!(scene.contains_text("Dracula 2.0.0 [Local UI]"));
+        assert!(scene.contains_text("rust-analyzer 0.3.0 [Remote]"));
         let targets: Vec<RemoteViewAction> =
             view.link_targets().into_iter().map(|(_, a)| a).collect();
+        assert!(targets.contains(&RemoteViewAction::Connect(RemoteRequest::ConnectWsl {
+            distro: Some("Ubuntu-22.04".into()),
+        })));
         assert!(targets.contains(&RemoteViewAction::Connect(RemoteRequest::ConnectSsh {
             host: "build-box".to_string(),
         })));
         assert!(targets.contains(&RemoteViewAction::Connect(
             RemoteRequest::AttachContainer {
                 container: "web".to_string(),
+            }
+        )));
+        assert!(targets.contains(&RemoteViewAction::Connect(
+            RemoteRequest::RebuildContainer {
+                folder: PathBuf::from("/proj"),
+                no_cache: true,
             }
         )));
     }

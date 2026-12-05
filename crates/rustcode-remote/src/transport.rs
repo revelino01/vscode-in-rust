@@ -1,8 +1,14 @@
 //! Transports that carry the tunnel byte stream: a child process's stdio
-//! (`ssh`, `docker exec`, local `rustcode-server --stdio`) or a TCP socket.
+//! (`ssh`, `wsl.exe`, `docker exec`, local `rustcode-server --stdio`), a TCP socket,
+//! or a TLS-encrypted TCP socket (`tokio-rustls`).
+
+#![forbid(unsafe_code)]
 
 use crate::protocol::RemoteError;
+use crate::tls::{build_tls_connector, resolve_server_name, TlsClientConfig};
+use crate::wsl::WslTransport;
 use parking_lot::Mutex;
+use std::any::Any;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -47,6 +53,11 @@ impl CommandSpec {
         self
     }
 
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.push((key.into(), value.into()));
+        self
+    }
+
     /// Human-readable command line (for logs / error messages).
     pub fn display(&self) -> String {
         std::iter::once(self.program.as_str())
@@ -71,11 +82,20 @@ pub enum TransportSpec {
         spec: CommandSpec,
         description: String,
     },
-    /// Connect to `rustcode-server --listen` over TCP.
+    /// Launch `rustcode-server --stdio` inside a WSL distribution.
+    Wsl(WslTransport),
+    /// Connect to `rustcode-server --listen` over TCP (loopback / plaintext).
     Tcp {
         host: String,
         port: u16,
         connection_token: Option<String>,
+    },
+    /// Connect to `rustcode-server --listen` over TLS (`tokio-rustls`).
+    Tls {
+        host: String,
+        port: u16,
+        connection_token: Option<String>,
+        tls: TlsClientConfig,
     },
 }
 
@@ -83,7 +103,9 @@ impl TransportSpec {
     pub fn description(&self) -> String {
         match self {
             Self::Command { description, .. } => description.clone(),
+            Self::Wsl(wsl) => format!("wsl {}", wsl.distro),
             Self::Tcp { host, port, .. } => format!("tcp {host}:{port}"),
+            Self::Tls { host, port, .. } => format!("tls {host}:{port}"),
         }
     }
 }
@@ -94,6 +116,7 @@ pub struct OpenedTransport {
     child: Option<Child>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_task: Option<JoinHandle<()>>,
+    guards: Vec<Box<dyn Any + Send + Sync>>,
     pub connection_token: Option<String>,
     pub description: String,
 }
@@ -119,9 +142,16 @@ impl OpenedTransport {
             child: None,
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
             stderr_task: None,
+            guards: Vec::new(),
             connection_token: None,
             description: description.into(),
         }
+    }
+
+    /// Attach an arbitrary RAII resource (e.g. an [`crate::ssh::SshAskpassBroker`] or temp
+    /// wrapper cleanup guard) whose lifetime matches this transport.
+    pub fn attach_guard<T: Any + Send + Sync + 'static>(&mut self, guard: T) {
+        self.guards.push(Box::new(guard));
     }
 
     pub fn take_streams(&mut self) -> Option<(BoxedReader, BoxedWriter)> {
@@ -165,6 +195,10 @@ impl Drop for OpenedTransport {
 pub async fn open_transport(spec: &TransportSpec) -> Result<OpenedTransport, RemoteError> {
     match spec {
         TransportSpec::Command { spec, description } => spawn_command_transport(spec, description),
+        TransportSpec::Wsl(wsl) => {
+            let cmd = wsl.server_command_spec()?;
+            spawn_command_transport(&cmd, &format!("wsl {}", wsl.distro))
+        }
         TransportSpec::Tcp {
             host,
             port,
@@ -184,10 +218,41 @@ pub async fn open_transport(spec: &TransportSpec) -> Result<OpenedTransport, Rem
             opened.connection_token = connection_token.clone();
             Ok(opened)
         }
+        TransportSpec::Tls {
+            host,
+            port,
+            connection_token,
+            tls,
+        } => {
+            let connector = build_tls_connector(tls)?;
+            let server_name = resolve_server_name(host, tls.server_name_override.as_deref())?;
+            let tcp = tokio::net::TcpStream::connect((host.as_str(), *port))
+                .await
+                .map_err(|e| {
+                    RemoteError::new(
+                        RemoteError::UNAVAILABLE,
+                        format!("cannot connect to {host}:{port}: {e}"),
+                    )
+                })?;
+            let _ = tcp.set_nodelay(true);
+            let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
+                RemoteError::new(
+                    RemoteError::UNAUTHORIZED,
+                    format!("TLS handshake with {host}:{port} failed: {e}"),
+                )
+            })?;
+            let (r, w) = tokio::io::split(tls_stream);
+            let mut opened = OpenedTransport::from_streams(r, w, format!("tls {host}:{port}"));
+            opened.connection_token = connection_token.clone();
+            Ok(opened)
+        }
     }
 }
 
-fn spawn_command_transport(spec: &CommandSpec, description: &str) -> Result<OpenedTransport, RemoteError> {
+fn spawn_command_transport(
+    spec: &CommandSpec,
+    description: &str,
+) -> Result<OpenedTransport, RemoteError> {
     let mut cmd = Command::new(&spec.program);
     cmd.args(&spec.args)
         .stdin(Stdio::piped())
@@ -226,6 +291,7 @@ fn spawn_command_transport(spec: &CommandSpec, description: &str) -> Result<Open
         child: Some(child),
         stderr_tail,
         stderr_task,
+        guards: Vec::new(),
         connection_token: None,
         description: description.to_string(),
     })
@@ -304,7 +370,10 @@ mod tests {
 
     #[test]
     fn local_server_spec_uses_stdio() {
-        let spec = local_server_spec(Path::new("/opt/rustcode-server"), &["--node".into(), "/n".into()]);
+        let spec = local_server_spec(
+            Path::new("/opt/rustcode-server"),
+            &["--node".into(), "/n".into()],
+        );
         match spec {
             TransportSpec::Command { spec, .. } => {
                 assert_eq!(spec.args, vec!["--stdio", "--node", "/n"]);
@@ -325,7 +394,6 @@ mod tests {
 
     #[tokio::test]
     async fn tcp_connect_failure_reports_unavailable() {
-        // Bind then drop to obtain a port that is (very likely) closed.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         drop(listener);
@@ -352,11 +420,11 @@ mod tests {
             child: None,
             stderr_tail,
             stderr_task,
+            guards: Vec::new(),
             connection_token: None,
             description: "test".into(),
         };
 
-        // Open stderr stream must not hang past the drain timeout and retains the reader task.
         let started = std::time::Instant::now();
         assert!(transport
             .drain_stderr_tail(Duration::from_millis(50))
@@ -365,14 +433,16 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(5));
         assert!(transport.stderr_task.is_some());
 
-        // Writing and immediately closing stderr drains cleanly without sleeping.
         stderr_tx
             .write_all(b"denied-host: Permission denied (publickey).\n")
             .await
             .unwrap();
         drop(stderr_tx);
         let drained = transport.drain_stderr_tail(Duration::from_secs(2)).await;
-        assert_eq!(drained, vec!["denied-host: Permission denied (publickey)."]);
+        assert_eq!(
+            drained,
+            vec!["denied-host: Permission denied (publickey)."]
+        );
         assert!(transport.stderr_task.is_none());
         assert_eq!(
             transport.drain_stderr_tail(Duration::from_secs(2)).await,

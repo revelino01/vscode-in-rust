@@ -3,8 +3,8 @@
 
 use crate::mux::{ChannelReader, ChannelWriter, Mux, MuxRole};
 use crate::protocol::{
-    ExecOutput, RemoteDirEntry, RemoteError, RemoteFileChange, RemoteFileStat, ServerInfo,
-    PROTOCOL_VERSION,
+    ExecOutput, RemoteDirEntry, RemoteError, RemoteExtensionInfo, RemoteFileChange, RemoteFileStat,
+    ServerInfo, PROTOCOL_VERSION,
 };
 use crate::transport::OpenedTransport;
 use parking_lot::Mutex;
@@ -183,11 +183,69 @@ impl RemoteClient {
         Ok(started.elapsed())
     }
 
-    /// Ports listening on the remote host (Linux hosts only; empty elsewhere).
+    /// Ports listening on the remote host (Linux, macOS, Windows).
     pub async fn listening_ports(&self) -> Result<Vec<u16>, RemoteError> {
         let result = self.mux.request("tcp.listening", Value::Null).await?;
         serde_json::from_value(result.get("ports").cloned().unwrap_or(Value::Null))
             .map_err(|e| RemoteError::internal(e.to_string()))
+    }
+
+    /// Install a `.vsix` package on the remote `rustcode-server`.
+    pub async fn install_extension(
+        &self,
+        vsix_bytes: Vec<u8>,
+        force: bool,
+        expected_sha256: Option<&str>,
+    ) -> Result<RemoteExtensionInfo, RemoteError> {
+        let reply = self
+            .mux
+            .request_full(
+                crate::extensions::METHOD_INSTALL_EXTENSION,
+                json!({
+                    "force": force,
+                    "expectedSha256": expected_sha256,
+                }),
+                Some(vsix_bytes),
+            )
+            .await?;
+        serde_json::from_value(reply.result)
+            .map_err(|e| RemoteError::new(RemoteError::PROTOCOL, e.to_string()))
+    }
+
+    /// Read a local `.vsix` file and install it on the remote `rustcode-server`.
+    pub async fn install_extension_file(
+        &self,
+        vsix_path: &std::path::Path,
+        force: bool,
+        expected_sha256: Option<&str>,
+    ) -> Result<RemoteExtensionInfo, RemoteError> {
+        let bytes = tokio::fs::read(vsix_path)
+            .await
+            .map_err(|e| RemoteError::from_io(&e, "read local VSIX file"))?;
+        self.install_extension(bytes, force, expected_sha256).await
+    }
+
+    /// Uninstall an extension (`<publisher>.<name>`) from the remote `rustcode-server`.
+    pub async fn uninstall_extension(&self, extension_id: &str) -> Result<Vec<String>, RemoteError> {
+        let result = self
+            .mux
+            .request(
+                crate::extensions::METHOD_UNINSTALL_EXTENSION,
+                json!({ "id": extension_id }),
+            )
+            .await?;
+        serde_json::from_value(result.get("removed").cloned().unwrap_or(Value::Null))
+            .map_err(|e| RemoteError::new(RemoteError::PROTOCOL, e.to_string()))
+    }
+
+    /// List extensions currently installed on the remote `rustcode-server`.
+    pub async fn list_extensions(&self) -> Result<Vec<RemoteExtensionInfo>, RemoteError> {
+        let result = self
+            .mux
+            .request(crate::extensions::METHOD_LIST_EXTENSIONS, Value::Null)
+            .await?;
+        serde_json::from_value(result.get("extensions").cloned().unwrap_or(Value::Null))
+            .map_err(|e| RemoteError::new(RemoteError::PROTOCOL, e.to_string()))
     }
 
     /// Ask the server to exit, then close the tunnel.

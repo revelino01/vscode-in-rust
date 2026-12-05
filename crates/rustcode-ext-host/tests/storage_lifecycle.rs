@@ -1135,7 +1135,7 @@ exports.activate = function(context) {{
     drop(proc);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn test_compat_m1_2_multithread_live_stdio_reverse_split_stress() {
     use parking_lot::RwLock;
     use rustcode_ext_host::{

@@ -1547,6 +1547,14 @@ const workspace = {
     });
   },
 
+  registerNotebookSerializer(notebookType, serializer, options) {
+    return require('./notebooks').notebooks.registerNotebookSerializer(
+      notebookType,
+      serializer,
+      options
+    );
+  },
+
   // Events
   onDidChangeWorkspaceFolders: _onDidChangeWorkspaceFolders.event,
   onDidGrantWorkspaceTrust: _onDidGrantWorkspaceTrust.event,

@@ -983,6 +983,8 @@ class EventEmitter {
     this._listeners = [];
     this._disposed = false;
     this._event = null;
+    this.fire = this.fire.bind(this);
+    this.dispose = this.dispose.bind(this);
   }
 
   get event() {

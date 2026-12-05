@@ -8,6 +8,15 @@ use std::sync::{mpsc, Arc};
 use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Returns `true` when `path` is a VS Code multi-root `.code-workspace` file.
+pub fn is_code_workspace_file(path: &Path) -> bool {
+    !path.is_dir()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("code-workspace"))
+}
+
 static TOKEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -238,9 +247,13 @@ impl WindowManager {
             return WindowRouteDecision::OpenInExisting { window_id, request };
         }
 
-        // Opening an external directory without `--reuse-window` opens a new workspace window.
-        let opens_folder = request.paths.iter().any(|p| p.is_dir());
-        if opens_folder {
+        // Opening an external directory or `.code-workspace` file without `--reuse-window`
+        // opens a new workspace window.
+        let opens_workspace = request
+            .paths
+            .iter()
+            .any(|p| p.is_dir() || is_code_workspace_file(p));
+        if opens_workspace {
             WindowRouteDecision::OpenNewWindow(request)
         } else {
             WindowRouteDecision::OpenInExisting {

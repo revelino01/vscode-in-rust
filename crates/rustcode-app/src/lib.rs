@@ -142,7 +142,7 @@ impl RustCodeContext {
         let explorer = FileExplorer::new();
         let ext_loader = ExtensionLoader::new();
         let language_configs = rustcode_editor::LanguageConfigurationRegistry::new();
-        let snippets = rustcode_editor::SnippetRegistry::new();
+        let snippets = rustcode_editor::SnippetRegistry::with_builtins();
         let context_menus = rustcode_workbench::context_menu::ContextMenuRegistry::new();
         let profile_manager = Arc::new(Mutex::new(
             rustcode_platform::profiles::ProfileManager::new(
@@ -1038,10 +1038,9 @@ impl RustCodeContext {
             |l| l.set_panel_position(rustcode_workbench::layout::PanelPosition::Right),
             json!({ "panelPosition": "right" }),
         );
-        register_layout_cmd(
+        self.register_queue_command(
             &mut store,
             "workbench.action.toggleZenMode",
-            |l| l.toggle_zen_mode(),
             json!({ "zenModeToggled": true }),
         );
         register_layout_cmd(
@@ -1068,6 +1067,14 @@ impl RustCodeContext {
             |l| l.toggle_title_bar(),
             json!({ "menuBarToggled": true }),
         );
+
+        // Register ALL Phase 4–6 commands exposed by WorkbenchWindow so every command is
+        // live in RustCodeContext's CommandRegistry (keybindings, palette, menus, extensions).
+        for cmd_id in WorkbenchWindow::all_phase4_to_6_command_ids() {
+            if !self.commands.has_command(cmd_id) {
+                self.register_queue_command(&mut store, cmd_id, json!({ "command": cmd_id }));
+            }
+        }
     }
 
     /// Instantiate a GPUI WorkbenchWindow host wired to this service container.

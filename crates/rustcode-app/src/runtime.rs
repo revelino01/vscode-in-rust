@@ -3,6 +3,7 @@
 //! and live `NodeExtHostProcess` lifecycle management.
 
 use crate::cli::{CliOptions, GotoTarget};
+use crate::multi_window::is_code_workspace_file;
 use crate::RustCodeContext;
 use parking_lot::{Mutex, RwLock};
 use rustcode_base::disposable::Disposable;
@@ -15,6 +16,11 @@ use rustcode_ext_host::runtime_health::{
 };
 use rustcode_ext_host::window::NotificationSeverity;
 use rustcode_platform::backups::BackupService;
+use rustcode_platform::configuration::policy::{
+    default_policy_json_path, SystemEnterprisePolicyProvider,
+};
+use rustcode_platform::configuration::watcher::WatchedConfigTarget;
+use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::fs::{
     file_uri_to_path, is_file_uri, path_to_file_uri, strip_windows_verbatim_prefix,
     FileChangeEvent, FileChangeType, FileSystemWatcher,
@@ -480,16 +486,27 @@ pub fn load_disk_resources_for_locale(
 
     let _ = ctx.theme.register_builtin_themes(None);
 
+    let policy_provider = SystemEnterprisePolicyProvider::default();
+    if let Err(err) = ctx.config.load_policy_from_provider(&policy_provider) {
+        eprintln!("Warning: {err}");
+    }
+
     if !disable_extensions {
         scan_extensions_dir_for_locale(&mut ctx.ext_loader, &app_paths.extensions_dir, locale);
     }
 
+    let single_root = workspace_roots.len() == 1;
     for root in workspace_roots {
         let ws_paths = AppPaths::workspace_paths(root);
-        if let Err(err) = ctx
-            .config
-            .load_workspace_settings_from_disk(&ws_paths.settings_file)
-        {
+        if single_root {
+            if let Err(err) = ctx
+                .config
+                .load_workspace_settings_from_disk(&ws_paths.settings_file)
+            {
+                eprintln!("Warning: {err}");
+            }
+        }
+        if let Err(err) = ctx.config.load_folder_settings_from_disk(root) {
             eprintln!("Warning: {err}");
         }
         if !disable_extensions {
@@ -755,13 +772,16 @@ fn apply_paths_and_goto(
     restore_saved: bool,
     allow_empty_restore: bool,
 ) {
+    let mut code_workspace_files = Vec::new();
     let mut workspace_dirs = Vec::new();
     let mut file_paths = Vec::new();
 
     for path in paths {
         // `rustcode .` names the folder after the directory, not ".".
         let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
-        if path.is_dir() {
+        if is_code_workspace_file(&path) {
+            code_workspace_files.push(path);
+        } else if path.is_dir() {
             workspace_dirs.push(path);
         } else {
             file_paths.push(path);
@@ -774,17 +794,42 @@ fn apply_paths_and_goto(
         .map(|s| rustcode_platform::WindowRestoreMode::from_config_str(&s))
         .unwrap_or_default();
 
-    if let Some(first_dir) = workspace_dirs.first() {
+    if let Some(ws_file) = code_workspace_files.first() {
+        if let Err(err) = window.open_workspace_file(ws_file) {
+            eprintln!(
+                "Warning: failed to open workspace file '{}': {err}",
+                ws_file.display()
+            );
+        }
+        for extra_dir in &workspace_dirs {
+            let cleaned = strip_windows_verbatim_prefix(extra_dir.clone());
+            let _ = window.add_folder_to_workspace(&cleaned, None);
+        }
+        let restore_key_path = window
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.clone())
+            .unwrap_or_else(|| ws_file.clone());
+        if restore_saved
+            && restore_mode.should_restore_workbench_session(true)
+            && file_paths.is_empty()
+            && goto.is_empty()
+        {
+            let _ = restore_workbench_state(window, Some(&restore_key_path));
+        }
+    } else if let Some(first_dir) = workspace_dirs.first() {
         if window.view.workspace.folders().is_empty() {
             window.open_workspace(first_dir);
             for extra_dir in workspace_dirs.iter().skip(1) {
                 let cleaned = strip_windows_verbatim_prefix(extra_dir.clone());
-                window.view.workspace.add_folder(cleaned, None);
+                let _ = window.add_folder_to_workspace(&cleaned, None);
             }
         } else {
             for dir in &workspace_dirs {
                 let cleaned = strip_windows_verbatim_prefix(dir.clone());
-                window.view.workspace.add_folder(cleaned, None);
+                let _ = window.add_folder_to_workspace(&cleaned, None);
             }
         }
         if workspace_dirs.len() > 1 {
@@ -967,12 +1012,30 @@ pub fn bootstrap_app(
     let storage_backend = open_storage_backend_with_fallback(&app_paths);
     let (clipboard_backend, file_dialog_backend) = default_os_ux_backends(use_os_backends);
 
-    let workspace_dirs: Vec<PathBuf> = opts
+    let code_workspace_files: Vec<PathBuf> = opts
+        .paths
+        .iter()
+        .filter(|p| is_code_workspace_file(p))
+        .map(|p| std::path::absolute(p).unwrap_or_else(|_| p.clone()))
+        .collect();
+    let mut workspace_dirs: Vec<PathBuf> = opts
         .paths
         .iter()
         .filter(|p| p.is_dir())
         .cloned()
         .collect();
+    if let Some(ws_file) = code_workspace_files.first() {
+        if let Ok(ws) = rustcode_workbench::workspace::Workspace::from_code_workspace_file(ws_file) {
+            for folder in ws.folders() {
+                if !workspace_dirs
+                    .iter()
+                    .any(|existing| rustcode_platform::paths_equivalent(existing, &folder.path))
+                {
+                    workspace_dirs.push(folder.path.clone());
+                }
+            }
+        }
+    }
 
     let effective_locale = resolve_locale(opts.locale.as_deref(), Some(&app_paths.argv_file()));
     let mut context = RustCodeContext::new();
@@ -994,6 +1057,11 @@ pub fn bootstrap_app(
         opts.disable_extensions,
         &effective_locale,
     );
+    if let Some(ws_file) = code_workspace_files.first() {
+        if let Err(err) = context.config.load_code_workspace_from_disk(ws_file) {
+            eprintln!("Warning: {err}");
+        }
+    }
 
     let shared_ext_loader = Arc::new(RwLock::new(context.ext_loader.clone()));
     context
@@ -1059,6 +1127,11 @@ pub fn bootstrap_app(
         .with_file_dialog_backend(file_dialog_backend)
         .with_pty_enabled(use_os_backends);
 
+    // Load user snippets (`<user_data_dir>/snippets` — `<lang>.json` & `*.code-snippets`)
+    // and configure Local History storage root (`<user_data_dir>/History`).
+    let _ = window.load_user_snippets_from_dir(&app_paths.user_data_dir.join("snippets"));
+    window.set_local_history_root(app_paths.user_data_dir.join("History"));
+
     // Real OS backends mean a desktop window: enable live background git and real local PTYs.
     window.background_git = use_os_backends;
     if use_os_backends {
@@ -1096,7 +1169,11 @@ pub fn bootstrap_app(
     window.sync_workspace_backup_root();
     let prior_crashes =
         crate::crash_recovery::detect_unacknowledged_crashes(&app_paths.crashes_dir());
-    let has_cli_files = !opts.goto.is_empty() || opts.paths.iter().any(|p| !p.is_dir());
+    let has_cli_files = !opts.goto.is_empty()
+        || opts
+            .paths
+            .iter()
+            .any(|p| !p.is_dir() && !is_code_workspace_file(p));
     let restored_backups = if !has_cli_files || !prior_crashes.is_empty() {
         window.restore_workspace_backups()
     } else {
@@ -1308,6 +1385,15 @@ struct PerWindowRuntimeState {
     watched_roots: HashSet<PathBuf>,
     fs_events: Arc<Mutex<Vec<FileChangeEvent>>>,
     _fs_sub: Option<Box<dyn Disposable>>,
+    keybindings_watcher: Option<FileSystemWatcher>,
+    _keybindings_sub: Option<Box<dyn Disposable>>,
+    keybindings_dirty: Arc<AtomicBool>,
+    watched_keybindings_path: Option<PathBuf>,
+    config_hot_reload_enabled: bool,
+    watched_config_folders: HashSet<PathBuf>,
+    watched_workspace_file: Option<PathBuf>,
+    watched_policy_file: Option<PathBuf>,
+    last_watcher_exclude_config_rev: u64,
     auto_save: AutoSaveService,
     tracked_doc_versions: HashMap<PathBuf, u64>,
     last_focused_doc_path: Option<PathBuf>,
@@ -1323,10 +1409,17 @@ struct PerWindowRuntimeState {
 }
 
 impl PerWindowRuntimeState {
-    fn new(wake_callback: &WakeCallbackSlot, config: &RuntimeLoopConfig) -> Self {
+    fn new(
+        wake_callback: &WakeCallbackSlot,
+        config: &RuntimeLoopConfig,
+        cfg_service: Option<&ConfigurationService>,
+    ) -> Self {
         let fs_events: Arc<Mutex<Vec<FileChangeEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let (watcher, fs_sub) = match FileSystemWatcher::new() {
             Ok(w) => {
+                if let Some(cfg_svc) = cfg_service {
+                    w.set_exclude_from_config(cfg_svc);
+                }
                 let q = Arc::clone(&fs_events);
                 let wake = Arc::clone(wake_callback);
                 let sub = w.on_any_event.event().attach(move |ev| {
@@ -1355,6 +1448,15 @@ impl PerWindowRuntimeState {
             watched_roots: HashSet::new(),
             fs_events,
             _fs_sub: fs_sub,
+            keybindings_watcher: None,
+            _keybindings_sub: None,
+            keybindings_dirty: Arc::new(AtomicBool::new(false)),
+            watched_keybindings_path: None,
+            config_hot_reload_enabled: false,
+            watched_config_folders: HashSet::new(),
+            watched_workspace_file: None,
+            watched_policy_file: None,
+            last_watcher_exclude_config_rev: cfg_service.map_or(u64::MAX, |c| c.revision()),
             auto_save: AutoSaveService::new(AutoSaveConfig::default()),
             tracked_doc_versions: HashMap::new(),
             last_focused_doc_path: None,
@@ -1384,11 +1486,56 @@ impl PerWindowRuntimeState {
         Ok(())
     }
 
+    fn watch_keybindings_file(&mut self, kb_path: &Path, wake_callback: &WakeCallbackSlot) {
+        let cleaned = strip_windows_verbatim_prefix(kb_path.to_path_buf());
+        if self
+            .watched_keybindings_path
+            .as_ref()
+            .is_some_and(|existing| rustcode_platform::paths_equivalent(existing, &cleaned))
+        {
+            return;
+        }
+        let Some(parent) = cleaned.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return;
+        };
+        if !parent.is_dir() && std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        if let Some(mut old) = self.keybindings_watcher.take() {
+            old.dispose();
+        }
+        self._keybindings_sub = None;
+        if let Ok(mut w) = FileSystemWatcher::new() {
+            let target = cleaned.clone();
+            let dirty = Arc::clone(&self.keybindings_dirty);
+            let wake = Arc::clone(wake_callback);
+            let sub = w.on_any_event.event().attach(move |ev| {
+                if rustcode_platform::paths_equivalent(&ev.path, &target) {
+                    dirty.store(true, Ordering::Release);
+                    if let Some(cb) = wake.lock().as_ref().cloned() {
+                        cb();
+                    }
+                }
+            });
+            if w.watch(parent, false).is_ok() {
+                self.keybindings_watcher = Some(w);
+                self._keybindings_sub = Some(sub);
+                self.watched_keybindings_path = Some(cleaned);
+            } else {
+                w.dispose();
+            }
+        }
+    }
+
     fn dispose(&mut self) {
         if let Some(mut watcher) = self.watcher.take() {
             watcher.dispose();
         }
         self._fs_sub = None;
+        if let Some(mut kb_watcher) = self.keybindings_watcher.take() {
+            kb_watcher.dispose();
+        }
+        self._keybindings_sub = None;
     }
 }
 
@@ -1471,9 +1618,10 @@ impl RuntimeLoop {
         let key = window_runtime_key(window);
         let wake = &self.wake_callback;
         let cfg = &self.config;
+        let cfg_svc = &window.config;
         self.window_states
             .entry(key)
-            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg))
+            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg, Some(cfg_svc)))
     }
 
     fn window_state(&self, window: &WorkbenchWindow) -> Option<&PerWindowRuntimeState> {
@@ -2253,7 +2401,7 @@ impl RuntimeLoop {
         let state = self
             .window_states
             .entry(key)
-            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg));
+            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg, None));
         let pid = process.pid().unwrap_or(0);
         let running = process.is_running();
         state.ext_host.manual_process = Some(process);
@@ -2287,7 +2435,7 @@ impl RuntimeLoop {
         let state = self
             .window_states
             .entry(DEFAULT_WINDOW_STATE_KEY)
-            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg));
+            .or_insert_with(|| PerWindowRuntimeState::new(wake, cfg, None));
         state.watch_directory(dir)
     }
 
@@ -2413,16 +2561,182 @@ impl RuntimeLoop {
     }
 
     /// Notify `window`'s isolated `AutoSaveService` that the window lost OS focus (`onWindowChange`).
+    fn sync_tab_dirty_flags_after_auto_save(window: &mut WorkbenchWindow) {
+        for group in &mut window.view.editor_area.model.groups {
+            for tab in &mut group.tabs {
+                if let Some(ed) = window.view.editor_area.editors.get(&tab.uri) {
+                    tab.is_dirty = ed.is_dirty();
+                } else if let Some(ed) = window
+                    .view
+                    .editor_area
+                    .split_editors
+                    .get(&(group.id, tab.uri.clone()))
+                {
+                    tab.is_dirty = ed.is_dirty();
+                }
+            }
+        }
+    }
+
     pub fn on_window_blur(&mut self, window: &mut WorkbenchWindow) {
         let rt_handle = self.runtime.handle().clone();
         let _rt_guard = rt_handle.enter();
         self.sync_auto_save_config(window);
+        self.unregister_closed_documents(window);
         self.register_open_documents(window);
         let results = self
             .window_state_mut(window)
             .auto_save
             .on_window_blur(&window.file_system);
         self.handle_auto_save_results(window, results);
+        if window.on_window_blur_auto_save() > 0 {
+            Self::sync_tab_dirty_flags_after_auto_save(window);
+        }
+    }
+
+    /// Build `JsDebugSearchOptions` populated with this runtime's extension directories,
+    /// configured Node binary, and active workspace root.
+    pub fn js_debug_search_options(
+        &self,
+        window: &WorkbenchWindow,
+    ) -> rustcode_protocols::dap::js_debug::JsDebugSearchOptions {
+        let mut extension_dirs = Vec::new();
+        if let Some(paths) = &self.app_paths {
+            extension_dirs.push(paths.extensions_dir.clone());
+        }
+        let workspace_root = window
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.clone());
+        if let Some(root) = &workspace_root {
+            extension_dirs.push(AppPaths::workspace_paths(root).extensions_dir);
+        }
+        rustcode_protocols::dap::js_debug::JsDebugSearchOptions {
+            explicit_server_path: None,
+            workspace_root,
+            extension_dirs,
+            bundled_dirs: Vec::new(),
+            node_binary: self.config.node_binary.clone(),
+            prefer_builtin_bridge: false,
+        }
+    }
+
+    /// Inspect whether `path` is currently filtered out by `files.watcherExclude` on `window`'s watcher.
+    pub fn is_path_watcher_excluded(&self, window: &WorkbenchWindow, path: &Path) -> bool {
+        self.window_state(window)
+            .and_then(|s| s.watcher.as_ref())
+            .is_some_and(|w| w.is_excluded(path))
+    }
+
+    /// Return the number of open documents currently tracked for auto-save on `window`.
+    pub fn tracked_auto_save_document_count(&self, window: &WorkbenchWindow) -> usize {
+        self.window_state(window)
+            .map_or(0, |s| s.tracked_doc_versions.len())
+    }
+
+    fn sync_config_hot_reload_and_watcher_excludes(&mut self, window: &mut WorkbenchWindow) -> bool {
+        let mut changed = false;
+
+        // 1. Re-apply `files.watcherExclude` whenever ConfigurationService revision changes.
+        let cfg_rev = window.config.revision();
+        {
+            let state = self.window_state_mut(window);
+            if state.last_watcher_exclude_config_rev != cfg_rev {
+                if let Some(watcher) = &state.watcher {
+                    watcher.set_exclude_from_config(&window.config);
+                }
+                state.last_watcher_exclude_config_rev = cfg_rev;
+                changed = true;
+            }
+        }
+
+        // 2. Enable ConfigurationFileWatcher hot-reload for user settings, workspace/folder
+        //    `.vscode/settings.json`, active `.code-workspace`, enterprise policy JSON, and
+        //    user `keybindings.json`.
+        let enable_now = !self.window_state_mut(window).config_hot_reload_enabled;
+        if enable_now {
+            window.enable_config_hot_reload();
+            self.window_state_mut(window).config_hot_reload_enabled = true;
+        }
+
+        if let Some(kb_path) = self
+            .app_paths
+            .as_ref()
+            .map(|p| p.keybindings_file.clone())
+        {
+            let wake = Arc::clone(&self.wake_callback);
+            self.window_state_mut(window)
+                .watch_keybindings_file(&kb_path, &wake);
+            if self
+                .window_state_mut(window)
+                .keybindings_dirty
+                .swap(false, Ordering::AcqRel)
+            {
+                let _ = window.keybindings.load_user_keybindings_from_disk(&kb_path);
+                window.sync_title_bar_menus();
+                changed = true;
+            }
+        }
+
+        let active_ws_file = window
+            .view
+            .workspace
+            .workspace_file()
+            .map(|p| strip_windows_verbatim_prefix(p.to_path_buf()));
+        let needs_ws_watch = self.window_state_mut(window).watched_workspace_file != active_ws_file;
+        if needs_ws_watch {
+            if let Some(ws_file) = &active_ws_file {
+                window.watch_config_file(ws_file, WatchedConfigTarget::CodeWorkspace);
+            }
+            self.window_state_mut(window).watched_workspace_file = active_ws_file.clone();
+        }
+
+        let ws_folders: Vec<PathBuf> = window
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| strip_windows_verbatim_prefix(f.path.clone()))
+            .collect();
+        let single_folder_workspace = ws_folders.len() == 1 && active_ws_file.is_none();
+        for folder in ws_folders {
+            let already_watched = self
+                .window_state_mut(window)
+                .watched_config_folders
+                .contains(&folder);
+            if !already_watched {
+                let vscode_dir = folder.join(".vscode");
+                let settings_file = vscode_dir.join("settings.json");
+                if settings_file.is_file() || vscode_dir.is_dir() {
+                    let target = if single_folder_workspace {
+                        WatchedConfigTarget::Workspace
+                    } else {
+                        WatchedConfigTarget::WorkspaceFolder(folder.clone())
+                    };
+                    window.watch_config_file(&settings_file, target);
+                    self.window_state_mut(window)
+                        .watched_config_folders
+                        .insert(folder);
+                }
+            }
+        }
+
+        let policy_path = default_policy_json_path();
+        if policy_path.is_file() {
+            let need_policy_watch = self
+                .window_state_mut(window)
+                .watched_policy_file
+                .as_ref()
+                .is_none_or(|p| !rustcode_platform::paths_equivalent(p, &policy_path));
+            if need_policy_watch {
+                window.watch_config_file(&policy_path, WatchedConfigTarget::Policy);
+                self.window_state_mut(window).watched_policy_file = Some(policy_path);
+            }
+        }
+
+        changed
     }
 
     /// Flush any pending `SettingsUiView` edits/resets to `ConfigurationService`
@@ -2525,6 +2839,11 @@ impl RuntimeLoop {
         let rt_handle = self.runtime.handle().clone();
         let _rt_guard = rt_handle.enter();
         let mut changed = false;
+
+        // 0. Sync ConfigurationFileWatcher hot-reload, keybindings hot-reload & `files.watcherExclude`
+        if self.sync_config_hot_reload_and_watcher_excludes(window) {
+            changed = true;
+        }
 
         // 1. Ensure workspace folders are watched on this window's isolated watcher
         let started = Instant::now();
@@ -2656,6 +2975,15 @@ impl RuntimeLoop {
 
         let win_state = self.window_state(window);
         let has_fs_events = win_state.is_some_and(|s| !s.fs_events.lock().is_empty());
+        let has_config_or_kb_reload = win_state.is_some_and(|s| {
+            s.keybindings_dirty.load(Ordering::Acquire)
+                || s.last_watcher_exclude_config_rev != window.config.revision()
+        });
+        let has_active_debug = window.dap_client.is_some()
+            || window.pending_debug_start
+            || window.view.debug_sidebar.session.is_active
+            || !window.view.debug_sidebar.session.sessions.is_empty()
+            || !window.view.debug_sidebar.ext_sessions.is_empty();
         let has_activating = win_state.is_some_and(|s| {
             !s.ext_host.activating_extension_ids.lock().is_empty()
                 || !s.ext_host.pending_command_activations.lock().is_empty()
@@ -2665,6 +2993,8 @@ impl RuntimeLoop {
         });
 
         let active_fast = has_fs_events
+            || has_config_or_kb_reload
+            || has_active_debug
             || has_activating
             || window.has_pending_ext_lifecycle_work()
             || self.pending_remote_connect.is_some()
@@ -3247,9 +3577,58 @@ impl RuntimeLoop {
         state.last_auto_save_setting = Some((mode_str, delay_ms));
     }
 
+    fn unregister_closed_documents(&mut self, window: &mut WorkbenchWindow) {
+        let closed_paths = window.take_closed_document_paths();
+        let mut open_paths: HashSet<PathBuf> = HashSet::new();
+        for editor in window
+            .view
+            .editor_area
+            .editors
+            .values()
+            .chain(window.view.editor_area.split_editors.values())
+        {
+            if let Some(doc_lock) = &editor.document {
+                if let Some(path) = doc_lock.read().path.as_ref() {
+                    open_paths.insert(strip_windows_verbatim_prefix(path.clone()));
+                }
+            }
+        }
+
+        let state = self.window_state_mut(window);
+        let mut to_remove: Vec<PathBuf> = closed_paths
+            .into_iter()
+            .map(strip_windows_verbatim_prefix)
+            .filter(|p| !open_paths.contains(p))
+            .collect();
+        for tracked in state.tracked_doc_versions.keys() {
+            if !open_paths.contains(tracked) && !to_remove.contains(tracked) {
+                to_remove.push(tracked.clone());
+            }
+        }
+
+        for path in to_remove {
+            state.auto_save.close_document(&path);
+            state.tracked_doc_versions.remove(&path);
+            state.conflict_notified_paths.remove(&path);
+            if state
+                .last_focused_doc_path
+                .as_ref()
+                .is_some_and(|p| rustcode_platform::paths_equivalent(p, &path))
+            {
+                state.last_focused_doc_path = None;
+            }
+        }
+    }
+
     fn register_open_documents(&mut self, window: &WorkbenchWindow) {
         let state = self.window_state_mut(window);
-        for editor in window.view.editor_area.editors.values() {
+        for editor in window
+            .view
+            .editor_area
+            .editors
+            .values()
+            .chain(window.view.editor_area.split_editors.values())
+        {
             let Some(doc_lock) = &editor.document else {
                 continue;
             };
@@ -3303,6 +3682,7 @@ impl RuntimeLoop {
                 }
             }
             window.view.editor_area.sync_dirty_states();
+            Self::sync_tab_dirty_flags_after_auto_save(window);
             window.sync_document_lifecycle();
             let state = self.window_state_mut(window);
             for p in saved_paths {
@@ -3323,6 +3703,7 @@ impl RuntimeLoop {
     fn process_auto_save(&mut self, window: &mut WorkbenchWindow) -> bool {
         let mut changed = false;
         self.sync_auto_save_config(window);
+        self.unregister_closed_documents(window);
         self.register_open_documents(window);
 
         let current_active_path = window
@@ -3367,6 +3748,10 @@ impl RuntimeLoop {
             .tick(&window.file_system);
         if !tick_results.is_empty() {
             changed |= self.handle_auto_save_results(window, tick_results);
+        }
+        if window.tick_auto_save() > 0 {
+            Self::sync_tab_dirty_flags_after_auto_save(window);
+            changed = true;
         }
         changed
     }

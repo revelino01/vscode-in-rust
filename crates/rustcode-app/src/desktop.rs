@@ -1,16 +1,17 @@
 //! Native desktop window & `winit` OS event loop (`#[cfg(feature = "desktop")]`).
 
 use crate::cli::CliOptions;
-use crate::test_driver::{
-    key_event, parse_script, report_path, DriverReport, DriverStep, StepResult,
-};
 use crate::multi_window::{
-    OpenRequest, SingleInstanceBind, SingleInstanceIpc, SingleInstanceIpcServer, WindowManager,
-    WindowRouteDecision,
+    is_code_workspace_file, OpenRequest, SingleInstanceBind, SingleInstanceIpc,
+    SingleInstanceIpcServer, WindowManager, WindowRouteDecision,
 };
+use crate::native_menu::NativeMenuSyncTracker;
 use crate::runtime::{
     apply_open_request, bootstrap_app, finalize_window_hot_exit, save_workbench_state,
     workspace_storage_key, BootstrappedApp, RuntimeLoop,
+};
+use crate::test_driver::{
+    key_event, parse_script, report_path, DriverReport, DriverStep, StepResult,
 };
 use crate::RustCodeContext;
 use parking_lot::Mutex;
@@ -24,13 +25,16 @@ use rustcode_platform::render::{
     KeyEvent, MouseButton, MouseEvent, MouseMoveEvent, Point, Rect, RenderFrameStats,
     RenderSurface, Rgba, Scene, ScrollEvent, WgpuRenderSurface,
 };
-use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_platform::storage::{
     load_window_state, sanitize_window_state, save_window_state, PersistedWindowState,
     StorageBackend, WindowRestoreMode,
 };
+use rustcode_platform::trust::WorkspaceTrustService;
 use rustcode_workbench::titlebar::TitleBarStyle;
-use rustcode_workbench::WorkbenchWindow;
+use rustcode_workbench::{
+    ActivityBarLocation, AuxiliaryWindowBounds, AuxiliaryWindowEvent, AuxiliaryWindowId,
+    WorkbenchWindow,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -333,6 +337,359 @@ pub fn safe_logical_bounds(phys_width: u32, phys_height: u32, scale_factor: f32)
         (phys_width as f32 / scale).max(1.0),
         (phys_height as f32 / scale).max(1.0),
     )
+}
+
+/// Map a `winit::keyboard::PhysicalKey` to its canonical VS Code / W3C UI Events physical
+/// scan-code string (`"KeyA"`, `"Slash"`, `"BracketLeft"`, `"Numpad0"`, etc.) so layout-independent
+/// `[KeyA]` keybindings and Keybindings UI Record-Keys work natively on desktop.
+pub fn winit_physical_key_to_scan_code(physical_key: PhysicalKey) -> Option<&'static str> {
+    let PhysicalKey::Code(code) = physical_key else {
+        return None;
+    };
+    Some(match code {
+        WinitPhysicalKeyCode::KeyA => "KeyA",
+        WinitPhysicalKeyCode::KeyB => "KeyB",
+        WinitPhysicalKeyCode::KeyC => "KeyC",
+        WinitPhysicalKeyCode::KeyD => "KeyD",
+        WinitPhysicalKeyCode::KeyE => "KeyE",
+        WinitPhysicalKeyCode::KeyF => "KeyF",
+        WinitPhysicalKeyCode::KeyG => "KeyG",
+        WinitPhysicalKeyCode::KeyH => "KeyH",
+        WinitPhysicalKeyCode::KeyI => "KeyI",
+        WinitPhysicalKeyCode::KeyJ => "KeyJ",
+        WinitPhysicalKeyCode::KeyK => "KeyK",
+        WinitPhysicalKeyCode::KeyL => "KeyL",
+        WinitPhysicalKeyCode::KeyM => "KeyM",
+        WinitPhysicalKeyCode::KeyN => "KeyN",
+        WinitPhysicalKeyCode::KeyO => "KeyO",
+        WinitPhysicalKeyCode::KeyP => "KeyP",
+        WinitPhysicalKeyCode::KeyQ => "KeyQ",
+        WinitPhysicalKeyCode::KeyR => "KeyR",
+        WinitPhysicalKeyCode::KeyS => "KeyS",
+        WinitPhysicalKeyCode::KeyT => "KeyT",
+        WinitPhysicalKeyCode::KeyU => "KeyU",
+        WinitPhysicalKeyCode::KeyV => "KeyV",
+        WinitPhysicalKeyCode::KeyW => "KeyW",
+        WinitPhysicalKeyCode::KeyX => "KeyX",
+        WinitPhysicalKeyCode::KeyY => "KeyY",
+        WinitPhysicalKeyCode::KeyZ => "KeyZ",
+        WinitPhysicalKeyCode::Digit0 => "Digit0",
+        WinitPhysicalKeyCode::Digit1 => "Digit1",
+        WinitPhysicalKeyCode::Digit2 => "Digit2",
+        WinitPhysicalKeyCode::Digit3 => "Digit3",
+        WinitPhysicalKeyCode::Digit4 => "Digit4",
+        WinitPhysicalKeyCode::Digit5 => "Digit5",
+        WinitPhysicalKeyCode::Digit6 => "Digit6",
+        WinitPhysicalKeyCode::Digit7 => "Digit7",
+        WinitPhysicalKeyCode::Digit8 => "Digit8",
+        WinitPhysicalKeyCode::Digit9 => "Digit9",
+        WinitPhysicalKeyCode::Slash => "Slash",
+        WinitPhysicalKeyCode::Backslash => "Backslash",
+        WinitPhysicalKeyCode::IntlBackslash => "IntlBackslash",
+        WinitPhysicalKeyCode::IntlRo => "IntlRo",
+        WinitPhysicalKeyCode::IntlYen => "IntlYen",
+        WinitPhysicalKeyCode::Backquote => "Backquote",
+        WinitPhysicalKeyCode::BracketLeft => "BracketLeft",
+        WinitPhysicalKeyCode::BracketRight => "BracketRight",
+        WinitPhysicalKeyCode::Semicolon => "Semicolon",
+        WinitPhysicalKeyCode::Quote => "Quote",
+        WinitPhysicalKeyCode::Comma => "Comma",
+        WinitPhysicalKeyCode::Period => "Period",
+        WinitPhysicalKeyCode::Minus => "Minus",
+        WinitPhysicalKeyCode::Equal => "Equal",
+        WinitPhysicalKeyCode::Space => "Space",
+        WinitPhysicalKeyCode::Enter => "Enter",
+        WinitPhysicalKeyCode::Tab => "Tab",
+        WinitPhysicalKeyCode::Backspace => "Backspace",
+        WinitPhysicalKeyCode::Escape => "Escape",
+        WinitPhysicalKeyCode::ArrowUp => "ArrowUp",
+        WinitPhysicalKeyCode::ArrowDown => "ArrowDown",
+        WinitPhysicalKeyCode::ArrowLeft => "ArrowLeft",
+        WinitPhysicalKeyCode::ArrowRight => "ArrowRight",
+        WinitPhysicalKeyCode::Home => "Home",
+        WinitPhysicalKeyCode::End => "End",
+        WinitPhysicalKeyCode::PageUp => "PageUp",
+        WinitPhysicalKeyCode::PageDown => "PageDown",
+        WinitPhysicalKeyCode::Insert => "Insert",
+        WinitPhysicalKeyCode::Delete => "Delete",
+        WinitPhysicalKeyCode::F1 => "F1",
+        WinitPhysicalKeyCode::F2 => "F2",
+        WinitPhysicalKeyCode::F3 => "F3",
+        WinitPhysicalKeyCode::F4 => "F4",
+        WinitPhysicalKeyCode::F5 => "F5",
+        WinitPhysicalKeyCode::F6 => "F6",
+        WinitPhysicalKeyCode::F7 => "F7",
+        WinitPhysicalKeyCode::F8 => "F8",
+        WinitPhysicalKeyCode::F9 => "F9",
+        WinitPhysicalKeyCode::F10 => "F10",
+        WinitPhysicalKeyCode::F11 => "F11",
+        WinitPhysicalKeyCode::F12 => "F12",
+        WinitPhysicalKeyCode::F13 => "F13",
+        WinitPhysicalKeyCode::F14 => "F14",
+        WinitPhysicalKeyCode::F15 => "F15",
+        WinitPhysicalKeyCode::F16 => "F16",
+        WinitPhysicalKeyCode::F17 => "F17",
+        WinitPhysicalKeyCode::F18 => "F18",
+        WinitPhysicalKeyCode::F19 => "F19",
+        WinitPhysicalKeyCode::F20 => "F20",
+        WinitPhysicalKeyCode::F21 => "F21",
+        WinitPhysicalKeyCode::F22 => "F22",
+        WinitPhysicalKeyCode::F23 => "F23",
+        WinitPhysicalKeyCode::F24 => "F24",
+        WinitPhysicalKeyCode::Numpad0 => "Numpad0",
+        WinitPhysicalKeyCode::Numpad1 => "Numpad1",
+        WinitPhysicalKeyCode::Numpad2 => "Numpad2",
+        WinitPhysicalKeyCode::Numpad3 => "Numpad3",
+        WinitPhysicalKeyCode::Numpad4 => "Numpad4",
+        WinitPhysicalKeyCode::Numpad5 => "Numpad5",
+        WinitPhysicalKeyCode::Numpad6 => "Numpad6",
+        WinitPhysicalKeyCode::Numpad7 => "Numpad7",
+        WinitPhysicalKeyCode::Numpad8 => "Numpad8",
+        WinitPhysicalKeyCode::Numpad9 => "Numpad9",
+        WinitPhysicalKeyCode::NumpadAdd => "NumpadAdd",
+        WinitPhysicalKeyCode::NumpadSubtract => "NumpadSubtract",
+        WinitPhysicalKeyCode::NumpadMultiply => "NumpadMultiply",
+        WinitPhysicalKeyCode::NumpadDivide => "NumpadDivide",
+        WinitPhysicalKeyCode::NumpadDecimal => "NumpadDecimal",
+        WinitPhysicalKeyCode::NumpadEnter => "NumpadEnter",
+        WinitPhysicalKeyCode::NumpadEqual => "NumpadEqual",
+        WinitPhysicalKeyCode::NumpadComma => "NumpadComma",
+        WinitPhysicalKeyCode::CapsLock => "CapsLock",
+        WinitPhysicalKeyCode::NumLock => "NumLock",
+        WinitPhysicalKeyCode::ScrollLock => "ScrollLock",
+        WinitPhysicalKeyCode::PrintScreen => "PrintScreen",
+        WinitPhysicalKeyCode::Pause => "Pause",
+        WinitPhysicalKeyCode::ContextMenu => "ContextMenu",
+        _ => return None,
+    })
+}
+
+/// Pure Zen Mode + explicit fullscreen state transition resolver.
+/// Returns `Some(target_fullscreen)` ONLY when the OS window fullscreen state must change,
+/// preventing double-toggles and redraw/resize spins while preserving pre-Zen OS fullscreen state.
+pub fn resolve_fullscreen_transition(
+    os_is_fullscreen: bool,
+    pending_fullscreen_toggle: bool,
+    zen_fullscreen_desired: bool,
+    zen_fullscreen_active: &mut bool,
+    pre_zen_fullscreen: &mut Option<bool>,
+) -> Option<bool> {
+    if zen_fullscreen_desired && !*zen_fullscreen_active {
+        *zen_fullscreen_active = true;
+        *pre_zen_fullscreen = Some(os_is_fullscreen);
+        return (!os_is_fullscreen).then_some(true);
+    }
+    if !zen_fullscreen_desired && *zen_fullscreen_active {
+        *zen_fullscreen_active = false;
+        let restore_fs = pre_zen_fullscreen.take().unwrap_or(false);
+        return (os_is_fullscreen != restore_fs).then_some(restore_fs);
+    }
+    if pending_fullscreen_toggle {
+        return Some(!os_is_fullscreen);
+    }
+    None
+}
+
+/// Logical hit-test helper matching Windows 11 Snap Layouts `HTMAXBUTTON` behavior.
+pub fn hit_test_maximize_button_rect(max_rect: Option<Rect>, client_pos: Point) -> bool {
+    max_rect.is_some_and(|r| r.is_finite_positive() && r.contains(client_pos))
+}
+
+#[cfg(windows)]
+mod windows_subclass {
+    use super::DesktopWakeEvent;
+    use parking_lot::Mutex;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use rustcode_platform::render::Rect;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows_sys::Win32::UI::Shell::{
+        DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, PostMessageW, HTMAXBUTTON, SC_MAXIMIZE, SC_RESTORE, WM_COMMAND, WM_NCDESTROY,
+        WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_SYSCOMMAND,
+    };
+    use winit::event_loop::EventLoopProxy;
+    use winit::window::Window;
+
+    const SUBCLASS_ID: usize = 0x5243_534E;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn ScreenToClient(hwnd: HWND, lp_point: *mut POINT) -> i32;
+    }
+
+    pub(super) struct WindowsSubclassState {
+        maximize_rect_physical: Option<(i32, i32, i32, i32)>,
+        menu_commands: HashMap<u16, String>,
+        proxy: EventLoopProxy<DesktopWakeEvent>,
+    }
+
+    pub(super) struct WindowsSubclassHandle {
+        hwnd: HWND,
+        state: Arc<Mutex<WindowsSubclassState>>,
+        raw_ptr: *mut Arc<Mutex<WindowsSubclassState>>,
+    }
+
+    pub(super) fn hwnd_from_window(window: &Window) -> Option<HWND> {
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(win32) => Some(win32.hwnd.get() as HWND),
+            _ => None,
+        }
+    }
+
+    impl WindowsSubclassHandle {
+        pub(super) fn install(
+            window: &Window,
+            proxy: EventLoopProxy<DesktopWakeEvent>,
+        ) -> Option<Self> {
+            let hwnd = hwnd_from_window(window)?;
+            let state = Arc::new(Mutex::new(WindowsSubclassState {
+                maximize_rect_physical: None,
+                menu_commands: HashMap::new(),
+                proxy,
+            }));
+            let raw_ptr = Box::into_raw(Box::new(Arc::clone(&state)));
+            // SAFETY: `hwnd` is a live top-level Win32 window on this UI thread, `subclass_proc`
+            // matches `SUBCLASSPROC`, and `raw_ptr` remains valid until removed in `WM_NCDESTROY`
+            // or `Drop`.
+            let ok = unsafe {
+                SetWindowSubclass(hwnd, Some(subclass_proc), SUBCLASS_ID, raw_ptr as usize)
+            };
+            if ok == 0 {
+                // SAFETY: `SetWindowSubclass` did not take ownership of `raw_ptr`.
+                unsafe {
+                    drop(Box::from_raw(raw_ptr));
+                }
+                return None;
+            }
+            Some(Self {
+                hwnd,
+                state,
+                raw_ptr,
+            })
+        }
+
+        pub(super) fn hwnd(&self) -> HWND {
+            self.hwnd
+        }
+
+        pub(super) fn set_maximize_rect(&self, logical: Option<Rect>, scale_factor: f32) {
+            let phys = logical
+                .filter(|r| r.is_finite_positive())
+                .map(|r| {
+                    let s = scale_factor.max(0.5);
+                    (
+                        (r.min_x() * s).floor() as i32,
+                        (r.min_y() * s).floor() as i32,
+                        (r.max_x() * s).ceil() as i32,
+                        (r.max_y() * s).ceil() as i32,
+                    )
+                });
+            self.state.lock().maximize_rect_physical = phys;
+        }
+
+        pub(super) fn set_menu_commands(&self, commands: HashMap<u16, String>) {
+            self.state.lock().menu_commands = commands;
+        }
+    }
+
+    impl Drop for WindowsSubclassHandle {
+        fn drop(&mut self) {
+            if self.hwnd.is_null() || self.raw_ptr.is_null() {
+                return;
+            }
+            // SAFETY: Removing the subclass before window destruction returns non-zero only if
+            // `WM_NCDESTROY` has not already removed it and reclaimed `self.raw_ptr`.
+            let removed =
+                unsafe { RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID) };
+            if removed != 0 {
+                // SAFETY: `subclass_proc` can no longer be invoked with `self.raw_ptr`.
+                unsafe {
+                    drop(Box::from_raw(self.raw_ptr));
+                }
+            }
+            self.raw_ptr = std::ptr::null_mut();
+        }
+    }
+
+    unsafe extern "system" fn subclass_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        uid_subclass: usize,
+        ref_data: usize,
+    ) -> LRESULT {
+        if msg == WM_NCDESTROY {
+            let removed = RemoveWindowSubclass(hwnd, Some(subclass_proc), uid_subclass);
+            if removed != 0 && ref_data != 0 {
+                // SAFETY: `ref_data` was allocated by `Box::into_raw` in `install` and removed once.
+                drop(Box::from_raw(
+                    ref_data as *mut Arc<Mutex<WindowsSubclassState>>,
+                ));
+            }
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        }
+
+        let Some(state_arc) = (ref_data as *const Arc<Mutex<WindowsSubclassState>>).as_ref() else {
+            return DefSubclassProc(hwnd, msg, wparam, lparam);
+        };
+
+        match msg {
+            WM_NCHITTEST => {
+                let max_rect = state_arc.lock().maximize_rect_physical;
+                if let Some((left, top, right, bottom)) = max_rect {
+                    let sx = (lparam as u32 & 0xffff) as i16 as i32;
+                    let sy = ((lparam as u32 >> 16) & 0xffff) as i16 as i32;
+                    let mut pt = POINT { x: sx, y: sy };
+                    if ScreenToClient(hwnd, &mut pt) != 0
+                        && pt.x >= left
+                        && pt.x < right
+                        && pt.y >= top
+                        && pt.y < bottom
+                    {
+                        return HTMAXBUTTON as LRESULT;
+                    }
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            WM_NCLBUTTONDOWN if (wparam as u32) == HTMAXBUTTON => {
+                // Suppress DefWindowProc's modal non-client tracking while keeping Windows 11
+                // Snap Layouts flyout active on hover and clean click-to-maximize on release.
+                0
+            }
+            WM_NCLBUTTONUP if (wparam as u32) == HTMAXBUTTON => {
+                let cmd = if IsZoomed(hwnd) != 0 {
+                    SC_RESTORE
+                } else {
+                    SC_MAXIMIZE
+                };
+                let _ = PostMessageW(hwnd, WM_SYSCOMMAND, cmd as WPARAM, 0);
+                0
+            }
+            WM_COMMAND if ((wparam >> 16) & 0xffff) == 0 && lparam == 0 => {
+                let numeric_id = (wparam & 0xffff) as u16;
+                let maybe_send = {
+                    let guard = state_arc.lock();
+                    guard
+                        .menu_commands
+                        .get(&numeric_id)
+                        .cloned()
+                        .map(|cmd| (guard.proxy.clone(), cmd))
+                };
+                if let Some((proxy, cmd)) = maybe_send {
+                    let _ = proxy.send_event(DesktopWakeEvent::MenuCommand(cmd));
+                    return 0;
+                }
+                DefSubclassProc(hwnd, msg, wparam, lparam)
+            }
+            _ => DefSubclassProc(hwnd, msg, wparam, lparam),
+        }
+    }
 }
 
 fn physical_key_to_char(code: WinitPhysicalKeyCode) -> Option<char> {
@@ -687,12 +1044,61 @@ struct ManagedDesktopWindow {
     caret_blink_on: bool,
     last_caret_blink: Instant,
     cached_solid_cursor: (u64, bool),
+    zen_fullscreen_active: bool,
+    pre_zen_fullscreen: Option<bool>,
+    #[cfg(not(target_os = "macos"))]
+    last_menu_sync_key: u64,
+    #[cfg(not(target_os = "macos"))]
+    native_menu_tracker: NativeMenuSyncTracker,
+    #[cfg(windows)]
+    win_subclass: Option<windows_subclass::WindowsSubclassHandle>,
+    #[cfg(windows)]
+    win32_menu: Option<crate::native_menu::windows_menu::Win32NativeMenu>,
     damage: DamageTracker,
     coalescer: InputCoalescer,
     last_animation_frame: Option<Instant>,
     presented_swapchain_frames: u64,
     last_presented_stats: RenderFrameStats,
     last_presented_scene: Option<Scene>,
+}
+
+#[cfg(windows)]
+impl Drop for ManagedDesktopWindow {
+    fn drop(&mut self) {
+        // Detach the Win32 menu bar and remove the window subclass while `self.os_window` (and its
+        // HWND) is still alive, before `os_window` drops and calls `DestroyWindow`.
+        if let Some(old_menu) = self.win32_menu.take() {
+            if let Some(subclass) = &self.win_subclass {
+                // SAFETY: `self.os_window` is still alive in `self`, so its HWND is valid on this UI thread.
+                unsafe {
+                    old_menu.detach_and_destroy(subclass.hwnd());
+                }
+            }
+        }
+        let _ = self.win_subclass.take();
+    }
+}
+
+/// Floating / Auxiliary OS window hosting editor tabs moved out of a main workbench window.
+struct ManagedAuxiliaryWindow {
+    owner_window_id: WindowId,
+    aux_id: AuxiliaryWindowId,
+    os_window: Arc<Window>,
+    surface: Option<WgpuRenderSurface>,
+    host_window: WorkbenchWindow,
+    scale_factor: f32,
+    bounds: Rect,
+    modifiers: Modifiers,
+    cursor_pos: Point,
+    click_tracker: ClickTracker,
+    start_instant: Instant,
+    occluded: bool,
+    minimized: bool,
+    focused: bool,
+    last_cursor: CursorIcon,
+    last_os_title: String,
+    damage: DamageTracker,
+    coalescer: InputCoalescer,
 }
 
 /// Emit incremental AccessKit tree updates whenever an assistive client is active.
@@ -782,25 +1188,88 @@ fn flush_coalesced_resize(win: &mut ManagedDesktopWindow) {
     }
 }
 
+fn breadcrumbs_hover_snapshot(
+    window: &WorkbenchWindow,
+) -> (bool, usize, Vec<(usize, bool, usize)>) {
+    let main_open = window.view.editor_area.breadcrumbs.picker.open;
+    let main_sel = window.view.editor_area.breadcrumbs.picker.selected_index;
+    let mut groups: Vec<(usize, bool, usize)> = window
+        .view
+        .editor_area
+        .group_breadcrumbs
+        .iter()
+        .map(|(&gid, bar)| (gid, bar.picker.open, bar.picker.selected_index))
+        .collect();
+    groups.sort_unstable_by_key(|(gid, _, _)| *gid);
+    (main_open, main_sel, groups)
+}
+
 fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
     let tb_before = (
         win.window.view.title_bar.hovered_menu_index,
         win.window.view.title_bar.hovered_dropdown_index,
         win.window.view.title_bar.open_menu_index,
+        win.window.view.title_bar.open_submenu_parent_index,
+        win.window.view.title_bar.hovered_submenu_index,
     );
     let search_hover_before = win.window.view.search_view.hover_revision();
+    let explorer_hover_before = (
+        win.window.view.explorer.tree_hovered,
+        win.window.view.explorer.hovered_drop_dir.clone(),
+    );
+    let status_bar_hover_before = (
+        win.window
+            .view
+            .status_bar
+            .context_menu
+            .as_ref()
+            .and_then(|m| m.hovered_index),
+        win.window
+            .view
+            .status_bar
+            .active_picker
+            .as_ref()
+            .map(|p| p.selected_index),
+    );
+    let breadcrumbs_hover_before = breadcrumbs_hover_snapshot(&win.window);
+
     let move_ev = InputEvent::MouseMove(MouseMoveEvent { position: pos });
     let res = win.window.dispatch_event(&move_ev, win.bounds);
+
     let tb_after = (
         win.window.view.title_bar.hovered_menu_index,
         win.window.view.title_bar.hovered_dropdown_index,
         win.window.view.title_bar.open_menu_index,
+        win.window.view.title_bar.open_submenu_parent_index,
+        win.window.view.title_bar.hovered_submenu_index,
     );
     let search_hover_after = win.window.view.search_view.hover_revision();
+    let explorer_hover_after = (
+        win.window.view.explorer.tree_hovered,
+        win.window.view.explorer.hovered_drop_dir.clone(),
+    );
+    let status_bar_hover_after = (
+        win.window
+            .view
+            .status_bar
+            .context_menu
+            .as_ref()
+            .and_then(|m| m.hovered_index),
+        win.window
+            .view
+            .status_bar
+            .active_picker
+            .as_ref()
+            .map(|p| p.selected_index),
+    );
+    let breadcrumbs_hover_after = breadcrumbs_hover_snapshot(&win.window);
     update_window_cursor(win);
 
     let tb_changed = tb_before != tb_after;
     let search_hover_changed = search_hover_before != search_hover_after;
+    let explorer_hover_changed = explorer_hover_before != explorer_hover_after;
+    let status_bar_hover_changed = status_bar_hover_before != status_bar_hover_after;
+    let breadcrumbs_hover_changed = breadcrumbs_hover_before != breadcrumbs_hover_after;
     let dragging = win.window.view.active_sash.is_some()
         || win
             .window
@@ -834,6 +1303,9 @@ fn dispatch_cursor_move(win: &mut ManagedDesktopWindow, pos: Point) -> bool {
 
     if tb_changed
         || search_hover_changed
+        || explorer_hover_changed
+        || status_bar_hover_changed
+        || breadcrumbs_hover_changed
         || dragging
         || (res == EventResult::Consumed && !tb_intercepted)
     {
@@ -918,6 +1390,40 @@ fn save_native_window_state(win: &ManagedDesktopWindow) {
     let _ = save_window_state(win.window.storage_backend.as_ref(), Some(&key), &state);
 }
 
+fn compute_menu_sync_state_key(win: &ManagedDesktopWindow) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    win.window.config.revision().hash(&mut h);
+    win.window.view.workspace.folders().len().hash(&mut h);
+    for f in win.window.view.workspace.folders() {
+        f.path.hash(&mut h);
+    }
+    win.window
+        .view
+        .editor_area
+        .model
+        .current_group_ref()
+        .active_tab()
+        .map(|t| (t.uri.as_str(), t.is_dirty))
+        .hash(&mut h);
+    win.window.is_fullscreen.hash(&mut h);
+    win.window.zen_mode_fullscreen_desired().hash(&mut h);
+    win.window.view.layout.zen_mode.hash(&mut h);
+    win.window.view.layout.centered_layout.enabled.hash(&mut h);
+    win.window.view.layout.sidebar_visible.hash(&mut h);
+    win.window.view.layout.secondary_sidebar_visible.hash(&mut h);
+    win.window.view.layout.panel_visible.hash(&mut h);
+    win.window.view.layout.status_bar_visible.hash(&mut h);
+    (win.window.title_bar_style() == TitleBarStyle::Native).hash(&mut h);
+    let active_kb = win.window.keybindings.active_keybindings();
+    active_kb.len().hash(&mut h);
+    for (kb, _) in &active_kb {
+        kb.command.hash(&mut h);
+        kb.chord.to_display_string().hash(&mut h);
+    }
+    h.finish()
+}
+
 fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
     if win.window.pending_window_drag_request {
         win.window.pending_window_drag_request = false;
@@ -939,13 +1445,18 @@ fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
             win.os_window.set_maximized(next);
         }
     }
-    if win.window.pending_window_fullscreen_toggle_request {
-        win.window.pending_window_fullscreen_toggle_request = false;
-        let next_fs = if win.os_window.fullscreen().is_some() {
-            None
-        } else {
-            Some(Fullscreen::Borderless(None))
-        };
+
+    let pending_fs = std::mem::take(&mut win.window.pending_window_fullscreen_toggle_request);
+    let os_is_fs = win.os_window.fullscreen().is_some();
+    let zen_fs_desired = win.window.zen_mode_fullscreen_desired();
+    if let Some(target_fs) = resolve_fullscreen_transition(
+        os_is_fs,
+        pending_fs,
+        zen_fs_desired,
+        &mut win.zen_fullscreen_active,
+        &mut win.pre_zen_fullscreen,
+    ) {
+        let next_fs = target_fs.then_some(Fullscreen::Borderless(None));
         win.os_window.set_fullscreen(next_fs);
     }
 
@@ -959,6 +1470,79 @@ fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
         win.os_window.set_decorations(style == TitleBarStyle::Native);
         #[cfg(target_os = "macos")]
         win.os_window.set_decorations(true);
+    }
+
+    // Update Windows 11 Snap Layouts maximize button hit-test rect (custom titlebar only).
+    #[cfg(windows)]
+    if let Some(subclass) = &win.win_subclass {
+        let max_rect = if style == TitleBarStyle::Custom
+            && !win.os_window.is_decorated()
+            && win.os_window.fullscreen().is_none()
+            && !win.window.view.has_modal_overlay()
+            && win.window.view.title_bar.open_menu_index.is_none()
+        {
+            win.window.maximize_button_rect(win.bounds)
+        } else {
+            None
+        };
+        subclass.set_maximize_rect(max_rect, win.scale_factor);
+    }
+
+    // Synchronize dynamic top-level & native menus only when relevant state actually changed.
+    // macOS drives its single app-wide menu bar via `DesktopApp::sync_native_menu`.
+    #[cfg(not(target_os = "macos"))]
+    {
+        let menu_key = compute_menu_sync_state_key(win);
+        if menu_key != win.last_menu_sync_key {
+            win.last_menu_sync_key = menu_key;
+            let model = crate::native_menu::menu_model_for_window(&mut win.window);
+
+            #[cfg(windows)]
+            {
+                let want_win32_menu = style == TitleBarStyle::Native
+                    && win.os_window.fullscreen().is_none()
+                    && !win.window.view.layout.zen_mode;
+                if win.native_menu_tracker.should_apply(want_win32_menu, &model) {
+                    if let Some(subclass) = &win.win_subclass {
+                        let hwnd = subclass.hwnd();
+                        if want_win32_menu {
+                            // SAFETY: `hwnd` belongs to `win.os_window` on this UI thread.
+                            if let Some(new_menu) = unsafe {
+                                crate::native_menu::windows_menu::Win32NativeMenu::attach(
+                                    hwnd, &model,
+                                )
+                            } {
+                                subclass.set_menu_commands(new_menu.commands().clone());
+                                win.win32_menu = Some(new_menu);
+                            }
+                        } else {
+                            subclass.set_menu_commands(HashMap::new());
+                            if let Some(old_menu) = win.win32_menu.take() {
+                                // SAFETY: Detaches and frees the previously attached menu bar.
+                                unsafe {
+                                    old_menu.detach_and_destroy(hwnd);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(windows))]
+            {
+                let want_native_bar = style == TitleBarStyle::Native;
+                let _ = win.native_menu_tracker.should_apply(want_native_bar, &model);
+                if want_native_bar {
+                    win.window.view.title_bar.show_window_controls = false;
+                    win.window
+                        .view
+                        .layout
+                        .mutate(|l| l.title_bar_visible = !l.zen_mode);
+                } else {
+                    win.window.view.title_bar.configure_for_standard_custom();
+                }
+            }
+        }
     }
 
     let desired_title = win.window.formatted_window_title();
@@ -1234,8 +1818,17 @@ impl DriverState {
 
 /// Everything the window does for one input event, whether it came from the OS or a script.
 fn deliver_input(win: &mut ManagedDesktopWindow, event: &InputEvent) {
+    deliver_input_with_scan_code(win, event, None);
+}
+
+fn deliver_input_with_scan_code(
+    win: &mut ManagedDesktopWindow,
+    event: &InputEvent,
+    scan_code: Option<&str>,
+) {
     reset_caret_blink(win);
-    win.window.dispatch_event(event, win.bounds);
+    win.window
+        .dispatch_event_with_scan_code(event, scan_code, win.bounds);
     after_user_action(win);
 }
 
@@ -1259,25 +1852,37 @@ fn after_user_action(win: &mut ManagedDesktopWindow) {
     win.damage.mark_damaged();
 }
 
-/// Open a dropped file or add a dropped folder. Returns `true` when workspace roots changed.
+/// Open a dropped file, `.code-workspace`, or folder. Returns `true` when workspace roots changed.
 fn apply_dropped_path(win: &mut ManagedDesktopWindow, path: &Path) -> bool {
     // Tells a drop that never arrived (e.g. blocked by Windows) from one that failed.
     eprintln!(
         "drop: received a {}",
-        if path.is_dir() { "folder" } else { "file" }
+        if is_code_workspace_file(path) {
+            "workspace file"
+        } else if path.is_dir() {
+            "folder"
+        } else {
+            "file"
+        }
     );
     let mut roots_changed = false;
-    if path.is_dir() {
+    if is_code_workspace_file(path) {
+        match win.window.open_workspace_file(path) {
+            Ok(_) => roots_changed = true,
+            Err(err) => {
+                win.window.view.notifications.push_builtin_info(
+                    "builtin:openWorkspace",
+                    &format!("Failed to open workspace '{}': {err}", path.display()),
+                    &[],
+                );
+            }
+        }
+    } else if path.is_dir() {
         if win.window.view.workspace.folders().is_empty() {
             win.window.request_open_folder(path);
         } else {
             let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
-            win.window.view.workspace.add_folder(cleaned, None);
-            win.window
-                .view
-                .explorer
-                .model
-                .sync_from_workspace(&win.window.view.workspace);
+            let _ = win.window.add_folder_to_workspace(&cleaned, None);
         }
         let _ = win.window.storage_backend.add_recent_workspace(path);
         roots_changed = true;
@@ -1494,6 +2099,9 @@ struct DesktopApp {
     initial_window: Option<WorkbenchWindow>,
     windows: HashMap<WindowId, ManagedDesktopWindow>,
     logical_to_winit: HashMap<u64, WindowId>,
+    /// Floating / auxiliary editor OS windows detached from main workbench windows.
+    auxiliary_windows: HashMap<WindowId, ManagedAuxiliaryWindow>,
+    aux_id_to_winit: HashMap<(WindowId, AuxiliaryWindowId), WindowId>,
     window_manager: WindowManager,
     ipc_server: Option<SingleInstanceIpcServer>,
     proxy: EventLoopProxy<DesktopWakeEvent>,
@@ -1509,6 +2117,10 @@ struct DesktopApp {
     /// The application menu; it must outlive the event loop.
     #[cfg(target_os = "macos")]
     native_menu: Option<muda::Menu>,
+    #[cfg(target_os = "macos")]
+    macos_menu_tracker: NativeMenuSyncTracker,
+    #[cfg(target_os = "macos")]
+    last_macos_menu_window: Option<(WindowId, u64)>,
 }
 
 impl DesktopApp {
@@ -1531,6 +2143,8 @@ impl DesktopApp {
             initial_window: Some(bootstrapped.window),
             windows: HashMap::new(),
             logical_to_winit: HashMap::new(),
+            auxiliary_windows: HashMap::new(),
+            aux_id_to_winit: HashMap::new(),
             window_manager: WindowManager::new(),
             ipc_server,
             proxy,
@@ -1545,21 +2159,42 @@ impl DesktopApp {
             driver_result: None,
             #[cfg(target_os = "macos")]
             native_menu: None,
+            #[cfg(target_os = "macos")]
+            macos_menu_tracker: NativeMenuSyncTracker::new(),
+            #[cfg(target_os = "macos")]
+            last_macos_menu_window: None,
         }
     }
 
     #[cfg(target_os = "macos")]
-    fn install_native_menu(&mut self) {
-        if self.native_menu.is_some() {
-            return;
-        }
-        let Some(win) = self.windows.values().next() else {
+    fn sync_native_menu(&mut self) {
+        let target_id = self
+            .windows
+            .iter()
+            .find(|(_, w)| w.focused || w.os_window.has_focus())
+            .or_else(|| self.windows.iter().next())
+            .map(|(&id, _)| id);
+        let Some(target_id) = target_id else {
             return;
         };
-        let model = crate::native_menu::menu_model(
-            &rustcode_workbench::titlebar::TitleBarView::default_menus(),
-            &win.window.keybindings,
-        );
+        let state_key = self
+            .windows
+            .get(&target_id)
+            .map(compute_menu_sync_state_key)
+            .unwrap_or(0);
+        if self.native_menu.is_some()
+            && self.last_macos_menu_window == Some((target_id, state_key))
+        {
+            return;
+        }
+        self.last_macos_menu_window = Some((target_id, state_key));
+        let Some(win) = self.windows.get_mut(&target_id) else {
+            return;
+        };
+        let model = crate::native_menu::menu_model_for_window(&mut win.window);
+        if !self.macos_menu_tracker.should_apply(true, &model) && self.native_menu.is_some() {
+            return;
+        }
         let proxy = self.proxy.clone();
         match crate::native_menu::install(&model, move |command| {
             let _ = proxy.send_event(DesktopWakeEvent::MenuCommand(command));
@@ -1746,6 +2381,12 @@ impl DesktopApp {
                 }
             });
         let initial_focused = created.has_focus();
+        let initial_zen_fs = wb_window.zen_mode_fullscreen_desired();
+        #[cfg(windows)]
+        let win_subclass = windows_subclass::WindowsSubclassHandle::install(
+            &created,
+            self.proxy.clone(),
+        );
         let mut initial_damage = DamageTracker::new();
         initial_damage.mark_damaged();
         let mut managed = ManagedDesktopWindow {
@@ -1778,6 +2419,16 @@ impl DesktopApp {
             caret_blink_on: true,
             last_caret_blink: Instant::now(),
             cached_solid_cursor: (u64::MAX, false),
+            zen_fullscreen_active: initial_zen_fs,
+            pre_zen_fullscreen: initial_zen_fs.then_some(false),
+            #[cfg(not(target_os = "macos"))]
+            last_menu_sync_key: u64::MAX,
+            #[cfg(not(target_os = "macos"))]
+            native_menu_tracker: NativeMenuSyncTracker::new(),
+            #[cfg(windows)]
+            win_subclass,
+            #[cfg(windows)]
+            win32_menu: None,
             damage: initial_damage,
             coalescer: InputCoalescer::default(),
             last_animation_frame: None,
@@ -1785,6 +2436,7 @@ impl DesktopApp {
             last_presented_stats: RenderFrameStats::default(),
             last_presented_scene: None,
         };
+        sync_native_window_state(&mut managed);
         sync_ime_state(&mut managed);
         self.windows.insert(winit_id, managed);
         self.schedule_dirty = true;
@@ -1808,6 +2460,8 @@ impl DesktopApp {
                 .with_argv_path(app_paths.argv_file())
                 .with_user_settings_path(app_paths.settings_file.clone())
                 .with_user_keybindings_path(app_paths.keybindings_file.clone());
+            let _ = window.load_user_snippets_from_dir(&app_paths.user_data_dir.join("snippets"));
+            window.set_local_history_root(app_paths.user_data_dir.join("History"));
             if let Some(bridge) = &window.language_bridge {
                 crate::runtime::configure_window_ext_host_bridge(
                     bridge,
@@ -1929,7 +2583,36 @@ impl DesktopApp {
         }
     }
 
+    fn close_auxiliary_windows_for_owner(&mut self, owner_id: WindowId) {
+        let aux_winit_ids: Vec<(AuxiliaryWindowId, WindowId)> = self
+            .aux_id_to_winit
+            .iter()
+            .filter_map(|(&(owner, aux_id), &winit_id)| {
+                (owner == owner_id).then_some((aux_id, winit_id))
+            })
+            .collect();
+        for (aux_id, winit_id) in aux_winit_ids {
+            self.aux_id_to_winit.remove(&(owner_id, aux_id));
+            self.auxiliary_windows.remove(&winit_id);
+        }
+    }
+
+    fn finish_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.perform_global_shutdown();
+        self.auxiliary_windows.clear();
+        self.aux_id_to_winit.clear();
+        self.windows.clear();
+        self.logical_to_winit.clear();
+        // On Windows winit 0.30, `wait_for_messages` runs `wait_for_messages_impl` immediately
+        // after `about_to_wait` returns without re-checking `exit_code()`. Setting
+        // `ControlFlow::Poll` guarantees zero-timeout wakeup so `event_loop.exit()` returns
+        // immediately instead of hanging in `MsgWaitForMultipleObjectsEx(INFINITE)`.
+        event_loop.set_control_flow(ControlFlow::Poll);
+        event_loop.exit();
+    }
+
     fn close_window(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId) {
+        self.close_auxiliary_windows_for_owner(window_id);
         let will_exit = self.windows.len() <= 1;
         if let Some(mut win) = self.windows.remove(&window_id) {
             if !win.shutdown_done {
@@ -1953,8 +2636,7 @@ impl DesktopApp {
             }
         }
         if self.windows.is_empty() {
-            self.perform_global_shutdown();
-            event_loop.exit();
+            self.finish_and_exit(event_loop);
         }
     }
 
@@ -2035,8 +2717,7 @@ impl DesktopApp {
             )
             .map(|_| ())
         }));
-        self.perform_global_shutdown();
-        event_loop.exit();
+        self.finish_and_exit(event_loop);
     }
 
     fn process_ipc_requests(&mut self, event_loop: &ActiveEventLoop) {
@@ -2113,6 +2794,539 @@ impl DesktopApp {
             self.request_quit(event_loop);
         }
         self.open_requested_folders();
+        self.drain_auxiliary_windows(event_loop);
+    }
+
+    fn open_entry_in_auxiliary_host(
+        host: &mut WorkbenchWindow,
+        entry: &rustcode_workbench::layout::auxiliary::AuxiliaryEditorEntry,
+    ) {
+        if rustcode_platform::is_file_uri(&entry.uri) {
+            let path = rustcode_platform::file_uri_to_path(&entry.uri);
+            if path.is_file() {
+                host.open_path(&path, false);
+            } else {
+                host.open_file(&entry.uri, &entry.title, "", false);
+            }
+        } else {
+            host.open_file(&entry.uri, &entry.title, "", false);
+        }
+        if let Some(ed) = host.view.editor_area.active_editor_mut() {
+            let line_count = ed.buffer.read().line_count().max(1);
+            let line = entry.cursor_line.min(line_count - 1);
+            ed.set_primary_position(rustcode_editor::Position::new(line, entry.cursor_column));
+        }
+    }
+
+    fn spawn_auxiliary_os_window(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        owner_id: WindowId,
+        aux_id: AuxiliaryWindowId,
+        bounds: AuxiliaryWindowBounds,
+        initial_uri: &str,
+    ) {
+        if let Some(&existing_winit) = self.aux_id_to_winit.get(&(owner_id, aux_id)) {
+            if let Some(aux_win) = self.auxiliary_windows.get(&existing_winit) {
+                aux_win.os_window.focus_window();
+            }
+            return;
+        }
+        let Some(owner) = self.windows.get(&owner_id) else {
+            return;
+        };
+        let spec = owner.window.auxiliary_windows().window(aux_id).cloned();
+        let title = spec
+            .as_ref()
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| "RustCode".to_string());
+
+        let mut host = WorkbenchWindow::new(
+            owner.window.theme.clone(),
+            owner.window.keybindings.clone(),
+            owner.window.commands.clone(),
+            owner.window.context_keys.clone(),
+        )
+        .with_config(owner.window.config.clone())
+        .with_file_system(Arc::clone(&owner.window.file_system))
+        .with_storage_backend(Arc::clone(&self.storage_backend))
+        .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
+        .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
+        host.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
+        host.set_wake_callback(self.make_wake_callback());
+        host.view.layout.mutate(|l| {
+            l.sidebar_visible = false;
+            l.secondary_sidebar_visible = false;
+            l.panel_visible = false;
+            l.title_bar_visible = false;
+            l.status_bar_visible = false;
+            l.activity_bar_location = ActivityBarLocation::Hidden;
+        });
+
+        if let Some(ref s) = spec {
+            for entry in &s.editors {
+                Self::open_entry_in_auxiliary_host(&mut host, entry);
+                if let Some(src_ed) = owner.window.view.editor_area.any_editor_for_uri(&entry.uri) {
+                    if src_ed.is_dirty() && !src_ed.is_large_file() {
+                        let text = src_ed.text();
+                        let pos = src_ed.primary_position();
+                        host.view
+                            .editor_area
+                            .for_each_editor_for_uri_mut(&entry.uri, |ed| {
+                                *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&text);
+                                if let Some(sh) = ed.syntax_highlighter.lock().as_mut() {
+                                    sh.invalidate_all();
+                                }
+                                if let Some(doc) = &ed.document {
+                                    let mut d = doc.write();
+                                    d.version_id = d.version_id.wrapping_add(1);
+                                    d.is_dirty = true;
+                                }
+                                ed.set_primary_position(pos);
+                            });
+                        host.view.editor_area.sync_dirty_states();
+                    }
+                }
+            }
+        } else if rustcode_platform::is_file_uri(initial_uri) {
+            let p = rustcode_platform::file_uri_to_path(initial_uri);
+            if p.is_file() {
+                host.open_path(&p, false);
+            } else {
+                host.open_file(initial_uri, initial_uri, "", false);
+            }
+        } else {
+            host.open_file(initial_uri, initial_uri, "", false);
+        }
+
+        let width = f64::from(bounds.width.max(320.0));
+        let height = f64::from(bounds.height.max(240.0));
+        let attrs = WindowAttributes::default()
+            .with_title(title.clone())
+            .with_inner_size(LogicalSize::new(width, height))
+            .with_position(LogicalPosition::new(
+                f64::from(bounds.x),
+                f64::from(bounds.y),
+            ))
+            .with_decorations(true);
+
+        let Ok(created) = event_loop.create_window(attrs).map(Arc::new) else {
+            return;
+        };
+        let scale = sanitize_scale_factor(created.scale_factor() as f32);
+        let phys = created.inner_size();
+        let logical_bounds = safe_logical_bounds(phys.width, phys.height, scale);
+        let surface = match WgpuRenderSurface::new_for_window(
+            Arc::clone(&created),
+            phys.width,
+            phys.height,
+            scale,
+        ) {
+            Ok(s) => Some(s),
+            Err(_) => WgpuRenderSurface::new_for_window_software(
+                Arc::clone(&created),
+                phys.width,
+                phys.height,
+                scale,
+            )
+            .ok(),
+        };
+
+        let winit_id = created.id();
+        let mut damage = DamageTracker::new();
+        damage.mark_damaged();
+        let focused = created.has_focus();
+        self.aux_id_to_winit.insert((owner_id, aux_id), winit_id);
+        self.auxiliary_windows.insert(
+            winit_id,
+            ManagedAuxiliaryWindow {
+                owner_window_id: owner_id,
+                aux_id,
+                os_window: created,
+                surface,
+                host_window: host,
+                scale_factor: scale,
+                bounds: logical_bounds,
+                modifiers: Modifiers::none(),
+                cursor_pos: Point::zero(),
+                click_tracker: ClickTracker::default(),
+                start_instant: Instant::now(),
+                occluded: false,
+                minimized: phys.width == 0 || phys.height == 0,
+                focused,
+                last_cursor: CursorIcon::Default,
+                last_os_title: title,
+                damage,
+                coalescer: InputCoalescer::default(),
+            },
+        );
+    }
+
+    fn drain_auxiliary_windows(&mut self, event_loop: &ActiveEventLoop) {
+        let events_by_owner: Vec<(WindowId, Vec<AuxiliaryWindowEvent>)> = self
+            .windows
+            .iter_mut()
+            .filter_map(|(&wid, win)| {
+                let evs = win.window.drain_auxiliary_window_events();
+                (!evs.is_empty()).then_some((wid, evs))
+            })
+            .collect();
+
+        for (owner_id, events) in events_by_owner {
+            for ev in events {
+                match ev {
+                    AuxiliaryWindowEvent::Created {
+                        id,
+                        bounds,
+                        initial_uri,
+                    } => {
+                        self.spawn_auxiliary_os_window(
+                            event_loop,
+                            owner_id,
+                            id,
+                            bounds,
+                            &initial_uri,
+                        );
+                    }
+                    AuxiliaryWindowEvent::EditorMovedIn { id, uri } => {
+                        let spec = self
+                            .windows
+                            .get(&owner_id)
+                            .and_then(|w| w.window.auxiliary_windows().window(id).cloned());
+                        if let Some(&winit_id) = self.aux_id_to_winit.get(&(owner_id, id)) {
+                            if let Some(aux_win) = self.auxiliary_windows.get_mut(&winit_id) {
+                                if let Some(entry) = spec
+                                    .as_ref()
+                                    .and_then(|s| s.editors.iter().find(|e| e.uri == uri))
+                                {
+                                    Self::open_entry_in_auxiliary_host(
+                                        &mut aux_win.host_window,
+                                        entry,
+                                    );
+                                }
+                                if let Some(ref s) = spec {
+                                    if s.title != aux_win.last_os_title {
+                                        aux_win.os_window.set_title(&s.title);
+                                        aux_win.last_os_title = s.title.clone();
+                                    }
+                                }
+                                aux_win.os_window.focus_window();
+                                aux_win.damage.mark_damaged();
+                            }
+                        } else if let Some(s) = spec {
+                            self.spawn_auxiliary_os_window(event_loop, owner_id, id, s.bounds, &uri);
+                        }
+                    }
+                    AuxiliaryWindowEvent::EditorReattached { from_window, entry } => {
+                        if let Some(&winit_id) = self.aux_id_to_winit.get(&(owner_id, from_window)) {
+                            let dirty_override = self
+                                .auxiliary_windows
+                                .get_mut(&winit_id)
+                                .and_then(|aux_win| {
+                                    let snap = aux_win
+                                        .host_window
+                                        .view
+                                        .editor_area
+                                        .any_editor_for_uri(&entry.uri)
+                                        .filter(|ed| ed.is_dirty() && !ed.is_large_file())
+                                        .map(|ed| (ed.text(), ed.primary_position()));
+                                    let gid = aux_win
+                                        .host_window
+                                        .view
+                                        .editor_area
+                                        .model
+                                        .active_group_id();
+                                    if let Some(tab_idx) = aux_win
+                                        .host_window
+                                        .view
+                                        .editor_area
+                                        .model
+                                        .current_group_ref()
+                                        .tabs
+                                        .iter()
+                                        .position(|t| t.uri == entry.uri)
+                                    {
+                                        aux_win
+                                            .host_window
+                                            .view
+                                            .editor_area
+                                            .close_tab_in_group(gid, tab_idx);
+                                    }
+                                    aux_win.damage.mark_damaged();
+                                    snap
+                                });
+                            if let Some((text, pos)) = dirty_override {
+                                if let Some(owner) = self.windows.get_mut(&owner_id) {
+                                    owner
+                                        .window
+                                        .view
+                                        .editor_area
+                                        .for_each_editor_for_uri_mut(&entry.uri, |ed| {
+                                            *ed.buffer.write() =
+                                                rustcode_editor::PieceTable::from_str(&text);
+                                            if let Some(sh) = ed.syntax_highlighter.lock().as_mut()
+                                            {
+                                                sh.invalidate_all();
+                                            }
+                                            if let Some(doc) = &ed.document {
+                                                let mut d = doc.write();
+                                                d.version_id = d.version_id.wrapping_add(1);
+                                                d.is_dirty = true;
+                                            }
+                                            ed.set_primary_position(pos);
+                                        });
+                                    owner.window.view.editor_area.sync_dirty_states();
+                                    owner.damage.mark_damaged();
+                                }
+                            }
+                        }
+                    }
+                    AuxiliaryWindowEvent::Closed { id, .. } => {
+                        if let Some(winit_id) = self.aux_id_to_winit.remove(&(owner_id, id)) {
+                            self.auxiliary_windows.remove(&winit_id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_auxiliary_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
+        if matches!(event, WindowEvent::CloseRequested) {
+            let Some(aux_win) = self.auxiliary_windows.remove(&window_id) else {
+                return;
+            };
+            self.aux_id_to_winit
+                .remove(&(aux_win.owner_window_id, aux_win.aux_id));
+
+            // Capture any unsaved edits performed inside the auxiliary OS window so reattach
+            // preserves them cleanly back into the main workbench window.
+            let mut dirty_snapshots: Vec<(String, String, rustcode_editor::Position)> = Vec::new();
+            for (uri, ed) in &aux_win.host_window.view.editor_area.editors {
+                if ed.is_dirty() && !ed.is_large_file() {
+                    dirty_snapshots.push((uri.clone(), ed.text(), ed.primary_position()));
+                }
+            }
+
+            if let Some(owner) = self.windows.get_mut(&aux_win.owner_window_id) {
+                owner.window.on_auxiliary_window_closed(aux_win.aux_id, true);
+                let _ = owner.window.drain_auxiliary_window_events();
+                for (uri, text, pos) in dirty_snapshots {
+                    owner
+                        .window
+                        .view
+                        .editor_area
+                        .for_each_editor_for_uri_mut(&uri, |ed| {
+                            *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&text);
+                            if let Some(sh) = ed.syntax_highlighter.lock().as_mut() {
+                                sh.invalidate_all();
+                            }
+                            if let Some(doc) = &ed.document {
+                                let mut d = doc.write();
+                                d.version_id = d.version_id.wrapping_add(1);
+                                d.is_dirty = true;
+                            }
+                            ed.set_primary_position(pos);
+                        });
+                }
+                owner.window.view.editor_area.sync_dirty_states();
+                after_user_action(owner);
+                self.schedule_dirty = true;
+            }
+            return;
+        }
+
+        let Some(aux_win) = self.auxiliary_windows.get_mut(&window_id) else {
+            return;
+        };
+        let owner_id = aux_win.owner_window_id;
+        let aux_id = aux_win.aux_id;
+        let mut updated_bounds: Option<AuxiliaryWindowBounds> = None;
+        let mut focused_changed: Option<bool> = None;
+
+        match event {
+            WindowEvent::Resized(new_size) => {
+                aux_win.minimized = new_size.width == 0 || new_size.height == 0;
+                aux_win.bounds =
+                    safe_logical_bounds(new_size.width, new_size.height, aux_win.scale_factor);
+                if let Some(surface) = &mut aux_win.surface {
+                    surface.resize(new_size.width, new_size.height, aux_win.scale_factor);
+                }
+                if !aux_win.minimized {
+                    aux_win.damage.mark_damaged();
+                    let pos = aux_win
+                        .os_window
+                        .outer_position()
+                        .ok()
+                        .map(|p| p.to_logical::<f32>(f64::from(aux_win.scale_factor)))
+                        .unwrap_or_else(|| LogicalPosition::new(0.0, 0.0));
+                    updated_bounds = Some(AuxiliaryWindowBounds {
+                        x: pos.x,
+                        y: pos.y,
+                        width: aux_win.bounds.width(),
+                        height: aux_win.bounds.height(),
+                    });
+                } else {
+                    aux_win.damage.reset_redraw_pending();
+                }
+            }
+            WindowEvent::Moved(phys_pos) => {
+                if !aux_win.minimized && aux_win.bounds.is_finite_positive() {
+                    let logical = phys_pos.to_logical::<f32>(f64::from(aux_win.scale_factor));
+                    updated_bounds = Some(AuxiliaryWindowBounds {
+                        x: logical.x,
+                        y: logical.y,
+                        width: aux_win.bounds.width(),
+                        height: aux_win.bounds.height(),
+                    });
+                }
+            }
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                aux_win.scale_factor = sanitize_scale_factor(scale_factor as f32);
+                let phys = aux_win.os_window.inner_size();
+                aux_win.minimized = phys.width == 0 || phys.height == 0;
+                aux_win.bounds = safe_logical_bounds(phys.width, phys.height, aux_win.scale_factor);
+                if let Some(surface) = &mut aux_win.surface {
+                    surface.resize(phys.width, phys.height, aux_win.scale_factor);
+                }
+                aux_win.damage.mark_damaged();
+            }
+            WindowEvent::Occluded(occluded) => {
+                aux_win.occluded = occluded;
+                if occluded {
+                    aux_win.damage.reset_redraw_pending();
+                } else {
+                    aux_win.damage.mark_damaged();
+                }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                if aux_win
+                    .host_window
+                    .apply_os_theme_changed(matches!(theme, Theme::Dark))
+                {
+                    aux_win.damage.mark_damaged();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                aux_win.focused = focused;
+                focused_changed = Some(focused);
+                if !focused {
+                    let _ = aux_win.host_window.on_window_blur_auto_save();
+                }
+                aux_win.damage.mark_damaged();
+            }
+            WindowEvent::ModifiersChanged(mods) => {
+                aux_win.modifiers = translate_winit_modifiers(mods.state());
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                let scan_code = winit_physical_key_to_scan_code(event.physical_key);
+                if let Some(input_ev) = translate_winit_key_event(
+                    &event.logical_key,
+                    Some(event.physical_key),
+                    event.text.as_deref(),
+                    event.state,
+                    aux_win.modifiers,
+                ) {
+                    aux_win.host_window.dispatch_event_with_scan_code(
+                        &input_ev,
+                        scan_code,
+                        aux_win.bounds,
+                    );
+                    aux_win.damage.mark_damaged();
+                }
+            }
+            WindowEvent::Ime(ime) => {
+                if let Some(input_ev) = translate_winit_ime(&ime) {
+                    aux_win.host_window.dispatch_event(&input_ev, aux_win.bounds);
+                    aux_win.damage.mark_damaged();
+                }
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let scale = aux_win.scale_factor as f64;
+                let logical = Point::new(
+                    (position.x / scale) as f32,
+                    (position.y / scale) as f32,
+                );
+                aux_win.cursor_pos = logical;
+                aux_win.coalescer.push_cursor_move(logical);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if let Some(btn) = translate_winit_mouse_button(button) {
+                    let input_ev = match state {
+                        ElementState::Pressed => {
+                            let ts_ms = aux_win.start_instant.elapsed().as_millis() as u64;
+                            let count = aux_win
+                                .click_tracker
+                                .register_click(btn, aux_win.cursor_pos, ts_ms);
+                            InputEvent::MouseDown(
+                                MouseEvent::new(aux_win.cursor_pos, btn)
+                                    .with_click_count(count)
+                                    .with_modifiers(aux_win.modifiers),
+                            )
+                        }
+                        ElementState::Released => InputEvent::MouseUp(
+                            MouseEvent::new(aux_win.cursor_pos, btn)
+                                .with_modifiers(aux_win.modifiers),
+                        ),
+                    };
+                    aux_win.host_window.dispatch_event(&input_ev, aux_win.bounds);
+                    aux_win.damage.mark_damaged();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let line_h = aux_win.host_window.font_metrics.line_height;
+                let scroll_ev = translate_winit_mouse_wheel(
+                    delta,
+                    aux_win.cursor_pos,
+                    aux_win.modifiers,
+                    line_h,
+                    aux_win.scale_factor,
+                );
+                aux_win.host_window.dispatch_event(&scroll_ev, aux_win.bounds);
+                aux_win.damage.mark_damaged();
+            }
+            WindowEvent::RedrawRequested => {
+                aux_win.damage.begin_paint();
+                if let Some(pos) = aux_win.coalescer.take_cursor_move() {
+                    let mv = InputEvent::MouseMove(MouseMoveEvent { position: pos });
+                    aux_win.host_window.dispatch_event(&mv, aux_win.bounds);
+                    let icon = cursor_shape_to_winit(
+                        aux_win
+                            .host_window
+                            .view
+                            .cursor_shape_at(aux_win.cursor_pos, aux_win.bounds),
+                    );
+                    if icon != aux_win.last_cursor {
+                        aux_win.last_cursor = icon;
+                        aux_win.os_window.set_cursor(icon);
+                    }
+                }
+                if !aux_win.occluded
+                    && !aux_win.minimized
+                    && aux_win.bounds.is_finite_positive()
+                {
+                    if let Some(surface) = &mut aux_win.surface {
+                        let sz = surface.size();
+                        if sz.width > 0.0 && sz.height > 0.0 {
+                            let scene = aux_win.host_window.build_scene(sz);
+                            surface.render_scene(&scene);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(bounds) = updated_bounds {
+            if let Some(owner) = self.windows.get_mut(&owner_id) {
+                let _ = owner.window.update_auxiliary_window_bounds(aux_id, bounds);
+            }
+        }
+        if focused_changed == Some(true) {
+            if let Some(owner) = self.windows.get_mut(&owner_id) {
+                let _ = owner.window.auxiliary_windows_mut().focus_window(aux_id);
+            }
+        }
     }
 
     /// Open the folders picked in a window. One that another window has open is focused
@@ -2126,13 +3340,20 @@ impl DesktopApp {
         for (id, path) in requests {
             let owner = self.windows.iter().find(|(&other, win)| {
                 other != id
-                    && win
-                        .window
-                        .view
-                        .workspace
-                        .folders()
-                        .iter()
-                        .any(|f| rustcode_platform::paths_equivalent(&f.path, &path))
+                    && (if is_code_workspace_file(&path) {
+                        win.window
+                            .view
+                            .workspace
+                            .workspace_file()
+                            .is_some_and(|f| rustcode_platform::paths_equivalent(f, &path))
+                    } else {
+                        win.window
+                            .view
+                            .workspace
+                            .folders()
+                            .iter()
+                            .any(|f| rustcode_platform::paths_equivalent(&f.path, &path))
+                    })
             });
             if let Some((_, win)) = owner {
                 win.os_window.set_minimized(false);
@@ -2142,7 +3363,17 @@ impl DesktopApp {
             let Some(win) = self.windows.get_mut(&id) else {
                 continue;
             };
-            win.window.open_workspace(&path);
+            if is_code_workspace_file(&path) {
+                if let Err(err) = win.window.open_workspace_file(&path) {
+                    win.window.view.notifications.push_builtin_info(
+                        "builtin:openWorkspace",
+                        &format!("Failed to open workspace '{}': {err}", path.display()),
+                        &[],
+                    );
+                }
+            } else {
+                win.window.open_workspace(&path);
+            }
             win.window.restore_workspace_backups();
             let _ = win.window.maybe_show_startup_trust_prompt();
             let roots = win
@@ -2180,8 +3411,7 @@ impl DesktopApp {
                 return;
             }
         }
-        self.perform_global_shutdown();
-        event_loop.exit();
+        self.finish_and_exit(event_loop);
     }
 
     fn has_immediate_runtime_request(&self) -> bool {
@@ -2192,6 +3422,9 @@ impl DesktopApp {
                 || !win.window.pending_update_requests.is_empty()
                 || !win.window.pending_migration_requests.is_empty()
                 || !win.window.command_sink.pending_commands.lock().is_empty()
+                || win.window.dap_client.is_some()
+                || win.window.has_active_background_work()
+                || !win.window.auxiliary_windows().windows().is_empty()
         })
     }
 
@@ -2232,6 +3465,11 @@ impl DesktopApp {
         self.process_ipc_requests(event_loop);
         self.drain_window_spawn_or_close(event_loop);
         self.drive_test(event_loop);
+        if event_loop.exiting() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        self.sync_native_menu();
 
         let now = Instant::now();
         let mut next_tick: Option<Instant> = None;
@@ -2240,11 +3478,13 @@ impl DesktopApp {
         {
             next_tick = Some(now + RUNTIME_COALESCE_DELAY);
         }
+        let min_wake = now + Duration::from_millis(16);
         for win in self.windows.values() {
             if let Some(due) = self.runtime_loop.next_wake_deadline(&win.window, now) {
+                let safe_due = due.max(min_wake);
                 next_tick = Some(match next_tick {
-                    Some(cur) => cur.min(due),
-                    None => due,
+                    Some(cur) => cur.min(safe_due),
+                    None => safe_due,
                 });
             }
         }
@@ -2273,8 +3513,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             let restored = initial.backup_service.workspace_dir();
             if let Err(err) = self.spawn_os_window(event_loop, initial) {
                 eprintln!("{err}");
-                self.perform_global_shutdown();
-                event_loop.exit();
+                self.finish_and_exit(event_loop);
                 return;
             }
             if self.smoke.is_some() {
@@ -2288,7 +3527,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         }
 
         #[cfg(target_os = "macos")]
-        self.install_native_menu();
+        self.sync_native_menu();
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: DesktopWakeEvent) {
@@ -2313,6 +3552,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     after_user_action(win);
                     self.schedule_dirty = true;
                 }
+                self.drain_window_spawn_or_close(event_loop);
+                #[cfg(target_os = "macos")]
+                self.sync_native_menu();
             }
             DesktopWakeEvent::IpcOpenRequest => {
                 self.process_ipc_requests(event_loop);
@@ -2361,6 +3603,11 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         window_id: WindowId,
         event: WindowEvent,
     ) {
+        if self.auxiliary_windows.contains_key(&window_id) {
+            self.handle_auxiliary_window_event(window_id, event);
+            return;
+        }
+
         if let Some(win) = self.windows.get_mut(&window_id) {
             win.accesskit_adapter.process_event(&win.os_window, &event);
         }
@@ -2458,6 +3705,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let _ = flush_coalesced_input(win);
+                let scan_code = winit_physical_key_to_scan_code(event.physical_key);
                 if let Some(input_ev) = translate_winit_key_event(
                     &event.logical_key,
                     Some(event.physical_key),
@@ -2465,7 +3713,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     event.state,
                     win.modifiers,
                 ) {
-                    deliver_input(win, &input_ev);
+                    deliver_input_with_scan_code(win, &input_ev, scan_code);
                     mark_schedule_dirty = true;
                 }
             }
@@ -2494,10 +3742,46 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 if flush_coalesced_input(win) {
                     mark_schedule_dirty = true;
                 }
+                let mut hover_cleared = false;
                 if win.window.view.title_bar.hovered_menu_index.take().is_some() {
-                    win.damage.mark_damaged();
+                    hover_cleared = true;
+                }
+                if win
+                    .window
+                    .view
+                    .title_bar
+                    .hovered_dropdown_index
+                    .take()
+                    .is_some()
+                {
+                    hover_cleared = true;
+                }
+                if win
+                    .window
+                    .view
+                    .title_bar
+                    .hovered_submenu_index
+                    .take()
+                    .is_some()
+                {
+                    hover_cleared = true;
                 }
                 if win.window.view.search_view.clear_hover() {
+                    hover_cleared = true;
+                }
+                if win.window.view.explorer.tree_hovered {
+                    win.window.view.explorer.tree_hovered = false;
+                    hover_cleared = true;
+                }
+                if win.window.view.explorer.hovered_drop_dir.take().is_some() {
+                    hover_cleared = true;
+                }
+                if let Some(menu) = &mut win.window.view.status_bar.context_menu {
+                    if menu.hovered_index.take().is_some() {
+                        hover_cleared = true;
+                    }
+                }
+                if hover_cleared {
                     win.damage.mark_damaged();
                 }
                 if win.last_cursor != CursorIcon::Default {
@@ -2627,6 +3911,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.window.view.set_caret_blink_visible(true);
                 }
                 self.runtime_loop.on_window_blur(&mut win.window);
+                let _ = win.window.on_window_blur_auto_save();
                 sync_accessibility_tree(win);
                 win.damage.mark_damaged();
                 mark_schedule_dirty = true;
@@ -2791,9 +4076,8 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         if smoke_finished {
             self.smoke = None;
             smoke_trace("shutting down");
-            self.perform_global_shutdown();
+            self.finish_and_exit(event_loop);
             smoke_trace("leaving the event loop");
-            event_loop.exit();
             return;
         }
 
@@ -2805,9 +4089,17 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
         }
         self.drain_window_spawn_or_close(event_loop);
+        #[cfg(target_os = "macos")]
+        if focus_gained || mark_schedule_dirty {
+            self.sync_native_menu();
+        }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if event_loop.exiting() {
+            event_loop.set_control_flow(ControlFlow::Poll);
+            return;
+        }
         if self.windows.is_empty() {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
@@ -2846,6 +4138,10 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         let timer_due = self.next_runtime_tick.is_some_and(|due| now >= due);
         if self.runtime_tick_requested || timer_due || driver_idle_due {
             self.run_runtime_tick(event_loop);
+            if event_loop.exiting() {
+                event_loop.set_control_flow(ControlFlow::Poll);
+                return;
+            }
             if self.windows.is_empty() {
                 return;
             }
@@ -2886,7 +4182,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             }
         }
 
-        // 5. Issue at most one OS redraw request per damaged, presentable window.
+        // 5. Issue at most one OS redraw request per damaged, presentable window (main + auxiliary).
         let mut any_redraw_pending = false;
         for win in self.windows.values_mut() {
             let can_present = can_present_window(win);
@@ -2894,6 +4190,16 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 win.request_redraw();
             }
             any_redraw_pending |= win.damage.is_redraw_requested();
+        }
+        for aux_win in self.auxiliary_windows.values_mut() {
+            let can_present = !aux_win.occluded
+                && !aux_win.minimized
+                && !aux_win.os_window.is_minimized().unwrap_or(false)
+                && aux_win.bounds.is_finite_positive();
+            if aux_win.damage.take_redraw_request(can_present) {
+                aux_win.os_window.request_redraw();
+            }
+            any_redraw_pending |= aux_win.damage.is_redraw_requested();
         }
 
         // 6. Sleep cleanly until the next genuine event or timer (NEVER ControlFlow::Poll).

@@ -135,6 +135,7 @@ pub struct DebugConsoleView {
     pub history_index: Option<usize>,
     pub completions: Vec<DapCompletionItem>,
     pub completion_selected: usize,
+    pub completion_scroll_offset: usize,
     pub completions_open: bool,
     pub variable_children: HashMap<u32, Vec<Variable>>,
     pub expanded_var_refs: HashSet<u32>,
@@ -169,6 +170,7 @@ impl DebugConsoleView {
             history_index: None,
             completions: Vec::new(),
             completion_selected: 0,
+            completion_scroll_offset: 0,
             completions_open: false,
             variable_children: HashMap::new(),
             expanded_var_refs: HashSet::new(),
@@ -273,6 +275,7 @@ impl DebugConsoleView {
     pub fn set_completions(&mut self, items: Vec<DapCompletionItem>) {
         self.completions = items;
         self.completion_selected = 0;
+        self.completion_scroll_offset = 0;
         self.completions_open = !self.completions.is_empty();
     }
 
@@ -280,6 +283,22 @@ impl DebugConsoleView {
         self.completions_open = false;
         self.completions.clear();
         self.completion_selected = 0;
+        self.completion_scroll_offset = 0;
+    }
+
+    fn ensure_completion_selected_visible(&mut self) {
+        const MAX_VISIBLE: usize = 6;
+        if self.completions.len() <= MAX_VISIBLE {
+            self.completion_scroll_offset = 0;
+            return;
+        }
+        if self.completion_selected < self.completion_scroll_offset {
+            self.completion_scroll_offset = self.completion_selected;
+        } else if self.completion_selected >= self.completion_scroll_offset + MAX_VISIBLE {
+            self.completion_scroll_offset = self.completion_selected + 1 - MAX_VISIBLE;
+        }
+        let max_start = self.completions.len().saturating_sub(MAX_VISIBLE);
+        self.completion_scroll_offset = self.completion_scroll_offset.min(max_start);
     }
 
     /// Accept the selected DAP completion item into `self.input_text`, honoring `start`/`length` when supplied.
@@ -728,10 +747,26 @@ impl View for DebugConsoleView {
                         .with_border_edges(theme.panel_border, Edges::all(1.0))
                         .with_corner_radius(3.0),
                 );
-                for (i, item) in self.completions.iter().take(shown).enumerate() {
-                    let iy = popup_rect.min_y() + 2.0 + i as f32 * item_h;
+                let max_start = self.completions.len().saturating_sub(shown);
+                let mut win_start = self.completion_scroll_offset.min(max_start);
+                if self.completion_selected < win_start {
+                    win_start = self.completion_selected;
+                } else if self.completion_selected >= win_start + shown {
+                    win_start = (self.completion_selected + 1).saturating_sub(shown);
+                }
+                win_start = win_start.min(max_start);
+
+                for (row_idx, (real_idx, item)) in self
+                    .completions
+                    .iter()
+                    .enumerate()
+                    .skip(win_start)
+                    .take(shown)
+                    .enumerate()
+                {
+                    let iy = popup_rect.min_y() + 2.0 + row_idx as f32 * item_h;
                     let irect = Rect::from_xywh(popup_rect.min_x() + 2.0, iy, popup_w - 4.0, item_h);
-                    if i == self.completion_selected {
+                    if real_idx == self.completion_selected {
                         scene.push_finite_quad(
                             Quad::new(irect).with_background(theme.command_palette_selected_bg),
                         );
@@ -750,7 +785,7 @@ impl View for DebugConsoleView {
                         )
                         .with_font_metrics(font),
                     );
-                    completion_targets.push((irect, i));
+                    completion_targets.push((irect, real_idx));
                 }
             }
         }
@@ -943,6 +978,7 @@ impl View for DebugConsoleView {
                         KeyCode::ArrowDown => {
                             self.completion_selected =
                                 (self.completion_selected + 1) % self.completions.len();
+                            self.ensure_completion_selected_visible();
                             return EventResult::Consumed;
                         }
                         KeyCode::ArrowUp => {
@@ -951,6 +987,7 @@ impl View for DebugConsoleView {
                             } else {
                                 self.completion_selected - 1
                             };
+                            self.ensure_completion_selected_visible();
                             return EventResult::Consumed;
                         }
                         KeyCode::Tab | KeyCode::Enter => {
@@ -1014,5 +1051,84 @@ impl View for DebugConsoleView {
             }
             _ => EventResult::Ignored,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustcode_platform::keybindings::Modifiers;
+    use rustcode_platform::render::{KeyEvent, MouseEvent};
+
+    #[test]
+    fn test_regression_debug_console_completion_popup_scrolls_past_six_items() {
+        let mut console = DebugConsoleView::new();
+        console.input_focused = true;
+        console.input_text = "it".to_string();
+        let items: Vec<DapCompletionItem> = (0..10)
+            .map(|i| DapCompletionItem {
+                label: format!("item_{i}"),
+                text: None,
+                sort_text: None,
+                detail: None,
+                item_type: None,
+                start: None,
+                length: None,
+                selection_start: None,
+                selection_length: None,
+            })
+            .collect();
+        console.set_completions(items);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 640.0, 260.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // Initially items 0..6 are shown
+        let mut scene0 = Scene::new();
+        console.render(bounds, &theme, &font, &mut scene0);
+        assert!(scene0.contains_text("item_0"));
+        assert!(!scene0.contains_text("item_7"));
+
+        // ArrowDown 7 times selects index 7 and scrolls the 6-row window
+        for _ in 0..7 {
+            assert_eq!(
+                console.handle_event(
+                    &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+                    bounds,
+                ),
+                EventResult::Consumed
+            );
+        }
+        assert_eq!(console.completion_selected, 7);
+        assert_eq!(console.completion_scroll_offset, 2);
+
+        let mut scene7 = Scene::new();
+        console.render(bounds, &theme, &font, &mut scene7);
+        assert!(scene7.contains_text("item_7"));
+        assert!(!scene7.contains_text("item_0"));
+
+        // Target cache maps clicked row to real index 7, and clicking accepts `item_7`
+        let target7 = console
+            .layout
+            .read()
+            .completion_targets
+            .iter()
+            .find(|(_, idx)| *idx == 7)
+            .map(|(r, _)| *r)
+            .expect("completion target for real index 7 must exist");
+        let click_pt = Point::new(
+            target7.min_x() + target7.width() * 0.5,
+            target7.min_y() + target7.height() * 0.5,
+        );
+        assert_eq!(
+            console.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(click_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(console.input_text, "item_7");
+        assert!(!console.completions_open);
     }
 }

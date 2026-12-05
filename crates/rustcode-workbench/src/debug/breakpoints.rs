@@ -11,7 +11,7 @@ use rustcode_protocols::dap::{
     Capabilities, DapClient, DapError, DataBreakpoint, DataBreakpointAccessType,
     ExceptionBreakpointsFilter, ExceptionFilterOptions, FunctionBreakpoint, SourceBreakpoint,
 };
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreakpointEditField {
@@ -173,6 +173,10 @@ pub struct BreakpointsSectionState {
     pub function_bp_input: String,
     pub function_bp_input_state: TextInputState,
     next_id: u64,
+    dirty_source_paths: HashSet<String>,
+    synced_source_paths: HashSet<String>,
+    function_bps_dirty_or_synced: bool,
+    data_bps_dirty_or_synced: bool,
 }
 
 impl Default for BreakpointsSectionState {
@@ -211,6 +215,10 @@ impl BreakpointsSectionState {
             function_bp_input: String::new(),
             function_bp_input_state: TextInputState::new(),
             next_id: 1,
+            dirty_source_paths: HashSet::new(),
+            synced_source_paths: HashSet::new(),
+            function_bps_dirty_or_synced: false,
+            data_bps_dirty_or_synced: false,
         }
     }
 
@@ -235,6 +243,7 @@ impl BreakpointsSectionState {
             return existing.id;
         }
         let id = self.alloc_id();
+        self.dirty_source_paths.insert(path.clone());
         self.source_breakpoints.push(ManagedSourceBreakpoint {
             id,
             path,
@@ -281,13 +290,21 @@ impl BreakpointsSectionState {
     pub fn toggle_source_enabled(&mut self, id: u64) -> Option<bool> {
         let bp = self.source_breakpoints.iter_mut().find(|b| b.id == id)?;
         bp.enabled = !bp.enabled;
-        Some(bp.enabled)
+        let enabled = bp.enabled;
+        let path = bp.path.clone();
+        self.dirty_source_paths.insert(path);
+        Some(enabled)
+    }
+
+    pub fn remove_source_breakpoint_entry(&mut self, id: u64) -> Option<ManagedSourceBreakpoint> {
+        let pos = self.source_breakpoints.iter().position(|b| b.id == id)?;
+        let removed = self.source_breakpoints.remove(pos);
+        self.dirty_source_paths.insert(removed.path.clone());
+        Some(removed)
     }
 
     pub fn remove_source_breakpoint(&mut self, id: u64) -> Option<String> {
-        let pos = self.source_breakpoints.iter().position(|b| b.id == id)?;
-        let removed = self.source_breakpoints.remove(pos);
-        Some(removed.path)
+        self.remove_source_breakpoint_entry(id).map(|b| b.path)
     }
 
     pub fn add_function_breakpoint(&mut self, name: impl Into<String>) -> Option<u64> {
@@ -299,6 +316,7 @@ impl BreakpointsSectionState {
             return Some(existing.id);
         }
         let id = self.alloc_id();
+        self.function_bps_dirty_or_synced = true;
         self.function_breakpoints.push(ManagedFunctionBreakpoint {
             id,
             name,
@@ -313,13 +331,18 @@ impl BreakpointsSectionState {
     pub fn toggle_function_enabled(&mut self, id: u64) -> Option<bool> {
         let bp = self.function_breakpoints.iter_mut().find(|b| b.id == id)?;
         bp.enabled = !bp.enabled;
+        self.function_bps_dirty_or_synced = true;
         Some(bp.enabled)
     }
 
     pub fn remove_function_breakpoint(&mut self, id: u64) -> bool {
         let prev = self.function_breakpoints.len();
         self.function_breakpoints.retain(|b| b.id != id);
-        self.function_breakpoints.len() != prev
+        let removed = self.function_breakpoints.len() != prev;
+        if removed {
+            self.function_bps_dirty_or_synced = true;
+        }
+        removed
     }
 
     pub fn update_exception_filters_from_capabilities(&mut self, caps: &Capabilities) {
@@ -397,6 +420,7 @@ impl BreakpointsSectionState {
             return existing.id;
         }
         let id = self.alloc_id();
+        self.data_bps_dirty_or_synced = true;
         self.data_breakpoints.push(ManagedDataBreakpoint {
             id,
             data_id,
@@ -413,23 +437,46 @@ impl BreakpointsSectionState {
     pub fn toggle_data_enabled(&mut self, id: u64) -> Option<bool> {
         let bp = self.data_breakpoints.iter_mut().find(|b| b.id == id)?;
         bp.enabled = !bp.enabled;
+        self.data_bps_dirty_or_synced = true;
         Some(bp.enabled)
     }
 
     pub fn remove_data_breakpoint(&mut self, id: u64) -> bool {
         let prev = self.data_breakpoints.len();
         self.data_breakpoints.retain(|b| b.id != id);
-        self.data_breakpoints.len() != prev
+        let removed = self.data_breakpoints.len() != prev;
+        if removed {
+            self.data_bps_dirty_or_synced = true;
+        }
+        removed
     }
 
     /// Global toggle: disables/enables all breakpoints without deleting them.
     pub fn toggle_global_enabled(&mut self) -> bool {
         self.global_enabled = !self.global_enabled;
+        for bp in &self.source_breakpoints {
+            self.dirty_source_paths.insert(bp.path.clone());
+        }
+        if !self.function_breakpoints.is_empty() {
+            self.function_bps_dirty_or_synced = true;
+        }
+        if !self.data_breakpoints.is_empty() {
+            self.data_bps_dirty_or_synced = true;
+        }
         self.global_enabled
     }
 
     /// Remove all source, function, and data breakpoints (and uncheck all exception filters).
     pub fn remove_all(&mut self) {
+        for bp in &self.source_breakpoints {
+            self.dirty_source_paths.insert(bp.path.clone());
+        }
+        if !self.function_breakpoints.is_empty() {
+            self.function_bps_dirty_or_synced = true;
+        }
+        if !self.data_breakpoints.is_empty() {
+            self.data_bps_dirty_or_synced = true;
+        }
         self.source_breakpoints.clear();
         self.function_breakpoints.clear();
         self.data_breakpoints.clear();
@@ -506,6 +553,8 @@ impl BreakpointsSectionState {
                         BreakpointEditField::HitCondition => bp.hit_condition = val,
                         BreakpointEditField::LogMessage => bp.log_message = val,
                     }
+                    let path = bp.path.clone();
+                    self.dirty_source_paths.insert(path);
                 }
             }
             BreakpointEditTarget::Function(id) => {
@@ -515,6 +564,7 @@ impl BreakpointsSectionState {
                         BreakpointEditField::HitCondition => bp.hit_condition = val,
                         BreakpointEditField::LogMessage => {}
                     }
+                    self.function_bps_dirty_or_synced = true;
                 }
             }
             BreakpointEditTarget::Exception(fid) => {
@@ -527,6 +577,7 @@ impl BreakpointsSectionState {
                         BreakpointEditField::HitCondition => bp.hit_condition = val,
                         BreakpointEditField::LogMessage => {}
                     }
+                    self.data_bps_dirty_or_synced = true;
                 }
             }
         }
@@ -632,9 +683,89 @@ impl BreakpointsSectionState {
             .collect()
     }
 
+    /// Reconcile a single file path's entries in `source_breakpoints` against the legacy map
+    /// (adding newly toggled-on lines and removing lines removed via editor gutter clicks while
+    /// preserving per-breakpoint enabled/condition/hit-count/logpoint metadata on remaining lines).
+    pub fn sync_path_from_legacy_map(
+        &mut self,
+        path: &str,
+        legacy: &HashMap<String, Vec<SourceBreakpoint>>,
+    ) {
+        let desired = legacy.get(path).map(Vec::as_slice).unwrap_or(&[]);
+        let before_len = self.source_breakpoints.len();
+        self.source_breakpoints.retain(|b| {
+            b.path != path
+                || desired
+                    .iter()
+                    .any(|s| s.line == b.line && s.column == b.column)
+        });
+        if self.source_breakpoints.len() != before_len {
+            self.dirty_source_paths.insert(path.to_string());
+        }
+        for sbp in desired {
+            if let Some(existing) = self
+                .source_breakpoints
+                .iter_mut()
+                .find(|b| b.path == path && b.line == sbp.line && b.column == sbp.column)
+            {
+                if sbp.condition.is_some() {
+                    existing.condition = sbp.condition.clone();
+                }
+                if sbp.hit_condition.is_some() {
+                    existing.hit_condition = sbp.hit_condition.clone();
+                }
+                if sbp.log_message.is_some() {
+                    existing.log_message = sbp.log_message.clone();
+                }
+            } else {
+                let id = self.alloc_id();
+                self.dirty_source_paths.insert(path.to_string());
+                self.source_breakpoints.push(ManagedSourceBreakpoint {
+                    id,
+                    path: path.to_string(),
+                    line: sbp.line,
+                    column: sbp.column,
+                    enabled: true,
+                    condition: sbp.condition.clone(),
+                    hit_condition: sbp.hit_condition.clone(),
+                    log_message: sbp.log_message.clone(),
+                    verified: false,
+                    message: None,
+                });
+            }
+        }
+    }
+
+    pub fn mark_source_path_synced(&mut self, path: &str, sent_empty: bool) {
+        self.dirty_source_paths.remove(path);
+        let has_remaining = self.source_breakpoints.iter().any(|b| b.path == path);
+        if sent_empty && !has_remaining {
+            self.synced_source_paths.remove(path);
+        } else {
+            self.synced_source_paths.insert(path.to_string());
+        }
+    }
+
+    pub fn mark_function_breakpoints_synced(&mut self, sent_empty: bool) {
+        self.function_bps_dirty_or_synced = !sent_empty || !self.function_breakpoints.is_empty();
+    }
+
+    pub fn mark_data_breakpoints_synced(&mut self, sent_empty: bool) {
+        self.data_bps_dirty_or_synced = !sent_empty || !self.data_breakpoints.is_empty();
+    }
+
     /// Push all breakpoint categories (source, function, exception, data) to a live `DapClient`.
+    /// Sends empty `&[]` lists for any source path, function, or data breakpoint category that
+    /// was previously synced or had breakpoints removed/cleared so stale breakpoints never linger.
     pub async fn sync_all_to_client(&mut self, client: &DapClient) -> Result<(), DapError> {
         let mut by_path: BTreeMap<String, Vec<SourceBreakpoint>> = BTreeMap::new();
+        for p in self
+            .dirty_source_paths
+            .iter()
+            .chain(self.synced_source_paths.iter())
+        {
+            by_path.entry(p.clone()).or_default();
+        }
         for bp in &self.source_breakpoints {
             let entry = by_path.entry(bp.path.clone()).or_default();
             if self.global_enabled && bp.enabled {
@@ -642,6 +773,7 @@ impl BreakpointsSectionState {
             }
         }
         for (path, bps) in by_path {
+            let sent_empty = bps.is_empty();
             if let Ok(verified_list) = client.set_breakpoints(&path, &bps).await {
                 for v in verified_list {
                     if let Some(line) = v.line {
@@ -655,12 +787,16 @@ impl BreakpointsSectionState {
                         }
                     }
                 }
+                self.mark_source_path_synced(&path, sent_empty);
             }
         }
 
         let func_bps = self.active_function_breakpoints();
-        if !self.function_breakpoints.is_empty() {
-            let _ = client.set_function_breakpoints(&func_bps).await;
+        if !self.function_breakpoints.is_empty() || self.function_bps_dirty_or_synced {
+            let sent_empty = func_bps.is_empty();
+            if client.set_function_breakpoints(&func_bps).await.is_ok() {
+                self.mark_function_breakpoints_synced(sent_empty);
+            }
         }
 
         let (exc_ids, exc_opts) = self.active_exception_filter_args();
@@ -669,8 +805,11 @@ impl BreakpointsSectionState {
             .await;
 
         let data_bps = self.active_data_breakpoints();
-        if !self.data_breakpoints.is_empty() {
-            let _ = client.set_data_breakpoints(&data_bps).await;
+        if !self.data_breakpoints.is_empty() || self.data_bps_dirty_or_synced {
+            let sent_empty = data_bps.is_empty();
+            if client.set_data_breakpoints(&data_bps).await.is_ok() {
+                self.mark_data_breakpoints_synced(sent_empty);
+            }
         }
         Ok(())
     }

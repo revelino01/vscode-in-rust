@@ -803,6 +803,8 @@ fn parse_hex_address(addr: &str) -> u64 {
 pub struct MemoryHexView {
     pub memory_reference: String,
     pub base_address: u64,
+    /// Byte offset passed to `readMemory` relative to `memory_reference`, added back on `writeMemory`.
+    pub read_offset: i64,
     pub bytes: Vec<u8>,
     /// Uncommitted byte modifications keyed by offset from `base_address`.
     pub dirty_bytes: BTreeMap<usize, u8>,
@@ -830,6 +832,7 @@ impl MemoryHexView {
         Self {
             memory_reference: String::new(),
             base_address: 0,
+            read_offset: 0,
             bytes: Vec::new(),
             dirty_bytes: BTreeMap::new(),
             selected_offset: None,
@@ -846,6 +849,7 @@ impl MemoryHexView {
     pub fn load_bytes(&mut self, memory_reference: impl Into<String>, address: &str, bytes: Vec<u8>) {
         self.memory_reference = memory_reference.into();
         self.base_address = parse_hex_address(address);
+        self.read_offset = 0;
         self.bytes = bytes;
         self.dirty_bytes.clear();
         self.selected_offset = if self.bytes.is_empty() { None } else { Some(0) };
@@ -884,6 +888,7 @@ impl MemoryHexView {
             .unwrap_or_default();
         let len = decoded.len();
         self.load_bytes(memory_reference, &resp.address, decoded);
+        self.read_offset = offset.unwrap_or(0);
         Ok(len)
     }
 
@@ -920,7 +925,7 @@ impl MemoryHexView {
         self.pending_high_nibble = None;
         let action = MemoryViewAction::WriteMemory {
             memory_reference: self.memory_reference.clone(),
-            offset: first_off as i64,
+            offset: self.read_offset.saturating_add(first_off as i64),
             base64_data: base64_encode(&slice),
             bytes: slice,
         };
@@ -1202,10 +1207,17 @@ impl View for MemoryHexView {
                 let Some(sel) = self.selected_offset else {
                     return EventResult::Ignored;
                 };
+                if self.bytes.is_empty() {
+                    self.selected_offset = None;
+                    self.pending_high_nibble = None;
+                    return EventResult::Ignored;
+                }
+                let last_idx = self.bytes.len() - 1;
+                let sel = sel.min(last_idx);
                 let per_row = self.bytes_per_row.max(1);
                 match key.key {
                     KeyCode::ArrowRight => {
-                        self.selected_offset = Some((sel + 1).min(self.bytes.len() - 1));
+                        self.selected_offset = Some(sel.saturating_add(1).min(last_idx));
                         self.pending_high_nibble = None;
                         EventResult::Consumed
                     }
@@ -1215,7 +1227,7 @@ impl View for MemoryHexView {
                         EventResult::Consumed
                     }
                     KeyCode::ArrowDown => {
-                        self.selected_offset = Some((sel + per_row).min(self.bytes.len() - 1));
+                        self.selected_offset = Some(sel.saturating_add(per_row).min(last_idx));
                         self.pending_high_nibble = None;
                         EventResult::Consumed
                     }

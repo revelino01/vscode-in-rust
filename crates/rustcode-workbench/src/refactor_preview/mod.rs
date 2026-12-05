@@ -202,6 +202,7 @@ pub struct RefactorPreviewOverlay {
     pub original_documents: HashMap<String, String>,
     pub last_action: Option<RefactorPreviewAction>,
     pub last_bounds: Mutex<Option<Rect>>,
+    doc_change_orders: HashMap<usize, usize>,
     layout: Mutex<PreviewLayoutCache>,
 }
 
@@ -230,6 +231,7 @@ impl RefactorPreviewOverlay {
             original_documents: HashMap::new(),
             last_action: None,
             last_bounds: Mutex::new(None),
+            doc_change_orders: HashMap::new(),
             layout: Mutex::new(PreviewLayoutCache::default()),
         }
     }
@@ -268,72 +270,128 @@ impl RefactorPreviewOverlay {
         edit_annotation_ids: HashMap<(String, usize), String>,
     ) {
         let mut by_uri: BTreeMap<String, Vec<EditItemPreview>> = BTreeMap::new();
+        let mut doc_change_orders: HashMap<usize, usize> = HashMap::new();
         let mut next_id = 0usize;
+        let mut uri_edit_counts: HashMap<String, usize> = HashMap::new();
 
-        let grouped = edit.all_text_edits();
-        let mut sorted_uris: Vec<String> = grouped.keys().cloned().collect();
-        sorted_uris.sort();
-
-        for uri in sorted_uris {
-            if let Some(edits) = grouped.get(&uri) {
-                let list = by_uri.entry(uri.clone()).or_default();
-                for (edit_idx, te) in edits.iter().enumerate() {
-                    let ann_id = edit_annotation_ids.get(&(uri.clone(), edit_idx)).cloned();
-                    let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
-                    let default_enabled = !ann.as_ref().is_some_and(|a| a.needs_confirmation);
-                    list.push(EditItemPreview {
-                        id: next_id,
-                        uri: uri.clone(),
-                        kind: EditItemKind::TextEdit(te.clone()),
-                        enabled: default_enabled,
-                        annotation_id: ann_id,
-                        annotation: ann,
-                        summary: Self::summarize_text_edit(te),
-                    });
-                    next_id += 1;
+        if let Some(changes_map) = edit.changes.as_ref() {
+            let mut sorted_uris: Vec<String> = changes_map.keys().cloned().collect();
+            sorted_uris.sort();
+            for uri in sorted_uris {
+                if let Some(edits) = changes_map.get(&uri) {
+                    let list = by_uri.entry(uri.clone()).or_default();
+                    for (edit_idx, te) in edits.iter().enumerate() {
+                        let ann_id = edit_annotation_ids.get(&(uri.clone(), edit_idx)).cloned();
+                        let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
+                        let default_enabled = !ann.as_ref().is_some_and(|a| a.needs_confirmation);
+                        list.push(EditItemPreview {
+                            id: next_id,
+                            uri: uri.clone(),
+                            kind: EditItemKind::TextEdit(te.clone()),
+                            enabled: default_enabled,
+                            annotation_id: ann_id,
+                            annotation: ann,
+                            summary: Self::summarize_text_edit(te),
+                        });
+                        next_id += 1;
+                    }
+                    uri_edit_counts.insert(uri, edits.len());
                 }
             }
         }
 
         if let Some(changes) = edit.document_changes.as_ref() {
             for (dc_idx, change) in changes.iter().enumerate() {
-                let (uri, kind, summary) = match change {
-                    DocumentChange::Edit(_) => continue,
-                    DocumentChange::CreateFile { uri } => (
-                        uri.clone(),
-                        EditItemKind::CreateFile { uri: uri.clone() },
-                        "Create file".to_string(),
-                    ),
-                    DocumentChange::RenameFile { old_uri, new_uri } => (
-                        old_uri.clone(),
-                        EditItemKind::RenameFile {
-                            old_uri: old_uri.clone(),
-                            new_uri: new_uri.clone(),
-                        },
-                        format!("Rename -> {}", Self::display_name_for_uri(new_uri)),
-                    ),
-                    DocumentChange::DeleteFile { uri } => (
-                        uri.clone(),
-                        EditItemKind::DeleteFile { uri: uri.clone() },
-                        "Delete file".to_string(),
-                    ),
-                };
-                let ann_id = edit_annotation_ids
-                    .get(&(format!("__doc_change__:{dc_idx}"), 0))
-                    .or_else(|| edit_annotation_ids.get(&(uri.clone(), usize::MAX)))
-                    .cloned();
-                let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
-                let default_enabled = !ann.as_ref().is_some_and(|a| a.needs_confirmation);
-                by_uri.entry(uri.clone()).or_default().push(EditItemPreview {
-                    id: next_id,
-                    uri,
-                    kind,
-                    enabled: default_enabled,
-                    annotation_id: ann_id,
-                    annotation: ann,
-                    summary,
-                });
-                next_id += 1;
+                match change {
+                    DocumentChange::Edit(tde) => {
+                        let uri = tde.text_document.uri.clone();
+                        let base_idx = *uri_edit_counts.get(&uri).unwrap_or(&0);
+                        let list = by_uri.entry(uri.clone()).or_default();
+                        for (idx, te) in tde.edits.iter().enumerate() {
+                            let ann_id = edit_annotation_ids
+                                .get(&(uri.clone(), base_idx + idx))
+                                .cloned();
+                            let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
+                            let default_enabled =
+                                !ann.as_ref().is_some_and(|a| a.needs_confirmation);
+                            list.push(EditItemPreview {
+                                id: next_id,
+                                uri: uri.clone(),
+                                kind: EditItemKind::TextEdit(te.clone()),
+                                enabled: default_enabled,
+                                annotation_id: ann_id,
+                                annotation: ann,
+                                summary: Self::summarize_text_edit(te),
+                            });
+                            doc_change_orders.insert(next_id, dc_idx);
+                            next_id += 1;
+                        }
+                        uri_edit_counts.insert(uri, base_idx + tde.edits.len());
+                    }
+                    DocumentChange::CreateFile { uri } => {
+                        let ann_id = edit_annotation_ids
+                            .get(&(format!("__doc_change__:{dc_idx}"), 0))
+                            .or_else(|| edit_annotation_ids.get(&(uri.clone(), usize::MAX)))
+                            .cloned();
+                        let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
+                        let default_enabled = !ann.as_ref().is_some_and(|a| a.needs_confirmation);
+                        by_uri.entry(uri.clone()).or_default().push(EditItemPreview {
+                            id: next_id,
+                            uri: uri.clone(),
+                            kind: EditItemKind::CreateFile { uri: uri.clone() },
+                            enabled: default_enabled,
+                            annotation_id: ann_id,
+                            annotation: ann,
+                            summary: "Create file".to_string(),
+                        });
+                        doc_change_orders.insert(next_id, dc_idx);
+                        next_id += 1;
+                    }
+                    DocumentChange::RenameFile { old_uri, new_uri } => {
+                        let ann_id = edit_annotation_ids
+                            .get(&(format!("__doc_change__:{dc_idx}"), 0))
+                            .or_else(|| edit_annotation_ids.get(&(old_uri.clone(), usize::MAX)))
+                            .cloned();
+                        let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
+                        let default_enabled = !ann.as_ref().is_some_and(|a| a.needs_confirmation);
+                        by_uri
+                            .entry(old_uri.clone())
+                            .or_default()
+                            .push(EditItemPreview {
+                                id: next_id,
+                                uri: old_uri.clone(),
+                                kind: EditItemKind::RenameFile {
+                                    old_uri: old_uri.clone(),
+                                    new_uri: new_uri.clone(),
+                                },
+                                enabled: default_enabled,
+                                annotation_id: ann_id,
+                                annotation: ann,
+                                summary: format!("Rename -> {}", Self::display_name_for_uri(new_uri)),
+                            });
+                        doc_change_orders.insert(next_id, dc_idx);
+                        next_id += 1;
+                    }
+                    DocumentChange::DeleteFile { uri } => {
+                        let ann_id = edit_annotation_ids
+                            .get(&(format!("__doc_change__:{dc_idx}"), 0))
+                            .or_else(|| edit_annotation_ids.get(&(uri.clone(), usize::MAX)))
+                            .cloned();
+                        let ann = ann_id.as_ref().and_then(|id| annotations.get(id)).cloned();
+                        let default_enabled = !ann.as_ref().is_some_and(|a| a.needs_confirmation);
+                        by_uri.entry(uri.clone()).or_default().push(EditItemPreview {
+                            id: next_id,
+                            uri: uri.clone(),
+                            kind: EditItemKind::DeleteFile { uri: uri.clone() },
+                            enabled: default_enabled,
+                            annotation_id: ann_id,
+                            annotation: ann,
+                            summary: "Delete file".to_string(),
+                        });
+                        doc_change_orders.insert(next_id, dc_idx);
+                        next_id += 1;
+                    }
+                }
             }
         }
 
@@ -365,6 +423,7 @@ impl RefactorPreviewOverlay {
         self.edit = Some(edit);
         self.files = files;
         self.change_annotations = annotations.into_iter().collect();
+        self.doc_change_orders = doc_change_orders;
         self.selected_index = 0;
         self.scroll_top = 0.0;
         self.diff_scroll_top = 0.0;
@@ -444,6 +503,7 @@ impl RefactorPreviewOverlay {
         self.edit = None;
         self.files.clear();
         self.change_annotations.clear();
+        self.doc_change_orders.clear();
         self.selected_index = 0;
         self.scroll_top = 0.0;
         self.diff_scroll_top = 0.0;
@@ -571,6 +631,10 @@ impl RefactorPreviewOverlay {
     }
 
     /// Returns a [`WorkspaceEdit`] containing ONLY currently checked individual edits & resource ops.
+    ///
+    /// Preserves original `documentChanges` ordering when present; otherwise emits `CreateFile`
+    /// before `TextDocumentEdit`, and `RenameFile`/`DeleteFile` after `TextDocumentEdit` so edits
+    /// on a file always apply before it is renamed or deleted.
     pub fn apply_checked_edits(&self) -> Option<WorkspaceEdit> {
         let mut changes: HashMap<String, Vec<LspTextEdit>> = HashMap::new();
         let mut doc_changes: Vec<DocumentChange> = Vec::new();
@@ -580,38 +644,117 @@ impl RefactorPreviewOverlay {
                 .any(|e| e.enabled && !matches!(e.kind, EditItemKind::TextEdit(_)))
         });
 
-        for file in &self.files {
-            let mut file_text_edits = Vec::new();
-            for item in &file.edits {
-                if !item.enabled {
-                    continue;
+        if has_resource_ops {
+            // 1. Collect unordered items (e.g. from `changes` map or synthetic edits) in safe order:
+            //    CreateFile -> TextDocumentEdit -> RenameFile/DeleteFile.
+            let mut unordered_creates: Vec<DocumentChange> = Vec::new();
+            let mut unordered_edits: Vec<DocumentChange> = Vec::new();
+            let mut unordered_post: Vec<DocumentChange> = Vec::new();
+            // 2. Collect items with recorded original `documentChanges` index to preserve exact LSP order.
+            let mut ordered_items: BTreeMap<usize, Vec<(&str, &EditItemKind)>> = BTreeMap::new();
+
+            for file in &self.files {
+                let mut file_unordered_text_edits = Vec::new();
+                for item in &file.edits {
+                    if !item.enabled {
+                        continue;
+                    }
+                    if let Some(&dc_idx) = self.doc_change_orders.get(&item.id) {
+                        ordered_items
+                            .entry(dc_idx)
+                            .or_default()
+                            .push((file.uri.as_str(), &item.kind));
+                    } else {
+                        match &item.kind {
+                            EditItemKind::TextEdit(te) => {
+                                file_unordered_text_edits.push(te.clone());
+                            }
+                            EditItemKind::CreateFile { uri } => {
+                                unordered_creates.push(DocumentChange::CreateFile {
+                                    uri: uri.clone(),
+                                });
+                            }
+                            EditItemKind::RenameFile { old_uri, new_uri } => {
+                                unordered_post.push(DocumentChange::RenameFile {
+                                    old_uri: old_uri.clone(),
+                                    new_uri: new_uri.clone(),
+                                });
+                            }
+                            EditItemKind::DeleteFile { uri } => {
+                                unordered_post.push(DocumentChange::DeleteFile {
+                                    uri: uri.clone(),
+                                });
+                            }
+                        }
+                    }
                 }
-                match &item.kind {
-                    EditItemKind::TextEdit(te) => file_text_edits.push(te.clone()),
-                    EditItemKind::CreateFile { uri } => {
-                        doc_changes.push(DocumentChange::CreateFile { uri: uri.clone() });
-                    }
-                    EditItemKind::RenameFile { old_uri, new_uri } => {
-                        doc_changes.push(DocumentChange::RenameFile {
-                            old_uri: old_uri.clone(),
-                            new_uri: new_uri.clone(),
-                        });
-                    }
-                    EditItemKind::DeleteFile { uri } => {
-                        doc_changes.push(DocumentChange::DeleteFile { uri: uri.clone() });
-                    }
-                }
-            }
-            if !file_text_edits.is_empty() {
-                if has_resource_ops {
-                    doc_changes.push(DocumentChange::Edit(TextDocumentEdit {
+                if !file_unordered_text_edits.is_empty() {
+                    unordered_edits.push(DocumentChange::Edit(TextDocumentEdit {
                         text_document: OptionalVersionedTextDocumentIdentifier {
                             uri: file.uri.clone(),
                             version: None,
                         },
-                        edits: file_text_edits,
+                        edits: file_unordered_text_edits,
                     }));
-                } else {
+                }
+            }
+
+            doc_changes.extend(unordered_creates);
+            doc_changes.extend(unordered_edits);
+
+            for (_dc_idx, group) in ordered_items {
+                let mut text_edits: Vec<LspTextEdit> = Vec::new();
+                let mut text_uri: Option<String> = None;
+                let mut post_ops: Vec<DocumentChange> = Vec::new();
+                for (uri, kind) in group {
+                    match kind {
+                        EditItemKind::TextEdit(te) => {
+                            if text_uri.is_none() {
+                                text_uri = Some(uri.to_string());
+                            }
+                            text_edits.push(te.clone());
+                        }
+                        EditItemKind::CreateFile { uri } => {
+                            doc_changes.push(DocumentChange::CreateFile { uri: uri.clone() });
+                        }
+                        EditItemKind::RenameFile { old_uri, new_uri } => {
+                            post_ops.push(DocumentChange::RenameFile {
+                                old_uri: old_uri.clone(),
+                                new_uri: new_uri.clone(),
+                            });
+                        }
+                        EditItemKind::DeleteFile { uri } => {
+                            post_ops.push(DocumentChange::DeleteFile { uri: uri.clone() });
+                        }
+                    }
+                }
+                if !text_edits.is_empty() {
+                    if let Some(uri) = text_uri {
+                        doc_changes.push(DocumentChange::Edit(TextDocumentEdit {
+                            text_document: OptionalVersionedTextDocumentIdentifier {
+                                uri,
+                                version: None,
+                            },
+                            edits: text_edits,
+                        }));
+                    }
+                }
+                doc_changes.extend(post_ops);
+            }
+
+            doc_changes.extend(unordered_post);
+        } else {
+            for file in &self.files {
+                let mut file_text_edits = Vec::new();
+                for item in &file.edits {
+                    if !item.enabled {
+                        continue;
+                    }
+                    if let EditItemKind::TextEdit(te) = &item.kind {
+                        file_text_edits.push(te.clone());
+                    }
+                }
+                if !file_text_edits.is_empty() {
                     changes.insert(file.uri.clone(), file_text_edits);
                 }
             }
@@ -1657,5 +1800,105 @@ mod tests {
         );
         assert_eq!(res_nan, EventResult::Ignored);
         assert!(preview.scroll_top.is_finite());
+    }
+
+    #[test]
+    fn test_regression_apply_checked_edits_preserves_edit_before_rename_and_delete() {
+        let edit_a = LspTextEdit {
+            range: LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 3)),
+            new_text: "bar".to_string(),
+        };
+
+        // Case A: [TextDocumentEdit(a.rs), RenameFile(a.rs -> b.rs)] must emit Edit BEFORE RenameFile
+        let ws_rename = WorkspaceEdit {
+            changes: None,
+            document_changes: Some(vec![
+                DocumentChange::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: "file:///src/a.rs".to_string(),
+                        version: None,
+                    },
+                    edits: vec![edit_a.clone()],
+                }),
+                DocumentChange::RenameFile {
+                    old_uri: "file:///src/a.rs".to_string(),
+                    new_uri: "file:///src/b.rs".to_string(),
+                },
+            ]),
+        };
+        let mut preview = RefactorPreviewOverlay::new();
+        preview.open("Rename module", ws_rename);
+        let applied = preview.apply_checked_edits().unwrap();
+        let dcs = applied.document_changes.unwrap();
+        assert_eq!(dcs.len(), 2);
+        assert!(matches!(dcs[0], DocumentChange::Edit(ref t) if t.text_document.uri == "file:///src/a.rs"));
+        assert!(matches!(
+            dcs[1],
+            DocumentChange::RenameFile { ref old_uri, ref new_uri }
+            if old_uri == "file:///src/a.rs" && new_uri == "file:///src/b.rs"
+        ));
+
+        // Case B: [TextDocumentEdit(a.rs), DeleteFile(a.rs)] must emit Edit BEFORE DeleteFile
+        let ws_delete = WorkspaceEdit {
+            changes: None,
+            document_changes: Some(vec![
+                DocumentChange::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: "file:///src/a.rs".to_string(),
+                        version: None,
+                    },
+                    edits: vec![edit_a.clone()],
+                }),
+                DocumentChange::DeleteFile {
+                    uri: "file:///src/a.rs".to_string(),
+                },
+            ]),
+        };
+        preview.open("Delete module", ws_delete);
+        let applied_del = preview.apply_checked_edits().unwrap();
+        let dcs_del = applied_del.document_changes.unwrap();
+        assert_eq!(dcs_del.len(), 2);
+        assert!(matches!(dcs_del[0], DocumentChange::Edit(_)));
+        assert!(matches!(dcs_del[1], DocumentChange::DeleteFile { .. }));
+
+        // Case C: [CreateFile(c.rs), TextDocumentEdit(c.rs)] must emit CreateFile BEFORE Edit
+        let ws_create = WorkspaceEdit {
+            changes: None,
+            document_changes: Some(vec![
+                DocumentChange::CreateFile {
+                    uri: "file:///src/c.rs".to_string(),
+                },
+                DocumentChange::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: "file:///src/c.rs".to_string(),
+                        version: None,
+                    },
+                    edits: vec![edit_a.clone()],
+                }),
+            ]),
+        };
+        preview.open("Create module", ws_create);
+        let applied_create = preview.apply_checked_edits().unwrap();
+        let dcs_create = applied_create.document_changes.unwrap();
+        assert_eq!(dcs_create.len(), 2);
+        assert!(matches!(dcs_create[0], DocumentChange::CreateFile { .. }));
+        assert!(matches!(dcs_create[1], DocumentChange::Edit(_)));
+
+        // Case D: mixed `changes` map + `document_changes` RenameFile emits Edit BEFORE RenameFile
+        let mut mixed_changes = HashMap::new();
+        mixed_changes.insert("file:///src/a.rs".to_string(), vec![edit_a]);
+        let ws_mixed = WorkspaceEdit {
+            changes: Some(mixed_changes),
+            document_changes: Some(vec![DocumentChange::RenameFile {
+                old_uri: "file:///src/a.rs".to_string(),
+                new_uri: "file:///src/b.rs".to_string(),
+            }]),
+        };
+        preview.open("Mixed edit + rename", ws_mixed);
+        let applied_mixed = preview.apply_checked_edits().unwrap();
+        let dcs_mixed = applied_mixed.document_changes.unwrap();
+        assert_eq!(dcs_mixed.len(), 2);
+        assert!(matches!(dcs_mixed[0], DocumentChange::Edit(_)));
+        assert!(matches!(dcs_mixed[1], DocumentChange::RenameFile { .. }));
     }
 }

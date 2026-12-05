@@ -1289,18 +1289,12 @@ impl DebugSidebarView {
             }
             DebugViewAction::ToggleBreakpoint { path, .. } => {
                 self.breakpoints_state
-                    .sync_from_legacy_map(&self.session.breakpoints);
+                    .sync_path_from_legacy_map(path, &self.session.breakpoints);
                 let bps = self.breakpoints_state.active_source_breakpoints_for(path);
-                let fallback = if bps.is_empty() {
-                    self.session
-                        .breakpoints
-                        .get(path)
-                        .cloned()
-                        .unwrap_or_default()
-                } else {
-                    bps
-                };
-                let _ = client.set_breakpoints(path, &fallback).await?;
+                let sent_empty = bps.is_empty();
+                let _ = client.set_breakpoints(path, &bps).await?;
+                self.breakpoints_state
+                    .mark_source_path_synced(path, sent_empty);
                 Ok(None)
             }
             DebugViewAction::EvaluateExpression { expression } => {
@@ -1371,14 +1365,20 @@ impl DebugSidebarView {
             DebugExtendedAction::SyncSourceBreakpoints { path } => {
                 if let Some(p) = path {
                     let bps = self.breakpoints_state.active_source_breakpoints_for(p);
+                    let sent_empty = bps.is_empty();
                     let _ = client.set_breakpoints(p, &bps).await?;
+                    self.breakpoints_state
+                        .mark_source_path_synced(p, sent_empty);
                 } else {
                     self.breakpoints_state.sync_all_to_client(client).await?;
                 }
             }
             DebugExtendedAction::SyncFunctionBreakpoints => {
                 let bps = self.breakpoints_state.active_function_breakpoints();
+                let sent_empty = bps.is_empty();
                 let _ = client.set_function_breakpoints(&bps).await?;
+                self.breakpoints_state
+                    .mark_function_breakpoints_synced(sent_empty);
             }
             DebugExtendedAction::SyncExceptionBreakpoints => {
                 let (ids, opts) = self.breakpoints_state.active_exception_filter_args();
@@ -1386,7 +1386,10 @@ impl DebugSidebarView {
             }
             DebugExtendedAction::SyncDataBreakpoints => {
                 let bps = self.breakpoints_state.active_data_breakpoints();
+                let sent_empty = bps.is_empty();
                 let _ = client.set_data_breakpoints(&bps).await?;
+                self.breakpoints_state
+                    .mark_data_breakpoints_synced(sent_empty);
             }
             DebugExtendedAction::PauseThread { thread_id, .. } => {
                 client
@@ -1656,6 +1659,8 @@ impl View for DebugSidebarView {
         if body_rect.is_finite_positive() {
             scene.push_clip(body_rect);
         }
+        let body_targets_start = targets.len();
+        let body_ui_targets_start = ui_targets.len();
 
         // 3. Section: VARIABLES
         let var_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
@@ -2389,6 +2394,20 @@ impl View for DebugSidebarView {
                         },
                         font.font_size * 0.8,
                     ));
+                    scene.push_text(GlyphRun::new(
+                        "✎".to_string(),
+                        Point::new(edit_r.min_x() + 2.0, cur_y + 1.0),
+                        edit_r,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.78,
+                    ));
+                    scene.push_text(GlyphRun::new(
+                        "×".to_string(),
+                        Point::new(del_r.min_x() + 3.0, cur_y + 1.0),
+                        del_r,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.78,
+                    ));
                     cur_y += 20.0;
                 }
             } else {
@@ -2435,6 +2454,37 @@ impl View for DebugSidebarView {
 
         let content_h = (cur_y - start_y).max(0.0);
         *self.last_content_height.write() = content_h;
+
+        // Clip all scrollable body hit targets strictly against `body_rect` so scrolled-away
+        // rows can never overlap header controls (launch dropdown / start button).
+        let clip_rect = |r: Rect| -> Option<Rect> {
+            if !body_rect.is_finite_positive() || !r.is_finite_positive() {
+                return None;
+            }
+            let x0 = r.min_x().max(body_rect.min_x());
+            let y0 = r.min_y().max(body_rect.min_y());
+            let x1 = r.max_x().min(body_rect.max_x());
+            let y1 = r.max_y().min(body_rect.max_y());
+            if x1 > x0 && y1 > y0 {
+                Some(Rect::from_xywh(x0, y0, x1 - x0, y1 - y0))
+            } else {
+                None
+            }
+        };
+        let mut kept_body_targets = Vec::with_capacity(targets.len() - body_targets_start);
+        for (r, act) in targets.drain(body_targets_start..) {
+            if let Some(cr) = clip_rect(r) {
+                kept_body_targets.push((cr, act));
+            }
+        }
+        targets.extend(kept_body_targets);
+        let mut kept_body_ui_targets = Vec::with_capacity(ui_targets.len() - body_ui_targets_start);
+        for (r, t) in ui_targets.drain(body_ui_targets_start..) {
+            if let Some(cr) = clip_rect(r) {
+                kept_body_ui_targets.push((cr, t));
+            }
+        }
+        ui_targets.extend(kept_body_ui_targets);
 
         if body_rect.is_finite_positive() {
             scene.pop_clip();
@@ -2916,7 +2966,20 @@ impl View for DebugSidebarView {
                             return EventResult::Consumed;
                         }
                         SidebarUiTarget::RemoveSourceBp(id) => {
-                            let path = self.breakpoints_state.remove_source_breakpoint(id);
+                            let removed = self
+                                .breakpoints_state
+                                .remove_source_breakpoint_entry(id);
+                            let path = if let Some(bp) = removed {
+                                if let Some(list) = self.session.breakpoints.get_mut(&bp.path) {
+                                    list.retain(|s| !(s.line == bp.line && s.column == bp.column));
+                                    if list.is_empty() {
+                                        self.session.breakpoints.remove(&bp.path);
+                                    }
+                                }
+                                Some(bp.path)
+                            } else {
+                                None
+                            };
                             self.pending_extended_actions
                                 .push(DebugExtendedAction::SyncSourceBreakpoints { path });
                             return EventResult::Consumed;
@@ -3944,5 +4007,342 @@ mod tests {
         assert_eq!(mem.effective_byte(0), Some(b'Z'));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_regression_breakpoint_clearing_dap_sync_and_no_legacy_resurrection() {
+        use rustcode_protocols::codec::{read_framed_message, write_framed_message};
+        use tokio::io::duplex;
+
+        let recorded: Arc<RwLock<Vec<(String, serde_json::Value)>>> =
+            Arc::new(RwLock::new(Vec::new()));
+        let recorded_srv = recorded.clone();
+
+        let (client_io, server_io) = duplex(16384);
+        let (c_reader, c_writer) = tokio::io::split(client_io);
+        let client = DapClient::from_io(c_reader, c_writer);
+
+        tokio::spawn(async move {
+            let (mut s_reader, mut s_writer) = tokio::io::split(server_io);
+            let mut buf = Vec::new();
+            while let Ok(Some(bytes)) = read_framed_message(&mut s_reader, &mut buf).await {
+                let msg: DapMessage = serde_json::from_slice(&bytes).unwrap();
+                if let DapMessage::Request {
+                    seq,
+                    command,
+                    arguments,
+                } = msg
+                {
+                    recorded_srv
+                        .write()
+                        .push((command.clone(), arguments.unwrap_or(serde_json::Value::Null)));
+                    let body = match command.as_str() {
+                        "setBreakpoints"
+                        | "setFunctionBreakpoints"
+                        | "setDataBreakpoints" => Some(serde_json::json!({ "breakpoints": [] })),
+                        _ => None,
+                    };
+                    let resp = DapMessage::Response {
+                        seq: seq + 100,
+                        request_seq: seq,
+                        success: true,
+                        command,
+                        message: None,
+                        body,
+                    };
+                    let _ =
+                        write_framed_message(&mut s_writer, &serde_json::to_vec(&resp).unwrap())
+                            .await;
+                }
+            }
+        });
+
+        let mut sidebar = DebugSidebarView::new(DebugSessionState::sample_session());
+        let fn_id = sidebar.breakpoints_state.add_function_breakpoint("main").unwrap();
+        let data_id = sidebar.breakpoints_state.add_data_breakpoint(
+            "mem_0",
+            "counter",
+            DataBreakpointAccessType::Write,
+        );
+
+        // Initial sync sends non-empty source, function, and data breakpoints
+        sidebar
+            .breakpoints_state
+            .sync_all_to_client(&client)
+            .await
+            .unwrap();
+        recorded.write().clear();
+
+        // Click RemoveSourceBp in the UI on the last source breakpoint (`src/main.rs:14`)
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 720.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mut scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene);
+        let del_rect = sidebar
+            .ui_targets
+            .read()
+            .iter()
+            .find(|(_, t)| matches!(t, SidebarUiTarget::RemoveSourceBp(_)))
+            .map(|(r, _)| *r)
+            .expect("RemoveSourceBp target should exist");
+        let del_pt = Point::new(
+            del_rect.min_x() + del_rect.width() * 0.5,
+            del_rect.min_y() + del_rect.height() * 0.5,
+        );
+        assert_eq!(
+            sidebar.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(del_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+
+        // Legacy session.breakpoints must NOT keep deleted breakpoint or resurrect it on render
+        assert!(sidebar.breakpoints_state.source_breakpoints.is_empty());
+        assert!(sidebar.session.breakpoints.is_empty());
+        sidebar.callstack_collapsed = true;
+        let mut after_scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut after_scene);
+        assert!(!after_scene.contains_text("main.rs:14"));
+        assert!(!sidebar
+            .click_targets
+            .read()
+            .iter()
+            .any(|(_, a)| matches!(a, DebugViewAction::JumpToBreakpoint { .. })));
+
+        // Remove last function & data breakpoints and sync -> adapter receives empty [] for ALL THREE
+        assert!(sidebar.breakpoints_state.remove_function_breakpoint(fn_id));
+        assert!(sidebar.breakpoints_state.remove_data_breakpoint(data_id));
+        sidebar
+            .breakpoints_state
+            .sync_all_to_client(&client)
+            .await
+            .unwrap();
+
+        {
+            let calls = recorded.read();
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setBreakpoints"
+                    && args["source"]["path"] == "src/main.rs"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setFunctionBreakpoints"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setDataBreakpoints"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+        }
+
+        // RemoveAllBreakpoints clears previously populated breakpoints on adapter too
+        recorded.write().clear();
+        sidebar.breakpoints_state.add_source_breakpoint("src/a.rs", 5, None);
+        sidebar.breakpoints_state.add_function_breakpoint("helper");
+        sidebar.breakpoints_state.add_data_breakpoint("d1", "x", DataBreakpointAccessType::Read);
+        sidebar.breakpoints_state.remove_all();
+        sidebar
+            .breakpoints_state
+            .sync_all_to_client(&client)
+            .await
+            .unwrap();
+        {
+            let calls = recorded.read();
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setBreakpoints"
+                    && args["source"]["path"] == "src/a.rs"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setFunctionBreakpoints"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setDataBreakpoints"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+        }
+
+        // Disabled / muted breakpoint must NOT fall back to legacy `session.breakpoints`
+        recorded.write().clear();
+        sidebar.session.toggle_breakpoint("src/lib.rs", 20);
+        let lib_bp_id = sidebar
+            .breakpoints_state
+            .add_source_breakpoint("src/lib.rs", 20, None);
+        sidebar.breakpoints_state.toggle_source_enabled(lib_bp_id);
+        sidebar
+            .dispatch_view_action(
+                &DebugViewAction::ToggleBreakpoint {
+                    path: "src/lib.rs".to_string(),
+                    line: 20,
+                },
+                &client,
+            )
+            .await
+            .unwrap();
+        {
+            let calls = recorded.read();
+            assert!(calls.iter().any(|(cmd, args)| {
+                cmd == "setBreakpoints"
+                    && args["source"]["path"] == "src/lib.rs"
+                    && args["breakpoints"].as_array().is_some_and(Vec::is_empty)
+            }));
+        }
+    }
+
+    #[test]
+    fn test_regression_debug_sidebar_scrolled_body_targets_clipped_and_bp_glyphs_rendered() {
+        let mut sidebar = DebugSidebarView::new(DebugSessionState::sample_session());
+        sidebar.set_launch_configurations(vec![LaunchConfiguration {
+            adapter_type: "lldb".to_string(),
+            request: "launch".to_string(),
+            name: "Launch Main".to_string(),
+            program: Some("target/main".to_string()),
+            cwd: None,
+            args: Vec::new(),
+            env: HashMap::new(),
+            stop_on_entry: None,
+            pre_launch_task: None,
+            extra: serde_json::Map::new(),
+        }]);
+        sidebar.watch.add_expression("x + 1");
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 600.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // At scroll_top = 0, source breakpoint edit/delete glyphs are rendered
+        let mut scene0 = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scene0);
+        assert!(scene0.contains_text("✎"));
+        assert!(scene0.contains_text("×"));
+
+        // Compute where WATCH header originally sits and scroll it directly behind the header bar
+        let watch_y = sidebar
+            .ui_targets
+            .read()
+            .iter()
+            .find(|(_, t)| matches!(t, SidebarUiTarget::ToggleWatchSection))
+            .map(|(r, _)| r.min_y())
+            .expect("ToggleWatchSection target should exist at scroll 0");
+        sidebar.scroll_top = (watch_y - 12.0).max(40.0);
+
+        let mut scrolled_scene = Scene::new();
+        sidebar.render(bounds, &theme, &font, &mut scrolled_scene);
+
+        // No body UI target may leak into the top 36px header region
+        for (rect, target) in sidebar.ui_targets.read().iter() {
+            if !matches!(target, SidebarUiTarget::ToggleLaunchDropdown) {
+                assert!(
+                    rect.min_y() >= bounds.min_y() + 36.0,
+                    "body target {:?} leaked into header at y={}",
+                    target,
+                    rect.min_y()
+                );
+            }
+        }
+
+        // Clicking launch dropdown in header opens dropdown and does NOT toggle Watch section
+        let dropdown_pt = Point::new(bounds.min_x() + 60.0, bounds.min_y() + 18.0);
+        assert!(!sidebar.watch.collapsed);
+        assert!(!sidebar.launch_dropdown_open);
+        assert_eq!(
+            sidebar.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(dropdown_pt, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(sidebar.launch_dropdown_open);
+        assert!(!sidebar.watch.collapsed);
+    }
+
+    #[tokio::test]
+    async fn test_regression_memory_hex_view_retains_read_offset_and_empty_bytes_safe() {
+        use rustcode_protocols::codec::{read_framed_message, write_framed_message};
+        use tokio::io::duplex;
+
+        let written_offsets: Arc<RwLock<Vec<Option<i64>>>> = Arc::new(RwLock::new(Vec::new()));
+        let written_srv = written_offsets.clone();
+
+        let (client_io, server_io) = duplex(8192);
+        let (c_reader, c_writer) = tokio::io::split(client_io);
+        let client = DapClient::from_io(c_reader, c_writer);
+
+        tokio::spawn(async move {
+            let (mut s_reader, mut s_writer) = tokio::io::split(server_io);
+            let mut buf = Vec::new();
+            while let Ok(Some(bytes)) = read_framed_message(&mut s_reader, &mut buf).await {
+                let msg: DapMessage = serde_json::from_slice(&bytes).unwrap();
+                if let DapMessage::Request {
+                    seq,
+                    command,
+                    arguments,
+                } = msg
+                {
+                    let body = match command.as_str() {
+                        "readMemory" => Some(serde_json::json!({
+                            "address": "0x1040",
+                            "data": base64_encode(b"0123456789ABCDEF")
+                        })),
+                        "writeMemory" => {
+                            let off = arguments
+                                .as_ref()
+                                .and_then(|a| a.get("offset"))
+                                .and_then(|v| v.as_i64());
+                            written_srv.write().push(off);
+                            Some(serde_json::json!({ "bytesWritten": 1 }))
+                        }
+                        _ => None,
+                    };
+                    let resp = DapMessage::Response {
+                        seq: seq + 50,
+                        request_seq: seq,
+                        success: true,
+                        command,
+                        message: None,
+                        body,
+                    };
+                    let _ =
+                        write_framed_message(&mut s_writer, &serde_json::to_vec(&resp).unwrap())
+                            .await;
+                }
+            }
+        });
+
+        let mut mem = MemoryHexView::new();
+        let len = mem
+            .read_from_client(&client, "0x1000", Some(64), 16)
+            .await
+            .unwrap();
+        assert_eq!(len, 16);
+        assert_eq!(mem.read_offset, 64);
+
+        // Editing byte at index 3 must write back at offset 64 + 3 = 67
+        assert!(mem.edit_byte(3, 0xAB));
+        let written = mem.commit_to_client(&client).await.unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(*written_offsets.read(), vec![Some(67)]);
+
+        // Empty `bytes` with stale `selected_offset` must never underflow on arrow keys
+        let mut empty_mem = MemoryHexView::new();
+        empty_mem.selected_offset = Some(0);
+        let bounds = Rect::from_xywh(0.0, 0.0, 640.0, 320.0);
+        for kc in [
+            KeyCode::ArrowRight,
+            KeyCode::ArrowDown,
+            KeyCode::ArrowLeft,
+            KeyCode::ArrowUp,
+            KeyCode::Char('a'),
+        ] {
+            let res = empty_mem.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(kc, Modifiers::none())),
+                bounds,
+            );
+            assert_eq!(res, EventResult::Ignored);
+        }
+        assert_eq!(empty_mem.selected_offset, None);
     }
 }

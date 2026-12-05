@@ -2,16 +2,50 @@
 //!
 //! Runs both editor benchmark suites (or a single suite via optional positional filter
 //! `latency` or `large_file`):
-//! 1. PieceTable keystroke latency (typing, backspace, 20 KB paste, random 10K-line edits, queries)
-//! 2. 100 MiB large-file PieceTable & virtualized `EditorView` viewport render + bracket matching
+//! 1. PieceTable keystroke latency (`< 3 ms` p95: typing, backspace, 20 KB paste, random 10K-line edits, queries)
+//! 2. 100 MiB large-file PieceTable edit, virtualized `EditorView` viewport render & scroll (`< 8.33 ms` p95 / 120 FPS), and bracket matching
+//!
+//! Flags:
+//!   --check              Enforce all measured budgets and exit non-zero on failure
+//!   --json-out <path>    Write an additional copy of the JSON report to `<path>`
+//!   --bench              Ignored (passed by `cargo bench` to custom harness binaries)
+//!   -h, --help           Print usage summary and exit
 
 use parking_lot::RwLock;
 use rustcode_editor::{EditorView, GrammarRegistry, MinimapRenderMode, PieceTable, Position};
 use rustcode_platform::bench_support::{BenchmarkStats, BudgetReport};
 use rustcode_platform::render::{FontMetrics, Rect, Scene, View, WorkbenchThemeStyles};
 use rustcode_platform::theme::ThemeService;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
+
+/// Keystroke latency p95 budget (ms).
+const BUDGET_KEYSTROKE_P95_MS: f64 = 3.0;
+/// 100 MiB large-file edit, viewport render, and scroll p95 budget (ms, 120 FPS).
+const BUDGET_LARGE_FILE_FRAME_P95_MS: f64 = 8.33;
+/// 100 MiB large-file bracket match p95 budget (ms).
+const BUDGET_BRACKET_MATCH_P95_MS: f64 = 5.0;
+/// Default large-file benchmark buffer size in MiB.
+const DEFAULT_LARGE_FILE_MIB: usize = 100;
+
+fn env_flag(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
 
 // Simple deterministic Pseudo-Random Number Generator (Xorshift64)
 struct SimpleRng {
@@ -145,11 +179,25 @@ fn run_latency_suite(report: &mut BudgetReport) {
     let query_stats = BenchmarkStats::new("5. Position/Offset Query (10K lines)", query_samples);
     query_stats.print_with_ops();
 
-    report.record_duration_ms("Sequential typing mean", 3.0, Some(typing_stats.mean()));
+    report.record_duration_ms(
+        "Sequential typing mean",
+        BUDGET_KEYSTROKE_P95_MS,
+        Some(typing_stats.mean()),
+    );
     report.record_duration_ms(
         "Sequential typing p95",
-        3.0,
+        BUDGET_KEYSTROKE_P95_MS,
         Some(typing_stats.percentile(95.0)),
+    );
+    report.record_duration_ms(
+        "Backspace deletion p95",
+        BUDGET_KEYSTROKE_P95_MS,
+        Some(backspace_stats.percentile(95.0)),
+    );
+    report.record_duration_ms(
+        "Random 10K-line edit p95",
+        BUDGET_KEYSTROKE_P95_MS,
+        Some(random_edit_stats.percentile(95.0)),
     );
 }
 
@@ -160,7 +208,7 @@ fn run_large_file_suite(report: &mut BudgetReport) {
 
     let line =
         "pub fn compute_item(val: usize) -> usize { val.saturating_mul(3).saturating_add(1) }\n";
-    let target_bytes: usize = 100 * 1024 * 1024;
+    let target_bytes: usize = DEFAULT_LARGE_FILE_MIB * 1024 * 1024;
     let repeat_count = target_bytes / line.len() + 1;
     let payload = line.repeat(repeat_count);
     assert!(payload.len() >= target_bytes);
@@ -242,10 +290,29 @@ fn run_large_file_suite(report: &mut BudgetReport) {
         assert!(!scene.glyph_runs().is_empty());
     }
     let render_stats = BenchmarkStats::new(
-        "4. Virtualized Viewport + Minimap Render (50 frames)",
+        "4a. Virtualized Viewport + Minimap Render (50 frames)",
         render_samples,
     );
     render_stats.print_with_ops();
+
+    // 4b. Continuous scroll across the 100 MiB buffer (50 frames down, 50 frames up)
+    const SCROLL_FRAMES: usize = 100;
+    let mut scroll_samples = Vec::with_capacity(SCROLL_FRAMES);
+    for i in 0..SCROLL_FRAMES {
+        let step = if i < SCROLL_FRAMES / 2 { 12.0 } else { -12.0 };
+        view.scroll_top = (view.scroll_top + step).clamp(0.0, max_line as f32);
+        let mut scene = Scene::new();
+        let start = Instant::now();
+        view.render(bounds, &theme, &font, &mut scene);
+        scroll_samples.push(start.elapsed());
+        assert!(!scene.glyph_runs().is_empty());
+    }
+    let scroll_stats = BenchmarkStats::new(
+        "4b. Virtualized 100 MiB Scroll + Render (100 frames)",
+        scroll_samples,
+    );
+    scroll_stats.print_with_ops();
+    view.scroll_top = target_line as f32;
 
     // 5. Full EditorView keystroke edit + matching_bracket_pair + refresh_merge_conflicts on 100 MiB
     let mut view_keystroke_samples = Vec::with_capacity(100);
@@ -277,29 +344,84 @@ fn run_large_file_suite(report: &mut BudgetReport) {
     );
     bracket_stats.print_with_ops();
 
-    report.record_duration_ms("Mid-file 50 MiB edit mean", 3.0, Some(edit_stats.mean()));
+    report.record_duration_ms(
+        "Mid-file 50 MiB edit mean",
+        BUDGET_KEYSTROKE_P95_MS,
+        Some(edit_stats.mean()),
+    );
+    report.record_duration_ms(
+        "Mid-file 50 MiB edit p95",
+        BUDGET_LARGE_FILE_FRAME_P95_MS,
+        Some(edit_stats.percentile(95.0)),
+    );
     report.record_duration_ms(
         "EditorView 100 MiB keystroke mean",
-        5.0,
+        BUDGET_BRACKET_MATCH_P95_MS,
         Some(view_edit_stats.mean()),
     );
     report.record_duration_ms(
+        "EditorView 100 MiB keystroke p95",
+        BUDGET_LARGE_FILE_FRAME_P95_MS,
+        Some(view_edit_stats.percentile(95.0)),
+    );
+    report.record_duration_ms(
         "EditorView 100 MiB bracket match p95",
-        5.0,
+        BUDGET_BRACKET_MATCH_P95_MS,
         Some(bracket_stats.percentile(95.0)),
     );
     report.record_duration_ms(
         "Virtualized large-file frame p95",
-        8.33,
+        BUDGET_LARGE_FILE_FRAME_P95_MS,
         Some(render_stats.percentile(95.0)),
+    );
+    report.record_duration_ms(
+        "Virtualized 100 MiB scroll frame p95",
+        BUDGET_LARGE_FILE_FRAME_P95_MS,
+        Some(scroll_stats.percentile(95.0)),
     );
 }
 
 fn main() {
-    let filter: Option<String> = std::env::args()
-        .skip(1)
-        .find(|arg| !arg.starts_with('-'))
-        .map(|arg| arg.to_ascii_lowercase());
+    let mut filter: Option<String> = None;
+    let mut explicit_check = false;
+    let mut json_out = std::env::var_os("RUSTCODE_PERF_JSON_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--bench" {
+            continue;
+        } else if arg == "--check" {
+            explicit_check = true;
+        } else if arg == "--json-out" {
+            let Some(val) = args.next() else {
+                eprintln!("--json-out requires a file path");
+                std::process::exit(2);
+            };
+            json_out = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--json-out=") {
+            if val.is_empty() {
+                eprintln!("--json-out requires a non-empty file path");
+                std::process::exit(2);
+            }
+            json_out = Some(PathBuf::from(val));
+        } else if arg == "-h" || arg == "--help" {
+            println!("Usage: editor_perf [latency|large_file|all] [--check] [--json-out <path>]");
+            println!("Env: RUSTCODE_ENFORCE_BUDGETS=1|0, RUSTCODE_PERF_BUDGET_SCALE=<f64>");
+            std::process::exit(0);
+        } else if arg.starts_with('-') {
+            eprintln!("Unknown argument: {arg}");
+            std::process::exit(2);
+        } else if filter.is_none() {
+            filter = Some(arg.to_ascii_lowercase());
+        } else {
+            eprintln!("Unexpected extra positional argument: {arg}");
+            std::process::exit(2);
+        }
+    }
+
+    let enforce_budgets = explicit_check || env_flag("RUSTCODE_ENFORCE_BUDGETS").unwrap_or(true);
 
     let run_latency = match filter.as_deref() {
         None | Some("all") | Some("latency") | Some("editor_latency") => true,
@@ -325,8 +447,20 @@ fn main() {
         run_large_file_suite(&mut report);
     }
 
+    if let Some(extra_json) = &json_out {
+        if let Err(err) = report.write_json_to(extra_json) {
+            eprintln!("Failed to write JSON report to {}: {err}", extra_json.display());
+            std::process::exit(1);
+        }
+        println!("Wrote extra performance budget JSON: {}", extra_json.display());
+    }
+
     if let Err(err) = report.emit_and_check() {
-        eprintln!("{err}");
-        std::process::exit(1);
+        if enforce_budgets {
+            eprintln!("{err}");
+            std::process::exit(1);
+        } else {
+            eprintln!("WARN (RUSTCODE_ENFORCE_BUDGETS=0): {err}");
+        }
     }
 }

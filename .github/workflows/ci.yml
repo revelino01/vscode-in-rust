@@ -1,7 +1,9 @@
-# Automated CI gate on every push/PR: fast Linux lint/JS/GUI syntax checks, 3-OS desktop
-# clippy + unified workspace tests + live GUI driver tests, and release packaging + GUI smoke
+# Automated CI gate on every push/PR: fast Linux lint/JS parity/GUI syntax checks, 3-OS desktop
+# clippy + unified workspace tests + live GUI driver & golden suite (<= 0.1% pixel tolerance),
+# 3-OS Top-50 unmodified Open VSX .vsix compatibility matrix (>= 95% pass rate), canonical
+# performance budget + < 80 MB binary size enforcement, and release packaging + GUI smoke
 # screenshots on main pushes, manual dispatch, and PRs labeled `release-build`.
-# Extended nightly verification, benchmarks, and native installers run in full-tests.yml.
+# Extended nightly verification, full cross-OS benchmarks, and native installers run in full-tests.yml.
 name: CI
 
 on:
@@ -10,6 +12,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      update_goldens:
+        description: 'Capture and upload refreshed live-swapchain golden PNG baselines per OS'
+        type: boolean
+        default: false
 
 # A newer push replaces the build of an older one.
 concurrency:
@@ -47,11 +54,14 @@ jobs:
       - name: Run Clippy (headless default features)
         run: cargo clippy -j 2 --workspace --all-targets -- -D warnings
 
-      - name: Run JavaScript test suite
+      - name: Run JavaScript test suite (keymap parity, color tokens, ext-host)
         run: node --test "tests/js/**/*.test.js"
 
-      - name: Run GUI driver syntax checks
+      - name: Run GUI driver syntax and <= 0.1% golden threshold checks
         run: node scripts/gui-test.js --syntax-check
+
+      - name: Run offline VSIX catalog validation
+        run: "cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate::"
 
   test:
     name: Test & GUI (${{ matrix.os }})
@@ -112,16 +122,158 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test -j 2 --workspace --features desktop --no-fail-fast
 
-      - name: Run live GUI driver suite
-        run: node scripts/gui-test.js
+      - name: Run live GUI driver and golden screenshot suite (<= 0.1% pixel tolerance)
+        id: gui
+        # GitHub-hosted VM runners lack dedicated hardware GPUs (Linux uses Mesa llvmpipe under
+        # `xvfb-run`), so RUSTCODE_SOFTWARE_RENDERER=1 enables the documented 500 ms CI ceiling;
+        # strict < 8.33 ms (120 FPS) frame pacing is enforced by `perf-budgets` and on GPU hosts
+        # via `node scripts/gui-test.js --strict-frames`.
+        # `scripts/gui-test.js` auto-wraps Linux invocations with `xvfb-run` when DISPLAY is unset.
+        shell: bash
+        env:
+          RUSTCODE_SOFTWARE_RENDERER: "1"
+          UPDATE_GOLDENS: ${{ github.event_name == 'workflow_dispatch' && inputs.update_goldens }}
+        run: |
+          case "${RUNNER_OS}" in
+            Windows) golden_os="windows" ;;
+            macOS)   golden_os="macos" ;;
+            *)       golden_os="linux" ;;
+          esac
+          echo "golden_os=${golden_os}" >> "${GITHUB_OUTPUT}"
+          if [ "${UPDATE_GOLDENS}" = "true" ]; then
+            echo "Capturing live-swapchain golden PNG baselines for ${golden_os}..."
+            node scripts/gui-test.js --update-goldens
+          elif compgen -G "tests/goldens/${golden_os}/*.png" > /dev/null; then
+            echo "Enforcing strict live-swapchain goldens (<= 0.1% diff) against tests/goldens/${golden_os}/"
+            RUSTCODE_STRICT_GOLDENS=1 node scripts/gui-test.js
+          else
+            echo "::notice::No committed baselines in tests/goldens/${golden_os}/ yet; recording candidates (run workflow_dispatch with update_goldens=true to capture & commit them)."
+            node scripts/gui-test.js
+          fi
 
-      - name: Upload GUI outputs on failure
+      - name: Upload refreshed golden baselines (manual update_goldens dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.update_goldens
+        uses: actions/upload-artifact@v6
+        with:
+          name: goldens-${{ matrix.os }}
+          path: tests/goldens/${{ steps.gui.outputs.golden_os }}/*.png
+          if-no-files-found: error
+
+      - name: Upload GUI diff/actual outputs and reports on failure
         if: failure()
         uses: actions/upload-artifact@v6
         with:
           name: gui-failure-${{ matrix.os }}
-          path: tests/gui/output/**
+          path: |
+            tests/gui/output/**/*.png
+            tests/gui/output/**/*.report.json
           if-no-files-found: ignore
+
+  vsix-matrix:
+    name: Top-50 VSIX Matrix (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Cache downloaded Top-50 .vsix packages
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/vsix-cache
+          key: vsix-50-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tests/vsix-gate/catalog.json') }}
+          restore-keys: |
+            vsix-50-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Run offline VSIX catalog and fixture tests
+        run: "cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate::"
+
+      - name: Run live Top-50 unmodified .vsix compatibility matrix (>= 95% pass rate)
+        shell: bash
+        env:
+          RUSTCODE_LIVE_VSIX: "1"
+          RUSTCODE_VSIX_CACHE_DIR: ${{ runner.temp }}/vsix-cache
+          RUSTCODE_VSIX_REPORT_PATH: ${{ runner.temp }}/vsix-reports/vsix-50-report.json
+          RUSTCODE_VSIX_TIMEOUT_SECS: "25"
+        run: |
+          mkdir -p "${RUSTCODE_VSIX_CACHE_DIR}" "$(dirname "${RUSTCODE_VSIX_REPORT_PATH}")"
+          cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate:: -- --ignored --nocapture
+
+      - name: Publish Top-50 VSIX matrix step summary
+        if: always()
+        shell: bash
+        run: |
+          md="${RUNNER_TEMP}/vsix-reports/vsix-50-report.md"
+          if [ -f "${md}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            cat "${md}" >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload Top-50 VSIX matrix report
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: vsix-matrix-${{ matrix.os }}
+          path: ${{ runner.temp }}/vsix-reports/**
+          if-no-files-found: ignore
+
+  perf-budgets:
+    name: Performance Budgets & Binary Size (< 80 MB)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release rustcode binary
+        run: cargo build --release -j 2 -p rustcode-app --bin rustcode
+
+      - name: Run canonical performance budgets benchmark (incl. < 80 MB binary size)
+        env:
+          RUSTCODE_ENFORCE_BUDGETS: "1"
+          RUSTCODE_BINARY_BUDGET_MB: "80"
+          RUSTCODE_REQUIRE_RELEASE_BIN: "1"
+        run: cargo bench -j 2 -p rustcode-app --bench perf_budgets -- --check
+
+      - name: Run long-session soak benchmark (<= max(32 MB, 15%) RSS growth)
+        env:
+          RUSTCODE_ENFORCE_BUDGETS: "1"
+        run: cargo bench -j 2 -p rustcode-app --bench soak -- --check
+
+      - name: Run editor keystroke (< 3 ms) and 100 MiB scroll/edit (< 8.33 ms) benchmark
+        env:
+          RUSTCODE_ENFORCE_BUDGETS: "1"
+        run: cargo bench -j 2 -p rustcode-editor --bench editor_perf -- --check
+
+      - name: Upload performance budget JSON reports
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: perf-budgets-ubuntu-latest
+          path: target/perf-budgets/*.json
+          if-no-files-found: error
 
   linux-build:
     name: Linux desktop build & GUI smoke
@@ -159,7 +311,9 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build and package Linux desktop app
+      - name: Build and package Linux desktop app (enforces < 80 MB binary budget)
+        env:
+          RUSTCODE_BINARY_BUDGET_MB: "80"
         run: bash scripts/package.sh --build --desktop --jobs 4
 
       - name: Upload Linux build
@@ -208,15 +362,17 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Build and package the desktop app
+      - name: Build and package the desktop app (enforces < 80 MB binary budget)
         shell: pwsh
+        env:
+          RUSTCODE_BINARY_BUDGET_MB: "80"
         run: pwsh -File scripts/package.ps1 -Build -Desktop -Jobs 4
 
       - name: Upload Windows build
         uses: actions/upload-artifact@v6
         with:
           name: rustcode-windows-x64
-          path: dist/*.zip
+          path: dist/rustcode-*-windows-*/**
           if-no-files-found: error
 
       - name: Check that the packaged app opens (GUI smoke)
@@ -272,8 +428,9 @@ jobs:
           cargo build --release -j 4 --target aarch64-apple-darwin --features rustcode-app/desktop --bin rustcode --bin rustcode-server
           cargo build --release -j 4 --target x86_64-apple-darwin --features rustcode-app/desktop --bin rustcode --bin rustcode-server
 
-      - name: Package universal macOS DMG
+      - name: Package universal macOS DMG (enforces < 80 MB binary budget)
         env:
+          RUSTCODE_BINARY_BUDGET_MB: "80"
           MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
           MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}

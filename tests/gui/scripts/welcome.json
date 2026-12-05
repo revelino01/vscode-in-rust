@@ -1,0 +1,5 @@
+[
+  { "assert_decorated": "__DECORATED__" },
+  { "wait_frames": 5 },
+  { "assert_golden": { "name": "welcome", "max_diff_fraction": 0.001 } }
+]

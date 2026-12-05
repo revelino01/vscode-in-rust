@@ -616,9 +616,20 @@ pub fn init_git_repo(dir: &Path) {
 /// Shell command line that prints `text` on its own line (cross-platform).
 pub fn echo_command(text: &str) -> String {
     if cfg!(windows) {
-        format!("echo {text}")
+        // `echo(` avoids `cmd.exe`'s special handling of empty strings, `on`/`off`, `/?`, and leading spaces.
+        let mut out = String::from("echo(");
+        let mut in_quotes = false;
+        for ch in text.chars() {
+            if ch == '"' {
+                in_quotes = !in_quotes;
+            } else if !in_quotes && matches!(ch, '^' | '&' | '|' | '<' | '>' | '(' | ')') {
+                out.push('^');
+            }
+            out.push(ch);
+        }
+        out
     } else {
-        format!("printf '%s\\n' '{text}'")
+        format!("printf '%s\\n' '{}'", text.replace('\'', "'\\''"))
     }
 }
 

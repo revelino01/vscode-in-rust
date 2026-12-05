@@ -3447,12 +3447,15 @@ impl RuntimeLoop {
         let changes_source_control = {
             let state = self.window_state_mut(window);
             latest_by_path.keys().any(|path| {
-                let relative = state
+                if let Some(relative) = state
                     .watched_roots
                     .iter()
-                    .find_map(|root| path.strip_prefix(root).ok())
-                    .unwrap_or(path);
-                affects_source_control(relative)
+                    .find_map(|root| rustcode_platform::path_strip_prefix(path, root))
+                {
+                    affects_source_control(&relative)
+                } else {
+                    affects_source_control(path)
+                }
             })
         };
         if changes_source_control {
@@ -5058,7 +5061,8 @@ mod tests {
             ed.insert_text("// unsaved\n");
         }
 
-        for _ in 0..80 {
+        let reload_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < reload_deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
             rt_loop.tick(&mut win);
             let clean_uri = win
@@ -5109,7 +5113,8 @@ mod tests {
             ed.insert_text("// local unsaved");
         }
         std::fs::write(&dirty_file, "external conflict\n").unwrap();
-        for _ in 0..80 {
+        let conflict_deadline = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < conflict_deadline {
             tokio::time::sleep(Duration::from_millis(25)).await;
             rt_loop.tick(&mut win);
             if !win.view.notifications.is_empty() {

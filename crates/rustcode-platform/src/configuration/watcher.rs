@@ -35,12 +35,18 @@ pub struct ConfigReloadEvent {
 
 type ReloadHook = Arc<dyn Fn(&ConfigReloadEvent) + Send + Sync>;
 
+#[derive(Debug, Clone)]
+struct WatchedFileEntry {
+    target: WatchedConfigTarget,
+    canonical_path: Option<PathBuf>,
+}
+
 /// Watches one or more configuration files on disk (including atomic rename writes via
 /// parent-directory watching), debounces rapid edits, reloads them into [`ConfigurationService`],
 /// and fires hot-reload callbacks.
 pub struct ConfigurationFileWatcher {
     watcher: Option<RecommendedWatcher>,
-    watched_files: Arc<RwLock<HashMap<PathBuf, WatchedConfigTarget>>>,
+    watched_files: Arc<RwLock<HashMap<PathBuf, WatchedFileEntry>>>,
     watched_dirs: HashSet<PathBuf>,
     reload_hook: Arc<RwLock<Option<ReloadHook>>>,
     stop_flag: Arc<AtomicBool>,
@@ -60,7 +66,7 @@ impl ConfigurationFileWatcher {
         )
         .map_err(|e| format!("Failed to create configuration file watcher: {e}"))?;
 
-        let watched_files: Arc<RwLock<HashMap<PathBuf, WatchedConfigTarget>>> =
+        let watched_files: Arc<RwLock<HashMap<PathBuf, WatchedFileEntry>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let reload_hook: Arc<RwLock<Option<ReloadHook>>> = Arc::new(RwLock::new(None));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -91,11 +97,16 @@ impl ConfigurationFileWatcher {
                             }
                             let registered = files_bg.read();
                             for ev_path in event.paths {
-                                for (target_path, target_kind) in registered.iter() {
-                                    if crate::fs::paths_equivalent(&ev_path, target_path) {
+                                for (target_path, entry) in registered.iter() {
+                                    let matched =
+                                        crate::fs::paths_equivalent(&ev_path, target_path)
+                                            || entry.canonical_path.as_deref().is_some_and(|cp| {
+                                                crate::fs::paths_equivalent(&ev_path, cp)
+                                            });
+                                    if matched {
                                         pending.insert(
                                             target_path.clone(),
-                                            (target_kind.clone(), Instant::now()),
+                                            (entry.target.clone(), Instant::now()),
                                         );
                                     }
                                 }
@@ -162,47 +173,73 @@ impl ConfigurationFileWatcher {
     /// Watches the parent directory non-recursively so atomic temp-file + rename writes
     /// are detected reliably across platforms.
     pub fn watch_file(&mut self, path: &Path, target: WatchedConfigTarget) -> Result<(), String> {
-        let canonical_parent = path
+        let clean_path = crate::fs::strip_windows_verbatim_prefix(path.to_path_buf());
+        let parent = clean_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
-        if !canonical_parent.exists() {
-            std::fs::create_dir_all(&canonical_parent).map_err(|e| {
+        if !parent.exists() {
+            std::fs::create_dir_all(&parent).map_err(|e| {
                 format!(
                     "Failed to create config watch directory '{}': {e}",
-                    canonical_parent.display()
+                    parent.display()
                 )
             })?;
         }
 
+        let canonical_path = clean_path.file_name().and_then(|file_name| {
+            std::fs::canonicalize(&parent)
+                .ok()
+                .map(crate::fs::strip_windows_verbatim_prefix)
+                .map(|canon_parent| canon_parent.join(file_name))
+                .filter(|cp| cp != &clean_path)
+        });
+        let previous = self.watched_files.write().insert(
+            clean_path.clone(),
+            WatchedFileEntry {
+                target,
+                canonical_path,
+            },
+        );
+
         if !self
             .watched_dirs
             .iter()
-            .any(|d| crate::fs::paths_equivalent(d, &canonical_parent))
+            .any(|d| crate::fs::paths_equivalent(d, &parent))
         {
-            if let Some(ref mut w) = self.watcher {
-                w.watch(&canonical_parent, RecursiveMode::NonRecursive)
-                    .map_err(|e| {
-                        format!(
-                            "Failed to watch config directory '{}': {e}",
-                            canonical_parent.display()
-                        )
-                    })?;
+            if let Some(Err(e)) = self
+                .watcher
+                .as_mut()
+                .map(|w| w.watch(&parent, RecursiveMode::NonRecursive))
+            {
+                let mut files = self.watched_files.write();
+                if let Some(prev) = previous {
+                    files.insert(clean_path, prev);
+                } else {
+                    files.remove(&clean_path);
+                }
+                return Err(format!(
+                    "Failed to watch config directory '{}': {e}",
+                    parent.display()
+                ));
             }
-            self.watched_dirs.insert(canonical_parent);
+            self.watched_dirs.insert(parent);
         }
 
-        self.watched_files.write().insert(path.to_path_buf(), target);
         Ok(())
     }
 
     /// Stop watching a specific configuration file.
     pub fn unwatch_file(&mut self, path: &Path) {
-        self.watched_files
-            .write()
-            .retain(|p, _| !crate::fs::paths_equivalent(p, path));
+        self.watched_files.write().retain(|p, entry| {
+            !crate::fs::paths_equivalent(p, path)
+                && !entry
+                    .canonical_path
+                    .as_deref()
+                    .is_some_and(|cp| crate::fs::paths_equivalent(cp, path))
+        });
     }
 }
 

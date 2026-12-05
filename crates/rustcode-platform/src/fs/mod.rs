@@ -206,8 +206,26 @@ fn components_equal_windows(a: &std::path::Component<'_>, b: &std::path::Compone
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_private_alias_parts(path: &Path) -> Option<(&'static str, &Path)> {
+    for (root, private_root) in [
+        ("/var", "/private/var"),
+        ("/tmp", "/private/tmp"),
+        ("/etc", "/private/etc"),
+    ] {
+        if let Ok(rest) = path.strip_prefix(private_root) {
+            return Some((root, rest));
+        }
+        if let Ok(rest) = path.strip_prefix(root) {
+            return Some((root, rest));
+        }
+    }
+    None
+}
+
 /// Strip `base` prefix from `path`, matching components case-insensitively and ignoring
-/// `\\?\` verbatim prefixes on Windows, while performing exact prefix stripping on Unix.
+/// `\\?\` verbatim prefixes on Windows, equating macOS system root symlinks (`/var`, `/tmp`,
+/// `/etc` with `/private/...`), and performing exact prefix stripping on other Unix targets.
 pub fn path_strip_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
     #[cfg(windows)]
     {
@@ -231,20 +249,36 @@ pub fn path_strip_prefix(path: &Path, base: &Path) -> Option<PathBuf> {
         }
         Some(rel)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(rel) = path.strip_prefix(base) {
+            return Some(rel.to_path_buf());
+        }
+        match (
+            macos_private_alias_parts(path),
+            macos_private_alias_parts(base),
+        ) {
+            (Some((pr, p_rest)), Some((br, b_rest))) if pr == br => {
+                p_rest.strip_prefix(b_rest).ok().map(Path::to_path_buf)
+            }
+            _ => None,
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         path.strip_prefix(base).ok().map(Path::to_path_buf)
     }
 }
 
 /// Check whether `path` starts with `base` (case-insensitive & verbatim-normalized on Windows,
-/// exact on Unix).
+/// normalizing `/private/{var,tmp,etc}` aliases on macOS, exact on other Unix targets).
 pub fn path_starts_with(path: &Path, base: &Path) -> bool {
     path_strip_prefix(path, base).is_some()
 }
 
 /// Check whether two paths refer to the same location (case-insensitive & verbatim-normalized
-/// on Windows, exact component equality on Unix).
+/// on Windows, equating macOS `/private/{var,tmp,etc}` root symlink aliases without filesystem
+/// I/O so deleted-file paths still match, and exact component equality on other Unix targets).
 pub fn paths_equivalent(a: &Path, b: &Path) -> bool {
     #[cfg(windows)]
     {
@@ -258,7 +292,15 @@ pub fn paths_equivalent(a: &Path, b: &Path) -> bool {
                 .zip(b_comps.iter())
                 .all(|(ac, bc)| components_equal_windows(ac, bc))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        a == b
+            || matches!(
+                (macos_private_alias_parts(a), macos_private_alias_parts(b)),
+                (Some((ar, a_rest)), Some((br, b_rest))) if ar == br && a_rest == b_rest
+            )
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         a == b
     }
@@ -788,14 +830,81 @@ fn coalesce_change(prev: FileChangeType, next: FileChangeType) -> Option<FileCha
     }
 }
 
+#[derive(Debug, Clone)]
+struct WatchedRoot {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+    recursive: bool,
+}
+
+fn watched_root_matches_exact(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        paths_equivalent(a, b)
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn watched_root_strip_prefix_exact(path: &Path, base: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        path_strip_prefix(path, base)
+    }
+    #[cfg(not(windows))]
+    {
+        path.strip_prefix(base).ok().map(Path::to_path_buf)
+    }
+}
+
+/// Remap canonicalized OS watcher paths (such as macOS FSEvents emitting `/private/var/...`
+/// for a watched `/var/...` directory, or any symlinked workspace root) back onto the caller's
+/// original watched root. Uses canonical roots captured at `watch()` time so deleted-file
+/// events remap accurately without filesystem I/O.
+fn remap_watched_path(path: PathBuf, roots: &[WatchedRoot]) -> PathBuf {
+    let cleaned = strip_windows_verbatim_prefix(path);
+    if roots
+        .iter()
+        .any(|r| watched_root_strip_prefix_exact(&cleaned, &r.path).is_some())
+    {
+        return cleaned;
+    }
+    let mut best: Option<(usize, PathBuf)> = None;
+    for root in roots {
+        let Some(canon) = root.canonical.as_deref() else {
+            continue;
+        };
+        if let Some(rel) = watched_root_strip_prefix_exact(&cleaned, canon) {
+            let depth = canon.components().count();
+            if best.as_ref().is_none_or(|(best_d, _)| depth > *best_d) {
+                let mapped = if rel.as_os_str().is_empty() {
+                    root.path.clone()
+                } else {
+                    root.path.join(rel)
+                };
+                best = Some((depth, mapped));
+            }
+        }
+    }
+    best.map_or(cleaned, |(_, mapped)| mapped)
+}
+
 fn snapshot_watched_roots(
-    roots: &[(PathBuf, bool)],
+    roots: &[WatchedRoot],
     exclude_patterns: &[String],
 ) -> HashMap<PathBuf, PollEntryMeta> {
     let mut out = HashMap::new();
-    let root_refs: Vec<&Path> = roots.iter().map(|(p, _)| p.as_path()).collect();
-    for (root, recursive) in roots {
-        scan_poll_dir(root, *recursive, &root_refs, exclude_patterns, &mut out);
+    let root_refs: Vec<&Path> = roots.iter().map(|r| r.path.as_path()).collect();
+    for root in roots {
+        scan_poll_dir(
+            &root.path,
+            root.recursive,
+            &root_refs,
+            exclude_patterns,
+            &mut out,
+        );
     }
     out
 }
@@ -838,7 +947,7 @@ fn scan_poll_dir(
 /// Emits granular VS Code-style `on_did_create`, `on_did_change`, `on_did_delete` events.
 pub struct FileSystemWatcher {
     watcher: Option<RecommendedWatcher>,
-    watched_roots: Arc<RwLock<Vec<(PathBuf, bool)>>>,
+    watched_roots: Arc<RwLock<Vec<WatchedRoot>>>,
     exclude_patterns: Arc<RwLock<Vec<String>>>,
     using_polling: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
@@ -859,7 +968,7 @@ impl FileSystemWatcher {
     /// native OS watcher cannot be initialized.
     pub fn with_config(config: FileSystemWatcherConfig) -> Result<Self, FileSystemError> {
         let (tx, rx) = mpsc::channel();
-        let watched_roots: Arc<RwLock<Vec<(PathBuf, bool)>>> = Arc::new(RwLock::new(Vec::new()));
+        let watched_roots: Arc<RwLock<Vec<WatchedRoot>>> = Arc::new(RwLock::new(Vec::new()));
         let exclude_patterns: Arc<RwLock<Vec<String>>> =
             Arc::new(RwLock::new(config.exclude_patterns));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -914,7 +1023,8 @@ impl FileSystemWatcher {
                                          pending: &mut HashMap<PathBuf, (FileChangeType, Instant)>| {
                     let excludes = excludes_bg.read();
                     let roots = roots_bg.read();
-                    let root_refs: Vec<&Path> = roots.iter().map(|(p, _)| p.as_path()).collect();
+                    let path = remap_watched_path(path, &roots);
+                    let root_refs: Vec<&Path> = roots.iter().map(|r| r.path.as_path()).collect();
                     if path_matches_any_glob(&path, &root_refs, &excludes) {
                         return;
                     }
@@ -1068,8 +1178,9 @@ impl FileSystemWatcher {
     pub fn is_excluded(&self, path: &Path) -> bool {
         let excludes = self.exclude_patterns.read();
         let roots = self.watched_roots.read();
-        let root_refs: Vec<&Path> = roots.iter().map(|(p, _)| p.as_path()).collect();
-        path_matches_any_glob(path, &root_refs, &excludes)
+        let mapped = remap_watched_path(path.to_path_buf(), &roots);
+        let root_refs: Vec<&Path> = roots.iter().map(|r| r.path.as_path()).collect();
+        path_matches_any_glob(&mapped, &root_refs, &excludes)
     }
 
     /// Return `true` when this watcher is running in polling fallback mode.
@@ -1084,39 +1195,56 @@ impl FileSystemWatcher {
     }
 
     pub fn watch<P: AsRef<Path>>(&mut self, path: P, recursive: bool) -> Result<(), FileSystemError> {
-        let p = path.as_ref().to_path_buf();
+        let p = strip_windows_verbatim_prefix(path.as_ref().to_path_buf());
         let mode = if recursive {
             RecursiveMode::Recursive
         } else {
             RecursiveMode::NonRecursive
         };
-        if let Some(w) = self.watcher.as_mut() {
-            if let Err(err) = w.watch(&p, mode) {
-                // If native watch fails (e.g. inotify ENOSPC / unsupported network share) on an
-                // existing path, seamlessly degrade to polling fallback instead of failing hard.
-                if p.exists() {
-                    self.watcher.take();
-                    self.using_polling.store(true, Ordering::SeqCst);
-                } else {
-                    return Err(FileSystemError::WatcherError(err.to_string()));
+        let canonical = std::fs::canonicalize(&p)
+            .ok()
+            .map(strip_windows_verbatim_prefix)
+            .filter(|c| !watched_root_matches_exact(c, &p));
+        let previous = {
+            let mut roots = self.watched_roots.write();
+            let prev = roots
+                .iter()
+                .position(|existing| watched_root_matches_exact(&existing.path, &p))
+                .map(|idx| roots.remove(idx));
+            roots.push(WatchedRoot {
+                path: p.clone(),
+                canonical,
+                recursive,
+            });
+            prev
+        };
+        if let Some(Err(err)) = self.watcher.as_mut().map(|w| w.watch(&p, mode)) {
+            // If native watch fails (e.g. inotify ENOSPC / unsupported network share) on an
+            // existing path, seamlessly degrade to polling fallback instead of failing hard.
+            if p.exists() {
+                self.watcher.take();
+                self.using_polling.store(true, Ordering::SeqCst);
+            } else {
+                let mut roots = self.watched_roots.write();
+                roots.retain(|existing| !watched_root_matches_exact(&existing.path, &p));
+                if let Some(prev) = previous {
+                    roots.push(prev);
                 }
+                return Err(FileSystemError::WatcherError(err.to_string()));
             }
         }
-        let mut roots = self.watched_roots.write();
-        roots.retain(|(existing, _)| !paths_equivalent(existing, &p));
-        roots.push((p, recursive));
         Ok(())
     }
 
     pub fn unwatch<P: AsRef<Path>>(&mut self, path: P) -> Result<(), FileSystemError> {
-        let p = path.as_ref();
+        let p = strip_windows_verbatim_prefix(path.as_ref().to_path_buf());
         if let Some(w) = self.watcher.as_mut() {
-            w.unwatch(p)
+            w.unwatch(&p)
                 .map_err(|e| FileSystemError::WatcherError(e.to_string()))?;
         }
         self.watched_roots
             .write()
-            .retain(|(existing, _)| !paths_equivalent(existing, p));
+            .retain(|existing| !watched_root_matches_exact(&existing.path, &p));
         Ok(())
     }
 }
@@ -1140,7 +1268,6 @@ impl Drop for FileSystemWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_sync_atomic_write_and_read() {
@@ -1210,26 +1337,105 @@ mod tests {
         let mut watcher = FileSystemWatcher::new().unwrap();
         watcher.watch(&tmp_dir, true).unwrap();
 
-        let event_count = Arc::new(AtomicUsize::new(0));
-        let count_clone = event_count.clone();
+        let events = Arc::new(parking_lot::Mutex::new(Vec::<FileChangeEvent>::new()));
+        let events_bg = Arc::clone(&events);
 
-        let _sub = watcher.on_any_event.event().attach(move |_ev| {
-            count_clone.fetch_add(1, Ordering::SeqCst);
+        let _sub = watcher.on_any_event.event().attach(move |ev| {
+            events_bg.lock().push(ev.clone());
         });
 
         std::fs::write(&test_file, "init").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150));
+        // Wait for the initial event before removing the file so slow OS watcher delivery
+        // (e.g. macOS FSEvents under CI load) cannot coalesce Created + Deleted into None.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && events.lock().is_empty() {
+            std::thread::sleep(Duration::from_millis(25));
+        }
 
         std::fs::write(&test_file, "updated content").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150));
-
+        std::thread::sleep(Duration::from_millis(100));
         std::fs::remove_file(&test_file).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(150));
 
-        assert!(event_count.load(Ordering::SeqCst) > 0);
+        let captured = events.lock().clone();
+        assert!(
+            !captured.is_empty(),
+            "expected native watcher to emit at least one event within deadline"
+        );
+        #[cfg(unix)]
+        assert!(
+            captured.iter().all(|ev| ev.path.starts_with(&tmp_dir)),
+            "watcher events should preserve original watched root {}: {captured:?}",
+            tmp_dir.display()
+        );
 
         watcher.dispose();
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_watcher_remaps_canonical_and_symlinked_roots() {
+        let outer = PathBuf::from("/var/folders/demo/T/ws");
+        let outer_canon = PathBuf::from("/private/var/folders/demo/T/ws");
+        let nested = outer.join("linked_sub");
+        let nested_canon = outer_canon.join("real_sub");
+        let roots = vec![
+            WatchedRoot {
+                path: outer.clone(),
+                canonical: Some(outer_canon.clone()),
+                recursive: true,
+            },
+            WatchedRoot {
+                path: nested.clone(),
+                canonical: Some(nested_canon.clone()),
+                recursive: true,
+            },
+        ];
+
+        // Canonicalized child (including deleted paths not present on disk) maps back to outer root.
+        assert_eq!(
+            remap_watched_path(outer_canon.join("deleted.rs"), &roots),
+            outer.join("deleted.rs")
+        );
+        // Root directory itself maps cleanly without trailing components.
+        assert_eq!(remap_watched_path(outer_canon, &roots), outer);
+        // Deepest matching canonical root wins for nested symlinked roots.
+        assert_eq!(
+            remap_watched_path(nested_canon.join("mod.rs"), &roots),
+            nested.join("mod.rs")
+        );
+        // Paths already under the caller's watched root pass through verbatim.
+        assert_eq!(
+            remap_watched_path(outer.join("keep.rs"), &roots),
+            outer.join("keep.rs")
+        );
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(paths_equivalent(
+                Path::new("/var/folders/xx/T/settings.json"),
+                Path::new("/private/var/folders/xx/T/settings.json")
+            ));
+            assert!(paths_equivalent(Path::new("/tmp"), Path::new("/private/tmp")));
+            assert!(paths_equivalent(
+                Path::new("/etc/hosts"),
+                Path::new("/private/etc/hosts")
+            ));
+            assert!(!paths_equivalent(
+                Path::new("/variable/a"),
+                Path::new("/private/variable/a")
+            ));
+            assert!(path_starts_with(
+                Path::new("/private/var/folders/xx/T/ws/src/lib.rs"),
+                Path::new("/var/folders/xx/T/ws")
+            ));
+            assert_eq!(
+                path_strip_prefix(
+                    Path::new("/private/var/folders/xx/T/ws/src/lib.rs"),
+                    Path::new("/var/folders/xx/T/ws")
+                ),
+                Some(PathBuf::from("src/lib.rs"))
+            );
+        }
     }
 
     #[test]

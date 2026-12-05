@@ -645,6 +645,23 @@ impl PtySpawner for CapturingSpawner {
     }
 }
 
+fn get_env_platform<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<&'a str> {
+    if cfg!(windows) {
+        let matches: Vec<(&str, &str)> = env
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        assert!(
+            matches.len() <= 1,
+            "expected at most one case-insensitive entry for {key}, got {matches:?}"
+        );
+        matches.first().map(|(_, v)| *v)
+    } else {
+        env.get(key).map(String::as_str)
+    }
+}
+
 #[test]
 fn test_m2_2_env_var_collection_applied_to_local_and_remote_ptys() {
     let ctx = RustCodeContext::new();
@@ -701,19 +718,19 @@ fn test_m2_2_env_var_collection_applied_to_local_and_remote_ptys() {
         .unwrap();
     let captured_local = local_envs.lock().pop().expect("local PTY should be spawned");
     assert_eq!(
-        captured_local.get("MY_EXT_TOKEN").map(String::as_str),
+        get_env_platform(&captured_local, "MY_EXT_TOKEN"),
         Some("token_xyz")
     );
+    let local_path = get_env_platform(&captured_local, "PATH");
     assert!(
-        captured_local
-            .get("PATH")
-            .is_some_and(|p| p.starts_with("/ext/tools:")),
-        "local PTY PATH should have prepended /ext/tools:, got {:?}",
-        captured_local.get("PATH")
+        local_path.is_some_and(|p| p.starts_with("/ext/tools:")),
+        "local PTY PATH should have prepended /ext/tools:, got {local_path:?}"
     );
-    assert!(captured_local
-        .get("RUSTFLAGS")
-        .is_some_and(|f| f.ends_with(" -C target-cpu=native")));
+    let local_rustflags = get_env_platform(&captured_local, "RUSTFLAGS");
+    assert!(
+        local_rustflags.is_some_and(|f| f.ends_with(" -C target-cpu=native")),
+        "local PTY RUSTFLAGS should have appended flag, got {local_rustflags:?}"
+    );
 
     // 2. Remote PTY spawner (`label() == Some(...)`): forwards extension mutations without leaking host env
     let remote_envs = Arc::new(parking_lot::Mutex::new(Vec::new()));
@@ -1029,7 +1046,7 @@ async fn test_m2_3_decorations_rendering_editor_ops_comments_testing_pty_and_wat
     rt_loop.tick(&mut window);
     std::fs::write(&file_path, "fn main() { println!(\"changed\"); }\n").unwrap();
     let mut watcher_fired = false;
-    for _ in 0..80 {
+    for _ in 0..240 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         rt_loop.tick(&mut window);
         let events = bridge.file_watcher_manager.take_pending_events();

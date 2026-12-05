@@ -851,13 +851,54 @@ mod platform_ipc {
 #[cfg(unix)]
 mod platform_ipc {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
 
+    // macOS/BSD `sockaddr_un.sun_path` is 104 bytes (103 + NUL); Linux is 108 bytes.
+    const MAX_UNIX_SOCKET_PATH_BYTES: usize = 100;
+
     fn socket_path(data_dir: &Path) -> PathBuf {
-        data_dir.join("rustcode-ipc.sock")
+        let direct = data_dir.join("rustcode-ipc.sock");
+        if direct.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES {
+            return direct;
+        }
+        let canonical = std::fs::canonicalize(data_dir)
+            .unwrap_or_else(|_| lexical_normalize_path(data_dir));
+        let mut hasher = Sha256::new();
+        hasher.update(canonical.as_os_str().as_bytes());
+        let digest = hasher.finalize();
+        let mut name = String::with_capacity(3 + 24 + 5);
+        name.push_str("rc-");
+        {
+            use std::fmt::Write as _;
+            for b in &digest[..12] {
+                let _ = write!(&mut name, "{b:02x}");
+            }
+        }
+        name.push_str(".sock");
+
+        let fits_in_dir = |dir: &Path| -> Option<PathBuf> {
+            if !dir.is_dir() {
+                return None;
+            }
+            let candidate = dir.join(&name);
+            (candidate.as_os_str().as_bytes().len() <= MAX_UNIX_SOCKET_PATH_BYTES)
+                .then_some(candidate)
+        };
+        if let Some(candidate) = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .and_then(|dir| fits_in_dir(Path::new(&dir)))
+        {
+            return candidate;
+        }
+        if let Some(candidate) = fits_in_dir(&std::env::temp_dir()) {
+            return candidate;
+        }
+        PathBuf::from("/tmp").join(name)
     }
 
     fn token_path(data_dir: &Path) -> PathBuf {
@@ -926,11 +967,13 @@ mod platform_ipc {
     ) -> std::io::Result<SingleInstanceBind> {
         let sp = socket_path(data_dir);
         let tp = token_path(data_dir);
-        if sp.exists() {
-            let existing_token = std::fs::read_to_string(&tp).unwrap_or_default();
-            let trimmed = existing_token.trim();
-            if !trimmed.is_empty() && send_to_existing(&sp, trimmed, request).is_ok() {
-                return Ok(SingleInstanceBind::Forwarded);
+        if let Ok(meta) = std::fs::symlink_metadata(&sp) {
+            if !meta.file_type().is_symlink() {
+                let existing_token = std::fs::read_to_string(&tp).unwrap_or_default();
+                let trimmed = existing_token.trim();
+                if !trimmed.is_empty() && send_to_existing(&sp, trimmed, request).is_ok() {
+                    return Ok(SingleInstanceBind::Forwarded);
+                }
             }
             let _ = std::fs::remove_file(&sp);
             let _ = std::fs::remove_file(&tp);
@@ -1213,9 +1256,18 @@ mod tests {
         }
 
         #[cfg(unix)]
+        let unix_sock_path = PathBuf::from(leader.endpoint_label());
+
+        #[cfg(unix)]
         {
+            use std::os::unix::ffi::OsStrExt;
             use std::os::unix::fs::PermissionsExt;
-            let sock_mode = std::fs::metadata(dir.join("rustcode-ipc.sock"))
+            assert!(
+                unix_sock_path.as_os_str().as_bytes().len() <= 100,
+                "Unix IPC socket path must stay below SUN_LEN, got {}",
+                unix_sock_path.display()
+            );
+            let sock_mode = std::fs::metadata(&unix_sock_path)
                 .unwrap()
                 .permissions()
                 .mode()
@@ -1227,11 +1279,7 @@ mod tests {
                 & 0o777;
             assert_eq!(sock_mode, 0o600);
             assert_eq!(tok_mode, 0o600);
-            let bad = platform_ipc::send_to_existing(
-                &dir.join("rustcode-ipc.sock"),
-                "rc-wrong-token",
-                &abs_req,
-            );
+            let bad = platform_ipc::send_to_existing(&unix_sock_path, "rc-wrong-token", &abs_req);
             assert!(bad.is_err(), "Unix IPC server must reject mismatched auth token");
             assert!(leader.drain_requests().is_empty());
         }
@@ -1264,6 +1312,75 @@ mod tests {
         );
 
         drop(leader);
+        #[cfg(unix)]
+        assert!(
+            std::fs::symlink_metadata(&unix_sock_path).is_err(),
+            "Unix IPC socket should be removed on Drop: {}",
+            unix_sock_path.display()
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_single_instance_ipc_long_data_dir_avoids_sun_len_overflow() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let deep_dir = tmp
+            .path()
+            .join("very_long_segment_a_0123456789_0123456789_0123456789")
+            .join("very_long_segment_b_0123456789_0123456789_0123456789");
+        assert!(
+            deep_dir.join("rustcode-ipc.sock").as_os_str().as_bytes().len() > 104,
+            "fixture direct socket path must exceed macOS SUN_LEN"
+        );
+
+        let initial = OpenRequest::from_cli(&CliOptions::default());
+        let leader = match SingleInstanceIpc::try_bind_or_forward(&deep_dir, &initial, None)
+            .unwrap()
+        {
+            SingleInstanceBind::Leader(srv) => srv,
+            SingleInstanceBind::Forwarded => panic!("expected leader"),
+        };
+        let sock_path = PathBuf::from(leader.endpoint_label());
+        assert_ne!(sock_path, deep_dir.join("rustcode-ipc.sock"));
+        assert!(sock_path.as_os_str().as_bytes().len() <= 100);
+        assert_eq!(
+            std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(deep_dir.join("rustcode-ipc.token"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+
+        let req = OpenRequest {
+            paths: vec![PathBuf::from("/repo/src/main.rs")],
+            goto: Vec::new(),
+            new_window: false,
+            reuse_window: true,
+        };
+        let forwarded = SingleInstanceIpc::try_bind_or_forward(&deep_dir, &req, None).unwrap();
+        assert!(matches!(forwarded, SingleInstanceBind::Forwarded));
+        assert_eq!(leader.drain_requests(), vec![req]);
+
+        drop(leader);
+        assert!(
+            std::fs::symlink_metadata(&sock_path).is_err(),
+            "fallback socket must be removed on Drop"
+        );
+
+        // Stale fallback socket file should be cleaned up and rebound cleanly.
+        std::fs::write(&sock_path, b"stale").unwrap();
+        let rebound = SingleInstanceIpc::try_bind_or_forward(&deep_dir, &initial, None).unwrap();
+        assert!(matches!(rebound, SingleInstanceBind::Leader(_)));
+        drop(rebound);
+        assert!(std::fs::symlink_metadata(&sock_path).is_err());
     }
 }

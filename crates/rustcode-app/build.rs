@@ -8,7 +8,20 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "windows" || env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
+    if target_os != "windows" {
+        return;
+    }
+
+    // Match the 8 MiB main-thread stack default on Linux/macOS. Unoptimized Windows debug
+    // builds (1 MiB default under MSVC) overflow `thread 'main'` during `bootstrap_app` in
+    // both `--headless` (`cli_smoke`) and `--gui` (`scripts/gui-test.js`) runs.
+    match env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => println!("cargo:rustc-link-arg-bin=rustcode=/STACK:8388608"),
+        Ok("gnu") => println!("cargo:rustc-link-arg-bin=rustcode=-Wl,--stack,8388608"),
+        _ => {}
+    }
+
+    if env::var_os("CARGO_FEATURE_DESKTOP").is_none() {
         return;
     }
 

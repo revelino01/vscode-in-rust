@@ -196,7 +196,7 @@ exports.activate = (context) => {
 
     rt_loop.tick(&mut win);
     if rt_loop.is_ext_host_running() {
-        for _ in 0..60 {
+        for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(40)).await;
             rt_loop.tick(&mut win);
             if shared_loader.read().is_activated("TestPub.rt-probe") {
@@ -211,7 +211,7 @@ exports.activate = (context) => {
 
         let restarted = rt_loop.restart_ext_host(&mut win);
         assert!(restarted);
-        for _ in 0..60 {
+        for _ in 0..150 {
             tokio::time::sleep(Duration::from_millis(40)).await;
             rt_loop.tick(&mut win);
             if shared_loader.read().is_activated("TestPub.rt-probe") {
@@ -296,7 +296,8 @@ exports.activate = (context) => {
         ed.insert_text("// autosaved\n");
     }
 
-    for _ in 0..30 {
+    // Allow headroom for macOS FSEvents latency and cold Node.js ext-host startup on Windows CI.
+    for _ in 0..250 {
         tokio::time::sleep(Duration::from_millis(30)).await;
         rt.tick(&mut win);
         let clean_uri = win

@@ -106,11 +106,11 @@ jobs:
 
       - name: Run workspace tests (--features desktop, Linux)
         if: runner.os == 'Linux'
-        run: xvfb-run -a cargo test -j 2 --workspace --features desktop
+        run: xvfb-run -a cargo test -j 2 --workspace --features desktop --no-fail-fast
 
       - name: Run workspace tests (--features desktop, Windows/macOS)
         if: runner.os != 'Linux'
-        run: cargo test -j 2 --workspace --features desktop
+        run: cargo test -j 2 --workspace --features desktop --no-fail-fast
 
       - name: Run live GUI driver suite
         run: node scripts/gui-test.js

@@ -5495,8 +5495,11 @@ mod tests {
         // Windows drive root & POSIX root display-name fallbacks
         let win_root = FileTreeNode::new_dir(PathBuf::from(r"C:\"));
         assert!(!win_root.name.is_empty());
-        let verbatim_root = FileTreeNode::new_dir(PathBuf::from(r"\\?\C:\"));
-        assert_eq!(verbatim_root.name, r"C:\");
+        #[cfg(windows)]
+        {
+            let verbatim_root = FileTreeNode::new_dir(PathBuf::from(r"\\?\C:\"));
+            assert_eq!(verbatim_root.name, r"C:\");
+        }
         let posix_root = FileTreeNode::new_dir(PathBuf::from("/"));
         assert_eq!(posix_root.name, "/");
     }

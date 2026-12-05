@@ -167,6 +167,9 @@ impl WorkbenchWindow {
             ("ctrl+k o", "workbench.action.moveEditorToNewWindow", Some("editorIsOpen")),
             ("ctrl+f", "explorer.openFilter", Some("explorerViewletFocus")),
             ("ctrl+q", "workbench.action.quickOpenView", None),
+            ("alt+f2", "editor.action.accessibleView", None),
+            ("alt+]", "editor.action.accessibleViewNext", Some("accessibleViewIsShown")),
+            ("alt+[", "editor.action.accessibleViewPrevious", Some("accessibleViewIsShown")),
         ];
         let mut entries: Vec<serde_json::Value> = Vec::new();
         for (chord_str, cmd, when) in BINDINGS {
@@ -1158,6 +1161,7 @@ impl WorkbenchWindow {
         }
 
         self.load_workspace_tasks();
+        self.sync_extensions_workspace_context();
         self.invalidate_git_caches();
         self.sync_workspace_backup_root();
         self.sync_workspace_trust();

@@ -23,7 +23,7 @@ use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
@@ -39,6 +39,8 @@ pub const MAX_UNIX_CONTROL_PATH_BYTES: usize = 96;
 
 /// Maximum extracted `rustcode-server` binary size accepted from a release archive (256 MiB).
 pub const MAX_SERVER_BINARY_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum total decompressed bytes read from a `.tar.gz` server release archive.
+const MAX_SERVER_ARCHIVE_DECOMPRESSED_BYTES: u64 = MAX_SERVER_BINARY_BYTES + 64 * 1024 * 1024;
 
 /// Default GitHub Releases download base URL for `rustcode-server` artifacts.
 pub const DEFAULT_SERVER_RELEASE_BASE_URL: &str =
@@ -433,7 +435,7 @@ impl SshAskpassBroker {
                 let prompter = Arc::clone(&prompter);
                 tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
-                    let mut reader = tokio::io::BufReader::new(r);
+                    let mut reader = tokio::io::BufReader::new(r.take(65_537));
                     let mut line = String::new();
                     if reader.read_line(&mut line).await.is_err() || line.len() > 64 * 1024 {
                         return;
@@ -1137,11 +1139,22 @@ pub fn extract_server_from_archive(
             ))
         }
         RemoteOs::Linux | RemoteOs::Darwin => {
-            let mut decoder = GzDecoder::new(Cursor::new(archive_bytes));
+            let mut decoder = GzDecoder::new(Cursor::new(archive_bytes))
+                .take(MAX_SERVER_ARCHIVE_DECOMPRESSED_BYTES + 1);
             let mut header = [0u8; 512];
             loop {
                 if !read_exact_or_eof(&mut decoder, &mut header)? {
+                    if decoder.limit() == 0 {
+                        return Err(RemoteError::invalid_params(
+                            "rustcode-server tar.gz archive exceeds decompressed size limit",
+                        ));
+                    }
                     break;
+                }
+                if decoder.limit() == 0 {
+                    return Err(RemoteError::invalid_params(
+                        "rustcode-server tar.gz archive exceeds decompressed size limit",
+                    ));
                 }
                 if header.iter().all(|&b| b == 0) {
                     break;
@@ -1176,9 +1189,15 @@ pub fn extract_server_from_archive(
                         ));
                     }
                     let mut out = vec![0u8; size as usize];
-                    decoder
-                        .read_exact(&mut out)
-                        .map_err(|e| RemoteError::from_io(&e, "read tar binary"))?;
+                    decoder.read_exact(&mut out).map_err(|e| {
+                        if decoder.limit() == 0 {
+                            RemoteError::invalid_params(
+                                "rustcode-server tar.gz archive exceeds decompressed size limit",
+                            )
+                        } else {
+                            RemoteError::from_io(&e, "read tar binary")
+                        }
+                    })?;
                     return Ok(out);
                 }
                 // Skip payload + padding.
@@ -1186,9 +1205,15 @@ pub fn extract_server_from_archive(
                 let mut scratch = [0u8; 8192];
                 while remaining > 0 {
                     let chunk = remaining.min(scratch.len() as u64) as usize;
-                    decoder
-                        .read_exact(&mut scratch[..chunk])
-                        .map_err(|e| RemoteError::from_io(&e, "skip tar entry"))?;
+                    decoder.read_exact(&mut scratch[..chunk]).map_err(|e| {
+                        if decoder.limit() == 0 {
+                            RemoteError::invalid_params(
+                                "rustcode-server tar.gz archive exceeds decompressed size limit",
+                            )
+                        } else {
+                            RemoteError::from_io(&e, "skip tar entry")
+                        }
+                    })?;
                     remaining -= chunk as u64;
                 }
             }

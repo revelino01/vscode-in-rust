@@ -721,7 +721,7 @@ pub fn build_osascript_install_command(source: &Path, target_link: &Path) -> Res
     let q_src = quote_posix_for_osascript(source)?;
     let q_dst = quote_posix_for_osascript(target_link)?;
     Ok(format!(
-        "do shell script \"mkdir -p {q_parent} && ln -sfn {q_src} {q_dst}\" with administrator privileges"
+        "do shell script \"mkdir -p -- {q_parent} && ln -sfn -- {q_src} {q_dst}\" with administrator privileges"
     ))
 }
 
@@ -729,7 +729,7 @@ pub fn build_osascript_install_command(source: &Path, target_link: &Path) -> Res
 pub fn build_osascript_uninstall_command(target_link: &Path) -> Result<String, String> {
     let q_dst = quote_posix_for_osascript(target_link)?;
     Ok(format!(
-        "do shell script \"rm -f {q_dst}\" with administrator privileges"
+        "do shell script \"rm -f -- {q_dst}\" with administrator privileges"
     ))
 }
 
@@ -1887,8 +1887,40 @@ mod linux_keyring {
         }
     }
 
+    fn quote_gvariant_string(raw: &str) -> Result<String, String> {
+        if raw.contains('\0') {
+            return Err("D-Bus string argument contains NUL byte".to_string());
+        }
+        let mut out = String::with_capacity(raw.len() + 2);
+        out.push('\'');
+        for ch in raw.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '\'' => out.push_str("\\'"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\u{:04x}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        Ok(out)
+    }
+
     fn kwallet_delete_dbus(service: &str, account: &str) -> ProbeOutcome<()> {
         // Only folder/key identifiers are passed — NO secret values appear on argv.
+        let q_wallet = "'kdewallet'";
+        let q_service = match quote_gvariant_string(service) {
+            Ok(v) => v,
+            Err(e) => return ProbeOutcome::Failed(e),
+        };
+        let q_account = match quote_gvariant_string(account) {
+            Ok(v) => v,
+            Err(e) => return ProbeOutcome::Failed(e),
+        };
         for (bus, path) in [
             ("org.kde.kwalletd6", "/modules/kwalletd6"),
             ("org.kde.kwalletd5", "/modules/kwalletd5"),
@@ -1903,9 +1935,9 @@ mod linux_keyring {
                     path,
                     "--method",
                     "org.kde.KWallet.open",
-                    "kdewallet",
+                    q_wallet,
                     "0",
-                    service,
+                    &q_service,
                 ])
                 .output();
             let Ok(open_out) = open else {
@@ -1937,9 +1969,9 @@ mod linux_keyring {
                     "--method",
                     "org.kde.KWallet.removeEntry",
                     &handle.to_string(),
-                    service,
-                    account,
-                    service,
+                    &q_service,
+                    &q_account,
+                    &q_service,
                 ])
                 .output();
             if let Ok(rm_out) = rm {

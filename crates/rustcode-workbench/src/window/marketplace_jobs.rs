@@ -5,21 +5,26 @@
 //! collected on a subsequent `poll_runtime_events()` tick so the desktop window never blocks
 //! and never gets stuck in an infinite "Installing..." state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::Arc;
+use std::time::Instant;
 
 use rustcode_ext_host::manifest::{ExtensionLoader, ExtensionManifest, LoadedExtension};
 use rustcode_ext_host::marketplace::{
-    ExtensionAutoUpdater, ExtensionInstaller, ExtensionMetadata, ExtensionUpdateAvailable,
-    MarketplaceClient, SearchResponse,
+    ExtensionAutoUpdater, ExtensionIconCache, ExtensionInstaller, ExtensionMetadata,
+    ExtensionUpdateAvailable, ExtensionUpdateScheduler, MarketplaceClient, SearchResponse,
+    UpdateNotification, UpdateRunReport,
 };
+use rustcode_ext_host::marketplace::updater::UpdateSchedulerConfig;
 use rustcode_platform::configuration::ConfigurationService;
+use rustcode_platform::os_ux::FileDialogOptions;
 
 use super::WorkbenchWindow;
 use crate::extensions_view::{
-    ExtensionDetailAction, ExtensionDetailView, ParsedExtensionQuery,
+    ExtensionDetailAction, ExtensionDetailExtendedAction, ExtensionDetailExtendedMessage,
+    ExtensionDetailView, ExtensionsExtendedAction, ParsedExtensionQuery,
 };
 use crate::workbench_view::FocusedRegion;
 use rustcode_ext_host::window::NotificationSeverity;
@@ -27,6 +32,7 @@ use rustcode_ext_host::window::NotificationSeverity;
 pub(super) struct SearchJobOutcome {
     pub seq: u64,
     pub query: String,
+    pub append: bool,
     pub result: Result<SearchResponse, String>,
 }
 
@@ -36,11 +42,28 @@ pub(super) struct DetailFetchOutcome {
     pub readme_md: Option<String>,
     pub changelog_md: Option<String>,
     pub manifest: Option<ExtensionManifest>,
+    pub icon: Option<(Vec<u8>, String)>,
 }
 
 pub(super) struct InstallJobOutcome {
     pub extension_id: String,
     pub result: Result<LoadedExtension, String>,
+}
+
+pub(super) struct PackInstallJobOutcome {
+    pub root_id: String,
+    pub result: Result<Vec<LoadedExtension>, String>,
+}
+
+pub(super) struct IconFetchOutcome {
+    pub extension_id: String,
+    pub result: Result<(Vec<u8>, String), String>,
+}
+
+pub(super) struct ScheduledUpdateOutcome {
+    pub scheduler: ExtensionUpdateScheduler,
+    pub report: UpdateRunReport,
+    pub notifications: Vec<UpdateNotification>,
 }
 
 struct PendingJob<T> {
@@ -113,9 +136,14 @@ pub(super) const CHANGELOG_CANDIDATES: &[&str] = &[
 pub(super) struct MarketplaceJobs {
     search_seq: u64,
     active_search: Option<PendingJob<SearchJobOutcome>>,
+    next_page: Option<PendingJob<SearchJobOutcome>>,
     detail_fetches: HashMap<String, PendingJob<DetailFetchOutcome>>,
     installs: HashMap<String, PendingJob<InstallJobOutcome>>,
+    pack_installs: HashMap<String, PendingJob<PackInstallJobOutcome>>,
+    icon_fetches: HashMap<String, PendingJob<IconFetchOutcome>>,
     update_check: Option<PendingJob<Result<Vec<ExtensionUpdateAvailable>, String>>>,
+    scheduled_update: Option<PendingJob<ScheduledUpdateOutcome>>,
+    update_scheduler: Option<ExtensionUpdateScheduler>,
     wake_callback: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -126,9 +154,13 @@ impl MarketplaceJobs {
 
     pub fn has_pending(&self) -> bool {
         self.active_search.is_some()
+            || self.next_page.is_some()
             || !self.detail_fetches.is_empty()
             || !self.installs.is_empty()
+            || !self.pack_installs.is_empty()
+            || !self.icon_fetches.is_empty()
             || self.update_check.is_some()
+            || self.scheduled_update.is_some()
     }
 
     pub fn has_active_search(&self) -> bool {
@@ -138,6 +170,7 @@ impl MarketplaceJobs {
     pub fn cancel_active_search(&mut self) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.active_search = None;
+        self.next_page = None;
     }
 
     pub fn spawn_search(
@@ -147,39 +180,100 @@ impl MarketplaceJobs {
         parsed: ParsedExtensionQuery,
     ) -> u64 {
         self.search_seq = self.search_seq.wrapping_add(1);
+        self.next_page = None;
         let seq = self.search_seq;
         let query_owned = raw_query.clone();
         let wake = self.wake_callback.clone();
         self.active_search = Some(PendingJob::spawn_with_wake(wake, move || {
-            let (sort_by, sort_order) = if parsed.keywords.trim().is_empty()
-                && parsed.sort_by.is_none()
-            {
-                (Some("downloadCount".to_string()), Some("desc".to_string()))
+            let res = if raw_query.contains('@') {
+                run_async_on_worker(async move {
+                    client
+                        .search_query(&raw_query, Some(25), Some(0))
+                        .await
+                        .map(|page| SearchResponse {
+                            total_size: page.total_size,
+                            extensions: page.items,
+                        })
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|inner| inner)
             } else {
-                (parsed.sort_by.clone(), parsed.sort_order.clone())
+                let (sort_by, sort_order) = if parsed.keywords.trim().is_empty()
+                    && parsed.sort_by.is_none()
+                {
+                    (Some("downloadCount".to_string()), Some("desc".to_string()))
+                } else {
+                    (parsed.sort_by.clone(), parsed.sort_order.clone())
+                };
+                run_async_on_worker(async move {
+                    client
+                        .search_with_options(
+                            &parsed.keywords,
+                            parsed.category.as_deref(),
+                            sort_by.as_deref(),
+                            sort_order.as_deref(),
+                            Some(25),
+                            Some(0),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|inner| inner)
             };
-            let res = run_async_on_worker(async move {
-                client
-                    .search_with_options(
-                        &parsed.keywords,
-                        parsed.category.as_deref(),
-                        sort_by.as_deref(),
-                        sort_order.as_deref(),
-                        Some(25),
-                        Some(0),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
-            })
-            .and_then(|inner| inner);
 
             SearchJobOutcome {
                 seq,
                 query: query_owned,
+                append: false,
                 result: res,
             }
         }));
         seq
+    }
+
+    pub fn spawn_next_page(
+        &mut self,
+        client: Arc<MarketplaceClient>,
+        raw_query: String,
+        offset: usize,
+        page_size: usize,
+    ) {
+        if self.next_page.is_some() {
+            return;
+        }
+        let seq = self.search_seq;
+        let query_owned = raw_query.clone();
+        let wake = self.wake_callback.clone();
+        self.next_page = Some(PendingJob::spawn_with_wake(wake, move || {
+            let res = run_async_on_worker(async move {
+                client
+                    .search_query(&raw_query, Some(page_size.max(1)), Some(offset))
+                    .await
+                    .map(|page| SearchResponse {
+                        total_size: page.total_size,
+                        extensions: page.items,
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|inner| inner);
+            SearchJobOutcome {
+                seq,
+                query: query_owned,
+                append: true,
+                result: res,
+            }
+        }));
+    }
+
+    pub fn poll_next_page(&mut self) -> Option<SearchJobOutcome> {
+        let taken = self.next_page.as_ref()?.try_take()?;
+        self.next_page = None;
+        let outcome = taken?;
+        if outcome.seq == self.search_seq {
+            Some(outcome)
+        } else {
+            None
+        }
     }
 
     pub fn poll_search(&mut self) -> Option<SearchJobOutcome> {
@@ -198,6 +292,7 @@ impl MarketplaceJobs {
         client: Option<Arc<MarketplaceClient>>,
         extension_id: String,
         local_root: Option<PathBuf>,
+        icon_cache_dir: Option<PathBuf>,
     ) {
         let key = extension_id.trim().to_ascii_lowercase();
         if key.is_empty() || self.detail_fetches.contains_key(&key) {
@@ -218,6 +313,14 @@ impl MarketplaceJobs {
                     let raw = std::fs::read_to_string(r.join("package.json")).ok()?;
                     ExtensionLoader::parse_manifest(&raw).ok()
                 });
+                let mut icon = local_root
+                    .as_deref()
+                    .zip(manifest.as_ref().and_then(|m| m.icon.as_deref()))
+                    .and_then(|(root, rel)| {
+                        ExtensionIconCache::load_local_extension_icon(root, rel)
+                            .ok()
+                            .map(|c| (c.bytes, c.format.mime_type().to_string()))
+                    });
                 let mut metadata = None;
 
                 if let (Some(cli), Some((ns, name))) = (client, id_owned.split_once('.')) {
@@ -226,30 +329,49 @@ impl MarketplaceJobs {
                     let need_readme = readme_md.is_none();
                     let need_changelog = changelog_md.is_none();
                     let need_manifest = manifest.is_none();
-                    if let Ok((m_opt, r_opt, c_opt, man_opt)) = run_async_on_worker(async move {
-                        let meta = cli.get_extension_metadata(&ns_s, &nm_s).await.ok();
-                        let (r, c, man) = if let Some(ref m) = meta {
-                            let r = if need_readme {
-                                cli.get_extension_readme(m).await.ok()
+                    let need_icon = icon.is_none();
+                    if let Ok((m_opt, r_opt, c_opt, man_opt, icon_opt)) =
+                        run_async_on_worker(async move {
+                            let meta = cli.get_extension_metadata(&ns_s, &nm_s).await.ok();
+                            let (r, c, man, ic) = if let Some(ref m) = meta {
+                                let r = if need_readme {
+                                    cli.get_extension_readme(m).await.ok()
+                                } else {
+                                    None
+                                };
+                                let c = if need_changelog {
+                                    cli.get_extension_changelog(m).await.ok()
+                                } else {
+                                    None
+                                };
+                                let man = if need_manifest {
+                                    cli.get_extension_manifest(m).await.ok()
+                                } else {
+                                    None
+                                };
+                                let ic = if need_icon && m.icon_url().is_some() {
+                                    if let Some(cache_dir) = icon_cache_dir {
+                                        ExtensionIconCache::new(cache_dir)
+                                            .get_or_fetch(&cli, m)
+                                            .await
+                                            .ok()
+                                            .map(|ci| (ci.bytes, ci.format.mime_type().to_string()))
+                                    } else {
+                                        cli.download_extension_icon(m)
+                                            .await
+                                            .ok()
+                                            .map(|(b, ct)| (b, ct.unwrap_or_default()))
+                                    }
+                                } else {
+                                    None
+                                };
+                                (r, c, man, ic)
                             } else {
-                                None
+                                (None, None, None, None)
                             };
-                            let c = if need_changelog {
-                                cli.get_extension_changelog(m).await.ok()
-                            } else {
-                                None
-                            };
-                            let man = if need_manifest {
-                                cli.get_extension_manifest(m).await.ok()
-                            } else {
-                                None
-                            };
-                            (r, c, man)
-                        } else {
-                            (None, None, None)
-                        };
-                        (meta, r, c, man)
-                    }) {
+                            (meta, r, c, man, ic)
+                        })
+                    {
                         metadata = m_opt;
                         if readme_md.is_none() {
                             readme_md = r_opt;
@@ -260,6 +382,9 @@ impl MarketplaceJobs {
                         if manifest.is_none() {
                             manifest = man_opt;
                         }
+                        if icon.is_none() {
+                            icon = icon_opt;
+                        }
                     }
                 }
 
@@ -269,6 +394,7 @@ impl MarketplaceJobs {
                     readme_md,
                     changelog_md,
                     manifest,
+                    icon,
                 }
             }),
         );
@@ -373,6 +499,222 @@ impl MarketplaceJobs {
         let taken = self.update_check.as_ref()?.try_take()?;
         self.update_check = None;
         Some(taken.unwrap_or_else(|| Err("Update check worker terminated unexpectedly".to_string())))
+    }
+
+    pub fn spawn_install_with_pack(
+        &mut self,
+        installer: Arc<ExtensionInstaller>,
+        namespace: String,
+        name: String,
+        pre_release: bool,
+    ) -> bool {
+        let root_id = ExtensionInstaller::extension_id(&namespace, &name);
+        let key = root_id.to_ascii_lowercase();
+        if self.pack_installs.contains_key(&key) {
+            return false;
+        }
+        let wake = self.wake_callback.clone();
+        self.pack_installs.insert(
+            key,
+            PendingJob::spawn_with_wake(wake, move || {
+                let res = run_async_on_worker(async move {
+                    installer
+                        .install_with_pack(&namespace, &name, pre_release)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|inner| inner);
+                PackInstallJobOutcome {
+                    root_id,
+                    result: res,
+                }
+            }),
+        );
+        true
+    }
+
+    pub fn poll_pack_installs(&mut self) -> Vec<PackInstallJobOutcome> {
+        let mut completed = Vec::new();
+        let mut finished = Vec::new();
+        for (key, job) in &self.pack_installs {
+            if let Some(maybe_val) = job.try_take() {
+                finished.push(key.clone());
+                match maybe_val {
+                    Some(outcome) => completed.push(outcome),
+                    None => completed.push(PackInstallJobOutcome {
+                        root_id: key.clone(),
+                        result: Err("Pack installation worker terminated unexpectedly".to_string()),
+                    }),
+                }
+            }
+        }
+        for key in finished {
+            self.pack_installs.remove(&key);
+        }
+        completed
+    }
+
+    pub fn spawn_install_specific_version(
+        &mut self,
+        installer: Arc<ExtensionInstaller>,
+        namespace: String,
+        name: String,
+        version: String,
+        pin: bool,
+    ) -> bool {
+        let ext_id = ExtensionInstaller::extension_id(&namespace, &name);
+        let key = ext_id.to_ascii_lowercase();
+        if self.installs.contains_key(&key) {
+            return false;
+        }
+        let wake = self.wake_callback.clone();
+        self.installs.insert(
+            key,
+            PendingJob::spawn_with_wake(wake, move || {
+                let res = run_async_on_worker(async move {
+                    installer
+                        .install_specific_version(&namespace, &name, &version, pin)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|inner| inner);
+                InstallJobOutcome {
+                    extension_id: ext_id,
+                    result: res,
+                }
+            }),
+        );
+        true
+    }
+
+    pub fn spawn_rollback_version(
+        &mut self,
+        installer: Arc<ExtensionInstaller>,
+        namespace: String,
+        name: String,
+    ) -> bool {
+        let ext_id = ExtensionInstaller::extension_id(&namespace, &name);
+        let key = ext_id.to_ascii_lowercase();
+        if self.installs.contains_key(&key) {
+            return false;
+        }
+        let wake = self.wake_callback.clone();
+        self.installs.insert(
+            key,
+            PendingJob::spawn_with_wake(wake, move || {
+                let res = run_async_on_worker(async move {
+                    installer
+                        .rollback_to_previous_version(&namespace, &name)
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|inner| inner);
+                InstallJobOutcome {
+                    extension_id: ext_id,
+                    result: res,
+                }
+            }),
+        );
+        true
+    }
+
+    pub fn spawn_icon_fetch(
+        &mut self,
+        client: Arc<MarketplaceClient>,
+        cache_dir: PathBuf,
+        meta: ExtensionMetadata,
+    ) {
+        let ext_id = meta.id();
+        let key = ext_id.to_ascii_lowercase();
+        if key.is_empty() || self.icon_fetches.contains_key(&key) {
+            return;
+        }
+        let wake = self.wake_callback.clone();
+        self.icon_fetches.insert(
+            key,
+            PendingJob::spawn_with_wake(wake, move || {
+                let res = run_async_on_worker(async move {
+                    let cache = ExtensionIconCache::new(cache_dir);
+                    cache
+                        .get_or_fetch(&client, &meta)
+                        .await
+                        .map(|ci| (ci.bytes, ci.format.mime_type().to_string()))
+                        .map_err(|e| e.to_string())
+                })
+                .and_then(|inner| inner);
+                IconFetchOutcome {
+                    extension_id: ext_id,
+                    result: res,
+                }
+            }),
+        );
+    }
+
+    pub fn poll_icon_fetches(&mut self) -> Vec<IconFetchOutcome> {
+        let mut completed = Vec::new();
+        let mut finished = Vec::new();
+        for (key, job) in &self.icon_fetches {
+            if let Some(maybe_val) = job.try_take() {
+                finished.push(key.clone());
+                if let Some(outcome) = maybe_val {
+                    completed.push(outcome);
+                }
+            }
+        }
+        for key in finished {
+            self.icon_fetches.remove(&key);
+        }
+        completed
+    }
+
+    pub fn spawn_scheduled_update_tick(
+        &mut self,
+        installer: Arc<ExtensionInstaller>,
+        config: ConfigurationService,
+        force_now: bool,
+    ) -> bool {
+        if self.scheduled_update.is_some() {
+            return false;
+        }
+        let scheduler = self.update_scheduler.get_or_insert_with(|| {
+            let sched_cfg = UpdateSchedulerConfig::from_configuration(&config);
+            let initial_delay = sched_cfg.check_interval;
+            ExtensionUpdateScheduler::with_initial_delay(sched_cfg, initial_delay)
+        });
+        if !force_now && !scheduler.is_due(Instant::now()) {
+            return false;
+        }
+        let mut owned_scheduler = self.update_scheduler.take().unwrap_or_else(|| {
+            let sched_cfg = UpdateSchedulerConfig::from_configuration(&config);
+            let initial_delay = sched_cfg.check_interval;
+            ExtensionUpdateScheduler::with_initial_delay(sched_cfg, initial_delay)
+        });
+        let wake = self.wake_callback.clone();
+        self.scheduled_update = Some(PendingJob::spawn_with_wake(wake, move || {
+            let report = run_async_on_worker(async {
+                owned_scheduler.tick(&installer, &config).await
+            })
+            .unwrap_or_default();
+            let notifications = owned_scheduler.drain_notifications();
+            ScheduledUpdateOutcome {
+                scheduler: owned_scheduler,
+                report,
+                notifications,
+            }
+        }));
+        true
+    }
+
+    pub fn poll_scheduled_update(&mut self) -> Option<ScheduledUpdateOutcome> {
+        let taken = self.scheduled_update.as_ref()?.try_take()?;
+        self.scheduled_update = None;
+        let outcome = taken?;
+        self.update_scheduler = Some(outcome.scheduler);
+        Some(ScheduledUpdateOutcome {
+            scheduler: ExtensionUpdateScheduler::new(UpdateSchedulerConfig::default()),
+            report: outcome.report,
+            notifications: outcome.notifications,
+        })
     }
 }
 
@@ -621,12 +963,33 @@ impl WorkbenchWindow {
         if let Some(ext) = &installed_ext {
             detail_view.base_dir = Some(ext.root_dir.clone());
             detail_view.apply_manifest(ext.manifest.clone());
+            if let Some(icon_rel) = ext.manifest.icon.as_deref() {
+                if let Ok(icon) =
+                    ExtensionIconCache::load_local_extension_icon(&ext.root_dir, icon_rel)
+                {
+                    let mime = Some(icon.format.mime_type());
+                    let _ = detail_view.set_icon_bytes(&icon.bytes, mime);
+                    let _ = self
+                        .view
+                        .extensions_view
+                        .set_extension_icon_bytes(id, &icon.bytes, mime);
+                }
+            }
             if readme_md.is_none() {
                 detail_view.readme_md = read_local_extension_doc(&ext.root_dir, README_CANDIDATES);
             }
             if changelog_md.is_none() {
                 detail_view.changelog_md =
                     read_local_extension_doc(&ext.root_dir, CHANGELOG_CANDIDATES);
+            }
+        }
+        if detail_view.icon_image.is_none() {
+            if let (Some(inst), Some(meta)) = (installer_opt.as_ref(), cached_meta.as_ref()) {
+                let cache = ExtensionIconCache::new(inst.icon_cache_dir());
+                if let Some(cached) = cache.get_cached(&meta.id(), &meta.version) {
+                    let mime = Some(cached.format.mime_type());
+                    let _ = detail_view.set_icon_bytes(&cached.bytes, mime);
+                }
             }
         }
         if let Some(rm) = readme_md {
@@ -641,7 +1004,8 @@ impl WorkbenchWindow {
             && (detail_view.readme_md.is_none()
                 || detail_view.changelog_md.is_none()
                 || detail_view.manifest.is_none()
-                || detail_view.last_updated.is_none());
+                || detail_view.last_updated.is_none()
+                || detail_view.icon_image.is_none());
         if need_remote_fetch {
             detail_view.is_loading_details = true;
         }
@@ -656,8 +1020,13 @@ impl WorkbenchWindow {
         if need_remote_fetch {
             let client = self.view.extensions_view.effective_client();
             let local_root = installed_ext.map(|e| e.root_dir);
-            self.marketplace_jobs
-                .spawn_detail_fetch(client, id.to_string(), local_root);
+            let icon_cache_dir = installer_opt.map(|i| i.icon_cache_dir());
+            self.marketplace_jobs.spawn_detail_fetch(
+                client,
+                id.to_string(),
+                local_root,
+                icon_cache_dir,
+            );
         }
     }
 
@@ -784,10 +1153,791 @@ impl WorkbenchWindow {
         }
     }
 
+    /// Synchronize active workspace scope, workspace recommendations, and local extension icons.
+    pub fn sync_extensions_workspace_context(&mut self) {
+        let ws_root = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.clone());
+        let ws_id = ws_root
+            .as_deref()
+            .map(rustcode_platform::path_to_file_uri);
+        self.view.extensions_view.set_active_workspace(ws_id);
+        let dismissed: HashSet<String> = self
+            .config
+            .get::<Vec<String>>("extensions.dismissedRecommendations")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        self.view.extensions_view.load_workspace_recommendations(
+            ws_root.as_deref(),
+            &dismissed,
+            true,
+            5,
+        );
+        self.hydrate_installed_extension_icons();
+    }
+
+    /// Load validated PNG/SVG local icons from installed extension manifests into the sidebar cache.
+    pub fn hydrate_installed_extension_icons(&mut self) {
+        let Some(installer) = self.view.extensions_view.installer.clone() else {
+            return;
+        };
+        for ext in installer.list_installed() {
+            let ext_id = ext.id();
+            let key = ext_id.to_ascii_lowercase();
+            if self.view.extensions_view.icon_images.contains_key(&key) {
+                continue;
+            }
+            if let Some(icon_rel) = ext.manifest.icon.as_deref() {
+                if let Ok(cached) =
+                    ExtensionIconCache::load_local_extension_icon(&ext.root_dir, icon_rel)
+                {
+                    let _ = self.view.extensions_view.set_extension_icon_bytes(
+                        &ext_id,
+                        &cached.bytes,
+                        Some(cached.format.mime_type()),
+                    );
+                }
+            }
+        }
+    }
+
+    /// Forward raw Node/V8 `.cpuprofile` JSON into the attached `ExtHostProfiler`.
+    pub fn ingest_node_cpu_profile_json(&mut self, raw_json: &str) -> Result<usize, String> {
+        let profiler = self
+            .language_bridge
+            .as_ref()
+            .map(|b| Arc::clone(b.profiler()))
+            .or_else(|| self.view.extensions_view.profiler.clone())
+            .ok_or_else(|| "No Extension Host profiler attached".to_string())?;
+        let profile = profiler.ingest_v8_cpu_profile_json(raw_json)?;
+        Ok(profile.samples.len())
+    }
+
+    /// Drive one due tick of `ExtensionUpdateScheduler` honoring `extensions.autoCheckUpdates`
+    /// and `extensions.autoUpdate`.
+    pub fn tick_extension_update_scheduler(&mut self, force_now: bool) -> bool {
+        if !self.background_marketplace && !force_now {
+            return false;
+        }
+        let Some(installer) = self.view.extensions_view.installer.clone() else {
+            return false;
+        };
+        if !ExtensionAutoUpdater::should_auto_check(&self.config) && !force_now {
+            return false;
+        }
+        if !self.background_marketplace {
+            let mut scheduler = self.marketplace_jobs.update_scheduler.take().unwrap_or_else(|| {
+                let sched_cfg = UpdateSchedulerConfig::from_configuration(&self.config);
+                let initial_delay = sched_cfg.check_interval;
+                ExtensionUpdateScheduler::with_initial_delay(sched_cfg, initial_delay)
+            });
+            if !force_now && !scheduler.is_due(Instant::now()) {
+                self.marketplace_jobs.update_scheduler = Some(scheduler);
+                return false;
+            }
+            let report = run_async_on_worker(async {
+                scheduler.tick(&installer, &self.config).await
+            })
+            .unwrap_or_default();
+            let notifications = scheduler.drain_notifications();
+            self.marketplace_jobs.update_scheduler = Some(scheduler);
+            self.apply_scheduled_update_report(report, notifications);
+            return true;
+        }
+        self.marketplace_jobs
+            .spawn_scheduled_update_tick(installer, self.config.clone(), force_now)
+    }
+
+    fn apply_scheduled_update_report(
+        &mut self,
+        report: UpdateRunReport,
+        notifications: Vec<UpdateNotification>,
+    ) {
+        let applied_ids: HashSet<String> = report
+            .updates_applied
+            .iter()
+            .map(|u| u.id.to_ascii_lowercase())
+            .collect();
+        let remaining: Vec<ExtensionUpdateAvailable> = report
+            .updates_found
+            .into_iter()
+            .filter(|u| !applied_ids.contains(&u.id.to_ascii_lowercase()))
+            .collect();
+        let remaining_count = remaining.len();
+        self.view.extensions_view.set_available_updates(remaining);
+        if !applied_ids.is_empty() {
+            self.view.extensions_view.refresh_installed();
+            for applied in &report.updates_applied {
+                self.register_extension_contributions_by_id(&applied.id);
+                self.sync_open_extension_detail_state(&applied.id);
+            }
+            self.hydrate_installed_extension_icons();
+        }
+        for notif in notifications {
+            let tag = format!("builtin:extUpdate:{}", notif.id.to_ascii_lowercase());
+            if let Some(err) = notif.error {
+                self.view.notifications.push_builtin_toast(
+                    &tag,
+                    NotificationSeverity::Warning,
+                    &format!(
+                        "Failed to update {} ({} -> {}): {}",
+                        notif.id, notif.from_version, notif.to_version, err
+                    ),
+                    None,
+                    &[],
+                );
+            } else if notif.applied {
+                self.view.notifications.push_builtin_info(
+                    &tag,
+                    &format!(
+                        "Updated extension '{}' ({} -> {}).",
+                        notif.id, notif.from_version, notif.to_version
+                    ),
+                    &[],
+                );
+            } else if notif.skipped_pinned {
+                self.view.notifications.push_builtin_info(
+                    &tag,
+                    &format!(
+                        "Skipped update for pinned extension '{}' (pinned at {}, latest {}).",
+                        notif.id, notif.from_version, notif.to_version
+                    ),
+                    &[],
+                );
+            }
+        }
+        if !report.updates_applied.is_empty() {
+            self.view.extensions_view.status_message = Some(format!(
+                "Updated {} extension(s); {} update(s) remaining",
+                report.updates_applied.len(),
+                remaining_count
+            ));
+        } else if remaining_count > 0 {
+            self.view.extensions_view.status_message =
+                Some(format!("{} extension update(s) available", remaining_count));
+        }
+    }
+
+    fn apply_loaded_extension_install(&mut self, loaded: LoadedExtension) {
+        let ext_id = loaded.id();
+        let display_name = loaded
+            .manifest
+            .display_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| loaded.manifest.name.clone());
+        let version = loaded.manifest.version.clone();
+        self.view
+            .extensions_view
+            .available_updates
+            .remove(&ext_id.to_ascii_lowercase());
+        self.view.extensions_view.refresh_installed();
+        self.hydrate_installed_extension_icons();
+        self.view.extensions_view.selected_id = Some(ext_id.clone());
+        self.view.extensions_view.status_message =
+            Some(format!("Installed {} v{}", display_name, version));
+        self.register_extension_contributions_by_id(&ext_id);
+        self.pending_installed_extensions.push(loaded);
+        self.set_detail_status_message(&ext_id, Some(format!("Installed v{}", version)));
+        self.sync_open_extension_detail_state(&ext_id);
+        self.view.notifications.push_builtin_info(
+            &format!("builtin:extInstalled:{}", ext_id.to_ascii_lowercase()),
+            &format!("Installed extension '{}' (v{}).", display_name, version),
+            &[],
+        );
+    }
+
+    fn active_workspace_enablement_id(&self) -> Option<String> {
+        self.view
+            .extensions_view
+            .active_workspace_id
+            .clone()
+            .or_else(|| {
+                self.view
+                    .workspace
+                    .folders()
+                    .first()
+                    .map(|f| rustcode_platform::path_to_file_uri(&f.path))
+            })
+    }
+
+    fn sync_bisect_contributions(&mut self) {
+        let Some(installer) = self.view.extensions_view.installer.clone() else {
+            return;
+        };
+        let ws_id = self.active_workspace_enablement_id();
+        for ext in installer.list_installed() {
+            let id = ext.id();
+            if installer.is_enabled_in_workspace(&id, ws_id.as_deref()) {
+                self.register_extension_contributions_by_id(&id);
+            } else {
+                self.extension_disposables.remove(&id.to_ascii_lowercase());
+                self.queue_extension_deactivation(id);
+            }
+        }
+    }
+
+    fn request_install_with_pack(&mut self, namespace: &str, name: &str, pre_release: bool) {
+        let root_id = ExtensionInstaller::extension_id(namespace, name);
+        let Some(installer) = self.view.extensions_view.installer.clone() else {
+            self.view.extensions_view.mark_installing(&root_id, false);
+            return;
+        };
+        if !self.background_marketplace {
+            match self
+                .view
+                .extensions_view
+                .install_with_pack_sync(namespace, name, pre_release)
+            {
+                Ok(items) => {
+                    for item in &items {
+                        self.register_extension_contributions_by_id(&item.id);
+                        if let Some(loaded) = installer
+                            .list_installed()
+                            .into_iter()
+                            .find(|e| e.id().eq_ignore_ascii_case(&item.id))
+                        {
+                            self.pending_installed_extensions.push(loaded);
+                        }
+                        self.sync_open_extension_detail_state(&item.id);
+                    }
+                    self.hydrate_installed_extension_icons();
+                }
+                Err(err) => {
+                    let msg = format!("Failed to install pack {}: {}", root_id, err);
+                    self.view.extensions_view.status_message = Some(msg.clone());
+                    self.set_detail_status_message(&root_id, Some(msg));
+                }
+            }
+            return;
+        }
+        self.view.extensions_view.mark_installing(&root_id, true);
+        self.view.extensions_view.status_message = Some(format!("Installing pack {}...", root_id));
+        self.sync_open_extension_detail_state(&root_id);
+        self.marketplace_jobs.spawn_install_with_pack(
+            installer,
+            namespace.to_string(),
+            name.to_string(),
+            pre_release,
+        );
+    }
+
+    fn request_install_specific_version(&mut self, id: &str, version: &str, pin: bool) {
+        let Some((ns, name)) = id.split_once('.') else {
+            return;
+        };
+        let Some(installer) = self.view.extensions_view.installer.clone() else {
+            return;
+        };
+        if !self.background_marketplace {
+            match self
+                .view
+                .extensions_view
+                .install_specific_version_sync(ns, name, version, pin)
+            {
+                Ok(item) => {
+                    self.register_extension_contributions_by_id(&item.id);
+                    if let Some(loaded) = installer
+                        .list_installed()
+                        .into_iter()
+                        .find(|e| e.id().eq_ignore_ascii_case(&item.id))
+                    {
+                        self.pending_installed_extensions.push(loaded);
+                    }
+                    self.hydrate_installed_extension_icons();
+                    self.sync_open_extension_detail_state(&item.id);
+                }
+                Err(err) => {
+                    let msg = format!("Failed to install {}@{}: {}", id, version, err);
+                    self.view.extensions_view.status_message = Some(msg.clone());
+                    self.set_detail_status_message(id, Some(msg));
+                }
+            }
+            return;
+        }
+        self.view.extensions_view.mark_installing(id, true);
+        self.view.extensions_view.status_message = Some(format!("Installing {} v{}...", id, version));
+        self.sync_open_extension_detail_state(id);
+        self.marketplace_jobs.spawn_install_specific_version(
+            installer,
+            ns.to_string(),
+            name.to_string(),
+            version.to_string(),
+            pin,
+        );
+    }
+
+    fn request_rollback_version(&mut self, id: &str) {
+        let Some((ns, name)) = id.split_once('.') else {
+            return;
+        };
+        let Some(installer) = self.view.extensions_view.installer.clone() else {
+            return;
+        };
+        if !self.background_marketplace {
+            let ns_s = ns.to_string();
+            let nm_s = name.to_string();
+            let res = run_async_on_worker(async move {
+                installer
+                    .rollback_to_previous_version(&ns_s, &nm_s)
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+            .and_then(|inner| inner);
+            match res {
+                Ok(loaded) => self.apply_loaded_extension_install(loaded),
+                Err(err) => {
+                    let msg = format!("Failed to roll back {}: {}", id, err);
+                    self.view.extensions_view.status_message = Some(msg.clone());
+                    self.set_detail_status_message(id, Some(msg));
+                }
+            }
+            return;
+        }
+        self.view.extensions_view.mark_installing(id, true);
+        self.view.extensions_view.status_message = Some(format!("Rolling back {}...", id));
+        self.sync_open_extension_detail_state(id);
+        self.marketplace_jobs
+            .spawn_rollback_version(installer, ns.to_string(), name.to_string());
+    }
+
+    /// Handle one extended sidebar action drained via `extensions_view.drain_extended_actions()`.
+    pub fn handle_extensions_extended_action(&mut self, action: ExtensionsExtendedAction) {
+        match action {
+            ExtensionsExtendedAction::LoadNextPage {
+                query,
+                offset,
+                page_size,
+            } => {
+                let Some(client) = self.view.extensions_view.effective_client() else {
+                    self.view.extensions_view.is_loading_more = false;
+                    return;
+                };
+                if !self.background_marketplace {
+                    let q_clone = query.clone();
+                    let res = run_async_on_worker(async move {
+                        client
+                            .search_query(&q_clone, Some(page_size.max(1)), Some(offset))
+                            .await
+                            .map(|page| SearchResponse {
+                                total_size: page.total_size,
+                                extensions: page.items,
+                            })
+                            .map_err(|e| e.to_string())
+                    })
+                    .and_then(|inner| inner);
+                    match res {
+                        Ok(resp) => self
+                            .view
+                            .extensions_view
+                            .append_marketplace_page(&query, resp),
+                        Err(err) => {
+                            self.view.extensions_view.is_loading_more = false;
+                            self.view.extensions_view.status_message =
+                                Some(format!("Failed to load next page: {}", err));
+                        }
+                    }
+                } else {
+                    self.view.extensions_view.is_loading_more = true;
+                    self.marketplace_jobs
+                        .spawn_next_page(client, query, offset, page_size);
+                }
+            }
+            ExtensionsExtendedAction::InstallWithPack {
+                namespace,
+                name,
+                pre_release,
+            } => self.request_install_with_pack(&namespace, &name, pre_release),
+            ExtensionsExtendedAction::InstallSpecificVersion { id, version, pin } => {
+                self.request_install_specific_version(&id, &version, pin);
+            }
+            ExtensionsExtendedAction::RollbackVersion { id } => {
+                self.request_rollback_version(&id);
+            }
+            ExtensionsExtendedAction::EnableForWorkspace { id, workspace_id } => {
+                if let Some(installer) = self.view.extensions_view.installer.clone() {
+                    let _ = installer.enable_for_workspace(&id, &workspace_id);
+                    self.view.extensions_view.refresh_installed();
+                }
+                self.register_extension_contributions_by_id(&id);
+                self.sync_open_extension_detail_state(&id);
+            }
+            ExtensionsExtendedAction::DisableForWorkspace { id, workspace_id } => {
+                if let Some(installer) = self.view.extensions_view.installer.clone() {
+                    let _ = installer.disable_for_workspace(&id, &workspace_id);
+                    self.view.extensions_view.refresh_installed();
+                }
+                self.extension_disposables.remove(&id.to_ascii_lowercase());
+                self.queue_extension_deactivation(id.clone());
+                self.sync_open_extension_detail_state(&id);
+            }
+            ExtensionsExtendedAction::BisectStart => {
+                if self.view.extensions_view.bisect_session.is_none() {
+                    let _ = self.view.extensions_view.start_extension_bisect();
+                    let _ = self.view.extensions_view.drain_extended_actions();
+                }
+                self.sync_bisect_contributions();
+                if let Some(msg) = self
+                    .view
+                    .extensions_view
+                    .bisect_session
+                    .as_ref()
+                    .map(|s| s.summary_message())
+                {
+                    self.view
+                        .notifications
+                        .push_builtin_info("builtin:extBisect", &msg, &[]);
+                }
+            }
+            ExtensionsExtendedAction::BisectRespond(_response) => {
+                self.sync_bisect_contributions();
+                if let Some(msg) = self
+                    .view
+                    .extensions_view
+                    .bisect_session
+                    .as_ref()
+                    .map(|s| s.summary_message())
+                {
+                    self.view
+                        .notifications
+                        .push_builtin_info("builtin:extBisect", &msg, &[]);
+                }
+            }
+            ExtensionsExtendedAction::BisectStop => {
+                if self.view.extensions_view.bisect_session.is_some() {
+                    let _ = self.view.extensions_view.stop_extension_bisect();
+                    let _ = self.view.extensions_view.drain_extended_actions();
+                }
+                self.sync_bisect_contributions();
+                self.view.notifications.push_builtin_info(
+                    "builtin:extBisect",
+                    "Extension Bisect stopped and original extension enablement restored.",
+                    &[],
+                );
+            }
+            ExtensionsExtendedAction::StartCpuProfile => {
+                if let Some(bridge) = &self.language_bridge {
+                    let profiler = Arc::clone(bridge.profiler());
+                    self.view.extensions_view.set_profiler(Arc::clone(&profiler));
+                    if !profiler.is_cpu_profiling() {
+                        let _ = profiler.start_cpu_profile(1_000);
+                    }
+                }
+                self.view.extensions_view.show_running_extensions = true;
+                self.view.notifications.push_builtin_info(
+                    "builtin:extCpuProfile",
+                    "Recording Extension Host CPU profile...",
+                    &[],
+                );
+            }
+            ExtensionsExtendedAction::StopCpuProfile => {
+                let summary = if let Some(profiler) = self
+                    .view
+                    .extensions_view
+                    .profiler
+                    .clone()
+                    .or_else(|| self.language_bridge.as_ref().map(|b| Arc::clone(b.profiler())))
+                {
+                    if profiler.is_cpu_profiling() {
+                        let _ = profiler.stop_cpu_profile();
+                    }
+                    profiler.format_cpu_profile_summary(5)
+                } else {
+                    "CPU profiling stopped.".to_string()
+                };
+                self.view.notifications.push_builtin_info(
+                    "builtin:extCpuProfile",
+                    &summary,
+                    &[],
+                );
+            }
+            ExtensionsExtendedAction::ExportCpuProfile => {
+                let profiler = self
+                    .view
+                    .extensions_view
+                    .profiler
+                    .clone()
+                    .or_else(|| self.language_bridge.as_ref().map(|b| Arc::clone(b.profiler())));
+                let Some(profiler) = profiler else {
+                    self.view.extensions_view.status_message =
+                        Some("No Extension Host profiler attached".to_string());
+                    return;
+                };
+                let dialog_opts = FileDialogOptions {
+                    title: Some("Save Extension Host CPU Profile".to_string()),
+                    default_directory: self
+                        .view
+                        .workspace
+                        .folders()
+                        .first()
+                        .map(|f| f.path.clone()),
+                    default_file_name: Some("rustcode-exthost.cpuprofile".to_string()),
+                    filters: vec![("CPU Profile".to_string(), vec!["cpuprofile".to_string()])],
+                };
+                let target_path = self.file_dialog_backend.pick_save_file(&dialog_opts).or_else(
+                    || {
+                        self.user_settings_path
+                            .as_deref()
+                            .and_then(Path::parent)
+                            .map(|dir| dir.join("rustcode-exthost.cpuprofile"))
+                    },
+                );
+                if let Some(path) = target_path {
+                    match profiler.save_cpuprofile_to_file(&path) {
+                        Ok(()) => {
+                            let msg = format!("Exported CPU profile to {}", path.display());
+                            self.view.extensions_view.status_message = Some(msg.clone());
+                            self.view.notifications.push_builtin_info(
+                                "builtin:extCpuProfileExport",
+                                &msg,
+                                &[],
+                            );
+                        }
+                        Err(err) => {
+                            self.view.extensions_view.status_message =
+                                Some(format!("Failed to export CPU profile: {}", err));
+                        }
+                    }
+                } else if let Ok(json) = profiler.export_cpuprofile_json() {
+                    self.open_file(
+                        "untitled://rustcode-exthost.cpuprofile",
+                        "rustcode-exthost.cpuprofile",
+                        &json,
+                        false,
+                    );
+                }
+            }
+            ExtensionsExtendedAction::ToggleRunningExtensions(show) => {
+                self.view.extensions_view.show_running_extensions = show;
+                if show {
+                    if let Some(bridge) = &self.language_bridge {
+                        self.view
+                            .extensions_view
+                            .set_profiler(Arc::clone(bridge.profiler()));
+                    }
+                }
+            }
+            ExtensionsExtendedAction::ApplyScheduledUpdates => {
+                let _ = self.tick_extension_update_scheduler(true);
+            }
+            ExtensionsExtendedAction::RequestIcon { id, url } => {
+                if let Some(installer) = self.view.extensions_view.installer.clone() {
+                    if let Some(ext) = installer
+                        .list_installed()
+                        .into_iter()
+                        .find(|e| e.id().eq_ignore_ascii_case(&id))
+                    {
+                        if let Some(icon_rel) = ext.manifest.icon.as_deref() {
+                            if let Ok(cached) =
+                                ExtensionIconCache::load_local_extension_icon(&ext.root_dir, icon_rel)
+                            {
+                                let mime = Some(cached.format.mime_type());
+                                let _ = self.view.extensions_view.set_extension_icon_bytes(
+                                    &id,
+                                    &cached.bytes,
+                                    mime,
+                                );
+                                let key = format!("extension-detail:{}", id.to_ascii_lowercase());
+                                if let Some(detail) =
+                                    self.view.editor_area.extension_detail_views.get_mut(&key)
+                                {
+                                    let _ = detail.set_icon_bytes(&cached.bytes, mime);
+                                }
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(client) = self.view.extensions_view.effective_client() {
+                        let meta = self
+                            .view
+                            .extensions_view
+                            .cached_metadata(&id)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                let (ns, name) = id.split_once('.').unwrap_or(("", id.as_str()));
+                                ExtensionMetadata {
+                                    namespace: ns.to_string(),
+                                    name: name.to_string(),
+                                    version: "0.0.0".to_string(),
+                                    files: Some(rustcode_ext_host::marketplace::ExtensionFiles {
+                                        download: None,
+                                        icon: Some(url.clone()),
+                                        manifest: None,
+                                        readme: None,
+                                        changelog: None,
+                                        license: None,
+                                        sha256: None,
+                                        signature: None,
+                                        public_key: None,
+                                    }),
+                                    ..Default::default()
+                                }
+                            });
+                        let cache_dir = installer.icon_cache_dir();
+                        if !self.background_marketplace {
+                            let res = run_async_on_worker(async move {
+                                ExtensionIconCache::new(cache_dir)
+                                    .get_or_fetch(&client, &meta)
+                                    .await
+                            });
+                            if let Ok(Ok(cached)) = res {
+                                let mime = Some(cached.format.mime_type());
+                                let _ = self.view.extensions_view.set_extension_icon_bytes(
+                                    &id,
+                                    &cached.bytes,
+                                    mime,
+                                );
+                                let key = format!("extension-detail:{}", id.to_ascii_lowercase());
+                                if let Some(detail) =
+                                    self.view.editor_area.extension_detail_views.get_mut(&key)
+                                {
+                                    let _ = detail.set_icon_bytes(&cached.bytes, mime);
+                                }
+                            }
+                        } else {
+                            self.marketplace_jobs.spawn_icon_fetch(client, cache_dir, meta);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Handle an extended action from a native `ExtensionDetailView`.
+    pub fn handle_extension_detail_extended_action(
+        &mut self,
+        action: &ExtensionDetailExtendedAction,
+    ) {
+        match action {
+            ExtensionDetailExtendedAction::InstallWithPack { extension_id } => {
+                if let Some((ns, name)) = extension_id.split_once('.') {
+                    self.request_install_with_pack(ns, name, false);
+                }
+            }
+            ExtensionDetailExtendedAction::InstallSpecificVersion {
+                extension_id,
+                version,
+                pin,
+            } => self.request_install_specific_version(extension_id, version, *pin),
+            ExtensionDetailExtendedAction::RollbackVersion {
+                extension_id,
+                target_version,
+            } => {
+                if target_version.trim().is_empty() {
+                    self.request_rollback_version(extension_id);
+                } else {
+                    self.request_install_specific_version(extension_id, target_version, true);
+                }
+            }
+            ExtensionDetailExtendedAction::EnableForWorkspace { extension_id } => {
+                if let Some(ws_id) = self.active_workspace_enablement_id() {
+                    self.handle_extensions_extended_action(
+                        ExtensionsExtendedAction::EnableForWorkspace {
+                            id: extension_id.clone(),
+                            workspace_id: ws_id,
+                        },
+                    );
+                }
+            }
+            ExtensionDetailExtendedAction::DisableForWorkspace { extension_id } => {
+                if let Some(ws_id) = self.active_workspace_enablement_id() {
+                    self.handle_extensions_extended_action(
+                        ExtensionsExtendedAction::DisableForWorkspace {
+                            id: extension_id.clone(),
+                            workspace_id: ws_id,
+                        },
+                    );
+                }
+            }
+            ExtensionDetailExtendedAction::UnpinVersion { extension_id } => {
+                if let Some(installer) = self.view.extensions_view.installer.clone() {
+                    let _ = installer.unpin_version(extension_id);
+                    self.view.extensions_view.refresh_installed();
+                    self.set_detail_status_message(
+                        extension_id,
+                        Some(format!("Unpinned {}", extension_id)),
+                    );
+                    self.sync_open_extension_detail_state(extension_id);
+                }
+            }
+        }
+    }
+
+    /// Handle an extended `postMessage` emitted by a detail webview tab.
+    pub(super) fn handle_extension_detail_extended_message(
+        &mut self,
+        msg: ExtensionDetailExtendedMessage,
+    ) {
+        match msg {
+            ExtensionDetailExtendedMessage::InstallWithPack { extension_id } => {
+                self.handle_extension_detail_extended_action(
+                    &ExtensionDetailExtendedAction::InstallWithPack { extension_id },
+                );
+            }
+            ExtensionDetailExtendedMessage::InstallSpecificVersion {
+                extension_id,
+                version,
+                pin,
+            } => {
+                self.handle_extension_detail_extended_action(
+                    &ExtensionDetailExtendedAction::InstallSpecificVersion {
+                        extension_id,
+                        version,
+                        pin,
+                    },
+                );
+            }
+            ExtensionDetailExtendedMessage::RollbackVersion { extension_id } => {
+                self.request_rollback_version(&extension_id);
+            }
+            ExtensionDetailExtendedMessage::EnableForWorkspace { extension_id } => {
+                self.handle_extension_detail_extended_action(
+                    &ExtensionDetailExtendedAction::EnableForWorkspace { extension_id },
+                );
+            }
+            ExtensionDetailExtendedMessage::DisableForWorkspace { extension_id } => {
+                self.handle_extension_detail_extended_action(
+                    &ExtensionDetailExtendedAction::DisableForWorkspace { extension_id },
+                );
+            }
+            ExtensionDetailExtendedMessage::UnpinVersion { extension_id } => {
+                self.handle_extension_detail_extended_action(
+                    &ExtensionDetailExtendedAction::UnpinVersion { extension_id },
+                );
+            }
+        }
+    }
+
+    /// Drain queued extended actions from `extensions_view` and all open `ExtensionDetailView` tabs.
+    pub fn drain_marketplace_extended_actions(&mut self) -> bool {
+        let mut changed = false;
+        let sidebar_actions = self.view.extensions_view.drain_extended_actions();
+        for action in sidebar_actions {
+            changed = true;
+            self.handle_extensions_extended_action(action);
+        }
+        let mut detail_actions = Vec::new();
+        for detail in self.view.editor_area.extension_detail_views.values_mut() {
+            while let Some(act) = detail.take_extended_action() {
+                detail_actions.push(act);
+            }
+        }
+        for action in detail_actions {
+            changed = true;
+            self.handle_extension_detail_extended_action(&action);
+        }
+        changed
+    }
+
     /// Poll debounced search timers, initial live marketplace load, and completed background jobs.
     /// Returns `true` when any visible state changed (or a new job started) so the desktop loop repaints.
     pub fn poll_marketplace_jobs(&mut self) -> bool {
-        let mut changed = false;
+        let mut changed = self.drain_marketplace_extended_actions();
 
         // 1. Trigger initial live popular marketplace fetch when Extensions sidebar is first viewed
         let ext_sidebar_visible = self.view.layout.sidebar_visible
@@ -864,12 +2014,41 @@ impl WorkbenchWindow {
             }
         }
 
-        // 4. Collect completed detail metadata/README/CHANGELOG/manifest fetches
+        // 3b. Collect paginated next-page marketplace search results
+        if let Some(outcome) = self.marketplace_jobs.poll_next_page() {
+            if outcome.append && self.view.extensions_view.search_query == outcome.query {
+                match outcome.result {
+                    Ok(resp) => {
+                        self.view
+                            .extensions_view
+                            .append_marketplace_page(&outcome.query, resp);
+                    }
+                    Err(err) => {
+                        self.view.extensions_view.is_loading_more = false;
+                        self.view.extensions_view.status_message =
+                            Some(format!("Failed to load more extensions: {}", err));
+                    }
+                }
+                changed = true;
+            } else {
+                self.view.extensions_view.is_loading_more = false;
+            }
+        }
+
+        // 4. Collect completed detail metadata/README/CHANGELOG/manifest/icon fetches
         for detail_res in self.marketplace_jobs.poll_detail_fetches() {
             changed = true;
             let id_lower = detail_res.extension_id.to_ascii_lowercase();
             if let Some(ref meta) = detail_res.metadata {
                 self.view.extensions_view.cache_metadata(meta.clone());
+            }
+            if let Some((ref bytes, ref mime)) = detail_res.icon {
+                let ct = if mime.is_empty() { None } else { Some(mime.as_str()) };
+                let _ = self.view.extensions_view.set_extension_icon_bytes(
+                    &detail_res.extension_id,
+                    bytes,
+                    ct,
+                );
             }
             let tab_uri = format!("extension-detail:{}", id_lower);
             if let Some(detail) = self.view.editor_area.extension_detail_views.get_mut(&tab_uri) {
@@ -886,46 +2065,45 @@ impl WorkbenchWindow {
                 if let Some(man) = detail_res.manifest {
                     detail.apply_manifest(man);
                 }
+                if let Some((bytes, mime)) = detail_res.icon {
+                    let ct = if mime.is_empty() { None } else { Some(mime.as_str()) };
+                    let _ = detail.set_icon_bytes(&bytes, ct);
+                }
             }
         }
 
-        // 5. Collect completed VSIX downloads / installs / updates
+        // 4b. Collect completed icon cache fetches
+        for icon_res in self.marketplace_jobs.poll_icon_fetches() {
+            if let Ok((bytes, mime)) = icon_res.result {
+                let ct = if mime.is_empty() { None } else { Some(mime.as_str()) };
+                if self
+                    .view
+                    .extensions_view
+                    .set_extension_icon_bytes(&icon_res.extension_id, &bytes, ct)
+                    .is_ok()
+                {
+                    changed = true;
+                }
+                let tab_uri = format!(
+                    "extension-detail:{}",
+                    icon_res.extension_id.to_ascii_lowercase()
+                );
+                if let Some(detail) = self.view.editor_area.extension_detail_views.get_mut(&tab_uri) {
+                    if detail.set_icon_bytes(&bytes, ct).is_ok() {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 5. Collect completed VSIX downloads / installs / updates / rollbacks
         for inst_res in self.marketplace_jobs.poll_installs() {
             changed = true;
             self.view
                 .extensions_view
                 .mark_installing(&inst_res.extension_id, false);
             match inst_res.result {
-                Ok(loaded) => {
-                    let ext_id = loaded.id();
-                    let display_name = loaded
-                        .manifest
-                        .display_name
-                        .clone()
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| loaded.manifest.name.clone());
-                    let version = loaded.manifest.version.clone();
-                    self.view
-                        .extensions_view
-                        .available_updates
-                        .remove(&ext_id.to_ascii_lowercase());
-                    self.view.extensions_view.refresh_installed();
-                    self.view.extensions_view.selected_id = Some(ext_id.clone());
-                    self.view.extensions_view.status_message =
-                        Some(format!("Installed {} v{}", display_name, version));
-                    self.register_extension_contributions_by_id(&ext_id);
-                    self.pending_installed_extensions.push(loaded);
-                    self.set_detail_status_message(
-                        &ext_id,
-                        Some(format!("Installed v{}", version)),
-                    );
-                    self.sync_open_extension_detail_state(&ext_id);
-                    self.view.notifications.push_builtin_info(
-                        &format!("builtin:extInstalled:{}", ext_id.to_ascii_lowercase()),
-                        &format!("Installed extension '{}' (v{}).", display_name, version),
-                        &[],
-                    );
-                }
+                Ok(loaded) => self.apply_loaded_extension_install(loaded),
                 Err(err) => {
                     let msg = format!("Failed to install {}: {}", inst_res.extension_id, err);
                     self.view.extensions_view.status_message = Some(msg.clone());
@@ -945,7 +2123,43 @@ impl WorkbenchWindow {
             }
         }
 
-        // 6. Collect completed update checks
+        // 5b. Collect completed extension pack / dependency installs
+        for pack_res in self.marketplace_jobs.poll_pack_installs() {
+            changed = true;
+            self.view
+                .extensions_view
+                .mark_installing(&pack_res.root_id, false);
+            match pack_res.result {
+                Ok(installed) => {
+                    let count = installed.len();
+                    for loaded in installed {
+                        self.apply_loaded_extension_install(loaded);
+                    }
+                    self.view.extensions_view.status_message = Some(format!(
+                        "Installed {} ({} extension(s) in pack)",
+                        pack_res.root_id, count
+                    ));
+                }
+                Err(err) => {
+                    let msg = format!("Failed to install pack {}: {}", pack_res.root_id, err);
+                    self.view.extensions_view.status_message = Some(msg.clone());
+                    self.set_detail_status_message(&pack_res.root_id, Some(msg.clone()));
+                    self.sync_open_extension_detail_state(&pack_res.root_id);
+                    self.view.notifications.push_builtin_toast(
+                        &format!(
+                            "builtin:extInstallErr:{}",
+                            pack_res.root_id.to_ascii_lowercase()
+                        ),
+                        NotificationSeverity::Error,
+                        &msg,
+                        None,
+                        &[],
+                    );
+                }
+            }
+        }
+
+        // 6. Collect completed update checks & scheduled auto-update ticks
         if let Some(upd_res) = self.marketplace_jobs.poll_update_check() {
             changed = true;
             match upd_res {
@@ -963,6 +2177,10 @@ impl WorkbenchWindow {
                         Some(format!("Update check failed: {}", err));
                 }
             }
+        }
+        if let Some(sched_res) = self.marketplace_jobs.poll_scheduled_update() {
+            changed = true;
+            self.apply_scheduled_update_report(sched_res.report, sched_res.notifications);
         }
 
         changed

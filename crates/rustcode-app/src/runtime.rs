@@ -2,7 +2,7 @@
 //! SQLite/in-memory state persistence, `FileSystemWatcher`, `AutoSaveService`,
 //! and live `NodeExtHostProcess` lifecycle management.
 
-use crate::cli::{CliOptions, GotoTarget};
+use crate::cli::{CliOptions, GotoTarget, LogLevel, LogSpec, TransientSessionGuard};
 use crate::multi_window::is_code_workspace_file;
 use crate::RustCodeContext;
 use parking_lot::{Mutex, RwLock};
@@ -34,8 +34,11 @@ use rustcode_platform::os_ux::RfdFileDialogBackend;
 #[cfg(feature = "desktop")]
 use rustcode_platform::storage::SqliteStorageService;
 use rustcode_platform::storage::{
-    InMemoryStorageBackend, MementoScope, PersistedTabState, PersistedWorkspaceState,
-    StorageBackend, StorageError,
+    load_workbench_layout_recovering, save_workbench_layout, InMemoryStorageBackend, MementoScope,
+    PanelLocation, PersistedEditorGroup, PersistedEditorTab, PersistedPanelLayout,
+    PersistedSidebarLayout, PersistedSplitNode, PersistedTabState, PersistedWorkbenchLayout,
+    PersistedWorkspaceState, SidebarLocation, SplitOrientation, StorageBackend, StorageError,
+    WORKBENCH_LAYOUT_SCHEMA_VERSION,
 };
 use rustcode_platform::theme::ThemeService;
 use rustcode_platform::trust::WorkspaceTrustService;
@@ -66,6 +69,18 @@ pub struct RuntimeLoopConfig {
     pub ext_host_restart_backoff: Duration,
     pub ext_host_healthy_reset_after: Duration,
     pub tick_interval: Duration,
+    /// Extension IDs disabled only for this session (`--disable-extension <id>`).
+    pub disabled_extensions: HashSet<String>,
+    /// Optional Node.js V8 inspector port (`--inspect-extensions <port>`).
+    pub inspect_extensions: Option<u16>,
+    /// Optional Node.js V8 break-on-start inspector port (`--inspect-brk-extensions <port>`).
+    pub inspect_brk_extensions: Option<u16>,
+    /// Global log level (`--verbose` / `--log <level>`).
+    pub log_level: LogLevel,
+    /// Per-target log specs (`--log <ext>:<level>`).
+    pub log_specs: Vec<LogSpec>,
+    /// Whether `--verbose` was passed on the CLI.
+    pub verbose: bool,
 }
 
 impl Default for RuntimeLoopConfig {
@@ -80,6 +95,417 @@ impl Default for RuntimeLoopConfig {
             ext_host_restart_backoff: Duration::from_millis(150),
             ext_host_healthy_reset_after: Duration::from_secs(60),
             tick_interval: Duration::from_millis(50),
+            disabled_extensions: HashSet::new(),
+            inspect_extensions: None,
+            inspect_brk_extensions: None,
+            log_level: LogLevel::Info,
+            log_specs: Vec::new(),
+            verbose: false,
+        }
+    }
+}
+
+/// Build an [`rustcode_ext_host::marketplace::ExtensionInstaller`] using native
+/// `reqwest` (`MarketplaceClient::from_configuration` / `ReqwestHttpClient::from_configuration`)
+/// and configured Ed25519 signature verification (`SignatureVerificationPolicy` +
+/// `PublisherKeyring::load_from_file`).
+pub fn build_configured_extension_installer(
+    app_paths: &AppPaths,
+    config: &ConfigurationService,
+) -> rustcode_ext_host::marketplace::ExtensionInstaller {
+    use rustcode_ext_host::marketplace::{
+        resolve_marketplace_url_from_config, ExtensionInstaller, MarketplaceClient,
+        PublisherKeyring, ReqwestHttpClient, SignatureVerificationPolicy,
+    };
+    let client = match MarketplaceClient::from_configuration(config) {
+        Ok(c) => Arc::new(c),
+        Err(_) => {
+            let url = resolve_marketplace_url_from_config(config);
+            let transport = ReqwestHttpClient::from_configuration(config)
+                .unwrap_or_else(|_| ReqwestHttpClient::new());
+            Arc::new(MarketplaceClient::new(url, Arc::new(transport)))
+        }
+    };
+    let keyring_path = app_paths.user_data_dir.join("publisher-keyring.json");
+    let keyring = Arc::new(PublisherKeyring::load_from_file(&keyring_path).unwrap_or_default());
+    let policy = SignatureVerificationPolicy::from_configuration(config);
+    ExtensionInstaller::new(client, &app_paths.extensions_dir)
+        .with_signature_verification(policy, keyring)
+}
+
+/// Dispatcher forwarding validated `rustcode://` / `rustcode-insiders://` URLs into a live window.
+struct WindowProtocolDispatcher<'a> {
+    window: &'a mut WorkbenchWindow,
+}
+
+impl rustcode_platform::os_ux::ProtocolUriDispatcher for WindowProtocolDispatcher<'_> {
+    fn dispatch(
+        &mut self,
+        action: rustcode_platform::os_ux::ProtocolAction,
+    ) -> Result<(), String> {
+        use rustcode_platform::os_ux::ProtocolAction;
+        match action {
+            ProtocolAction::OpenFile {
+                path,
+                line,
+                column,
+                ..
+            } => {
+                if path.is_dir() {
+                    self.window.open_workspace(&path);
+                } else {
+                    self.window.open_path(&path, false);
+                    if let Some(line_num) = line {
+                        let target_line = line_num.saturating_sub(1);
+                        let target_col = column.unwrap_or(1).saturating_sub(1);
+                        let uri = path_to_file_uri(&path);
+                        self.window
+                            .view
+                            .editor_area
+                            .for_each_editor_for_uri_mut(&uri, |ed| {
+                                ed.set_primary_position(Position::new(target_line, target_col));
+                            });
+                    }
+                }
+                Ok(())
+            }
+            ProtocolAction::OpenSettings { setting_key, .. } => {
+                self.window.open_settings();
+                if let Some(key) = setting_key {
+                    if let Some(sv) = self
+                        .window
+                        .view
+                        .editor_area
+                        .settings_views
+                        .get_mut("rustcode://settings")
+                    {
+                        sv.state.search_query = key;
+                    }
+                }
+                Ok(())
+            }
+            ProtocolAction::ExtensionUri {
+                extension_id,
+                path,
+                query,
+                fragment,
+                raw_uri,
+                ..
+            } => {
+                if let Some(bridge) = self.window.language_bridge.clone() {
+                    bridge.rpc_bridge.notify(
+                        "window.handleUri",
+                        serde_json::json!({
+                            "extensionId": extension_id,
+                            "uri": raw_uri,
+                            "path": path,
+                            "query": query,
+                            "fragment": fragment,
+                        }),
+                    );
+                }
+                self.window.view.notifications.push_builtin_info(
+                    "builtin:protocolUri",
+                    &format!("Dispatched URI to extension '{extension_id}'."),
+                    &[],
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Parse and dispatch a `rustcode://` or `rustcode-insiders://` protocol URI to `window`.
+pub fn dispatch_rustcode_uri_to_window(
+    window: &mut WorkbenchWindow,
+    raw_uri: &str,
+) -> Result<rustcode_platform::os_ux::ProtocolAction, String> {
+    let mut dispatcher = WindowProtocolDispatcher { window };
+    rustcode_platform::os_ux::dispatch_rustcode_uri(raw_uri, &mut dispatcher)
+}
+
+fn editor_grid_to_persisted(
+    window: &WorkbenchWindow,
+    node: &rustcode_workbench::editor_area::EditorGridNode,
+) -> PersistedSplitNode {
+    use rustcode_workbench::editor_area::{EditorGridNode, SplitDirection};
+    match node {
+        EditorGridNode::Leaf(group_id) => {
+            let mut tabs = Vec::new();
+            let mut active_tab_index = None;
+            let mut locked = false;
+            let mut preview_tab_index = None;
+            if let Some(group) = window.view.editor_area.model.group_by_id(*group_id) {
+                locked = group.is_locked;
+                active_tab_index = group.active_tab_index;
+                for (idx, tab) in group.tabs.iter().enumerate() {
+                    if tab.uri.starts_with("settings://") || tab.uri.starts_with("untitled://") {
+                        continue;
+                    }
+                    if tab.is_preview && preview_tab_index.is_none() {
+                        preview_tab_index = Some(idx);
+                    }
+                    let (cursor_line, cursor_col, scroll_top, scroll_left) = window
+                        .view
+                        .editor_area
+                        .any_editor_for_uri(&tab.uri)
+                        .map(|ed| {
+                            let pos = ed.primary_position();
+                            (pos.line, pos.column, ed.scroll_top, ed.scroll_left)
+                        })
+                        .unwrap_or((0, 0, 0.0, 0.0));
+                    tabs.push(PersistedEditorTab {
+                        uri: tab.uri.clone(),
+                        title: Some(tab.title.clone()),
+                        view_type: None,
+                        cursor_line,
+                        cursor_col,
+                        scroll_top,
+                        scroll_left,
+                        pinned: tab.is_pinned,
+                        preview: tab.is_preview,
+                        sticky: false,
+                    });
+                }
+            }
+            PersistedSplitNode::Leaf {
+                group: PersistedEditorGroup {
+                    id: (*group_id as u64).saturating_add(1),
+                    tabs,
+                    active_tab_index,
+                    locked,
+                    preview_tab_index,
+                },
+            }
+        }
+        EditorGridNode::Split {
+            direction,
+            ratio,
+            first,
+            second,
+        } => {
+            let clamped = if ratio.is_finite() {
+                ratio.clamp(0.1, 0.9)
+            } else {
+                0.5
+            };
+            PersistedSplitNode::Split {
+                orientation: match direction {
+                    SplitDirection::Horizontal => SplitOrientation::Horizontal,
+                    SplitDirection::Vertical => SplitOrientation::Vertical,
+                },
+                ratios: vec![clamped, 1.0 - clamped],
+                children: vec![
+                    editor_grid_to_persisted(window, first),
+                    editor_grid_to_persisted(window, second),
+                ],
+            }
+        }
+    }
+}
+
+/// Capture the full recursive [`PersistedWorkbenchLayout`] for `window`.
+pub fn capture_workbench_layout(window: &WorkbenchWindow) -> PersistedWorkbenchLayout {
+    let (sb_vis, sec_sb_vis, pan_vis, tb_vis) =
+        if let Some(snap) = &window.view.layout.zen_snapshot {
+            (
+                snap.sidebar_visible,
+                snap.secondary_sidebar_visible,
+                snap.panel_visible,
+                snap.title_bar_visible,
+            )
+        } else {
+            (
+                window.view.layout.sidebar_visible,
+                window.view.layout.secondary_sidebar_visible,
+                window.view.layout.panel_visible,
+                window.view.layout.title_bar_visible,
+            )
+        };
+    let sidebar_loc = match window.view.layout.sidebar_location {
+        rustcode_workbench::layout::SideBarLocation::Left => SidebarLocation::Left,
+        rustcode_workbench::layout::SideBarLocation::Right => SidebarLocation::Right,
+    };
+    PersistedWorkbenchLayout {
+        schema_version: WORKBENCH_LAYOUT_SCHEMA_VERSION,
+        editor_layout: editor_grid_to_persisted(window, &window.view.editor_area.model.grid),
+        active_group_id: Some(
+            (window.view.editor_area.model.active_group_id() as u64).saturating_add(1),
+        ),
+        primary_sidebar: PersistedSidebarLayout {
+            visible: sb_vis,
+            location: sidebar_loc,
+            width: window.view.layout.sidebar_width,
+            active_viewlet_id: Some(window.view.layout.active_sidebar_view.clone()),
+        },
+        secondary_sidebar: PersistedSidebarLayout {
+            visible: sec_sb_vis,
+            location: match sidebar_loc {
+                SidebarLocation::Left => SidebarLocation::Right,
+                SidebarLocation::Right => SidebarLocation::Left,
+            },
+            width: window.view.layout.secondary_sidebar_width,
+            active_viewlet_id: Some(window.view.layout.active_secondary_sidebar_view.clone()),
+        },
+        panel: PersistedPanelLayout {
+            visible: pan_vis,
+            location: PanelLocation::from_config_str(window.view.layout.panel_position.as_str()),
+            height: window.view.layout.panel_height,
+            width: window.view.layout.panel_width,
+            maximized: false,
+            active_panel_id: Some(window.view.layout.active_panel_tab.clone()),
+        },
+        activity_bar_visible: window.view.layout.activity_bar_visible,
+        status_bar_visible: window.view.layout.status_bar_visible,
+        title_bar_visible: tb_vis,
+        zoom_level: window.view.layout.zoom_level,
+        zen_mode: window.view.layout.zen_mode,
+        active_theme_id: Some(window.theme.current().name.clone()),
+        ..PersistedWorkbenchLayout::default()
+    }
+}
+
+fn apply_persisted_split_groups(
+    window: &mut WorkbenchWindow,
+    node: &PersistedSplitNode,
+    is_root: bool,
+) {
+    use rustcode_workbench::editor_area::SplitDirection;
+    match node {
+        PersistedSplitNode::Leaf { group } => {
+            if !is_root {
+                window
+                    .view
+                    .editor_area
+                    .model
+                    .current_group()
+                    .tabs
+                    .clear();
+                window
+                    .view
+                    .editor_area
+                    .model
+                    .current_group()
+                    .active_tab_index = None;
+            }
+            for tab in &group.tabs {
+                let path = if is_file_uri(&tab.uri) {
+                    file_uri_to_path(&tab.uri)
+                } else {
+                    PathBuf::from(&tab.uri)
+                };
+                if path.is_file() {
+                    window.open_path(&path, tab.preview);
+                    if tab.pinned {
+                        let cur = window.view.editor_area.model.current_group();
+                        if let Some(pos) = cur.tabs.iter().position(|t| t.uri == tab.uri) {
+                            cur.pin_tab(pos);
+                        }
+                    }
+                }
+            }
+            let cur = window.view.editor_area.model.current_group();
+            cur.is_locked = group.locked;
+            if let Some(idx) = group.active_tab_index {
+                if idx < cur.tabs.len() {
+                    cur.active_tab_index = Some(idx);
+                }
+            }
+        }
+        PersistedSplitNode::Split {
+            orientation,
+            children,
+            ..
+        } => {
+            let dir = match orientation {
+                SplitOrientation::Horizontal => SplitDirection::Horizontal,
+                SplitOrientation::Vertical => SplitDirection::Vertical,
+            };
+            if let Some((first, rest)) = children.split_first() {
+                apply_persisted_split_groups(window, first, is_root);
+                for child in rest {
+                    window.view.editor_area.model.split_active_group(dir);
+                    apply_persisted_split_groups(window, child, false);
+                }
+            }
+        }
+    }
+}
+
+/// Apply extra CLI launch actions (`--profile`, `-a`/`--add`, `--remove`, `-d`/`--diff`,
+/// `-m`/`--merge`, `--open-url` / `rustcode://` URIs) to a bootstrapped window.
+pub fn apply_extended_cli_options(window: &mut WorkbenchWindow, opts: &CliOptions) {
+    if let Some(ref profile_id) = opts.profile {
+        let _ = window.profile_manager.load_from_disk();
+        if let Err(err) = window.switch_profile_by_id(profile_id) {
+            eprintln!("Warning: could not activate profile '{profile_id}': {err}");
+        }
+    }
+    for folder in &opts.add_folders {
+        if folder.is_dir() {
+            window.add_folder_to_workspace(folder, None);
+        }
+    }
+    for folder in &opts.remove_folders {
+        window.remove_folder_from_workspace(folder);
+    }
+    for pair in &opts.diff {
+        let left_text = std::fs::read_to_string(&pair.left).unwrap_or_default();
+        let right_text = std::fs::read_to_string(&pair.right).unwrap_or_default();
+        let left_name = pair
+            .left
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("left");
+        let right_name = pair
+            .right
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("right");
+        let title = format!("{left_name} <-> {right_name}");
+        let uri = format!(
+            "diff://{}::{}",
+            pair.left.to_string_lossy(),
+            pair.right.to_string_lossy()
+        );
+        window
+            .view
+            .editor_area
+            .open_diff(&uri, &title, &left_text, &right_text);
+    }
+    if let Some(ref merge) = opts.merge {
+        let ours = std::fs::read_to_string(&merge.path1).unwrap_or_default();
+        let theirs = std::fs::read_to_string(&merge.path2).unwrap_or_default();
+        let base = std::fs::read_to_string(&merge.base).ok();
+        let synthesized = rustcode_editor::merge::synthesize_conflict_markers(
+            base.as_deref(),
+            &ours,
+            &theirs,
+        );
+        let rel = merge
+            .result
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("merge-result")
+            .to_string();
+        let mut model = rustcode_workbench::merge_editor::MergeEditorModel::from_conflict_text(
+            merge.result.clone(),
+            rel.clone(),
+            &synthesized,
+        );
+        model.base_full_text = base;
+        model.current_full_text = Some(ours);
+        model.incoming_full_text = Some(theirs);
+        let view = rustcode_workbench::merge_editor::MergeEditorView::new(model);
+        let uri = format!("merge://{}", merge.result.to_string_lossy());
+        window
+            .view
+            .editor_area
+            .open_merge_editor(&uri, &format!("Merge: {rel}"), view);
+    }
+    for raw_url in &opts.open_urls {
+        if let Err(err) = dispatch_rustcode_uri_to_window(window, raw_url) {
+            eprintln!("Warning: ignored invalid protocol URI '{raw_url}': {err}");
         }
     }
 }
@@ -636,7 +1062,9 @@ pub fn save_workbench_state(window: &WorkbenchWindow) -> Result<(), StorageError
     }
     let key = workspace_storage_key(ws_root);
     let state = capture_workspace_state(window);
-    window.storage_backend.save_workspace_state(&key, &state)
+    window.storage_backend.save_workspace_state(&key, &state)?;
+    let layout = capture_workbench_layout(window);
+    save_workbench_layout(window.storage_backend.as_ref(), &key, &layout)
 }
 
 /// Restore persisted workspace state (layout, theme, open tabs, active tab, cursor/scroll).
@@ -645,7 +1073,15 @@ pub fn restore_workbench_state(
     workspace_root: Option<&Path>,
 ) -> Result<bool, StorageError> {
     let key = workspace_storage_key(workspace_root);
+    let layout_loaded = load_workbench_layout_recovering(window.storage_backend.as_ref(), &key)
+        .ok()
+        .filter(|(layout, recovered)| !recovered && layout.editor_layout.group_count() > 1);
     let Some(state) = window.storage_backend.load_workspace_state(&key)? else {
+        if let Some((layout, _)) = layout_loaded {
+            apply_persisted_split_groups(window, &layout.editor_layout, true);
+            window.sync_all();
+            return Ok(true);
+        }
         return Ok(false);
     };
 
@@ -689,14 +1125,18 @@ pub fn restore_workbench_state(
         }
     }
 
-    for uri in &state.open_files {
-        let path = if is_file_uri(uri) {
-            file_uri_to_path(uri)
-        } else {
-            PathBuf::from(uri)
-        };
-        if path.is_file() {
-            window.open_path(&path, false);
+    if let Some((layout, _)) = layout_loaded {
+        apply_persisted_split_groups(window, &layout.editor_layout, true);
+    } else {
+        for uri in &state.open_files {
+            let path = if is_file_uri(uri) {
+                file_uri_to_path(uri)
+            } else {
+                PathBuf::from(uri)
+            };
+            if path.is_file() {
+                window.open_path(&path, false);
+            }
         }
     }
 
@@ -1003,10 +1443,11 @@ pub fn bootstrap_app(
     opts: &CliOptions,
     use_os_backends: bool,
 ) -> Result<BootstrappedApp, String> {
-    let app_paths = AppPaths::resolve(
-        opts.user_data_dir.as_deref(),
-        opts.extensions_dir.as_deref(),
-    );
+    let resolved_paths = opts
+        .resolve_app_paths()
+        .map_err(|e| format!("Failed to resolve application paths: {e}"))?;
+    let app_paths = resolved_paths.paths;
+    let transient_guard = resolved_paths.transient_guard;
 
     let storage_backend = open_storage_backend_with_fallback(&app_paths);
     let (clipboard_backend, file_dialog_backend) = default_os_ux_backends(use_os_backends);
@@ -1039,6 +1480,13 @@ pub fn bootstrap_app(
     let effective_locale = resolve_locale(opts.locale.as_deref(), Some(&app_paths.argv_file()));
     let mut context = RustCodeContext::new();
     context.localizer.set_locale(&effective_locale);
+    if context
+        .localizer
+        .discover_language_packs_in_dir(&app_paths.extensions_dir)
+        > 0
+    {
+        let _ = context.localizer.activate_registered_pack_for_locale();
+    }
     let initial_ws_root = workspace_dirs.first().map(PathBuf::as_path);
     configure_window_ext_host_bridge(
         &context.language_bridge,
@@ -1075,35 +1523,55 @@ pub fn bootstrap_app(
     );
 
     let trust_service = WorkspaceTrustService::from_app_paths(&app_paths);
+    trust_service.sync_from_config(&context.config);
     let backup_service = Arc::new(BackupService::from_app_paths(&app_paths, initial_ws_root));
+    if let Some(program) = context
+        .config
+        .get::<String>("crash.helperProgram")
+        .or_else(|| std::env::var("RUSTCODE_CRASH_HELPER").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        let args = context
+            .config
+            .get::<Vec<String>>("crash.helperArgs")
+            .unwrap_or_default();
+        crate::crash_recovery::set_out_of_process_crash_helper(Some(
+            crate::crash_recovery::OutOfProcessCrashHelper {
+                program: PathBuf::from(program),
+                args,
+            },
+        ));
+    }
     crate::crash_recovery::install_panic_hook(
         app_paths.crashes_dir(),
         Arc::clone(&backup_service),
     );
-    let gallery_setting = context
-        .config
-        .get::<String>("extensions.gallery.serviceUrl");
-    let gallery_url = rustcode_ext_host::marketplace::resolve_marketplace_url(
-        gallery_setting.as_deref(),
-    );
-    let marketplace_client = Arc::new(rustcode_ext_host::marketplace::MarketplaceClient::new(
-        gallery_url,
-        Arc::new(rustcode_ext_host::marketplace::CurlHttpTransport::new()),
-    ));
-    context.extension_installer = Some(Arc::new(
-        rustcode_ext_host::marketplace::ExtensionInstaller::new(
-            marketplace_client,
-            &app_paths.extensions_dir,
-        ),
-    ));
+    context.extension_installer = Some(Arc::new(build_configured_extension_installer(
+        &app_paths,
+        &context.config,
+    )));
     context.background_marketplace = use_os_backends;
 
+    let disabled_extensions: HashSet<String> = opts
+        .disable_extension
+        .iter()
+        .map(|id| id.trim().to_ascii_lowercase())
+        .filter(|id| !id.is_empty())
+        .collect();
     let runtime_cfg = RuntimeLoopConfig {
         disable_extensions: opts.disable_extensions,
+        disabled_extensions,
+        inspect_extensions: opts.inspect_extensions,
+        inspect_brk_extensions: opts.inspect_brk_extensions,
+        log_level: opts.effective_global_log_level(),
+        log_specs: opts.log_specs.clone(),
+        verbose: opts.verbose,
         ..RuntimeLoopConfig::default()
     };
     let mut runtime_loop =
         RuntimeLoop::new_with_shared_loader(runtime_cfg, Arc::clone(&shared_ext_loader))?;
+    runtime_loop._transient_guard = transient_guard;
     runtime_loop
         .updater
         .set_updates_dir(app_paths.user_data_dir.join("updates"));
@@ -1126,9 +1594,14 @@ pub fn bootstrap_app(
         .with_file_dialog_backend(file_dialog_backend)
         .with_pty_enabled(use_os_backends);
 
-    // Load user snippets (`<user_data_dir>/snippets` — `<lang>.json` & `*.code-snippets`)
-    // and configure Local History storage root (`<user_data_dir>/History`).
+    // Load user snippets (`<user_data_dir>/snippets` — `<lang>.json` & `*.code-snippets`),
+    // user tasks (`User/tasks.json`), and configure Local History storage root (`<user_data_dir>/History`).
     let _ = window.load_user_snippets_from_dir(&app_paths.user_data_dir.join("snippets"));
+    if let Ok(user_tasks) =
+        crate::migration::load_user_tasks(&crate::migration::user_tasks_file(&app_paths))
+    {
+        window.user_tasks = user_tasks;
+    }
     window.set_local_history_root(app_paths.user_data_dir.join("History"));
 
     // Real OS backends mean a desktop window: enable live background git, shell-integrated
@@ -1159,6 +1632,8 @@ pub fn bootstrap_app(
         true,
         interactive_desktop,
     );
+    apply_extended_cli_options(&mut window, opts);
+    window.sync_extensions_workspace_context();
     if let Some(bridge) = &window.language_bridge {
         let ws_root = window
             .view
@@ -1581,11 +2056,54 @@ pub struct RuntimeLoop {
     /// Optional event-loop wake callback notified when OS file changes or async work completes.
     wake_callback: WakeCallbackSlot,
     last_update_settings: Option<(u64, crate::updater::UpdateMode, crate::updater::UpdateChannel, String)>,
+    /// Shared slot backing the QuickInput-driven `SshAuthPrompter` for interactive `SSH_ASKPASS`.
+    ssh_auth_slot: SshAuthPromptSlot,
+    /// Whether the currently staged `ssh_auth_slot` entry has already been opened in QuickInput.
+    ssh_auth_prompt_shown: bool,
+    /// Dual ext-host placement split for the active remote session (`local_ui`, `remote_workspace`).
+    remote_extension_partition: Option<(HashSet<String>, HashSet<String>)>,
+    /// Keeps `--transient` isolated directories alive while the runtime loop is running.
+    _transient_guard: Option<TransientSessionGuard>,
+}
+
+type PendingSshPromptEntry = (
+    rustcode_remote::SshAuthPrompt,
+    tokio::sync::oneshot::Sender<rustcode_remote::SshAuthResponse>,
+);
+type SshAuthPromptSlot = Arc<Mutex<Option<PendingSshPromptEntry>>>;
+
+struct WindowSshAuthPrompter {
+    slot: SshAuthPromptSlot,
+    wake: WakeCallbackSlot,
+}
+
+impl rustcode_remote::SshAuthPrompter for WindowSshAuthPrompter {
+    fn prompt(
+        &self,
+        request: rustcode_remote::SshAuthPrompt,
+    ) -> rustcode_remote::mux::BoxFuture<rustcode_remote::SshAuthResponse> {
+        let slot = Arc::clone(&self.slot);
+        let wake = Arc::clone(&self.wake);
+        Box::pin(async move {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            {
+                let mut guard = slot.lock();
+                if let Some((_, prev_tx)) = guard.replace((request, tx)) {
+                    let _ = prev_tx.send(rustcode_remote::SshAuthResponse::Cancel);
+                }
+            }
+            if let Some(cb) = wake.lock().as_ref().cloned() {
+                cb();
+            }
+            rx.await
+                .unwrap_or(rustcode_remote::SshAuthResponse::Cancel)
+        })
+    }
 }
 
 /// A remote connect running in the background.
 struct PendingRemoteConnect {
-    authority: rustcode_remote::RemoteAuthority,
+    label: String,
     paths: Vec<String>,
     rx: std::sync::mpsc::Receiver<Result<rustcode_remote::RemoteConnection, String>>,
 }
@@ -1620,6 +2138,10 @@ impl RuntimeLoop {
             migration_installs: None,
             wake_callback,
             last_update_settings: None,
+            ssh_auth_slot: Arc::new(Mutex::new(None)),
+            ssh_auth_prompt_shown: false,
+            remote_extension_partition: None,
+            _transient_guard: None,
         })
     }
 
@@ -1784,6 +2306,25 @@ impl RuntimeLoop {
                 .collect()
         };
         session.attach(window, paths);
+        let manifests: Vec<rustcode_ext_host::manifest::ExtensionManifest> = self
+            .ext_loader
+            .read()
+            .loaded_extensions()
+            .iter()
+            .map(|e| e.manifest.clone())
+            .collect();
+        let (local_ui, remote_ws) = session.partition_extensions(&manifests);
+        session.sync_extension_badges(window, &manifests);
+        self.remote_extension_partition = Some((
+            local_ui
+                .into_iter()
+                .map(|id| id.to_ascii_lowercase())
+                .collect(),
+            remote_ws
+                .into_iter()
+                .map(|id| id.to_ascii_lowercase())
+                .collect(),
+        ));
         window.remote_label = Some(session.connection.label());
         window.set_remote_trust_uris(remote_uris);
         self.remote_was_connected = true;
@@ -1820,6 +2361,14 @@ impl RuntimeLoop {
         }
         window.remote_label = None;
         window.set_remote_trust_uris(Vec::new());
+        window.view.ports_view.metadata.clear();
+        window.view.remote_explorer.pending_ssh_prompt = None;
+        window.view.remote_explorer.extension_badges.clear();
+        if let Some((_, tx)) = self.ssh_auth_slot.lock().take() {
+            let _ = tx.send(rustcode_remote::SshAuthResponse::Cancel);
+        }
+        self.ssh_auth_prompt_shown = false;
+        self.remote_extension_partition = None;
         self.remote_was_connected = false;
         self.port_forwards.clear();
         self.port_detection = PortDetection::default();
@@ -1874,6 +2423,7 @@ impl RuntimeLoop {
     }
 
     fn apply_listening_ports(&mut self, window: &mut WorkbenchWindow, mut ports: Vec<u16>) {
+        use rustcode_remote::{DetectedPort, OnAutoForward, PortFilterConfig};
         // When the remote is this machine, the listeners of other forwards show up too.
         ports.retain(|port| {
             !self
@@ -1881,20 +2431,58 @@ impl RuntimeLoop {
                 .iter()
                 .any(|f| f.local_port == *port && f.remote_port != *port)
         });
-        let (appeared, gone) = self.port_detection.watcher.update(&ports);
+        let detected: Vec<DetectedPort> = ports
+            .into_iter()
+            .map(|port| DetectedPort {
+                port,
+                pid: None,
+                process_name: None,
+            })
+            .collect();
+        let mut settings = crate::remote::remote_settings(&window.config);
+        if let Some(dc) = self
+            .remote_session
+            .as_ref()
+            .and_then(|s| s.connection.dev_container.as_ref())
+        {
+            for (k, v) in &dc.plan.ports_attributes {
+                settings.ports_attributes.insert(k.clone(), v.clone());
+            }
+            if dc.plan.other_ports_attributes.is_some() {
+                settings.other_ports_attributes = dc.plan.other_ports_attributes.clone();
+            }
+        }
+        let filter = PortFilterConfig::default();
+        let (decisions, gone) = self.port_detection.watcher.update_with_policy(
+            &detected,
+            &settings.ports_attributes,
+            settings.other_ports_attributes.as_ref(),
+            &filter,
+        );
         for port in gone {
             if self.port_detection.forwarded.remove(&port) {
                 self.port_forwards.retain(|f| f.remote_port != port);
+                window.view.ports_view.metadata.remove(&port);
                 self.publish_ports(window);
             }
         }
-        for port in appeared {
+        for decision in decisions {
+            if !decision.should_forward || decision.action == OnAutoForward::Ignore {
+                continue;
+            }
+            let port = decision.port;
             if self.port_detection.forwarded.len() >= MAX_AUTO_FORWARDS
                 || self.port_forwards.iter().any(|f| f.remote_port == port)
             {
                 continue;
             }
-            self.forward_port(window, port);
+            self.forward_port_with_options(
+                window,
+                port,
+                decision.attributes.require_local_port,
+                true,
+                None,
+            );
             let local = self
                 .port_forwards
                 .iter()
@@ -1902,16 +2490,49 @@ impl RuntimeLoop {
                 .map(|f| f.local_port);
             if let Some(local) = local {
                 self.port_detection.forwarded.insert(port);
-                window.view.notifications.push_builtin_info(
-                    "builtin:autoForwardedPort",
-                    &format!("Port {port} on the remote is available at localhost:{local}."),
-                    &[],
-                );
+                let url = format!("http://localhost:{local}");
+                match decision.action {
+                    OnAutoForward::Notify => {
+                        let label = decision
+                            .attributes
+                            .label
+                            .as_deref()
+                            .map(|l| format!(" ({l})"))
+                            .unwrap_or_default();
+                        window.view.notifications.push_builtin_info(
+                            "builtin:autoForwardedPort",
+                            &format!(
+                                "Port {port}{label} on the remote is available at localhost:{local}."
+                            ),
+                            &[],
+                        );
+                    }
+                    OnAutoForward::OpenBrowser | OnAutoForward::OpenBrowserOnce => {
+                        if let Some(bridge) = &window.language_bridge {
+                            bridge.env_manager.open_external(&url);
+                        }
+                    }
+                    OnAutoForward::OpenPreview => {
+                        window.open_simple_browser(Some(&url));
+                    }
+                    OnAutoForward::Silent | OnAutoForward::Ignore => {}
+                }
             }
         }
     }
 
     fn forward_port(&mut self, window: &mut WorkbenchWindow, port: u16) {
+        self.forward_port_with_options(window, port, false, false, None);
+    }
+
+    fn forward_port_with_options(
+        &mut self,
+        window: &mut WorkbenchWindow,
+        port: u16,
+        require_local_port: bool,
+        auto_forwarded: bool,
+        process_name: Option<&str>,
+    ) {
         if self.port_forwards.iter().any(|f| f.remote_port == port) {
             return;
         }
@@ -1922,11 +2543,14 @@ impl RuntimeLoop {
         let result = rustcode_remote::workspace::block_on_handle(
             self.runtime.handle(),
             Duration::from_secs(5),
-            rustcode_remote::forward_port(mux, port),
+            rustcode_remote::forward_port_with_options(mux, port, require_local_port),
         );
         match result {
             Ok(forward) => {
                 self.port_forwards.push(forward);
+                if let Some(session) = &self.remote_session {
+                    session.publish_port_metadata(window, port, auto_forwarded, process_name);
+                }
                 self.publish_ports(window);
             }
             Err(err) => {
@@ -1955,18 +2579,38 @@ impl RuntimeLoop {
         authority: rustcode_remote::RemoteAuthority,
         paths: Vec<String>,
     ) {
+        let settings = crate::remote::remote_settings(&window.config);
+        self.begin_remote_connect_with_settings(window, authority, paths, settings);
+    }
+
+    fn begin_remote_connect_with_settings(
+        &mut self,
+        window: &mut WorkbenchWindow,
+        authority: rustcode_remote::RemoteAuthority,
+        paths: Vec<String>,
+        settings: rustcode_remote::RemoteSettings,
+    ) {
+        let label = authority.label();
         crate::remote::set_remote_indicator(
             window,
             &rustcode_remote::RemoteConnectionState::Connecting {
-                label: authority.label(),
+                label: label.clone(),
             },
         );
-        let settings = crate::remote::remote_settings(&window.config);
         let (tx, rx) = std::sync::mpsc::channel();
         let target = authority.clone();
         let wake = Arc::clone(&self.wake_callback);
+        let has_askpass_binary = settings.local_server_binary.is_some()
+            || rustcode_remote::locate_server_binary().is_some();
+        let prompter: Option<Arc<dyn rustcode_remote::SshAuthPrompter>> =
+            has_askpass_binary.then(|| {
+                Arc::new(WindowSshAuthPrompter {
+                    slot: Arc::clone(&self.ssh_auth_slot),
+                    wake: Arc::clone(&self.wake_callback),
+                }) as Arc<dyn rustcode_remote::SshAuthPrompter>
+            });
         self.runtime.handle().spawn(async move {
-            let result = rustcode_remote::connect(&target, &settings)
+            let result = rustcode_remote::connect_with_prompter(&target, &settings, prompter)
                 .await
                 .map_err(|e| format!("Could not connect to {}: {e}", target.label()));
             let _ = tx.send(result);
@@ -1974,11 +2618,50 @@ impl RuntimeLoop {
                 cb();
             }
         });
-        self.pending_remote_connect = Some(PendingRemoteConnect {
-            authority,
-            paths,
-            rx,
-        });
+        self.pending_remote_connect = Some(PendingRemoteConnect { label, paths, rx });
+    }
+
+    fn sync_interactive_ssh_auth_prompts(&mut self, window: &mut WorkbenchWindow) {
+        // 1. Deliver any user answer from QuickInput back to the waiting SSH_ASKPASS broker.
+        for answer in window.take_ssh_auth_responses() {
+            self.ssh_auth_prompt_shown = false;
+            if let Some((prompt, tx)) = self.ssh_auth_slot.lock().take() {
+                let response = match (prompt.kind, answer) {
+                    (rustcode_remote::SshAuthPromptKind::HostKeyVerification(_), Some(choice)) => {
+                        match choice.trim().to_ascii_lowercase().as_str() {
+                            "yes" | "y" | "accept" => rustcode_remote::SshAuthResponse::HostKey(
+                                rustcode_remote::HostKeyDecision::Accept,
+                            ),
+                            "no" | "n" | "reject" => rustcode_remote::SshAuthResponse::HostKey(
+                                rustcode_remote::HostKeyDecision::Reject,
+                            ),
+                            _ => rustcode_remote::SshAuthResponse::HostKey(
+                                rustcode_remote::HostKeyDecision::Cancel,
+                            ),
+                        }
+                    }
+                    (_, Some(secret)) => rustcode_remote::SshAuthResponse::Secret(secret),
+                    (_, None) => rustcode_remote::SshAuthResponse::Cancel,
+                };
+                let _ = tx.send(response);
+            }
+        }
+        // 2. Surface any newly arrived SSH_ASKPASS challenge into Remote Explorer + QuickInput.
+        let staged_view = {
+            let guard = self.ssh_auth_slot.lock();
+            guard
+                .as_ref()
+                .map(|(prompt, _)| rustcode_workbench::remote::ssh_auth_prompt_view(prompt))
+        };
+        if let Some(view) = staged_view {
+            window.view.remote_explorer.pending_ssh_prompt = Some(view);
+            if !self.ssh_auth_prompt_shown {
+                self.ssh_auth_prompt_shown = true;
+                window.handle_builtin_command_effects("remote-ssh.respondAuthPrompt");
+            }
+        } else {
+            self.ssh_auth_prompt_shown = false;
+        }
     }
 
     /// Whether a background remote connect is in flight.
@@ -1988,6 +2671,7 @@ impl RuntimeLoop {
 
     fn process_remote_requests(&mut self, window: &mut WorkbenchWindow) {
         use rustcode_workbench::remote::RemoteRequest;
+        self.sync_interactive_ssh_auth_prompts(window);
         for request in window.take_remote_requests() {
             match request {
                 RemoteRequest::Close => {
@@ -1997,7 +2681,55 @@ impl RuntimeLoop {
                 RemoteRequest::ForwardPort { port } => self.forward_port(window, port),
                 RemoteRequest::StopForwarding { port } => {
                     self.port_forwards.retain(|f| f.remote_port != port);
+                    window.view.ports_view.metadata.remove(&port);
                     self.publish_ports(window);
+                }
+                RemoteRequest::ConnectWsl { distro: Some(distro) } => {
+                    self.begin_remote_connect(
+                        window,
+                        rustcode_remote::RemoteAuthority::Wsl { distro },
+                        Vec::new(),
+                    );
+                }
+                RemoteRequest::ConnectWsl { distro: None } => {
+                    let label = "WSL (default)".to_string();
+                    crate::remote::set_remote_indicator(
+                        window,
+                        &rustcode_remote::RemoteConnectionState::Connecting {
+                            label: label.clone(),
+                        },
+                    );
+                    let settings = crate::remote::remote_settings(&window.config);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let wake = Arc::clone(&self.wake_callback);
+                    self.runtime.handle().spawn(async move {
+                        let runner = rustcode_remote::wsl::SystemWslRunner;
+                        let result = match rustcode_remote::wsl::resolve_default_distro_with(
+                            &runner,
+                            rustcode_remote::wsl::DEFAULT_WSL_BINARY,
+                        )
+                        .await
+                        {
+                            Ok(distro) => {
+                                let authority = rustcode_remote::RemoteAuthority::Wsl { distro };
+                                rustcode_remote::connect_with_prompter(&authority, &settings, None)
+                                    .await
+                                    .map_err(|e| {
+                                        format!("Could not connect to {}: {e}", authority.label())
+                                    })
+                            }
+                            Err(err) => Err(format!("Could not resolve default WSL distro: {err}")),
+                        };
+                        let _ = tx.send(result);
+                        if let Some(cb) = wake.lock().as_ref().cloned() {
+                            cb();
+                        }
+                    });
+                    self.pending_remote_connect = Some(PendingRemoteConnect {
+                        label,
+                        paths: Vec::new(),
+                        rx,
+                    });
                 }
                 RemoteRequest::ReopenInContainer { folder } => self.begin_remote_connect(
                     window,
@@ -2007,6 +2739,131 @@ impl RuntimeLoop {
                     },
                     Vec::new(),
                 ),
+                RemoteRequest::RebuildContainer { folder, no_cache } => {
+                    let label = format!(
+                        "Rebuilding Dev Container{}",
+                        if no_cache { " (no cache)" } else { "" }
+                    );
+                    crate::remote::set_remote_indicator(
+                        window,
+                        &rustcode_remote::RemoteConnectionState::Connecting {
+                            label: label.clone(),
+                        },
+                    );
+                    let settings = crate::remote::remote_settings(&window.config);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let wake = Arc::clone(&self.wake_callback);
+                    let opts = rustcode_remote::RebuildOptions {
+                        no_cache,
+                        remove_volumes: false,
+                    };
+                    self.runtime.handle().spawn(async move {
+                        let result =
+                            rustcode_remote::rebuild_dev_container(&folder, None, opts, &settings)
+                                .await
+                                .map_err(|e| format!("Could not rebuild dev container: {e}"));
+                        let _ = tx.send(result);
+                        if let Some(cb) = wake.lock().as_ref().cloned() {
+                            cb();
+                        }
+                    });
+                    self.pending_remote_connect = Some(PendingRemoteConnect {
+                        label,
+                        paths: Vec::new(),
+                        rx,
+                    });
+                }
+                RemoteRequest::OpenComposeContainer {
+                    folder,
+                    config_file,
+                    service,
+                } => {
+                    window.view.notifications.push_builtin_info(
+                        "builtin:remoteCompose",
+                        &format!("Opening Dev Container Compose service '{service}'..."),
+                        &[],
+                    );
+                    self.begin_remote_connect(
+                        window,
+                        rustcode_remote::RemoteAuthority::DevContainer {
+                            local_folder: folder,
+                            config_file: Some(config_file),
+                        },
+                        Vec::new(),
+                    );
+                }
+                RemoteRequest::ConnectTlsTunnel {
+                    host,
+                    port,
+                    pinned_sha256,
+                } => {
+                    let mut settings = crate::remote::remote_settings(&window.config);
+                    if let Some(pin) = pinned_sha256 {
+                        let mut tls = settings.tls.unwrap_or_default();
+                        tls.pinned_sha256 = Some(pin);
+                        settings.tls = Some(tls);
+                    }
+                    self.begin_remote_connect_with_settings(
+                        window,
+                        rustcode_remote::RemoteAuthority::Tls { host, port },
+                        Vec::new(),
+                        settings,
+                    );
+                }
+                RemoteRequest::InstallRemoteExtension { vsix_path, force } => {
+                    let Some(session) = &self.remote_session else {
+                        push_warning_notification(
+                            window,
+                            "Connect to a remote before installing remote extensions.".to_string(),
+                        );
+                        continue;
+                    };
+                    match session.install_remote_extension(&vsix_path, force, None) {
+                        Ok(info) => {
+                            window.view.notifications.push_builtin_info(
+                                "builtin:remoteExtInstall",
+                                &format!(
+                                    "Installed remote extension '{}' v{}.",
+                                    info.id, info.version
+                                ),
+                                &[],
+                            );
+                            let manifests: Vec<_> = self
+                                .ext_loader
+                                .read()
+                                .loaded_extensions()
+                                .iter()
+                                .map(|e| e.manifest.clone())
+                                .collect();
+                            session.sync_extension_badges(window, &manifests);
+                        }
+                        Err(err) => push_warning_notification(window, err),
+                    }
+                }
+                RemoteRequest::UninstallRemoteExtension { extension_id } => {
+                    let Some(session) = &self.remote_session else {
+                        push_warning_notification(
+                            window,
+                            "Connect to a remote before uninstalling remote extensions."
+                                .to_string(),
+                        );
+                        continue;
+                    };
+                    match session.uninstall_remote_extension(&extension_id) {
+                        Ok(removed) => {
+                            window.view.notifications.push_builtin_info(
+                                "builtin:remoteExtUninstall",
+                                &format!(
+                                    "Uninstalled {} remote extension entry(s) for '{}'.",
+                                    removed.len(),
+                                    extension_id
+                                ),
+                                &[],
+                            );
+                        }
+                        Err(err) => push_warning_notification(window, err),
+                    }
+                }
                 other => match other
                     .authority()
                     .map(|a| rustcode_remote::RemoteAuthority::parse(&a))
@@ -2047,7 +2904,7 @@ impl RuntimeLoop {
                 crate::remote::set_remote_indicator(
                     window,
                     &rustcode_remote::RemoteConnectionState::Disconnected {
-                        label: pending.authority.label(),
+                        label: pending.label,
                         reason: err.clone(),
                     },
                 );
@@ -2937,8 +3794,11 @@ impl RuntimeLoop {
             changed = true;
         }
 
-        // 7. Auto-updater: commands, timed checks, finished checks
+        // 7. Auto-updater: commands, timed checks, finished checks + ExtensionUpdateScheduler
         if self.process_updates(window) {
+            changed = true;
+        }
+        if window.tick_extension_update_scheduler(false) {
             changed = true;
         }
 
@@ -3208,19 +4068,15 @@ impl RuntimeLoop {
             );
             if options.extensions && !options.dry_run && !report.extensions.is_empty() && self.migration_installs.is_none() {
                 let extensions = report.extensions.clone();
-                let extensions_dir = app_paths.extensions_dir.clone();
+                let paths_clone = app_paths.clone();
+                let config_clone = window.config.clone();
                 let (tx, rx) = std::sync::mpsc::channel();
                 let wake = Arc::clone(&self.wake_callback);
                 std::thread::spawn(move || {
                     let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
                         return;
                     };
-                    let client = Arc::new(rustcode_ext_host::marketplace::MarketplaceClient::new(
-                        "https://open-vsx.org/api",
-                        Arc::new(rustcode_ext_host::marketplace::CurlHttpTransport::new()),
-                    ));
-                    let installer =
-                        rustcode_ext_host::marketplace::ExtensionInstaller::new(client, &extensions_dir);
+                    let installer = build_configured_extension_installer(&paths_clone, &config_clone);
                     let result = runtime.block_on(crate::migration::install_extensions(&installer, &extensions));
                     let _ = tx.send(result);
                     if let Some(cb) = wake.lock().as_ref().cloned() {
@@ -4355,9 +5211,47 @@ impl RuntimeLoop {
             .get::<bool>("extensions.autoRestartOnHang")
             .unwrap_or(true);
 
+        let mut ext_env: Vec<(String, String)> = Vec::new();
+        if let Some(port) = self.config.inspect_brk_extensions {
+            let mut node_opts = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            if !node_opts.is_empty() {
+                node_opts.push(' ');
+            }
+            node_opts.push_str(&format!("--inspect-brk=127.0.0.1:{port}"));
+            ext_env.push(("NODE_OPTIONS".to_string(), node_opts));
+        } else if let Some(port) = self.config.inspect_extensions {
+            let mut node_opts = std::env::var("NODE_OPTIONS").unwrap_or_default();
+            if !node_opts.is_empty() {
+                node_opts.push(' ');
+            }
+            node_opts.push_str(&format!("--inspect=127.0.0.1:{port}"));
+            ext_env.push(("NODE_OPTIONS".to_string(), node_opts));
+        }
+        ext_env.push((
+            "RUSTCODE_LOG_LEVEL".to_string(),
+            format!("{:?}", self.config.log_level).to_ascii_lowercase(),
+        ));
+        if self.config.verbose {
+            ext_env.push(("RUSTCODE_VERBOSE".to_string(), "1".to_string()));
+        }
+        if !self.config.log_specs.is_empty() {
+            let serialized = self
+                .config
+                .log_specs
+                .iter()
+                .map(|s| match &s.target {
+                    Some(t) => format!("{t}:{:?}", s.level).to_ascii_lowercase(),
+                    None => format!("{:?}", s.level).to_ascii_lowercase(),
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            ext_env.push(("RUSTCODE_LOG_SPECS".to_string(), serialized));
+        }
+
         let node_cfg = NodeExtHostConfig {
             node_binary: self.config.node_binary.clone(),
             entry_script: self.config.ext_host_entry.clone(),
+            env: ext_env,
             wire_format: self.config.ext_host_wire_format,
             cwd: window
                 .view
@@ -4534,6 +5428,19 @@ impl RuntimeLoop {
             let mut eligible = Vec::new();
             for ext in all_matches {
                 let ext_id = ext.id();
+                let ext_id_lower = ext_id.to_ascii_lowercase();
+                if self.config.disabled_extensions.contains(&ext_id_lower) {
+                    continue;
+                }
+                if let Some((ref local_ui, ref remote_ws)) = self.remote_extension_partition {
+                    let is_remote_host = self.remote_ext_host_child.is_some();
+                    if is_remote_host && local_ui.contains(&ext_id_lower) && !remote_ws.contains(&ext_id_lower) {
+                        continue;
+                    }
+                    if !is_remote_host && remote_ws.contains(&ext_id_lower) && !local_ui.contains(&ext_id_lower) {
+                        continue;
+                    }
+                }
                 let already_active_in_window = bridge_opt
                     .as_ref()
                     .and_then(|b| b.env_manager.get_extension(&ext_id))

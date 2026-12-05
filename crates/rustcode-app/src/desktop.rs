@@ -61,6 +61,9 @@ pub enum DesktopWakeEvent {
     AccessKit(accesskit_winit::Event),
     /// A command chosen in the native application menu.
     MenuCommand(String),
+    /// An OS protocol URL (`rustcode://` or `rustcode-insiders://`, e.g. macOS AppleEvent `openURL`).
+    #[allow(dead_code)]
+    OpenUrl(String),
 }
 
 impl From<accesskit_winit::Event> for DesktopWakeEvent {
@@ -3172,7 +3175,11 @@ impl DesktopApp {
         let mut spawn_count = 0usize;
         let mut to_close = Vec::new();
         let mut quit = false;
+        let mut restricted_opens: Vec<PathBuf> = Vec::new();
         for (&wid, win) in &mut self.windows {
+            if !win.window.pending_restricted_file_opens.is_empty() {
+                restricted_opens.extend(win.window.pending_restricted_file_opens.drain(..));
+            }
             if win.window.pending_quit_request {
                 win.window.pending_quit_request = false;
                 quit = true;
@@ -3188,6 +3195,15 @@ impl DesktopApp {
         }
         for _ in 0..spawn_count {
             self.create_window_for_request(event_loop, None);
+        }
+        for path in restricted_opens {
+            let req = OpenRequest {
+                paths: vec![path],
+                goto: Vec::new(),
+                new_window: true,
+                reuse_window: false,
+            };
+            self.create_window_for_request(event_loop, Some(&req));
         }
         for wid in to_close {
             self.request_close_window(event_loop, wid);
@@ -3998,6 +4014,20 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 #[cfg(target_os = "macos")]
                 self.sync_native_menu();
             }
+            DesktopWakeEvent::OpenUrl(raw_url) => {
+                let target = self
+                    .windows
+                    .iter()
+                    .find(|(_, win)| win.os_window.has_focus())
+                    .or_else(|| self.windows.iter().next())
+                    .map(|(id, _)| *id);
+                if let Some(win) = target.and_then(|id| self.windows.get_mut(&id)) {
+                    let _ = crate::runtime::dispatch_rustcode_uri_to_window(&mut win.window, &raw_url);
+                    after_user_action(win);
+                    self.schedule_dirty = true;
+                }
+                self.drain_window_spawn_or_close(event_loop);
+            }
             DesktopWakeEvent::IpcOpenRequest => {
                 self.process_ipc_requests(event_loop);
                 self.drain_window_spawn_or_close(event_loop);
@@ -4009,6 +4039,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     match ak_event.window_event {
                         accesskit_winit::WindowEvent::InitialTreeRequested => {
                             win.accesskit_active = true;
+                            win.window.set_accesskit_active(true);
                             win.accesskit_bridge.set_scale_factor(win.scale_factor);
                             let bounds = if win.bounds.is_finite_positive() {
                                 win.bounds
@@ -4020,9 +4051,11 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                             win.accesskit_adapter.update_if_active(|| update);
                         }
                         accesskit_winit::WindowEvent::ActionRequested(req) => {
-                            if let Some(action) = win.accesskit_bridge.map_action_request(&req) {
+                            if let Some(action) =
+                                win.accesskit_bridge.map_extended_action_request(&req)
+                            {
                                 capture_active_editor_detach_snapshot(win);
-                                if win.window.dispatch_accessibility_action(action) {
+                                if win.window.dispatch_extended_accessibility_action(action) {
                                     sync_ime_state(win);
                                     sync_native_window_state(win);
                                     sync_accessibility_tree(win);
@@ -4034,6 +4067,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         }
                         accesskit_winit::WindowEvent::AccessibilityDeactivated => {
                             win.accesskit_active = false;
+                            win.window.set_accesskit_active(false);
                             win.accesskit_bridge.reset_diff_state();
                         }
                     }
@@ -4685,10 +4719,15 @@ pub fn run_desktop_app(opts: CliOptions) -> Result<(), String> {
             std::process::exit(3);
         });
     }
-    let app_paths = AppPaths::resolve(
-        opts.user_data_dir.as_deref(),
-        opts.extensions_dir.as_deref(),
-    );
+    let resolved = opts
+        .resolve_app_paths()
+        .map_err(|e| format!("Failed to resolve application paths: {e}"))?;
+    let _transient_guard = resolved.transient_guard;
+    let app_paths = resolved.paths;
+    let mut opts = opts;
+    opts.user_data_dir = Some(app_paths.user_data_dir.clone());
+    opts.extensions_dir = Some(app_paths.extensions_dir.clone());
+    opts.transient = false;
     let request = OpenRequest::from_cli(&opts).with_absolute_paths();
     let wake_slot: Arc<Mutex<Option<EventLoopProxy<DesktopWakeEvent>>>> = Arc::new(Mutex::new(None));
     let wake_cb_slot = Arc::clone(&wake_slot);

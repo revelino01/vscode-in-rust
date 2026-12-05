@@ -7,7 +7,8 @@ use crate::debug::{DebugToolbarAction, DebugViewAction};
 use crate::editor_area::SplitDirection;
 use crate::explorer::{ContributedViewDescriptor, ExplorerAction};
 use crate::extensions_view::{
-    parse_extension_detail_message, ExtensionDetailMessage, ExtensionsViewAction,
+    parse_extension_detail_extended_message, parse_extension_detail_message,
+    ExtensionDetailExtendedMessage, ExtensionDetailMessage, ExtensionsViewAction,
 };
 use crate::hierarchy::{HierarchyAction, HierarchyMode};
 use crate::layout::LayoutHandle;
@@ -56,7 +57,9 @@ use rustcode_ext_host::tasks::ProblemMatcherRegistry;
 use rustcode_ext_host::terminal::{ExtTerminalEvent, ExtTerminalLifecycleEvent};
 use rustcode_ext_host::webview::{CustomEditorEvent, WebviewEvent, WebviewOptions};
 use rustcode_platform::accessibility::{
-    AccessibilityAction, AccessibilitySupport, AccessibilityTree,
+    AccessibilityAction, AccessibilitySignal, AccessibilitySignalService, AccessibilitySupport,
+    AccessibilityTree, AccessibleViewContent, AccessibleViewKind, AccessibleViewState,
+    ExtendedAccessibilityAction, RecordingSignalSink, ScreenReaderModeController,
 };
 use rustcode_platform::backups::{BackupEntry, BackupService, HotExitMode};
 use rustcode_platform::commands::CommandRegistry;
@@ -463,6 +466,24 @@ pub struct WorkbenchWindow {
     terminal_wiring: terminal_wiring::TerminalWiringState,
     tasks_testing: tasks_testing::TasksTestingState,
     webview_wiring: webviews::WebviewWiringState,
+    /// Per-window profile globalState snapshot mirrored across full profile switches.
+    pub profile_global_state: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Stable window identifier used for per-window profile associations.
+    pub window_profile_key: String,
+    /// User-level task definitions loaded from `User/tasks.json` or active profile `tasks.json`.
+    pub user_tasks: Vec<serde_json::Value>,
+    /// Queued user answers (`Some(text)` or `None` for cancel) to `remote_explorer.pending_ssh_prompt`.
+    pending_ssh_auth_responses: Vec<Option<String>>,
+    /// Screen-reader Accessible View (`Alt+F2`) state exposed in `accessibility_tree`.
+    pub accessible_view: AccessibleViewState,
+    /// Live screen-reader mode controller (`editor.accessibilitySupport` + OS probe + AccessKit).
+    pub screen_reader_mode: ScreenReaderModeController,
+    /// Audio cues & accessibility announcement signal service.
+    pub accessibility_signals: AccessibilitySignalService,
+    /// Recording sink backing `accessibility_signals` for live status/inspection.
+    pub accessibility_signal_sink: Arc<RecordingSignalSink>,
+    /// Files outside the trusted workspace requesting a new restricted window (`untrustedFiles == "newWindow"`).
+    pub pending_restricted_file_opens: Vec<PathBuf>,
 }
 
 type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
@@ -583,8 +604,13 @@ enum PendingLocalPrompt {
     RemoteMenuPick,
     RemoteSshHostPick,
     RemoteSshHostInput,
+    RemoteWslDistroPick,
+    RemoteComposePick,
+    RemoteSshAuthHostKeyPick,
+    RemoteSshAuthInput,
     RemoteContainerPick,
     RemoteTunnelInput,
+    RemoteInstallVsixInput,
     ForwardPortInput,
     GitAskPassUsername,
     GitAskPassPassword { username: String },
@@ -832,7 +858,22 @@ impl WorkbenchWindow {
             terminal_wiring: terminal_wiring::TerminalWiringState::default(),
             tasks_testing: tasks_testing::TasksTestingState::default(),
             webview_wiring: webviews::WebviewWiringState::default(),
+            profile_global_state: std::collections::BTreeMap::new(),
+            window_profile_key: "main".to_string(),
+            user_tasks: Vec::new(),
+            pending_ssh_auth_responses: Vec::new(),
+            accessible_view: AccessibleViewState::new(20),
+            screen_reader_mode: ScreenReaderModeController::new(AccessibilitySupport::Auto)
+                .with_os_probe(),
+            accessibility_signal_sink: Arc::new(RecordingSignalSink::new()),
+            accessibility_signals: AccessibilitySignalService::new(Arc::new(
+                RecordingSignalSink::new(),
+            )),
+            pending_restricted_file_opens: Vec::new(),
         };
+        let sink_dyn: Arc<dyn rustcode_platform::accessibility::SignalSink> =
+            win.accessibility_signal_sink.clone();
+        win.accessibility_signals = AccessibilitySignalService::new(sink_dyn);
         // Seed built-in snippets so `open_file()` / snippet propagation never wipes out builtins.
         win.view.editor_area.snippet_registry = rustcode_editor::SnippetRegistry::with_builtins();
         win.view.defer_search_execution = true;
@@ -868,6 +909,20 @@ impl WorkbenchWindow {
             "workbench.action.terminal.moveToEditor",
             "workbench.action.terminal.moveToTerminalPanel",
             "workbench.action.terminal.createTerminalEditor",
+            "editor.action.accessibleView",
+            "editor.action.accessibleViewNext",
+            "editor.action.accessibleViewPrevious",
+            "editor.action.accessibleViewClose",
+            "workbench.action.installCommandLine",
+            "workbench.action.uninstallCommandLine",
+            "remote-wsl.connect",
+            "remote-wsl.connectUsingDistro",
+            "remote-wsl.reopenFolderInWsl",
+            "remote-ssh.respondAuthPrompt",
+            "remote-containers.rebuildContainer",
+            "remote-containers.rebuildContainerWithoutCache",
+            "remote-containers.openCompose",
+            "remote.extensions.installRemote",
             "workbench.action.terminal.relaunch",
             "workbench.action.terminal.focusFind",
             "workbench.action.terminal.toggleTabsVisibility",
@@ -2035,6 +2090,263 @@ impl WorkbenchWindow {
         }
     }
 
+    /// Dispatch a rich AccessKit [`ExtendedAccessibilityAction`] mapped via
+    /// `AccessKitBridge::map_extended_action_request`.
+    pub fn dispatch_extended_accessibility_action(
+        &mut self,
+        action: ExtendedAccessibilityAction,
+    ) -> bool {
+        match action {
+            ExtendedAccessibilityAction::Core(core) => self.dispatch_accessibility_action(core),
+            ExtendedAccessibilityAction::Blur { .. } => {
+                self.sync_focus_context_keys();
+                true
+            }
+            ExtendedAccessibilityAction::Increment { target_id } => {
+                if target_id == "workbench.accessibleView" && self.accessible_view.is_open() {
+                    return self.accessible_view.move_down();
+                }
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.scroll_top = (ed.scroll_top + 20.0).max(0.0);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::Decrement { target_id } => {
+                if target_id == "workbench.accessibleView" && self.accessible_view.is_open() {
+                    return self.accessible_view.move_up();
+                }
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.scroll_top = (ed.scroll_top - 20.0).max(0.0);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ShowTooltip { .. } => {
+                self.handle_builtin_command_effects("editor.action.showHover");
+                true
+            }
+            ExtendedAccessibilityAction::HideTooltip { .. } => {
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.clear_lsp_hover();
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ReplaceSelectedText { target_id, text } => {
+                if target_id == "commandPalette.input" {
+                    if let Some(palette) = &mut self.view.command_palette {
+                        palette.model.query = text;
+                        palette.model.refilter();
+                        return true;
+                    }
+                    return false;
+                }
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.insert_text(&text);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ScrollUp { target_id } => {
+                if target_id == "workbench.accessibleView" && self.accessible_view.is_open() {
+                    return self.accessible_view.page_up();
+                }
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.scroll_top = (ed.scroll_top - 60.0).max(0.0);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ScrollDown { target_id } => {
+                if target_id == "workbench.accessibleView" && self.accessible_view.is_open() {
+                    return self.accessible_view.page_down();
+                }
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.scroll_top = (ed.scroll_top + 60.0).max(0.0);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ScrollLeft { .. } => {
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.scroll_left = (ed.scroll_left - 40.0).max(0.0);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ScrollRight { .. } => {
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.scroll_left = (ed.scroll_left + 40.0).max(0.0);
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ScrollToPoint { x, y, .. }
+            | ExtendedAccessibilityAction::SetScrollOffset { x, y, .. } => {
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    if x.is_finite() {
+                        ed.scroll_left = (x as f32).max(0.0);
+                    }
+                    if y.is_finite() {
+                        ed.scroll_top = (y as f32).max(0.0);
+                    }
+                    return true;
+                }
+                false
+            }
+            ExtendedAccessibilityAction::ShowContextMenu { target_id } => {
+                self.focus_region_for_a11y_id(&target_id)
+            }
+            ExtendedAccessibilityAction::CustomAction {
+                target_id,
+                action_id,
+            } => {
+                if target_id == "workbench.accessibleView" {
+                    return match action_id {
+                        1 => self.accessible_view.show_next_item(),
+                        2 => self.accessible_view.show_previous_item(),
+                        _ => self.accessible_view.close().is_some(),
+                    };
+                }
+                self.focus_region_for_a11y_id(&target_id)
+            }
+        }
+    }
+
+    /// Update live AccessKit adapter attach/detach status inside `screen_reader_mode`.
+    pub fn set_accesskit_active(&mut self, active: bool) -> bool {
+        let changed = self.screen_reader_mode.set_accesskit_active(active);
+        let is_sr = self.screen_reader_mode.is_active();
+        self.context_keys.set_bool("accessibilityModeEnabled", is_sr);
+        if changed && is_sr {
+            let notice = self.localizer.chrome("accessibility.screenReaderDetected");
+            self.view.announce_live(notice);
+        }
+        changed
+    }
+
+    /// Emit an [`AccessibilitySignal`] through the configured signal service and live region.
+    pub fn emit_accessibility_signal(
+        &mut self,
+        signal: AccessibilitySignal,
+        user_gesture: bool,
+        custom_announcement: Option<&str>,
+    ) -> bool {
+        let sr = self.screen_reader_mode.is_active();
+        if let Some(event) =
+            self.accessibility_signals
+                .play_signal(signal, sr, user_gesture, custom_announcement)
+        {
+            if let Some(text) = event.announcement {
+                self.view.announce_live(text);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drain queued user answers to `remote_explorer.pending_ssh_prompt`.
+    pub fn take_ssh_auth_responses(&mut self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.pending_ssh_auth_responses)
+    }
+
+    /// Submit a user answer (`Some(text)` or `None` to cancel) for the pending SSH auth prompt.
+    pub fn submit_ssh_auth_response(&mut self, answer: Option<String>) {
+        self.view.remote_explorer.pending_ssh_prompt = None;
+        self.pending_ssh_auth_responses.push(answer);
+    }
+
+    /// Discover installed VS Code language packs (`ms-ceintl.vscode-language-pack-*`) under
+    /// `extensions_dir` and activate any pack matching the current locale.
+    pub fn discover_language_packs(&mut self, extensions_dir: &Path) -> usize {
+        let count = self.localizer.discover_language_packs_in_dir(extensions_dir);
+        if count > 0 {
+            let _ = self.localizer.activate_registered_pack_for_locale();
+        }
+        count
+    }
+
+    /// Open or refresh the Accessible View (`Alt+F2`) from the currently focused region.
+    fn open_accessible_view(&mut self) {
+        let title = self.localizer.chrome("accessibility.accessibleViewTitle");
+        let mut items: Vec<AccessibleViewContent> = Vec::new();
+        if let Some(ed) = self.view.editor_area.active_editor() {
+            if let Some(hover) = &ed.lsp_hover {
+                if !hover.contents.trim().is_empty() {
+                    items.push(
+                        AccessibleViewContent::from_text(
+                            "accessibleView.hover",
+                            AccessibleViewKind::Hover,
+                            format!("{title}: Hover"),
+                            &hover.contents,
+                        )
+                        .with_help_hint("Use Up/Down to read lines, Alt+]/Alt+[ to cycle items."),
+                    );
+                }
+            }
+            let help = ed.accessibility_help_text();
+            items.push(
+                AccessibleViewContent::from_text(
+                    "accessibleView.editor",
+                    AccessibleViewKind::Notification,
+                    format!("{title}: Editor"),
+                    &help,
+                )
+                .with_source_node_id("workbench.editor"),
+            );
+        }
+        if let Some(term) = self.view.terminal_panel.manager.active_terminal() {
+            let text: String = term
+                .lines
+                .iter()
+                .rev()
+                .take(100)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if !text.trim().is_empty() {
+                items.push(
+                    AccessibleViewContent::from_text(
+                        "accessibleView.terminal",
+                        AccessibleViewKind::Terminal,
+                        format!("{title}: Terminal"),
+                        &text,
+                    )
+                    .with_source_node_id("workbench.panel.terminal"),
+                );
+            }
+        }
+        if items.is_empty() {
+            items.push(AccessibleViewContent::from_text(
+                "accessibleView.empty",
+                AccessibleViewKind::Notification,
+                title.clone(),
+                "No inspectable hover, terminal, or diagnostic content available.",
+            ));
+        }
+        let item_count = items.len();
+        self.accessible_view.open_items(items, 0);
+        self.context_keys.set_bool("accessibleViewIsShown", true);
+        let summary = self
+            .accessible_view
+            .screen_reader_summary()
+            .unwrap_or_else(|| {
+                self.localizer.chrome_icu(
+                    "accessibility.accessibleViewTitle",
+                    &serde_json::json!({ "count": item_count }),
+                )
+            });
+        self.view.announce_live(summary.clone());
+        self.view
+            .notifications
+            .push_builtin_info("builtin:accessibleView", &summary, &[]);
+    }
+
     fn focus_region_for_a11y_id(&mut self, target_id: &str) -> bool {
         if target_id.starts_with("workbench.sidebar") || target_id.contains("sidebar") {
             self.view.focused_region = FocusedRegion::Sidebar;
@@ -2056,7 +2368,11 @@ impl WorkbenchWindow {
 
     pub fn accessibility_tree(&self, bounds: Rect) -> AccessibilityTree {
         self.sync_for_render();
-        self.view.accessibility_tree(bounds, &self.font_metrics)
+        let mut tree = self.view.accessibility_tree(bounds, &self.font_metrics);
+        if let Some(node) = self.accessible_view.to_accessible_node(bounds) {
+            tree.root.children.push(node);
+        }
+        tree
     }
 
     fn current_theme_sync_key(&self) -> ThemeSyncKey {
@@ -2327,6 +2643,18 @@ impl WorkbenchWindow {
 
     pub fn sync_configuration(&mut self) {
         self.view.cached_config = Some(self.config.clone());
+        let support_str = self
+            .config
+            .get::<String>("editor.accessibilitySupport")
+            .unwrap_or_else(|| "auto".to_string());
+        let support = AccessibilitySupport::from_config_str(&support_str);
+        self.screen_reader_mode.set_support(support);
+        self.screen_reader_mode.refresh_os_detection();
+        self.context_keys.set_bool(
+            "accessibilityModeEnabled",
+            self.screen_reader_mode.is_active(),
+        );
+        self.accessibility_signals.sync_from_config(&self.config);
         self.view.editor_area.preview_enabled = self
             .config
             .get::<bool>("workbench.editor.enablePreview")
@@ -4102,11 +4430,14 @@ impl WorkbenchWindow {
 
     pub fn sync_extension_detail_messages(&mut self) {
         let mut msgs: Vec<ExtensionDetailMessage> = Vec::new();
+        let mut ext_msgs: Vec<ExtensionDetailExtendedMessage> = Vec::new();
         for (uri, wv) in &mut self.view.editor_area.webviews {
             if uri.starts_with("extension-detail:") {
                 for raw in wv.drain_messages_to_host() {
                     if let Some(parsed) = parse_extension_detail_message(&raw) {
                         msgs.push(parsed);
+                    } else if let Some(ext_parsed) = parse_extension_detail_extended_message(&raw) {
+                        ext_msgs.push(ext_parsed);
                     }
                 }
             }
@@ -4202,6 +4533,9 @@ impl WorkbenchWindow {
                     }
                 }
             }
+        }
+        for ext_msg in ext_msgs {
+            self.handle_extension_detail_extended_message(ext_msg);
         }
     }
 
@@ -4870,6 +5204,7 @@ impl WorkbenchWindow {
         let _ = self.view.debug_sidebar.load_launch_json(&root_buf);
         let _ = self.storage_backend.add_recent_workspace(&root_buf);
         self.load_workspace_tasks();
+        self.sync_extensions_workspace_context();
         self.invalidate_git_caches();
         self.sync_workspace_backup_root();
         self.sync_workspace_trust();
@@ -4925,6 +5260,38 @@ impl WorkbenchWindow {
         if self.view.editor_area.any_editor_for_uri(&uri).is_some() {
             self.open_file(&uri, &title, "", is_preview);
             return true;
+        }
+
+        // Evaluate Workspace Trust for files outside the active workspace folders.
+        let inside_workspace = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .any(|f| rustcode_platform::path_starts_with(&cleaned, &f.path));
+        if !inside_workspace && self.trust_service.is_enforcing() {
+            match self.trust_service.evaluate_untrusted_file(&uri) {
+                rustcode_platform::trust::UntrustedFileDecision::OpenInNewRestrictedWindow => {
+                    self.pending_restricted_file_opens.push(cleaned.clone());
+                    let msg = self.localizer.chrome("trust.bannerMessage");
+                    self.view.notifications.push_builtin_info(
+                        "builtin:untrustedExternalFile",
+                        &format!("Opening '{}' in a Restricted Mode window. {msg}", title),
+                        &[],
+                    );
+                    return false;
+                }
+                rustcode_platform::trust::UntrustedFileDecision::PromptUser => {
+                    let banner = self.localizer.chrome("trust.promptTitle");
+                    self.view.notifications.push_builtin_info(
+                        "builtin:untrustedExternalFilePrompt",
+                        &format!("'{}' is outside the trusted workspace. {banner}", title),
+                        &[],
+                    );
+                }
+                rustcode_platform::trust::UntrustedFileDecision::AllowTrusted
+                | rustcode_platform::trust::UntrustedFileDecision::AllowUntrusted => {}
+            }
         }
 
         let auto_guess = self
@@ -7788,6 +8155,9 @@ impl WorkbenchWindow {
                 .set_workspace_scope(Some(ws_uri.clone()));
             self.task_runner.set_workspace_scope(Some(ws_uri));
         }
+        self.view
+            .extensions_view
+            .set_profiler(Arc::clone(bridge.profiler()));
         self.language_bridge = Some(bridge);
         self.reset_bridge_sync_state();
         self.sync_bridge_state();
@@ -9994,10 +10364,18 @@ impl WorkbenchWindow {
                 }
             }
             "workbench.action.remote.showMenu"
+            | "remote-wsl.connect"
+            | "remote-wsl.connectUsingDistro"
+            | "remote-wsl.reopenFolderInWsl"
             | "remote-ssh.connectToHost"
+            | "remote-ssh.respondAuthPrompt"
             | "remote-containers.reopenInContainer"
+            | "remote-containers.rebuildContainer"
+            | "remote-containers.rebuildContainerWithoutCache"
+            | "remote-containers.openCompose"
             | "remote-containers.attachToRunningContainer"
             | "workbench.action.remote.connectToTunnel"
+            | "remote.extensions.installRemote"
             | "workbench.action.remote.close"
             | "remote.tunnel.forwardCommandPalette"
             | "~remote.forwardedPorts.focus" => {
@@ -10053,6 +10431,76 @@ impl WorkbenchWindow {
                 self.view
                     .notifications
                     .push_builtin_info("builtin:accessibilityHelp", &help, &[]);
+            }
+            "editor.action.accessibleView" => {
+                self.open_accessible_view();
+            }
+            "editor.action.accessibleViewNext" => {
+                if self.accessible_view.show_next_item() {
+                    if let Some(summary) = self.accessible_view.screen_reader_summary() {
+                        self.view.announce_live(summary);
+                    }
+                }
+            }
+            "editor.action.accessibleViewPrevious" => {
+                if self.accessible_view.show_previous_item() {
+                    if let Some(summary) = self.accessible_view.screen_reader_summary() {
+                        self.view.announce_live(summary);
+                    }
+                }
+            }
+            "editor.action.accessibleViewClose" => {
+                let _ = self.accessible_view.close();
+                self.context_keys.set_bool("accessibleViewIsShown", false);
+            }
+            "workbench.action.installCommandLine" => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let cfg = rustcode_platform::os_ux::MacOsPathInstallConfig::new(exe);
+                    match rustcode_platform::os_ux::install_macos_cli_in_path(&cfg) {
+                        Ok(link) => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:installCli",
+                                &format!("Shell command 'rustcode' installed at '{}'.", link.display()),
+                                &[],
+                            );
+                        }
+                        Err(err) => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:installCli",
+                                &format!("Could not install 'rustcode' command: {err}"),
+                                &[],
+                            );
+                        }
+                    }
+                }
+            }
+            "workbench.action.uninstallCommandLine" => {
+                if let Ok(exe) = std::env::current_exe() {
+                    let cfg = rustcode_platform::os_ux::MacOsPathInstallConfig::new(exe);
+                    match rustcode_platform::os_ux::uninstall_macos_cli_from_path(&cfg) {
+                        Ok(true) => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:uninstallCli",
+                                "Shell command 'rustcode' uninstalled from PATH.",
+                                &[],
+                            );
+                        }
+                        Ok(false) => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:uninstallCli",
+                                "Shell command 'rustcode' is not currently installed in PATH.",
+                                &[],
+                            );
+                        }
+                        Err(err) => {
+                            self.view.notifications.push_builtin_info(
+                                "builtin:uninstallCli",
+                                &format!("Could not uninstall 'rustcode' command: {err}"),
+                                &[],
+                            );
+                        }
+                    }
+                }
             }
             "workbench.action.toggleHighContrast" => {
                 if let Ok(new_theme_name) = self.theme.toggle_high_contrast(&self.config) {
@@ -10168,6 +10616,16 @@ impl WorkbenchWindow {
             }
             "editor.action.startFindReplaceAction" => "Find and Replace".to_string(),
             "editor.action.accessibilityHelp" => "Show Accessibility Help".to_string(),
+            "editor.action.accessibleView" => "Open Accessible View".to_string(),
+            "editor.action.accessibleViewNext" => "Accessible View: Show Next".to_string(),
+            "editor.action.accessibleViewPrevious" => "Accessible View: Show Previous".to_string(),
+            "editor.action.accessibleViewClose" => "Accessible View: Close".to_string(),
+            "workbench.action.installCommandLine" => {
+                "Shell Command: Install 'rustcode' command in PATH".to_string()
+            }
+            "workbench.action.uninstallCommandLine" => {
+                "Shell Command: Uninstall 'rustcode' command from PATH".to_string()
+            }
             "workbench.action.toggleHighContrast" => {
                 "Preferences: Toggle High Contrast Theme".to_string()
             }
@@ -10855,8 +11313,29 @@ impl WorkbenchWindow {
                 let has_devcontainer = local_folder
                     .as_deref()
                     .is_some_and(crate::remote::has_devcontainer);
-                let items =
-                    crate::remote::remote_menu_items(self.remote_label.as_deref(), has_devcontainer);
+                let has_compose_devcontainer = local_folder
+                    .as_deref()
+                    .is_some_and(|f| !crate::remote::discover_compose_targets(f).is_empty());
+                let default_wsl_distro = self
+                    .view
+                    .remote_explorer
+                    .wsl_distros
+                    .iter()
+                    .find(|d| d.is_default)
+                    .or_else(|| self.view.remote_explorer.wsl_distros.first())
+                    .map(|d| d.name.clone());
+                let ctx = crate::remote::RemoteMenuContext {
+                    remote_label: self.remote_label.clone(),
+                    has_devcontainer,
+                    has_compose_devcontainer,
+                    is_in_devcontainer: self
+                        .remote_label
+                        .as_deref()
+                        .is_some_and(|l| l.starts_with("Dev Container:")),
+                    default_wsl_distro,
+                    has_pending_ssh_prompt: self.view.remote_explorer.pending_ssh_prompt.is_some(),
+                };
+                let items = crate::remote::remote_menu_items_extended(&ctx);
                 self.pending_local_prompt = Some(PendingLocalPrompt::RemoteMenuPick);
                 self.view.prompt_overlay.open_local_quick_pick(
                     "remote.menu",
@@ -10865,6 +11344,38 @@ impl WorkbenchWindow {
                     items,
                 );
             }
+            "remote-wsl.connect" | "remote-wsl.reopenFolderInWsl" => {
+                self.request_remote(crate::remote::RemoteRequest::ConnectWsl { distro: None });
+            }
+            "remote-wsl.connectUsingDistro" => match crate::remote::configured_wsl_distros() {
+                Ok(distros) => {
+                    self.view.remote_explorer.set_wsl_distros(&distros);
+                    let items = crate::remote::wsl_distro_items(&distros);
+                    if items.is_empty() {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:remoteNoWsl",
+                            "No WSL distributions were found.",
+                            &[],
+                        );
+                    } else {
+                        self.pending_local_prompt = Some(PendingLocalPrompt::RemoteWslDistroPick);
+                        self.view.prompt_overlay.open_local_quick_pick(
+                            "remote.wslDistros",
+                            Some("WSL: Select Distribution".to_string()),
+                            Some("Select the WSL distribution to connect to".to_string()),
+                            items,
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.view.remote_explorer.wsl_error = Some(err.clone());
+                    self.view.notifications.push_builtin_info(
+                        "builtin:remoteWslError",
+                        &format!("WSL is not available: {err}"),
+                        &[],
+                    );
+                }
+            },
             "remote-ssh.connectToHost" => {
                 let items = crate::remote::ssh_host_items(&crate::remote::configured_ssh_hosts());
                 self.pending_local_prompt = Some(PendingLocalPrompt::RemoteSshHostPick);
@@ -10874,6 +11385,135 @@ impl WorkbenchWindow {
                     Some("Select configured SSH host or enter user@host".to_string()),
                     items,
                 );
+            }
+            "remote-ssh.respondAuthPrompt" => {
+                let Some(prompt) = self.view.remote_explorer.pending_ssh_prompt.clone() else {
+                    self.view.notifications.push_builtin_info(
+                        "builtin:remoteSshNoPrompt",
+                        "There is no pending SSH authentication prompt.",
+                        &[],
+                    );
+                    return;
+                };
+                if prompt.is_host_key {
+                    let items: Vec<serde_json::Value> = prompt
+                        .choices
+                        .iter()
+                        .map(|choice| {
+                            serde_json::json!({
+                                "label": choice,
+                                "description": prompt.fingerprint.clone().unwrap_or_default(),
+                                "choice": choice,
+                            })
+                        })
+                        .collect();
+                    self.pending_local_prompt = Some(PendingLocalPrompt::RemoteSshAuthHostKeyPick);
+                    self.view.prompt_overlay.open_local_quick_pick(
+                        "remote.sshHostKey",
+                        Some(prompt.title),
+                        Some(prompt.message),
+                        items,
+                    );
+                } else {
+                    self.pending_local_prompt = Some(PendingLocalPrompt::RemoteSshAuthInput);
+                    self.view.prompt_overlay.open_local_input_box(
+                        "remote.sshAuth",
+                        Some(prompt.title),
+                        Some(prompt.message),
+                        None,
+                        None,
+                    );
+                }
+            }
+            "remote-containers.rebuildContainer"
+            | "remote-containers.rebuildContainerWithoutCache" => {
+                let no_cache = command_id == "remote-containers.rebuildContainerWithoutCache";
+                let target = local_folder
+                    .or_else(|| self.view.remote_explorer.active_devcontainer_folder.clone());
+                match target {
+                    Some(folder) if crate::remote::has_devcontainer(&folder) => {
+                        if !self.is_workspace_trusted() {
+                            self.push_restricted_action_prompt("Rebuild Dev Container");
+                        } else {
+                            self.request_remote(crate::remote::RemoteRequest::RebuildContainer {
+                                folder,
+                                no_cache,
+                            });
+                        }
+                    }
+                    _ => {
+                        self.view.notifications.push_builtin_info(
+                            "builtin:remoteNoDevcontainer",
+                            "No .devcontainer/devcontainer.json found in the open folder.",
+                            &[],
+                        );
+                    }
+                }
+            }
+            "remote-containers.openCompose" => {
+                let targets = local_folder
+                    .as_deref()
+                    .map(crate::remote::discover_compose_targets)
+                    .unwrap_or_default();
+                self.view.remote_explorer.compose_services = targets.clone();
+                if targets.is_empty() {
+                    self.view.notifications.push_builtin_info(
+                        "builtin:remoteNoCompose",
+                        "No dockerComposeFile Dev Container definitions found in the open folder.",
+                        &[],
+                    );
+                } else {
+                    let items: Vec<serde_json::Value> = targets
+                        .into_iter()
+                        .map(|t| {
+                            serde_json::json!({
+                                "label": t.name,
+                                "description": t.service,
+                                "detail": t.config_file.to_string_lossy().to_string(),
+                                "folder": t.folder.to_string_lossy().to_string(),
+                                "configFile": t.config_file.to_string_lossy().to_string(),
+                                "service": t.service,
+                            })
+                        })
+                        .collect();
+                    self.pending_local_prompt = Some(PendingLocalPrompt::RemoteComposePick);
+                    self.view.prompt_overlay.open_local_quick_pick(
+                        "remote.compose",
+                        Some("Dev Containers: Open Compose Service".to_string()),
+                        Some("Select a Docker Compose Dev Container service".to_string()),
+                        items,
+                    );
+                }
+            }
+            "remote.extensions.installRemote" => {
+                if self.remote_label.is_none() {
+                    self.view.notifications.push_builtin_info(
+                        "builtin:remoteInstallNoConn",
+                        "Connect to a remote before installing remote extensions.",
+                        &[],
+                    );
+                } else if let Some(path) = self.file_dialog_backend.pick_open_file(
+                    &FileDialogOptions {
+                        title: Some("Install Local VSIX in Remote".to_string()),
+                        default_directory: local_folder,
+                        default_file_name: None,
+                        filters: vec![("VSIX Extension".to_string(), vec!["vsix".to_string()])],
+                    },
+                ) {
+                    self.request_remote(crate::remote::RemoteRequest::InstallRemoteExtension {
+                        vsix_path: path,
+                        force: false,
+                    });
+                } else {
+                    self.pending_local_prompt = Some(PendingLocalPrompt::RemoteInstallVsixInput);
+                    self.view.prompt_overlay.open_local_input_box(
+                        "remote.installVsix",
+                        Some("Remote: Install Local VSIX".to_string()),
+                        Some("Path to local .vsix package".to_string()),
+                        None,
+                        None,
+                    );
+                }
             }
             "remote-containers.reopenInContainer" => match local_folder {
                 Some(folder) if crate::remote::has_devcontainer(&folder) => {
@@ -10896,7 +11536,12 @@ impl WorkbenchWindow {
                 }
             },
             "remote-containers.attachToRunningContainer" => {
-                match crate::remote::list_running_containers() {
+                let docker_path = self
+                    .config
+                    .get::<String>("remote.containers.dockerPath")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                match crate::remote::list_running_containers_with_runtime(docker_path.as_deref()) {
                     Ok(names) if !names.is_empty() => {
                         self.pending_local_prompt = Some(PendingLocalPrompt::RemoteContainerPick);
                         self.view.prompt_overlay.open_local_quick_pick(
@@ -11602,6 +12247,14 @@ impl WorkbenchWindow {
                     )
                 ) {
                     self.cancel_task_input_prompt();
+                } else if matches!(
+                    self.pending_local_prompt,
+                    Some(
+                        PendingLocalPrompt::RemoteSshAuthHostKeyPick
+                            | PendingLocalPrompt::RemoteSshAuthInput
+                    )
+                ) {
+                    self.submit_ssh_auth_response(None);
                 }
                 self.pending_local_prompt = None;
             }
@@ -11731,6 +12384,39 @@ impl WorkbenchWindow {
                             });
                         }
                     }
+                    Some(PendingLocalPrompt::RemoteWslDistroPick) => {
+                        if let Some(distro) = value
+                            .get("distro")
+                            .or_else(|| value.get("label"))
+                            .and_then(|v| v.as_str())
+                        {
+                            self.request_remote(crate::remote::RemoteRequest::ConnectWsl {
+                                distro: Some(distro.to_string()),
+                            });
+                        }
+                    }
+                    Some(PendingLocalPrompt::RemoteComposePick) => {
+                        let folder = value.get("folder").and_then(|v| v.as_str());
+                        let config_file = value.get("configFile").and_then(|v| v.as_str());
+                        let service = value.get("service").and_then(|v| v.as_str());
+                        if let (Some(f), Some(c), Some(s)) = (folder, config_file, service) {
+                            self.request_remote(
+                                crate::remote::RemoteRequest::OpenComposeContainer {
+                                    folder: PathBuf::from(f),
+                                    config_file: PathBuf::from(c),
+                                    service: s.to_string(),
+                                },
+                            );
+                        }
+                    }
+                    Some(PendingLocalPrompt::RemoteSshAuthHostKeyPick) => {
+                        let choice = value
+                            .get("choice")
+                            .or_else(|| value.get("label"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        self.submit_ssh_auth_response(choice);
+                    }
                     other => {
                         self.handle_phase6_local_prompt(
                             other,
@@ -11829,19 +12515,51 @@ impl WorkbenchWindow {
                             self.open_simple_browser(Some(trimmed));
                         }
                     }
+                    Some(PendingLocalPrompt::RemoteSshAuthInput) => {
+                        self.submit_ssh_auth_response(Some(value));
+                    }
+                    Some(PendingLocalPrompt::RemoteInstallVsixInput) => {
+                        if !trimmed.is_empty() {
+                            self.request_remote(
+                                crate::remote::RemoteRequest::InstallRemoteExtension {
+                                    vsix_path: PathBuf::from(trimmed),
+                                    force: false,
+                                },
+                            );
+                        }
+                    }
                     Some(PendingLocalPrompt::RemoteTunnelInput) => {
-                        match crate::remote::parse_tunnel_target(trimmed) {
-                            Some((host, port)) => self.request_remote(
-                                crate::remote::RemoteRequest::ConnectTunnel { host, port },
-                            ),
-                            None if !trimmed.is_empty() => {
-                                self.view.notifications.push_builtin_info(
-                                    "builtin:remoteTunnelInvalid",
-                                    &format!("'{trimmed}' is not a valid tunnel address (expected host:port)."),
-                                    &[],
-                                );
+                        if let Some(rest) = trimmed.strip_prefix("tls+") {
+                            match crate::remote::parse_tunnel_target(rest) {
+                                Some((host, port)) => self.request_remote(
+                                    crate::remote::RemoteRequest::ConnectTlsTunnel {
+                                        host,
+                                        port,
+                                        pinned_sha256: None,
+                                    },
+                                ),
+                                None => {
+                                    self.view.notifications.push_builtin_info(
+                                        "builtin:remoteTunnelInvalid",
+                                        &format!("'{trimmed}' is not a valid TLS tunnel address (expected tls+host:port)."),
+                                        &[],
+                                    );
+                                }
                             }
-                            None => {}
+                        } else {
+                            match crate::remote::parse_tunnel_target(trimmed) {
+                                Some((host, port)) => self.request_remote(
+                                    crate::remote::RemoteRequest::ConnectTunnel { host, port },
+                                ),
+                                None if !trimmed.is_empty() => {
+                                    self.view.notifications.push_builtin_info(
+                                        "builtin:remoteTunnelInvalid",
+                                        &format!("'{trimmed}' is not a valid tunnel address (expected host:port or tls+host:port)."),
+                                        &[],
+                                    );
+                                }
+                                None => {}
+                            }
                         }
                     }
                     other => {

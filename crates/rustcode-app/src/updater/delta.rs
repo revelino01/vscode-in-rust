@@ -695,6 +695,7 @@ pub fn apply_directory_delta(
 
     let mut summary = FileDeltaSummary::default();
     let mut tree_sigs: BTreeMap<String, String> = BTreeMap::new();
+    let mut deferred_symlinks: Vec<(&str, PathBuf, &str)> = Vec::new();
 
     for op in &header.entries {
         match op {
@@ -710,6 +711,7 @@ pub fn apply_directory_delta(
                 if bytes.len() as u64 != *size || !sha256_hex(&bytes).eq_ignore_ascii_case(expected_hash) {
                     return Err(DeltaError::SourceMismatch);
                 }
+                ensure_no_symlink_components(out_dir, &rel)?;
                 let dst = out_dir.join(&rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| DeltaError::Io(e.to_string()))?;
@@ -734,6 +736,7 @@ pub fn apply_directory_delta(
                 {
                     return Err(DeltaError::TargetMismatch);
                 }
+                ensure_no_symlink_components(out_dir, &rel)?;
                 let dst = out_dir.join(&rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| DeltaError::Io(e.to_string()))?;
@@ -765,6 +768,7 @@ pub fn apply_directory_delta(
                 {
                     return Err(DeltaError::TargetMismatch);
                 }
+                ensure_no_symlink_components(out_dir, &rel)?;
                 let dst = out_dir.join(&rel);
                 if let Some(parent) = dst.parent() {
                     std::fs::create_dir_all(parent).map_err(|e| DeltaError::Io(e.to_string()))?;
@@ -779,18 +783,7 @@ pub fn apply_directory_delta(
                 if target.contains('\0') {
                     return Err(DeltaError::Malformed("symlink target contains NUL".to_string()));
                 }
-                let dst = out_dir.join(&rel);
-                if let Some(parent) = dst.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| DeltaError::Io(e.to_string()))?;
-                }
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, &dst)
-                    .map_err(|e| DeltaError::Io(e.to_string()))?;
-                #[cfg(windows)]
-                std::os::windows::fs::symlink_file(target, &dst)
-                    .map_err(|e| DeltaError::Io(e.to_string()))?;
-                tree_sigs.insert(path.clone(), format!("L:{target}"));
-                summary.symlinks += 1;
+                deferred_symlinks.push((path.as_str(), rel, target.as_str()));
             }
             FileDeltaOp::Remove { path } => {
                 let _ = validate_rel_posix_path(path)?;
@@ -799,12 +792,51 @@ pub fn apply_directory_delta(
         }
     }
 
+    // Create symlinks only after all regular files are materialized so earlier symlink
+    // entries cannot redirect subsequent writes outside `out_dir`.
+    for (path, rel, target) in deferred_symlinks {
+        ensure_no_symlink_components(out_dir, &rel)?;
+        let dst = out_dir.join(&rel);
+        if std::fs::symlink_metadata(&dst).is_ok() {
+            return Err(DeltaError::Malformed(format!(
+                "symlink path collides with existing entry: {path}"
+            )));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| DeltaError::Io(e.to_string()))?;
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(target, &dst)
+            .map_err(|e| DeltaError::Io(e.to_string()))?;
+        #[cfg(windows)]
+        std::os::windows::fs::symlink_file(target, &dst)
+            .map_err(|e| DeltaError::Io(e.to_string()))?;
+        tree_sigs.insert(path.to_string(), format!("L:{target}"));
+        summary.symlinks += 1;
+    }
+
     let actual_tree = compute_tree_digest(&tree_sigs);
     if !actual_tree.eq_ignore_ascii_case(&header.target_tree_sha256) {
         let _ = std::fs::remove_dir_all(out_dir);
         return Err(DeltaError::TargetMismatch);
     }
     Ok(summary)
+}
+
+fn ensure_no_symlink_components(root: &Path, rel: &Path) -> Result<(), DeltaError> {
+    let mut cursor = root.to_path_buf();
+    for component in rel.components() {
+        cursor.push(component);
+        if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+            if meta.file_type().is_symlink() {
+                return Err(DeltaError::Malformed(format!(
+                    "refusing to traverse or overwrite symlink component: {}",
+                    rel.display()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7457,6 +7457,7 @@ impl WorkbenchWindow {
             && !self.view.is_explorer_input_active()
             && !self.view.context_menu.is_open
             && !self.view.title_bar.is_dropdown_open()
+            && !self.view.editor_area.is_breadcrumb_picker_open()
         {
             if let InputEvent::KeyDown(key_ev) = event {
                 let is_fn_key = matches!(

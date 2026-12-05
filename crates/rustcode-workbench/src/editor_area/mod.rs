@@ -2225,6 +2225,12 @@ impl EditorAreaView {
 
     pub fn set_breadcrumbs_enabled(&mut self, enabled: bool) {
         self.breadcrumbs_enabled = enabled;
+        if !enabled {
+            self.breadcrumbs.close_picker();
+            for bar in self.group_breadcrumbs.values_mut() {
+                bar.close_picker();
+            }
+        }
     }
 
     pub fn sync_breadcrumbs(&mut self, workspace: Option<&Workspace>) {
@@ -4882,6 +4888,29 @@ impl View for EditorAreaView {
 }
 
 impl EditorAreaView {
+    /// Returns `true` if breadcrumbs are enabled and any open editor group currently has its
+    /// breadcrumbs sibling picker overlay open.
+    pub fn is_breadcrumb_picker_open(&self) -> bool {
+        if !self.breadcrumbs_enabled {
+            return false;
+        }
+        let active_gid = self.model.active_group_id();
+        for g in &self.model.groups {
+            if g.active_tab().is_none() {
+                continue;
+            }
+            let open = self
+                .group_breadcrumbs
+                .get(&g.id)
+                .map(|b| b.is_picker_open())
+                .unwrap_or_else(|| g.id == active_gid && self.breadcrumbs.is_picker_open());
+            if open {
+                return true;
+            }
+        }
+        false
+    }
+
     fn active_breadcrumb_picker_group(&self, bounds: Rect) -> Option<(usize, Rect, Rect)> {
         let group_rects = self.model.compute_group_rects(bounds);
         let active_gid = self.model.active_group_id();

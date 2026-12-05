@@ -1919,6 +1919,17 @@ fn test_end_to_end_breadcrumbs_minimap_and_settings_live_toggles() {
             .line,
         0
     );
+    // M5.1/M5.2: clicking a breadcrumb segment also opens its sibling picker overlay;
+    // dismiss it with Escape before interacting with the editor minimap underneath.
+    assert!(window.view.editor_area.is_breadcrumb_picker_open());
+    assert_eq!(
+        window.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        ),
+        EventResult::Consumed
+    );
+    assert!(!window.view.editor_area.is_breadcrumb_picker_open());
 
     // Click & drag minimap, then release outside editor_area
     window.dispatch_event(

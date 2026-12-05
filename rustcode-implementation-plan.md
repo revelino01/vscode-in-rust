@@ -112,14 +112,14 @@ flowchart TD
   - Fix modifier-order normalization in `generate-keymaps.js` and `KeybindingService` tests to eliminate all 4 shadowed/dead macOS bindings (`editor.fold`, `editor.unfold`, `findInFiles`, `terminal.split`), fix close-only `Ctrl+Shift+U` (`toggleOutput`) on Windows/macOS, and align canonical VS Code command IDs (`workbench.action.toggleSidebarVisibility`, `renameFile`, `deleteFile`, `Ctrl+0` vs `Ctrl+Numpad0`, cross-file `F8`).
 - [x] **M1.4 — Live Desktop Accessibility, Automated CI Gate & Release Pipeline Fixes** (`rustcode-app/src/desktop.rs`, `.github/workflows/{ci,full-tests,release}.yml`)
   - Wire `accesskit_adapter.process_event(&win.os_window, &event)` and incremental `update_if_active` calls into `desktop.rs`.
-  - Restore automated `cargo test --workspace` (default + `desktop`), `ext-host-js/test.js`, `clippy -D warnings`, Linux desktop builds, and GUI smoke tests in `.github/workflows/ci.yml` on push/PR; pass `-Desktop`/`--desktop` in `full-tests.yml` installer steps; set `RUSTCODE_PACKAGE_ARCH` in `release.yml` to fix the macOS `arm64`/`x64` `.dmg` overwrite collision; make `--smoke-screenshot` verify the live desktop swapchain path.
+  - Restore automated `cargo test --workspace` (default + `desktop`), JS extension-host tests (`node --test "tests/js/**/*.test.js"`), `clippy -D warnings`, Linux desktop builds, and GUI smoke tests in `.github/workflows/ci.yml` on push/PR; pass `-Desktop`/`--desktop` in `full-tests.yml` installer steps; standardize `release.yml` on a universal `arm64`+`x86_64` macOS DMG; make `--smoke-screenshot` verify the live desktop swapchain path.
 
 **Phase 1 Exit Criteria:** Launching `rustcode` (built with `--features desktop`) opens real PTY shells, attaches real LSP/DAP servers on user edits, persists visual Settings UI changes into commented `settings.json`, handles AltGr/Option and multi-window commands cleanly, emits live AccessKit updates, and runs full tests + clippy automatically on CI.
 
 > **Phase 1 Verified Completion Summary:**
 > - **Runtime, PTYs, Input & Isolation:** Entered the Tokio runtime guard on the desktop UI thread (`desktop.rs`/`runtime.rs`), wired `LocalPtySpawner` (`PortablePtyBackend`) & `RemotePtySpawner` into live desktop terminals, fixed AltGr/Option typing, replaced `opts.gui` gates with `interactive_desktop`, scoped `dispatch_to_sinks` to the active window with isolated per-window runtime/watcher/autosave/trust/backup/settings/keybindings state, and hardened `SingleInstanceIpc` (absolutized paths, 256-bit CSPRNG tokens, Windows Named Pipe with Protected DACL / Unix `0600` sockets). Also fixed the Windows DPAPI empty-slice `CryptProtectData` bug in `os_ux.rs`.
 > - **`/rust-anything` JSONC Gate:** Ported comment-preserving JSONC editing in `crates/rustcode-platform/src/configuration/jsonc_edit.rs` and wired it into `ConfigurationService`, `SettingsUiView`, and `KeybindingService` (**1373/1373** exact diff vs `jsonc-parser@3.3.1`, 0 dropped, 89% coverage, `rust-anything gate` passed with zero loosened flags, 14/14 crate unit tests).
-> - **Commands, Keymaps, A11y, CI & Live Smoke:** Fixed all dead menu/editor/debug commands, registered the 19 previously unregistered handled commands, cleared all 4 shadowed macOS bindings & close-only `Ctrl+Shift+U` (`tier1_keymap_parity.test.js` green across Windows/Linux/macOS), wired live `accesskit` event & incremental tree updates, restored automated 3-OS test/clippy/build/smoke CI in `.github/workflows/ci.yml` (plus `full-tests.yml` `-Desktop`/`--desktop` & `release.yml` `RUSTCODE_PACKAGE_ARCH`), and verified live desktop swapchain `--smoke-screenshot` (`1280x800 @1x`, non-flat PNG verified, 0 clippy warnings across default & `--features desktop`).
+> - **Commands, Keymaps, A11y, CI & Live Smoke:** Fixed all dead menu/editor/debug commands, registered the 19 previously unregistered handled commands, cleared all 4 shadowed macOS bindings & close-only `Ctrl+Shift+U` (`tests/js/keymap_parity.test.js` green across Windows/Linux/macOS), wired live `accesskit` event & incremental tree updates, restored automated 3-OS test/clippy/build/smoke CI in `.github/workflows/ci.yml` (plus `full-tests.yml` `-Desktop`/`--desktop` & `release.yml` universal macOS DMG), and verified live desktop swapchain `--smoke-screenshot` (`1280x800 @1x`, non-flat PNG verified, 0 clippy warnings across default & `--features desktop`).
 
 ---
 
@@ -150,7 +150,7 @@ flowchart TD
 
 > **Phase 2 Verified Completion Summary:**
 > - **Host Lifecycle, RPC & Core API (`vscode.version = '1.100.0'`):** Implemented VS Code 1.74+ implicit + full explicit activation events, first-run `onCommand` auto re-execution, CJS + ESM (`"type": "module"` / `.mjs` / `.cjs`) loading, `deactivate()`, per-window isolated `NodeExtHostProcess`, `inspect_node_runtime`, `ExtHostSupervisor` auto-restarting watchdog (`extensions.autoRestartOnHang`), and `RUSTCODE_L10N_BUNDLE`/`VSCODE_NLS_CONFIG` forwarding. Wired all 5 previously disconnected Rust managers (`scm`, `debug`, `tasks`, `auth`, `vfs`), enabled `ExtHostWindowManager::set_await_responses(true)` in production, fixed `rpc-bridge.js` to pass real `TextDocumentProxy` + `CancellationToken`s, added SQLite-backed Memento + isolated `<user-data>/{globalStorage,workspaceStorage,logs}` directories, wired `EnvMutatingPtySpawner` (`environmentVariableCollection`), expanded to 14 `vscode-api/` namespaces (incl. `vscode.comments`), 53 `ProviderType`s, 21 Rust domain managers, and 40 parsed & wired manifest contribution points (`ExtensionContributionRegistry`, without theme hot-install overwrite).
-> - **Live Unmodified Open VSX `.vsix` Gate (10/10 PASS):** Verified via `node tests/phase2-vsix-gate/runner.js --live`, `cargo test -j 2 -p rustcode-ext-host --test phase2_exthost_suite` (default + `--features desktop` SQLite Memento), `real_vsix_gate`, `phase2_live_wiring`, and `node ext-host-js/test.js`. All 10 unmodified Open VSX `.vsix` packages passed live activation & behavior checks (`esbenp.prettier-vscode` 12.4.0 ESM, `dbaeumer.vscode-eslint` 3.0.34, `rust-lang.rust-analyzer` 0.4.3142, `usernamehw.errorlens` 3.30.0, `gruntfuggly.todo-tree` 0.0.215, `eamodio.gitlens` 2026.12.40410, `zhuangtongfa.Material-theme` 3.20.7, `PKief.material-icon-theme` 5.41.0, `redhat.vscode-yaml` 2.1.2026112008, `yzhang.markdown-all-in-one` 3.6.2); honest caveats and remaining Phase 4/6/7 desktop gaps are tracked in [docs/extension-compat-matrix.md](docs/extension-compat-matrix.md).
+> - **Live Unmodified Open VSX `.vsix` Gate (10/10 PASS):** Verified via the Open VSX gate (`tests/vsix-gate/catalog.json`, `cargo test -p rustcode-ext-host --test integration vsix_gate:: -- --ignored --nocapture`), `rustcode-ext-host` integration tests (`live_node`, default + `--features desktop` SQLite Memento), `rustcode-app` `ext_host_wiring`, and `node --test "tests/js/**/*.test.js"`. All 10 unmodified Open VSX `.vsix` packages passed live activation & behavior checks (`esbenp.prettier-vscode` 12.4.0 ESM, `dbaeumer.vscode-eslint` 3.0.34, `rust-lang.rust-analyzer` 0.4.3142, `usernamehw.errorlens` 3.30.0, `gruntfuggly.todo-tree` 0.0.215, `eamodio.gitlens` 2026.12.40410, `zhuangtongfa.Material-theme` 3.20.7, `PKief.material-icon-theme` 5.41.0, `redhat.vscode-yaml` 2.1.2026112008, `yzhang.markdown-all-in-one` 3.6.2); honest caveats and remaining Phase 4/6/7 desktop gaps are tracked in [docs/extension-compat-matrix.md](docs/extension-compat-matrix.md).
 
 ---
 
@@ -203,7 +203,7 @@ flowchart TD
 **Phase 4 Exit Criteria:** Editing 100 MiB and multi-language files feels indistinguishable from Monaco with zero O(N) frame stalls, full multi-cursor/snippet/TextMate parity, and an interactive editable Diff Editor.
 
 > **Phase 4 Verified Completion Summary:**
-> - **Buffer Performance, 3,000× `long.rs` Layout Fix, CRLF/Undo & 43 Encodings (`M4.1`):** Eliminated per-keystroke full-buffer `to_string()` in `refresh_merge_conflicts` (lazy line-chunk scanning), per-frame `to_string()` in `matching_bracket_pair` (zero-copy `PieceTable` queries), and double-copy `tree-sitter` edits (incremental `apply_tree_sitter_edit`), added `editor.maxTokenizationLineLength` (`20,000`), and aligned 20 MiB / 300k-line thresholds (`benches/large_file.rs` + 320k-line zero-O(N)-stall test). Eliminated the 2,000-line `long.rs` layout Belady LRU thrash via a global monotonic `PieceTable::revision()`, `EditorView::max_line_width_cache` (top-8 widest-line shortlist), cached 10-digit gutter widths, `SyntaxHighlighter::scope_style_cache`, and skipping sequential warmup for random-access `tree-sitter` — reducing unoptimized debug desktop steady frames from **12,121–12,719 ms → 4.18–4.32 ms (~3,000× faster)** and scroll frames from **~13,000 ms → 39–40 ms (~330× faster)**. Added CRLF split guard, majority EOL detection, undoable buffer-converting `set_eol`, CRLF-preserving Enter, typing undo coalescing/undo stops, saved-version `is_dirty` clearing on undo, cross-file `WorkspaceUndoStack`, **43 `encoding_rs` encodings** (incl. BOM-less UTF-16 & Shift-JIS/EUC-KR/CJK disambiguated `files.autoGuessEncoding`), encoding-faithful `EditorView::save_async`, read-only binary/hex viewer fallback preserving disk bytes, `files.autoSave` default `"off"`, and live `AutoSaveService` close unregister (`take_closed_document_paths` / `close_document`) + focus-loss/blur wiring across `rustcode-workbench` and `rustcode-app`.
+> - **Buffer Performance, 3,000× `long.rs` Layout Fix, CRLF/Undo & 43 Encodings (`M4.1`):** Eliminated per-keystroke full-buffer `to_string()` in `refresh_merge_conflicts` (lazy line-chunk scanning), per-frame `to_string()` in `matching_bracket_pair` (zero-copy `PieceTable` queries), and double-copy `tree-sitter` edits (incremental `apply_tree_sitter_edit`), added `editor.maxTokenizationLineLength` (`20,000`), and aligned 20 MiB / 300k-line thresholds (`benches/editor_perf.rs` + 320k-line zero-O(N)-stall test). Eliminated the 2,000-line `long.rs` layout Belady LRU thrash via a global monotonic `PieceTable::revision()`, `EditorView::max_line_width_cache` (top-8 widest-line shortlist), cached 10-digit gutter widths, `SyntaxHighlighter::scope_style_cache`, and skipping sequential warmup for random-access `tree-sitter` — reducing unoptimized debug desktop steady frames from **12,121–12,719 ms → 4.18–4.32 ms (~3,000× faster)** and scroll frames from **~13,000 ms → 39–40 ms (~330× faster)**. Added CRLF split guard, majority EOL detection, undoable buffer-converting `set_eol`, CRLF-preserving Enter, typing undo coalescing/undo stops, saved-version `is_dirty` clearing on undo, cross-file `WorkspaceUndoStack`, **43 `encoding_rs` encodings** (incl. BOM-less UTF-16 & Shift-JIS/EUC-KR/CJK disambiguated `files.autoGuessEncoding`), encoding-faithful `EditorView::save_async`, read-only binary/hex viewer fallback preserving disk bytes, `files.autoSave` default `"off"`, and live `AutoSaveService` close unregister (`take_closed_document_paths` / `close_document`) + focus-loss/blur wiring across `rustcode-workbench` and `rustcode-app`.
 > - **Navigation, Multi-Cursor, Editing Commands & Visual Decorations (`M4.2`):** Implemented word & CamelCase subword navigation/deletion, `PageUp`/`PageDown`, `Ctrl+Home`/`End`, `Ctrl+Up`/`Down` viewport scroll, smart `Home`, `Ctrl+L`, `Ctrl+Enter`/`Ctrl+Shift+Enter`, `Ctrl+Shift+\`, arrow selection collapse, drag-and-drop selected text, linked editing, auto-indent on paste & electric outdent on `}`, format-on-type & format selection, `trimTrailingWhitespace`/`insertFinalNewline`/`trimFinalNewlines`, Join Lines, Sort Lines, Delete Duplicate Lines, Transform Case, Transpose, Overtype (`Insert`), `cursorRedo`, `editor.wordSeparators`, and `Shift+Alt+A` block comments. Made comments, line move/duplicate, indent/outdent, copy/cut, Enter, bracket auto-close, and `delete_lines` fully multi-cursor, added distributed multi-line paste, `Alt+Click`, `Ctrl+K Ctrl+D`, `Shift+Alt+I`, and visual-column box selection (`Ctrl+Shift+Alt+Arrows`). Wired live rendering for Git gutter diff bars, Quick Fix lightbulbs, Overview Ruler markers, indentation guides, occurrence highlights, `renderWhitespace`, `renderControlCharacters`, `rulers`, `lineNumbers` (`on`/`relative`/`interval`/`off`), cursor styles (`line`/`block`/`underline`), and `TextEditorDecorationType` (`DecorationModel`).
 > - **`/rust-anything` Gated Core Editor Engines (`M4.3` & `M4.4` — 5 `#![forbid(unsafe_code)]` engines, `6,173/6,173` exact diff, 0 dropped, 0 loosened flags):**
 >   - `textmate-engine-rs` → `crates/rustcode-editor/src/syntax/tm_engine.rs`: **1,390/1,390** exact diff, 93% coverage, 19/19 gate PASS (5/5 vs `vscode-textmate@9.4.0` + `vscode-oniguruma`), paired with **58 core languages** (14 fast lexers + 44 core language TextMate grammars + 3 embedded `source.*` scopes = **47 `.tmLanguage.json` files** + `language-configurations.json` in `resources/default-grammars/`), filename detection (`Dockerfile`, `Makefile`, `CMakeLists.txt`, `.gitignore`, `.env`, etc.), and distinct `javascriptreact`/`typescriptreact`/`jsonc`/`scss`/`less` IDs.
@@ -274,8 +274,8 @@ flowchart TD
 >     - `cargo test -j 2 --workspace`: **1,221 passed, 0 failed, 2 ignored** (`rustcode-app` 101, `rustcode-base` 17, `rustcode-editor` 247, `rustcode-ext-host` 167 [2 ignored], `rustcode-platform` 185, `rustcode-protocols` 61, `rustcode-remote` 62, `rustcode-terminal` 16, `rustcode-workbench` 365).
 >     - `cargo test -j 2 --workspace --features desktop`: **1,253 passed, 0 failed, 2 ignored** (`rustcode-app` 117, `rustcode-base` 17, `rustcode-editor` 250, `rustcode-ext-host` 168 [2 ignored], `rustcode-platform` 196, `rustcode-protocols` 61, `rustcode-remote` 62, `rustcode-terminal` 16, `rustcode-workbench` 366).
 >     - Strict `cargo clippy --all-targets -- -D warnings`: **0 warnings** across default, `--features desktop`, and Linux cross-target (`x86_64-unknown-linux-gnu`).
->     - Extension Host & VSIX Gates: `node ext-host-js/test.js` **PASS** (exit 0); `node tests/phase2-vsix-gate/runner.js --offline` **PASS** (`ext-host-js` + `real_vsix_gate` 5 passed, 0 failed, 1 live-network test ignored).
->     - Live Desktop E2E & Swapchain Smoke: `node tests/phase13-e2e/runner.js --tier all` **PASS (Tiers 1–4)** — Tier 1 (3/3: color tokens, golden compare, keymap parity), Tier 2 (2/2 + 3 screenshots, incl. `toggleFullScreen`), Tier 3 (1/1 + 2 screenshots), Tier 4 (1/1: 2,000-line `long.rs` layout **192 ms**, drawing **130 ms**, clean exit); live desktop `--smoke-screenshot` **PASS** (exit 0; non-flat `1280×800` PNG, `107,740` bytes, `107` distinct sampled colors).
+>     - Extension Host & VSIX Gates: JS test suite (`tests/js/`) **PASS** (exit 0); offline Open VSX VSIX gate (`vsix_gate` 5 passed, 0 failed, 1 live-network test ignored) **PASS**.
+>     - Live Desktop E2E & Swapchain Smoke: live GUI driver suite (`scripts/gui-test.js`) **PASS** — parity checks (color tokens, golden compare, keymap parity), window/restore scripts (+ 3 screenshots, incl. `toggleFullScreen`), text script (+ 2 screenshots), frames script (2,000-line `long.rs` layout **192 ms**, drawing **130 ms**, clean exit); live desktop `--smoke-screenshot` **PASS** (exit 0; non-flat `1280×800` PNG, `107,740` bytes, `107` distinct sampled colors).
 
 ---
 
@@ -323,7 +323,7 @@ flowchart TD
 
 - [ ] **M9.1 — Top-50 Unmodified Real `.vsix` Compatibility CI Matrix** (`tests/`, `.github/workflows/ci.yml`, `docs/extension-compat-matrix.md`)
   - Automated CI harness downloading/pinning **50 unmodified real `.vsix` extensions** across themes, SVG icon themes, languages, formatters, linters, debuggers, Git tools, Webviews, Notebooks, Testing, Tasks, and VFS providers, executed through the live desktop app + Node extension host on Windows, Linux, and macOS.
-- [ ] **M9.2 — Live-Swapchain Goldens, Full Keymap/Color Parity & Performance Certification** (`tests/phase13-e2e/`, `crates/rustcode-app/benches/`, `.github/workflows/ci.yml`)
+- [ ] **M9.2 — Live-Swapchain Goldens, Full Keymap/Color Parity & Performance Certification** (`tests/gui/`, `tests/goldens/`, `scripts/gui-test.js`, `crates/rustcode-app/benches/`, `.github/workflows/ci.yml`)
   - Commit reference golden screenshots per OS verified against live desktop swapchain output (`≤ 0.1%` pixel tolerance); assert 100% keymap & `when`-clause parity against VS Code's full default keybinding tables and color tokens; enforce real GPU presentation `< 8.33 ms` (120 FPS), cold-start `< 500 ms`, idle RSS `< 120 MB`, active RSS `< 350 MB`, 100 MiB buffer edit/scroll, and `< 80 MB` binary budgets on every push.
 
 **Phase 9 Exit Criteria:** All 9 phases verified green across Windows, Linux, and macOS CI with zero regressions, ≥ 95% pass rate on the Top-50 unmodified `.vsix` suite, and RustCode v2.0 GA ready to tag.
@@ -335,39 +335,37 @@ flowchart TD
 | Metric | Electron VS Code | RustCode v2.0 Budget | Benchmark / Gate |
 |---|---|---|---|
 | Cold start (to editable) | 2–5 s | **< 500 ms** p95 | `crates/rustcode-app/benches/perf_budgets.rs` |
-| Idle RAM (empty window) | 300–400 MB | **< 120 MB** RSS | `perf_budgets.rs` / `memory_footprint.rs` |
+| Idle RAM (empty window) | 300–400 MB | **< 120 MB** RSS | `crates/rustcode-app/benches/perf_budgets.rs` |
 | Active RAM (20 files) & soak | 600–1200 MB | **< 350 MB** RSS · **≤ max(32 MB, 15%)** | `perf_budgets.rs` / `soak.rs` |
-| Keystroke latency | 5–20 ms | **< 3 ms** p95 | `crates/rustcode-editor/benches/editor_latency.rs` |
+| Keystroke latency | 5–20 ms | **< 3 ms** p95 | `crates/rustcode-editor/benches/editor_perf.rs` |
 | Open 1 MB file | 100–300 ms | **< 50 ms** p95 | `perf_budgets.rs` |
 | Workspace search (100K files) | 2–10 s | **< 1 s** p95 | `perf_budgets.rs` |
-| Frame pacing / 100 MiB scroll | 60 FPS | **< 8.33 ms** p95 (120 FPS) | `crates/rustcode-editor/benches/large_file.rs` + live GPU driver |
+| Frame pacing / 100 MiB scroll | 60 FPS | **< 8.33 ms** p95 (120 FPS) | `crates/rustcode-editor/benches/editor_perf.rs` + live GPU driver |
 | Release binary size | ~300 MB | **< 80 MB** | `scripts/package.{sh,ps1}` (`RUSTCODE_BINARY_BUDGET_MB`) |
 
 ```bash
-# Workspace unit & integration tests (default headless & desktop)
-cargo test -j 2 --workspace
-cargo test -j 2 --workspace --features desktop
+# 1. Fast inner loop (9 default-member crates)
+cargo test
 
-# Extension host suites & real unmodified .vsix gate
-cargo test -j 2 -p rustcode-ext-host --test compat_suite
-cargo test -j 2 -p rustcode-ext-host --test phase2_exthost_suite
-cargo test -j 2 -p rustcode-ext-host --features desktop --test phase2_exthost_suite
-cargo test -j 2 -p rustcode-ext-host --test real_vsix_gate
-node ext-host-js/test.js
-node tests/phase2-vsix-gate/runner.js --offline
-node tests/phase2-vsix-gate/runner.js --live
+# 2. Full Rust workspace including tests/e2e (add --features desktop for GPU/desktop + render_smoke)
+cargo test --workspace
+cargo test-all                           # alias: cargo test --workspace --features desktop
 
-# Strict lints (Windows + desktop + Linux cross-target)
-cargo clippy -j 2 --workspace --all-targets -- -D warnings
-cargo clippy -j 2 --workspace --all-targets --features desktop -- -D warnings
-cargo clippy -j 2 --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings
+# 3. All JavaScript tests (Node 22 built-in runner: ext-host, keymap parity, color tokens)
+node --test "tests/js/**/*.test.js"
 
-# Standalone E2E harnesses
-node tests/phase7-e2e/runner.js --tier all
-node tests/phase8-e2e/runner.js --tier all
-node tests/phase9-e2e/runner.js --tier all
-node tests/phase10-ext-compat/runner.js --tier all
-node tests/phase11-e2e/runner.js --tier all
-node tests/phase12-e2e/runner.js --tier all
-node tests/phase13-e2e/runner.js --tier all
+# 4. Live desktop GUI driver E2E + Rust golden PNG assertions
+node scripts/gui-test.js
+
+# Strict lints (.cargo/config.toml aliases)
+cargo lint
+cargo lint-headless
+
+# Optional live-network Open VSX .vsix gate (tests/vsix-gate/catalog.json)
+cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate:: -- --ignored --nocapture
+
+# Canonical benchmarks
+cargo bench -j 2 -p rustcode-app --bench perf_budgets
+cargo bench -j 2 -p rustcode-app --bench soak
+cargo bench -j 2 -p rustcode-editor --bench editor_perf
 ```

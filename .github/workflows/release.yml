@@ -1,8 +1,9 @@
 name: Release
 
-# Builds release binaries and native installers for every platform, writes the signed update
-# feed (manifest + deltas from the previous release) and publishes a GitHub Release.
-# Triggered by pushing a `v*` tag (or manually). See docs/release.md for the required secrets.
+# Builds release binaries, native installers (including a universal arm64+x86_64 macOS DMG),
+# writes the signed update feed (manifest + deltas from the previous release) and publishes
+# a GitHub Release. Triggered by pushing a `v*` tag (or manually). See docs/release.md for
+# the required secrets.
 
 on:
   push:
@@ -24,6 +25,7 @@ jobs:
   build:
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -34,12 +36,6 @@ jobs:
           - os: ubuntu-latest
             platform: linux-x64
             target: x86_64-unknown-linux-gnu
-          - os: macos-latest
-            platform: darwin-arm64
-            target: aarch64-apple-darwin
-          - os: macos-latest
-            platform: darwin-x64
-            target: x86_64-apple-darwin
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
     steps:
@@ -48,14 +44,28 @@ jobs:
         with:
           ref: ${{ env.RELEASE_TAG }}
 
-      - name: Install Linux build and packaging dependencies
+      - name: Install Linux build, GPU smoke, and packaging dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev \
-            librsvg2-dev librsvg2-bin libxdo-dev libasound2-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libssl-dev rpm
+            pkg-config \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            librsvg2-bin \
+            libxdo-dev \
+            libasound2-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libssl-dev \
+            rpm \
+            xvfb \
+            mesa-vulkan-drivers \
+            libgl1-mesa-dri \
+            fonts-dejavu-core \
+            fonts-noto-cjk
           curl -fsSL -o "${RUNNER_TEMP}/appimagetool" https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
           chmod +x "${RUNNER_TEMP}/appimagetool"
           echo "APPIMAGETOOL=${RUNNER_TEMP}/appimagetool" >> "${GITHUB_ENV}"
@@ -84,8 +94,8 @@ jobs:
         shell: bash
         run: cargo build --release -j 2 --target ${{ matrix.target }} --features rustcode-app/desktop --bin rustcode --bin rustcode-server
 
-      - name: Package bundle (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Package bundle (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           arch="${{ matrix.target }}"; arch="${arch%%-*}"
@@ -96,26 +106,56 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $env:CARGO_TARGET_DIR = "$PWD\target\${{ matrix.target }}"
+          $env:RUSTCODE_RELEASE_DIR = "$PWD\target\${{ matrix.target }}\release"
           pwsh -File scripts/package.ps1 -Desktop -Version "$($env:RELEASE_TAG.TrimStart('v'))"
 
-      - name: Build installers (Linux/macOS)
-        if: runner.os != 'Windows'
+      - name: Sanity check built bundle (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 5
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          arch="${{ matrix.target }}"; arch="${arch%%-*}"
+          bundle="dist/rustcode-${version}-linux-${arch}"
+          "${bundle}/bin/rustcode" --version
+          mkdir -p dist/smoke
+          xvfb-run -a -s "-screen 0 1920x1080x24" \
+            "${bundle}/bin/rustcode" --disable-extensions \
+            --user-data-dir "${RUNNER_TEMP}/rustcode-data" \
+            --extensions-dir "${RUNNER_TEMP}/rustcode-extensions" \
+            --smoke-screenshot "dist/smoke/linux.png" . README.md
+          test -s "dist/smoke/linux.png"
+
+      - name: Sanity check built bundle (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $version = $env:RELEASE_TAG.TrimStart('v')
+          $bundle = Get-ChildItem -Path dist -Directory -Filter "rustcode-${version}-windows-*" | Select-Object -First 1
+          if (-not $bundle) { throw "Expected Windows bundle directory in dist/" }
+          & "$($bundle.FullName)\bin\rustcode.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "rustcode.exe --version exited with code $LASTEXITCODE" }
+          New-Item -ItemType Directory -Force -Path "dist\smoke" | Out-Null
+          & "$($bundle.FullName)\bin\rustcode.exe" --disable-extensions `
+            --user-data-dir "$env:RUNNER_TEMP\rustcode-data" `
+            --extensions-dir "$env:RUNNER_TEMP\rustcode-extensions" `
+            --smoke-screenshot "dist\smoke\windows.png" . README.md
+          if ($LASTEXITCODE -ne 0) { throw "rustcode.exe --smoke-screenshot exited with code $LASTEXITCODE" }
+          if (-not (Test-Path "dist\smoke\windows.png") -or (Get-Item "dist\smoke\windows.png").Length -eq 0) {
+            throw "Expected non-empty smoke screenshot at dist\smoke\windows.png"
+          }
+
+      - name: Build installers (Linux)
+        if: runner.os == 'Linux'
         shell: bash
         env:
           LINUX_GPG_KEY: ${{ secrets.LINUX_GPG_KEY }}
           LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
-          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-          MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
-          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
         run: |
           arch="${{ matrix.target }}"; arch="${arch%%-*}"
-          os="$(uname -s | tr '[:upper:]' '[:lower:]')"
           RUSTCODE_PACKAGE_ARCH="${arch}" bash scripts/package-installers.sh --version "${RELEASE_TAG#v}" \
-            --bundle-dir "dist/rustcode-${RELEASE_TAG#v}-${os}-${arch}"
+            --bundle-dir "dist/rustcode-${RELEASE_TAG#v}-linux-${arch}"
 
       - name: Build installers (Windows)
         if: runner.os == 'Windows'
@@ -134,7 +174,10 @@ jobs:
           mkdir -p release-assets
           cp dist/*.zip dist/*.tar.gz release-assets/ 2>/dev/null || true
           cp -R dist/installers/. release-assets/
-          # Per-platform package used by the update feed.
+          if [ -f release-assets/SHA256SUMS ]; then
+            mv release-assets/SHA256SUMS "release-assets/SHA256SUMS-${{ matrix.platform }}.part"
+          fi
+          # Per-platform portable archive used by the update feed.
           pkg="$(ls dist/*.zip dist/*.tar.gz 2>/dev/null | head -n 1)"
           echo "${{ matrix.platform }}=$(basename "${pkg}")" > release-assets/update-package-${{ matrix.platform }}.txt
           ls -la release-assets
@@ -146,10 +189,135 @@ jobs:
           path: release-assets/
           if-no-files-found: error
 
+  build-macos:
+    name: Build (darwin-universal)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos-universal
+
+      - name: Ensure SVG rasterizer for app icon
+        run: |
+          if ! command -v rsvg-convert >/dev/null 2>&1 && ! command -v magick >/dev/null 2>&1; then
+            brew install librsvg
+          fi
+
+      - name: Build release binaries (arm64 and x86_64)
+        run: |
+          cargo build --release -j 4 --target aarch64-apple-darwin --features rustcode-app/desktop --bin rustcode --bin rustcode-server
+          cargo build --release -j 4 --target x86_64-apple-darwin --features rustcode-app/desktop --bin rustcode --bin rustcode-server
+
+      - name: Package portable bundles (arm64 and x86_64)
+        run: |
+          version="${RELEASE_TAG#v}"
+          RUSTCODE_RELEASE_DIR="target/aarch64-apple-darwin/release" RUSTCODE_PACKAGE_ARCH="arm64" \
+            bash scripts/package.sh --version "${version}"
+          RUSTCODE_RELEASE_DIR="target/x86_64-apple-darwin/release" RUSTCODE_PACKAGE_ARCH="x86_64" \
+            bash scripts/package.sh --version "${version}"
+
+      - name: Build universal macOS app bundle and DMG
+        env:
+          MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
+          MACOS_CERT_BASE64: ${{ secrets.MACOS_CERT_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          version="${RELEASE_TAG#v}"
+          arm64_bundle="dist/rustcode-${version}-darwin-arm64"
+          x64_bundle="dist/rustcode-${version}-darwin-x86_64"
+          if [ ! -d "${arm64_bundle}" ] || [ ! -d "${x64_bundle}" ]; then
+            echo "Error: expected both arm64 and x86_64 bundles in dist/" >&2
+            exit 1
+          fi
+          bash scripts/package-installers.sh --version "${version}" \
+            --bundle-dir "${arm64_bundle}" \
+            --lipo-with "${x64_bundle}"
+
+      - name: Verify universal DMG contents
+        run: |
+          version="${RELEASE_TAG#v}"
+          dmg="dist/installers/RustCode-${version}-macos-universal.dmg"
+          if [ ! -f "${dmg}" ]; then
+            echo "Error: expected universal .dmg at ${dmg}" >&2
+            exit 1
+          fi
+          mount_dir="$(mktemp -d "${RUNNER_TEMP}/rustcode-dmg.XXXXXX")"
+          trap 'hdiutil detach "${mount_dir}" -force >/dev/null 2>&1 || true; rm -rf "${mount_dir}"' EXIT
+          hdiutil attach "${dmg}" -nobrowse -readonly -mountpoint "${mount_dir}"
+          app="${mount_dir}/RustCode.app"
+          test -d "${app}"
+          test -L "${mount_dir}/Applications"
+          test -f "${app}/Contents/Info.plist"
+          test -f "${app}/Contents/Resources/rustcode.icns"
+          test -f "${app}/Contents/Resources/ext-host-js/rpc-bridge.js"
+          test ! -e "${app}/Contents/Resources/ext-host-js/test.js"
+          test -x "${app}/Contents/Resources/bin/rustcode"
+          for bin in rustcode rustcode-server; do
+            archs="$(lipo -archs "${app}/Contents/MacOS/${bin}")"
+            echo "${bin} architectures: ${archs}"
+            [[ " ${archs} " == *" arm64 "* ]]
+            [[ " ${archs} " == *" x86_64 "* ]]
+          done
+          codesign --verify --deep --strict "${app}"
+
+      - name: Sanity check built macOS bundle
+        timeout-minutes: 5
+        run: |
+          version="${RELEASE_TAG#v}"
+          arm64_bundle="dist/rustcode-${version}-darwin-arm64"
+          "${arm64_bundle}/bin/rustcode" --version
+          mkdir -p dist/smoke
+          "${arm64_bundle}/bin/rustcode" --disable-extensions \
+            --user-data-dir "${RUNNER_TEMP}/rustcode-data" \
+            --extensions-dir "${RUNNER_TEMP}/rustcode-extensions" \
+            --smoke-screenshot "dist/smoke/macos.png" . README.md
+          test -s "dist/smoke/macos.png"
+
+      - name: Collect release assets
+        run: |
+          version="${RELEASE_TAG#v}"
+          mkdir -p release-assets
+          cp dist/*.tar.gz release-assets/
+          cp -R dist/installers/. release-assets/
+          if [ -f release-assets/SHA256SUMS ]; then
+            mv release-assets/SHA256SUMS release-assets/SHA256SUMS-darwin-universal.part
+          fi
+          # Per-architecture portable archives used by the auto-updater feed and deltas.
+          echo "darwin-arm64=rustcode-${version}-darwin-arm64.tar.gz" > release-assets/update-package-darwin-arm64.txt
+          echo "darwin-x64=rustcode-${version}-darwin-x86_64.tar.gz" > release-assets/update-package-darwin-x64.txt
+          ls -la release-assets
+
+      - name: Upload release assets
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-darwin-universal
+          path: release-assets/
+          if-no-files-found: error
+
   publish:
     name: Update feed & GitHub Release
-    needs: build
+    needs: [build, build-macos]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
@@ -162,12 +330,29 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
       - name: Download build artifacts
         uses: actions/download-artifact@v6
         with:
           pattern: release-*
           path: assets
           merge-multiple: true
+
+      - name: Merge checksums and verify expected release assets
+        shell: bash
+        run: |
+          version="${RELEASE_TAG#v}"
+          if ls assets/SHA256SUMS-*.part >/dev/null 2>&1; then
+            cat assets/SHA256SUMS-*.part > assets/SHA256SUMS
+            rm -f assets/SHA256SUMS-*.part
+          fi
+          test -f "assets/RustCode-${version}-macos-universal.dmg"
+          test -f "assets/RustCode-${version}-macos-universal.app.zip"
+          for plat in win32-x64 linux-x64 darwin-arm64 darwin-x64; do
+            test -f "assets/update-package-${plat}.txt"
+          done
 
       - name: Build rustcode-update-tool
         run: cargo build --release -j 2 -p rustcode-app --bin rustcode-update-tool

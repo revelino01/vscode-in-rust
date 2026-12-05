@@ -4189,6 +4189,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustcode-e2e"
+version = "0.1.0"
+dependencies = [
+ "accesskit",
+ "encoding_rs",
+ "parking_lot",
+ "rustcode-app",
+ "rustcode-base",
+ "rustcode-editor",
+ "rustcode-ext-host",
+ "rustcode-platform",
+ "rustcode-protocols",
+ "rustcode-remote",
+ "rustcode-terminal",
+ "rustcode-workbench",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "winit",
+ "zip",
+]
+
+[[package]]
 name = "rustcode-editor"
 version = "1.0.0"
 dependencies = [
@@ -4224,7 +4247,6 @@ dependencies = [
  "rustcode-editor",
  "rustcode-platform",
  "rustcode-protocols",
- "rustcode-workbench",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

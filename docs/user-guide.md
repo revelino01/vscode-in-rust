@@ -12,7 +12,7 @@ Download an installer from the GitHub Releases page.
 |---|---|
 | Windows | `RustCodeSetup-x64-<version>.exe` installs per user without admin rights (choose "Install for all users" to install system-wide). It can add RustCode to `PATH`, register "Open with RustCode" in Explorer for files and folders, and associate common source file types. `RustCode-<version>-x64.msi` is a per-machine install for managed environments. With winget: `winget install RustCode.RustCode` once the manifest is published. |
 | Linux | `.deb` (`sudo apt install ./rustcode_<version>_amd64.deb`), `.rpm` (`sudo dnf install ./rustcode-<version>-1.x86_64.rpm`), or the portable `RustCode-<version>-x86_64.AppImage` (`chmod +x` and run). A Flatpak manifest lives in `packaging/linux/`. |
-| macOS | Open `RustCode-<version>-macos-<arch>.dmg` and drag RustCode to Applications. To get the `rustcode` command: `ln -s /Applications/RustCode.app/Contents/Resources/bin/rustcode /usr/local/bin/rustcode`. |
+| macOS | Open the universal `RustCode-<version>-macos-universal.dmg` (Apple Silicon + Intel) and drag RustCode to Applications. To get the `rustcode` command: `ln -s /Applications/RustCode.app/Contents/Resources/bin/rustcode /usr/local/bin/rustcode`. |
 | Any | The portable `.zip` / `.tar.gz` contains `bin/`, `resources/` and `ext-host-js/`; unpack it anywhere and run `bin/rustcode`. |
 
 Extensions run in Node.js: install Node.js 18 or newer and keep `node` on `PATH`.

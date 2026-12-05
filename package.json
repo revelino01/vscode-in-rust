@@ -1,0 +1,8 @@
+{
+  "name": "rustcode-workspace",
+  "private": true,
+  "scripts": {
+    "test": "node --test \"tests/js/**/*.test.js\"",
+    "test:gui": "node scripts/gui-test.js"
+  }
+}

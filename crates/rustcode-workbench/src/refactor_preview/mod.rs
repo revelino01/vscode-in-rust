@@ -158,6 +158,10 @@ impl WorkspaceEditUndoStack {
         self.entries.pop()
     }
 
+    pub fn peek(&self) -> Option<&WorkspaceEditUndoEntry> {
+        self.entries.last()
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

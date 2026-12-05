@@ -13,17 +13,17 @@ RustCode's **v1.0 foundation** is complete (see [CHANGELOG.md](CHANGELOG.md) for
 
 - **1:1 VS Code Experience**: VS Code-compatible settings (`settings.json` JSONC + visual Settings UI), keybindings (`keybindings.json` + multi-chord + `when` clauses), themes, icons, command palette, editor/Monaco workflows, LSP/DAP/Git/Terminal/Remote workflows, and workbench layout.
 - **Original Extension Compatibility**: Run unmodified JS/TS VS Code `.vsix` extensions in a Node.js extension host (`NodeExtHostProcess` + `ext-host-js/vscode-api/`) with Open VSX as the default registry and full local `.vsix` support.
-- **Lightweight & Fast** (performance budgets targeted and tracked via `perf_budgets.rs`, `soak.rs`, `editor_latency.rs`, `large_file.rs`, and `scripts/package.{sh,ps1}`):
+- **Lightweight & Fast** (performance budgets targeted and tracked via `perf_budgets.rs`, `soak.rs`, `editor_perf.rs`, and `scripts/package.{sh,ps1}`):
 
 | Metric | Electron VS Code | RustCode Target Budget | Notes |
 |---|---|---|---|
 | **Cold Start** | 2–5 s | **< 500 ms** p95 | Headless pipeline + desktop startup (`perf_budgets.rs`) |
 | **Idle RAM (empty window)** | 300–400 MB | **< 120 MB** RSS | Real OS RSS via `current_rss_bytes()` |
 | **Active RAM & Soak Stability** | 600–1200 MB | **< 350 MB** RSS (20 mixed files) · soak growth **≤ max(32 MB, 15%)** | 20 open files (50–200 KB) & 2,000-cycle `soak.rs` |
-| **Keystroke Latency** | 5–20 ms | **< 3 ms** p95 | Edit + full workbench frame (`editor_latency.rs`) |
+| **Keystroke Latency** | 5–20 ms | **< 3 ms** p95 | Edit + full workbench frame (`editor_perf.rs`) |
 | **Open 1 MB File** | 100–300 ms | **< 50 ms** p95 | Disk read → ready → first render (`perf_budgets.rs`) |
 | **Workspace Search (100K files)** | 2–10 s | **< 1 s** p95 | Parallel `ignore::WalkBuilder::build_parallel()` + `grep-searcher` |
-| **Frame Pacing / 100 MiB Scroll** | 60 FPS | **< 8.33 ms** p95 (120 FPS) | 1920×1080 & virtualized 100 MiB (`large_file.rs`, real GPU gate in Phase 9) |
+| **Frame Pacing / 100 MiB Scroll** | 60 FPS | **< 8.33 ms** p95 (120 FPS) | 1920×1080 & virtualized 100 MiB (`editor_perf.rs`, real GPU gate in Phase 9) |
 | **Release Binary Size (`rustcode`)** | ~300 MB | **< 80 MB** (`RUSTCODE_BINARY_BUDGET_MB`) | Enforced in `scripts/package.sh` & `scripts/package.ps1` |
 
 ---
@@ -60,11 +60,11 @@ vscode-in-rust/
 │   ├── rustcode-ext-host/      # Layer 4: Manifest loader (40 contribution points + `ExtensionContributionRegistry`), implicit 1.74+ activation, RpcBridge, NodeExtHostProcess + ExtHostSupervisor, 53 ProviderTypes, 21 domain managers, Open VSX marketplace & VSIX installer
 │   ├── rustcode-workbench/     # Layer 3: Flexible `ViewPlacementRegistry` Chrome (Primary/Secondary Sidebar, Panel Top/Maximize, Centered/Zen/Auxiliary Windows), ActivityBar popups, Full Status Bar pickers, Multi-Root `.code-workspace` Explorer + Outline/Local History, Live `.code-search` Search, Scrollable QuickInput, Settings/Keybindings/Welcome/Notification Center, Hierarchy/RefactorPreview/Problems, Full Debug UI (Watch/Breakpoints/Console/Disassembly/Memory), Full Git/Commit Graph/Gutter Diff Peek, Editable 3-Way Merge Editor, Notebook/MarkdownPreview/Webview views
 │   └── rustcode-app/           # Layer 6: CLI, multi-window `winit` desktop host (live Tokio UI runtime, AccessKit, physical scan codes, Zen fullscreen, floating auxiliary OS windows, Windows 11 Snap Layouts, dynamic native menus, `.code-workspace`/config hot-reload/AutoSave wiring), hardened SingleInstanceIpc, Tokio RuntimeLoop, CrashRecovery, Updater, VS Code Migration, benches & tests
-├── ext-host-js/                # Node.js extension host entry (`rpc-bridge.js`, ESM + CJS), `vscode-api/` (14 namespaces incl. `comments`, `vscode 1.100.0`), `node-compat/` (9 test/compat modules), `test.js`
+├── ext-host-js/                # Runtime-only Node.js extension host (`rpc-bridge.js`, ESM + CJS), `vscode-api/` (14 namespaces incl. `comments`, `vscode 1.100.0`), `node-compat/` (9 compat modules)
 ├── resources/                  # 17 built-in themes, 47 `.tmLanguage.json` default grammars + `language-configurations.json`, per-OS keymaps, Codicon & Seti fonts, `vs-seti`/`vs-minimal` + SVG/PNG icon theme support, `de` lang pack, sample extension
 ├── packaging/                  # Windows (Inno Setup, WiX MSI), Linux (deb, rpm, AppImage, Flatpak), macOS (Info.plist, entitlements, CLI launcher)
-├── scripts/                    # Packaging (`package.{sh,ps1}`, `package-installers.{sh,ps1}`), build-size budget, keymap generation
-├── tests/                      # Phase 2 real unmodified Open VSX `.vsix` gate (`phase2-vsix-gate/`) + standalone E2E harnesses (`phase7-e2e` .. `phase13-e2e`, `phase10-ext-compat`)
+├── scripts/                    # Live GUI test runner (`gui-test.js`), packaging (`package.{sh,ps1}`, `package-installers.{sh,ps1}`), build-size budget, keymap generation
+├── tests/                      # Domain-organized test suites: `e2e/` (workspace Rust E2E crate), `js/` (Node 22 `node:test` suites), `gui/` (driver scripts & parity fixtures), `goldens/` (per-OS golden PNGs), `vsix-gate/` (Open VSX `.vsix` catalog)
 ├── docs/                       # Architecture, Extension Compatibility Matrix, Side-by-Side UX Parity Tracker, User/Author/Security/Release guides
 └── rustcode-implementation-plan.md # Master v2.0 1:1 VS Code Parity & Extension Compatibility Plan & Tracker
 ```
@@ -75,7 +75,7 @@ vscode-in-rust/
 
 > **Current v2.0 Status: Phases 1–6 Complete (`M1.1`–`M6.3`); Phases 7–9 Remaining.**
 > - **9 `/rust-anything` Gated `#![forbid(unsafe_code)]` Core Engines (`13,251/13,251` Exact Diff, 0 Dropped, 0 Loosened Flags):** Phase 1 `jsonc_edit.rs` (`1,373`), Phase 3 `scope_matcher.rs` (`3,233`), Phase 4 `tm_engine.rs` (`1,390`, 5/5 vs `vscode-textmate@9.4.0` + `vscode-oniguruma`), `snippets/engine.rs` (`684`), `language_config.rs` (`2,303`), `diff/engine.rs` (`1,195`), `merge.rs` (`601`), Phase 5 `context_key.rs` (`1,159`, 8.0× faster), and `keybindings/mod.rs` (`1,313`, 3.8× faster) — **8,645/8,645** across the 7 new Phase 4–6 engines.
-> - **Final Certification (`main` @ `b6915d0`):** `cargo test --workspace` **1,221 passed, 0 failed, 2 ignored**; `--features desktop` **1,253 passed, 0 failed, 2 ignored**; `cargo clippy --all-targets -- -D warnings` **0 warnings** (default, `--features desktop`, and Linux `x86_64-unknown-linux-gnu`); `node ext-host-js/test.js` **PASS**; `phase2-vsix-gate --offline` **PASS** (`5 passed, 0 failed, 1 live ignored`); `phase13-e2e --tier all` **PASS (Tiers 1–4**, incl. 2,000-line `long.rs` layout `192 ms` / drawing `130 ms`); live desktop `--smoke-screenshot` **PASS** (`1280×800`, `107,740` B, `107` distinct colors).
+> - **Final Certification (`main` @ `b6915d0`):** `cargo test --workspace` **1,221 passed, 0 failed, 2 ignored**; `--features desktop` **1,253 passed, 0 failed, 2 ignored**; `cargo clippy --all-targets -- -D warnings` **0 warnings** (default, `--features desktop`, and Linux `x86_64-unknown-linux-gnu`); JS extension host suite **PASS**; offline Open VSX `.vsix` gate **PASS** (`5 passed, 0 failed, 1 live ignored`); live GUI driver E2E **PASS** (incl. 2,000-line `long.rs` layout `192 ms` / drawing `130 ms`); live desktop `--smoke-screenshot` **PASS** (`1280×800`, `107,740` B, `107` distinct colors). *(Test suites were subsequently unified under `tests/{e2e,js,gui,goldens,vsix-gate}` and `scripts/gui-test.js`.)*
 >
 > **v1.0 Baseline:** Historical v1.0 milestones (original scaffold through Phase 13) are archived in [CHANGELOG.md](CHANGELOG.md). All v1.0 trackers have been cleared and replaced by the code-verified **v2.0 Phases 1–9** below.
 >
@@ -115,7 +115,7 @@ cargo run --bin rustcode -j 2 --features desktop -- --goto src/main.rs:42:10
 
 # GUI smoke screenshot and scripted GUI driver
 cargo run --bin rustcode -j 2 --features desktop -- --gui --smoke-screenshot shot.png .
-node tests/phase13-e2e/runner.js --tier all
+node scripts/gui-test.js
 
 # Custom user-data/extensions directories & extension isolation
 rustcode --user-data-dir /path/to/data --extensions-dir /path/to/exts --disable-extensions ./workspace
@@ -144,49 +144,39 @@ rustcode-server --listen 0.0.0.0:8000 --connection-token-file ~/.rustcode-server
 - `--import-vscode [--from <SOURCE>] [--dry-run]`: Import settings, keybindings, snippets, and extension lists from VS Code, Insiders, VSCodium, or portable installs.
 - `-V, --version` / `-h, --help`: Print version or usage. *(Additional VS Code CLI flags such as `-d`/`--diff`, `-m`/`--merge`, `-w`/`--wait`, `-` stdin, `--profile`, and extension management flags are tracked in v2.0 Phase 8 M8.3.)*
 
-> **Linux Desktop System Dependencies (Ubuntu/Debian):** Building with `--features desktop` on Linux requires `pkg-config`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libxdo-dev`, `libasound2-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, and `libssl-dev`.
+> **Linux Desktop & Headless GUI Dependencies (Ubuntu/Debian):** Building with `--features desktop` on Linux requires `pkg-config`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`, `libxdo-dev`, `libasound2-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, and `libssl-dev`. Headless GPU/GUI tests (`render_smoke`, `--smoke-screenshot`, and `scripts/gui-test.js`) additionally require `xvfb`, `mesa-vulkan-drivers`, `libgl1-mesa-dri`, `fonts-dejavu-core`, and `fonts-noto-cjk`. JS tests and the extension host require **Node.js ≥ 22**.
 
 ---
 
 ## 🧪 Building, Testing, CI & Packaging
 
+RustCode uses **4 canonical verification commands** across a single Cargo workspace (see [.cargo/config.toml](.cargo/config.toml) for thin Cargo aliases and [.agents/rules/testing.md](.agents/rules/testing.md) for test layout conventions):
+
 ```bash
-# Share root target dir across standalone E2E harnesses to minimize build size
-export CARGO_TARGET_DIR="$PWD/target"   # PowerShell: $env:CARGO_TARGET_DIR = "$PWD\target"
-cargo check -j 2 --workspace --all-targets
+# 1. Fast inner loop: unit + consolidated crate integration tests (9 default-member crates)
+cargo test
 
-# Run all workspace unit & integration tests (default headless & desktop feature)
-cargo test -j 2 --workspace
-cargo test -j 2 --workspace --features desktop
+# 2. Full Rust suite including tests/e2e (add --features desktop for GPU/desktop + render_smoke)
+cargo test --workspace
+cargo test-all                           # alias: cargo test --workspace --features desktop
 
-# Extension host Rust compatibility suites, JavaScript suite & real unmodified .vsix gate
-cargo test -j 2 -p rustcode-ext-host --test compat_suite
-cargo test -j 2 -p rustcode-ext-host --test phase2_exthost_suite
-cargo test -j 2 -p rustcode-ext-host --features desktop --test phase2_exthost_suite
-cargo test -j 2 -p rustcode-ext-host --test real_vsix_gate
-node ext-host-js/test.js
-node tests/phase2-vsix-gate/runner.js --offline
-node tests/phase2-vsix-gate/runner.js --live
+# 3. All JavaScript tests (Node 22 built-in runner: ext-host, keymap parity, color tokens)
+node --test "tests/js/**/*.test.js"      # or: npm test
 
-# Standalone E2E suites
-node tests/phase7-e2e/runner.js --tier all
-node tests/phase8-e2e/runner.js --tier all
-node tests/phase9-e2e/runner.js --tier all
-node tests/phase10-ext-compat/runner.js --tier all
-node tests/phase11-e2e/runner.js --tier all
-node tests/phase12-e2e/runner.js --tier all
-node tests/phase13-e2e/runner.js --tier all
+# 4. Live desktop GUI driver E2E + Rust golden PNG assertions (auto-wraps xvfb-run on Linux)
+node scripts/gui-test.js                 # or: npm run test:gui (--syntax-check for fast check)
 
-# Lint (warnings as errors)
-cargo clippy -j 2 --workspace --all-targets -- -D warnings
-cargo clippy -j 2 --workspace --all-targets --features desktop -- -D warnings
-cargo clippy -j 2 --target x86_64-unknown-linux-gnu --workspace --all-targets -- -D warnings
+# Strict lints (warnings as errors via .cargo/config.toml aliases)
+cargo lint                               # clippy --workspace --all-targets --features desktop -- -D warnings
+cargo lint-headless                      # clippy --workspace --all-targets -- -D warnings
 
-# Performance & soak benchmarks
+# Optional live-network Open VSX real .vsix gate (catalog in tests/vsix-gate/catalog.json)
+cargo test -p rustcode-ext-host --test integration vsix_gate:: -- --ignored --nocapture
+
+# Canonical performance & soak benchmarks
 cargo bench -j 2 -p rustcode-app --bench perf_budgets
 cargo bench -j 2 -p rustcode-app --bench soak
-cargo bench -j 2 -p rustcode-editor --bench editor_latency
-cargo bench -j 2 -p rustcode-editor --bench large_file
+cargo bench -j 2 -p rustcode-editor --bench editor_perf
 
 # Distribution bundles & native installers
 ./scripts/package.sh --build --desktop --jobs 2
@@ -195,7 +185,7 @@ pwsh -File ./scripts/package.ps1 -Build -Desktop -Jobs 2
 pwsh -File ./scripts/package-installers.ps1
 ```
 
-> **CI Workflows:** `.github/workflows/ci.yml` automatically runs workspace tests (default + `--features desktop`), `node ext-host-js/test.js`, keymap parity (`tier1_keymap_parity.test.js`), `cargo clippy -D warnings` (default + desktop), and Linux/Windows/macOS desktop builds + GUI smoke screenshots on every push/PR to `main`. Extended E2E suites, benchmarks, and native installers run in `.github/workflows/full-tests.yml`, and tagged releases run via `.github/workflows/release.yml`.
+> **CI Workflows:** `.github/workflows/ci.yml` runs fast Linux checks (headless `clippy`, `node --test "tests/js/**/*.test.js"`, `gui-test.js --syntax-check`) and 3-OS desktop `clippy`, `cargo test --workspace --features desktop`, and `node scripts/gui-test.js` on every push/PR to `main`, plus 3-OS release desktop packaging (including the universal `arm64`+`x86_64` macOS DMG) and `--smoke-screenshot` checks on `main` pushes, manual dispatch, and PRs labeled `release-build`. Nightly and manual full verification (including headless Linux tests, Intel macOS cross-clippy, benchmarks, native installers, build-size gate, and full GUI goldens) runs in `.github/workflows/full-tests.yml`, and tagged releases run via `.github/workflows/release.yml`.
 
 ---
 

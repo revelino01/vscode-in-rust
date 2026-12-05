@@ -10580,13 +10580,8 @@ impl WorkbenchWindow {
     }
 
     pub fn undo_last_workspace_edit(&mut self) -> usize {
-        let undone_stack = self.undo_workspace_edit_live();
-        if undone_stack > 0 {
-            let _ = self.workspace_edit_undo.pop();
-            self.sync_document_lifecycle();
-            self.sync_diagnostics();
-            self.sync_configuration();
-            return undone_stack;
+        if let Some(undone) = self.try_undo_workspace_edit_live() {
+            return undone;
         }
         if let Some(entry) = self.workspace_edit_undo.pop() {
             let restored = self.view.editor_area.restore_workspace_edit_snapshot(&entry);

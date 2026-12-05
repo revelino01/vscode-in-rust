@@ -2,7 +2,7 @@
 
 > **Code-Verified Parity Tracker** comparing RustCode (**v2.0 Phases 1–6 complete**; Phases 7–9 remain open) against Microsoft VS Code (`1.149.0` / `1.95+`). Legacy v1.0 audit tables have been cleared.
 >
-> **Latest Live Desktop Verification (`main` @ `b6915d0`):** `cargo test --workspace` **1,221 passed** (`--features desktop` **1,253 passed**, 0 failed, 2 ignored); `clippy -D warnings` **0 warnings** (default, desktop, Linux `x86_64-unknown-linux-gnu`); `node tests/phase13-e2e/runner.js --tier all` **PASS (Tiers 1–4**, incl. `toggleFullScreen` & 2,000-line `long.rs` layout `192 ms` / drawing `130 ms`); live swapchain `--smoke-screenshot` **PASS** (`1280×800`, `107,740` B, `107` distinct colors).
+> **Latest Live Desktop Verification (`main` @ `b6915d0`):** `cargo test --workspace` **1,221 passed** (`--features desktop` **1,253 passed**, 0 failed, 2 ignored); `clippy -D warnings` **0 warnings** (default, desktop, Linux `x86_64-unknown-linux-gnu`); live GUI driver E2E (`node scripts/gui-test.js`) **PASS** (incl. `toggleFullScreen` & 2,000-line `long.rs` layout `192 ms` / drawing `130 ms`); live swapchain `--smoke-screenshot` **PASS** (`1280×800`, `107,740` B, `107` distinct colors).
 >
 > **Status Legend:** `parity` = behaves like VS Code in live desktop use · `partial` = works with documented gaps · `broken/unwired` = implemented in crates/tests but broken or disconnected in the live desktop app · `missing` = not implemented · `out of scope` = explicitly excluded from v2.0.
 

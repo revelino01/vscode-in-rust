@@ -1212,9 +1212,10 @@ impl WorkbenchWindow {
         }
     }
 
-    /// Undo the most recent cross-file edit transaction (Rename / WorkspaceEdit / Replace All)
-    /// across both open `EditorView` buffers and on-disk workspace files.
-    pub fn undo_workspace_edit_live(&mut self) -> usize {
+    /// Attempt to undo the most recent cross-file edit transaction from
+    /// `rustcode_editor::WorkspaceUndoStack`, reconciling any paired filesystem-level
+    /// snapshot operations (created/deleted/renamed files) recorded in `workspace_edit_undo`.
+    pub(super) fn try_undo_workspace_edit_live(&mut self) -> Option<usize> {
         // First try the `rustcode_editor::WorkspaceUndoStack` for full redo support across files.
         let mut docs_map: HashMap<String, Arc<parking_lot::RwLock<TextDocument>>> = HashMap::new();
         let mut disk_targets: Vec<(String, PathBuf)> = Vec::new();
@@ -1243,29 +1244,91 @@ impl WorkbenchWindow {
                 }
             }
         }
-        if let Some(outcome) = self.workspace_undo_stack.undo_documents(&docs_map) {
-            for (uri, path) in disk_targets {
-                if outcome.affected_docs.contains(&uri) {
-                    if let Some(doc) = docs_map.get(&uri) {
-                        let text = doc.read().text();
-                        let _ = self.file_system.write_atomic_sync(&path, &text);
-                    }
+        let outcome = self.workspace_undo_stack.undo_documents(&docs_map)?;
+        for (uri, path) in disk_targets {
+            if outcome.affected_docs.contains(&uri) {
+                if let Some(doc) = docs_map.get(&uri) {
+                    let text = doc.read().text();
+                    let _ = self.file_system.write_atomic_sync(&path, &text);
                 }
             }
-            for uri in &outcome.affected_docs {
-                self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
-                    ed.sync_external_document_change();
-                    ed.recompute_folding();
-                });
-            }
-            // Keep legacy `workspace_edit_undo` stack in sync when it also holds the entry.
-            let _ = self.workspace_edit_undo.pop();
-            self.view.editor_area.sync_dirty_states();
-            self.sync_document_lifecycle();
-            self.sync_diagnostics();
-            self.sync_configuration();
-            return outcome.affected_docs.len();
         }
+        for uri in &outcome.affected_docs {
+            self.view.editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+                ed.sync_external_document_change();
+                ed.recompute_folding();
+            });
+        }
+
+        // Reconcile the paired `workspace_edit_undo` snapshot (if this transaction came from
+        // `apply_workspace_edit_with_undo`) so structural filesystem operations such as
+        // `CreateFile` / `DeleteFile` / `RenameFile` are also reverted atomically.
+        let matches_top = self.workspace_edit_undo.peek().is_some_and(|top| {
+            outcome.label.as_deref() == Some(top.label.as_str())
+                && outcome
+                    .affected_docs
+                    .iter()
+                    .chain(outcome.skipped_docs.iter())
+                    .all(|uri| top.snapshots.iter().any(|s| &s.uri == uri))
+        });
+        let matching_entry = if matches_top {
+            self.workspace_edit_undo.pop()
+        } else {
+            None
+        };
+        let mut restored_extra = 0usize;
+        if let Some(entry) = matching_entry {
+            let mut counted_remainder = Vec::new();
+            let mut uncounted_cleanup = Vec::new();
+            for snap in entry.snapshots {
+                let was_affected = outcome.affected_docs.contains(&snap.uri);
+                let was_skipped = outcome.skipped_docs.contains(&snap.uri);
+                if !snap.existed_before && !snap.was_open {
+                    if was_affected {
+                        uncounted_cleanup.push(snap);
+                    } else {
+                        counted_remainder.push(snap);
+                    }
+                } else if snap.existed_before
+                    && !was_affected
+                    && (!was_skipped || snap.path.as_ref().is_some_and(|p| !p.exists()))
+                {
+                    counted_remainder.push(snap);
+                }
+            }
+            if !uncounted_cleanup.is_empty() {
+                let cleanup_entry = crate::refactor_preview::WorkspaceEditUndoEntry {
+                    label: entry.label.clone(),
+                    snapshots: uncounted_cleanup,
+                };
+                let _ = self
+                    .view
+                    .editor_area
+                    .restore_workspace_edit_snapshot(&cleanup_entry);
+            }
+            if !counted_remainder.is_empty() {
+                let extra_entry = crate::refactor_preview::WorkspaceEditUndoEntry {
+                    label: entry.label,
+                    snapshots: counted_remainder,
+                };
+                restored_extra = self
+                    .view
+                    .editor_area
+                    .restore_workspace_edit_snapshot(&extra_entry);
+            }
+        }
+
+        self.view.editor_area.sync_dirty_states();
+        self.view.editor_area.sync_breadcrumbs(None);
+        self.sync_document_lifecycle();
+        self.sync_diagnostics();
+        self.sync_configuration();
+        Some(outcome.affected_docs.len() + restored_extra)
+    }
+
+    /// Undo the most recent cross-file edit transaction (Rename / WorkspaceEdit / Replace All)
+    /// across both open `EditorView` buffers and on-disk workspace files.
+    pub fn undo_workspace_edit_live(&mut self) -> usize {
         self.undo_last_workspace_edit()
     }
 
@@ -1960,6 +2023,109 @@ mod tests {
         assert!(win.undo_last_workspace_edit() >= 2);
         assert_eq!(win.view.editor_area.editors[&uri_a].text(), "let bar = 1;\n");
         assert_eq!(win.view.editor_area.editors[&uri_b].text(), "let bar = 2;\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workspace_edit_undo_removes_created_files_and_preserves_stack_order() {
+        use rustcode_protocols::lsp::{
+            DocumentChange, OptionalVersionedTextDocumentIdentifier, TextDocumentEdit,
+        };
+
+        let dir = make_phase4_temp_dir("ws_undo_create_delete");
+        let file_a = dir.join("a.rs");
+        let file_b = dir.join("b.rs");
+        let created = dir.join("generated.rs");
+        let deleted = dir.join("obsolete.rs");
+        std::fs::write(&file_a, "pub fn old_fn() {}\n").unwrap();
+        std::fs::write(&file_b, "pub fn call() { old_fn(); }\n").unwrap();
+        std::fs::write(&deleted, "pub const LEGACY: usize = 1;\n").unwrap();
+
+        let mut win = WorkbenchWindow::default();
+        win.open_workspace(&dir);
+        assert!(win.open_path(&file_a, false));
+        assert!(win.open_path(&file_b, false));
+
+        // Empty-stack undo must return 0 cleanly without recursing.
+        assert_eq!(win.undo_last_workspace_edit(), 0);
+        assert_eq!(win.undo_workspace_edit_live(), 0);
+
+        let uri_a = rustcode_platform::path_to_file_uri(&file_a);
+        let uri_b = rustcode_platform::path_to_file_uri(&file_b);
+        let uri_created = rustcode_platform::path_to_file_uri(&created);
+        let uri_deleted = rustcode_platform::path_to_file_uri(&deleted);
+
+        let edit = WorkspaceEdit {
+            changes: None,
+            document_changes: Some(vec![
+                DocumentChange::CreateFile { uri: uri_created },
+                DocumentChange::DeleteFile { uri: uri_deleted },
+                DocumentChange::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: uri_a.clone(),
+                        version: None,
+                    },
+                    edits: vec![LspTextEdit {
+                        range: LspRange::new(LspPosition::new(0, 7), LspPosition::new(0, 13)),
+                        new_text: "new_fn".to_string(),
+                    }],
+                }),
+                DocumentChange::Edit(TextDocumentEdit {
+                    text_document: OptionalVersionedTextDocumentIdentifier {
+                        uri: uri_b.clone(),
+                        version: None,
+                    },
+                    edits: vec![LspTextEdit {
+                        range: LspRange::new(LspPosition::new(0, 16), LspPosition::new(0, 22)),
+                        new_text: "new_fn".to_string(),
+                    }],
+                }),
+            ]),
+        };
+
+        assert!(win.apply_workspace_edit_with_undo("Refactor Rename", &edit) >= 4);
+        assert!(created.exists());
+        assert!(!deleted.exists());
+        assert_eq!(win.view.editor_area.editors[&uri_a].text(), "pub fn new_fn() {}\n");
+        assert_eq!(
+            win.view.editor_area.editors[&uri_b].text(),
+            "pub fn call() { new_fn(); }\n"
+        );
+
+        // Interleave a Replace All transaction (only pushed to `workspace_undo_stack`):
+        // undoing Replace All MUST NOT pop or touch the earlier WorkspaceEdit snapshot.
+        win.view.search_view.query.query = "new_fn".to_string();
+        win.view.search_view.replace_text = "latest_fn".to_string();
+        let replace_out = win.execute_workspace_replace().unwrap();
+        assert_eq!(replace_out.files_modified, 2);
+        assert_eq!(
+            win.view.editor_area.editors[&uri_a].text(),
+            "pub fn latest_fn() {}\n"
+        );
+
+        // 1st undo reverts Replace All only; `created` remains on disk.
+        assert_eq!(win.undo_last_workspace_edit(), 2);
+        assert!(created.exists());
+        assert!(!deleted.exists());
+        assert_eq!(win.view.editor_area.editors[&uri_a].text(), "pub fn new_fn() {}\n");
+
+        // 2nd undo reverts WorkspaceEdit text buffers, deletes `created`, and restores `deleted`.
+        let reverted = win.undo_last_workspace_edit();
+        assert!(reverted >= 4);
+        assert!(!created.exists());
+        assert_eq!(
+            std::fs::read_to_string(&deleted).unwrap(),
+            "pub const LEGACY: usize = 1;\n"
+        );
+        assert_eq!(win.view.editor_area.editors[&uri_a].text(), "pub fn old_fn() {}\n");
+        assert_eq!(
+            win.view.editor_area.editors[&uri_b].text(),
+            "pub fn call() { old_fn(); }\n"
+        );
+
+        // Stacks are now empty again; further undo returns 0 cleanly.
+        assert_eq!(win.undo_last_workspace_edit(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

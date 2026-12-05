@@ -6,6 +6,13 @@ use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
+/// Default fraction of pixels allowed to differ from a golden baseline PNG (1%).
+pub const DEFAULT_GOLDEN_MAX_DIFF: f64 = 0.01;
+
+fn default_golden_max_diff() -> f64 {
+    DEFAULT_GOLDEN_MAX_DIFF
+}
+
 /// One step, written as a single-key object such as `{"key": "ctrl+p"}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -38,6 +45,12 @@ pub enum DriverStep {
     AssertMaxFrameMs(f64),
     /// Save a PNG next to the report.
     Screenshot(String),
+    /// Capture the live window scene and compare against `tests/goldens/<os>/<name>.png`.
+    AssertGolden {
+        name: String,
+        #[serde(default = "default_golden_max_diff")]
+        max_diff_fraction: f64,
+    },
     /// Ask for a window of this logical size.
     Resize { width: f32, height: f32 },
     AssertWindowSize { width: f32, height: f32 },
@@ -150,5 +163,30 @@ mod tests {
         );
         assert!(key_event("ctrl+nothing").is_err());
         assert_eq!(report_path(Path::new("a/b.json")), PathBuf::from("a/b.report.json"));
+    }
+
+    #[test]
+    fn test_parse_assert_golden_default_and_custom_threshold() {
+        let steps = parse_script(
+            r#"[
+                {"assert_golden": {"name": "editor"}},
+                {"assert_golden": {"name": "unicode", "max_diff_fraction": 0.001}}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            steps[0],
+            DriverStep::AssertGolden {
+                name: "editor".to_string(),
+                max_diff_fraction: DEFAULT_GOLDEN_MAX_DIFF,
+            }
+        );
+        assert_eq!(
+            steps[1],
+            DriverStep::AssertGolden {
+                name: "unicode".to_string(),
+                max_diff_fraction: 0.001,
+            }
+        );
     }
 }

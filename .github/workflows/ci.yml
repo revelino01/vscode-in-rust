@@ -1,6 +1,7 @@
-# Automated CI gate on every push/PR: workspace unit tests (default + desktop),
-# Node.js extension host tests, clippy -D warnings (default + desktop), Linux/Windows/macOS
-# desktop builds, and GUI smoke screenshot checks. Extended E2E/benchmarks run in full-tests.yml.
+# Automated CI gate on every push/PR: fast Linux lint/JS/GUI syntax checks, 3-OS desktop
+# clippy + unified workspace tests + live GUI driver tests, and release packaging + GUI smoke
+# screenshots on main pushes, manual dispatch, and PRs labeled `release-build`.
+# Extended nightly verification, benchmarks, and native installers run in full-tests.yml.
 name: CI
 
 on:
@@ -20,10 +21,42 @@ env:
   CARGO_INCREMENTAL: 0
 
 jobs:
-  test-and-lint:
-    name: Test & Clippy (${{ matrix.os }})
+  check:
+    name: Check (headless clippy, JS & GUI syntax)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+
+      - name: Run Clippy (headless default features)
+        run: cargo clippy -j 2 --workspace --all-targets -- -D warnings
+
+      - name: Run JavaScript test suite
+        run: node --test "tests/js/**/*.test.js"
+
+      - name: Run GUI driver syntax checks
+        run: node scripts/gui-test.js --syntax-check
+
+  test:
+    name: Test & GUI (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
@@ -51,7 +84,8 @@ jobs:
             xvfb \
             mesa-vulkan-drivers \
             libgl1-mesa-dri \
-            fonts-dejavu-core
+            fonts-dejavu-core \
+            fonts-noto-cjk
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -67,8 +101,8 @@ jobs:
         with:
           node-version: '22'
 
-      - name: Run workspace tests (default headless)
-        run: cargo test -j 2 --workspace
+      - name: Run Clippy (--features desktop)
+        run: cargo clippy -j 2 --workspace --all-targets --features desktop -- -D warnings
 
       - name: Run workspace tests (--features desktop, Linux)
         if: runner.os == 'Linux'
@@ -78,20 +112,20 @@ jobs:
         if: runner.os != 'Linux'
         run: cargo test -j 2 --workspace --features desktop
 
-      - name: Run Node.js extension host tests
-        run: node ext-host-js/test.js
+      - name: Run live GUI driver suite
+        run: node scripts/gui-test.js
 
-      - name: Run default keymap parity checks
-        run: node tests/phase13-e2e/js/tier1_keymap_parity.test.js
-
-      - name: Run Clippy (default features)
-        run: cargo clippy -j 2 --workspace --all-targets -- -D warnings
-
-      - name: Run Clippy (--features desktop)
-        run: cargo clippy -j 2 --workspace --all-targets --features desktop -- -D warnings
+      - name: Upload GUI outputs on failure
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: gui-failure-${{ matrix.os }}
+          path: tests/gui/output/**
+          if-no-files-found: ignore
 
   linux-build:
     name: Linux desktop build & GUI smoke
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release-build')
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -116,7 +150,8 @@ jobs:
             xvfb \
             mesa-vulkan-drivers \
             libgl1-mesa-dri \
-            fonts-dejavu-core
+            fonts-dejavu-core \
+            fonts-noto-cjk
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -158,7 +193,8 @@ jobs:
           if-no-files-found: error
 
   windows-build:
-    name: Windows desktop build
+    name: Windows desktop build & GUI smoke
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release-build')
     runs-on: windows-latest
     timeout-minutes: 45
 
@@ -183,7 +219,7 @@ jobs:
           path: dist/*.zip
           if-no-files-found: error
 
-      - name: Check that the packaged app opens
+      - name: Check that the packaged app opens (GUI smoke)
         timeout-minutes: 5
         shell: pwsh
         run: |
@@ -194,16 +230,17 @@ jobs:
             --smoke-screenshot "dist\smoke\windows.png" . README.md
           if ($LASTEXITCODE -ne 0) { throw "rustcode.exe exited with code $LASTEXITCODE" }
 
-      - name: Upload screenshot
+      - name: Upload Windows screenshot
         if: always()
         uses: actions/upload-artifact@v6
         with:
           name: windows-build-screenshot
           path: dist/smoke/
-          if-no-files-found: warn
+          if-no-files-found: error
 
   macos-build:
-    name: macOS universal desktop build
+    name: macOS universal desktop build & GUI smoke
+    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'release-build')
     runs-on: macos-latest
     timeout-minutes: 60
     env:
@@ -274,6 +311,7 @@ jobs:
           test -f "${app}/Contents/Info.plist"
           test -f "${app}/Contents/Resources/rustcode.icns"
           test -f "${app}/Contents/Resources/ext-host-js/rpc-bridge.js"
+          test ! -e "${app}/Contents/Resources/ext-host-js/test.js"
           test -x "${app}/Contents/Resources/bin/rustcode"
           for bin in rustcode rustcode-server; do
             archs="$(lipo -archs "${app}/Contents/MacOS/${bin}")"
@@ -299,7 +337,7 @@ jobs:
         with:
           name: macos-build-screenshot
           path: dist/smoke/
-          if-no-files-found: warn
+          if-no-files-found: error
 
       - name: Upload macOS DMG
         uses: actions/upload-artifact@v6

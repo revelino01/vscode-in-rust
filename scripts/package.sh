@@ -203,7 +203,10 @@ if [ -d "${REPO_ROOT}/resources" ]; then
 fi
 
 if [ -d "${REPO_ROOT}/ext-host-js" ]; then
-    cp -r "${REPO_ROOT}/ext-host-js/"* "${BUNDLE_DIR}/ext-host-js/"
+    cp "${REPO_ROOT}/ext-host-js/package.json" "${BUNDLE_DIR}/ext-host-js/"
+    cp "${REPO_ROOT}/ext-host-js/rpc-bridge.js" "${BUNDLE_DIR}/ext-host-js/"
+    cp -r "${REPO_ROOT}/ext-host-js/vscode-api" "${BUNDLE_DIR}/ext-host-js/"
+    cp -r "${REPO_ROOT}/ext-host-js/node-compat" "${BUNDLE_DIR}/ext-host-js/"
 fi
 
 # Bundle desktop entry (Linux only)

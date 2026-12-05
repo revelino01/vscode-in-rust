@@ -7,6 +7,7 @@ pub mod file_icons;
 pub mod font;
 pub mod geometry;
 pub mod markdown;
+pub mod png_diff;
 pub mod scene;
 pub mod surface;
 pub mod svg;
@@ -47,6 +48,10 @@ pub use markdown::{
     MarkdownRenderOptions, MarkdownRenderResult, MarkdownSurfaceState, MdBlock, MdInline,
     MdListItem, TableAlign,
 };
+pub use png_diff::{
+    compare_or_update_golden, diff_rgba, read_png_rgba, write_png_rgba, GoldenOutcome,
+    DEFAULT_GOLDEN_CHANNEL_TOLERANCE,
+};
 pub use scene::{
     GlyphRun, ImageData, ImageQuad, LineCap, LineJoin, Quad, RoundedShadow, Scene, SceneNode,
     Shadow, StrokeStyle, VectorPath,
@@ -72,6 +77,6 @@ pub use wgpu_surface::{
 };
 #[cfg(feature = "desktop")]
 pub use wgpu_surface::{
-    create_configured_font_system, desktop_text_measurer, read_png_rgba, CosmicTextMeasurer,
-    ShapedGlyphInfo, ShapedGlyphRun, TextShaper, WgpuRenderSurface,
+    create_configured_font_system, desktop_text_measurer, CosmicTextMeasurer, ShapedGlyphInfo,
+    ShapedGlyphRun, TextShaper, WgpuRenderSurface,
 };

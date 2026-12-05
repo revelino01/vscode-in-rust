@@ -15,31 +15,8 @@ use rustcode_terminal::{HeadlessPtyBackend, PtyBackend, PtySpawner};
 use rustcode_workbench::{FocusedRegion, WorkbenchWindow, Workspace};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-
-struct TempDirGuard {
-    path: PathBuf,
-}
-
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp soak directory");
-        Self { path: dir }
-    }
-
-    fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
-}
 
 struct HeadlessPtySpawner;
 
@@ -205,16 +182,16 @@ fn run_soak() -> Result<(), String> {
     println!(" RustCode Phase 12 M1 Soak Test ({iterations} iterations)");
     println!("==========================================================================================");
 
-    let tmp_guard = TempDirGuard::new("rustcode-soak");
+    let tmp_dir = tempfile::tempdir().expect("create temp soak directory");
     for idx in 0..8 {
-        let p = tmp_guard.path().join(format!("ws_file_{idx}.rs"));
+        let p = tmp_dir.path().join(format!("ws_file_{idx}.rs"));
         fs::write(&p, format!("pub fn sample_{idx}() -> usize {{ {idx} }}\n"))
             .expect("write soak workspace file");
     }
 
     let ctx = RustCodeContext::new();
     let mut window = ctx.create_window();
-    window.view.workspace = Workspace::from_folder(tmp_guard.path().to_path_buf());
+    window.view.workspace = Workspace::from_folder(tmp_dir.path().to_path_buf());
     window
         .view
         .terminal_panel
@@ -235,7 +212,7 @@ fn run_soak() -> Result<(), String> {
             &ctx,
             &mut window,
             &mut surface,
-            tmp_guard.path(),
+            tmp_dir.path(),
             baseline,
             i,
         );
@@ -248,7 +225,7 @@ fn run_soak() -> Result<(), String> {
             &ctx,
             &mut window,
             &mut surface,
-            tmp_guard.path(),
+            tmp_dir.path(),
             baseline,
             warmup_iters + i,
         );

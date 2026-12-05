@@ -4,7 +4,7 @@
   "description": "JavaScript vscode.* API shim and Node.js compatibility layer for RustCode",
   "main": "vscode-api/index.js",
   "scripts": {
-    "test": "node test.js"
+    "test": "node --test \"../tests/js/**/*.test.js\""
   },
   "author": "RustCode Contributors",
   "license": "MIT"

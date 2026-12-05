@@ -63,7 +63,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $BundleDir "resources") | O
 New-Item -ItemType Directory -Force -Path (Join-Path $BundleDir "ext-host-js") | Out-Null
 
 $TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
-$ReleaseBin = Join-Path $TargetDir "release\rustcode.exe"
+$PreferredReleaseDir = if ($env:RUSTCODE_RELEASE_DIR) { $env:RUSTCODE_RELEASE_DIR } else { Join-Path $TargetDir "release" }
+$ReleaseBin = Join-Path $PreferredReleaseDir "rustcode.exe"
 if (-not (Test-Path $ReleaseBin)) {
     $ReleaseBin = Join-Path $RepoRoot "target\release\rustcode.exe"
 }
@@ -79,6 +80,9 @@ if (Test-Path $ReleaseBin) {
     $ReleaseDir = Split-Path -Parent $ReleaseBin
     # Headless remote server (Remote-SSH / Dev Containers / tunnels).
     $ServerBin = Join-Path $ReleaseDir "rustcode-server.exe"
+    if (-not (Test-Path $ServerBin)) {
+        $ServerBin = Join-Path $RepoRoot "target\release\rustcode-server.exe"
+    }
     if (Test-Path $ServerBin) {
         Copy-Item -Path $ServerBin -Destination (Join-Path $BundleDir "bin\rustcode-server.exe")
     }
@@ -139,7 +143,15 @@ if (Test-Path $ResourcesDir) {
 
 $ExtHostJsDir = Join-Path $RepoRoot "ext-host-js"
 if (Test-Path $ExtHostJsDir) {
-    Copy-Item -Path (Join-Path $ExtHostJsDir "*") -Destination (Join-Path $BundleDir "ext-host-js") -Recurse -Force
+    $BundleExtHostDir = Join-Path $BundleDir "ext-host-js"
+    foreach ($item in @("package.json", "rpc-bridge.js", "vscode-api", "node-compat")) {
+        $src = Join-Path $ExtHostJsDir $item
+        if (Test-Path $src) {
+            Copy-Item -Path $src -Destination $BundleExtHostDir -Recurse -Force
+        } else {
+            throw "Required ext-host-js runtime item missing: '$src'"
+        }
+    }
 }
 
 Compress-Archive -Path $BundleDir -DestinationPath $ZipPath -Force

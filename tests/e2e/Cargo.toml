@@ -1,0 +1,72 @@
+[package]
+name = "rustcode-e2e"
+version = "0.1.0"
+edition = "2021"
+publish = false
+autotests = false
+
+[features]
+default = []
+desktop = [
+    "rustcode-app/desktop",
+    "rustcode-workbench/desktop",
+    "rustcode-platform/desktop",
+    "rustcode-editor/desktop",
+    "rustcode-ext-host/desktop",
+    "dep:winit",
+]
+
+[lib]
+path = "src/lib.rs"
+test = false
+
+# Helper binaries for loopback Remote-SSH E2E tests (no unit tests inside).
+[[bin]]
+name = "fake-ssh"
+path = "src/bin/fake-ssh.rs"
+test = false
+
+[[bin]]
+name = "e2e-rustcode-server"
+path = "src/bin/e2e-rustcode-server.rs"
+test = false
+
+# Domain-organized cross-crate E2E test binaries.
+[[test]]
+name = "workbench"
+path = "tests/workbench.rs"
+
+[[test]]
+name = "ext_host"
+path = "tests/ext_host.rs"
+
+# Isolated binary for tests mutating RUSTCODE_SSH_BIN / FAKE_SSH_* env vars.
+[[test]]
+name = "remote"
+path = "tests/remote.rs"
+
+# Isolated binary for tests installing a process-global std::panic::set_hook.
+[[test]]
+name = "crash_recovery"
+path = "tests/crash_recovery.rs"
+
+[dependencies]
+rustcode-app = { path = "../../crates/rustcode-app" }
+rustcode-workbench = { path = "../../crates/rustcode-workbench" }
+rustcode-editor = { path = "../../crates/rustcode-editor" }
+rustcode-ext-host = { path = "../../crates/rustcode-ext-host" }
+rustcode-platform = { path = "../../crates/rustcode-platform" }
+rustcode-protocols = { path = "../../crates/rustcode-protocols" }
+rustcode-remote = { path = "../../crates/rustcode-remote" }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+winit = { version = "0.30", optional = true }
+zip = { workspace = true }
+
+[dev-dependencies]
+rustcode-base = { path = "../../crates/rustcode-base" }
+rustcode-terminal = { path = "../../crates/rustcode-terminal" }
+accesskit = "0.25.2"
+encoding_rs = "0.8"
+parking_lot = { workspace = true }
+tokio = { workspace = true, features = ["full"] }

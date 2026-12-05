@@ -21,9 +21,10 @@ use rustcode_platform::backups::BackupService;
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::os_ux::{AppPaths, ClipboardBackend, FileDialogBackend};
 use rustcode_platform::render::{
-    sanitize_scale_factor, ClickTracker, CursorShape, EventResult, GlyphRun, InputEvent, KeyCode,
-    KeyEvent, MouseButton, MouseEvent, MouseMoveEvent, Point, Rect, RenderFrameStats,
-    RenderSurface, Rgba, Scene, ScrollEvent, WgpuRenderSurface,
+    compare_or_update_golden, sanitize_scale_factor, write_png_rgba, ClickTracker, CursorShape,
+    EventResult, GlyphRun, GoldenOutcome, InputEvent, KeyCode, KeyEvent, MouseButton, MouseEvent,
+    MouseMoveEvent, Point, Rect, RenderFrameStats, RenderSurface, Rgba, Scene, ScrollEvent,
+    WgpuRenderSurface, DEFAULT_GOLDEN_CHANNEL_TOLERANCE,
 };
 use rustcode_platform::storage::{
     load_window_state, sanitize_window_state, save_window_state, PersistedWindowState,
@@ -1819,12 +1820,14 @@ pub fn verify_live_swapchain_frame(
     Ok(())
 }
 
-/// Verify the live desktop wgpu swapchain presented healthy non-empty frames and save the
-/// exact presented swapchain scene as a PNG after confirming readback parity.
-fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Result<(), String> {
-    // If called outside RedrawRequested (e.g. DriverStep::Screenshot) or when UI state changed
-    // since the last present, submit a fresh frame to the live desktop swapchain first so we
-    // always verify and capture the up-to-date real swapchain path.
+/// Verify the live desktop wgpu swapchain presented healthy non-empty frames and read back the
+/// exact presented swapchain scene as `(physical_width, physical_height, rgba)`.
+fn capture_verified_frame_rgba(
+    win: &mut ManagedDesktopWindow,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    // If called outside RedrawRequested (e.g. DriverStep::Screenshot / AssertGolden) or when UI
+    // state changed since the last present, submit a fresh frame to the live desktop swapchain
+    // first so we always verify and capture the up-to-date real swapchain path.
     if win.last_presented_scene.is_none() || win.damage.is_damaged() {
         if let Some(surface) = &mut win.surface {
             let sz = surface.size();
@@ -1880,11 +1883,55 @@ fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Resu
         live_report.stats.draw_calls
     ));
 
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("Cannot create {}: {e}", parent.display()))?;
+    Ok((phys_w, phys_h, rgba))
+}
+
+/// Verify the live desktop wgpu swapchain presented healthy non-empty frames and save the
+/// exact presented swapchain scene as a PNG after confirming readback parity.
+fn capture_smoke_screenshot(win: &mut ManagedDesktopWindow, path: &Path) -> Result<(), String> {
+    let (phys_w, phys_h, rgba) = capture_verified_frame_rgba(win)?;
+    write_png_rgba(path, phys_w, phys_h, &rgba)
+}
+
+fn env_flag_enabled(var: &str) -> bool {
+    std::env::var(var).ok().is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+    })
+}
+
+fn resolve_goldens_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("RUSTCODE_GOLDENS_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
     }
-    readback.save_png(path)
+    if let Some(candidate) = std::env::current_dir()
+        .ok()
+        .map(|cwd| cwd.join("tests").join("goldens"))
+        .filter(|p| p.is_dir())
+    {
+        return candidate;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("goldens")
+}
+
+fn golden_file_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+    {
+        return Err(format!("Invalid golden name '{name}'"));
+    }
+    if trimmed.ends_with(".png") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{trimmed}.png"))
+    }
 }
 
 /// Progress through a `--test-driver` script; one step runs per runtime tick.
@@ -2360,6 +2407,45 @@ fn run_driver_step(
             win.last_presented_scene = None;
             capture_smoke_screenshot(win, &path)?;
             Ok(path.display().to_string())
+        }
+        DriverStep::AssertGolden {
+            name,
+            max_diff_fraction,
+        } => {
+            let file_name = golden_file_name(name)?;
+            let golden_path = resolve_goldens_root()
+                .join(std::env::consts::OS)
+                .join(&file_name);
+            let actual_path = driver.report_path.with_file_name(&file_name);
+            // Force a fresh live swapchain frame reflecting the latest driver state.
+            win.last_presented_scene = None;
+            let (phys_w, phys_h, rgba) = capture_verified_frame_rgba(win)?;
+            let update_golden = env_flag_enabled("RUSTCODE_UPDATE_GOLDENS");
+            let require_golden = env_flag_enabled("RUSTCODE_REQUIRE_GOLDENS");
+            match compare_or_update_golden(
+                &golden_path,
+                &actual_path,
+                phys_w,
+                phys_h,
+                &rgba,
+                DEFAULT_GOLDEN_CHANNEL_TOLERANCE,
+                *max_diff_fraction,
+                update_golden,
+                require_golden,
+            )? {
+                GoldenOutcome::Updated => Ok(format!("updated golden {}", golden_path.display())),
+                GoldenOutcome::Recorded => Ok(format!(
+                    "no golden {}; recorded actual {}",
+                    golden_path.display(),
+                    actual_path.display()
+                )),
+                GoldenOutcome::Matched { diff_fraction } => Ok(format!(
+                    "matched golden {} ({:.3}% diff <= {:.3}%)",
+                    golden_path.display(),
+                    diff_fraction * 100.0,
+                    max_diff_fraction * 100.0
+                )),
+            }
         }
     }
 }
@@ -5456,5 +5542,16 @@ mod tests {
         assert_eq!(restored.text(), "edited in split");
         assert_eq!(restored.primary_position(), rustcode_editor::Position::new(0, 6));
         assert!(restored.is_dirty());
+    }
+
+    #[test]
+    fn test_golden_file_name_normalization_and_validation() {
+        assert_eq!(golden_file_name("editor").unwrap(), "editor.png");
+        assert_eq!(golden_file_name("editor.png").unwrap(), "editor.png");
+        assert_eq!(golden_file_name("  no-sidebar  ").unwrap(), "no-sidebar.png");
+        assert!(golden_file_name("").is_err());
+        assert!(golden_file_name("../escape").is_err());
+        assert!(golden_file_name("nested/path").is_err());
+        assert!(golden_file_name("nested\\path").is_err());
     }
 }

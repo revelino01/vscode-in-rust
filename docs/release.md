@@ -10,14 +10,16 @@ the update feed the built-in updater reads.
 2. Commit, then tag and push: `git tag -a v1.2.3 -m "RustCode 1.2.3" && git push origin v1.2.3`.
    Tags with a pre-release suffix (`v1.3.0-beta.1`) publish to the **insiders** channel and are
    marked as pre-releases; plain versions publish to **stable**.
-3. `.github/workflows/release.yml` then, per platform (`win32-x64`, `linux-x64`, `darwin-arm64`,
-   `darwin-x64`):
+3. `.github/workflows/release.yml` then builds `win32-x64`, `linux-x64`, and universal macOS
+   (`aarch64-apple-darwin` + `x86_64-apple-darwin`):
    - builds `rustcode` and `rustcode-server` with `--features rustcode-app/desktop`;
-   - packages the portable bundle with `scripts/package.sh` / `scripts/package.ps1`
-     (`.tar.gz` / `.zip`; this is also the self-update package);
+   - packages portable bundles with `scripts/package.sh` / `scripts/package.ps1`
+     (`.zip` on Windows, `.tar.gz` on Linux and per-arch `darwin-arm64` / `darwin-x64` for the
+     self-update feed) and runs a `--version` + `--smoke-screenshot` sanity check;
    - builds installers with `scripts/package-installers.sh` / `scripts/package-installers.ps1`:
      Inno Setup `.exe`, WiX `.msi` and `winget` manifests on Windows; `.deb`, `.rpm` and
-     `.AppImage` on Linux; `RustCode.app` (zipped) and `.dmg` on macOS; plus `SHA256SUMS`.
+     `.AppImage` on Linux; universal (`arm64` + `x86_64` via `lipo`) `RustCode.app.zip` and
+     `RustCode-<version>-macos-universal.dmg` on macOS; plus a merged `SHA256SUMS`.
 4. The `publish` job builds `rustcode-update-tool`, creates deltas from the previous release's
    packages, writes `manifest-<channel>.json`, signs it, and publishes everything as a GitHub
    Release.

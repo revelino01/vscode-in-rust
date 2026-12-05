@@ -8,10 +8,10 @@
 // writing). Bindings RustCode already ships are kept as they are. For every command that
 // RustCode registers and has no binding for yet, VS Code's keys are added, unless the key is
 // already taken. Bindings then take VS Code's `when` clause when RustCode publishes every
-// context key in it; the others are listed in fixtures/when-differences.json.
+// context key in it; the others are listed in tests/gui/fixtures/when-differences.json.
 //
 // Writes resources/default-keymaps/<os>.json and, for the parity tests, VS Code's keys of the
-// same commands to tests/phase13-e2e/fixtures/vscode-keybindings-<os>.json.
+// same commands to tests/gui/fixtures/vscode-keybindings-<os>.json.
 'use strict';
 const fs = require('fs');
 const path = require('path');
@@ -163,7 +163,7 @@ const SKIPPED_COMMANDS = new Set([
 
 const render = (list) => '[\n' + list.map((e) => '  ' + JSON.stringify(e)).join(',\n') + '\n]\n';
 const keymapDir = path.join(repo, 'resources', 'default-keymaps');
-const fixtureDir = path.join(repo, 'tests', 'phase13-e2e', 'fixtures');
+const fixtureDir = path.join(repo, 'tests', 'gui', 'fixtures');
 fs.mkdirSync(fixtureDir, { recursive: true });
 const registered = registeredCommands();
 const read = (os) => {

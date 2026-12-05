@@ -1,0 +1,13 @@
+[
+  { "open": "main.rs" },
+  { "assert_caret_matches_glyphs": 1.5 },
+  { "command": "editor.action.marker.next" },
+  { "key": "down" },
+  { "assert_caret_matches_glyphs": 1.5 },
+  { "key": "down" },
+  { "assert_caret_matches_glyphs": 1.5 },
+  { "assert_golden": { "name": "editor" } },
+  { "open": "notes.md" },
+  { "assert_caret_matches_glyphs": 1.5 },
+  { "assert_golden": { "name": "unicode" } }
+]

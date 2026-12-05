@@ -20,14 +20,14 @@ rustcode-base = { path = "../rustcode-base" }
 rustcode-platform = { path = "../rustcode-platform" }
 encoding_rs = "0.8"
 fancy-regex = "0.20"
-parking_lot = "0.12"
+parking_lot = { workspace = true }
 plist = "1"
-regex = "1"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-unicode-segmentation = "1"
-unicode-width = "0.2"
-uuid = { version = "1", features = ["v4"] }
+regex = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+unicode-segmentation = { workspace = true }
+unicode-width = { workspace = true }
+uuid = { workspace = true }
 
 tree-sitter = { version = "0.25", optional = true }
 tree-sitter-rust = { version = "0.24", optional = true }
@@ -37,9 +37,5 @@ tree-sitter-python = { version = "0.25", optional = true }
 tree-sitter-json = { version = "0.24", optional = true }
 
 [[bench]]
-name = "editor_latency"
-harness = false
-
-[[bench]]
-name = "large_file"
+name = "editor_perf"
 harness = false

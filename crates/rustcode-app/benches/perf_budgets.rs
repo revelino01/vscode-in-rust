@@ -1,4 +1,4 @@
-//! Phase 12 M1 Performance Budget Enforcement Benchmark
+//! RustCode Performance Budget Enforcement Benchmark
 //!
 //! Measures end-to-end RustCode workloads with warm-up iterations and p95 percentiles,
 //! compares against target limits (optionally scaled by `RUSTCODE_PERF_BUDGET_SCALE`),
@@ -6,11 +6,19 @@
 //! if any non-skipped budget fails.
 
 use rustcode_app::RustCodeContext;
-use rustcode_platform::bench_support::{current_rss_bytes, BenchmarkStats, BudgetReport, PerfBudget};
+use rustcode_editor::{EditorView, PieceTable};
+use rustcode_ext_host::DiagnosticCollectionManager;
+use rustcode_platform::bench_support::{
+    current_rss_bytes, current_vm_size_bytes, BenchmarkStats, BudgetReport, PerfBudget,
+    BYTES_PER_MIB,
+};
 use rustcode_platform::keybindings::Modifiers;
 use rustcode_platform::path_to_file_uri;
 use rustcode_platform::render::{
     InputEvent, KeyCode, KeyEvent, MockRenderSurface, Point, Rect, ScrollEvent,
+};
+use rustcode_protocols::lsp::{
+    DiagnosticCode, DiagnosticSeverity, LspDiagnostic, LspPosition, LspRange,
 };
 use rustcode_workbench::search::{try_search_text, SearchQuery};
 use rustcode_workbench::{FocusedRegion, Workspace, WorkspaceFolder};
@@ -21,27 +29,45 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-struct TempDirGuard {
-    path: PathBuf,
+#[derive(Debug, Clone, Copy)]
+struct MemSample {
+    rss_bytes: Option<u64>,
+    vm_size_bytes: Option<u64>,
 }
 
-impl TempDirGuard {
-    fn new(prefix: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("{prefix}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("create temp bench directory");
-        Self { path: dir }
+impl MemSample {
+    fn capture() -> Self {
+        Self {
+            rss_bytes: current_rss_bytes(),
+            vm_size_bytes: current_vm_size_bytes(),
+        }
     }
 
-    fn path(&self) -> &Path {
-        &self.path
+    fn format_mb(bytes: Option<u64>) -> String {
+        match bytes {
+            Some(val) => format!("{:.2} MB", val as f64 / BYTES_PER_MIB),
+            None => "N/A".to_string(),
+        }
+    }
+
+    fn format_rss_delta(current: Self, previous: Self) -> String {
+        match (current.rss_bytes, previous.rss_bytes) {
+            (Some(curr), Some(prev)) => {
+                let delta_mb = (curr as f64 - prev as f64) / BYTES_PER_MIB;
+                format!("{delta_mb:+.2} MB")
+            }
+            _ => "N/A".to_string(),
+        }
     }
 }
 
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
-    }
+fn print_mem_stage(label: &str, current: MemSample, previous: MemSample) {
+    println!(
+        "{label:<37}: RSS = {:>10} | VmSize = {:>10} | Delta = {:>10}",
+        MemSample::format_mb(current.rss_bytes),
+        MemSample::format_mb(current.vm_size_bytes),
+        MemSample::format_rss_delta(current, previous),
+    );
 }
 
 fn parse_env_usize(name: &str, default: usize) -> usize {
@@ -145,7 +171,7 @@ fn bench_cold_start_headless_and_idle_rss(report: &mut BudgetReport) {
     report.record_bytes_mb("Idle RSS (empty window)", 120.0, idle_rss);
 }
 
-fn bench_cold_start_real_binary(report: &mut BudgetReport) {
+fn bench_cold_start_real_binary(tmp_root: &Path, report: &mut BudgetReport) {
     let Some(bin_path) = find_release_rustcode_binary() else {
         println!("Real-binary cold start: release `rustcode` binary not found; skipping.");
         report.skip(
@@ -155,9 +181,15 @@ fn bench_cold_start_real_binary(report: &mut BudgetReport) {
         return;
     };
 
+    let user_data_dir = tmp_root.join("cli_user_data");
+    fs::create_dir_all(&user_data_dir).expect("create isolated cli user-data dir");
+
     // 1 warm-up spawn
     let warmup_status = Command::new(&bin_path)
         .arg("--headless")
+        .arg("--user-data-dir")
+        .arg(&user_data_dir)
+        .arg("--disable-extensions")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -173,6 +205,9 @@ fn bench_cold_start_real_binary(report: &mut BudgetReport) {
         let start = Instant::now();
         let status = Command::new(&bin_path)
             .arg("--headless")
+            .arg("--user-data-dir")
+            .arg(&user_data_dir)
+            .arg("--disable-extensions")
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
@@ -225,6 +260,83 @@ fn bench_rss_20_open_files(tmp_root: &Path, report: &mut BudgetReport) {
     drop(ctx);
     drop(surface);
     report.record_bytes_mb("RSS (20 open files, 50-200 KB)", 350.0, rss_20);
+}
+
+fn bench_memory_footprint_stress(report: &mut BudgetReport) {
+    let stage1_mem = MemSample::capture();
+
+    // --- Stage 2: 100,000 Lines in PieceTable ---
+    let line_content =
+        "    let formatted_output = compute_workspace_metrics(&context, buffer_id, true);\n";
+    let mut buffer_text = String::with_capacity(line_content.len() * 100_000);
+    for _ in 0..100_000 {
+        buffer_text.push_str(line_content);
+    }
+    let piece_table = PieceTable::from_str(&buffer_text);
+    assert_eq!(piece_table.line_count(), 100_001);
+    assert_eq!(piece_table.len(), buffer_text.len());
+    drop(buffer_text);
+
+    let stage2_mem = MemSample::capture();
+    print_mem_stage("Stage 2 [100K-Line PieceTable Buffer]", stage2_mem, stage1_mem);
+
+    // --- Stage 3: 10,000 Edit Mutations + Undo Stack ---
+    let mut editor = EditorView::from_str(
+        "fn main() {\n    let mut sum = 0;\n    println!(\"Starting benchmark\");\n}\n",
+    );
+    for i in 0..10_000 {
+        let mut s = String::with_capacity(1);
+        s.push((b'a' + (i % 26) as u8) as char);
+        editor.insert_text(&s);
+        if i % 80 == 0 {
+            editor.insert_text("\n");
+        }
+    }
+    assert!(editor.text().len() > 10_000);
+
+    let stage3_mem = MemSample::capture();
+    print_mem_stage("Stage 3 [10,000 Edit Mutations]", stage3_mem, stage2_mem);
+
+    // --- Stage 4: 10,000 Diagnostics in DiagnosticCollectionManager ---
+    let diag_manager = DiagnosticCollectionManager::new();
+    let mut total_diags = 0;
+    for file_id in 0..100 {
+        let uri = format!("file:///workspace/src/file_{file_id:03}.rs");
+        let mut file_diags = Vec::with_capacity(100);
+        for d in 0..100 {
+            let severity = match d % 4 {
+                0 => DiagnosticSeverity::Error,
+                1 => DiagnosticSeverity::Warning,
+                2 => DiagnosticSeverity::Information,
+                _ => DiagnosticSeverity::Hint,
+            };
+            file_diags.push(LspDiagnostic {
+                range: LspRange::new(
+                    LspPosition::new(d as u32, 4),
+                    LspPosition::new(d as u32, 18),
+                ),
+                severity: Some(severity),
+                code: Some(DiagnosticCode::String(format!("lint_{d:04}"))),
+                source: Some("rustcode-linter".to_string()),
+                message: format!("Unresolved reference or lint issue #{d} in module"),
+            });
+            total_diags += 1;
+        }
+        diag_manager.set_diagnostics("rustcode-linter", &uri, file_diags);
+    }
+    assert_eq!(total_diags, 10_000);
+
+    let stage4_mem = MemSample::capture();
+    print_mem_stage("Stage 4 [10,000 LSP Diagnostics]", stage4_mem, stage3_mem);
+
+    // Retain all allocations in scope until RSS has been sampled.
+    drop((piece_table, editor, diag_manager));
+
+    report.record_bytes_mb(
+        "Memory footprint stress RSS (100K lines + 10K edits + 10K diags)",
+        350.0,
+        stage4_mem.rss_bytes,
+    );
 }
 
 fn bench_keystroke_and_frame_pacing(tmp_root: &Path, report: &mut BudgetReport) {
@@ -458,18 +570,19 @@ fn bench_workspace_search_100k(tmp_root: &Path, report: &mut BudgetReport) {
 
 fn run_all() -> Result<(), String> {
     println!("==========================================================================================");
-    println!(" RustCode Phase 12 M1 Benchmark: Performance Budget Enforcement");
+    println!(" RustCode Benchmark: Performance Budget Enforcement");
     println!("==========================================================================================");
 
-    let tmp_guard = TempDirGuard::new("rustcode-perf-budgets");
+    let tmp_dir = tempfile::tempdir().expect("create temp bench directory");
     let mut report = BudgetReport::new("perf_budgets");
 
     bench_cold_start_headless_and_idle_rss(&mut report);
-    bench_cold_start_real_binary(&mut report);
-    bench_rss_20_open_files(tmp_guard.path(), &mut report);
-    bench_keystroke_and_frame_pacing(tmp_guard.path(), &mut report);
-    bench_open_1mb_file(tmp_guard.path(), &mut report);
-    bench_workspace_search_100k(tmp_guard.path(), &mut report);
+    bench_cold_start_real_binary(tmp_dir.path(), &mut report);
+    bench_rss_20_open_files(tmp_dir.path(), &mut report);
+    bench_memory_footprint_stress(&mut report);
+    bench_keystroke_and_frame_pacing(tmp_dir.path(), &mut report);
+    bench_open_1mb_file(tmp_dir.path(), &mut report);
+    bench_workspace_search_100k(tmp_dir.path(), &mut report);
 
     report.emit_and_check()
 }

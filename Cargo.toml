@@ -10,7 +10,36 @@ members = [
     "crates/rustcode-workbench",
     "crates/rustcode-remote",
     "crates/rustcode-app",
+    "tests/e2e",
 ]
+default-members = [
+    "crates/rustcode-base",
+    "crates/rustcode-platform",
+    "crates/rustcode-editor",
+    "crates/rustcode-terminal",
+    "crates/rustcode-protocols",
+    "crates/rustcode-ext-host",
+    "crates/rustcode-workbench",
+    "crates/rustcode-remote",
+    "crates/rustcode-app",
+]
+
+[workspace.dependencies]
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+parking_lot = "0.12"
+raw-window-handle = "0.6"
+regex = "1"
+rmp-serde = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = "1"
+unicode-segmentation = "1"
+unicode-width = "0.2"
+uuid = { version = "1", features = ["v4"] }
+windows-sys = "0.61"
+zip = { version = "9.6.1", default-features = false, features = ["deflate"] }
 
 [profile.release]
 lto = "thin"

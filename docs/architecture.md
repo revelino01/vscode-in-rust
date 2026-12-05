@@ -115,7 +115,7 @@ Extension runtime, manifests, marketplace, and JS `vscode.*` API layer:
 - `manifest/`: `ExtensionManifest`, `Contributions` (21 parsed fields), `ExtensionLoader`, `JsonValidationRegistry`
 - `marketplace/`: Open VSX `MarketplaceClient`, `ExtensionDownloader` (zip-slip/symlink/zip-bomb hardened), `ExtensionInstaller`, `ExtensionAutoUpdater`, `WorkspaceExtensionsRecommendations`
 - `provider/` & 17 domain managers (`auth`, `debug`, `env`, `notebook`, `output`, `scm`, `secrets`, `tasks`, `terminal`, `testing`, `vfs`, `webview`, `window`, plus `DiagnosticCollectionManager`, `ExtStatusBarManager`)
-- `ext-host-js/`: `rpc-bridge.js`, `vscode-api/` (13 namespaces + `types.js`), `node-compat/` (9 test/compat modules), `test.js`
+- `ext-host-js/`: runtime-only `rpc-bridge.js`, `vscode-api/` (14 namespaces + `types.js`), `node-compat/` (9 compat modules); all JS tests live in `tests/js/` and run via `node --test "tests/js/**/*.test.js"`
 
 ### 8. `crates/rustcode-workbench` (Layer 3)
 Workbench shell, sidebars, panels, editor grid, overlays, and views:

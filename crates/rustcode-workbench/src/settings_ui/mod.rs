@@ -1,16 +1,30 @@
 //! Visual Settings UI — mirrors VS Code's `Ctrl+,` Settings editor.
 //!
-//! Provides a searchable, categorised settings editor with support for
-//! bool toggles, string inputs, number fields, enum selects, and JSON objects.
+//! Provides a searchable, categorised settings editor with User / Workspace / Folder scope tabs,
+//! `[language]` overrides, full VS Code `@modified`/`@ext:`/`@id:`/`@lang:`/`@tag:`/`@feature:`
+//! filters, extension-contributed schemas, Restricted Mode notices, deprecation & validation badges,
+//! rich Array / Object-table / Color / Enum / Number / Bool editors, comment-preserving JSONC
+//! persistence, and an `"Open Settings (JSON)"` toolbar action.
+
+pub mod editors;
+
+pub use editors::{
+    apply_settings_jsonc_batch, feature_prefixes, parse_hex_color, parse_object_table_value,
+    save_scoped_settings_to_disk, update_language_override_in_config, ParsedSettingsQuery,
+    SettingsScope,
+};
 
 use parking_lot::RwLock;
-use rustcode_platform::configuration::{ConfigurationService, ConfigurationTarget};
+use rustcode_platform::configuration::{
+    ConfigurationService, SchemaDiagnosticCode, SchemaValidationDiagnostic, SettingSchema,
+    SettingType, ValidationSeverity,
+};
 use rustcode_platform::render::{
     CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, KeyEvent,
-    MouseButton, Point, Quad, Rect, Scene, View, WorkbenchThemeStyles,
+    MouseButton, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
 };
-use serde_json::Value;
-use std::collections::HashMap;
+use serde_json::{Map, Value};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 // ── Value type ──────────────────────────────────────────────────────────────
@@ -23,6 +37,8 @@ pub enum SettingsValueType {
     Number,
     Enum(Vec<String>),
     Object,
+    Array,
+    Color,
 }
 
 // ── Category tree ────────────────────────────────────────────────────────────
@@ -46,7 +62,7 @@ impl SettingsCategory {
 
 // ── Settings item ────────────────────────────────────────────────────────────
 
-/// A single setting with its metadata and current value.
+/// A single setting with its schema metadata and current value.
 #[derive(Debug, Clone)]
 pub struct SettingsItem {
     pub key: String,
@@ -56,11 +72,30 @@ pub struct SettingsItem {
     pub value_type: SettingsValueType,
     pub current_value: Value,
     pub default_value: Value,
+    pub markdown_description: Option<String>,
+    pub enum_descriptions: Vec<String>,
+    pub deprecation_message: Option<String>,
+    pub extension_id: Option<String>,
+    pub tags: Vec<String>,
+    pub restricted: bool,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub is_integer: bool,
 }
 
 impl SettingsItem {
     /// Build a [`SettingsItem`] from an extension-contributed `contributes.configuration` JSON property object.
     pub fn from_contributed_property(category: &str, key: &str, prop: &Value) -> Self {
+        let format_str = prop.get("format").and_then(Value::as_str).unwrap_or("");
+        let is_color_format =
+            format_str.eq_ignore_ascii_case("color-hex") || format_str.eq_ignore_ascii_case("color");
+        let type_str = prop.get("type").and_then(|v| match v {
+            Value::String(s) => Some(s.as_str()),
+            Value::Array(arr) => arr.iter().find_map(Value::as_str),
+            _ => None,
+        });
+        let is_integer = type_str == Some("integer");
+
         let value_type = if let Some(variants) = prop.get("enum").and_then(|v| v.as_array()) {
             let options: Vec<String> = variants
                 .iter()
@@ -74,20 +109,19 @@ impl SettingsItem {
             } else {
                 SettingsValueType::Enum(options)
             }
+        } else if is_color_format {
+            SettingsValueType::Color
         } else {
-            let type_str = prop.get("type").and_then(|v| match v {
-                Value::String(s) => Some(s.as_str()),
-                Value::Array(arr) => arr.iter().find_map(Value::as_str),
-                _ => None,
-            });
             match type_str {
                 Some("boolean") => SettingsValueType::Bool,
                 Some("number") | Some("integer") => SettingsValueType::Number,
-                Some("object") | Some("array") => SettingsValueType::Object,
+                Some("array") => SettingsValueType::Array,
+                Some("object") => SettingsValueType::Object,
                 _ => match prop.get("default") {
                     Some(Value::Bool(_)) => SettingsValueType::Bool,
                     Some(Value::Number(_)) => SettingsValueType::Number,
-                    Some(Value::Object(_)) | Some(Value::Array(_)) => SettingsValueType::Object,
+                    Some(Value::Array(_)) => SettingsValueType::Array,
+                    Some(Value::Object(_)) => SettingsValueType::Object,
                     _ => SettingsValueType::String,
                 },
             }
@@ -99,6 +133,8 @@ impl SettingsItem {
                 Value::String(opts.first().cloned().unwrap_or_default())
             }
             SettingsValueType::Object => serde_json::json!({}),
+            SettingsValueType::Array => serde_json::json!([]),
+            SettingsValueType::Color => Value::String("#007acc".to_string()),
             SettingsValueType::String => Value::String(String::new()),
         });
         let title = key
@@ -113,17 +149,131 @@ impl SettingsItem {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
+        let markdown_description = prop
+            .get("markdownDescription")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let enum_descriptions = prop
+            .get("enumDescriptions")
+            .or_else(|| prop.get("markdownEnumDescriptions"))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| v.as_str().unwrap_or("").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let deprecation_message = prop
+            .get("markdownDeprecationMessage")
+            .or_else(|| prop.get("deprecationMessage"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map(ToString::to_string);
+        let mut tags: Vec<String> = prop
+            .get("tags")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if deprecation_message.is_some()
+            && !tags.iter().any(|t| t.eq_ignore_ascii_case("deprecated"))
+        {
+            tags.push("deprecated".to_string());
+        }
+        let restricted = prop
+            .get("restricted")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let minimum = prop.get("minimum").and_then(Value::as_f64);
+        let maximum = prop.get("maximum").and_then(Value::as_f64);
         let category_name = if category.trim().is_empty() {
             "Extensions"
         } else {
             category.trim()
         };
-        Self::new(key, category_name, &title, &description, value_type, default)
+        let mut item = Self::new(key, category_name, &title, &description, value_type, default);
+        item.markdown_description = markdown_description;
+        item.enum_descriptions = enum_descriptions;
+        item.deprecation_message = deprecation_message;
+        item.tags = tags;
+        item.restricted = restricted;
+        item.minimum = minimum;
+        item.maximum = maximum;
+        item.is_integer = is_integer;
+        item
+    }
+
+    /// Build a [`SettingsItem`] directly from a platform [`SettingSchema`].
+    pub fn from_setting_schema(category: &str, schema: &SettingSchema) -> Self {
+        let value_type = if let Some(vals) = &schema.enum_values {
+            let opts: Vec<String> = vals
+                .iter()
+                .map(|v| match v {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                })
+                .collect();
+            if opts.is_empty() {
+                SettingsValueType::String
+            } else {
+                SettingsValueType::Enum(opts)
+            }
+        } else {
+            match &schema.value_type {
+                SettingType::Boolean => SettingsValueType::Bool,
+                SettingType::Number | SettingType::Integer => SettingsValueType::Number,
+                SettingType::Array => SettingsValueType::Array,
+                SettingType::Object => SettingsValueType::Object,
+                _ => SettingsValueType::String,
+            }
+        };
+        let default = schema.default.clone().unwrap_or_else(|| match &value_type {
+            SettingsValueType::Bool => Value::Bool(false),
+            SettingsValueType::Number => Value::from(0),
+            SettingsValueType::Enum(o) => Value::String(o.first().cloned().unwrap_or_default()),
+            SettingsValueType::Object => serde_json::json!({}),
+            SettingsValueType::Array => serde_json::json!([]),
+            SettingsValueType::Color => Value::String("#007acc".to_string()),
+            SettingsValueType::String => Value::String(String::new()),
+        });
+        let title = schema
+            .key
+            .rsplit('.')
+            .next()
+            .unwrap_or(&schema.key)
+            .to_string();
+        let desc = schema.description.as_deref().unwrap_or("");
+        let mut item = Self::new(&schema.key, category, &title, desc, value_type, default);
+        item.deprecation_message = schema
+            .markdown_deprecation_message
+            .clone()
+            .or_else(|| schema.deprecation_message.clone());
+        if item.deprecation_message.is_some() {
+            item.tags.push("deprecated".to_string());
+        }
+        item.restricted = schema.restricted;
+        item.minimum = schema.minimum;
+        item.maximum = schema.maximum;
+        item.is_integer = schema.value_type == SettingType::Integer;
+        item
     }
 
     /// Extract all [`SettingsItem`] entries from a VS Code `contributes.configuration` JSON value
     /// (supporting both a single schema object and an array of schema objects).
     pub fn from_configuration_schema(fallback_category: &str, schema: &Value) -> Vec<Self> {
+        Self::from_configuration_schema_for_extension(None, fallback_category, schema)
+    }
+
+    /// Extract [`SettingsItem`] entries from a VS Code `contributes.configuration` JSON value,
+    /// attaching `extension_id` (e.g. `"rust-lang.rust-analyzer"`) for `@ext:` search filtering.
+    pub fn from_configuration_schema_for_extension(
+        extension_id: Option<&str>,
+        fallback_category: &str,
+        schema: &Value,
+    ) -> Vec<Self> {
         let mut out = Vec::new();
         let schemas: Vec<&Value> = match schema {
             Value::Array(arr) => arr.iter().collect(),
@@ -138,7 +288,9 @@ impl SettingsItem {
                 .unwrap_or(fallback_category);
             if let Some(props) = s.get("properties").and_then(|v| v.as_object()) {
                 for (key, prop_val) in props {
-                    out.push(Self::from_contributed_property(title, key, prop_val));
+                    let mut item = Self::from_contributed_property(title, key, prop_val);
+                    item.extension_id = extension_id.map(ToString::to_string);
+                    out.push(item);
                 }
             }
         }
@@ -161,7 +313,21 @@ impl SettingsItem {
             value_type: vtype,
             current_value: default.clone(),
             default_value: default,
+            markdown_description: None,
+            enum_descriptions: Vec::new(),
+            deprecation_message: None,
+            extension_id: None,
+            tags: Vec::new(),
+            restricted: false,
+            minimum: None,
+            maximum: None,
+            is_integer: false,
         }
+    }
+
+    pub fn is_deprecated(&self) -> bool {
+        self.deprecation_message.is_some()
+            || self.tags.iter().any(|t| t.eq_ignore_ascii_case("deprecated"))
     }
 }
 
@@ -663,6 +829,10 @@ pub enum SettingsUiAction {
     SetString(String, String),
     SetNumber(String, f64),
     SetObject(String, Value),
+    SetArray(String, Vec<String>),
+    SetScope(SettingsScope),
+    SetLanguageOverride(Option<String>),
+    OpenSettingsJson,
     ResetToDefault(String),
 }
 
@@ -671,6 +841,10 @@ pub enum SettingsUiAction {
 pub enum SettingsFocus {
     Search,
     ItemInput(String),
+    ArrayItem { key: String, index: Option<usize> },
+    ObjectAddKey(String),
+    ObjectAddValue(String),
+    ObjectEntryValue { key: String, entry_key: String },
     None,
 }
 
@@ -678,11 +852,22 @@ pub enum SettingsFocus {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingsHitTarget {
     SearchBar(Rect),
+    ScopeTab { scope: SettingsScope, rect: Rect },
+    OpenSettingsJson(Rect),
     Category { id: String, rect: Rect },
     ToggleBool { key: String, rect: Rect },
     EnumOption { key: String, value: String, rect: Rect },
     TextInput { key: String, rect: Rect },
     ResetButton { key: String, rect: Rect },
+    ArrayAddButton { key: String, rect: Rect },
+    ArrayItemInput { key: String, index: usize, rect: Rect },
+    ArrayMoveUp { key: String, index: usize, rect: Rect },
+    ArrayMoveDown { key: String, index: usize, rect: Rect },
+    ArrayRemove { key: String, index: usize, rect: Rect },
+    ObjectToggleTable { key: String, rect: Rect },
+    ObjectAddEntry { key: String, rect: Rect },
+    ObjectRemoveEntry { key: String, entry_key: String, rect: Rect },
+    ObjectEntryValueInput { key: String, entry_key: String, rect: Rect },
 }
 
 // ── State ────────────────────────────────────────────────────────────────────
@@ -810,9 +995,10 @@ impl SettingsUiState {
         }
     }
 
-    /// Recomputes `filtered_items` by intersecting `selected_category` and `search_query`.
+    /// Recomputes `filtered_items` by intersecting `selected_category` and structured VS Code
+    /// search filters (`@modified`, `@ext:`, `@id:`, `@lang:`, `@tag:`, `@feature:`).
     pub fn apply_filters(&mut self) {
-        let q = self.search_query.to_lowercase();
+        let parsed = ParsedSettingsQuery::parse(&self.search_query);
         let cat = self.selected_category.clone();
         self.filtered_items = self
             .all_items
@@ -822,13 +1008,89 @@ impl SettingsUiState {
                 if !Self::matches_category(item, &cat) {
                     return false;
                 }
-                if q.is_empty() {
+                if parsed.is_empty() {
                     return true;
                 }
-                item.key.to_lowercase().contains(&q)
-                    || item.title.to_lowercase().contains(&q)
-                    || item.description.to_lowercase().contains(&q)
-                    || item.category.to_lowercase().contains(&q)
+                if parsed.modified_only && item.current_value == item.default_value {
+                    return false;
+                }
+                if !parsed.ext_filters.is_empty() {
+                    let matched_ext = parsed.ext_filters.iter().any(|ef| {
+                        item.extension_id
+                            .as_deref()
+                            .is_some_and(|eid| eid.to_ascii_lowercase().contains(ef))
+                            || item.category.to_ascii_lowercase().contains(ef)
+                            || item.key.to_ascii_lowercase().starts_with(ef)
+                    });
+                    if !matched_ext {
+                        return false;
+                    }
+                }
+                if !parsed.id_filters.is_empty() {
+                    let key_lower = item.key.to_ascii_lowercase();
+                    if !parsed
+                        .id_filters
+                        .iter()
+                        .any(|id_f| key_lower == *id_f || key_lower.starts_with(id_f))
+                    {
+                        return false;
+                    }
+                }
+                if !parsed.tag_filters.is_empty() {
+                    let matched_all_tags = parsed.tag_filters.iter().all(|tf| {
+                        if tf == "deprecated" {
+                            item.is_deprecated()
+                        } else {
+                            item.tags.iter().any(|t| t.eq_ignore_ascii_case(tf))
+                        }
+                    });
+                    if !matched_all_tags {
+                        return false;
+                    }
+                }
+                if !parsed.feature_filters.is_empty() {
+                    let key_lower = item.key.to_ascii_lowercase();
+                    let matched_feature = parsed.feature_filters.iter().any(|feat| {
+                        let prefixes = feature_prefixes(feat);
+                        if prefixes.is_empty() {
+                            key_lower.starts_with(&format!("{feat}."))
+                                || item.category.eq_ignore_ascii_case(feat)
+                        } else {
+                            prefixes.iter().any(|p| key_lower.starts_with(p))
+                        }
+                    });
+                    if !matched_feature {
+                        return false;
+                    }
+                }
+                if !parsed.free_terms.is_empty() {
+                    let key_l = item.key.to_lowercase();
+                    let title_l = item.title.to_lowercase();
+                    let desc_l = item.description.to_lowercase();
+                    let md_l = item
+                        .markdown_description
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase();
+                    let cat_l = item.category.to_lowercase();
+                    let ext_l = item
+                        .extension_id
+                        .as_deref()
+                        .unwrap_or("")
+                        .to_lowercase();
+                    for term in &parsed.free_terms {
+                        if !(key_l.contains(term)
+                            || title_l.contains(term)
+                            || desc_l.contains(term)
+                            || md_l.contains(term)
+                            || cat_l.contains(term)
+                            || ext_l.contains(term))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                true
             })
             .map(|(i, _)| i)
             .collect();
@@ -876,8 +1138,29 @@ impl SettingsUiState {
 pub struct SettingsUiView {
     pub state: SettingsUiState,
     pub config: Option<ConfigurationService>,
-    /// Optional `settings.json` path for immediate comment-preserving disk persistence.
+    /// Optional user `settings.json` path for comment-preserving disk persistence.
     pub settings_path: Option<PathBuf>,
+    /// Optional workspace `.vscode/settings.json` path for Workspace scope persistence.
+    pub workspace_settings_path: Option<PathBuf>,
+    /// Available multi-root workspace folders `(display_name, path)` for Folder scope tab.
+    pub workspace_folders: Vec<(String, PathBuf)>,
+    /// Currently selected configuration scope (`User` / `Workspace` / `Folder`).
+    pub active_scope: SettingsScope,
+    /// Optional active `[language]` override block (e.g. `"rust"` from `@lang:rust`).
+    pub active_language_override: Option<String>,
+    /// Whether the workspace is currently in Restricted Mode (`!config.is_workspace_trusted()`).
+    pub is_restricted_mode: bool,
+    /// Pending request triggered by clicking `"Open Settings (JSON)"`.
+    pub open_json_requested: Option<SettingsScope>,
+    /// Inline validation errors keyed by setting ID (number range/integer/hex/schema).
+    pub validation_errors: HashMap<String, String>,
+    /// Schema diagnostics returned by `ConfigurationService::validate_value`.
+    pub schema_diagnostics: HashMap<String, Vec<SchemaValidationDiagnostic>>,
+    /// Keys of Object settings whose interactive key-value table editor is expanded.
+    pub expanded_object_tables: HashSet<String>,
+    /// Draft key/value buffers for adding a new entry in an expanded Object table.
+    pub object_new_key_buffer: String,
+    pub object_new_val_buffer: String,
     pub scroll_top: f32,
     pub focus: SettingsFocus,
     pub editing_buffer: String,
@@ -899,6 +1182,17 @@ impl SettingsUiView {
             state,
             config: None,
             settings_path: None,
+            workspace_settings_path: None,
+            workspace_folders: Vec::new(),
+            active_scope: SettingsScope::User,
+            active_language_override: None,
+            is_restricted_mode: false,
+            open_json_requested: None,
+            validation_errors: HashMap::new(),
+            schema_diagnostics: HashMap::new(),
+            expanded_object_tables: HashSet::new(),
+            object_new_key_buffer: String::new(),
+            object_new_val_buffer: String::new(),
             scroll_top: 0.0,
             focus: SettingsFocus::None,
             editing_buffer: String::new(),
@@ -919,8 +1213,21 @@ impl SettingsUiView {
         self
     }
 
+    pub fn with_workspace_settings_path(mut self, path: PathBuf) -> Self {
+        self.workspace_settings_path = Some(path);
+        self
+    }
+
     pub fn set_settings_path(&mut self, path: Option<PathBuf>) {
         self.settings_path = path;
+    }
+
+    pub fn set_workspace_settings_path(&mut self, path: Option<PathBuf>) {
+        self.workspace_settings_path = path;
+    }
+
+    pub fn set_workspace_folders(&mut self, folders: Vec<(String, PathBuf)>) {
+        self.workspace_folders = folders;
     }
 
     pub fn set_config(&mut self, config: ConfigurationService) {
@@ -928,15 +1235,219 @@ impl SettingsUiView {
         self.config = Some(config);
     }
 
+    pub fn take_open_json_request(&mut self) -> Option<SettingsScope> {
+        self.open_json_requested.take()
+    }
+
+    /// Resolve the active `settings.json` path corresponding to `self.active_scope`.
+    pub fn active_scope_settings_path(&self) -> Option<PathBuf> {
+        match &self.active_scope {
+            SettingsScope::User => self.settings_path.clone(),
+            SettingsScope::Workspace => self.workspace_settings_path.clone(),
+            SettingsScope::Folder(folder) => {
+                if folder.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(folder.join(".vscode").join("settings.json"))
+                }
+            }
+        }
+    }
+
+    /// Switch viewed & edited scope (`User` / `Workspace` / `Folder`) and resync values.
+    pub fn set_scope(&mut self, scope: SettingsScope) {
+        self.active_scope = scope;
+        if let Some(cfg) = self.config.clone() {
+            self.sync_from_config(&cfg);
+        }
+        self.state.apply_filters();
+    }
+
+    /// Activate or clear a `[language]` override block (e.g. `Some("rust")`).
+    pub fn set_language_override(&mut self, lang: Option<String>) {
+        self.active_language_override = lang
+            .map(|l| l.trim().trim_matches(|c| c == '[' || c == ']').to_string())
+            .filter(|l| !l.is_empty());
+        if let Some(cfg) = self.config.clone() {
+            self.sync_from_config(&cfg);
+        }
+        self.state.apply_filters();
+    }
+
+    /// Register extension-contributed `contributes.configuration` JSON schemas both in
+    /// the Settings UI and (if attached) in `ConfigurationService`.
+    pub fn register_extension_configuration_schema(
+        &mut self,
+        extension_id: Option<&str>,
+        fallback_category: &str,
+        schema: &Value,
+    ) {
+        let items = SettingsItem::from_configuration_schema_for_extension(
+            extension_id,
+            fallback_category,
+            schema,
+        );
+        if let Some(cfg) = &self.config {
+            let schemas: Vec<&Value> = match schema {
+                Value::Array(arr) => arr.iter().collect(),
+                obj @ Value::Object(_) => vec![obj],
+                _ => Vec::new(),
+            };
+            for s in schemas {
+                if let Some(props) = s.get("properties").and_then(Value::as_object) {
+                    cfg.register_schemas_from_json(props);
+                }
+            }
+        }
+        self.state.register_extension_settings(items);
+        if let Some(cfg) = self.config.clone() {
+            self.sync_from_config(&cfg);
+        }
+    }
+
+    fn effective_value_from_config(
+        scope: &SettingsScope,
+        language_override: Option<&str>,
+        config: &ConfigurationService,
+        item: &SettingsItem,
+    ) -> Value {
+        let resource = match scope {
+            SettingsScope::Folder(f) => Some(f.as_path()),
+            _ => None,
+        };
+        let lang = language_override;
+        let insp = config.inspect_for_language(&item.key, resource, lang);
+
+        let scoped_val = if lang.is_some() {
+            match scope {
+                SettingsScope::User => insp
+                    .global_language_value
+                    .or(insp.default_language_value)
+                    .or(insp.global_value)
+                    .or(insp.default_value),
+                SettingsScope::Workspace => insp
+                    .workspace_language_value
+                    .or(insp.global_language_value)
+                    .or(insp.default_language_value)
+                    .or(insp.workspace_value)
+                    .or(insp.global_value)
+                    .or(insp.default_value),
+                SettingsScope::Folder(_) => insp
+                    .workspace_folder_language_value
+                    .or(insp.workspace_language_value)
+                    .or(insp.global_language_value)
+                    .or(insp.default_language_value)
+                    .or(insp.workspace_folder_value)
+                    .or(insp.workspace_value)
+                    .or(insp.global_value)
+                    .or(insp.default_value),
+            }
+        } else {
+            match scope {
+                SettingsScope::User => config.get_value(&item.key),
+                SettingsScope::Workspace => insp
+                    .workspace_value
+                    .or(insp.global_value)
+                    .or(insp.default_value),
+                SettingsScope::Folder(_) => insp
+                    .workspace_folder_value
+                    .or(insp.workspace_value)
+                    .or(insp.global_value)
+                    .or(insp.default_value),
+            }
+        };
+
+        scoped_val
+            .filter(|v| !v.is_null())
+            .unwrap_or_else(|| item.default_value.clone())
+    }
+
     pub fn sync_from_config(&mut self, config: &ConfigurationService) {
+        self.is_restricted_mode = !config.is_workspace_trusted();
+        self.schema_diagnostics.clear();
+        let scope = self.active_scope.clone();
+        let lang = self.active_language_override.clone();
         for item in &mut self.state.all_items {
-            item.current_value = config
-                .get_value(&item.key)
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| item.default_value.clone());
+            item.current_value =
+                Self::effective_value_from_config(&scope, lang.as_deref(), config, item);
+            if config.is_setting_restricted(&item.key) {
+                item.restricted = true;
+            }
+            let diags = config.validate_value(&item.key, &item.current_value);
+            if !diags.is_empty() {
+                for d in &diags {
+                    if d.code == SchemaDiagnosticCode::Deprecated
+                        && item.deprecation_message.is_none()
+                    {
+                        item.deprecation_message = Some(d.message.clone());
+                        if !item.tags.iter().any(|t| t.eq_ignore_ascii_case("deprecated")) {
+                            item.tags.push("deprecated".to_string());
+                        }
+                    }
+                }
+                self.schema_diagnostics.insert(item.key.clone(), diags);
+            }
         }
         self.state.pending_writes.clear();
         self.state.pending_disk_writes.clear();
+    }
+
+    /// Returns `true` when setting `key` is locked in the current scope due to Restricted Mode.
+    pub fn is_item_locked_by_restricted_mode(&self, item: &SettingsItem) -> bool {
+        if !self.is_restricted_mode || self.active_scope == SettingsScope::User {
+            return false;
+        }
+        item.restricted
+            || self
+                .config
+                .as_ref()
+                .is_some_and(|c| c.is_setting_restricted(&item.key))
+    }
+
+    /// Validate a candidate value against item constraints AND `ConfigurationService` schemas.
+    pub fn validate_candidate(&self, key: &str, val: &Value) -> Option<String> {
+        if let Some(item) = self.state.all_items.iter().find(|i| i.key == key) {
+            match &item.value_type {
+                SettingsValueType::Number => {
+                    let Some(num) = val.as_f64().filter(|n| n.is_finite()) else {
+                        return Some("Expected a finite number.".to_string());
+                    };
+                    if item.is_integer && num.fract() != 0.0 {
+                        return Some("Expected an integer value.".to_string());
+                    }
+                    if let Some(min) = item.minimum {
+                        if num < min {
+                            return Some(format!("Value must be >= {min}."));
+                        }
+                    }
+                    if let Some(max) = item.maximum {
+                        if num > max {
+                            return Some(format!("Value must be <= {max}."));
+                        }
+                    }
+                }
+                SettingsValueType::Color => {
+                    let s = val.as_str().unwrap_or("");
+                    if parse_hex_color(s).is_none() {
+                        return Some(
+                            "Invalid hex color (expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA)."
+                                .to_string(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(cfg) = &self.config {
+            let diags = cfg.validate_value(key, val);
+            if let Some(err) = diags
+                .iter()
+                .find(|d| d.severity == ValidationSeverity::Error)
+            {
+                return Some(err.message.clone());
+            }
+        }
+        None
     }
 
     /// Returns `true` when there are pending UI changes waiting to be written to `settings.json`.
@@ -955,12 +1466,16 @@ impl SettingsUiView {
         out
     }
 
-    /// Flush all pending UI setting changes to `path` (`settings.json`) using comment-preserving JSONC.
+    /// Flush all pending UI setting changes to `path` (`settings.json`) using comment-preserving JSONC,
+    /// honoring `active_language_override` (`"[lang]"`) when set.
     /// Returns the number of settings written/removed.
     pub fn flush_pending_writes(&mut self, path: &Path) -> Result<usize, String> {
         let updates = self.take_pending_disk_writes();
         if updates.is_empty() {
             return Ok(0);
+        }
+        if let Some(lang) = self.active_language_override.as_deref() {
+            return save_scoped_settings_to_disk(path, Some(lang), &updates);
         }
         let count = updates.len();
         if let Some(cfg) = &self.config {
@@ -973,19 +1488,144 @@ impl SettingsUiView {
     }
 
     fn update_and_sync_value(&mut self, key: &str, val: Value) {
+        if let Some(item) = self.state.all_items.iter().find(|i| i.key == key) {
+            if self.is_item_locked_by_restricted_mode(item) {
+                self.validation_errors.insert(
+                    key.to_string(),
+                    "Setting cannot be modified in Workspace/Folder scope during Restricted Mode."
+                        .to_string(),
+                );
+                return;
+            }
+        }
+        if let Some(err) = self.validate_candidate(key, &val) {
+            self.validation_errors.insert(key.to_string(), err);
+            return;
+        }
+        self.validation_errors.remove(key);
+
         self.state.update_value(key, val.clone());
+        let target = self.active_scope.to_configuration_target();
         if let Some(cfg) = &self.config {
-            if cfg.update(key, val, ConfigurationTarget::User).is_ok() {
+            let updated_ok = if let Some(lang) = self.active_language_override.as_deref() {
+                update_language_override_in_config(cfg, target, lang, key, Some(val)).is_ok()
+            } else {
+                cfg.update(key, val, target).is_ok()
+            };
+            if updated_ok {
                 self.state.pending_writes.remove(key);
-                if let Some(effective) = cfg.get_value(key).filter(|v| !v.is_null()) {
-                    if let Some(item) = self.state.all_items.iter_mut().find(|i| i.key == key) {
-                        item.current_value = effective;
+                if let Some(idx) = self.state.all_items.iter().position(|i| i.key == key) {
+                    let eff = Self::effective_value_from_config(
+                        &self.active_scope,
+                        self.active_language_override.as_deref(),
+                        cfg,
+                        &self.state.all_items[idx],
+                    );
+                    self.state.all_items[idx].current_value = eff.clone();
+                    let diags = cfg.validate_value(key, &eff);
+                    if diags.is_empty() {
+                        self.schema_diagnostics.remove(key);
+                    } else {
+                        self.schema_diagnostics.insert(key.to_string(), diags);
                     }
                 }
             }
         }
-        if let Some(path) = self.settings_path.clone() {
+        if let Some(path) = self.active_scope_settings_path() {
             let _ = self.flush_pending_writes(&path);
+        }
+    }
+
+    // ── Rich Array & Object-Table interactive editing helpers ────────────────
+
+    pub fn array_add_item(&mut self, key: &str, value: String) {
+        let trimmed = value.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut items = self.current_string_array(key);
+        items.push(trimmed.to_string());
+        self.handle_action(SettingsUiAction::SetArray(key.to_string(), items));
+    }
+
+    pub fn array_edit_item(&mut self, key: &str, index: usize, value: String) {
+        let mut items = self.current_string_array(key);
+        if index < items.len() {
+            items[index] = value;
+            self.handle_action(SettingsUiAction::SetArray(key.to_string(), items));
+        }
+    }
+
+    pub fn array_move_item(&mut self, key: &str, index: usize, up: bool) {
+        let mut items = self.current_string_array(key);
+        if up && index > 0 && index < items.len() {
+            items.swap(index - 1, index);
+            self.handle_action(SettingsUiAction::SetArray(key.to_string(), items));
+        } else if !up && index + 1 < items.len() {
+            items.swap(index, index + 1);
+            self.handle_action(SettingsUiAction::SetArray(key.to_string(), items));
+        }
+    }
+
+    pub fn array_remove_item(&mut self, key: &str, index: usize) {
+        let mut items = self.current_string_array(key);
+        if index < items.len() {
+            items.remove(index);
+            self.handle_action(SettingsUiAction::SetArray(key.to_string(), items));
+        }
+    }
+
+    fn current_string_array(&self, key: &str) -> Vec<String> {
+        self.state
+            .all_items
+            .iter()
+            .find(|i| i.key == key)
+            .and_then(|i| i.current_value.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .map(|v| match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn toggle_object_table(&mut self, key: &str) {
+        if !self.expanded_object_tables.insert(key.to_string()) {
+            self.expanded_object_tables.remove(key);
+        }
+    }
+
+    pub fn object_set_entry(&mut self, key: &str, entry_key: String, entry_val: Value) {
+        let trimmed = entry_key.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut map = self
+            .state
+            .all_items
+            .iter()
+            .find(|i| i.key == key)
+            .and_then(|i| i.current_value.as_object())
+            .cloned()
+            .unwrap_or_else(Map::new);
+        map.insert(trimmed.to_string(), entry_val);
+        self.handle_action(SettingsUiAction::SetObject(key.to_string(), Value::Object(map)));
+    }
+
+    pub fn object_remove_entry(&mut self, key: &str, entry_key: &str) {
+        let mut map = self
+            .state
+            .all_items
+            .iter()
+            .find(|i| i.key == key)
+            .and_then(|i| i.current_value.as_object())
+            .cloned()
+            .unwrap_or_else(Map::new);
+        if map.remove(entry_key).is_some() {
+            self.handle_action(SettingsUiAction::SetObject(key.to_string(), Value::Object(map)));
         }
     }
 
@@ -995,8 +1635,31 @@ impl SettingsUiView {
         self.state
             .get_filtered()
             .into_iter()
-            .map(|item| item_height(item, list_w, font))
+            .map(|item| self.item_height_for(item, list_w, font))
             .sum()
+    }
+
+    fn item_height_for(&self, item: &SettingsItem, list_width: f32, font: &FontMetrics) -> f32 {
+        let mut h = item_height(item, list_width, font);
+        if item.value_type == SettingsValueType::Object
+            && self.expanded_object_tables.contains(&item.key)
+        {
+            let rows = item
+                .current_value
+                .as_object()
+                .map_or(0, Map::len);
+            h += 32.0 + rows as f32 * 26.0;
+        }
+        if item.is_deprecated() {
+            h += 20.0;
+        }
+        if self.is_item_locked_by_restricted_mode(item) {
+            h += 20.0;
+        }
+        if self.validation_errors.contains_key(&item.key) {
+            h += 20.0;
+        }
+        h
     }
 
     fn commit_editing_buffer(&mut self, key: &str) {
@@ -1017,20 +1680,55 @@ impl SettingsUiView {
                     self.editing_buffer.clone(),
                 ));
             }
-            SettingsValueType::Number => {
-                if let Ok(num) = self.editing_buffer.trim().parse::<f64>() {
-                    if num.is_finite() {
-                        self.handle_action(SettingsUiAction::SetNumber(key.to_string(), num));
-                    }
+            SettingsValueType::Color => {
+                let candidate = self.editing_buffer.trim().to_string();
+                if parse_hex_color(&candidate).is_some() {
+                    self.validation_errors.remove(key);
+                    self.handle_action(SettingsUiAction::SetString(key.to_string(), candidate));
+                } else {
+                    self.validation_errors.insert(
+                        key.to_string(),
+                        "Invalid hex color (expected #RGB, #RGBA, #RRGGBB, or #RRGGBBAA)."
+                            .to_string(),
+                    );
                 }
             }
-            SettingsValueType::Object => {
-                if let Ok(val) = serde_json::from_str::<Value>(&self.editing_buffer) {
-                    if val.is_object() {
-                        self.handle_action(SettingsUiAction::SetObject(key.to_string(), val));
-                    }
+            SettingsValueType::Number => match self.editing_buffer.trim().parse::<f64>() {
+                Ok(num) if num.is_finite() => {
+                    self.handle_action(SettingsUiAction::SetNumber(key.to_string(), num));
                 }
-            }
+                _ => {
+                    self.validation_errors
+                        .insert(key.to_string(), "Expected a valid number.".to_string());
+                }
+            },
+            SettingsValueType::Object => match serde_json::from_str::<Value>(&self.editing_buffer) {
+                Ok(val) if val.is_object() => {
+                    self.validation_errors.remove(key);
+                    self.handle_action(SettingsUiAction::SetObject(key.to_string(), val));
+                }
+                _ => {
+                    self.validation_errors
+                        .insert(key.to_string(), "Expected a valid JSON object.".to_string());
+                }
+            },
+            SettingsValueType::Array => match serde_json::from_str::<Value>(&self.editing_buffer) {
+                Ok(Value::Array(arr)) => {
+                    let strings: Vec<String> = arr
+                        .into_iter()
+                        .map(|v| match v {
+                            Value::String(s) => s,
+                            other => other.to_string(),
+                        })
+                        .collect();
+                    self.validation_errors.remove(key);
+                    self.handle_action(SettingsUiAction::SetArray(key.to_string(), strings));
+                }
+                _ => {
+                    self.validation_errors
+                        .insert(key.to_string(), "Expected a valid JSON array.".to_string());
+                }
+            },
             _ => {}
         }
     }
@@ -1046,12 +1744,30 @@ impl SettingsUiView {
             }
             SettingsUiAction::Close => self.state.close(),
             SettingsUiAction::Search(q) => {
+                let parsed = ParsedSettingsQuery::parse(&q);
+                if parsed.lang_filter != self.active_language_override {
+                    self.active_language_override = parsed.lang_filter;
+                    if let Some(cfg) = self.config.clone() {
+                        self.sync_from_config(&cfg);
+                    }
+                }
                 self.state.apply_search(&q);
                 self.scroll_top = 0.0;
             }
             SettingsUiAction::SelectCategory(cat) => {
                 self.state.select_category(&cat);
                 self.scroll_top = 0.0;
+            }
+            SettingsUiAction::SetScope(scope) => {
+                self.set_scope(scope);
+                self.scroll_top = 0.0;
+            }
+            SettingsUiAction::SetLanguageOverride(lang) => {
+                self.set_language_override(lang);
+                self.scroll_top = 0.0;
+            }
+            SettingsUiAction::OpenSettingsJson => {
+                self.open_json_requested = Some(self.active_scope.clone());
             }
             SettingsUiAction::ToggleBool(key, val) => {
                 self.update_and_sync_value(&key, Value::Bool(val));
@@ -1071,18 +1787,31 @@ impl SettingsUiView {
             SettingsUiAction::SetObject(key, val) => {
                 self.update_and_sync_value(&key, val);
             }
+            SettingsUiAction::SetArray(key, items) => {
+                let arr = Value::Array(items.into_iter().map(Value::String).collect());
+                self.update_and_sync_value(&key, arr);
+            }
             SettingsUiAction::ResetToDefault(key) => {
+                self.validation_errors.remove(&key);
                 self.state.reset_to_default(&key);
+                let target = self.active_scope.to_configuration_target();
                 if let Some(cfg) = &self.config {
-                    cfg.reset(&key, ConfigurationTarget::User);
-                    if let Some(item) = self.state.all_items.iter_mut().find(|i| i.key == key) {
-                        item.current_value = cfg
-                            .get_value(&key)
-                            .filter(|v| !v.is_null())
-                            .unwrap_or_else(|| item.default_value.clone());
+                    if let Some(lang) = self.active_language_override.as_deref() {
+                        let _ = update_language_override_in_config(cfg, target, lang, &key, None);
+                    } else {
+                        cfg.reset(&key, target);
+                    }
+                    if let Some(idx) = self.state.all_items.iter().position(|i| i.key == key) {
+                        let eff = Self::effective_value_from_config(
+                        &self.active_scope,
+                        self.active_language_override.as_deref(),
+                        cfg,
+                        &self.state.all_items[idx],
+                    );
+                        self.state.all_items[idx].current_value = eff;
                     }
                 }
-                if let Some(path) = self.settings_path.clone() {
+                if let Some(path) = self.active_scope_settings_path() {
                     let _ = self.flush_pending_writes(&path);
                 }
             }
@@ -1095,15 +1824,27 @@ impl SettingsUiView {
         }
         for target in self.hit_targets.read().iter() {
             match target {
-                SettingsHitTarget::SearchBar(r) | SettingsHitTarget::TextInput { rect: r, .. } => {
+                SettingsHitTarget::SearchBar(r)
+                | SettingsHitTarget::TextInput { rect: r, .. }
+                | SettingsHitTarget::ArrayItemInput { rect: r, .. }
+                | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. } => {
                     if r.contains(pos) {
                         return CursorShape::Text;
                     }
                 }
-                SettingsHitTarget::Category { rect: r, .. }
+                SettingsHitTarget::ScopeTab { rect: r, .. }
+                | SettingsHitTarget::OpenSettingsJson(r)
+                | SettingsHitTarget::Category { rect: r, .. }
                 | SettingsHitTarget::ToggleBool { rect: r, .. }
                 | SettingsHitTarget::EnumOption { rect: r, .. }
-                | SettingsHitTarget::ResetButton { rect: r, .. } => {
+                | SettingsHitTarget::ResetButton { rect: r, .. }
+                | SettingsHitTarget::ArrayAddButton { rect: r, .. }
+                | SettingsHitTarget::ArrayMoveUp { rect: r, .. }
+                | SettingsHitTarget::ArrayMoveDown { rect: r, .. }
+                | SettingsHitTarget::ArrayRemove { rect: r, .. }
+                | SettingsHitTarget::ObjectToggleTable { rect: r, .. }
+                | SettingsHitTarget::ObjectAddEntry { rect: r, .. }
+                | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. } => {
                     if r.contains(pos) {
                         return CursorShape::Pointer;
                     }
@@ -1114,26 +1855,22 @@ impl SettingsUiView {
     }
 
     /// Produce a flat list of display lines suitable for diagnostics/text inspection.
-    ///
-    /// Format:
-    /// - `"category:<id>:<label>"` — category header
-    /// - `"item:<key>:<title>:<value>:<type>"` — settings row
-    /// - `"item:<key>:<title>:<value>:enum:<opt1>,<opt2>..."` — enum row
     pub fn render_lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if !self.state.is_open {
             return lines;
         }
 
-        // Header
         lines.push(format!("search:{}", self.state.search_query));
+        lines.push(format!("scope:{}", self.active_scope.label()));
+        if let Some(lang) = &self.active_language_override {
+            lines.push(format!("lang:[{lang}]"));
+        }
 
-        // Category sidebar entries
         for cat in &self.state.categories {
             lines.push(format!("category:{}:{}", cat.id, cat.label));
         }
 
-        // Settings items
         for item in self.state.get_filtered() {
             let val_str = format_value_for_input(&item.current_value);
             let type_str = match &item.value_type {
@@ -1141,6 +1878,8 @@ impl SettingsUiView {
                 SettingsValueType::String => "string".to_owned(),
                 SettingsValueType::Number => "number".to_owned(),
                 SettingsValueType::Object => "object".to_owned(),
+                SettingsValueType::Array => "array".to_owned(),
+                SettingsValueType::Color => "color".to_owned(),
                 SettingsValueType::Enum(opts) => format!("enum:{}", opts.join(",")),
             };
             lines.push(format!("item:{}:{}:{}:{}", item.key, item.title, val_str, type_str));
@@ -1236,13 +1975,18 @@ fn layout_enum_pills(
 
 fn item_height(item: &SettingsItem, list_width: f32, font: &FontMetrics) -> f32 {
     let base_h = 80.0f32;
-    if let SettingsValueType::Enum(opts) = &item.value_type {
-        let content_offset = 14.0f32;
-        let row_max_x = (list_width - 14.0).max(content_offset);
-        let (_, rows) = layout_enum_pills(opts, content_offset, 46.0, row_max_x, 24.0, font);
-        base_h + (rows.saturating_sub(1) as f32) * 28.0
-    } else {
-        base_h
+    match &item.value_type {
+        SettingsValueType::Enum(opts) => {
+            let content_offset = 14.0f32;
+            let row_max_x = (list_width - 14.0).max(content_offset);
+            let (_, rows) = layout_enum_pills(opts, content_offset, 46.0, row_max_x, 24.0, font);
+            base_h + (rows.saturating_sub(1) as f32) * 28.0
+        }
+        SettingsValueType::Array => {
+            let len = item.current_value.as_array().map_or(0, Vec::len);
+            base_h + 26.0 + len as f32 * 26.0
+        }
+        _ => base_h,
     }
 }
 
@@ -1265,7 +2009,7 @@ impl View for SettingsUiView {
 
         let mut targets = Vec::new();
 
-        // 1. Top Search Bar
+        // 1. Top Search Bar + Scope Tabs (`User` / `Workspace` / `Folder`) + `Open Settings (JSON)`
         let search_bar_h = 40.0f32;
         let search_bar_area =
             Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), search_bar_h);
@@ -1275,10 +2019,106 @@ impl View for SettingsUiView {
                 .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
         );
 
+        let show_toolbar_controls = bounds.width() >= 480.0;
+        let mut right_toolbar_x = bounds.max_x() - 12.0;
+        if show_toolbar_controls {
+            let json_label = "Open Settings (JSON)";
+            let json_w = (font.text_width_sized(json_label, font.font_size * 0.82) + 14.0).max(110.0);
+            let json_x = (right_toolbar_x - json_w).max(bounds.min_x() + 180.0);
+            let json_rect = Rect::from_xywh(json_x, bounds.min_y() + 7.0, json_w, 26.0);
+            scene.push_quad(
+                Quad::new(json_rect)
+                    .with_background(theme.widgets.button_secondary_bg)
+                    .with_border(theme.panel_border, 1.0)
+                    .with_corner_radius(3.0),
+            );
+            scene.push_text(
+                GlyphRun::new(
+                    json_label.to_string(),
+                    Point::new(json_rect.min_x() + 7.0, json_rect.min_y() + 5.0),
+                    json_rect,
+                    theme.chrome.button_secondary_fg,
+                    font.font_size * 0.82,
+                )
+                .with_font_metrics(font),
+            );
+            if let Some(clipped) = json_rect.intersect(&bounds) {
+                targets.push(SettingsHitTarget::OpenSettingsJson(clipped));
+            }
+            right_toolbar_x = json_x - 8.0;
+
+            let mut scopes = vec![
+                ("User".to_string(), SettingsScope::User),
+                ("Workspace".to_string(), SettingsScope::Workspace),
+            ];
+            for (fname, fpath) in &self.workspace_folders {
+                if !fpath.as_os_str().is_empty() {
+                    scopes.push((
+                        format!("Folder: {fname}"),
+                        SettingsScope::Folder(fpath.clone()),
+                    ));
+                }
+            }
+            for (label, scope) in scopes.into_iter().rev() {
+                let tab_w = (font.text_width_sized(&label, font.font_size * 0.82) + 12.0).max(46.0);
+                let tab_x = (right_toolbar_x - tab_w).max(bounds.min_x() + 160.0);
+                if tab_x <= bounds.min_x() + 160.0 {
+                    break;
+                }
+                let tab_rect = Rect::from_xywh(tab_x, bounds.min_y() + 7.0, tab_w, 26.0);
+                let active = self.active_scope == scope;
+                scene.push_quad(
+                    Quad::new(tab_rect)
+                        .with_background(if active {
+                            theme.list_active_selection_bg
+                        } else {
+                            theme.command_palette_bg
+                        })
+                        .with_border(
+                            if active {
+                                theme.activity_bar_active_border
+                            } else {
+                                theme.panel_border
+                            },
+                            1.0,
+                        )
+                        .with_corner_radius(3.0),
+                );
+                scene.push_text(
+                    GlyphRun::new(
+                        label,
+                        Point::new(tab_rect.min_x() + 6.0, tab_rect.min_y() + 5.0),
+                        tab_rect,
+                        if active {
+                            theme.tab_active_fg
+                        } else {
+                            theme.sidebar_fg
+                        },
+                        font.font_size * 0.82,
+                    )
+                    .with_font_metrics(font),
+                );
+                if let Some(clipped) = tab_rect.intersect(&bounds) {
+                    targets.push(SettingsHitTarget::ScopeTab {
+                        scope,
+                        rect: clipped,
+                    });
+                }
+                right_toolbar_x = tab_x - 4.0;
+            }
+        }
+
+        let search_w = (right_toolbar_x - (bounds.min_x() + 12.0) - 6.0)
+            .max((bounds.width() - 24.0).min(140.0))
+            .max(0.0);
         let search_rect = Rect::from_xywh(
             bounds.min_x() + 12.0,
             bounds.min_y() + 6.0,
-            (bounds.width() - 24.0).max(0.0),
+            if show_toolbar_controls {
+                search_w
+            } else {
+                (bounds.width() - 24.0).max(0.0)
+            },
             28.0,
         );
         let search_focused = self.focus == SettingsFocus::Search;
@@ -1395,7 +2235,7 @@ impl View for SettingsUiView {
         let filtered = self.state.get_filtered();
         let item_heights: Vec<f32> = filtered
             .iter()
-            .map(|item| item_height(item, list_rect.width(), font))
+            .map(|item| self.item_height_for(item, list_rect.width(), font))
             .collect();
         let total_h: f32 = item_heights.iter().sum();
         *self.last_content_height.write() = total_h;
@@ -1572,6 +2412,187 @@ impl View for SettingsUiView {
                                 }
                             }
                         }
+                        SettingsValueType::Color => {
+                            let is_focused = matches!(
+                                &self.focus,
+                                SettingsFocus::ItemInput(k) if k == &item.key
+                            );
+                            let display_val = if is_focused {
+                                self.editing_buffer.clone()
+                            } else {
+                                format_value_for_input(&item.current_value)
+                            };
+                            let swatch_size = ctrl_h;
+                            let swatch_rect = Rect::from_xywh(content_x, ctrl_y, swatch_size, swatch_size);
+                            let swatch_color = parse_hex_color(&display_val)
+                                .unwrap_or_else(|| Rgba::new(0.5, 0.5, 0.5, 1.0));
+                            scene.push_quad(
+                                Quad::new(swatch_rect)
+                                    .with_background(swatch_color)
+                                    .with_border(theme.panel_border, 1.0)
+                                    .with_corner_radius(3.0),
+                            );
+                            let input_x = swatch_rect.max_x() + 8.0;
+                            let input_w = (row_rect.width() - 60.0).clamp(0.0, 180.0);
+                            let input_rect = Rect::from_xywh(input_x, ctrl_y, input_w, ctrl_h);
+                            scene.push_quad(
+                                Quad::new(input_rect)
+                                    .with_background(theme.widgets.input_bg)
+                                    .with_border(
+                                        if is_focused {
+                                            theme.activity_bar_active_border
+                                        } else {
+                                            theme.chrome.settings_input_border
+                                        },
+                                        1.0,
+                                    )
+                                    .with_corner_radius(3.0),
+                            );
+                            scene.push_text(
+                                GlyphRun::new(
+                                    display_val,
+                                    Point::new(input_rect.min_x() + 6.0, ctrl_y + 4.0),
+                                    input_rect,
+                                    theme.command_palette_fg,
+                                    font.font_size * 0.9,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            if let Some(clipped_input) = input_rect.intersect(&list_rect) {
+                                targets.push(SettingsHitTarget::TextInput {
+                                    key: item.key.clone(),
+                                    rect: clipped_input,
+                                });
+                            }
+                        }
+                        SettingsValueType::Array => {
+                            let arr_items: Vec<String> = item
+                                .current_value
+                                .as_array()
+                                .map(|a| {
+                                    a.iter()
+                                        .map(|v| match v {
+                                            Value::String(s) => s.clone(),
+                                            other => other.to_string(),
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let mut ay = ctrl_y;
+                            let row_w = (row_rect.width() - 28.0).clamp(0.0, 380.0);
+                            for (arr_idx, entry) in arr_items.iter().enumerate() {
+                                let is_arr_focused = matches!(
+                                    &self.focus,
+                                    SettingsFocus::ArrayItem { key: k, index: Some(i) }
+                                        if k == &item.key && *i == arr_idx
+                                );
+                                let val_text = if is_arr_focused {
+                                    self.editing_buffer.clone()
+                                } else {
+                                    entry.clone()
+                                };
+                                let btn_w = 22.0;
+                                let text_w = (row_w - btn_w * 3.0 - 12.0).max(40.0);
+                                let entry_r = Rect::from_xywh(content_x, ay, text_w, 22.0);
+                                scene.push_quad(
+                                    Quad::new(entry_r)
+                                        .with_background(theme.widgets.input_bg)
+                                        .with_border(
+                                            if is_arr_focused {
+                                                theme.activity_bar_active_border
+                                            } else {
+                                                theme.chrome.settings_input_border
+                                            },
+                                            1.0,
+                                        )
+                                        .with_corner_radius(2.0),
+                                );
+                                scene.push_text(
+                                    GlyphRun::new(
+                                        val_text,
+                                        Point::new(entry_r.min_x() + 6.0, ay + 3.0),
+                                        entry_r,
+                                        theme.command_palette_fg,
+                                        font.font_size * 0.85,
+                                    )
+                                    .with_font_metrics(font),
+                                );
+                                if let Some(clipped) = entry_r.intersect(&list_rect) {
+                                    targets.push(SettingsHitTarget::ArrayItemInput {
+                                        key: item.key.clone(),
+                                        index: arr_idx,
+                                        rect: clipped,
+                                    });
+                                }
+                                let up_r = Rect::from_xywh(entry_r.max_x() + 4.0, ay, btn_w, 22.0);
+                                let down_r = Rect::from_xywh(up_r.max_x() + 3.0, ay, btn_w, 22.0);
+                                let del_r = Rect::from_xywh(down_r.max_x() + 3.0, ay, btn_w, 22.0);
+                                for (lbl, br) in [("↑", up_r), ("↓", down_r), ("✕", del_r)] {
+                                    scene.push_quad(
+                                        Quad::new(br)
+                                            .with_background(theme.widgets.button_secondary_bg)
+                                            .with_border(theme.panel_border, 1.0)
+                                            .with_corner_radius(2.0),
+                                    );
+                                    scene.push_text(
+                                        GlyphRun::new(
+                                            lbl.to_string(),
+                                            Point::new(br.min_x() + 6.0, ay + 3.0),
+                                            br,
+                                            theme.chrome.button_secondary_fg,
+                                            font.font_size * 0.82,
+                                        )
+                                        .with_font_metrics(font),
+                                    );
+                                }
+                                if let Some(c) = up_r.intersect(&list_rect) {
+                                    targets.push(SettingsHitTarget::ArrayMoveUp {
+                                        key: item.key.clone(),
+                                        index: arr_idx,
+                                        rect: c,
+                                    });
+                                }
+                                if let Some(c) = down_r.intersect(&list_rect) {
+                                    targets.push(SettingsHitTarget::ArrayMoveDown {
+                                        key: item.key.clone(),
+                                        index: arr_idx,
+                                        rect: c,
+                                    });
+                                }
+                                if let Some(c) = del_r.intersect(&list_rect) {
+                                    targets.push(SettingsHitTarget::ArrayRemove {
+                                        key: item.key.clone(),
+                                        index: arr_idx,
+                                        rect: c,
+                                    });
+                                }
+                                ay += 26.0;
+                            }
+                            let add_w = 84.0;
+                            let add_r = Rect::from_xywh(content_x, ay, add_w, 22.0);
+                            scene.push_quad(
+                                Quad::new(add_r)
+                                    .with_background(theme.widgets.button_bg)
+                                    .with_border(theme.chrome.button_border, 1.0)
+                                    .with_corner_radius(3.0),
+                            );
+                            scene.push_text(
+                                GlyphRun::new(
+                                    "+ Add Item".to_string(),
+                                    Point::new(add_r.min_x() + 8.0, ay + 3.0),
+                                    add_r,
+                                    theme.chrome.button_fg,
+                                    font.font_size * 0.82,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            if let Some(c) = add_r.intersect(&list_rect) {
+                                targets.push(SettingsHitTarget::ArrayAddButton {
+                                    key: item.key.clone(),
+                                    rect: c,
+                                });
+                            }
+                        }
                         SettingsValueType::String
                         | SettingsValueType::Number
                         | SettingsValueType::Object => {
@@ -1630,7 +2651,202 @@ impl View for SettingsUiView {
                                     rect: clipped_input,
                                 });
                             }
+
+                            // Interactive Object key-value table editor toggle & expanded table
+                            if item.value_type == SettingsValueType::Object {
+                                let tbl_open = self.expanded_object_tables.contains(&item.key);
+                                let toggle_lbl = if tbl_open { "Hide Table" } else { "Edit Table" };
+                                let toggle_w = 78.0;
+                                let toggle_x = input_rect.max_x() + 8.0;
+                                if toggle_x + toggle_w <= row_rect.max_x() - 8.0 {
+                                    let toggle_r = Rect::from_xywh(toggle_x, ctrl_y, toggle_w, ctrl_h);
+                                    scene.push_quad(
+                                        Quad::new(toggle_r)
+                                            .with_background(theme.widgets.button_secondary_bg)
+                                            .with_border(theme.panel_border, 1.0)
+                                            .with_corner_radius(3.0),
+                                    );
+                                    scene.push_text(
+                                        GlyphRun::new(
+                                            toggle_lbl.to_string(),
+                                            Point::new(toggle_r.min_x() + 8.0, ctrl_y + 4.0),
+                                            toggle_r,
+                                            theme.chrome.button_secondary_fg,
+                                            font.font_size * 0.82,
+                                        )
+                                        .with_font_metrics(font),
+                                    );
+                                    if let Some(c) = toggle_r.intersect(&list_rect) {
+                                        targets.push(SettingsHitTarget::ObjectToggleTable {
+                                            key: item.key.clone(),
+                                            rect: c,
+                                        });
+                                    }
+                                }
+                                if tbl_open {
+                                    let mut ty = ctrl_y + ctrl_h + 6.0;
+                                    let entries: Vec<(String, Value)> = item
+                                        .current_value
+                                        .as_object()
+                                        .map(|m| m.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+                                        .unwrap_or_default();
+                                    let key_col_w = 160.0f32.min((row_rect.width() - 80.0) * 0.45).max(60.0);
+                                    let val_col_w = 140.0f32.min((row_rect.width() - 80.0) * 0.4).max(50.0);
+                                    for (ek, ev) in entries {
+                                        let key_r = Rect::from_xywh(content_x, ty, key_col_w, 22.0);
+                                        let val_r = Rect::from_xywh(key_r.max_x() + 4.0, ty, val_col_w, 22.0);
+                                        let del_r = Rect::from_xywh(val_r.max_x() + 4.0, ty, 22.0, 22.0);
+                                        scene.push_quad(
+                                            Quad::new(key_r)
+                                                .with_background(theme.sidebar_bg)
+                                                .with_border(theme.panel_border, 1.0),
+                                        );
+                                        scene.push_text(
+                                            GlyphRun::new(
+                                                ek.clone(),
+                                                Point::new(key_r.min_x() + 5.0, ty + 3.0),
+                                                key_r,
+                                                theme.editor_foreground,
+                                                font.font_size * 0.82,
+                                            )
+                                            .with_font_metrics(font),
+                                        );
+                                        let is_ev_focused = matches!(
+                                            &self.focus,
+                                            SettingsFocus::ObjectEntryValue { key: k, entry_key: fk }
+                                                if k == &item.key && fk == &ek
+                                        );
+                                        let ev_str = if is_ev_focused {
+                                            self.editing_buffer.clone()
+                                        } else {
+                                            format_value_for_input(&ev)
+                                        };
+                                        scene.push_quad(
+                                            Quad::new(val_r)
+                                                .with_background(theme.widgets.input_bg)
+                                                .with_border(
+                                                    if is_ev_focused {
+                                                        theme.activity_bar_active_border
+                                                    } else {
+                                                        theme.chrome.settings_input_border
+                                                    },
+                                                    1.0,
+                                                ),
+                                        );
+                                        scene.push_text(
+                                            GlyphRun::new(
+                                                ev_str,
+                                                Point::new(val_r.min_x() + 5.0, ty + 3.0),
+                                                val_r,
+                                                theme.command_palette_fg,
+                                                font.font_size * 0.82,
+                                            )
+                                            .with_font_metrics(font),
+                                        );
+                                        scene.push_quad(
+                                            Quad::new(del_r)
+                                                .with_background(theme.widgets.button_secondary_bg)
+                                                .with_border(theme.panel_border, 1.0),
+                                        );
+                                        scene.push_text(
+                                            GlyphRun::new(
+                                                "✕".to_string(),
+                                                Point::new(del_r.min_x() + 6.0, ty + 3.0),
+                                                del_r,
+                                                theme.chrome.button_secondary_fg,
+                                                font.font_size * 0.82,
+                                            )
+                                            .with_font_metrics(font),
+                                        );
+                                        if let Some(c) = val_r.intersect(&list_rect) {
+                                            targets.push(SettingsHitTarget::ObjectEntryValueInput {
+                                                key: item.key.clone(),
+                                                entry_key: ek.clone(),
+                                                rect: c,
+                                            });
+                                        }
+                                        if let Some(c) = del_r.intersect(&list_rect) {
+                                            targets.push(SettingsHitTarget::ObjectRemoveEntry {
+                                                key: item.key.clone(),
+                                                entry_key: ek,
+                                                rect: c,
+                                            });
+                                        }
+                                        ty += 26.0;
+                                    }
+                                    let add_r = Rect::from_xywh(content_x, ty, 90.0, 22.0);
+                                    scene.push_quad(
+                                        Quad::new(add_r)
+                                            .with_background(theme.widgets.button_bg)
+                                            .with_border(theme.chrome.button_border, 1.0)
+                                            .with_corner_radius(3.0),
+                                    );
+                                    scene.push_text(
+                                        GlyphRun::new(
+                                            "+ Add Entry".to_string(),
+                                            Point::new(add_r.min_x() + 8.0, ty + 3.0),
+                                            add_r,
+                                            theme.chrome.button_fg,
+                                            font.font_size * 0.82,
+                                        )
+                                        .with_font_metrics(font),
+                                    );
+                                    if let Some(c) = add_r.intersect(&list_rect) {
+                                        targets.push(SettingsHitTarget::ObjectAddEntry {
+                                            key: item.key.clone(),
+                                            rect: c,
+                                        });
+                                    }
+                                }
+                            }
                         }
+                    }
+
+                    // Inline badges: Deprecation warning, Restricted Mode lock notice, Validation errors
+                    let mut badge_y = cur_y + item_h - 6.0;
+                    if let Some(err) = self.validation_errors.get(&item.key) {
+                        badge_y -= 18.0;
+                        scene.push_text(
+                            GlyphRun::new(
+                                format!("Error: {err}"),
+                                Point::new(content_x, badge_y),
+                                row_rect,
+                                theme.editor_error_foreground,
+                                font.font_size * 0.82,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                    if self.is_item_locked_by_restricted_mode(item) {
+                        badge_y -= 18.0;
+                        scene.push_text(
+                            GlyphRun::new(
+                                "Restricted Mode: This setting is disabled in untrusted workspaces."
+                                    .to_string(),
+                                Point::new(content_x, badge_y),
+                                row_rect,
+                                theme.editor_warning_foreground,
+                                font.font_size * 0.82,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                    if item.is_deprecated() {
+                        badge_y -= 18.0;
+                        let dep_msg = item
+                            .deprecation_message
+                            .as_deref()
+                            .unwrap_or("This setting is deprecated.");
+                        scene.push_text(
+                            GlyphRun::new(
+                                format!("Deprecated: {dep_msg}"),
+                                Point::new(content_x, badge_y),
+                                row_rect,
+                                theme.editor_warning_foreground,
+                                font.font_size * 0.82,
+                            )
+                            .with_font_metrics(font),
+                        );
                     }
                 }
                 cur_y += item_h;
@@ -1654,11 +2870,22 @@ impl View for SettingsUiView {
                 for (idx, target) in targets.iter().enumerate() {
                     let rect = match target {
                         SettingsHitTarget::SearchBar(r)
+                        | SettingsHitTarget::ScopeTab { rect: r, .. }
+                        | SettingsHitTarget::OpenSettingsJson(r)
                         | SettingsHitTarget::Category { rect: r, .. }
                         | SettingsHitTarget::ToggleBool { rect: r, .. }
                         | SettingsHitTarget::EnumOption { rect: r, .. }
                         | SettingsHitTarget::TextInput { rect: r, .. }
-                        | SettingsHitTarget::ResetButton { rect: r, .. } => r,
+                        | SettingsHitTarget::ResetButton { rect: r, .. }
+                        | SettingsHitTarget::ArrayAddButton { rect: r, .. }
+                        | SettingsHitTarget::ArrayItemInput { rect: r, .. }
+                        | SettingsHitTarget::ArrayMoveUp { rect: r, .. }
+                        | SettingsHitTarget::ArrayMoveDown { rect: r, .. }
+                        | SettingsHitTarget::ArrayRemove { rect: r, .. }
+                        | SettingsHitTarget::ObjectToggleTable { rect: r, .. }
+                        | SettingsHitTarget::ObjectAddEntry { rect: r, .. }
+                        | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. }
+                        | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. } => r,
                     };
                     if rect.contains(mouse.position) {
                         matched_idx = Some(idx);
@@ -1686,6 +2913,14 @@ impl View for SettingsUiView {
                 match &targets[idx] {
                     SettingsHitTarget::SearchBar(_) => {
                         self.focus = SettingsFocus::Search;
+                    }
+                    SettingsHitTarget::ScopeTab { scope, .. } => {
+                        self.focus = SettingsFocus::None;
+                        self.handle_action(SettingsUiAction::SetScope(scope.clone()));
+                    }
+                    SettingsHitTarget::OpenSettingsJson(_) => {
+                        self.focus = SettingsFocus::None;
+                        self.handle_action(SettingsUiAction::OpenSettingsJson);
                     }
                     SettingsHitTarget::Category { id, .. } => {
                         self.focus = SettingsFocus::None;
@@ -1727,6 +2962,57 @@ impl View for SettingsUiView {
                         }
                         self.handle_action(SettingsUiAction::ResetToDefault(key.clone()));
                     }
+                    SettingsHitTarget::ArrayAddButton { key, .. } => {
+                        self.editing_buffer.clear();
+                        self.focus = SettingsFocus::ArrayItem {
+                            key: key.clone(),
+                            index: None,
+                        };
+                    }
+                    SettingsHitTarget::ArrayItemInput { key, index, .. } => {
+                        let items = self.current_string_array(key);
+                        self.editing_buffer = items.get(*index).cloned().unwrap_or_default();
+                        self.focus = SettingsFocus::ArrayItem {
+                            key: key.clone(),
+                            index: Some(*index),
+                        };
+                    }
+                    SettingsHitTarget::ArrayMoveUp { key, index, .. } => {
+                        self.array_move_item(key, *index, true);
+                    }
+                    SettingsHitTarget::ArrayMoveDown { key, index, .. } => {
+                        self.array_move_item(key, *index, false);
+                    }
+                    SettingsHitTarget::ArrayRemove { key, index, .. } => {
+                        self.array_remove_item(key, *index);
+                    }
+                    SettingsHitTarget::ObjectToggleTable { key, .. } => {
+                        self.toggle_object_table(key);
+                    }
+                    SettingsHitTarget::ObjectAddEntry { key, .. } => {
+                        self.object_new_key_buffer.clear();
+                        self.object_new_val_buffer.clear();
+                        self.focus = SettingsFocus::ObjectAddKey(key.clone());
+                    }
+                    SettingsHitTarget::ObjectRemoveEntry { key, entry_key, .. } => {
+                        self.object_remove_entry(key, entry_key);
+                    }
+                    SettingsHitTarget::ObjectEntryValueInput { key, entry_key, .. } => {
+                        let initial = self
+                            .state
+                            .all_items
+                            .iter()
+                            .find(|i| i.key == *key)
+                            .and_then(|i| i.current_value.as_object())
+                            .and_then(|m| m.get(entry_key))
+                            .map(format_value_for_input)
+                            .unwrap_or_default();
+                        self.editing_buffer = initial;
+                        self.focus = SettingsFocus::ObjectEntryValue {
+                            key: key.clone(),
+                            entry_key: entry_key.clone(),
+                        };
+                    }
                 }
                 EventResult::Consumed
             }
@@ -1756,6 +3042,119 @@ impl View for SettingsUiView {
                 SettingsFocus::ItemInput(active_key) => match key.key {
                     KeyCode::Enter => {
                         self.commit_editing_buffer(&active_key);
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Escape => {
+                        self.editing_buffer.clear();
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Backspace => {
+                        self.editing_buffer.pop();
+                        EventResult::Consumed
+                    }
+                    _ => {
+                        if let Some(ch) = key_event_to_char(key) {
+                            self.editing_buffer.push(ch);
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
+                },
+                SettingsFocus::ArrayItem {
+                    key: active_key,
+                    index,
+                } => match key.key {
+                    KeyCode::Enter => {
+                        let buf = std::mem::take(&mut self.editing_buffer);
+                        match index {
+                            Some(i) => self.array_edit_item(&active_key, i, buf),
+                            None => self.array_add_item(&active_key, buf),
+                        }
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Escape => {
+                        self.editing_buffer.clear();
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Backspace => {
+                        self.editing_buffer.pop();
+                        EventResult::Consumed
+                    }
+                    _ => {
+                        if let Some(ch) = key_event_to_char(key) {
+                            self.editing_buffer.push(ch);
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
+                },
+                SettingsFocus::ObjectAddKey(active_key) => match key.key {
+                    KeyCode::Tab | KeyCode::Enter => {
+                        self.focus = SettingsFocus::ObjectAddValue(active_key);
+                        EventResult::Consumed
+                    }
+                    KeyCode::Escape => {
+                        self.object_new_key_buffer.clear();
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Backspace => {
+                        self.object_new_key_buffer.pop();
+                        EventResult::Consumed
+                    }
+                    _ => {
+                        if let Some(ch) = key_event_to_char(key) {
+                            self.object_new_key_buffer.push(ch);
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
+                },
+                SettingsFocus::ObjectAddValue(active_key) => match key.key {
+                    KeyCode::Enter => {
+                        let k = std::mem::take(&mut self.object_new_key_buffer);
+                        let v_raw = std::mem::take(&mut self.object_new_val_buffer);
+                        self.object_set_entry(&active_key, k, parse_object_table_value(&v_raw));
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Escape => {
+                        self.object_new_key_buffer.clear();
+                        self.object_new_val_buffer.clear();
+                        self.focus = SettingsFocus::None;
+                        EventResult::Consumed
+                    }
+                    KeyCode::Backspace => {
+                        self.object_new_val_buffer.pop();
+                        EventResult::Consumed
+                    }
+                    _ => {
+                        if let Some(ch) = key_event_to_char(key) {
+                            self.object_new_val_buffer.push(ch);
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        }
+                    }
+                },
+                SettingsFocus::ObjectEntryValue {
+                    key: active_key,
+                    entry_key,
+                } => match key.key {
+                    KeyCode::Enter => {
+                        let raw = std::mem::take(&mut self.editing_buffer);
+                        self.object_set_entry(
+                            &active_key,
+                            entry_key,
+                            parse_object_table_value(&raw),
+                        );
                         self.focus = SettingsFocus::None;
                         EventResult::Consumed
                     }
@@ -1821,6 +3220,7 @@ impl View for SettingsUiView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rustcode_platform::configuration::ConfigurationTarget;
 
     #[test]
     fn test_settings_ui_open_close() {
@@ -2541,7 +3941,9 @@ mod tests {
 
             for target in view.hit_targets.read().iter() {
                 match target {
-                    SettingsHitTarget::SearchBar(r) => {
+                    SettingsHitTarget::SearchBar(r)
+                    | SettingsHitTarget::ScopeTab { rect: r, .. }
+                    | SettingsHitTarget::OpenSettingsJson(r) => {
                         assert!(r.min_x() >= bounds.min_x() && r.max_x() <= bounds.max_x());
                         assert!(r.min_y() >= bounds.min_y() && r.max_y() <= bounds.max_y());
                     }
@@ -2552,7 +3954,16 @@ mod tests {
                     SettingsHitTarget::ToggleBool { rect: r, .. }
                     | SettingsHitTarget::EnumOption { rect: r, .. }
                     | SettingsHitTarget::TextInput { rect: r, .. }
-                    | SettingsHitTarget::ResetButton { rect: r, .. } => {
+                    | SettingsHitTarget::ResetButton { rect: r, .. }
+                    | SettingsHitTarget::ArrayAddButton { rect: r, .. }
+                    | SettingsHitTarget::ArrayItemInput { rect: r, .. }
+                    | SettingsHitTarget::ArrayMoveUp { rect: r, .. }
+                    | SettingsHitTarget::ArrayMoveDown { rect: r, .. }
+                    | SettingsHitTarget::ArrayRemove { rect: r, .. }
+                    | SettingsHitTarget::ObjectToggleTable { rect: r, .. }
+                    | SettingsHitTarget::ObjectAddEntry { rect: r, .. }
+                    | SettingsHitTarget::ObjectRemoveEntry { rect: r, .. }
+                    | SettingsHitTarget::ObjectEntryValueInput { rect: r, .. } => {
                         assert!(
                             r.min_x() >= list_rect.min_x() && r.max_x() <= list_rect.max_x(),
                             "target {:?} overflowed horizontally: list_rect={:?}",
@@ -2804,5 +4215,332 @@ mod tests {
         assert_eq!(reloaded2.get::<u32>("editor.fontSize"), Some(14));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_settings_ui_scopes_lang_overrides_filters_rich_editors_and_restricted_mode() {
+        use rustcode_platform::render::MouseEvent;
+
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_settings_m53_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(dir.join(".vscode")).unwrap();
+        let user_path = dir.join("user_settings.json");
+        let ws_path = dir.join(".vscode/settings.json");
+        std::fs::write(&user_path, "{\n  // User comment\n  \"editor.tabSize\": 4\n}\n").unwrap();
+        std::fs::write(&ws_path, "{\n  // Workspace comment\n}\n").unwrap();
+
+        let cfg = ConfigurationService::new();
+        cfg.load_user_settings_from_disk(&user_path).unwrap();
+        cfg.load_workspace_settings_from_disk(&ws_path).unwrap();
+
+        let mut view = SettingsUiView::default()
+            .with_config(cfg.clone())
+            .with_settings_path(user_path.clone())
+            .with_workspace_settings_path(ws_path.clone());
+        view.set_workspace_folders(vec![("App".to_string(), dir.clone())]);
+
+        // 1. Register extension-contributed schema with Array, Color, Deprecated, Restricted, and tags
+        let ext_schema = serde_json::json!({
+            "title": "Rust Analyzer",
+            "properties": {
+                "rust-analyzer.check.extraArgs": {
+                    "type": "array",
+                    "default": ["--all-targets"],
+                    "description": "Extra cargo check arguments."
+                },
+                "rust-analyzer.inlayHints.color": {
+                    "type": "string",
+                    "format": "color-hex",
+                    "default": "#88aaff",
+                    "description": "Inlay hint color.",
+                    "tags": ["usesOnlineServices"]
+                },
+                "rust-analyzer.legacyMode": {
+                    "type": "boolean",
+                    "default": false,
+                    "deprecationMessage": "Use rust-analyzer.check.command instead."
+                },
+                "rust-analyzer.server.path": {
+                    "type": "string",
+                    "default": "rust-analyzer",
+                    "restricted": true,
+                    "description": "Path to rust-analyzer binary."
+                },
+                "rust-analyzer.maxJobs": {
+                    "type": "integer",
+                    "default": 4,
+                    "minimum": 1,
+                    "maximum": 32,
+                    "description": "Max parallel jobs."
+                }
+            }
+        });
+        view.register_extension_configuration_schema(
+            Some("rust-lang.rust-analyzer"),
+            "Rust Analyzer",
+            &ext_schema,
+        );
+        view.handle_action(SettingsUiAction::Open);
+
+        // 2. Test full VS Code search filters: @ext:, @id:, @tag:deprecated, @tag:usesOnlineServices, @feature:, @modified
+        view.handle_action(SettingsUiAction::Search("@ext:rust-lang.rust-analyzer".into()));
+        assert_eq!(view.state.get_filtered().len(), 5);
+
+        view.handle_action(SettingsUiAction::Search("@id:editor.fontSize".into()));
+        assert_eq!(view.state.get_filtered().len(), 1);
+        assert_eq!(view.state.get_filtered()[0].key, "editor.fontSize");
+
+        view.handle_action(SettingsUiAction::Search("@tag:deprecated".into()));
+        assert!(view
+            .state
+            .get_filtered()
+            .iter()
+            .any(|i| i.key == "rust-analyzer.legacyMode"));
+
+        view.handle_action(SettingsUiAction::Search("@tag:usesOnlineServices".into()));
+        assert_eq!(view.state.get_filtered().len(), 1);
+        assert_eq!(view.state.get_filtered()[0].key, "rust-analyzer.inlayHints.color");
+
+        view.handle_action(SettingsUiAction::Search("@feature:search".into()));
+        assert!(view
+            .state
+            .get_filtered()
+            .iter()
+            .all(|i| i.key.starts_with("search.")));
+
+        // 3. Array list editor: add, reorder, edit, remove
+        view.handle_action(SettingsUiAction::Search(String::new()));
+        view.array_add_item("rust-analyzer.check.extraArgs", "--locked".into());
+        view.array_move_item("rust-analyzer.check.extraArgs", 1, true);
+        assert_eq!(
+            cfg.get_value("rust-analyzer.check.extraArgs"),
+            Some(serde_json::json!(["--locked", "--all-targets"]))
+        );
+        view.array_edit_item("rust-analyzer.check.extraArgs", 0, "--offline".into());
+        view.array_remove_item("rust-analyzer.check.extraArgs", 1);
+        assert_eq!(
+            cfg.get_value("rust-analyzer.check.extraArgs"),
+            Some(serde_json::json!(["--offline"]))
+        );
+
+        // 4. Object key-value table editor: add, edit, remove
+        view.toggle_object_table("search.exclude");
+        view.object_set_entry("search.exclude", "**/cache".into(), Value::Bool(true));
+        assert_eq!(
+            cfg.get_value("search.exclude")
+                .and_then(|v| v.get("**/cache").cloned()),
+            Some(Value::Bool(true))
+        );
+        view.object_remove_entry("search.exclude", "**/cache");
+
+        // 5. Color hex validation & Number/Integer range validation
+        view.handle_action(SettingsUiAction::SetString(
+            "rust-analyzer.inlayHints.color".into(),
+            "not-a-color".into(),
+        ));
+        assert!(view
+            .validation_errors
+            .contains_key("rust-analyzer.inlayHints.color"));
+        view.handle_action(SettingsUiAction::SetString(
+            "rust-analyzer.inlayHints.color".into(),
+            "#ff5500".into(),
+        ));
+        assert!(!view
+            .validation_errors
+            .contains_key("rust-analyzer.inlayHints.color"));
+
+        view.handle_action(SettingsUiAction::SetNumber("rust-analyzer.maxJobs".into(), 99.0));
+        assert!(view.validation_errors.contains_key("rust-analyzer.maxJobs"));
+        view.handle_action(SettingsUiAction::SetNumber("rust-analyzer.maxJobs".into(), 2.5));
+        assert!(view.validation_errors.contains_key("rust-analyzer.maxJobs"));
+        view.handle_action(SettingsUiAction::SetNumber("rust-analyzer.maxJobs".into(), 8.0));
+        assert!(!view.validation_errors.contains_key("rust-analyzer.maxJobs"));
+
+        // 6. @modified filter catches modified settings
+        view.handle_action(SettingsUiAction::Search("@modified".into()));
+        assert!(view
+            .state
+            .get_filtered()
+            .iter()
+            .any(|i| i.key == "rust-analyzer.maxJobs"));
+
+        // 7. Workspace scope tab & [language] override (`@lang:rust`) persist via comment-preserving JSONC
+        view.handle_action(SettingsUiAction::SetScope(SettingsScope::Workspace));
+        view.handle_action(SettingsUiAction::Search("@lang:rust".into()));
+        assert_eq!(view.active_language_override.as_deref(), Some("rust"));
+        view.handle_action(SettingsUiAction::SetNumber("editor.tabSize".into(), 2.0));
+        let ws_raw = std::fs::read_to_string(&ws_path).unwrap();
+        assert!(ws_raw.contains("// Workspace comment"));
+        assert!(ws_raw.contains("\"[rust]\""));
+        assert!(ws_raw.contains("\"editor.tabSize\": 2"));
+
+        // 8. Restricted Mode locks restricted settings in Workspace scope & renders lock notice
+        cfg.set_workspace_trusted(false);
+        view.sync_from_config(&cfg);
+        assert!(view.is_restricted_mode);
+        view.handle_action(SettingsUiAction::Search(String::new()));
+        view.handle_action(SettingsUiAction::SetString(
+            "rust-analyzer.server.path".into(),
+            "/evil/bin".into(),
+        ));
+        assert!(view
+            .validation_errors
+            .contains_key("rust-analyzer.server.path"));
+
+        // 9. Render toolbar with Scope Tabs & "Open Settings (JSON)" button and click Open JSON
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("Open Settings (JSON)"));
+        assert!(scene.contains_text("Workspace"));
+        let json_btn = view
+            .hit_targets
+            .read()
+            .iter()
+            .find_map(|t| match t {
+                SettingsHitTarget::OpenSettingsJson(r) => Some(*r),
+                _ => None,
+            })
+            .expect("Open Settings (JSON) button hit target");
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(json_btn.min_x() + 6.0, json_btn.min_y() + 6.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(view.take_open_json_request(), Some(SettingsScope::Workspace));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workspace_language_override_multi_key_update_and_reset_preserves_siblings() {
+        let cfg = ConfigurationService::new();
+        cfg.load_workspace_settings(
+            r#"{
+                "[rust]": {
+                    "editor.tabSize": 2,
+                    "editor.wordWrap": "on"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Adding/updating a third key in Workspace `[rust]` MUST preserve existing keys.
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.insertSpaces",
+            Some(Value::Bool(false)),
+        )
+        .unwrap();
+        let block = cfg
+            .inspect("[rust]", None)
+            .workspace_value
+            .expect("workspace [rust] block must exist");
+        let obj = block.as_object().expect("[rust] must be JSON object");
+        assert_eq!(obj.get("editor.tabSize"), Some(&serde_json::json!(2)));
+        assert_eq!(obj.get("editor.wordWrap"), Some(&serde_json::json!("on")));
+        assert_eq!(obj.get("editor.insertSpaces"), Some(&serde_json::json!(false)));
+
+        // Resetting one key in Workspace `[rust]` MUST NOT wipe sibling keys.
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.tabSize",
+            None,
+        )
+        .unwrap();
+        let block_after_reset = cfg
+            .inspect("[rust]", None)
+            .workspace_value
+            .expect("workspace [rust] block must still exist after removing one key");
+        let obj2 = block_after_reset.as_object().unwrap();
+        assert!(!obj2.contains_key("editor.tabSize"));
+        assert_eq!(obj2.get("editor.wordWrap"), Some(&serde_json::json!("on")));
+        assert_eq!(obj2.get("editor.insertSpaces"), Some(&serde_json::json!(false)));
+
+        // Removing the remaining keys cleans up the empty `[rust]` block.
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.wordWrap",
+            None,
+        )
+        .unwrap();
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.insertSpaces",
+            None,
+        )
+        .unwrap();
+        assert!(cfg.inspect("[rust]", None).workspace_value.is_none());
+    }
+
+    #[test]
+    fn test_folder_scope_empty_guard_and_multi_root_folder_tabs() {
+        let mut view = SettingsUiView::new(SettingsUiState::new());
+        view.state.open();
+
+        // Empty-path Folder scope must NEVER resolve to a relative CWD `.vscode/settings.json`.
+        view.set_scope(SettingsScope::Folder(PathBuf::new()));
+        assert_eq!(view.active_scope_settings_path(), None);
+
+        // With no workspace_folders configured, render must NOT emit a Folder scope tab.
+        let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 700.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene_empty = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_empty);
+        assert!(
+            !view.hit_targets.read().iter().any(|t| matches!(
+                t,
+                SettingsHitTarget::ScopeTab {
+                    scope: SettingsScope::Folder(_),
+                    ..
+                }
+            )),
+            "empty workspace_folders must not emit Folder scope tab"
+        );
+
+        // With multi-root workspace_folders configured, all non-empty folders get scope tabs.
+        let folder_a = PathBuf::from("/ws/crate-a");
+        let folder_b = PathBuf::from("/ws/crate-b");
+        view.set_workspace_folders(vec![
+            ("crate-a".to_string(), folder_a.clone()),
+            ("crate-b".to_string(), folder_b.clone()),
+        ]);
+        let mut scene_multi = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_multi);
+        let folder_scopes: Vec<PathBuf> = view
+            .hit_targets
+            .read()
+            .iter()
+            .filter_map(|t| match t {
+                SettingsHitTarget::ScopeTab {
+                    scope: SettingsScope::Folder(p),
+                    ..
+                } => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(folder_scopes.contains(&folder_a));
+        assert!(folder_scopes.contains(&folder_b));
+
+        view.set_scope(SettingsScope::Folder(folder_b.clone()));
+        assert_eq!(
+            view.active_scope_settings_path(),
+            Some(folder_b.join(".vscode").join("settings.json"))
+        );
     }
 }

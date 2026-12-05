@@ -6,7 +6,9 @@ use ignore::WalkBuilder;
 use nucleo_matcher::{Config, Matcher as NucleoMatcher};
 use regex::Regex;
 use rustcode_protocols::lsp::types::{LspLocation, LspPosition, LspRange, SymbolInformation, SymbolKind};
+use serde_json::Value;
 use std::cmp::Reverse;
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -58,6 +60,188 @@ pub fn search_workspace_symbols(
     let mut ranked = rank_symbols(extracted, trimmed);
     ranked.truncate(500);
     ranked
+}
+
+/// Parse a raw LSP `workspace/symbol` JSON result into [`SymbolInformation`] entries.
+///
+/// Supports both LSP 3.17 `SymbolInformation[]` (full `location.range`) and
+/// `WorkspaceSymbol[]` (location with `uri` only, defaulting range to `0:0..0:0`).
+pub fn parse_lsp_workspace_symbols(response: &Value) -> Vec<SymbolInformation> {
+    let Some(items) = response.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Ok(sym) = serde_json::from_value::<SymbolInformation>(item.clone()) {
+            out.push(sym);
+            continue;
+        }
+        // Fallback for LSP 3.17 WorkspaceSymbol where `location` only contains `uri`.
+        let Some(name) = item.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(uri) = item
+            .get("location")
+            .and_then(|loc| loc.get("uri"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let kind: SymbolKind = item
+            .get("kind")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or(SymbolKind::Function);
+        let range = item
+            .get("location")
+            .and_then(|loc| loc.get("range"))
+            .cloned()
+            .and_then(|v| serde_json::from_value::<LspRange>(v).ok())
+            .unwrap_or_else(|| LspRange::new(LspPosition::new(0, 0), LspPosition::new(0, 0)));
+        let container_name = item
+            .get("containerName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let deprecated = item.get("deprecated").and_then(Value::as_bool);
+        let tags = item
+            .get("tags")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok());
+        out.push(SymbolInformation {
+            name: name.to_string(),
+            kind,
+            tags,
+            deprecated,
+            location: LspLocation {
+                uri: uri.to_string(),
+                range,
+            },
+            container_name,
+        });
+    }
+    out
+}
+
+fn symbol_dedup_key(sym: &SymbolInformation) -> (String, String, u32) {
+    let norm_uri = if rustcode_platform::is_file_uri(&sym.location.uri) {
+        rustcode_platform::file_uri_to_path(&sym.location.uri)
+            .to_string_lossy()
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    } else {
+        sym.location.uri.to_ascii_lowercase()
+    };
+    (norm_uri, sym.name.clone(), sym.location.range.start.line)
+}
+
+/// Merge live LSP `workspace/symbol` responses with locally extracted workspace symbols,
+/// deduplicating overlapping definitions (preferring LSP metadata) and ranking via `nucleo`.
+pub fn merge_and_rank_workspace_symbols(
+    lsp_symbols: Vec<SymbolInformation>,
+    local_symbols: Vec<SymbolInformation>,
+    query: &str,
+    max_results: usize,
+) -> Vec<SymbolInformation> {
+    if max_results == 0 {
+        return Vec::new();
+    }
+
+    let mut seen: HashSet<(String, String, u32)> = HashSet::new();
+    // Track (is_lsp, symbol) so LSP symbols receive a deterministic quality bonus.
+    let mut merged: Vec<(bool, SymbolInformation)> =
+        Vec::with_capacity(lsp_symbols.len() + local_symbols.len());
+
+    for sym in lsp_symbols {
+        if seen.insert(symbol_dedup_key(&sym)) {
+            merged.push((true, sym));
+        }
+    }
+    for sym in local_symbols {
+        if seen.insert(symbol_dedup_key(&sym)) {
+            merged.push((false, sym));
+        }
+    }
+
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return merged
+            .into_iter()
+            .take(max_results)
+            .map(|(_, s)| s)
+            .collect();
+    }
+
+    let mut matcher = NucleoMatcher::new(Config::DEFAULT);
+    let pattern = parse_nucleo_pattern(trimmed);
+    let mut buf = Vec::new();
+    let mut indices = Vec::new();
+    let mut scored: Vec<(u32, bool, usize, SymbolInformation)> = Vec::new();
+
+    for (idx, (is_lsp, sym)) in merged.into_iter().enumerate() {
+        let name_score = score_nucleo_match(
+            &pattern,
+            trimmed,
+            &sym.name,
+            &mut matcher,
+            &mut buf,
+            &mut indices,
+        );
+        let full_score = sym.container_name.as_ref().and_then(|c| {
+            let qualified = format!("{c}::{}", sym.name);
+            score_nucleo_match(
+                &pattern,
+                trimmed,
+                &qualified,
+                &mut matcher,
+                &mut buf,
+                &mut indices,
+            )
+        });
+        let combined = match (name_score, full_score) {
+            (Some(ns), Some(fs)) => Some(ns.saturating_add(16).max(fs)),
+            (Some(ns), None) => Some(ns.saturating_add(16)),
+            (None, Some(fs)) => Some(fs),
+            (None, None) => None,
+        };
+        if let Some(score) = combined {
+            // Slight preference for live LSP semantic symbols on ties/close scores
+            let boosted = if is_lsp { score.saturating_add(8) } else { score };
+            scored.push((boosted, is_lsp, idx, sym));
+        }
+    }
+
+    scored.sort_by(|a, b| {
+        Reverse(a.0)
+            .cmp(&Reverse(b.0))
+            .then_with(|| Reverse(a.1).cmp(&Reverse(b.1)))
+            .then_with(|| a.3.name.len().cmp(&b.3.name.len()))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored
+        .into_iter()
+        .take(max_results)
+        .map(|(_, _, _, sym)| sym)
+        .collect()
+}
+
+/// Search workspace symbols combining live LSP `workspace/symbol` responses with local extraction.
+pub fn search_workspace_symbols_with_lsp(
+    folders: &[WorkspaceFolder],
+    query: &str,
+    lsp_symbols: &[SymbolInformation],
+) -> Vec<SymbolInformation> {
+    let trimmed = query.trim();
+    let collect_limit = if trimmed.is_empty() { 500 } else { 5000 };
+    let mut local = Vec::new();
+    for folder in folders {
+        if local.len() >= collect_limit {
+            break;
+        }
+        walk_and_extract_symbols(&folder.path, collect_limit, &mut local);
+    }
+    merge_and_rank_workspace_symbols(lsp_symbols.to_vec(), local, query, 500)
 }
 
 /// Filter and rank symbols using `nucleo-matcher`. Empty queries preserve original order.
@@ -632,5 +816,75 @@ pub fn parse_query() {}
         }
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_lsp_workspace_symbol_ingestion_dedup_and_ranking() {
+        let raw_response = serde_json::json!([
+            {
+                "name": "AuthService",
+                "kind": 5,
+                "containerName": "auth::core",
+                "location": {
+                    "uri": "file:///workspace/src/auth.rs",
+                    "range": {
+                        "start": { "line": 10, "character": 0 },
+                        "end": { "line": 10, "character": 11 }
+                    }
+                }
+            },
+            {
+                "name": "AuthToken",
+                "kind": 23,
+                "location": {
+                    "uri": "file:///workspace/src/token.rs"
+                }
+            }
+        ]);
+
+        let parsed = parse_lsp_workspace_symbols(&raw_response);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].name, "AuthService");
+        assert_eq!(parsed[0].kind, SymbolKind::Class);
+        assert_eq!(parsed[0].container_name.as_deref(), Some("auth::core"));
+        assert_eq!(parsed[1].name, "AuthToken");
+        assert_eq!(parsed[1].kind, SymbolKind::Struct);
+        assert_eq!(parsed[1].location.range.start.line, 0);
+
+        // Null response returns empty gracefully
+        assert!(parse_lsp_workspace_symbols(&Value::Null).is_empty());
+
+        // Merge with local symbols: duplicate AuthService at line 10 deduplicates, keeping LSP entry
+        let local = vec![
+            SymbolInformation {
+                name: "AuthService".to_string(),
+                kind: SymbolKind::Struct,
+                tags: None,
+                deprecated: None,
+                location: LspLocation {
+                    uri: "file:///workspace/src/auth.rs".to_string(),
+                    range: LspRange::new(LspPosition::new(10, 0), LspPosition::new(10, 11)),
+                },
+                container_name: None,
+            },
+            SymbolInformation {
+                name: "auth_helper".to_string(),
+                kind: SymbolKind::Function,
+                tags: None,
+                deprecated: None,
+                location: LspLocation {
+                    uri: "file:///workspace/src/util.rs".to_string(),
+                    range: LspRange::new(LspPosition::new(3, 0), LspPosition::new(3, 11)),
+                },
+                container_name: None,
+            },
+        ];
+
+        let merged = merge_and_rank_workspace_symbols(parsed, local, "Auth", 10);
+        assert_eq!(merged.len(), 3);
+        let svc = merged.iter().find(|s| s.name == "AuthService").unwrap();
+        // LSP entry won deduplication over local entry
+        assert_eq!(svc.container_name.as_deref(), Some("auth::core"));
+        assert_eq!(svc.kind, SymbolKind::Class);
     }
 }

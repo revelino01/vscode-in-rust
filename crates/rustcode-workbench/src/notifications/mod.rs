@@ -1,17 +1,25 @@
-//! Notification toasts, modal message dialogs, and interactive QuickPick / InputBox prompt UI.
+//! Notification toasts, persistent Notification Center drawer (history, Do Not Disturb,
+//! progress bars, expandable details, source attribution), modal dialogs, and fuzzy-matched
+//! interactive QuickPick / InputBox prompt UI.
 
+use crate::quickinput::render_highlighted_text;
+use crate::search::engine::{parse_nucleo_pattern, score_nucleo_match};
+use crate::text_input::TextInputState;
+use nucleo_matcher::{Config, Matcher as NucleoMatcher};
 use parking_lot::RwLock;
 use rustcode_ext_host::window::{
     ExtNotificationState, ExtProgressState, ExtPromptKind, ExtPromptState, ExtQuickInputState,
     NotificationSeverity,
 };
 use rustcode_platform::accessibility::{AccessibleLive, AccessibleNode, AccessibleRole};
+use rustcode_platform::os_ux::{ClipboardBackend, InMemoryClipboardBackend};
 use rustcode_platform::render::{
-    measure_label_width, push_label_glyph_runs, render_ime_preedit, EventResult, FontMetrics,
-    GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, Shadow, View,
-    WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, render_ime_preedit, Edges, EventResult,
+    FontMetrics, GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad,
+    Rect, Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
 use serde_json::Value;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
@@ -91,11 +99,42 @@ pub enum NotificationUiAction {
     Dismiss { id: String },
 }
 
+/// Live progress visualization state attached to a notification.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum NotificationProgress {
+    /// Determinate progress bar in `0.0..=1.0`.
+    Determinate(f32),
+    /// Indeterminate animated sliding pulse.
+    Indeterminate,
+}
+
+/// Rich metadata tracked per notification for Notification Center history, DND, progress,
+/// expandable detail body, and source attribution.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NotificationMeta {
+    pub source: Option<String>,
+    pub progress: Option<NotificationProgress>,
+    pub expanded: bool,
+    pub auto_dismiss_at_ms: Option<u64>,
+    pub toast_hidden: bool,
+}
+
+/// Persistent Notification Center history entry.
+#[derive(Debug, Clone)]
+pub struct NotificationHistoryEntry {
+    pub notification: ExtNotificationState,
+    pub meta: NotificationMeta,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum NotificationHitTarget {
     Action { id: String, title: String },
     Dismiss { id: String },
+    ToggleExpand { id: String },
     Checkbox { id: String },
+    CenterToggleDnd,
+    CenterClearAll,
+    CenterClose,
     Backdrop,
 }
 
@@ -105,10 +144,16 @@ struct NotificationCardLayout {
     severity: NotificationSeverity,
     message: String,
     detail: Option<String>,
+    source: Option<String>,
+    progress: Option<NotificationProgress>,
+    expanded: bool,
     modal: bool,
     card_rect: Rect,
     message_rect: Rect,
     detail_rect: Option<Rect>,
+    progress_rect: Option<Rect>,
+    source_rect: Option<Rect>,
+    expand_rect: Option<Rect>,
     dismiss_rect: Rect,
     action_buttons: Vec<(String, Rect)>,
     sublabels: Vec<String>,
@@ -116,9 +161,19 @@ struct NotificationCardLayout {
     checkbox: Option<(Rect, String, bool)>,
 }
 
-/// Renders non-blocking notification toast stack and modal notification dialogs.
+/// Renders non-blocking notification toast stack, persistent Notification Center drawer,
+/// and modal notification dialogs.
 pub struct NotificationsOverlay {
     notifications: RwLock<Vec<ExtNotificationState>>,
+    /// Persistent history retained in Notification Center even after transient toast auto-dismiss
+    /// or Do Not Disturb suppression.
+    history: RwLock<Vec<NotificationHistoryEntry>>,
+    meta_by_id: RwLock<HashMap<String, NotificationMeta>>,
+    center_open: RwLock<bool>,
+    do_not_disturb: RwLock<bool>,
+    center_scroll_top: RwLock<f32>,
+    pulse_phase: RwLock<f32>,
+    center_hits: RwLock<Vec<(Rect, NotificationHitTarget)>>,
     pub last_action: Option<NotificationUiAction>,
     last_font: RwLock<FontMetrics>,
     /// Dialog id and the button the keyboard is on; other dialogs start at the first.
@@ -137,11 +192,210 @@ impl NotificationsOverlay {
     pub fn new() -> Self {
         Self {
             notifications: RwLock::new(Vec::new()),
+            history: RwLock::new(Vec::new()),
+            meta_by_id: RwLock::new(HashMap::new()),
+            center_open: RwLock::new(false),
+            do_not_disturb: RwLock::new(false),
+            center_scroll_top: RwLock::new(0.0),
+            pulse_phase: RwLock::new(0.0),
+            center_hits: RwLock::new(Vec::new()),
             last_action: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
             focused_button: RwLock::new((String::new(), 0)),
             dialog_extras: RwLock::new(HashMap::new()),
         }
+    }
+
+    pub fn is_center_open(&self) -> bool {
+        *self.center_open.read()
+    }
+
+    pub fn open_center(&self) {
+        *self.center_open.write() = true;
+    }
+
+    pub fn close_center(&self) {
+        *self.center_open.write() = false;
+    }
+
+    pub fn toggle_center(&self) {
+        let mut open = self.center_open.write();
+        *open = !*open;
+    }
+
+    pub fn is_do_not_disturb(&self) -> bool {
+        *self.do_not_disturb.read()
+    }
+
+    pub fn set_do_not_disturb(&self, enabled: bool) {
+        *self.do_not_disturb.write() = enabled;
+    }
+
+    pub fn toggle_do_not_disturb(&self) {
+        let mut dnd = self.do_not_disturb.write();
+        *dnd = !*dnd;
+    }
+
+    /// Attach or update source attribution (e.g. `"rust-analyzer"`) for notification `id`.
+    pub fn set_source(&self, id: &str, source: impl Into<String>) {
+        let src = source.into();
+        let src_opt = (!src.trim().is_empty()).then_some(src);
+        {
+            let mut map = self.meta_by_id.write();
+            map.entry(id.to_string()).or_default().source = src_opt.clone();
+        }
+        for entry in self.history.write().iter_mut() {
+            if entry.notification.id == id {
+                entry.meta.source = src_opt.clone();
+            }
+        }
+    }
+
+    /// Set live progress (`Some(0.0..=1.0)` determinate, `None` indeterminate pulse) for `id`.
+    pub fn set_progress(&self, id: &str, fraction: Option<f32>) {
+        let prog = match fraction {
+            Some(f) if f.is_finite() => NotificationProgress::Determinate(f.clamp(0.0, 1.0)),
+            _ => NotificationProgress::Indeterminate,
+        };
+        {
+            let mut map = self.meta_by_id.write();
+            map.entry(id.to_string()).or_default().progress = Some(prog);
+        }
+        for entry in self.history.write().iter_mut() {
+            if entry.notification.id == id {
+                entry.meta.progress = Some(prog);
+            }
+        }
+    }
+
+    /// Advance the indeterminate progress bar pulse animation phase (`0.0..1.0` cyclic).
+    pub fn advance_progress_pulse(&self, dt_secs: f32) {
+        if dt_secs.is_finite() && dt_secs > 0.0 {
+            let mut phase = self.pulse_phase.write();
+            *phase = (*phase + dt_secs * 0.75) % 1.0;
+        }
+    }
+
+    pub fn progress_pulse_phase(&self) -> f32 {
+        *self.pulse_phase.read()
+    }
+
+    /// Toggle whether detail text is expanded on notification `id`.
+    pub fn toggle_expanded(&self, id: &str) {
+        let new_state = {
+            let mut map = self.meta_by_id.write();
+            let entry = map.entry(id.to_string()).or_default();
+            entry.expanded = !entry.expanded;
+            entry.expanded
+        };
+        for h in self.history.write().iter_mut() {
+            if h.notification.id == id {
+                h.meta.expanded = new_state;
+            }
+        }
+    }
+
+    pub fn is_expanded(&self, id: &str) -> bool {
+        self.meta_by_id
+            .read()
+            .get(id)
+            .is_some_and(|m| m.expanded)
+    }
+
+    /// Configure a transient auto-dismiss timestamp (ms) so the toast hides automatically
+    /// at `dismiss_at_ms` while staying preserved inside Notification Center history.
+    pub fn set_toast_auto_dismiss(&self, id: &str, dismiss_at_ms: u64) {
+        {
+            let mut map = self.meta_by_id.write();
+            map.entry(id.to_string()).or_default().auto_dismiss_at_ms = Some(dismiss_at_ms);
+        }
+        for h in self.history.write().iter_mut() {
+            if h.notification.id == id {
+                h.meta.auto_dismiss_at_ms = Some(dismiss_at_ms);
+            }
+        }
+    }
+
+    /// Auto-dismiss expired transient toasts at `now_ms`, keeping them in Notification Center history.
+    pub fn tick_toasts(&self, now_ms: u64) -> usize {
+        let mut hidden_count = 0usize;
+        let mut map = self.meta_by_id.write();
+        let mut hist = self.history.write();
+        for h in hist.iter_mut() {
+            if !h.notification.modal
+                && !h.meta.toast_hidden
+                && h.meta.auto_dismiss_at_ms.is_some_and(|t| now_ms >= t)
+            {
+                h.meta.toast_hidden = true;
+                if let Some(m) = map.get_mut(&h.notification.id) {
+                    m.toast_hidden = true;
+                }
+                hidden_count += 1;
+            }
+        }
+        hidden_count
+    }
+
+    /// Return all persistent Notification Center history entries.
+    pub fn history(&self) -> Vec<NotificationHistoryEntry> {
+        self.history.read().clone()
+    }
+
+    /// Number of persistent notifications in the Notification Center.
+    pub fn history_count(&self) -> usize {
+        self.history.read().len()
+    }
+
+    /// Clear all non-modal notifications from both transient toasts and Notification Center history.
+    pub fn clear_all(&self) {
+        self.notifications.write().retain(|n| n.modal);
+        self.history.write().retain(|h| h.notification.modal);
+        *self.center_scroll_top.write() = 0.0;
+    }
+
+    fn record_history(&self, notif: &ExtNotificationState) {
+        if notif.modal {
+            return;
+        }
+        let dnd = *self.do_not_disturb.read();
+        let meta = {
+            let mut map = self.meta_by_id.write();
+            let entry = map.entry(notif.id.clone()).or_default();
+            if dnd && notif.severity != NotificationSeverity::Error {
+                entry.toast_hidden = true;
+            }
+            entry.clone()
+        };
+        let mut hist = self.history.write();
+        if let Some(existing) = hist.iter_mut().find(|h| h.notification.id == notif.id) {
+            existing.notification = notif.clone();
+            existing.meta = meta;
+        } else {
+            hist.push(NotificationHistoryEntry {
+                notification: notif.clone(),
+                meta,
+            });
+            if hist.len() > 200 {
+                let excess = hist.len() - 200;
+                hist.drain(0..excess);
+            }
+        }
+    }
+
+    /// Push a built-in toast notification with optional source attribution (e.g. `"rust-analyzer"`).
+    pub fn push_builtin_toast_with_source(
+        &self,
+        id: &str,
+        severity: NotificationSeverity,
+        message: &str,
+        detail: Option<&str>,
+        source: Option<&str>,
+        actions: &[&str],
+    ) {
+        if let Some(src) = source {
+            self.set_source(id, src);
+        }
+        self.push_builtin_notification(id, severity, message, detail, false, actions);
     }
 
     /// Synchronize active notifications from `ExtHostWindowManager`, deduplicating by ID
@@ -151,6 +405,7 @@ impl NotificationsOverlay {
         let mut deduped = Vec::with_capacity(active.len());
         for notif in active {
             if !notif.dismissed && !notif.resolved && seen.insert(notif.id.clone()) {
+                self.record_history(notif);
                 deduped.push(notif.clone());
             }
         }
@@ -168,50 +423,74 @@ impl NotificationsOverlay {
 
     /// Synchronize active Notification-location progress entries from `ExtHostWindowManager`.
     pub fn sync_progress(&self, active_progress: &[ExtProgressState]) {
-        let mut guard = self.notifications.write();
-        guard.retain(|n| !n.id.starts_with("progress:"));
-        for prog in active_progress {
-            if prog.completed || prog.cancelled {
-                continue;
-            }
-            // Location 10 = Window/StatusBar (handled by status bar); 15 = Notification.
-            let is_window_loc = prog.location.as_u64() == Some(10)
-                || prog
-                    .location
-                    .as_str()
-                    .is_some_and(|s| s == "10" || s.eq_ignore_ascii_case("window"));
-            if is_window_loc {
-                continue;
-            }
-            let title = prog.title.as_deref().unwrap_or("Working...");
-            let detail = match (prog.message.as_deref(), prog.percentage) {
-                (Some(msg), Some(pct)) if !msg.is_empty() => {
-                    Some(format!("{msg} ({:.0}%)", pct.clamp(0.0, 100.0)))
+        let mut added_progress: Vec<(ExtNotificationState, NotificationProgress)> = Vec::new();
+        {
+            let mut guard = self.notifications.write();
+            guard.retain(|n| !n.id.starts_with("progress:"));
+            for prog in active_progress {
+                if prog.completed || prog.cancelled {
+                    continue;
                 }
-                (Some(msg), None) if !msg.is_empty() => Some(msg.to_string()),
-                (None, Some(pct)) => Some(format!("{:.0}%", pct.clamp(0.0, 100.0))),
-                _ => None,
-            };
-            let items = if prog.cancellable {
-                vec![rustcode_ext_host::window::NotificationActionItem {
-                    title: "Cancel".to_string(),
-                    is_close_affordance: false,
-                    raw: serde_json::json!("Cancel"),
-                }]
-            } else {
-                Vec::new()
-            };
-            guard.push(ExtNotificationState {
-                id: format!("progress:{}", prog.id),
-                severity: NotificationSeverity::Info,
-                message: title.to_string(),
-                detail,
-                modal: false,
-                items,
-                selected_action: None,
-                dismissed: false,
-                resolved: false,
-            });
+                // Location 10 = Window/StatusBar (handled by status bar); 15 = Notification.
+                let is_window_loc = prog.location.as_u64() == Some(10)
+                    || prog
+                        .location
+                        .as_str()
+                        .is_some_and(|s| s == "10" || s.eq_ignore_ascii_case("window"));
+                if is_window_loc {
+                    continue;
+                }
+                let title = prog.title.as_deref().unwrap_or("Working...");
+                let detail = match (prog.message.as_deref(), prog.percentage) {
+                    (Some(msg), Some(pct)) if !msg.is_empty() => {
+                        Some(format!("{msg} ({:.0}%)", pct.clamp(0.0, 100.0)))
+                    }
+                    (Some(msg), None) if !msg.is_empty() => Some(msg.to_string()),
+                    (None, Some(pct)) => Some(format!("{:.0}%", pct.clamp(0.0, 100.0))),
+                    _ => None,
+                };
+                let items = if prog.cancellable {
+                    vec![rustcode_ext_host::window::NotificationActionItem {
+                        title: "Cancel".to_string(),
+                        is_close_affordance: false,
+                        raw: serde_json::json!("Cancel"),
+                    }]
+                } else {
+                    Vec::new()
+                };
+                let notif = ExtNotificationState {
+                    id: format!("progress:{}", prog.id),
+                    severity: NotificationSeverity::Info,
+                    message: title.to_string(),
+                    detail,
+                    modal: false,
+                    items,
+                    selected_action: None,
+                    dismissed: false,
+                    resolved: false,
+                };
+                let bar = match prog.percentage {
+                    Some(pct) if pct.is_finite() => {
+                        NotificationProgress::Determinate((pct as f32 / 100.0).clamp(0.0, 1.0))
+                    }
+                    _ => NotificationProgress::Indeterminate,
+                };
+                guard.push(notif.clone());
+                added_progress.push((notif, bar));
+            }
+        }
+        // Keep history updated with live progress state
+        let active_prog_ids: HashSet<String> =
+            added_progress.iter().map(|(n, _)| n.id.clone()).collect();
+        self.history
+            .write()
+            .retain(|h| !h.notification.id.starts_with("progress:") || active_prog_ids.contains(&h.notification.id));
+        for (notif, bar) in added_progress {
+            {
+                let mut map = self.meta_by_id.write();
+                map.entry(notif.id.clone()).or_default().progress = Some(bar);
+            }
+            self.record_history(&notif);
         }
     }
 
@@ -284,9 +563,7 @@ impl NotificationsOverlay {
         if modal {
             *self.focused_button.write() = (id.to_string(), 0);
         }
-        let mut guard = self.notifications.write();
-        guard.retain(|n| n.id != id);
-        guard.push(ExtNotificationState {
+        let notif = ExtNotificationState {
             id: id.to_string(),
             severity,
             message: message.to_string(),
@@ -303,7 +580,13 @@ impl NotificationsOverlay {
             selected_action: None,
             dismissed: false,
             resolved: false,
-        });
+        };
+        {
+            let mut guard = self.notifications.write();
+            guard.retain(|n| n.id != id);
+            guard.push(notif.clone());
+        }
+        self.record_history(&notif);
     }
 
     pub fn dismiss_local(&self, id: &str) {
@@ -324,6 +607,8 @@ impl NotificationsOverlay {
 
     fn remove_local(&self, id: &str) {
         self.notifications.write().retain(|n| n.id != id);
+        self.history.write().retain(|h| h.notification.id != id);
+        self.meta_by_id.write().remove(id);
     }
 
     fn focused_button(&self, id: &str) -> usize {
@@ -409,7 +694,12 @@ impl NotificationsOverlay {
         let btn_h = 22.0f32.min(bounds.height().max(0.0));
         let line_h = font.line_height.max(12.0);
 
-        // Non-modal toast stack from bottom-right upward
+        let dnd = *self.do_not_disturb.read();
+        let center_open = *self.center_open.read();
+        let meta_map = self.meta_by_id.read();
+
+        // Non-modal toast stack from bottom-right upward (hidden while Center drawer is open;
+        // DND suppresses non-error transient toasts while keeping them in history)
         let margin_r = 10.0f32.min((bounds.width() * 0.05).max(2.0));
         let margin_b = if bounds.height() > 80.0 { 28.0 } else { 4.0 };
         let toast_w = (360.0f32)
@@ -418,46 +708,108 @@ impl NotificationsOverlay {
         let toast_x = (bounds.max_x() - toast_w - margin_r).max(bounds.min_x());
         let mut cursor_bottom = (bounds.max_y() - margin_b).max(bounds.min_y());
 
-        for notif in list.iter().filter(|n| !n.modal).rev() {
-            let has_buttons = !notif.items.is_empty();
-            let raw_h = pad + line_h + if has_buttons { 8.0 + btn_h } else { 0.0 } + pad;
-            let toast_h = raw_h.min((cursor_bottom - bounds.min_y()).max(0.0));
-            if toast_h <= 2.0 {
-                break;
-            }
-            let toast_y = (cursor_bottom - toast_h).max(bounds.min_y());
-            let card_rect = Rect::from_xywh(toast_x, toast_y, toast_w, toast_h).clamp_to_bounds(bounds);
-            if card_rect.width() <= 0.0 || card_rect.height() <= 0.0 {
-                continue;
-            }
+        if !center_open {
+            for notif in list.iter().filter(|n| !n.modal).rev() {
+                let meta = meta_map.get(&notif.id).cloned().unwrap_or_default();
+                if meta.toast_hidden || (dnd && notif.severity != NotificationSeverity::Error) {
+                    continue;
+                }
+                let has_buttons = !notif.items.is_empty();
+                let has_detail = notif.detail.as_deref().is_some_and(|d| !d.is_empty());
+                let show_detail = has_detail && meta.expanded;
+                let has_progress = meta.progress.is_some();
+                let has_source = meta.source.as_deref().is_some_and(|s| !s.is_empty());
 
-            let dismiss_size = 20.0f32.min(card_rect.width()).min(card_rect.height());
-            let dismiss_rect = Rect::from_xywh(
-                (card_rect.max_x() - dismiss_size - 4.0).max(card_rect.min_x()),
-                card_rect.min_y() + 4.0f32.min(card_rect.height() * 0.25),
-                dismiss_size,
-                dismiss_size,
-            )
-            .clamp_to_bounds(card_rect);
+                let detail_h = if show_detail { line_h + 4.0 } else { 0.0 };
+                let progress_h = if has_progress { 8.0 } else { 0.0 };
+                let footer_h = if has_buttons || has_source {
+                    6.0 + btn_h
+                } else {
+                    0.0
+                };
+                let raw_h = pad + line_h + detail_h + progress_h + footer_h + pad;
+                let toast_h = raw_h.min((cursor_bottom - bounds.min_y()).max(0.0));
+                if toast_h <= 2.0 {
+                    break;
+                }
+                let toast_y = (cursor_bottom - toast_h).max(bounds.min_y());
+                let card_rect =
+                    Rect::from_xywh(toast_x, toast_y, toast_w, toast_h).clamp_to_bounds(bounds);
+                if card_rect.width() <= 0.0 || card_rect.height() <= 0.0 {
+                    continue;
+                }
 
-            let msg_x = (card_rect.min_x() + pad).min(dismiss_rect.min_x());
-            let msg_w = (dismiss_rect.min_x() - msg_x - 4.0).max(0.0);
-            let msg_rect = Rect::from_xywh(
-                msg_x,
-                card_rect.min_y() + pad.min(card_rect.height() * 0.25),
-                msg_w,
-                line_h.min(card_rect.height()),
-            )
-            .clamp_to_bounds(card_rect);
+                let dismiss_size = 20.0f32.min(card_rect.width()).min(card_rect.height());
+                let dismiss_rect = Rect::from_xywh(
+                    (card_rect.max_x() - dismiss_size - 4.0).max(card_rect.min_x()),
+                    card_rect.min_y() + 4.0f32.min(card_rect.height() * 0.25),
+                    dismiss_size,
+                    dismiss_size,
+                )
+                .clamp_to_bounds(card_rect);
 
-            let mut action_buttons = Vec::new();
-            if has_buttons {
-                let btn_y = (card_rect.max_y() - pad.min(6.0) - btn_h).max(msg_rect.max_y() + 2.0);
+                let expand_rect = if has_detail {
+                    Some(
+                        Rect::from_xywh(
+                            (dismiss_rect.min_x() - dismiss_size - 2.0).max(card_rect.min_x()),
+                            dismiss_rect.min_y(),
+                            dismiss_size,
+                            dismiss_size,
+                        )
+                        .clamp_to_bounds(card_rect),
+                    )
+                } else {
+                    None
+                };
+
+                let right_header_edge = expand_rect.map_or(dismiss_rect.min_x(), |r| r.min_x());
+                let msg_x = (card_rect.min_x() + pad).min(right_header_edge);
+                let msg_w = (right_header_edge - msg_x - 4.0).max(0.0);
+                let msg_rect = Rect::from_xywh(
+                    msg_x,
+                    card_rect.min_y() + pad.min(card_rect.height() * 0.25),
+                    msg_w,
+                    line_h.min(card_rect.height()),
+                )
+                .clamp_to_bounds(card_rect);
+
+                let mut inner_y = msg_rect.max_y();
+                let detail_rect = if show_detail {
+                    let dr = Rect::from_xywh(
+                        msg_x,
+                        (inner_y + 2.0).min(card_rect.max_y()),
+                        (card_rect.max_x() - msg_x - pad).max(0.0),
+                        line_h.min((card_rect.max_y() - inner_y).max(0.0)),
+                    )
+                    .clamp_to_bounds(card_rect);
+                    inner_y = dr.max_y() + 2.0;
+                    Some(dr)
+                } else {
+                    None
+                };
+
+                let progress_rect = if has_progress {
+                    let pr = Rect::from_xywh(
+                        msg_x,
+                        (inner_y + 3.0).min(card_rect.max_y()),
+                        (card_rect.max_x() - msg_x - pad).max(0.0),
+                        4.0f32.min((card_rect.max_y() - inner_y).max(0.0)),
+                    )
+                    .clamp_to_bounds(card_rect);
+                    inner_y = pr.max_y() + 2.0;
+                    Some(pr)
+                } else {
+                    None
+                };
+
+                let mut action_buttons = Vec::new();
+                let btn_y = (card_rect.max_y() - pad.min(6.0) - btn_h).max(inner_y + 2.0);
                 let actual_btn_h = btn_h.min((card_rect.max_y() - btn_y).max(0.0));
-                if actual_btn_h > 0.0 {
-                    let mut cur_bx = card_rect.min_x() + pad.min(card_rect.width() * 0.1);
+                let mut cur_bx = card_rect.min_x() + pad.min(card_rect.width() * 0.1);
+                if has_buttons && actual_btn_h > 0.0 {
                     for item in &notif.items {
-                        let bw = (measure_label_width(&item.title, font, font.font_size * 0.9) + 14.0)
+                        let bw = (measure_label_width(&item.title, font, font.font_size * 0.9)
+                            + 14.0)
                             .max(36.0)
                             .min((card_rect.max_x() - cur_bx - 4.0).max(0.0));
                         if bw <= 4.0 {
@@ -469,25 +821,42 @@ impl NotificationsOverlay {
                         cur_bx = br.max_x() + 6.0;
                     }
                 }
+
+                let source_rect = if has_source && actual_btn_h > 0.0 {
+                    let avail = (card_rect.max_x() - cur_bx - pad).max(0.0);
+                    (avail > 16.0).then(|| {
+                        Rect::from_xywh(cur_bx, btn_y + 2.0, avail, line_h.min(actual_btn_h))
+                            .clamp_to_bounds(card_rect)
+                    })
+                } else {
+                    None
+                };
+
+                layouts.push(NotificationCardLayout {
+                    sublabels: Vec::new(),
+                    checkbox: None,
+                    id: notif.id.clone(),
+                    severity: notif.severity,
+                    message: truncate_utf8_chars(&notif.message, 200),
+                    detail: notif.detail.as_ref().map(|d| truncate_utf8_chars(d, 400)),
+                    source: meta.source.clone(),
+                    progress: meta.progress,
+                    expanded: meta.expanded,
+                    modal: false,
+                    card_rect,
+                    message_rect: msg_rect,
+                    detail_rect,
+                    progress_rect,
+                    source_rect,
+                    expand_rect,
+                    dismiss_rect,
+                    action_buttons,
+                });
+
+                cursor_bottom = (card_rect.min_y() - 8.0).max(bounds.min_y());
             }
-
-            layouts.push(NotificationCardLayout {
-                sublabels: Vec::new(),
-                checkbox: None,
-                id: notif.id.clone(),
-                severity: notif.severity,
-                message: truncate_utf8_chars(&notif.message, 200),
-                detail: notif.detail.as_ref().map(|d| truncate_utf8_chars(d, 200)),
-                modal: false,
-                card_rect,
-                message_rect: msg_rect,
-                detail_rect: None,
-                dismiss_rect,
-                action_buttons,
-            });
-
-            cursor_bottom = (card_rect.min_y() - 8.0).max(bounds.min_y());
         }
+        drop(meta_map);
 
         // Modal dialog (latest modal notification rendered centered on top)
         if let Some(modal) = list.iter().rev().find(|n| n.modal) {
@@ -623,16 +992,420 @@ impl NotificationsOverlay {
                 severity: modal.severity,
                 message,
                 detail,
+                source: None,
+                progress: None,
+                expanded: true,
                 modal: true,
                 card_rect,
                 message_rect: msg_rect,
                 detail_rect,
+                progress_rect: None,
+                source_rect: None,
+                expand_rect: None,
                 dismiss_rect,
                 action_buttons,
             });
         }
 
         layouts
+    }
+
+    fn compute_center_bounds(bounds: Rect) -> Rect {
+        let margin_r = 10.0f32.min(bounds.width() * 0.05);
+        let margin_b = if bounds.height() > 80.0 { 28.0 } else { 4.0 };
+        let w = 420.0f32
+            .min((bounds.width() - margin_r * 2.0).max(0.0))
+            .max(bounds.width().min(180.0));
+        let h = 380.0f32
+            .min((bounds.height() - margin_b - 12.0).max(0.0))
+            .max(bounds.height().min(100.0));
+        let x = (bounds.max_x() - w - margin_r).max(bounds.min_x());
+        let y = (bounds.max_y() - h - margin_b).max(bounds.min_y());
+        Rect::from_xywh(x, y, w, h).clamp_to_bounds(bounds)
+    }
+
+    fn render_notification_center(
+        &self,
+        bounds: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        let mut hits: Vec<(Rect, NotificationHitTarget)> = Vec::new();
+        if !*self.center_open.read() {
+            *self.center_hits.write() = hits;
+            return;
+        }
+        let drawer = Self::compute_center_bounds(bounds);
+        if !drawer.is_finite_positive() {
+            *self.center_hits.write() = hits;
+            return;
+        }
+
+        scene.push_shadow(Shadow {
+            bounds: drawer,
+            offset: Point::new(0.0, 4.0),
+            blur: 16.0,
+            spread: 0.0,
+            color: theme.widgets.widget_shadow,
+        });
+        scene.push_finite_quad(
+            Quad::new(drawer)
+                .with_background(theme.widgets.notification_bg)
+                .with_border(theme.widgets.notification_border, 1.0)
+                .with_corner_radius(6.0),
+        );
+
+        let header_h = 30.0f32.min(drawer.height());
+        let header_rect = Rect::from_xywh(drawer.min_x(), drawer.min_y(), drawer.width(), header_h);
+        scene.push_finite_quad(
+            Quad::new(header_rect)
+                .with_background(theme.sidebar_bg)
+                .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+        );
+
+        let entries = self.history.read().clone();
+        let dnd = *self.do_not_disturb.read();
+        let title = if entries.is_empty() {
+            "NO NEW NOTIFICATIONS".to_string()
+        } else {
+            format!("NOTIFICATIONS ({})", entries.len())
+        };
+        let btn_size = 22.0f32.min(header_h - 4.0).max(14.0);
+        let btn_y = header_rect.min_y() + ((header_h - btn_size) * 0.5).max(0.0);
+        let close_r = Rect::from_xywh(
+            (header_rect.max_x() - btn_size - 6.0).max(header_rect.min_x()),
+            btn_y,
+            btn_size,
+            btn_size,
+        );
+        let clear_r = Rect::from_xywh(
+            (close_r.min_x() - btn_size - 4.0).max(header_rect.min_x()),
+            btn_y,
+            btn_size,
+            btn_size,
+        );
+        let dnd_r = Rect::from_xywh(
+            (clear_r.min_x() - btn_size - 4.0).max(header_rect.min_x()),
+            btn_y,
+            btn_size,
+            btn_size,
+        );
+
+        let title_w = (dnd_r.min_x() - header_rect.min_x() - 14.0).max(0.0);
+        if title_w > 8.0 {
+            scene.push_finite_text(
+                GlyphRun::new(
+                    title,
+                    Point::new(
+                        header_rect.min_x() + 10.0,
+                        header_rect.min_y() + ((header_h - font.line_height) * 0.5).max(0.0),
+                    ),
+                    Rect::from_xywh(header_rect.min_x() + 10.0, header_rect.min_y(), title_w, header_h),
+                    theme.sidebar_header_fg,
+                    font.font_size * 0.82,
+                )
+                .with_font_metrics(font),
+            );
+        }
+
+        if dnd {
+            scene.push_finite_quad(
+                Quad::new(dnd_r)
+                    .with_background(theme.chrome.option_active_bg)
+                    .with_border(theme.chrome.option_active_border, 1.0)
+                    .with_corner_radius(3.0),
+            );
+        }
+        let dnd_icon = if dnd { "$(bell-slash)" } else { "$(bell)" };
+        let _ = push_label_glyph_runs(
+            scene,
+            dnd_icon,
+            Point::new(dnd_r.min_x() + 3.0, dnd_r.min_y() + 2.0),
+            dnd_r,
+            font,
+            font.font_size * 0.9,
+            if dnd {
+                theme.chrome.option_active_fg
+            } else {
+                theme.widgets.notification_fg
+            },
+            false,
+            false,
+            false,
+        );
+        let _ = push_label_glyph_runs(
+            scene,
+            "$(clear-all)",
+            Point::new(clear_r.min_x() + 3.0, clear_r.min_y() + 2.0),
+            clear_r,
+            font,
+            font.font_size * 0.9,
+            theme.widgets.notification_fg,
+            false,
+            false,
+            false,
+        );
+        let _ = push_label_glyph_runs(
+            scene,
+            "$(chevron-down)",
+            Point::new(close_r.min_x() + 3.0, close_r.min_y() + 2.0),
+            close_r,
+            font,
+            font.font_size * 0.9,
+            theme.widgets.notification_fg,
+            false,
+            false,
+            false,
+        );
+        hits.push((dnd_r, NotificationHitTarget::CenterToggleDnd));
+        hits.push((clear_r, NotificationHitTarget::CenterClearAll));
+        hits.push((close_r, NotificationHitTarget::CenterClose));
+
+        let body_rect = Rect::from_xywh(
+            drawer.min_x(),
+            header_rect.max_y(),
+            drawer.width(),
+            (drawer.max_y() - header_rect.max_y()).max(0.0),
+        );
+        if !body_rect.is_finite_positive() {
+            *self.center_hits.write() = hits;
+            return;
+        }
+
+        scene.push_clip(body_rect);
+        let line_h = font.line_height.max(12.0);
+        let pad = 10.0;
+        let btn_h = 22.0;
+
+        if entries.is_empty() {
+            let empty_msg = if dnd {
+                "Do Not Disturb is enabled — no notifications recorded."
+            } else {
+                "No notifications."
+            };
+            scene.push_finite_text(
+                GlyphRun::new(
+                    empty_msg.to_string(),
+                    Point::new(body_rect.min_x() + pad, body_rect.min_y() + pad),
+                    body_rect,
+                    theme.tab_inactive_fg,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
+            scene.pop_clip();
+            *self.center_hits.write() = hits;
+            return;
+        }
+
+        let card_height_for = |e: &NotificationHistoryEntry| -> f32 {
+            let has_detail = e.notification.detail.as_deref().is_some_and(|d| !d.is_empty());
+            let detail_h = if has_detail && e.meta.expanded {
+                line_h + 4.0
+            } else {
+                0.0
+            };
+            let prog_h = if e.meta.progress.is_some() { 8.0 } else { 0.0 };
+            let has_footer = !e.notification.items.is_empty()
+                || e.meta.source.as_deref().is_some_and(|s| !s.is_empty());
+            let footer_h = if has_footer { 6.0 + btn_h } else { 0.0 };
+            pad + line_h + detail_h + prog_h + footer_h + pad
+        };
+
+        let total_h: f32 = entries.iter().rev().map(|e| card_height_for(e) + 1.0).sum();
+        let max_scroll = (total_h - body_rect.height()).max(0.0);
+        let scroll = (*self.center_scroll_top.read()).clamp(0.0, max_scroll);
+        let pulse_phase = *self.pulse_phase.read();
+
+        let mut cur_y = body_rect.min_y() - scroll;
+        for entry in entries.iter().rev() {
+            let ch = card_height_for(entry);
+            let card_rect = Rect::from_xywh(body_rect.min_x(), cur_y, body_rect.width(), ch);
+            cur_y += ch + 1.0;
+            if card_rect.max_y() <= body_rect.min_y() {
+                continue;
+            }
+            if card_rect.min_y() >= body_rect.max_y() {
+                break;
+            }
+
+            let notif = &entry.notification;
+            let meta = &entry.meta;
+            let accent = match notif.severity {
+                NotificationSeverity::Info => theme.editor_info_foreground,
+                NotificationSeverity::Warning => theme.editor_warning_foreground,
+                NotificationSeverity::Error => theme.editor_error_foreground,
+            };
+            scene.push_finite_quad(
+                Quad::new(card_rect)
+                    .with_background(theme.widgets.notification_bg)
+                    .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
+            );
+            scene.push_finite_quad(
+                Quad::new(Rect::from_xywh(card_rect.min_x(), card_rect.min_y(), 3.0, card_rect.height()))
+                    .with_background(accent),
+            );
+
+            let dis_r = Rect::from_xywh(
+                (card_rect.max_x() - 24.0).max(card_rect.min_x()),
+                card_rect.min_y() + 6.0,
+                18.0,
+                18.0,
+            );
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "✕".to_string(),
+                    Point::new(dis_r.min_x() + 3.0, dis_r.min_y() + 1.0),
+                    dis_r,
+                    theme.tab_inactive_fg,
+                    font.font_size * 0.85,
+                )
+                .with_font_metrics(font),
+            );
+            if let Some(clipped) = dis_r.intersect(&body_rect) {
+                hits.push((clipped, NotificationHitTarget::Dismiss { id: notif.id.clone() }));
+            }
+
+            let has_detail = notif.detail.as_deref().is_some_and(|d| !d.is_empty());
+            let mut right_hdr = dis_r.min_x() - 2.0;
+            if has_detail {
+                let exp_r = Rect::from_xywh((right_hdr - 18.0).max(card_rect.min_x()), card_rect.min_y() + 6.0, 18.0, 18.0);
+                let _ = push_label_glyph_runs(
+                    scene,
+                    if meta.expanded { "$(chevron-up)" } else { "$(chevron-down)" },
+                    Point::new(exp_r.min_x() + 2.0, exp_r.min_y() + 1.0),
+                    exp_r,
+                    font,
+                    font.font_size * 0.85,
+                    theme.tab_inactive_fg,
+                    false,
+                    false,
+                    false,
+                );
+                if let Some(clipped) = exp_r.intersect(&body_rect) {
+                    hits.push((
+                        clipped,
+                        NotificationHitTarget::ToggleExpand {
+                            id: notif.id.clone(),
+                        },
+                    ));
+                }
+                right_hdr = exp_r.min_x() - 4.0;
+            }
+
+            let msg_x = card_rect.min_x() + pad;
+            let msg_w = (right_hdr - msg_x).max(0.0);
+            let msg_r = Rect::from_xywh(msg_x, card_rect.min_y() + pad, msg_w, line_h);
+            let _ = push_label_glyph_runs(
+                scene,
+                &truncate_utf8_chars(&notif.message, 200),
+                msg_r.origin,
+                msg_r,
+                font,
+                font.font_size,
+                theme.widgets.notification_fg,
+                false,
+                false,
+                false,
+            );
+
+            let mut iy = msg_r.max_y();
+            if has_detail && meta.expanded {
+                if let Some(detail) = notif.detail.as_deref() {
+                    let dr = Rect::from_xywh(
+                        msg_x,
+                        iy + 2.0,
+                        (card_rect.max_x() - msg_x - pad).max(0.0),
+                        line_h,
+                    );
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        &truncate_utf8_chars(detail, 400),
+                        dr.origin,
+                        dr,
+                        font,
+                        font.font_size * 0.88,
+                        theme.tab_inactive_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                    iy = dr.max_y() + 2.0;
+                }
+            }
+
+            if let Some(prog) = meta.progress {
+                let pr = Rect::from_xywh(
+                    msg_x,
+                    iy + 3.0,
+                    (card_rect.max_x() - msg_x - pad).max(0.0),
+                    4.0,
+                );
+                draw_progress_bar(scene, pr, prog, pulse_phase, theme);
+                iy = pr.max_y() + 2.0;
+            }
+
+            let footer_y = (card_rect.max_y() - pad - btn_h).max(iy + 2.0);
+            let mut bx = msg_x;
+            for item in &notif.items {
+                let bw = (measure_label_width(&item.title, font, font.font_size * 0.88) + 14.0)
+                    .max(36.0)
+                    .min((card_rect.max_x() - bx - pad).max(0.0));
+                if bw <= 4.0 {
+                    break;
+                }
+                let br = Rect::from_xywh(bx, footer_y, bw, btn_h);
+                scene.push_finite_quad(
+                    Quad::new(br)
+                        .with_background(theme.widgets.button_bg)
+                        .with_border(theme.chrome.button_border, 1.0)
+                        .with_corner_radius(3.0),
+                );
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &item.title,
+                    Point::new(br.min_x() + 6.0, br.min_y() + ((btn_h - font.line_height) * 0.5).max(0.0)),
+                    br,
+                    font,
+                    font.font_size * 0.88,
+                    theme.chrome.button_fg,
+                    false,
+                    false,
+                    false,
+                );
+                if let Some(clipped) = br.intersect(&body_rect) {
+                    hits.push((
+                        clipped,
+                        NotificationHitTarget::Action {
+                            id: notif.id.clone(),
+                            title: item.title.clone(),
+                        },
+                    ));
+                }
+                bx = br.max_x() + 6.0;
+            }
+            if let Some(src) = meta.source.as_deref().filter(|s| !s.is_empty()) {
+                let src_label = format!("Source: {src}");
+                let avail = (card_rect.max_x() - bx - pad).max(0.0);
+                if avail > 16.0 {
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            font.truncate_text_to_width(&src_label, avail, font.font_size * 0.82),
+                            Point::new(bx, footer_y + ((btn_h - font.line_height) * 0.5).max(0.0)),
+                            Rect::from_xywh(bx, footer_y, avail, btn_h),
+                            theme.chrome.description_fg,
+                            font.font_size * 0.82,
+                        )
+                        .with_font_metrics(font),
+                    );
+                }
+            }
+        }
+
+        theme.push_scrollbar(scene, body_rect, total_h, scroll);
+        scene.pop_clip();
+        *self.center_hits.write() = hits;
     }
 
     fn hit_test_target(&self, pos: Point, bounds: Rect) -> Option<NotificationHitTarget> {
@@ -657,6 +1430,11 @@ impl NotificationsOverlay {
                     id: card.id.clone(),
                 });
             }
+            if card.expand_rect.is_some_and(|r| r.contains(pos)) {
+                return Some(NotificationHitTarget::ToggleExpand {
+                    id: card.id.clone(),
+                });
+            }
             if card.dismiss_rect.width() > 0.0 && card.dismiss_rect.contains(pos) {
                 return Some(NotificationHitTarget::Dismiss {
                     id: card.id.clone(),
@@ -664,10 +1442,16 @@ impl NotificationsOverlay {
             }
         }
         if has_modal {
-            Some(NotificationHitTarget::Backdrop)
-        } else {
-            None
+            return Some(NotificationHitTarget::Backdrop);
         }
+        if *self.center_open.read() {
+            for (rect, target) in self.center_hits.read().iter() {
+                if rect.contains(pos) {
+                    return Some(target.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn accessibility_nodes(&self, bounds: Rect, font: &FontMetrics) -> Vec<AccessibleNode> {
@@ -737,6 +1521,52 @@ impl NotificationsOverlay {
     }
 }
 
+fn draw_progress_bar(
+    scene: &mut Scene,
+    track: Rect,
+    progress: NotificationProgress,
+    pulse_phase: f32,
+    theme: &WorkbenchThemeStyles,
+) {
+    if !track.is_finite_positive() {
+        return;
+    }
+    scene.push_finite_quad(
+        Quad::new(track)
+            .with_background(theme.panel_border)
+            .with_corner_radius(2.0),
+    );
+    match progress {
+        NotificationProgress::Determinate(ratio) => {
+            let clamped = ratio.clamp(0.0, 1.0);
+            if clamped > 0.0 {
+                let fill = Rect::from_xywh(
+                    track.min_x(),
+                    track.min_y(),
+                    (track.width() * clamped).max(2.0).min(track.width()),
+                    track.height(),
+                );
+                scene.push_finite_quad(
+                    Quad::new(fill)
+                        .with_background(theme.activity_bar_active_border)
+                        .with_corner_radius(2.0),
+                );
+            }
+        }
+        NotificationProgress::Indeterminate => {
+            let seg_w = (track.width() * 0.28).max(12.0).min(track.width());
+            let travel = (track.width() - seg_w).max(0.0);
+            let offset = travel * pulse_phase.clamp(0.0, 1.0);
+            let seg = Rect::from_xywh(track.min_x() + offset, track.min_y(), seg_w, track.height());
+            scene.push_finite_quad(
+                Quad::new(seg)
+                    .with_background(theme.activity_bar_active_border)
+                    .with_corner_radius(2.0),
+            );
+        }
+    }
+}
+
 impl View for NotificationsOverlay {
     fn render(
         &self,
@@ -749,10 +1579,12 @@ impl View for NotificationsOverlay {
             return;
         }
         *self.last_font.write() = font.clone();
+        self.render_notification_center(bounds, theme, font, scene);
         let layouts = self.compute_layouts(bounds, font);
         if layouts.is_empty() {
             return;
         }
+        let pulse_phase = *self.pulse_phase.read();
 
         if layouts.iter().any(|l| l.modal) {
             scene.push_finite_quad(
@@ -851,7 +1683,7 @@ impl View for NotificationsOverlay {
                 );
             }
 
-            // Modal detail
+            // Non-modal expanded detail
             if let (Some(detail), Some(d_rect), false) =
                 (&card.detail, card.detail_rect, card.modal)
             {
@@ -863,6 +1695,46 @@ impl View for NotificationsOverlay {
                         d_rect,
                         font,
                         font.font_size * 0.9,
+                        theme.tab_inactive_fg,
+                        false,
+                        false,
+                        false,
+                    );
+                }
+            }
+
+            // Live progress bar (0.0..=1.0 determinate or indeterminate pulse)
+            if let (Some(prog), Some(p_rect)) = (card.progress, card.progress_rect) {
+                draw_progress_bar(scene, p_rect, prog, pulse_phase, theme);
+            }
+
+            // Source attribution label (e.g. "Source: rust-analyzer")
+            if let (Some(src), Some(s_rect)) = (card.source.as_deref(), card.source_rect) {
+                if !src.is_empty() && s_rect.width() > 4.0 && s_rect.height() > 0.0 {
+                    let label = format!("Source: {src}");
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            font.truncate_text_to_width(&label, s_rect.width(), font.font_size * 0.82),
+                            s_rect.origin,
+                            s_rect,
+                            theme.chrome.description_fg,
+                            font.font_size * 0.82,
+                        )
+                        .with_font_metrics(font),
+                    );
+                }
+            }
+
+            // Expand/collapse detail chevron
+            if let Some(exp_r) = card.expand_rect {
+                if exp_r.width() > 0.0 && exp_r.height() > 0.0 {
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        if card.expanded { "$(chevron-up)" } else { "$(chevron-down)" },
+                        Point::new(exp_r.min_x() + 2.0, exp_r.min_y() + 2.0),
+                        exp_r,
+                        font,
+                        font.font_size * 0.88,
                         theme.tab_inactive_fg,
                         false,
                         false,
@@ -1006,12 +1878,37 @@ impl View for NotificationsOverlay {
                         self.last_action = Some(NotificationUiAction::Dismiss { id });
                         EventResult::Consumed
                     }
+                    NotificationHitTarget::ToggleExpand { id } => {
+                        self.toggle_expanded(&id);
+                        EventResult::Consumed
+                    }
+                    NotificationHitTarget::CenterToggleDnd => {
+                        self.toggle_do_not_disturb();
+                        EventResult::Consumed
+                    }
+                    NotificationHitTarget::CenterClearAll => {
+                        self.clear_all();
+                        EventResult::Consumed
+                    }
+                    NotificationHitTarget::CenterClose => {
+                        self.close_center();
+                        EventResult::Consumed
+                    }
                     NotificationHitTarget::Checkbox { id } => {
                         self.toggle_checkbox(&id);
                         EventResult::Consumed
                     }
                     NotificationHitTarget::Backdrop => EventResult::Consumed,
                 }
+            }
+            InputEvent::ScrollWheel(scroll)
+                if *self.center_open.read()
+                    && Self::compute_center_bounds(bounds).contains(scroll.position)
+                    && scroll.delta_y.is_finite() =>
+            {
+                let mut scroll_top = self.center_scroll_top.write();
+                *scroll_top = (*scroll_top - scroll.delta_y).max(0.0);
+                EventResult::Consumed
             }
             InputEvent::KeyDown(key) => {
                 if self.has_modal() {
@@ -1118,10 +2015,14 @@ impl ActivePromptUi {
                 ..
             } => {
                 let filtered_indices = (0..items.len()).collect();
+                let first_sel = items
+                    .iter()
+                    .position(|it| !quick_pick_item_is_separator(it))
+                    .unwrap_or(0);
                 ActivePromptKind::QuickPick {
                     items: items.clone(),
                     filtered_indices,
-                    selected_index: 0,
+                    selected_index: first_sel,
                     picked_indices: HashSet::new(),
                     can_pick_many: *can_pick_many,
                     filter_query: String::new(),
@@ -1181,39 +2082,119 @@ fn quick_pick_item_description(item: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn quick_pick_item_is_separator(item: &Value) -> bool {
+    item.get("kind").and_then(Value::as_i64) == Some(-1)
+        || item
+            .get("kind")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.eq_ignore_ascii_case("separator"))
+}
+
 fn refilter_quick_pick(
     items: &[Value],
     query: &str,
     filtered_indices: &mut Vec<usize>,
     selected_index: &mut usize,
-) {
-    let q = query.trim().to_ascii_lowercase();
+) -> Vec<Vec<usize>> {
+    let trimmed = query.trim();
     filtered_indices.clear();
-    for (idx, item) in items.iter().enumerate() {
-        if q.is_empty() {
+    let mut match_indices_out: Vec<Vec<usize>> = Vec::new();
+
+    if trimmed.is_empty() {
+        for idx in 0..items.len() {
             filtered_indices.push(idx);
-            continue;
+            match_indices_out.push(Vec::new());
         }
-        let label = quick_pick_item_label(item).to_ascii_lowercase();
-        let desc = quick_pick_item_description(item)
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        if label.contains(&q) || desc.contains(&q) {
+    } else {
+        let mut matcher = NucleoMatcher::new(Config::DEFAULT);
+        let pattern = parse_nucleo_pattern(trimmed);
+        let mut char_buf = Vec::new();
+        let mut label_idx = Vec::new();
+        let mut desc_idx = Vec::new();
+        let mut scored: Vec<(u32, usize, Vec<usize>)> = Vec::new();
+
+        for (idx, item) in items.iter().enumerate() {
+            if quick_pick_item_is_separator(item) {
+                continue;
+            }
+            let label = quick_pick_item_label(item);
+            let label_score = score_nucleo_match(
+                &pattern,
+                trimmed,
+                &label,
+                &mut matcher,
+                &mut char_buf,
+                &mut label_idx,
+            );
+            let label_hits: Vec<usize> = label_idx.iter().map(|&i| i as usize).collect();
+
+            let desc_score = quick_pick_item_description(item).and_then(|desc| {
+                let full = format!("{label}  —  {desc}");
+                score_nucleo_match(
+                    &pattern,
+                    trimmed,
+                    &full,
+                    &mut matcher,
+                    &mut char_buf,
+                    &mut desc_idx,
+                )
+            });
+            let full_hits: Vec<usize> = desc_idx.iter().map(|&i| i as usize).collect();
+
+            let (combined, chosen_hits) = match (label_score, desc_score) {
+                (Some(ls), Some(ds)) => {
+                    let boosted = ls.saturating_add(16);
+                    if boosted >= ds {
+                        (Some(boosted), label_hits)
+                    } else {
+                        (Some(ds), full_hits)
+                    }
+                }
+                (Some(ls), None) => (Some(ls.saturating_add(16)), label_hits),
+                (None, Some(ds)) => (Some(ds), full_hits),
+                (None, None) => (None, Vec::new()),
+            };
+            if let Some(score) = combined {
+                scored.push((score, idx, chosen_hits));
+            }
+        }
+
+        scored.sort_by(|a, b| Reverse(a.0).cmp(&Reverse(b.0)).then_with(|| a.1.cmp(&b.1)));
+        for (_, idx, hits) in scored {
             filtered_indices.push(idx);
+            match_indices_out.push(hits);
         }
     }
-    if filtered_indices.is_empty() || *selected_index >= filtered_indices.len() {
-        *selected_index = 0;
+
+    let first_selectable = filtered_indices
+        .iter()
+        .position(|&idx| items.get(idx).is_some_and(|it| !quick_pick_item_is_separator(it)))
+        .unwrap_or(0);
+    if filtered_indices.is_empty()
+        || *selected_index >= filtered_indices.len()
+        || filtered_indices
+            .get(*selected_index)
+            .and_then(|&idx| items.get(idx))
+            .is_some_and(quick_pick_item_is_separator)
+    {
+        *selected_index = first_selectable;
     }
+
+    match_indices_out
 }
 
-/// Interactive overlay for `vscode.window.showQuickPick` and `vscode.window.showInputBox`.
+/// Interactive overlay for `vscode.window.showQuickPick` and `vscode.window.showInputBox`
+/// with `nucleo-matcher` fuzzy matching, match character highlighting, scrolling, and `TextInputState`.
 pub struct PromptOverlay {
     active: Arc<RwLock<Option<ActivePromptUi>>>,
     pub last_action: Option<PromptUiAction>,
     last_font: RwLock<FontMetrics>,
     pub ime_composition: RwLock<Option<ImeComposition>>,
     pub ime_enabled: bool,
+    match_indices: RwLock<Vec<Vec<usize>>>,
+    scroll_offset: RwLock<usize>,
+    input_state: RwLock<TextInputState>,
+    clipboard: Arc<dyn ClipboardBackend>,
 }
 
 impl Default for PromptOverlay {
@@ -1230,6 +2211,37 @@ impl PromptOverlay {
             last_font: RwLock::new(FontMetrics::default_monospace()),
             ime_composition: RwLock::new(None),
             ime_enabled: false,
+            match_indices: RwLock::new(Vec::new()),
+            scroll_offset: RwLock::new(0),
+            input_state: RwLock::new(TextInputState::new()),
+            clipboard: Arc::new(InMemoryClipboardBackend::new()),
+        }
+    }
+
+    pub fn set_clipboard_backend(&mut self, backend: Arc<dyn ClipboardBackend>) {
+        self.clipboard = backend;
+    }
+
+    pub fn match_indices(&self) -> Vec<Vec<usize>> {
+        self.match_indices.read().clone()
+    }
+
+    pub fn scroll_offset(&self) -> usize {
+        *self.scroll_offset.read()
+    }
+
+    fn sync_scroll_to_selection(&self, selected_index: usize, total: usize, max_visible: usize) {
+        let mut scroll = self.scroll_offset.write();
+        if total == 0 || max_visible == 0 {
+            *scroll = 0;
+            return;
+        }
+        let max_scroll = total.saturating_sub(max_visible);
+        *scroll = (*scroll).min(max_scroll);
+        if selected_index < *scroll {
+            *scroll = selected_index;
+        } else if selected_index >= *scroll + max_visible {
+            *scroll = (selected_index + 1).saturating_sub(max_visible).min(max_scroll);
         }
     }
 
@@ -1254,14 +2266,21 @@ impl PromptOverlay {
         items: Vec<Value>,
     ) {
         let filtered_indices = (0..items.len()).collect();
+        let first_sel = items
+            .iter()
+            .position(|it| !quick_pick_item_is_separator(it))
+            .unwrap_or(0);
+        *self.match_indices.write() = vec![Vec::new(); items.len()];
+        *self.scroll_offset.write() = 0;
         *self.ime_composition.write() = None;
+        self.input_state.write().reset_to_end("");
         *self.active.write() = Some(ActivePromptUi {
             id: id.to_string(),
             client_id: None,
             kind: ActivePromptKind::QuickPick {
                 items,
                 filtered_indices,
-                selected_index: 0,
+                selected_index: first_sel,
                 picked_indices: HashSet::new(),
                 can_pick_many: false,
                 filter_query: String::new(),
@@ -1371,12 +2390,35 @@ impl PromptOverlay {
                 {
                     return;
                 }
+                if guard.is_some() {
+                    *self.match_indices.write() = Vec::new();
+                    *self.scroll_offset.write() = 0;
+                    *self.ime_composition.write() = None;
+                    self.input_state.write().reset_to_end("");
+                }
                 *guard = None;
             }
             Some(ext) => {
                 let same_id = guard.as_ref().is_some_and(|cur| cur.id == ext.id);
                 if !same_id {
-                    *guard = Some(ActivePromptUi::from_ext(ext));
+                    let next_ui = ActivePromptUi::from_ext(ext);
+                    *self.scroll_offset.write() = 0;
+                    *self.ime_composition.write() = None;
+                    match &next_ui.kind {
+                        ActivePromptKind::QuickPick {
+                            items,
+                            filter_query,
+                            ..
+                        } => {
+                            *self.match_indices.write() = vec![Vec::new(); items.len()];
+                            self.input_state.write().reset_to_end(filter_query);
+                        }
+                        ActivePromptKind::InputBox { input_text, .. } => {
+                            *self.match_indices.write() = Vec::new();
+                            self.input_state.write().reset_to_end(input_text);
+                        }
+                    }
+                    *guard = Some(next_ui);
                 }
             }
         }
@@ -1470,12 +2512,14 @@ impl PromptOverlay {
                                 if !value.is_empty() && filter_query.is_empty() {
                                     *filter_query = value;
                                 }
-                                refilter_quick_pick(
+                                let hits = refilter_quick_pick(
                                     items,
                                     filter_query,
                                     filtered_indices,
                                     selected_index,
                                 );
+                                *self.match_indices.write() = hits;
+                                *self.scroll_offset.write() = 0;
                             }
                             (
                                 ActivePromptKind::InputBox {
@@ -1498,15 +2542,19 @@ impl PromptOverlay {
                         }
                     }
                 } else {
+                    *self.ime_composition.write() = None;
                     let kind = if is_quick_pick {
                         let mut filtered_indices = Vec::new();
                         let mut selected_index = 0;
-                        refilter_quick_pick(
+                        let hits = refilter_quick_pick(
                             &qi_items,
                             &value,
                             &mut filtered_indices,
                             &mut selected_index,
                         );
+                        *self.match_indices.write() = hits;
+                        *self.scroll_offset.write() = 0;
+                        self.input_state.write().reset_to_end(&value);
                         ActivePromptKind::QuickPick {
                             items: qi_items,
                             filtered_indices,
@@ -1519,6 +2567,9 @@ impl PromptOverlay {
                             has_on_did_select_item: true,
                         }
                     } else {
+                        *self.match_indices.write() = Vec::new();
+                        *self.scroll_offset.write() = 0;
+                        self.input_state.write().reset_to_end(&value);
                         ActivePromptKind::InputBox {
                             prompt: prompt_text,
                             place_holder: placeholder,
@@ -1552,6 +2603,14 @@ impl PromptOverlay {
             format!("local:{}", local_id)
         };
         let filtered_indices = (0..items.len()).collect();
+        let first_sel = items
+            .iter()
+            .position(|it| !quick_pick_item_is_separator(it))
+            .unwrap_or(0);
+        *self.match_indices.write() = vec![Vec::new(); items.len()];
+        *self.scroll_offset.write() = 0;
+        *self.ime_composition.write() = None;
+        self.input_state.write().reset_to_end("");
         let mut guard = self.active.write();
         *guard = Some(ActivePromptUi {
             id,
@@ -1559,7 +2618,7 @@ impl PromptOverlay {
             kind: ActivePromptKind::QuickPick {
                 items,
                 filtered_indices,
-                selected_index: 0,
+                selected_index: first_sel,
                 picked_indices: HashSet::new(),
                 can_pick_many: false,
                 filter_query: String::new(),
@@ -1583,6 +2642,11 @@ impl PromptOverlay {
         } else {
             format!("local:{}", local_id)
         };
+        let initial = value.unwrap_or_default();
+        *self.match_indices.write() = Vec::new();
+        *self.scroll_offset.write() = 0;
+        *self.ime_composition.write() = None;
+        self.input_state.write().reset_to_end(&initial);
         let mut guard = self.active.write();
         *guard = Some(ActivePromptUi {
             id,
@@ -1590,7 +2654,7 @@ impl PromptOverlay {
             kind: ActivePromptKind::InputBox {
                 prompt,
                 place_holder,
-                input_text: value.unwrap_or_default(),
+                input_text: initial,
                 password: false,
                 title,
                 has_validate_input: false,
@@ -1942,23 +3006,83 @@ impl View for PromptOverlay {
                 }
 
                 let list_y = (input_rect.max_y() + 6.0).min(dialog_rect.max_y());
+                let list_rect = Rect::from_xywh(
+                    dialog_rect.min_x(),
+                    list_y,
+                    dialog_rect.width(),
+                    (dialog_rect.max_y() - list_y).max(0.0),
+                )
+                .clamp_to_bounds(dialog_rect);
                 let row_h = (font.line_height + 10.0).max(24.0);
-                for (vis_idx, &item_idx) in filtered_indices.iter().enumerate() {
-                    let row_y = list_y + vis_idx as f32 * row_h;
-                    if row_y >= dialog_rect.max_y() {
+                let max_visible = (list_rect.height() / row_h).floor().max(1.0) as usize;
+                let total_rows = filtered_indices.len();
+                let max_scroll = total_rows.saturating_sub(max_visible);
+                let scroll_offset = (*self.scroll_offset.read()).min(max_scroll);
+                let match_indices_guard = self.match_indices.read();
+
+                scene.push_clip(list_rect);
+                for (vis_pos, (actual_vis_idx, &item_idx)) in filtered_indices
+                    .iter()
+                    .enumerate()
+                    .skip(scroll_offset)
+                    .take(max_visible)
+                    .enumerate()
+                {
+                    let row_y = list_y + vis_pos as f32 * row_h;
+                    if row_y >= list_rect.max_y() {
                         break;
                     }
                     let row_rect = Rect::from_xywh(
                         dialog_rect.min_x() + 6.0,
                         row_y,
                         (dialog_rect.width() - 12.0).max(0.0),
-                        row_h.min((dialog_rect.max_y() - row_y).max(0.0)),
+                        row_h.min((list_rect.max_y() - row_y).max(0.0)),
                     )
-                    .clamp_to_bounds(dialog_rect);
+                    .clamp_to_bounds(list_rect);
                     if row_rect.height() <= 0.0 || row_rect.width() <= 0.0 {
                         break;
                     }
-                    let is_sel = vis_idx == *selected_index;
+                    let Some(item) = items.get(item_idx) else {
+                        continue;
+                    };
+                    if quick_pick_item_is_separator(item) {
+                        let sep_label = quick_pick_item_label(item);
+                        let sep_x = (row_rect.min_x() + 8.0).min(row_rect.max_x());
+                        let sep_size = font.font_size * 0.8;
+                        let sep_w = font.text_width_sized(&sep_label, sep_size);
+                        if !sep_label.is_empty() {
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    sep_label,
+                                    Point::new(
+                                        sep_x,
+                                        row_rect.min_y()
+                                            + ((row_rect.height() - font.line_height) * 0.5).max(0.0),
+                                    ),
+                                    row_rect,
+                                    theme.chrome.description_fg,
+                                    sep_size,
+                                )
+                                .with_font_metrics(font),
+                            );
+                        }
+                        let rule_x = (sep_x + sep_w + 8.0).min(row_rect.max_x());
+                        let rule_w = (row_rect.max_x() - rule_x - 6.0).max(0.0);
+                        if rule_w > 4.0 {
+                            scene.push_finite_quad(
+                                Quad::new(Rect::from_xywh(
+                                    rule_x,
+                                    row_rect.min_y() + row_rect.height() * 0.5,
+                                    rule_w,
+                                    1.0,
+                                ))
+                                .with_background(theme.command_palette_border),
+                            );
+                        }
+                        continue;
+                    }
+
+                    let is_sel = actual_vis_idx == *selected_index;
                     if is_sel {
                         scene.push_finite_quad(
                             Quad::new(row_rect)
@@ -1966,51 +3090,60 @@ impl View for PromptOverlay {
                                 .with_corner_radius(3.0),
                         );
                     }
-                    if let Some(item) = items.get(item_idx) {
-                        let label = quick_pick_item_label(item);
-                        let desc = item
-                            .get("description")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty());
-                        let mut text = if *can_pick_many {
-                            let mark = if picked_indices.contains(&item_idx) {
-                                "[x] "
-                            } else {
-                                "[ ] "
-                            };
-                            format!("{}{}", mark, label)
+                    let label = quick_pick_item_label(item);
+                    let desc = item
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let prefix_offset = if *can_pick_many { 4usize } else { 0usize };
+                    let mut text = if *can_pick_many {
+                        let mark = if picked_indices.contains(&item_idx) {
+                            "[x] "
                         } else {
-                            label
+                            "[ ] "
                         };
-                        if let Some(d) = desc {
-                            text.push_str("  —  ");
-                            text.push_str(d);
-                        }
-                        let tx = (row_rect.min_x() + 8.0).min(row_rect.max_x());
-                        let ty = row_rect.min_y()
-                            + ((row_rect.height() - font.line_height) * 0.5).max(0.0);
-                        let tr = Rect::from_xywh(
-                            tx,
-                            ty,
-                            (row_rect.max_x() - tx - 6.0).max(0.0),
-                            font.line_height.min(row_rect.height()),
-                        )
-                        .clamp_to_bounds(row_rect);
-                        let _ = push_label_glyph_runs(
-                            scene,
-                            &text,
-                            Point::new(tx, ty),
-                            tr,
-                            font,
-                            font.font_size,
-                            theme.command_palette_fg,
-                            false,
-                            false,
-                            false,
-                        );
+                        format!("{}{}", mark, label)
+                    } else {
+                        label
+                    };
+                    if let Some(d) = desc {
+                        text.push_str("  —  ");
+                        text.push_str(d);
                     }
+                    let tx = (row_rect.min_x() + 8.0).min(row_rect.max_x());
+                    let ty = row_rect.min_y()
+                        + ((row_rect.height() - font.line_height) * 0.5).max(0.0);
+                    let tr = Rect::from_xywh(
+                        tx,
+                        ty,
+                        (row_rect.max_x() - tx - 6.0).max(0.0),
+                        font.line_height.min(row_rect.height()),
+                    )
+                    .clamp_to_bounds(row_rect);
+                    let adjusted_hits: Vec<usize> = match_indices_guard
+                        .get(actual_vis_idx)
+                        .map(|v| v.iter().map(|&i| i + prefix_offset).collect())
+                        .unwrap_or_default();
+                    render_highlighted_text(
+                        scene,
+                        &text,
+                        &adjusted_hits,
+                        Point::new(tx, ty),
+                        tr,
+                        font,
+                        font.font_size,
+                        theme.command_palette_fg,
+                        theme.activity_bar_active_border,
+                    );
                 }
+                theme.push_scrollbar(
+                    scene,
+                    list_rect,
+                    total_rows as f32 * row_h,
+                    scroll_offset as f32 * row_h,
+                );
+                scene.pop_clip();
             }
             ActivePromptKind::InputBox {
                 prompt: prompt_text,
@@ -2199,151 +3332,156 @@ impl View for PromptOverlay {
                         picked_indices,
                         can_pick_many,
                         filter_query,
+                        title,
                         has_on_did_select_item,
                         ..
-                    } => match &key.key {
-                        KeyCode::ArrowDown => {
-                            if !filtered_indices.is_empty() {
-                                *selected_index = (*selected_index + 1) % filtered_indices.len();
-                                if *has_on_did_select_item {
-                                    if let Some(item) =
-                                        filtered_indices.get(*selected_index).and_then(|&i| items.get(i))
-                                    {
-                                        self.last_action = Some(PromptUiAction::SelectQuickPickItem {
-                                            id: prompt.id.clone(),
-                                            client_id: prompt.client_id.clone(),
-                                            item: item.clone(),
-                                        });
+                    } => {
+                        let header_h = if title.as_deref().is_some_and(|s| !s.is_empty()) {
+                            font.line_height + 6.0
+                        } else {
+                            0.0
+                        };
+                        let list_h = (dialog_rect.height() - (8.0 + header_h + 30.0 + 6.0)).max(24.0);
+                        let row_h = (font.line_height + 10.0).max(24.0);
+                        let max_visible = (list_h / row_h).floor().max(1.0) as usize;
+                        match &key.key {
+                            KeyCode::ArrowDown => {
+                                if !filtered_indices.is_empty() {
+                                    let len = filtered_indices.len();
+                                    for step in 1..=len {
+                                        let cand = (*selected_index + step) % len;
+                                        if items
+                                            .get(filtered_indices[cand])
+                                            .is_some_and(|it| !quick_pick_item_is_separator(it))
+                                        {
+                                            *selected_index = cand;
+                                            break;
+                                        }
+                                    }
+                                    self.sync_scroll_to_selection(*selected_index, len, max_visible);
+                                    if *has_on_did_select_item {
+                                        if let Some(item) = filtered_indices
+                                            .get(*selected_index)
+                                            .and_then(|&i| items.get(i))
+                                        {
+                                            self.last_action =
+                                                Some(PromptUiAction::SelectQuickPickItem {
+                                                    id: prompt.id.clone(),
+                                                    client_id: prompt.client_id.clone(),
+                                                    item: item.clone(),
+                                                });
+                                        }
                                     }
                                 }
+                                EventResult::Consumed
                             }
-                            EventResult::Consumed
-                        }
-                        KeyCode::ArrowUp => {
-                            if !filtered_indices.is_empty() {
-                                if *selected_index == 0 {
-                                    *selected_index = filtered_indices.len() - 1;
+                            KeyCode::ArrowUp => {
+                                if !filtered_indices.is_empty() {
+                                    let len = filtered_indices.len();
+                                    for step in 1..=len {
+                                        let cand = (*selected_index + len - (step % len)) % len;
+                                        if items
+                                            .get(filtered_indices[cand])
+                                            .is_some_and(|it| !quick_pick_item_is_separator(it))
+                                        {
+                                            *selected_index = cand;
+                                            break;
+                                        }
+                                    }
+                                    self.sync_scroll_to_selection(*selected_index, len, max_visible);
+                                    if *has_on_did_select_item {
+                                        if let Some(item) = filtered_indices
+                                            .get(*selected_index)
+                                            .and_then(|&i| items.get(i))
+                                        {
+                                            self.last_action =
+                                                Some(PromptUiAction::SelectQuickPickItem {
+                                                    id: prompt.id.clone(),
+                                                    client_id: prompt.client_id.clone(),
+                                                    item: item.clone(),
+                                                });
+                                        }
+                                    }
+                                }
+                                EventResult::Consumed
+                            }
+                            KeyCode::Space
+                                if *can_pick_many
+                                    && !key.modifiers.ctrl
+                                    && !key.modifiers.alt
+                                    && !key.modifiers.meta =>
+                            {
+                                if let Some(&item_idx) = filtered_indices.get(*selected_index) {
+                                    if items
+                                        .get(item_idx)
+                                        .is_some_and(|it| !quick_pick_item_is_separator(it))
+                                        && !picked_indices.insert(item_idx)
+                                    {
+                                        picked_indices.remove(&item_idx);
+                                    }
+                                }
+                                EventResult::Consumed
+                            }
+                            KeyCode::Enter => {
+                                let response_opt = if *can_pick_many {
+                                    let selected: Vec<Value> = items
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(idx, _)| picked_indices.contains(idx))
+                                        .map(|(_, item)| item.clone())
+                                        .collect();
+                                    if selected.is_empty() {
+                                        filtered_indices
+                                            .get(*selected_index)
+                                            .and_then(|&idx| items.get(idx))
+                                            .filter(|it| !quick_pick_item_is_separator(it))
+                                            .map(|item| Value::Array(vec![item.clone()]))
+                                    } else {
+                                        Some(Value::Array(selected))
+                                    }
                                 } else {
-                                    *selected_index -= 1;
-                                }
-                                if *has_on_did_select_item {
-                                    if let Some(item) =
-                                        filtered_indices.get(*selected_index).and_then(|&i| items.get(i))
-                                    {
-                                        self.last_action = Some(PromptUiAction::SelectQuickPickItem {
-                                            id: prompt.id.clone(),
-                                            client_id: prompt.client_id.clone(),
-                                            item: item.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            EventResult::Consumed
-                        }
-                        KeyCode::Space
-                            if *can_pick_many
-                                && !key.modifiers.ctrl
-                                && !key.modifiers.alt
-                                && !key.modifiers.meta =>
-                        {
-                            if let Some(&item_idx) = filtered_indices.get(*selected_index) {
-                                if !picked_indices.insert(item_idx) {
-                                    picked_indices.remove(&item_idx);
-                                }
-                            }
-                            EventResult::Consumed
-                        }
-                        KeyCode::Enter => {
-                            let response_opt = if *can_pick_many {
-                                let selected: Vec<Value> = items
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|(idx, _)| picked_indices.contains(idx))
-                                    .map(|(_, item)| item.clone())
-                                    .collect();
-                                if selected.is_empty() {
                                     filtered_indices
                                         .get(*selected_index)
                                         .and_then(|&idx| items.get(idx))
-                                        .map(|item| Value::Array(vec![item.clone()]))
-                                } else {
-                                    Some(Value::Array(selected))
+                                        .filter(|it| !quick_pick_item_is_separator(it))
+                                        .cloned()
+                                };
+                                if let Some(value) = response_opt {
+                                    let id = prompt.id.clone();
+                                    *guard = None;
+                                    self.last_action =
+                                        Some(PromptUiAction::SubmitQuickPick { id, value });
                                 }
-                            } else {
-                                filtered_indices
-                                    .get(*selected_index)
-                                    .and_then(|&idx| items.get(idx))
-                                    .cloned()
-                            };
-                            if let Some(value) = response_opt {
-                                let id = prompt.id.clone();
-                                *guard = None;
-                                self.last_action = Some(PromptUiAction::SubmitQuickPick { id, value });
+                                EventResult::Consumed
                             }
-                            EventResult::Consumed
-                        }
-                        KeyCode::Backspace => {
-                            if !filter_query.is_empty() {
-                                filter_query.pop();
-                                refilter_quick_pick(
-                                    items,
+                            _ => {
+                                let cb: &dyn ClipboardBackend = self.clipboard.as_ref();
+                                let out = self.input_state.write().handle_key_down(
                                     filter_query,
-                                    filtered_indices,
-                                    selected_index,
+                                    key,
+                                    Some(cb),
                                 );
-                                if prompt.id.starts_with("qi:") {
-                                    self.last_action = Some(PromptUiAction::QuickInputValueChanged {
-                                        id: prompt.id.clone(),
-                                        value: filter_query.clone(),
-                                    });
+                                if out.changed {
+                                    let hits = refilter_quick_pick(
+                                        items,
+                                        filter_query,
+                                        filtered_indices,
+                                        selected_index,
+                                    );
+                                    *self.match_indices.write() = hits;
+                                    *self.scroll_offset.write() = 0;
+                                    if prompt.id.starts_with("qi:") {
+                                        self.last_action =
+                                            Some(PromptUiAction::QuickInputValueChanged {
+                                                id: prompt.id.clone(),
+                                                value: filter_query.clone(),
+                                            });
+                                    }
                                 }
+                                EventResult::Consumed
                             }
-                            EventResult::Consumed
                         }
-                        KeyCode::Space if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            filter_query.push(' ');
-                            refilter_quick_pick(
-                                items,
-                                filter_query,
-                                filtered_indices,
-                                selected_index,
-                            );
-                            if prompt.id.starts_with("qi:") {
-                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
-                                    id: prompt.id.clone(),
-                                    value: filter_query.clone(),
-                                });
-                            }
-                            EventResult::Consumed
-                        }
-                        KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            match &key.text {
-                                Some(txt) if !txt.is_empty() => filter_query.push_str(txt),
-                                _ => {
-                                    let ch = if key.modifiers.shift {
-                                        c.to_ascii_uppercase()
-                                    } else {
-                                        *c
-                                    };
-                                    filter_query.push(ch);
-                                }
-                            }
-                            refilter_quick_pick(
-                                items,
-                                filter_query,
-                                filtered_indices,
-                                selected_index,
-                            );
-                            if prompt.id.starts_with("qi:") {
-                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
-                                    id: prompt.id.clone(),
-                                    value: filter_query.clone(),
-                                });
-                            }
-                            EventResult::Consumed
-                        }
-                        _ => EventResult::Consumed,
-                    },
+                    }
                     ActivePromptKind::InputBox {
                         input_text,
                         has_validate_input,
@@ -2360,65 +3498,30 @@ impl View for PromptOverlay {
                             self.last_action = Some(PromptUiAction::SubmitInputBox { id, value });
                             EventResult::Consumed
                         }
-                        KeyCode::Backspace => {
-                            input_text.pop();
-                            if prompt.id.starts_with("qi:") {
-                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
-                                    id: prompt.id.clone(),
-                                    value: input_text.clone(),
-                                });
-                            } else if *has_validate_input {
-                                self.last_action = Some(PromptUiAction::ValidateInput {
-                                    id: prompt.id.clone(),
-                                    client_id: prompt.client_id.clone(),
-                                    value: input_text.clone(),
-                                });
-                            }
-                            EventResult::Consumed
-                        }
-                        KeyCode::Space if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            input_text.push(' ');
-                            if prompt.id.starts_with("qi:") {
-                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
-                                    id: prompt.id.clone(),
-                                    value: input_text.clone(),
-                                });
-                            } else if *has_validate_input {
-                                self.last_action = Some(PromptUiAction::ValidateInput {
-                                    id: prompt.id.clone(),
-                                    client_id: prompt.client_id.clone(),
-                                    value: input_text.clone(),
-                                });
-                            }
-                            EventResult::Consumed
-                        }
-                        KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            match &key.text {
-                                Some(txt) if !txt.is_empty() => input_text.push_str(txt),
-                                _ => {
-                                    let ch = if key.modifiers.shift {
-                                        c.to_ascii_uppercase()
-                                    } else {
-                                        *c
-                                    };
-                                    input_text.push(ch);
+                        _ => {
+                            let cb: &dyn ClipboardBackend = self.clipboard.as_ref();
+                            let out = self.input_state.write().handle_key_down(
+                                input_text,
+                                key,
+                                Some(cb),
+                            );
+                            if out.changed {
+                                if prompt.id.starts_with("qi:") {
+                                    self.last_action =
+                                        Some(PromptUiAction::QuickInputValueChanged {
+                                            id: prompt.id.clone(),
+                                            value: input_text.clone(),
+                                        });
+                                } else if *has_validate_input {
+                                    self.last_action = Some(PromptUiAction::ValidateInput {
+                                        id: prompt.id.clone(),
+                                        client_id: prompt.client_id.clone(),
+                                        value: input_text.clone(),
+                                    });
                                 }
                             }
-                            if prompt.id.starts_with("qi:") {
-                                self.last_action = Some(PromptUiAction::QuickInputValueChanged {
-                                    id: prompt.id.clone(),
-                                    value: input_text.clone(),
-                                });
-                            } else if *has_validate_input {
-                                self.last_action = Some(PromptUiAction::ValidateInput {
-                                    id: prompt.id.clone(),
-                                    client_id: prompt.client_id.clone(),
-                                    value: input_text.clone(),
-                                });
-                            }
                             EventResult::Consumed
                         }
-                        _ => EventResult::Consumed,
                     },
                 }
             }
@@ -2451,8 +3554,12 @@ impl View for PromptOverlay {
                     let list_y = dialog_rect.min_y() + 8.0 + header_h + 30.0 + 6.0;
                     let row_h = (font.line_height + 10.0).max(24.0);
                     if mouse.position.y >= list_y {
-                        let vis_idx = ((mouse.position.y - list_y) / row_h).floor().max(0.0) as usize;
+                        let vis_pos = ((mouse.position.y - list_y) / row_h).floor().max(0.0) as usize;
+                        let vis_idx = (*self.scroll_offset.read()).saturating_add(vis_pos);
                         if let Some(&item_idx) = filtered_indices.get(vis_idx) {
+                            if items.get(item_idx).is_some_and(quick_pick_item_is_separator) {
+                                return EventResult::Consumed;
+                            }
                             *selected_index = vis_idx;
                             if *can_pick_many {
                                 if !picked_indices.insert(item_idx) {
@@ -2471,6 +3578,38 @@ impl View for PromptOverlay {
                 }
                 EventResult::Consumed
             }
+            InputEvent::ScrollWheel(scroll)
+                if dialog_rect.contains(scroll.position) && scroll.delta_y.is_finite() =>
+            {
+                let guard = self.active.read();
+                if let Some(prompt) = guard.as_ref() {
+                    if let ActivePromptKind::QuickPick {
+                        filtered_indices,
+                        title,
+                        ..
+                    } = &prompt.kind
+                    {
+                        let header_h = if title.as_deref().is_some_and(|s| !s.is_empty()) {
+                            font.line_height + 6.0
+                        } else {
+                            0.0
+                        };
+                        let list_h =
+                            (dialog_rect.height() - (8.0 + header_h + 30.0 + 6.0)).max(24.0);
+                        let row_h = (font.line_height + 10.0).max(24.0);
+                        let max_visible = (list_h / row_h).floor().max(1.0) as usize;
+                        let max_scroll = filtered_indices.len().saturating_sub(max_visible);
+                        let step = (scroll.delta_y.abs() / row_h).ceil().max(1.0) as usize;
+                        let mut cur = self.scroll_offset.write();
+                        *cur = if scroll.delta_y < 0.0 {
+                            (*cur + step).min(max_scroll)
+                        } else {
+                            cur.saturating_sub(step)
+                        };
+                    }
+                }
+                EventResult::Consumed
+            }
             InputEvent::ImeEnabled => {
                 self.ime_enabled = true;
                 EventResult::Consumed
@@ -2478,6 +3617,7 @@ impl View for PromptOverlay {
             InputEvent::ImeDisabled => {
                 self.ime_enabled = false;
                 *self.ime_composition.write() = None;
+                self.input_state.write().handle_ime_disabled();
                 EventResult::Consumed
             }
             InputEvent::ImePreedit { text, cursor } => {
@@ -2486,11 +3626,15 @@ impl View for PromptOverlay {
                 } else {
                     Some(ImeComposition::new(text.clone(), *cursor))
                 };
+                self.input_state
+                    .write()
+                    .handle_ime_preedit(text.clone(), *cursor);
                 EventResult::Consumed
             }
             InputEvent::ImeCommit(text) => {
                 *self.ime_composition.write() = None;
                 if text.is_empty() {
+                    self.input_state.write().handle_ime_disabled();
                     return EventResult::Consumed;
                 }
                 let mut guard = self.active.write();
@@ -2505,16 +3649,25 @@ impl View for PromptOverlay {
                         filter_query,
                         ..
                     } => {
-                        filter_query.push_str(text);
-                        refilter_quick_pick(items, filter_query, filtered_indices, selected_index);
+                        if self.input_state.write().handle_ime_commit(filter_query, text) {
+                            let hits = refilter_quick_pick(
+                                items,
+                                filter_query,
+                                filtered_indices,
+                                selected_index,
+                            );
+                            *self.match_indices.write() = hits;
+                            *self.scroll_offset.write() = 0;
+                        }
                     }
                     ActivePromptKind::InputBox {
                         input_text,
                         has_validate_input,
                         ..
                     } => {
-                        input_text.push_str(text);
-                        if *has_validate_input {
+                        if self.input_state.write().handle_ime_commit(input_text, text)
+                            && *has_validate_input
+                        {
                             self.last_action = Some(PromptUiAction::ValidateInput {
                                 id: prompt.id.clone(),
                                 client_id: prompt.client_id.clone(),
@@ -2752,5 +3905,250 @@ mod tests {
         ));
         assert_eq!(overlay.handle_event(&stale_click, bounds), EventResult::Ignored);
         assert!(overlay.last_action.is_none());
+    }
+
+    #[test]
+    fn test_notification_center_dnd_progress_expand_source_and_clear_all() {
+        let mut overlay = NotificationsOverlay::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // 1. Do Not Disturb suppresses Info/Warning toasts but still records them in history,
+        //    while allowing Error toasts through.
+        overlay.set_do_not_disturb(true);
+        overlay.push_builtin_toast_with_source(
+            "builtin:info1",
+            NotificationSeverity::Info,
+            "Indexing crates...",
+            Some("Analyzing 42 workspace crates"),
+            Some("rust-analyzer"),
+            &["Show Output"],
+        );
+        overlay.set_progress("builtin:info1", Some(0.65));
+        overlay.push_builtin_toast_with_source(
+            "builtin:err1",
+            NotificationSeverity::Error,
+            "Build failed",
+            Some("exit code 101"),
+            Some("cargo"),
+            &[],
+        );
+        assert_eq!(overlay.history_count(), 2);
+
+        let mut toast_scene = Scene::new();
+        overlay.render(bounds, &theme, &font, &mut toast_scene);
+        assert!(
+            !toast_scene.contains_text("Indexing crates..."),
+            "DND must suppress non-error transient toasts"
+        );
+        assert!(
+            toast_scene.contains_text("Build failed"),
+            "DND must allow Error toasts"
+        );
+        assert!(toast_scene.contains_text("Source: cargo"));
+
+        // 2. Open persistent Notification Center drawer — both notifications visible, expand detail & progress bar
+        overlay.open_center();
+        assert!(overlay.is_center_open());
+        overlay.toggle_expanded("builtin:info1");
+        assert!(overlay.is_expanded("builtin:info1"));
+        overlay.advance_progress_pulse(0.4);
+        assert!(overlay.progress_pulse_phase() > 0.0);
+
+        let mut center_scene = Scene::new();
+        overlay.render(bounds, &theme, &font, &mut center_scene);
+        assert!(center_scene.contains_text("NOTIFICATIONS (2)"));
+        assert!(center_scene.contains_text("Indexing crates..."));
+        assert!(center_scene.contains_text("Analyzing 42 workspace crates"));
+        assert!(center_scene.contains_text("Source: rust-analyzer"));
+
+        // 3. Transient auto-dismiss hides toast but keeps notification in persistent history
+        overlay.set_do_not_disturb(false);
+        overlay.close_center();
+        overlay.set_toast_auto_dismiss("builtin:err1", 5000);
+        assert_eq!(overlay.tick_toasts(5000), 1);
+        assert_eq!(overlay.history_count(), 2);
+
+        // 4. Clear All button in Notification Center removes all history entries
+        overlay.open_center();
+        let mut center_scene2 = Scene::new();
+        overlay.render(bounds, &theme, &font, &mut center_scene2);
+        let clear_rect = overlay
+            .center_hits
+            .read()
+            .iter()
+            .find_map(|(r, t)| (*t == NotificationHitTarget::CenterClearAll).then_some(*r))
+            .expect("Clear All button rect");
+        overlay.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(clear_rect.min_x() + 4.0, clear_rect.min_y() + 4.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(overlay.history_count(), 0);
+        assert!(overlay.is_empty());
+    }
+
+    #[test]
+    fn test_prompt_overlay_nucleo_fuzzy_matching_highlights_and_scrolling() {
+        let mut overlay = PromptOverlay::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        let mut items = vec![
+            json!({ "label": "Group A", "kind": -1 }),
+            json!({ "label": "f_o_r_m_a_t_scattered" }),
+            json!({ "label": "Format Document", "description": "Editor action" }),
+        ];
+        for i in 0..40 {
+            items.push(json!({ "label": format!("Extra Option {i}") }));
+        }
+        overlay.open_builtin_quick_pick(
+            "builtin:fuzzyTest",
+            Some("Choose Action".into()),
+            Some("Filter...".into()),
+            items,
+        );
+
+        // Initial selection skips separator at index 0
+        if let Some(active) = overlay.active_prompt() {
+            if let ActivePromptKind::QuickPick { selected_index, .. } = active.kind {
+                assert_eq!(selected_index, 1);
+            }
+        }
+
+        // Type fuzzy query "fdoc" -> matches "Format Document" via nucleo-matcher (not literal substring!)
+        for ch in ['f', 'd', 'o', 'c'] {
+            overlay.handle_event(
+                &InputEvent::KeyDown(
+                    KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        let hits = overlay.match_indices();
+        assert_eq!(hits.len(), 1);
+        assert!(!hits[0].is_empty());
+
+        let mut scene = Scene::new();
+        overlay.render(bounds, &theme, &font, &mut scene);
+        assert!(scene
+            .glyph_runs()
+            .iter()
+            .any(|r| r.bold && r.color == theme.activity_bar_active_border));
+
+        // Pressing Enter submits the fuzzy-matched item
+        overlay.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(
+            overlay.last_action,
+            Some(PromptUiAction::SubmitQuickPick {
+                id: "builtin:fuzzyTest".to_string(),
+                value: json!({ "label": "Format Document", "description": "Editor action" }),
+            })
+        );
+    }
+
+    #[test]
+    fn test_prompt_overlay_sync_prompts_resets_stale_state_skips_separator_and_ime_commits_at_cursor()
+    {
+        let mut overlay = PromptOverlay::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+
+        // 1. Activate first prompt, filter it, scroll it, and set IME preedit.
+        let mut first_items = Vec::new();
+        for i in 0..30 {
+            first_items.push(json!({ "label": format!("Alpha Item {i}") }));
+        }
+        let p1 = ExtPromptState {
+            id: "ext-p1".to_string(),
+            client_id: Some("c1".to_string()),
+            kind: ExtPromptKind::QuickPick {
+                items: first_items,
+                can_pick_many: false,
+                place_holder: None,
+                title: Some("First".to_string()),
+                has_on_did_select_item: false,
+                options: json!({}),
+            },
+            response: None,
+            resolved: false,
+        };
+        overlay.sync_prompts(&[p1]);
+        for ch in ['A', 'l', 'p'] {
+            overlay.handle_event(
+                &InputEvent::KeyDown(
+                    KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        *overlay.scroll_offset.write() = 12;
+        overlay.handle_event(
+            &InputEvent::ImePreedit {
+                text: "pre".to_string(),
+                cursor: Some((0, 3)),
+            },
+            bounds,
+        );
+        assert!(overlay.match_indices().iter().any(|m| !m.is_empty()));
+        assert_eq!(overlay.scroll_offset(), 12);
+
+        // 2. Switch to a brand-new ExtPromptState starting with a Separator via sync_prompts.
+        let p2 = ExtPromptState {
+            id: "ext-p2".to_string(),
+            client_id: Some("c1".to_string()),
+            kind: ExtPromptKind::QuickPick {
+                items: vec![
+                    json!({ "label": "Section Header", "kind": -1 }),
+                    json!({ "label": "Beta Action" }),
+                    json!({ "label": "Gamma Action" }),
+                ],
+                can_pick_many: false,
+                place_holder: None,
+                title: Some("Second".to_string()),
+                has_on_did_select_item: false,
+                options: json!({}),
+            },
+            response: None,
+            resolved: false,
+        };
+        overlay.sync_prompts(&[p2]);
+
+        // Stale scroll, match_indices, input_state, and IME preedit must all be cleared;
+        // selected_index must skip leading separator at index 0.
+        assert_eq!(overlay.scroll_offset(), 0);
+        assert!(overlay.ime_composition.read().is_none());
+        assert_eq!(overlay.match_indices().len(), 3);
+        assert!(overlay.match_indices().iter().all(|m| m.is_empty()));
+        assert_eq!(overlay.input_state.read().cursor(""), 0);
+        match overlay.active_prompt().unwrap().kind {
+            ActivePromptKind::QuickPick { selected_index, .. } => assert_eq!(selected_index, 1),
+            _ => panic!("expected QuickPick"),
+        }
+
+        // 3. open_local_input_box resets input_state and ImeCommit inserts at cursor (not just push_str at end).
+        overlay.open_local_input_box(
+            "rename",
+            Some("Rename".to_string()),
+            None,
+            None,
+            Some("ac".to_string()),
+        );
+        // Move cursor left by 1 (between 'a' and 'c'), then commit "b" via IME -> "abc".
+        overlay.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none())),
+            bounds,
+        );
+        overlay.handle_event(&InputEvent::ImeCommit("b".to_string()), bounds);
+        match overlay.active_prompt().unwrap().kind {
+            ActivePromptKind::InputBox { ref input_text, .. } => assert_eq!(input_text, "abc"),
+            _ => panic!("expected InputBox"),
+        }
     }
 }

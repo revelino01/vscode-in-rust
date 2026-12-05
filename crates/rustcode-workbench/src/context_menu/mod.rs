@@ -1,24 +1,57 @@
 //! VS Code `contributes.menus` registry and context menu overlay view.
+//!
+//! Supports all major VS Code menu locations, fail-closed `ContextKeyExpr` `when`
+//! clause evaluation, VS Code `group@order` sorting with auto-inserted separators,
+//! and arbitrarily nested viewport-clamped submenus.
 
-use crate::explorer::evaluate_when_clause;
-use rustcode_base::context_key::ContextKeyService;
+use rustcode_base::context_key::{ContextKeyExpr, ContextKeyService};
 use rustcode_ext_host::manifest::{MenuContribution, SubmenuContribution};
 use rustcode_platform::render::{
     Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
     Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Standard VS Code menu contribution locations plus `Custom(String)` for
+/// extension-contributed submenu IDs or custom menu surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum MenuLocation {
     EditorContext,
-    ExplorerContext,
+    EditorTitle,
     EditorTitleContext,
+    EditorTitleRun,
+    EditorLineNumberContext,
+    ExplorerContext,
     ScmTitle,
+    ScmResourceGroupContext,
+    /// Legacy alias for `"scm/resourceState/context"`.
     ScmResourceState,
+    ScmResourceStateContext,
+    ScmResourceFolderContext,
+    ScmChangeTitle,
+    ScmSourceControl,
     ViewTitle,
     ViewItemContext,
+    TerminalContext,
+    TerminalTitleContext,
+    DebugCallstackContext,
+    DebugVariablesContext,
+    DebugWatchContext,
+    DebugToolbar,
+    TestingItemContext,
+    TimelineItemContext,
+    PanelTitle,
+    StatusBarItemContext,
+    CommandPalette,
+    MenubarFile,
+    MenubarEdit,
+    MenubarSelection,
+    MenubarView,
+    MenubarGo,
+    MenubarRun,
+    MenubarTerminal,
+    MenubarHelp,
     Custom(String),
 }
 
@@ -26,15 +59,131 @@ impl MenuLocation {
     pub fn as_id(&self) -> &str {
         match self {
             Self::EditorContext => "editor/context",
-            Self::ExplorerContext => "explorer/context",
+            Self::EditorTitle => "editor/title",
             Self::EditorTitleContext => "editor/title/context",
+            Self::EditorTitleRun => "editor/title/run",
+            Self::EditorLineNumberContext => "editor/lineNumber/context",
+            Self::ExplorerContext => "explorer/context",
             Self::ScmTitle => "scm/title",
-            Self::ScmResourceState => "scm/resourceState/context",
+            Self::ScmResourceGroupContext => "scm/resourceGroup/context",
+            Self::ScmResourceState | Self::ScmResourceStateContext => "scm/resourceState/context",
+            Self::ScmResourceFolderContext => "scm/resourceFolder/context",
+            Self::ScmChangeTitle => "scm/change/title",
+            Self::ScmSourceControl => "scm/sourceControl",
             Self::ViewTitle => "view/title",
             Self::ViewItemContext => "view/item/context",
+            Self::TerminalContext => "terminal/context",
+            Self::TerminalTitleContext => "terminal/title/context",
+            Self::DebugCallstackContext => "debug/callstack/context",
+            Self::DebugVariablesContext => "debug/variables/context",
+            Self::DebugWatchContext => "debug/watch/context",
+            Self::DebugToolbar => "debug/toolBar",
+            Self::TestingItemContext => "testing/item/context",
+            Self::TimelineItemContext => "timeline/item/context",
+            Self::PanelTitle => "panel/title",
+            Self::StatusBarItemContext => "statusBar/item/context",
+            Self::CommandPalette => "commandPalette",
+            Self::MenubarFile => "menubar/file",
+            Self::MenubarEdit => "menubar/edit",
+            Self::MenubarSelection => "menubar/selection",
+            Self::MenubarView => "menubar/view",
+            Self::MenubarGo => "menubar/go",
+            Self::MenubarRun => "menubar/run",
+            Self::MenubarTerminal => "menubar/terminal",
+            Self::MenubarHelp => "menubar/help",
             Self::Custom(s) => s.as_str(),
         }
     }
+
+    /// Parses a VS Code menu location identifier string into a typed `MenuLocation`.
+    pub fn from_id(id: &str) -> Self {
+        match id.trim() {
+            "editor/context" => Self::EditorContext,
+            "editor/title" => Self::EditorTitle,
+            "editor/title/context" => Self::EditorTitleContext,
+            "editor/title/run" => Self::EditorTitleRun,
+            "editor/lineNumber/context" => Self::EditorLineNumberContext,
+            "explorer/context" => Self::ExplorerContext,
+            "scm/title" => Self::ScmTitle,
+            "scm/resourceGroup/context" => Self::ScmResourceGroupContext,
+            "scm/resourceState/context" => Self::ScmResourceStateContext,
+            "scm/resourceFolder/context" => Self::ScmResourceFolderContext,
+            "scm/change/title" => Self::ScmChangeTitle,
+            "scm/sourceControl" => Self::ScmSourceControl,
+            "view/title" => Self::ViewTitle,
+            "view/item/context" => Self::ViewItemContext,
+            "terminal/context" => Self::TerminalContext,
+            "terminal/title/context" => Self::TerminalTitleContext,
+            "debug/callstack/context" => Self::DebugCallstackContext,
+            "debug/variables/context" => Self::DebugVariablesContext,
+            "debug/watch/context" => Self::DebugWatchContext,
+            "debug/toolBar" => Self::DebugToolbar,
+            "testing/item/context" => Self::TestingItemContext,
+            "timeline/item/context" => Self::TimelineItemContext,
+            "panel/title" => Self::PanelTitle,
+            "statusBar/item/context" => Self::StatusBarItemContext,
+            "commandPalette" => Self::CommandPalette,
+            "menubar/file" => Self::MenubarFile,
+            "menubar/edit" => Self::MenubarEdit,
+            "menubar/selection" => Self::MenubarSelection,
+            "menubar/view" => Self::MenubarView,
+            "menubar/go" => Self::MenubarGo,
+            "menubar/run" => Self::MenubarRun,
+            "menubar/terminal" => Self::MenubarTerminal,
+            "menubar/help" => Self::MenubarHelp,
+            other => Self::Custom(other.to_string()),
+        }
+    }
+
+    /// Returns every standard VS Code menu location wired into the registry.
+    pub fn all_standard() -> Vec<Self> {
+        vec![
+            Self::EditorContext,
+            Self::EditorTitle,
+            Self::EditorTitleContext,
+            Self::EditorTitleRun,
+            Self::EditorLineNumberContext,
+            Self::ExplorerContext,
+            Self::ScmTitle,
+            Self::ScmResourceGroupContext,
+            Self::ScmResourceStateContext,
+            Self::ScmResourceFolderContext,
+            Self::ScmChangeTitle,
+            Self::ScmSourceControl,
+            Self::ViewTitle,
+            Self::ViewItemContext,
+            Self::TerminalContext,
+            Self::TerminalTitleContext,
+            Self::DebugCallstackContext,
+            Self::DebugVariablesContext,
+            Self::DebugWatchContext,
+            Self::DebugToolbar,
+            Self::TestingItemContext,
+            Self::TimelineItemContext,
+            Self::PanelTitle,
+            Self::StatusBarItemContext,
+            Self::CommandPalette,
+            Self::MenubarFile,
+            Self::MenubarEdit,
+            Self::MenubarSelection,
+            Self::MenubarView,
+            Self::MenubarGo,
+            Self::MenubarRun,
+            Self::MenubarTerminal,
+            Self::MenubarHelp,
+        ]
+    }
+}
+
+/// Fail-closed evaluation of a menu `when` clause using `ContextKeyExpr`.
+///
+/// - `None` or whitespace-only evaluates to `true`.
+/// - Syntax errors fail closed (`false`).
+pub fn evaluate_menu_when(context_keys: &ContextKeyService, when: Option<&str>) -> bool {
+    let Some(raw) = when.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    ContextKeyExpr::parse(raw).is_ok_and(|expr| expr.evaluate(context_keys))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,13 +203,68 @@ pub enum MenuDisplayEntry {
         label: String,
         shortcut: Option<String>,
     },
+    Submenu {
+        id: String,
+        label: String,
+        entries: Vec<MenuDisplayEntry>,
+    },
     Separator,
+}
+
+impl MenuDisplayEntry {
+    pub fn is_selectable(&self) -> bool {
+        matches!(self, Self::Item { .. } | Self::Submenu { .. })
+    }
 }
 
 #[derive(Debug, Clone)]
 pub struct ContextMenuRegistry {
     items_by_location: HashMap<String, Vec<RegisteredMenuItem>>,
     submenus: HashMap<String, SubmenuContribution>,
+}
+
+/// Fluent builder for registering items and submenus into a single `MenuLocation`.
+pub struct ContextMenuBuilder<'a> {
+    registry: &'a mut ContextMenuRegistry,
+    location: String,
+}
+
+impl<'a> ContextMenuBuilder<'a> {
+    pub fn item(
+        self,
+        command: &str,
+        label: &str,
+        shortcut: Option<&str>,
+        when: Option<&str>,
+        group_spec: &str,
+    ) -> Self {
+        self.registry.push_or_update_item(
+            &self.location,
+            command,
+            label,
+            shortcut,
+            when,
+            group_spec,
+        );
+        self
+    }
+
+    pub fn submenu(
+        self,
+        submenu_id: &str,
+        label: &str,
+        when: Option<&str>,
+        group_spec: &str,
+    ) -> Self {
+        self.registry.register_submenu_link(
+            &MenuLocation::Custom(self.location.clone()),
+            submenu_id,
+            label,
+            when,
+            group_spec,
+        );
+        self
+    }
 }
 
 impl Default for ContextMenuRegistry {
@@ -111,6 +315,58 @@ impl ContextMenuRegistry {
         reg
     }
 
+    /// Returns a fluent builder targeting `location`.
+    pub fn builder(&mut self, location: MenuLocation) -> ContextMenuBuilder<'_> {
+        ContextMenuBuilder {
+            location: location.as_id().to_string(),
+            registry: self,
+        }
+    }
+
+    /// Returns all currently registered menu location IDs.
+    pub fn registered_locations(&self) -> Vec<&str> {
+        let mut locs: Vec<&str> = self.items_by_location.keys().map(String::as_str).collect();
+        locs.sort_unstable();
+        locs
+    }
+
+    /// Registers or updates a single command item at `location`.
+    pub fn register_item(
+        &mut self,
+        location: &MenuLocation,
+        command: &str,
+        label: &str,
+        shortcut: Option<&str>,
+        when: Option<&str>,
+        group_spec: &str,
+    ) {
+        self.push_or_update_item(location.as_id(), command, label, shortcut, when, group_spec);
+    }
+
+    /// Registers a submenu definition and inserts a link to it inside `location`.
+    pub fn register_submenu_link(
+        &mut self,
+        location: &MenuLocation,
+        submenu_id: &str,
+        label: &str,
+        when: Option<&str>,
+        group_spec: &str,
+    ) {
+        let trimmed = submenu_id.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        self.submenus
+            .entry(trimmed.to_string())
+            .or_insert_with(|| SubmenuContribution {
+                id: trimmed.to_string(),
+                label: label.to_string(),
+                icon: None,
+            });
+        let cmd_key = format!("submenu:{}", trimmed);
+        self.push_or_update_item(location.as_id(), &cmd_key, label, None, when, group_spec);
+    }
+
     pub fn register_submenus(&mut self, submenus: &[SubmenuContribution]) {
         for sm in submenus {
             if !sm.id.trim().is_empty() {
@@ -123,7 +379,7 @@ impl ContextMenuRegistry {
         self.submenus.get(id)
     }
 
-    fn push_builtin(
+    fn push_or_update_item(
         &mut self,
         location: &str,
         command: &str,
@@ -133,10 +389,18 @@ impl ContextMenuRegistry {
         group_spec: &str,
     ) {
         let (group, order) = parse_group_and_order(Some(group_spec));
-        self.items_by_location
+        let bucket = self
+            .items_by_location
             .entry(location.to_string())
-            .or_default()
-            .push(RegisteredMenuItem {
+            .or_default();
+        if let Some(existing) = bucket.iter_mut().find(|i| i.command == command) {
+            existing.label = label.to_string();
+            existing.shortcut = shortcut.map(ToString::to_string);
+            existing.when = when.map(ToString::to_string);
+            existing.group = group;
+            existing.order = order;
+        } else {
+            bucket.push(RegisteredMenuItem {
                 command: command.to_string(),
                 label: label.to_string(),
                 shortcut: shortcut.map(ToString::to_string),
@@ -144,10 +408,23 @@ impl ContextMenuRegistry {
                 group,
                 order,
             });
+        }
+    }
+
+    fn push_builtin(
+        &mut self,
+        location: &str,
+        command: &str,
+        label: &str,
+        shortcut: Option<&str>,
+        when: Option<&str>,
+        group_spec: &str,
+    ) {
+        self.push_or_update_item(location, command, label, shortcut, when, group_spec);
     }
 
     fn seed_builtin_menus(&mut self) {
-        // Editor context menu
+        // Editor context menu (preserve navigation@1..3 ordering for callers/tests)
         self.push_builtin(
             "editor/context",
             "editor.action.revealDefinition",
@@ -213,6 +490,80 @@ impl ContextMenuRegistry {
             "9_cutcopypaste@1",
         );
 
+        // Editor title toolbar & tab title context menu
+        self.push_builtin(
+            "editor/title",
+            "workbench.action.splitEditor",
+            "Split Editor Right",
+            Some("Ctrl+\\"),
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "editor/title",
+            "workbench.action.closeAllEditors",
+            "Close All Editors",
+            None,
+            None,
+            "1_close@1",
+        );
+        self.push_builtin(
+            "editor/title/context",
+            "workbench.action.splitEditor",
+            "Split Right",
+            None,
+            None,
+            "1_split@1",
+        );
+        self.push_builtin(
+            "editor/title/context",
+            "workbench.action.splitEditorDown",
+            "Split Down",
+            None,
+            None,
+            "1_split@2",
+        );
+        self.push_builtin(
+            "editor/title/context",
+            "workbench.action.closeActiveEditor",
+            "Close",
+            Some("Ctrl+W"),
+            None,
+            "2_close@1",
+        );
+        self.push_builtin(
+            "editor/title/context",
+            "workbench.action.closeOtherEditors",
+            "Close Others",
+            None,
+            None,
+            "2_close@2",
+        );
+        self.push_builtin(
+            "editor/title/run",
+            "workbench.action.debug.start",
+            "Start Debugging",
+            Some("F5"),
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "editor/lineNumber/context",
+            "editor.debug.action.toggleBreakpoint",
+            "Toggle Breakpoint",
+            Some("F9"),
+            None,
+            "1_debug@1",
+        );
+        self.push_builtin(
+            "editor/lineNumber/context",
+            "editor.debug.action.conditionalBreakpoint",
+            "Add Conditional Breakpoint...",
+            None,
+            None,
+            "1_debug@2",
+        );
+
         // Explorer context menu
         self.push_builtin(
             "explorer/context",
@@ -255,38 +606,442 @@ impl ContextMenuRegistry {
             "3_compare@1",
         );
 
-        // Editor tab title context menu
+        // SCM menu locations
+        self.push_builtin("scm/title", "git.commit", "Commit", None, None, "navigation@1");
+        self.push_builtin("scm/title", "git.refresh", "Refresh", None, None, "navigation@2");
+        self.push_builtin("scm/title", "git.pull", "Pull", None, None, "1_sync@1");
+        self.push_builtin("scm/title", "git.push", "Push", None, None, "1_sync@2");
+
         self.push_builtin(
-            "editor/title/context",
-            "workbench.action.splitEditor",
-            "Split Right",
+            "scm/resourceGroup/context",
+            "git.stageAll",
+            "Stage All Changes",
             None,
             None,
-            "1_split@1",
+            "navigation@1",
         );
         self.push_builtin(
-            "editor/title/context",
-            "workbench.action.splitEditorDown",
-            "Split Down",
+            "scm/resourceGroup/context",
+            "git.cleanAll",
+            "Discard All Changes",
             None,
             None,
-            "1_split@2",
+            "1_modification@1",
+        );
+
+        self.push_builtin(
+            "scm/resourceState/context",
+            "git.openChange",
+            "Open Changes",
+            None,
+            None,
+            "navigation@1",
         );
         self.push_builtin(
-            "editor/title/context",
-            "workbench.action.closeActiveEditor",
-            "Close",
-            Some("Ctrl+W"),
+            "scm/resourceState/context",
+            "git.stage",
+            "Stage Changes",
+            None,
+            None,
+            "1_modification@1",
+        );
+        self.push_builtin(
+            "scm/resourceState/context",
+            "git.clean",
+            "Discard Changes",
+            None,
+            None,
+            "1_modification@2",
+        );
+
+        self.push_builtin(
+            "scm/resourceFolder/context",
+            "git.stageAll",
+            "Stage Folder Changes",
+            None,
+            None,
+            "1_modification@1",
+        );
+
+        self.push_builtin(
+            "scm/change/title",
+            "git.stageSelectedRanges",
+            "Stage Selected Ranges",
+            None,
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "scm/change/title",
+            "git.revertSelectedRanges",
+            "Revert Selected Ranges",
+            None,
+            None,
+            "navigation@2",
+        );
+        self.push_builtin(
+            "scm/sourceControl",
+            "git.checkout",
+            "Checkout to...",
+            None,
+            None,
+            "navigation@1",
+        );
+
+        // View title & item context
+        self.push_builtin(
+            "view/title",
+            "workbench.files.action.refreshFilesExplorer",
+            "Refresh Explorer",
+            None,
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "view/title",
+            "workbench.files.action.collapseExplorerFolders",
+            "Collapse Folders",
+            None,
+            None,
+            "navigation@2",
+        );
+        self.push_builtin(
+            "view/item/context",
+            "workbench.action.copyPath",
+            "Copy Path",
+            None,
+            None,
+            "1_clipboard@1",
+        );
+
+        // Terminal context & title context
+        self.push_builtin(
+            "terminal/context",
+            "workbench.action.terminal.copySelection",
+            "Copy",
+            Some("Ctrl+Shift+C"),
+            None,
+            "1_clipboard@1",
+        );
+        self.push_builtin(
+            "terminal/context",
+            "workbench.action.terminal.paste",
+            "Paste",
+            Some("Ctrl+Shift+V"),
+            None,
+            "1_clipboard@2",
+        );
+        self.push_builtin(
+            "terminal/context",
+            "workbench.action.terminal.clear",
+            "Clear",
+            None,
+            None,
+            "2_clear@1",
+        );
+        self.push_builtin(
+            "terminal/context",
+            "workbench.action.terminal.split",
+            "Split Terminal",
+            None,
+            None,
+            "3_manage@1",
+        );
+
+        self.push_builtin(
+            "terminal/title/context",
+            "workbench.action.terminal.rename",
+            "Rename...",
+            None,
+            None,
+            "1_manage@1",
+        );
+        self.push_builtin(
+            "terminal/title/context",
+            "workbench.action.terminal.kill",
+            "Kill Terminal",
+            None,
             None,
             "2_close@1",
         );
+
+        // Debug locations
         self.push_builtin(
-            "editor/title/context",
-            "workbench.action.closeOtherEditors",
-            "Close Others",
+            "debug/callstack/context",
+            "workbench.action.debug.restartFrame",
+            "Restart Frame",
             None,
             None,
-            "2_close@2",
+            "1_frame@1",
+        );
+        self.push_builtin(
+            "debug/callstack/context",
+            "debug.copyStackTrace",
+            "Copy Call Stack",
+            None,
+            None,
+            "2_copy@1",
+        );
+
+        self.push_builtin(
+            "debug/variables/context",
+            "debug.setVariable",
+            "Set Value",
+            None,
+            None,
+            "1_modify@1",
+        );
+        self.push_builtin(
+            "debug/variables/context",
+            "debug.copyValue",
+            "Copy Value",
+            None,
+            None,
+            "2_copy@1",
+        );
+        self.push_builtin(
+            "debug/variables/context",
+            "debug.addToWatchExpressions",
+            "Add to Watch",
+            None,
+            None,
+            "3_watch@1",
+        );
+
+        self.push_builtin(
+            "debug/watch/context",
+            "debug.removeWatchExpression",
+            "Remove Expression",
+            None,
+            None,
+            "1_modify@1",
+        );
+
+        self.push_builtin(
+            "debug/toolBar",
+            "workbench.action.debug.continue",
+            "Continue",
+            Some("F5"),
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "debug/toolBar",
+            "workbench.action.debug.stepOver",
+            "Step Over",
+            Some("F10"),
+            None,
+            "navigation@2",
+        );
+        self.push_builtin(
+            "debug/toolBar",
+            "workbench.action.debug.stepInto",
+            "Step Into",
+            Some("F11"),
+            None,
+            "navigation@3",
+        );
+        self.push_builtin(
+            "debug/toolBar",
+            "workbench.action.debug.stop",
+            "Stop",
+            Some("Shift+F5"),
+            None,
+            "1_stop@1",
+        );
+
+        // Testing & Timeline item context
+        self.push_builtin(
+            "testing/item/context",
+            "testing.runAtCursor",
+            "Run Test",
+            None,
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "testing/item/context",
+            "testing.debugAtCursor",
+            "Debug Test",
+            None,
+            None,
+            "navigation@2",
+        );
+        self.push_builtin(
+            "timeline/item/context",
+            "timeline.openDiff",
+            "Compare with Current",
+            None,
+            None,
+            "navigation@1",
+        );
+
+        // Panel title & Status Bar item context
+        self.push_builtin(
+            "panel/title",
+            "workbench.action.toggleMaximizedPanel",
+            "Maximize Panel Size",
+            None,
+            None,
+            "navigation@1",
+        );
+        self.push_builtin(
+            "panel/title",
+            "workbench.action.closePanel",
+            "Close Panel",
+            None,
+            None,
+            "1_close@1",
+        );
+        self.push_builtin(
+            "statusBar/item/context",
+            "workbench.action.toggleStatusbarVisibility",
+            "Hide Status Bar",
+            None,
+            None,
+            "1_visibility@1",
+        );
+
+        // Command Palette
+        self.push_builtin(
+            "commandPalette",
+            "workbench.action.openSettings",
+            "Preferences: Open Settings (UI)",
+            Some("Ctrl+,"),
+            None,
+            "navigation@1",
+        );
+
+        // Menubar locations (including nested submenu example in MenubarFile)
+        self.push_builtin(
+            "menubar/file",
+            "workbench.action.files.newUntitledFile",
+            "New Text File",
+            Some("Ctrl+N"),
+            None,
+            "1_new@1",
+        );
+        self.push_builtin(
+            "menubar/file",
+            "workbench.action.files.openFile",
+            "Open File...",
+            Some("Ctrl+O"),
+            None,
+            "2_open@1",
+        );
+        self.push_builtin(
+            "menubar/file",
+            "workbench.action.files.openFolder",
+            "Open Folder...",
+            None,
+            None,
+            "2_open@2",
+        );
+        self.push_builtin(
+            "menubar/file",
+            "workbench.action.openWorkspace",
+            "Open Workspace from File...",
+            None,
+            None,
+            "2_open@3",
+        );
+        self.register_submenu_link(
+            &MenuLocation::MenubarFile,
+            "menubar/file/preferences",
+            "Preferences",
+            None,
+            "4_preferences@1",
+        );
+        self.push_builtin(
+            "menubar/file/preferences",
+            "workbench.action.openSettings",
+            "Settings",
+            Some("Ctrl+,"),
+            None,
+            "1_settings@1",
+        );
+        self.push_builtin(
+            "menubar/file/preferences",
+            "workbench.action.openGlobalKeybindings",
+            "Keyboard Shortcuts",
+            Some("Ctrl+K Ctrl+S"),
+            None,
+            "1_settings@2",
+        );
+        self.push_builtin(
+            "menubar/file/preferences",
+            "workbench.action.selectTheme",
+            "Color Theme",
+            None,
+            None,
+            "2_theme@1",
+        );
+        self.push_builtin(
+            "menubar/file",
+            "workbench.action.files.save",
+            "Save",
+            Some("Ctrl+S"),
+            None,
+            "3_save@1",
+        );
+
+        self.push_builtin("menubar/edit", "undo", "Undo", Some("Ctrl+Z"), None, "1_do@1");
+        self.push_builtin("menubar/edit", "redo", "Redo", Some("Ctrl+Y"), None, "1_do@2");
+        self.push_builtin(
+            "menubar/edit",
+            "actions.find",
+            "Find",
+            Some("Ctrl+F"),
+            None,
+            "2_find@1",
+        );
+        self.push_builtin(
+            "menubar/selection",
+            "editor.action.selectAll",
+            "Select All",
+            Some("Ctrl+A"),
+            None,
+            "1_select@1",
+        );
+        self.push_builtin(
+            "menubar/view",
+            "workbench.action.showCommands",
+            "Command Palette...",
+            Some("Ctrl+Shift+P"),
+            None,
+            "1_open@1",
+        );
+        self.push_builtin(
+            "menubar/go",
+            "workbench.action.quickOpen",
+            "Go to File...",
+            Some("Ctrl+P"),
+            None,
+            "1_go@1",
+        );
+        self.push_builtin(
+            "menubar/run",
+            "workbench.action.debug.start",
+            "Start Debugging",
+            Some("F5"),
+            None,
+            "1_debug@1",
+        );
+        self.push_builtin(
+            "menubar/terminal",
+            "workbench.action.terminal.new",
+            "New Terminal",
+            Some("Ctrl+Shift+`"),
+            None,
+            "1_terminal@1",
+        );
+        self.push_builtin(
+            "menubar/help",
+            "workbench.action.openWalkthrough",
+            "Welcome",
+            None,
+            None,
+            "1_help@1",
         );
     }
 
@@ -304,8 +1059,8 @@ impl ContextMenuRegistry {
                     let label = self
                         .submenus
                         .get(submenu_id)
-                        .map(|sm| format!("{} ▶", sm.label))
-                        .unwrap_or_else(|| format!("{} ▶", humanize_command_id(submenu_id)));
+                        .map(|sm| sm.label.clone())
+                        .unwrap_or_else(|| humanize_command_id(submenu_id));
                     let cmd_key = format!("submenu:{}", submenu_id);
                     if let Some(existing) = bucket.iter_mut().find(|i| i.command == cmd_key) {
                         existing.label = label;
@@ -350,14 +1105,37 @@ impl ContextMenuRegistry {
         }
     }
 
+    /// Resolves a typed `MenuLocation` against `context_keys`.
+    pub fn resolve_location(
+        &self,
+        location: &MenuLocation,
+        context_keys: &ContextKeyService,
+    ) -> Vec<MenuDisplayEntry> {
+        self.resolve(location.as_id(), context_keys)
+    }
+
+    /// Resolves all visible entries (including nested submenus) at `location`,
+    /// evaluating `when` clauses fail-closed, sorting by VS Code `group@order`,
+    /// and inserting separators between distinct groups.
     pub fn resolve(&self, location: &str, context_keys: &ContextKeyService) -> Vec<MenuDisplayEntry> {
+        let mut visited = HashSet::new();
+        visited.insert(location.to_string());
+        self.resolve_inner(location, context_keys, &mut visited)
+    }
+
+    fn resolve_inner(
+        &self,
+        location: &str,
+        context_keys: &ContextKeyService,
+        visited: &mut HashSet<String>,
+    ) -> Vec<MenuDisplayEntry> {
         let Some(items) = self.items_by_location.get(location) else {
             return Vec::new();
         };
 
         let mut visible: Vec<&RegisteredMenuItem> = items
             .iter()
-            .filter(|item| evaluate_when_clause(context_keys, item.when.as_deref()))
+            .filter(|item| evaluate_menu_when(context_keys, item.when.as_deref()))
             .collect();
 
         fn group_rank(g: &str) -> (u8, &str) {
@@ -379,20 +1157,58 @@ impl ContextMenuRegistry {
         let mut out = Vec::new();
         let mut last_group: Option<&str> = None;
         for item in visible {
+            let resolved_entry = if let Some(submenu_id) = item.command.strip_prefix("submenu:") {
+                if !visited.insert(submenu_id.to_string()) {
+                    // Cycle protection: never infinitely recurse on cyclic submenu references.
+                    continue;
+                }
+                let sub_entries = self.resolve_inner(submenu_id, context_keys, visited);
+                visited.remove(submenu_id);
+                if sub_entries.is_empty() {
+                    continue;
+                }
+                let label = self
+                    .submenus
+                    .get(submenu_id)
+                    .map(|sm| sm.label.clone())
+                    .unwrap_or_else(|| {
+                        item.label
+                            .trim_end_matches('▶')
+                            .trim_end_matches('▸')
+                            .trim()
+                            .to_string()
+                    });
+                MenuDisplayEntry::Submenu {
+                    id: submenu_id.to_string(),
+                    label,
+                    entries: sub_entries,
+                }
+            } else {
+                MenuDisplayEntry::Item {
+                    command: item.command.clone(),
+                    label: item.label.clone(),
+                    shortcut: item.shortcut.clone(),
+                }
+            };
+
             if let Some(prev) = last_group {
                 if prev != item.group {
                     out.push(MenuDisplayEntry::Separator);
                 }
             }
             last_group = Some(item.group.as_str());
-            out.push(MenuDisplayEntry::Item {
-                command: item.command.clone(),
-                label: item.label.clone(),
-                shortcut: item.shortcut.clone(),
-            });
+            out.push(resolved_entry);
         }
         out
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OpenSubmenuState {
+    /// Entry index in the parent level referencing a `MenuDisplayEntry::Submenu`.
+    parent_entry_index: usize,
+    /// Highlighted entry index within this submenu level.
+    selected_item: Option<usize>,
 }
 
 pub struct WorkbenchContextMenu {
@@ -403,6 +1219,7 @@ pub struct WorkbenchContextMenu {
     pub selected_item: Option<usize>,
     pub last_selected_command: Option<String>,
     pub context_path: Option<PathBuf>,
+    open_submenus: Vec<OpenSubmenuState>,
     last_font: FontMetrics,
 }
 
@@ -427,6 +1244,7 @@ impl WorkbenchContextMenu {
             selected_item: None,
             last_selected_command: None,
             context_path: None,
+            open_submenus: Vec::new(),
             last_font: FontMetrics::default_monospace(),
         }
     }
@@ -445,37 +1263,64 @@ impl WorkbenchContextMenu {
         self.is_open = true;
         self.location = location.into();
         self.anchor = anchor;
-        self.selected_item = entries
-            .iter()
-            .position(|e| matches!(e, MenuDisplayEntry::Item { .. }));
+        self.selected_item = entries.iter().position(MenuDisplayEntry::is_selectable);
         self.entries = entries;
         self.context_path = context_path;
         self.last_selected_command = None;
+        self.open_submenus.clear();
     }
 
     pub fn close(&mut self) {
         self.is_open = false;
         self.entries.clear();
         self.selected_item = None;
+        self.open_submenus.clear();
     }
 
     pub fn take_selected_command(&mut self) -> Option<String> {
         self.last_selected_command.take()
     }
 
+    /// Number of currently open nested submenu levels (0 means only root menu is open).
+    pub fn open_submenu_depth(&self) -> usize {
+        self.open_submenus.len()
+    }
+
+    fn entries_height(entries: &[MenuDisplayEntry]) -> f32 {
+        let mut h = Self::PAD_V * 2.0;
+        for e in entries {
+            h += match e {
+                MenuDisplayEntry::Item { .. } | MenuDisplayEntry::Submenu { .. } => {
+                    Self::ITEM_HEIGHT
+                }
+                MenuDisplayEntry::Separator => Self::SEPARATOR_HEIGHT,
+            };
+        }
+        h
+    }
+
+    fn entry_y_offset(entries: &[MenuDisplayEntry], target_idx: usize) -> f32 {
+        let mut y = Self::PAD_V;
+        for (idx, e) in entries.iter().enumerate() {
+            if idx == target_idx {
+                return y;
+            }
+            y += match e {
+                MenuDisplayEntry::Item { .. } | MenuDisplayEntry::Submenu { .. } => {
+                    Self::ITEM_HEIGHT
+                }
+                MenuDisplayEntry::Separator => Self::SEPARATOR_HEIGHT,
+            };
+        }
+        y
+    }
+
     pub fn compute_rect(&self, bounds: Rect, _font: &FontMetrics) -> Rect {
         if !self.is_open || self.entries.is_empty() || !bounds.is_finite_positive() {
             return Rect::zero();
         }
-        let mut h = Self::PAD_V * 2.0;
-        for e in &self.entries {
-            h += match e {
-                MenuDisplayEntry::Item { .. } => Self::ITEM_HEIGHT,
-                MenuDisplayEntry::Separator => Self::SEPARATOR_HEIGHT,
-            };
-        }
+        let h = Self::entries_height(&self.entries).min(bounds.height().max(Self::ITEM_HEIGHT));
         let w = Self::WIDTH.min(bounds.width().max(80.0));
-        let h = h.min(bounds.height().max(Self::ITEM_HEIGHT));
         let max_x = (bounds.max_x() - w).max(bounds.min_x());
         let max_y = (bounds.max_y() - h).max(bounds.min_y());
         let x = self.anchor.x.clamp(bounds.min_x(), max_x);
@@ -483,15 +1328,98 @@ impl WorkbenchContextMenu {
         Rect::from_xywh(x, y, w, h)
     }
 
-    fn entry_at_y(&self, rect: Rect, y: f32) -> Option<usize> {
+    fn entries_at_depth(&self, depth: usize) -> Option<&[MenuDisplayEntry]> {
+        let mut current = self.entries.as_slice();
+        for sm in self.open_submenus.iter().take(depth) {
+            match current.get(sm.parent_entry_index) {
+                Some(MenuDisplayEntry::Submenu { entries, .. }) => current = entries.as_slice(),
+                _ => return None,
+            }
+        }
+        Some(current)
+    }
+
+    fn selected_at_depth(&self, depth: usize) -> Option<usize> {
+        if depth == 0 {
+            self.selected_item
+        } else {
+            self.open_submenus.get(depth - 1).and_then(|s| s.selected_item)
+        }
+    }
+
+    fn set_selected_at_depth(&mut self, depth: usize, idx: Option<usize>) {
+        if depth == 0 {
+            self.selected_item = idx;
+        } else if let Some(sm) = self.open_submenus.get_mut(depth - 1) {
+            sm.selected_item = idx;
+        }
+    }
+
+    /// Computes viewport-clamped rects for the root menu (index 0) and every
+    /// currently open nested submenu level (`1..=open_submenu_depth()`).
+    pub fn compute_level_rects(&self, bounds: Rect, font: &FontMetrics) -> Vec<Rect> {
+        let root = self.compute_rect(bounds, font);
+        if !root.is_finite_positive() {
+            return Vec::new();
+        }
+        let mut rects = vec![root];
+        let mut parent_entries = self.entries.as_slice();
+        for sm in &self.open_submenus {
+            let Some(MenuDisplayEntry::Submenu { entries, .. }) =
+                parent_entries.get(sm.parent_entry_index)
+            else {
+                break;
+            };
+            if entries.is_empty() {
+                break;
+            }
+            let parent_rect = *rects.last().unwrap();
+            let row_y = parent_rect.min_y() + Self::entry_y_offset(parent_entries, sm.parent_entry_index);
+            let w = Self::WIDTH.min(bounds.width().max(80.0));
+            let h = Self::entries_height(entries).min(bounds.height().max(Self::ITEM_HEIGHT));
+
+            // Prefer opening to the right of the parent menu; flip to the left if
+            // it overflows the viewport right edge, otherwise clamp inside bounds.
+            let right_x = parent_rect.max_x() - 2.0;
+            let left_x = parent_rect.min_x() - w + 2.0;
+            let x = if right_x + w <= bounds.max_x() {
+                right_x.max(bounds.min_x())
+            } else if left_x >= bounds.min_x() {
+                left_x
+            } else {
+                let max_x = (bounds.max_x() - w).max(bounds.min_x());
+                right_x.clamp(bounds.min_x(), max_x)
+            };
+
+            let max_y = (bounds.max_y() - h).max(bounds.min_y());
+            let y = (row_y - Self::PAD_V).clamp(bounds.min_y(), max_y);
+            rects.push(Rect::from_xywh(x, y, w, h));
+            parent_entries = entries.as_slice();
+        }
+        rects
+    }
+
+    /// Returns viewport-clamped rects of only the open nested submenu panels.
+    pub fn submenu_rects(&self, bounds: Rect, font: &FontMetrics) -> Vec<Rect> {
+        let all = self.compute_level_rects(bounds, font);
+        if all.len() > 1 {
+            all[1..].to_vec()
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn entry_at_y(entries: &[MenuDisplayEntry], rect: Rect, y: f32) -> Option<usize> {
         let mut cur_y = rect.min_y() + Self::PAD_V;
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for (idx, entry) in entries.iter().enumerate() {
             let eh = match entry {
-                MenuDisplayEntry::Item { .. } => Self::ITEM_HEIGHT,
+                MenuDisplayEntry::Item { .. } | MenuDisplayEntry::Submenu { .. } => {
+                    Self::ITEM_HEIGHT
+                }
                 MenuDisplayEntry::Separator => Self::SEPARATOR_HEIGHT,
             };
             if y >= cur_y && y < cur_y + eh {
-                return matches!(entry, MenuDisplayEntry::Item { .. }).then_some(idx);
+                return entry.is_selectable().then_some(idx);
             }
             cur_y += eh;
         }
@@ -499,49 +1427,80 @@ impl WorkbenchContextMenu {
     }
 
     fn move_selection(&mut self, forward: bool) {
-        let item_indices: Vec<usize> = self
-            .entries
+        let depth = self.open_submenus.len();
+        let Some(entries) = self.entries_at_depth(depth) else {
+            return;
+        };
+        let selectable_indices: Vec<usize> = entries
             .iter()
             .enumerate()
-            .filter_map(|(i, e)| matches!(e, MenuDisplayEntry::Item { .. }).then_some(i))
+            .filter_map(|(i, e)| e.is_selectable().then_some(i))
             .collect();
-        if item_indices.is_empty() {
+        if selectable_indices.is_empty() {
             return;
         }
-        let next_pos = match self
-            .selected_item
-            .and_then(|s| item_indices.iter().position(|&idx| idx == s))
+        let current_sel = self.selected_at_depth(depth);
+        let next_pos = match current_sel
+            .and_then(|s| selectable_indices.iter().position(|&idx| idx == s))
         {
             Some(pos) => {
                 if forward {
-                    (pos + 1) % item_indices.len()
+                    (pos + 1) % selectable_indices.len()
                 } else if pos == 0 {
-                    item_indices.len() - 1
+                    selectable_indices.len() - 1
                 } else {
                     pos - 1
                 }
             }
             None => 0,
         };
-        self.selected_item = Some(item_indices[next_pos]);
+        self.set_selected_at_depth(depth, Some(selectable_indices[next_pos]));
     }
-}
 
-impl View for WorkbenchContextMenu {
-    fn render(
-        &self,
-        bounds: Rect,
+    fn try_open_submenu_at(&mut self, depth: usize, entry_idx: usize, select_first: bool) -> bool {
+        let Some(entries) = self.entries_at_depth(depth) else {
+            return false;
+        };
+        let Some(MenuDisplayEntry::Submenu { entries: child, .. }) = entries.get(entry_idx) else {
+            return false;
+        };
+        if child.is_empty() {
+            return false;
+        }
+        let first_sel = if select_first {
+            child.iter().position(MenuDisplayEntry::is_selectable)
+        } else {
+            None
+        };
+        if let Some(existing) = self.open_submenus.get(depth) {
+            if existing.parent_entry_index == entry_idx {
+                if select_first {
+                    if let Some(sm) = self.open_submenus.get_mut(depth) {
+                        if sm.selected_item.is_none() {
+                            sm.selected_item = first_sel;
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+        self.open_submenus.truncate(depth);
+        self.open_submenus.push(OpenSubmenuState {
+            parent_entry_index: entry_idx,
+            selected_item: first_sel,
+        });
+        true
+    }
+
+    fn render_level(
+        entries: &[MenuDisplayEntry],
+        rect: Rect,
+        selected_item: Option<usize>,
+        opened_child_index: Option<usize>,
         theme: &WorkbenchThemeStyles,
         font: &FontMetrics,
         scene: &mut Scene,
     ) {
-        if !self.is_open {
-            return;
-        }
-        let rect = self.compute_rect(bounds, font);
-        if !rect.is_finite_positive() {
-            return;
-        }
         scene.push_shadow(Shadow {
             bounds: rect,
             offset: Point::new(0.0, 2.0),
@@ -556,7 +1515,7 @@ impl View for WorkbenchContextMenu {
         );
 
         let mut cur_y = rect.min_y() + Self::PAD_V;
-        for (idx, entry) in self.entries.iter().enumerate() {
+        for (idx, entry) in entries.iter().enumerate() {
             match entry {
                 MenuDisplayEntry::Separator => {
                     if cur_y + Self::SEPARATOR_HEIGHT > rect.max_y() {
@@ -585,7 +1544,8 @@ impl View for WorkbenchContextMenu {
                         (rect.width() - 4.0).max(0.0),
                         Self::ITEM_HEIGHT,
                     );
-                    if self.selected_item == Some(idx) {
+                    let highlighted = selected_item == Some(idx);
+                    if highlighted {
                         scene.push_finite_quad(
                             Quad::new(row_rect).with_background(theme.widgets.menu_selection_bg),
                         );
@@ -596,7 +1556,7 @@ impl View for WorkbenchContextMenu {
                             label.clone(),
                             Point::new(row_rect.min_x() + 10.0, text_y),
                             row_rect,
-                            if self.selected_item == Some(idx) {
+                            if highlighted {
                                 theme.chrome.menu_selection_fg
                             } else {
                                 theme.widgets.menu_fg
@@ -610,7 +1570,10 @@ impl View for WorkbenchContextMenu {
                         scene.push_finite_text(
                             GlyphRun::new(
                                 sc.clone(),
-                                Point::new((row_rect.max_x() - sw - 10.0).max(row_rect.min_x()), text_y),
+                                Point::new(
+                                    (row_rect.max_x() - sw - 10.0).max(row_rect.min_x()),
+                                    text_y,
+                                ),
                                 row_rect,
                                 theme.breadcrumb_fg,
                                 font.font_size * 0.9,
@@ -620,7 +1583,83 @@ impl View for WorkbenchContextMenu {
                     }
                     cur_y += Self::ITEM_HEIGHT;
                 }
+                MenuDisplayEntry::Submenu { label, .. } => {
+                    if cur_y + Self::ITEM_HEIGHT > rect.max_y() {
+                        break;
+                    }
+                    let row_rect = Rect::from_xywh(
+                        rect.min_x() + 2.0,
+                        cur_y,
+                        (rect.width() - 4.0).max(0.0),
+                        Self::ITEM_HEIGHT,
+                    );
+                    let highlighted =
+                        selected_item == Some(idx) || opened_child_index == Some(idx);
+                    if highlighted {
+                        scene.push_finite_quad(
+                            Quad::new(row_rect).with_background(theme.widgets.menu_selection_bg),
+                        );
+                    }
+                    let text_y = cur_y + ((Self::ITEM_HEIGHT - font.line_height) * 0.5).max(0.0);
+                    let fg = if highlighted {
+                        theme.chrome.menu_selection_fg
+                    } else {
+                        theme.widgets.menu_fg
+                    };
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            label.clone(),
+                            Point::new(row_rect.min_x() + 10.0, text_y),
+                            row_rect,
+                            fg,
+                            font.font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    let chevron = "▸";
+                    let cw = font.text_width_sized(chevron, font.font_size * 0.95);
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            chevron.to_string(),
+                            Point::new(
+                                (row_rect.max_x() - cw - 10.0).max(row_rect.min_x()),
+                                text_y,
+                            ),
+                            row_rect,
+                            fg,
+                            font.font_size * 0.95,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    cur_y += Self::ITEM_HEIGHT;
+                }
             }
+        }
+    }
+}
+
+impl View for WorkbenchContextMenu {
+    fn render(
+        &self,
+        bounds: Rect,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) {
+        if !self.is_open {
+            return;
+        }
+        let rects = self.compute_level_rects(bounds, font);
+        for (depth, rect) in rects.into_iter().enumerate() {
+            if !rect.is_finite_positive() {
+                continue;
+            }
+            let Some(entries) = self.entries_at_depth(depth) else {
+                break;
+            };
+            let selected = self.selected_at_depth(depth);
+            let opened_child = self.open_submenus.get(depth).map(|s| s.parent_entry_index);
+            Self::render_level(entries, rect, selected, opened_child, theme, font, scene);
         }
     }
 
@@ -628,7 +1667,7 @@ impl View for WorkbenchContextMenu {
         if !self.is_open {
             return EventResult::Ignored;
         }
-        let rect = self.compute_rect(bounds, &self.last_font);
+        let rects = self.compute_level_rects(bounds, &self.last_font);
         match event {
             InputEvent::KeyDown(k) => match k.key {
                 KeyCode::Escape => {
@@ -643,36 +1682,101 @@ impl View for WorkbenchContextMenu {
                     self.move_selection(false);
                     EventResult::Consumed
                 }
+                KeyCode::ArrowRight => {
+                    let depth = self.open_submenus.len();
+                    if let Some(sel) = self.selected_at_depth(depth) {
+                        let _ = self.try_open_submenu_at(depth, sel, true);
+                    }
+                    EventResult::Consumed
+                }
+                KeyCode::ArrowLeft => {
+                    if !self.open_submenus.is_empty() {
+                        self.open_submenus.pop();
+                    }
+                    EventResult::Consumed
+                }
                 KeyCode::Enter => {
-                    if let Some(idx) = self.selected_item {
-                        if let Some(MenuDisplayEntry::Item { command, .. }) = self.entries.get(idx) {
-                            self.last_selected_command = Some(command.clone());
+                    let depth = self.open_submenus.len();
+                    let action = self.selected_at_depth(depth).and_then(|idx| {
+                        self.entries_at_depth(depth)
+                            .and_then(|entries| entries.get(idx))
+                            .map(|entry| match entry {
+                                MenuDisplayEntry::Item { command, .. } => {
+                                    (Some(command.clone()), None)
+                                }
+                                MenuDisplayEntry::Submenu { .. } => (None, Some(idx)),
+                                MenuDisplayEntry::Separator => (None, None),
+                            })
+                    });
+                    match action {
+                        Some((Some(cmd), _)) => {
+                            self.last_selected_command = Some(cmd);
+                            self.close();
+                        }
+                        Some((None, Some(sub_idx))) => {
+                            let _ = self.try_open_submenu_at(depth, sub_idx, true);
+                        }
+                        _ => {
+                            self.close();
                         }
                     }
-                    self.close();
                     EventResult::Consumed
                 }
                 _ => EventResult::Ignored,
             },
             InputEvent::MouseMove(mm) => {
-                if rect.contains(mm.position) {
-                    self.selected_item = self.entry_at_y(rect, mm.position.y);
-                    EventResult::Consumed
-                } else {
-                    EventResult::Ignored
+                for depth in (0..rects.len()).rev() {
+                    let rect = rects[depth];
+                    if rect.contains(mm.position) {
+                        let hovered = self
+                            .entries_at_depth(depth)
+                            .and_then(|entries| Self::entry_at_y(entries, rect, mm.position.y));
+                        self.set_selected_at_depth(depth, hovered);
+                        if let Some(idx) = hovered {
+                            let is_submenu = self
+                                .entries_at_depth(depth)
+                                .and_then(|entries| entries.get(idx))
+                                .is_some_and(|e| matches!(e, MenuDisplayEntry::Submenu { .. }));
+                            if is_submenu {
+                                let _ = self.try_open_submenu_at(depth, idx, false);
+                            } else {
+                                self.open_submenus.truncate(depth);
+                            }
+                        } else {
+                            self.open_submenus.truncate(depth);
+                        }
+                        return EventResult::Consumed;
+                    }
                 }
+                EventResult::Ignored
             }
             InputEvent::MouseDown(mouse) => {
-                if rect.contains(mouse.position) && mouse.button == MouseButton::Left {
-                    if let Some(idx) = self.entry_at_y(rect, mouse.position.y) {
-                        if let Some(MenuDisplayEntry::Item { command, .. }) = self.entries.get(idx) {
-                            self.last_selected_command = Some(command.clone());
+                if mouse.button == MouseButton::Left {
+                    for depth in (0..rects.len()).rev() {
+                        let rect = rects[depth];
+                        if rect.contains(mouse.position) {
+                            let clicked = self.entries_at_depth(depth).and_then(|entries| {
+                                let idx = Self::entry_at_y(entries, rect, mouse.position.y)?;
+                                entries.get(idx).map(|e| (idx, e.clone()))
+                            });
+                            match clicked {
+                                Some((_, MenuDisplayEntry::Item { command, .. })) => {
+                                    self.last_selected_command = Some(command);
+                                    self.close();
+                                }
+                                Some((idx, MenuDisplayEntry::Submenu { .. })) => {
+                                    self.set_selected_at_depth(depth, Some(idx));
+                                    let _ = self.try_open_submenu_at(depth, idx, true);
+                                }
+                                _ => {
+                                    self.close();
+                                }
+                            }
+                            return EventResult::Consumed;
                         }
                     }
-                    self.close();
-                } else {
-                    self.close();
                 }
+                self.close();
                 EventResult::Consumed
             }
             _ => EventResult::Ignored,
@@ -684,7 +1788,7 @@ impl View for WorkbenchContextMenu {
 mod tests {
     use super::*;
     use rustcode_platform::keybindings::Modifiers;
-    use rustcode_platform::render::{KeyEvent, MouseEvent};
+    use rustcode_platform::render::{KeyEvent, MouseEvent, MouseMoveEvent};
 
     #[test]
     fn test_context_menu_registry_when_clause_group_sort_and_contributions() {
@@ -730,7 +1834,9 @@ mod tests {
             MenuDisplayEntry::Item { command, .. } if command == "ext.hidden"
         )));
         // Group separators exist
-        assert!(resolved.iter().any(|e| matches!(e, MenuDisplayEntry::Separator)));
+        assert!(resolved
+            .iter()
+            .any(|e| matches!(e, MenuDisplayEntry::Separator)));
 
         // Setting editorReadonly=true hides !editorReadonly modification items
         ctx.set_bool("editorReadonly", true);
@@ -759,7 +1865,12 @@ mod tests {
         assert!(rect.max_y() <= bounds.max_y() + 0.1);
 
         let mut scene = Scene::new();
-        menu.render(bounds, &WorkbenchThemeStyles::dark_default(), &font, &mut scene);
+        menu.render(
+            bounds,
+            &WorkbenchThemeStyles::dark_default(),
+            &font,
+            &mut scene,
+        );
         assert!(scene.contains_text("Go to Definition"));
 
         // ArrowDown + Enter selects second item
@@ -785,5 +1896,250 @@ mod tests {
             bounds,
         );
         assert!(!menu.is_open);
+    }
+
+    #[test]
+    fn test_all_standard_menu_locations_and_fail_closed_when_clauses() {
+        let mut reg = ContextMenuRegistry::new();
+        let ctx = ContextKeyService::new();
+
+        // Every major VS Code menu location resolves non-empty built-ins and round-trips via from_id.
+        for loc in MenuLocation::all_standard() {
+            assert_eq!(MenuLocation::from_id(loc.as_id()), loc);
+            let entries = reg.resolve_location(&loc, &ctx);
+            assert!(
+                !entries.is_empty(),
+                "expected built-in entries for location {}",
+                loc.as_id()
+            );
+        }
+
+        // Fail-closed evaluation: malformed `when` syntax MUST hide the item; Wave 1 operators
+        // (`not in`, `>=`, regex `=~`) must evaluate cleanly.
+        reg.builder(MenuLocation::TerminalContext)
+            .item(
+                "ext.badSyntax",
+                "Broken When",
+                None,
+                Some("terminalFocus && (unclosed"),
+                "9_ext@1",
+            )
+            .item(
+                "ext.richWhen",
+                "Rich Expression",
+                None,
+                Some("terminalCount >= 2 && shellType not in disallowedShells"),
+                "9_ext@2",
+            );
+
+        ctx.set_i64("terminalCount", 3);
+        ctx.set_string("shellType", "pwsh");
+        ctx.set("disallowedShells", serde_json::json!(["cmd", "sh"]));
+
+        let resolved = reg.resolve_location(&MenuLocation::TerminalContext, &ctx);
+        assert!(!resolved
+            .iter()
+            .any(|e| matches!(e, MenuDisplayEntry::Item { command, .. } if command == "ext.badSyntax")));
+        assert!(resolved
+            .iter()
+            .any(|e| matches!(e, MenuDisplayEntry::Item { command, .. } if command == "ext.richWhen")));
+    }
+
+    #[test]
+    fn test_nested_submenus_hover_keyboard_viewport_clamp_click_and_cycle_guard() {
+        let mut reg = ContextMenuRegistry::new();
+        reg.register_submenus(&[
+            SubmenuContribution {
+                id: "ext.subA".to_string(),
+                label: "Refactor Suite".to_string(),
+                icon: None,
+            },
+            SubmenuContribution {
+                id: "ext.subB".to_string(),
+                label: "Deep Actions".to_string(),
+                icon: None,
+            },
+            SubmenuContribution {
+                id: "ext.cycle".to_string(),
+                label: "Cycle".to_string(),
+                icon: None,
+            },
+        ]);
+
+        let mut menus = HashMap::new();
+        menus.insert(
+            "view/item/context".to_string(),
+            vec![
+                MenuContribution {
+                    command: String::new(),
+                    submenu: Some("ext.subA".to_string()),
+                    when: None,
+                    group: Some("2_refactor@1".to_string()),
+                    alt: None,
+                },
+                MenuContribution {
+                    command: String::new(),
+                    submenu: Some("ext.cycle".to_string()),
+                    when: None,
+                    group: Some("3_cycle@1".to_string()),
+                    alt: None,
+                },
+            ],
+        );
+        menus.insert(
+            "ext.subA".to_string(),
+            vec![
+                MenuContribution {
+                    command: "ext.extractFn".to_string(),
+                    submenu: None,
+                    when: None,
+                    group: Some("1_extract@1".to_string()),
+                    alt: None,
+                },
+                MenuContribution {
+                    command: String::new(),
+                    submenu: Some("ext.subB".to_string()),
+                    when: None,
+                    group: Some("2_deep@1".to_string()),
+                    alt: None,
+                },
+            ],
+        );
+        menus.insert(
+            "ext.subB".to_string(),
+            vec![MenuContribution {
+                command: "ext.inlineVar".to_string(),
+                submenu: None,
+                when: Some("canInline".to_string()),
+                group: Some("1_inline@1".to_string()),
+                alt: None,
+            }],
+        );
+        // Cyclic submenu pointing back to itself must terminate and prune cleanly.
+        menus.insert(
+            "ext.cycle".to_string(),
+            vec![MenuContribution {
+                command: String::new(),
+                submenu: Some("ext.cycle".to_string()),
+                when: None,
+                group: Some("1_loop@1".to_string()),
+                alt: None,
+            }],
+        );
+
+        let mut titles = HashMap::new();
+        titles.insert("ext.extractFn".to_string(), "Extract Function".to_string());
+        titles.insert("ext.inlineVar".to_string(), "Inline Variable".to_string());
+        reg.register_contributions(&menus, &titles);
+
+        let ctx = ContextKeyService::new();
+        ctx.set_bool("canInline", true);
+
+        let entries = reg.resolve_location(&MenuLocation::ViewItemContext, &ctx);
+        // Empty cyclic submenu is pruned; Refactor Suite submenu is resolved with nested subB.
+        assert!(!entries
+            .iter()
+            .any(|e| matches!(e, MenuDisplayEntry::Submenu { id, .. } if id == "ext.cycle")));
+        let sub_a_idx = entries
+            .iter()
+            .position(|e| matches!(e, MenuDisplayEntry::Submenu { id, .. } if id == "ext.subA"))
+            .expect("expected Refactor Suite submenu");
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let mut menu = WorkbenchContextMenu::new();
+        // Open near the right edge so nested submenus must flip left & stay viewport-clamped!
+        menu.open(
+            MenuLocation::ViewItemContext.as_id(),
+            Point::new(500.0, 20.0),
+            entries,
+            None,
+        );
+
+        // ArrowDown from Copy Path to Refactor Suite, then ArrowRight opens level 1.
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(menu.selected_item, Some(sub_a_idx));
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(menu.open_submenu_depth(), 1);
+
+        // ArrowDown inside subA selects Deep Actions, ArrowRight opens level 2!
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(menu.open_submenu_depth(), 2);
+
+        // Verify viewport clamping and left-flip on submenu rects.
+        let level_rects = menu.compute_level_rects(bounds, &font);
+        assert_eq!(level_rects.len(), 3);
+        for r in &level_rects {
+            assert!(r.min_x() >= bounds.min_x() - 0.1);
+            assert!(r.max_x() <= bounds.max_x() + 0.1);
+            assert!(r.min_y() >= bounds.min_y() - 0.1);
+            assert!(r.max_y() <= bounds.max_y() + 0.1);
+        }
+        assert!(
+            level_rects[1].min_x() < level_rects[0].min_x(),
+            "near right edge, submenu should flip left of root menu"
+        );
+
+        // Render paints all nested submenu labels.
+        let mut scene = Scene::new();
+        menu.render(
+            bounds,
+            &WorkbenchThemeStyles::dark_default(),
+            &font,
+            &mut scene,
+        );
+        assert!(scene.contains_text("Refactor Suite"));
+        assert!(scene.contains_text("Extract Function"));
+        assert!(scene.contains_text("Inline Variable"));
+
+        // ArrowLeft closes innermost level (level 2 -> level 1).
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(menu.open_submenu_depth(), 1);
+
+        // Hover over Deep Actions row inside level 1 re-opens level 2, then click Inline Variable!
+        let sub1_rect = menu.compute_level_rects(bounds, &font)[1];
+        let deep_row_y = sub1_rect.min_y()
+            + WorkbenchContextMenu::PAD_V
+            + WorkbenchContextMenu::ITEM_HEIGHT
+            + WorkbenchContextMenu::SEPARATOR_HEIGHT
+            + 6.0;
+        menu.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(sub1_rect.min_x() + 20.0, deep_row_y),
+            }),
+            bounds,
+        );
+        assert_eq!(menu.open_submenu_depth(), 2);
+
+        let sub2_rect = menu.compute_level_rects(bounds, &font)[2];
+        let inline_pt = Point::new(
+            sub2_rect.min_x() + 20.0,
+            sub2_rect.min_y() + WorkbenchContextMenu::PAD_V + 8.0,
+        );
+        menu.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(inline_pt, MouseButton::Left)),
+            bounds,
+        );
+        assert!(!menu.is_open);
+        assert_eq!(
+            menu.take_selected_command().as_deref(),
+            Some("ext.inlineVar")
+        );
     }
 }

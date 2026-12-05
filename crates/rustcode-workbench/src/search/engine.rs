@@ -781,12 +781,37 @@ pub fn replace_in_text_excluding_matches(
 }
 
 fn byte_offset_to_line_and_col(content: &str, byte_offset: usize) -> (usize, usize) {
-    let clamped = byte_offset.min(content.len());
+    let clamped = floor_char_boundary(content, byte_offset);
     let prefix = &content[..clamped];
     let line_1based = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     let col_chars = prefix[line_start..].chars().count();
     (line_1based, col_chars)
+}
+
+/// Computes `(start_line_1based, start_col_chars, end_col_chars)` for a byte span `[start_byte..end_byte]`
+/// matching the exact coordinate scheme produced by `extract_matches_from_block`.
+fn multiline_match_coords(content: &str, start_byte: usize, end_byte: usize) -> (usize, usize, usize) {
+    let m_start = floor_char_boundary(content, start_byte);
+    let m_end = floor_char_boundary(content, end_byte).max(m_start);
+    let (start_line, _) = byte_offset_to_line_and_col(content, m_start);
+    let line_start_byte = content[..m_start].rfind('\n').map_or(0, |i| i + 1);
+    let effective_end = if m_end > m_start && content.as_bytes().get(m_end - 1) == Some(&b'\n') {
+        m_end - 1
+    } else {
+        m_end
+    };
+    let effective_end = floor_char_boundary(content, effective_end).max(m_start);
+    let line_end_byte = content[effective_end..]
+        .find('\n')
+        .map_or(content.len(), |off| effective_end + off);
+    let snippet = content[line_start_byte..line_end_byte].trim_end_matches('\r');
+    let rel_start = floor_char_boundary(snippet, m_start.saturating_sub(line_start_byte));
+    let rel_end = floor_char_boundary(snippet, effective_end.saturating_sub(line_start_byte))
+        .max(rel_start);
+    let start_col = snippet[..rel_start].chars().count();
+    let end_col = start_col + snippet[rel_start..rel_end].chars().count();
+    (start_line, start_col, end_col)
 }
 
 fn replace_multiline_in_text(
@@ -806,18 +831,15 @@ fn replace_multiline_in_text(
             let Some(whole) = caps.get(0) else {
                 continue;
             };
-            let (line_1based, start_col) = byte_offset_to_line_and_col(content, whole.start());
-            let matched_str = whole.as_str();
-            let trimmed_match = matched_str.strip_suffix('\n').unwrap_or(matched_str).trim_end_matches('\r');
-            let end_col = start_col + trimmed_match.chars().count();
-            if dismissed_matches.contains(&(line_1based, start_col, end_col)) {
+            let coords = multiline_match_coords(content, whole.start(), whole.end());
+            if dismissed_matches.contains(&coords) {
                 continue;
             }
             out.push_str(&content[last_end..whole.start()]);
             if preserve_case {
                 let mut expanded = String::new();
                 caps.expand(replacement, &mut expanded);
-                out.push_str(&apply_preserve_case(matched_str, &expanded));
+                out.push_str(&apply_preserve_case(whole.as_str(), &expanded));
             } else {
                 caps.expand(replacement, &mut out);
             }
@@ -827,12 +849,12 @@ fn replace_multiline_in_text(
     } else {
         let mut ranges = Vec::new();
         let _ = matcher.find_iter(content.as_bytes(), |m| {
-            let (line_1based, start_col) = byte_offset_to_line_and_col(content, m.start());
-            let matched_str = content.get(m.start()..m.end()).unwrap_or("");
-            let trimmed_match = matched_str.strip_suffix('\n').unwrap_or(matched_str).trim_end_matches('\r');
-            let end_col = start_col + trimmed_match.chars().count();
-            if !dismissed_matches.contains(&(line_1based, start_col, end_col)) {
-                ranges.push((m.start(), m.end()));
+            let coords = multiline_match_coords(content, m.start(), m.end());
+            if !dismissed_matches.contains(&coords) {
+                ranges.push((
+                    floor_char_boundary(content, m.start()),
+                    floor_char_boundary(content, m.end()),
+                ));
             }
             true
         });
@@ -873,6 +895,53 @@ pub fn replace_single_match_in_text(
     } else {
         None
     };
+
+    if query_is_multiline(query) {
+        let target = (line_number, start_col, end_col);
+        if let Some(re) = &capture_regex {
+            if let Some(caps) = re.captures_iter(content).find(|c| {
+                c.get(0)
+                    .is_some_and(|m| multiline_match_coords(content, m.start(), m.end()) == target)
+            }) {
+                let whole = caps.get(0).unwrap();
+                let mut out = String::with_capacity(content.len());
+                out.push_str(&content[..whole.start()]);
+                if preserve_case {
+                    let mut expanded = String::new();
+                    caps.expand(replacement, &mut expanded);
+                    out.push_str(&apply_preserve_case(whole.as_str(), &expanded));
+                } else {
+                    caps.expand(replacement, &mut out);
+                }
+                out.push_str(&content[whole.end()..]);
+                return Ok((out, true));
+            }
+        } else {
+            let mut matched_span = None;
+            let _ = matcher.find_iter(content.as_bytes(), |m| {
+                if multiline_match_coords(content, m.start(), m.end()) == target {
+                    let s = floor_char_boundary(content, m.start());
+                    let e = floor_char_boundary(content, m.end()).max(s);
+                    matched_span = Some((s, e));
+                    false
+                } else {
+                    true
+                }
+            });
+            if let Some((start, end)) = matched_span {
+                let mut out = String::with_capacity(content.len());
+                out.push_str(&content[..start]);
+                if preserve_case {
+                    out.push_str(&apply_preserve_case(&content[start..end], replacement));
+                } else {
+                    out.push_str(replacement);
+                }
+                out.push_str(&content[end..]);
+                return Ok((out, true));
+            }
+        }
+        return Ok((content.to_string(), false));
+    }
 
     let mut out = String::with_capacity(content.len());
     let mut replaced = false;
@@ -943,12 +1012,13 @@ pub fn replace_single_match_in_text(
     Ok((out, replaced))
 }
 
-/// Replace all matches in a single file on disk.
-pub fn replace_in_file(
+/// Replace all non-dismissed matches in a single file on disk.
+pub fn replace_in_file_excluding_matches(
     path: &Path,
     query: &SearchQuery,
     replacement: &str,
     preserve_case: bool,
+    dismissed_matches: &[(usize, usize, usize)],
 ) -> Result<Option<ReplaceFileOutcome>, String> {
     if query.query.trim().is_empty() {
         return Ok(None);
@@ -960,8 +1030,13 @@ pub fn replace_in_file(
     }
     let content = String::from_utf8(bytes)
         .map_err(|_| format!("File '{}' is not valid UTF-8", path.display()))?;
-    let (updated_content, replacements) =
-        replace_in_text_with_options(&content, query, replacement, preserve_case)?;
+    let (updated_content, replacements) = replace_in_text_excluding_matches(
+        &content,
+        query,
+        replacement,
+        preserve_case,
+        dismissed_matches,
+    )?;
     if replacements == 0 {
         return Ok(None);
     }
@@ -972,6 +1047,16 @@ pub fn replace_in_file(
         replacements,
         updated_content,
     }))
+}
+
+/// Replace all matches in a single file on disk.
+pub fn replace_in_file(
+    path: &Path,
+    query: &SearchQuery,
+    replacement: &str,
+    preserve_case: bool,
+) -> Result<Option<ReplaceFileOutcome>, String> {
+    replace_in_file_excluding_matches(path, query, replacement, preserve_case, &[])
 }
 
 /// Replace a single verified match in a file on disk.
@@ -2692,5 +2777,59 @@ mod tests {
         assert_eq!(fs::read_to_string(&file_b).unwrap(), "foo delta\n");
 
         let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_replace_single_match_multiline_literal_and_regex_and_utf8_offset() {
+        // Multibyte UTF-8 offset flooring inside byte_offset_to_line_and_col must never panic.
+        let utf8 = "αβ\nγδ";
+        let (ln, col) = byte_offset_to_line_and_col(utf8, 1);
+        assert_eq!((ln, col), (1, 0));
+        let (ln2, col2) = byte_offset_to_line_and_col(utf8, 6); // inside 'γ' (bytes 5..7)
+        assert_eq!((ln2, col2), (2, 0));
+
+        // Multiline literal single-match replace replaces ONLY the targeted occurrence.
+        let src = "alpha\nbeta\nkeep\nalpha\nbeta\n";
+        let q_lit = SearchQuery {
+            query: "alpha\nbeta".to_string(),
+            ..Default::default()
+        };
+        let found = search_in_buffer(src, &q_lit, 100).unwrap();
+        assert_eq!(found.len(), 2);
+        let second = &found[1];
+        let (updated, replaced) = replace_single_match_in_text(
+            src,
+            &q_lit,
+            second.line_number,
+            second.start_col,
+            second.end_col,
+            "REPLACED",
+            false,
+        )
+        .unwrap();
+        assert!(replaced);
+        assert_eq!(updated, "alpha\nbeta\nkeep\nREPLACED\n");
+
+        // Multiline regex single-match replace expands capture groups cleanly.
+        let q_re = SearchQuery {
+            query: r"(\w+)\n(beta)".to_string(),
+            is_regex: true,
+            ..Default::default()
+        };
+        let found_re = search_in_buffer(src, &q_re, 100).unwrap();
+        assert_eq!(found_re.len(), 2);
+        let first = &found_re[0];
+        let (updated_re, replaced_re) = replace_single_match_in_text(
+            src,
+            &q_re,
+            first.line_number,
+            first.start_col,
+            first.end_col,
+            "$2::$1",
+            false,
+        )
+        .unwrap();
+        assert!(replaced_re);
+        assert_eq!(updated_re, "beta::alpha\nkeep\nalpha\nbeta\n");
     }
 }

@@ -9,9 +9,9 @@ pub mod symbols;
 
 pub use engine::{
     apply_preserve_case, collect_workspace_search_files, merge_exclude_patterns, parse_glob_list,
-    preview_replacement_for_match, replace_in_file, replace_in_text,
-    replace_in_text_excluding_matches, replace_in_text_with_options, replace_in_workspace,
-    replace_in_workspace_with_dismissals, replace_in_workspace_with_options,
+    preview_replacement_for_match, replace_in_file, replace_in_file_excluding_matches,
+    replace_in_text, replace_in_text_excluding_matches, replace_in_text_with_options,
+    replace_in_workspace, replace_in_workspace_with_dismissals, replace_in_workspace_with_options,
     replace_single_match_in_file, replace_single_match_in_text, resolve_search_config_excludes,
     search_files, search_in_buffer, search_text, try_search_text, try_search_text_cancellable,
     try_search_text_with_open_buffers, DismissedMatch, FileSearchResult, OpenEditorBuffer,
@@ -644,13 +644,25 @@ impl SearchView {
         }
     }
 
-    /// Replace all matches in a single file on disk and refresh results.
+    /// Replace all non-dismissed matches in a single file on disk and refresh results.
     pub fn execute_replace_in_file(
         &mut self,
         path: &Path,
         folders: &[WorkspaceFolder],
     ) -> Result<Option<ReplaceFileOutcome>, String> {
-        match replace_in_file(path, &self.query, &self.replace_text, self.preserve_case) {
+        let file_dismissed: Vec<(usize, usize, usize)> = self
+            .dismissed_matches
+            .iter()
+            .filter(|m| rustcode_platform::paths_equivalent(&m.file_path, path))
+            .map(|m| (m.line_number, m.start_col, m.end_col))
+            .collect();
+        match replace_in_file_excluding_matches(
+            path,
+            &self.query,
+            &self.replace_text,
+            self.preserve_case,
+            &file_dismissed,
+        ) {
             Ok(outcome) => {
                 self.last_error = None;
                 if let Some(ref file_outcome) = outcome {
@@ -3179,6 +3191,61 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&f).unwrap(),
             "REPL one\ntoken two\nREPL three\n"
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_search_view_execute_replace_in_file_honors_dismissed_matches_and_multiline_single_replace()
+    {
+        let temp_dir = std::env::temp_dir().join(format!(
+            "rustcode_sview_file_dismiss_{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let f = temp_dir.join("mod.rs");
+        std::fs::write(&f, "foo one\nfoo two\nfoo three\n").unwrap();
+        let folders = vec![WorkspaceFolder::new(temp_dir.clone(), None, 0)];
+
+        let mut view = SearchView::new();
+        view.set_query("foo");
+        view.set_replace_text("BAR");
+        view.execute_search(&folders);
+        assert_eq!(view.results.total_matches, 3);
+
+        // Dismiss the second match and invoke per-file replace: dismissed match MUST be preserved.
+        view.dismiss_match(&f, 2, 0, 3);
+        let outcome = view.execute_replace_in_file(&f, &folders).unwrap().unwrap();
+        assert_eq!(outcome.replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(&f).unwrap(),
+            "BAR one\nfoo two\nBAR three\n"
+        );
+
+        // Single-match replace on a multiline query via SearchView::execute_replace_match.
+        let ml_file = temp_dir.join("multi.rs");
+        std::fs::write(&ml_file, "start\nend\nmid\nstart\nend\n").unwrap();
+        view.set_query("start\nend");
+        view.set_replace_text("DONE");
+        view.execute_search(&folders);
+        let ml_matches = &view
+            .results
+            .file_results
+            .iter()
+            .find(|fr| rustcode_platform::paths_equivalent(&fr.file_path, &ml_file))
+            .expect("multiline file match")
+            .matches;
+        assert_eq!(ml_matches.len(), 2);
+        let m0 = ml_matches[0].clone();
+        let single_out = view
+            .execute_replace_match(&ml_file, m0.line_number, m0.start_col, m0.end_col, &folders)
+            .unwrap()
+            .expect("expected single multiline match to be replaced");
+        assert_eq!(single_out.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(&ml_file).unwrap(),
+            "DONE\nmid\nstart\nend\n"
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

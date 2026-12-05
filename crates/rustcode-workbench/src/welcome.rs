@@ -197,12 +197,13 @@ impl Walkthrough {
                 if let Some(media) = &step.media {
                     if let Some(md_rel) = media.get("markdown").and_then(Value::as_str) {
                         if let Some(root) = extension_root {
-                            let md_path = root.join(md_rel);
-                            if let Ok(md_text) = std::fs::read_to_string(&md_path) {
-                                if !desc.is_empty() {
-                                    desc.push_str("\n\n");
+                            if let Some(md_path) = resolve_contained_asset_path(root, md_rel) {
+                                if let Ok(md_text) = std::fs::read_to_string(&md_path) {
+                                    if !desc.is_empty() {
+                                        desc.push_str("\n\n");
+                                    }
+                                    desc.push_str(&md_text);
                                 }
-                                desc.push_str(&md_text);
                             }
                         }
                     }
@@ -214,7 +215,7 @@ impl Walkthrough {
                                 .or_else(|| v.get("dark").and_then(Value::as_str))
                                 .or_else(|| v.get("light").and_then(Value::as_str))
                         });
-                    if let Some(rel) = img_rel {
+                    if let Some(rel) = img_rel.filter(|r| is_safe_relative_asset_path(r)) {
                         let alt = media
                             .get("altText")
                             .and_then(Value::as_str)
@@ -246,6 +247,38 @@ impl Walkthrough {
             steps,
         }
     }
+}
+
+/// Returns `true` if `rel` is a non-empty relative path without parent traversal or root/prefix components.
+fn is_safe_relative_asset_path(rel: &str) -> bool {
+    let trimmed = rel.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let p = Path::new(trimmed);
+    if p.is_absolute() {
+        return false;
+    }
+    !p.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+/// Resolves `rel` strictly inside `root`, rejecting path traversal, absolute paths, and symlink escapes.
+fn resolve_contained_asset_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    if !is_safe_relative_asset_path(rel) {
+        return None;
+    }
+    let canonical_root = std::fs::canonicalize(root).ok()?;
+    let canonical_candidate = std::fs::canonicalize(root.join(rel.trim())).ok()?;
+    canonical_candidate
+        .starts_with(&canonical_root)
+        .then_some(canonical_candidate)
 }
 
 /// Returns `true` if `path` points to a VS Code `.code-workspace` file.
@@ -1585,5 +1618,60 @@ mod tests {
         assert!(restored.is_step_completed("rust-lang.rust-analyzer.rustSetup", "installAnalyzer"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_welcome_walkthrough_blocks_path_traversal_and_absolute_media_paths() {
+        let base = std::env::temp_dir().join(format!(
+            "rustcode_walkthrough_sec_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let ext_root = base.join("ext");
+        let _ = std::fs::create_dir_all(ext_root.join("media"));
+        let secret_file = base.join("secret.md");
+        std::fs::write(&secret_file, "TOP_SECRET_DATA").unwrap();
+        std::fs::write(ext_root.join("media/ok.md"), "SAFE_EXTENSION_DOC").unwrap();
+
+        let contrib = WalkthroughContribution {
+            id: "secTest".to_string(),
+            title: "Security Walkthrough".to_string(),
+            description: None,
+            icon: None,
+            when: None,
+            featured_for: Vec::new(),
+            steps: vec![
+                WalkthroughStepContribution {
+                    id: "traversal".to_string(),
+                    title: "Traversal Attempt".to_string(),
+                    description: Some("Base desc".to_string()),
+                    media: Some(json!({ "markdown": "../secret.md" })),
+                    completion_events: Vec::new(),
+                    when: None,
+                },
+                WalkthroughStepContribution {
+                    id: "absolute".to_string(),
+                    title: "Absolute Path Attempt".to_string(),
+                    description: Some("Base desc".to_string()),
+                    media: Some(json!({ "markdown": secret_file.to_string_lossy().to_string() })),
+                    completion_events: Vec::new(),
+                    when: None,
+                },
+                WalkthroughStepContribution {
+                    id: "safe".to_string(),
+                    title: "Safe Asset".to_string(),
+                    description: Some("Base desc".to_string()),
+                    media: Some(json!({ "markdown": "media/ok.md" })),
+                    completion_events: Vec::new(),
+                    when: None,
+                },
+            ],
+        };
+
+        let wt = Walkthrough::from_contribution("pub.ext", &contrib, Some(&ext_root));
+        assert!(!wt.steps[0].description_md.contains("TOP_SECRET_DATA"));
+        assert!(!wt.steps[1].description_md.contains("TOP_SECRET_DATA"));
+        assert!(wt.steps[2].description_md.contains("SAFE_EXTENSION_DOC"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

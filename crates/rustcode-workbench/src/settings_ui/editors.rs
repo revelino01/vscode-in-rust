@@ -246,15 +246,11 @@ pub fn update_language_override_in_config(
             .and_then(Value::as_object)
             .cloned()
             .unwrap_or_else(Map::new),
-        ConfigurationTarget::Workspace => {
-            // Read current workspace language value if present
-            let mut map = Map::new();
-            let insp = config.inspect_for_language(key, None, Some(lang));
-            if let Some(v) = insp.workspace_language_value {
-                map.insert(key.to_string(), v);
-            }
-            map
-        }
+        ConfigurationTarget::Workspace => config
+            .inspect(&block_key, None)
+            .workspace_value
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default(),
         ConfigurationTarget::WorkspaceFolder(folder) => config
             .folder_settings_snapshot()
             .into_iter()

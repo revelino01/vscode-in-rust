@@ -2015,10 +2015,14 @@ impl ActivePromptUi {
                 ..
             } => {
                 let filtered_indices = (0..items.len()).collect();
+                let first_sel = items
+                    .iter()
+                    .position(|it| !quick_pick_item_is_separator(it))
+                    .unwrap_or(0);
                 ActivePromptKind::QuickPick {
                     items: items.clone(),
                     filtered_indices,
-                    selected_index: 0,
+                    selected_index: first_sel,
                     picked_indices: HashSet::new(),
                     can_pick_many: *can_pick_many,
                     filter_query: String::new(),
@@ -2268,8 +2272,8 @@ impl PromptOverlay {
             .unwrap_or(0);
         *self.match_indices.write() = vec![Vec::new(); items.len()];
         *self.scroll_offset.write() = 0;
-        self.input_state.write().reset_to_end("");
         *self.ime_composition.write() = None;
+        self.input_state.write().reset_to_end("");
         *self.active.write() = Some(ActivePromptUi {
             id: id.to_string(),
             client_id: None,
@@ -2386,12 +2390,35 @@ impl PromptOverlay {
                 {
                     return;
                 }
+                if guard.is_some() {
+                    *self.match_indices.write() = Vec::new();
+                    *self.scroll_offset.write() = 0;
+                    *self.ime_composition.write() = None;
+                    self.input_state.write().reset_to_end("");
+                }
                 *guard = None;
             }
             Some(ext) => {
                 let same_id = guard.as_ref().is_some_and(|cur| cur.id == ext.id);
                 if !same_id {
-                    *guard = Some(ActivePromptUi::from_ext(ext));
+                    let next_ui = ActivePromptUi::from_ext(ext);
+                    *self.scroll_offset.write() = 0;
+                    *self.ime_composition.write() = None;
+                    match &next_ui.kind {
+                        ActivePromptKind::QuickPick {
+                            items,
+                            filter_query,
+                            ..
+                        } => {
+                            *self.match_indices.write() = vec![Vec::new(); items.len()];
+                            self.input_state.write().reset_to_end(filter_query);
+                        }
+                        ActivePromptKind::InputBox { input_text, .. } => {
+                            *self.match_indices.write() = Vec::new();
+                            self.input_state.write().reset_to_end(input_text);
+                        }
+                    }
+                    *guard = Some(next_ui);
                 }
             }
         }
@@ -2515,6 +2542,7 @@ impl PromptOverlay {
                         }
                     }
                 } else {
+                    *self.ime_composition.write() = None;
                     let kind = if is_quick_pick {
                         let mut filtered_indices = Vec::new();
                         let mut selected_index = 0;
@@ -2539,6 +2567,9 @@ impl PromptOverlay {
                             has_on_did_select_item: true,
                         }
                     } else {
+                        *self.match_indices.write() = Vec::new();
+                        *self.scroll_offset.write() = 0;
+                        self.input_state.write().reset_to_end(&value);
                         ActivePromptKind::InputBox {
                             prompt: prompt_text,
                             place_holder: placeholder,
@@ -2578,6 +2609,7 @@ impl PromptOverlay {
             .unwrap_or(0);
         *self.match_indices.write() = vec![Vec::new(); items.len()];
         *self.scroll_offset.write() = 0;
+        *self.ime_composition.write() = None;
         self.input_state.write().reset_to_end("");
         let mut guard = self.active.write();
         *guard = Some(ActivePromptUi {
@@ -2610,6 +2642,11 @@ impl PromptOverlay {
         } else {
             format!("local:{}", local_id)
         };
+        let initial = value.unwrap_or_default();
+        *self.match_indices.write() = Vec::new();
+        *self.scroll_offset.write() = 0;
+        *self.ime_composition.write() = None;
+        self.input_state.write().reset_to_end(&initial);
         let mut guard = self.active.write();
         *guard = Some(ActivePromptUi {
             id,
@@ -2617,7 +2654,7 @@ impl PromptOverlay {
             kind: ActivePromptKind::InputBox {
                 prompt,
                 place_holder,
-                input_text: value.unwrap_or_default(),
+                input_text: initial,
                 password: false,
                 title,
                 has_validate_input: false,
@@ -3580,6 +3617,7 @@ impl View for PromptOverlay {
             InputEvent::ImeDisabled => {
                 self.ime_enabled = false;
                 *self.ime_composition.write() = None;
+                self.input_state.write().handle_ime_disabled();
                 EventResult::Consumed
             }
             InputEvent::ImePreedit { text, cursor } => {
@@ -3588,11 +3626,15 @@ impl View for PromptOverlay {
                 } else {
                     Some(ImeComposition::new(text.clone(), *cursor))
                 };
+                self.input_state
+                    .write()
+                    .handle_ime_preedit(text.clone(), *cursor);
                 EventResult::Consumed
             }
             InputEvent::ImeCommit(text) => {
                 *self.ime_composition.write() = None;
                 if text.is_empty() {
+                    self.input_state.write().handle_ime_disabled();
                     return EventResult::Consumed;
                 }
                 let mut guard = self.active.write();
@@ -3607,23 +3649,25 @@ impl View for PromptOverlay {
                         filter_query,
                         ..
                     } => {
-                        filter_query.push_str(text);
-                        let hits = refilter_quick_pick(
-                            items,
-                            filter_query,
-                            filtered_indices,
-                            selected_index,
-                        );
-                        *self.match_indices.write() = hits;
-                        *self.scroll_offset.write() = 0;
+                        if self.input_state.write().handle_ime_commit(filter_query, text) {
+                            let hits = refilter_quick_pick(
+                                items,
+                                filter_query,
+                                filtered_indices,
+                                selected_index,
+                            );
+                            *self.match_indices.write() = hits;
+                            *self.scroll_offset.write() = 0;
+                        }
                     }
                     ActivePromptKind::InputBox {
                         input_text,
                         has_validate_input,
                         ..
                     } => {
-                        input_text.push_str(text);
-                        if *has_validate_input {
+                        if self.input_state.write().handle_ime_commit(input_text, text)
+                            && *has_validate_input
+                        {
                             self.last_action = Some(PromptUiAction::ValidateInput {
                                 id: prompt.id.clone(),
                                 client_id: prompt.client_id.clone(),
@@ -4008,5 +4052,103 @@ mod tests {
                 value: json!({ "label": "Format Document", "description": "Editor action" }),
             })
         );
+    }
+
+    #[test]
+    fn test_prompt_overlay_sync_prompts_resets_stale_state_skips_separator_and_ime_commits_at_cursor()
+    {
+        let mut overlay = PromptOverlay::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+
+        // 1. Activate first prompt, filter it, scroll it, and set IME preedit.
+        let mut first_items = Vec::new();
+        for i in 0..30 {
+            first_items.push(json!({ "label": format!("Alpha Item {i}") }));
+        }
+        let p1 = ExtPromptState {
+            id: "ext-p1".to_string(),
+            client_id: Some("c1".to_string()),
+            kind: ExtPromptKind::QuickPick {
+                items: first_items,
+                can_pick_many: false,
+                place_holder: None,
+                title: Some("First".to_string()),
+                has_on_did_select_item: false,
+                options: json!({}),
+            },
+            response: None,
+            resolved: false,
+        };
+        overlay.sync_prompts(&[p1]);
+        for ch in ['A', 'l', 'p'] {
+            overlay.handle_event(
+                &InputEvent::KeyDown(
+                    KeyEvent::new(KeyCode::Char(ch), Modifiers::none()).with_text(ch.to_string()),
+                ),
+                bounds,
+            );
+        }
+        *overlay.scroll_offset.write() = 12;
+        overlay.handle_event(
+            &InputEvent::ImePreedit {
+                text: "pre".to_string(),
+                cursor: Some((0, 3)),
+            },
+            bounds,
+        );
+        assert!(overlay.match_indices().iter().any(|m| !m.is_empty()));
+        assert_eq!(overlay.scroll_offset(), 12);
+
+        // 2. Switch to a brand-new ExtPromptState starting with a Separator via sync_prompts.
+        let p2 = ExtPromptState {
+            id: "ext-p2".to_string(),
+            client_id: Some("c1".to_string()),
+            kind: ExtPromptKind::QuickPick {
+                items: vec![
+                    json!({ "label": "Section Header", "kind": -1 }),
+                    json!({ "label": "Beta Action" }),
+                    json!({ "label": "Gamma Action" }),
+                ],
+                can_pick_many: false,
+                place_holder: None,
+                title: Some("Second".to_string()),
+                has_on_did_select_item: false,
+                options: json!({}),
+            },
+            response: None,
+            resolved: false,
+        };
+        overlay.sync_prompts(&[p2]);
+
+        // Stale scroll, match_indices, input_state, and IME preedit must all be cleared;
+        // selected_index must skip leading separator at index 0.
+        assert_eq!(overlay.scroll_offset(), 0);
+        assert!(overlay.ime_composition.read().is_none());
+        assert_eq!(overlay.match_indices().len(), 3);
+        assert!(overlay.match_indices().iter().all(|m| m.is_empty()));
+        assert_eq!(overlay.input_state.read().cursor(""), 0);
+        match overlay.active_prompt().unwrap().kind {
+            ActivePromptKind::QuickPick { selected_index, .. } => assert_eq!(selected_index, 1),
+            _ => panic!("expected QuickPick"),
+        }
+
+        // 3. open_local_input_box resets input_state and ImeCommit inserts at cursor (not just push_str at end).
+        overlay.open_local_input_box(
+            "rename",
+            Some("Rename".to_string()),
+            None,
+            None,
+            Some("ac".to_string()),
+        );
+        // Move cursor left by 1 (between 'a' and 'c'), then commit "b" via IME -> "abc".
+        overlay.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, Modifiers::none())),
+            bounds,
+        );
+        overlay.handle_event(&InputEvent::ImeCommit("b".to_string()), bounds);
+        match overlay.active_prompt().unwrap().kind {
+            ActivePromptKind::InputBox { ref input_text, .. } => assert_eq!(input_text, "abc"),
+            _ => panic!("expected InputBox"),
+        }
     }
 }

@@ -1244,7 +1244,13 @@ impl SettingsUiView {
         match &self.active_scope {
             SettingsScope::User => self.settings_path.clone(),
             SettingsScope::Workspace => self.workspace_settings_path.clone(),
-            SettingsScope::Folder(folder) => Some(folder.join(".vscode").join("settings.json")),
+            SettingsScope::Folder(folder) => {
+                if folder.as_os_str().is_empty() {
+                    None
+                } else {
+                    Some(folder.join(".vscode").join("settings.json"))
+                }
+            }
         }
     }
 
@@ -2045,10 +2051,13 @@ impl View for SettingsUiView {
                 ("User".to_string(), SettingsScope::User),
                 ("Workspace".to_string(), SettingsScope::Workspace),
             ];
-            if let Some((fname, fpath)) = self.workspace_folders.first() {
-                scopes.push((format!("Folder: {fname}"), SettingsScope::Folder(fpath.clone())));
-            } else {
-                scopes.push(("Folder".to_string(), SettingsScope::Folder(PathBuf::new())));
+            for (fname, fpath) in &self.workspace_folders {
+                if !fpath.as_os_str().is_empty() {
+                    scopes.push((
+                        format!("Folder: {fname}"),
+                        SettingsScope::Folder(fpath.clone()),
+                    ));
+                }
             }
             for (label, scope) in scopes.into_iter().rev() {
                 let tab_w = (font.text_width_sized(&label, font.font_size * 0.82) + 12.0).max(46.0);
@@ -4407,5 +4416,131 @@ mod tests {
         assert_eq!(view.take_open_json_request(), Some(SettingsScope::Workspace));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_workspace_language_override_multi_key_update_and_reset_preserves_siblings() {
+        let cfg = ConfigurationService::new();
+        cfg.load_workspace_settings(
+            r#"{
+                "[rust]": {
+                    "editor.tabSize": 2,
+                    "editor.wordWrap": "on"
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Adding/updating a third key in Workspace `[rust]` MUST preserve existing keys.
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.insertSpaces",
+            Some(Value::Bool(false)),
+        )
+        .unwrap();
+        let block = cfg
+            .inspect("[rust]", None)
+            .workspace_value
+            .expect("workspace [rust] block must exist");
+        let obj = block.as_object().expect("[rust] must be JSON object");
+        assert_eq!(obj.get("editor.tabSize"), Some(&serde_json::json!(2)));
+        assert_eq!(obj.get("editor.wordWrap"), Some(&serde_json::json!("on")));
+        assert_eq!(obj.get("editor.insertSpaces"), Some(&serde_json::json!(false)));
+
+        // Resetting one key in Workspace `[rust]` MUST NOT wipe sibling keys.
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.tabSize",
+            None,
+        )
+        .unwrap();
+        let block_after_reset = cfg
+            .inspect("[rust]", None)
+            .workspace_value
+            .expect("workspace [rust] block must still exist after removing one key");
+        let obj2 = block_after_reset.as_object().unwrap();
+        assert!(!obj2.contains_key("editor.tabSize"));
+        assert_eq!(obj2.get("editor.wordWrap"), Some(&serde_json::json!("on")));
+        assert_eq!(obj2.get("editor.insertSpaces"), Some(&serde_json::json!(false)));
+
+        // Removing the remaining keys cleans up the empty `[rust]` block.
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.wordWrap",
+            None,
+        )
+        .unwrap();
+        update_language_override_in_config(
+            &cfg,
+            ConfigurationTarget::Workspace,
+            "rust",
+            "editor.insertSpaces",
+            None,
+        )
+        .unwrap();
+        assert!(cfg.inspect("[rust]", None).workspace_value.is_none());
+    }
+
+    #[test]
+    fn test_folder_scope_empty_guard_and_multi_root_folder_tabs() {
+        let mut view = SettingsUiView::new(SettingsUiState::new());
+        view.state.open();
+
+        // Empty-path Folder scope must NEVER resolve to a relative CWD `.vscode/settings.json`.
+        view.set_scope(SettingsScope::Folder(PathBuf::new()));
+        assert_eq!(view.active_scope_settings_path(), None);
+
+        // With no workspace_folders configured, render must NOT emit a Folder scope tab.
+        let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 700.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene_empty = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_empty);
+        assert!(
+            !view.hit_targets.read().iter().any(|t| matches!(
+                t,
+                SettingsHitTarget::ScopeTab {
+                    scope: SettingsScope::Folder(_),
+                    ..
+                }
+            )),
+            "empty workspace_folders must not emit Folder scope tab"
+        );
+
+        // With multi-root workspace_folders configured, all non-empty folders get scope tabs.
+        let folder_a = PathBuf::from("/ws/crate-a");
+        let folder_b = PathBuf::from("/ws/crate-b");
+        view.set_workspace_folders(vec![
+            ("crate-a".to_string(), folder_a.clone()),
+            ("crate-b".to_string(), folder_b.clone()),
+        ]);
+        let mut scene_multi = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_multi);
+        let folder_scopes: Vec<PathBuf> = view
+            .hit_targets
+            .read()
+            .iter()
+            .filter_map(|t| match t {
+                SettingsHitTarget::ScopeTab {
+                    scope: SettingsScope::Folder(p),
+                    ..
+                } => Some(p.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(folder_scopes.contains(&folder_a));
+        assert!(folder_scopes.contains(&folder_b));
+
+        view.set_scope(SettingsScope::Folder(folder_b.clone()));
+        assert_eq!(
+            view.active_scope_settings_path(),
+            Some(folder_b.join(".vscode").join("settings.json"))
+        );
     }
 }

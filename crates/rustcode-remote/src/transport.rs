@@ -7,8 +7,10 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, BufReader};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
 pub type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
 pub type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
@@ -91,6 +93,7 @@ pub struct OpenedTransport {
     streams: Option<(BoxedReader, BoxedWriter)>,
     child: Option<Child>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
+    stderr_task: Option<JoinHandle<()>>,
     pub connection_token: Option<String>,
     pub description: String,
 }
@@ -115,6 +118,7 @@ impl OpenedTransport {
             streams: Some((Box::new(reader), Box::new(writer))),
             child: None,
             stderr_tail: Arc::new(Mutex::new(VecDeque::new())),
+            stderr_task: None,
             connection_token: None,
             description: description.into(),
         }
@@ -126,6 +130,18 @@ impl OpenedTransport {
 
     pub fn stderr_tail(&self) -> Vec<String> {
         self.stderr_tail.lock().iter().cloned().collect()
+    }
+
+    /// Wait up to `timeout` for the background stderr reader to reach EOF, then return the
+    /// captured tail lines. Returns immediately when there is no active stderr reader (e.g. TCP).
+    pub async fn drain_stderr_tail(&mut self, timeout: Duration) -> Vec<String> {
+        if let Some(mut task) = self.stderr_task.take() {
+            let timed_out = tokio::time::timeout(timeout, &mut task).await.is_err();
+            if timed_out {
+                self.stderr_task = Some(task);
+            }
+        }
+        self.stderr_tail()
     }
 
     pub fn child_id(&self) -> Option<u32> {
@@ -201,25 +217,33 @@ fn spawn_command_transport(spec: &CommandSpec, description: &str) -> Result<Open
         .take()
         .ok_or_else(|| RemoteError::internal("transport stdout unavailable"))?;
     let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
-    if let Some(stderr) = child.stderr.take() {
-        let tail = Arc::clone(&stderr_tail);
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(stderr).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let mut guard = tail.lock();
-                if guard.len() >= STDERR_TAIL_LINES {
-                    guard.pop_front();
-                }
-                guard.push_back(line);
-            }
-        });
-    }
+    let stderr_task = child
+        .stderr
+        .take()
+        .map(|stderr| spawn_stderr_reader(stderr, Arc::clone(&stderr_tail)));
     Ok(OpenedTransport {
         streams: Some((Box::new(stdout), Box::new(stdin))),
         child: Some(child),
         stderr_tail,
+        stderr_task,
         connection_token: None,
         description: description.to_string(),
+    })
+}
+
+fn spawn_stderr_reader<R>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) -> JoinHandle<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let mut guard = tail.lock();
+            if guard.len() >= STDERR_TAIL_LINES {
+                guard.pop_front();
+            }
+            guard.push_back(line);
+        }
     })
 }
 
@@ -313,5 +337,46 @@ mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.code, RemoteError::UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn drain_stderr_tail_waits_for_eof_and_bounds_open_stream() {
+        use tokio::io::AsyncWriteExt;
+
+        let (r_stream, w_stream) = tokio::io::duplex(16);
+        let (mut stderr_tx, stderr_rx) = tokio::io::duplex(256);
+        let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr_task = Some(spawn_stderr_reader(stderr_rx, Arc::clone(&stderr_tail)));
+        let mut transport = OpenedTransport {
+            streams: Some((Box::new(r_stream), Box::new(w_stream))),
+            child: None,
+            stderr_tail,
+            stderr_task,
+            connection_token: None,
+            description: "test".into(),
+        };
+
+        // Open stderr stream must not hang past the drain timeout and retains the reader task.
+        let started = std::time::Instant::now();
+        assert!(transport
+            .drain_stderr_tail(Duration::from_millis(50))
+            .await
+            .is_empty());
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(transport.stderr_task.is_some());
+
+        // Writing and immediately closing stderr drains cleanly without sleeping.
+        stderr_tx
+            .write_all(b"denied-host: Permission denied (publickey).\n")
+            .await
+            .unwrap();
+        drop(stderr_tx);
+        let drained = transport.drain_stderr_tail(Duration::from_secs(2)).await;
+        assert_eq!(drained, vec!["denied-host: Permission denied (publickey)."]);
+        assert!(transport.stderr_task.is_none());
+        assert_eq!(
+            transport.drain_stderr_tail(Duration::from_secs(2)).await,
+            vec!["denied-host: Permission denied (publickey)."]
+        );
     }
 }

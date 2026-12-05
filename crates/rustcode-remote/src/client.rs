@@ -20,6 +20,9 @@ use tokio::sync::watch;
 /// How long the client waits for `server.hello`.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Upper bound when draining transport stderr after a failed handshake.
+const STDERR_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
 type WatchListener = Arc<dyn Fn(&[RemoteFileChange]) + Send + Sync>;
 
 /// Exit state of a remote process / PTY: `None` while running, `Some(code)` once exited
@@ -144,7 +147,7 @@ impl RemoteClient {
                 Ok(client)
             }
             Err(mut err) => {
-                let diagnostics = transport.stderr_tail();
+                let diagnostics = transport.drain_stderr_tail(STDERR_DRAIN_TIMEOUT).await;
                 if !diagnostics.is_empty() {
                     err.message = format!("{} (transport stderr: {})", err.message, diagnostics.join(" | "));
                 }

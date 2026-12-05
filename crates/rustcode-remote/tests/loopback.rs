@@ -391,7 +391,17 @@ async fn lsp_manager_launches_remote_server_with_uri_translation() {
     let text = hover["contents"].as_str().unwrap().to_string();
     // The server saw a file:// URI; the workbench gets the vscode-remote:// form back.
     assert!(text.starts_with("remote hover for vscode-remote://ssh-remote+lsp-host/"), "{text}");
-    assert!(text.ends_with(&format!("main.rs on {}", if cfg!(windows) { "win32" } else { std::env::consts::OS })), "{text}");
+    let expected_platform = if cfg!(windows) {
+        "win32"
+    } else if cfg!(target_os = "macos") {
+        "darwin"
+    } else {
+        std::env::consts::OS
+    };
+    assert!(
+        text.ends_with(&format!("main.rs on {expected_platform}")),
+        "{text}"
+    );
     let _ = lsp.shutdown().await;
     let _ = lsp.exit().await;
     let _ = std::fs::remove_dir_all(&dir);

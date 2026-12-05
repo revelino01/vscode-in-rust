@@ -845,7 +845,9 @@ object,iframe{{width:100%;height:100%;border:none;display:block;}}
 </body>
 </html>"#,
             nonce = self.script_nonce,
-            base_src_json = serde_json::to_string(&self.resource_uri).unwrap_or_else(|_| "null".to_string()),
+            base_src_json = serde_json::to_string(&self.resource_uri)
+                .unwrap_or_else(|_| "null".to_string())
+                .replace("</", "<\\/"),
         )
     }
 

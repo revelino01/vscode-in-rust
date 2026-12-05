@@ -1131,17 +1131,27 @@ pub fn bootstrap_app(
     let _ = window.load_user_snippets_from_dir(&app_paths.user_data_dir.join("snippets"));
     window.set_local_history_root(app_paths.user_data_dir.join("History"));
 
-    // Real OS backends mean a desktop window: enable live background git and real local PTYs.
+    // Real OS backends mean a desktop window: enable live background git, shell-integrated
+    // local PTYs, terminal-backed tasks, session persistence, and webview state persistence.
     window.background_git = use_os_backends;
     if use_os_backends {
-        window
-            .view
-            .terminal_panel
-            .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
+        window.view.terminal_panel.set_default_pty_spawner(Some(Arc::new(
+            rustcode_terminal::LocalPtySpawner::new()
+                .with_shell_integration(rustcode_terminal::ShellIntegrationConfig::default()),
+        )));
+        window.task_runner.use_pty_terminal_launcher();
     }
 
     let interactive_desktop =
         use_os_backends && opts.smoke_screenshot.is_none() && opts.test_driver.is_none();
+    window.set_webview_state_path(Some(app_paths.user_data_dir.join("webview-state.json")));
+    if use_os_backends {
+        let session_path = app_paths.user_data_dir.join("terminal-sessions.json");
+        let _ = window.configure_terminal_session_store(session_path, interactive_desktop);
+        if interactive_desktop {
+            let _ = window.restore_webview_states();
+        }
+    }
     apply_paths_and_goto(
         &mut window,
         &opts.paths,

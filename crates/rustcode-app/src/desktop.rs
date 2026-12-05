@@ -994,6 +994,8 @@ fn attach_webviews_to_window<W>(
     if window.view.editor_area.webviews.is_empty()
         && window.view.editor_area.split_webviews.is_empty()
         && window.view.sidebar_webview_editors.is_empty()
+        && window.view.simple_browsers.is_empty()
+        && window.view.pdf_previews.is_empty()
     {
         if !attached.is_empty() {
             attached.clear();
@@ -1026,6 +1028,26 @@ fn attach_webviews_to_window<W>(
         if !attached.contains(&key) {
             if let Err(err) = wv.upgrade_to_wry(Some(os_window)) {
                 eprintln!("Warning: failed to attach sidebar WryWebviewBackend '{id}': {err}");
+            }
+            attached.insert(key);
+        }
+    }
+    for (uri, sb) in &mut window.view.simple_browsers {
+        let key = format!("simple-browser:{uri}");
+        live_ids.insert(key.clone());
+        if !attached.contains(&key) {
+            if let Err(err) = sb.webview.upgrade_to_wry(Some(os_window)) {
+                eprintln!("Warning: failed to attach Simple Browser WryWebviewBackend '{uri}': {err}");
+            }
+            attached.insert(key);
+        }
+    }
+    for (uri, pdf) in &mut window.view.pdf_previews {
+        let key = format!("pdf-preview:{uri}");
+        live_ids.insert(key.clone());
+        if !attached.contains(&key) {
+            if let Err(err) = pdf.webview.upgrade_to_wry(Some(os_window)) {
+                eprintln!("Warning: failed to attach PDF Preview WryWebviewBackend '{uri}': {err}");
             }
             attached.insert(key);
         }
@@ -2587,8 +2609,13 @@ impl DesktopApp {
                 .view
                 .terminal_panel
                 .manager
-                .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
+                .set_default_pty_spawner(Some(Arc::new(
+                    rustcode_terminal::LocalPtySpawner::new().with_shell_integration(
+                        rustcode_terminal::ShellIntegrationConfig::default(),
+                    ),
+                )));
         }
+        wb_window.task_runner.use_pty_terminal_launcher();
         wb_window.set_pty_enabled(true);
         crate::crash_recovery::register_crash_backup_service(&wb_window.backup_service);
         self.context.set_active_window(&wb_window);
@@ -2836,10 +2863,18 @@ impl DesktopApp {
                 );
             }
         }
-        window
-            .view
-            .terminal_panel
-            .set_default_pty_spawner(Some(Arc::new(rustcode_terminal::LocalPtySpawner::new())));
+        window.view.terminal_panel.set_default_pty_spawner(Some(Arc::new(
+            rustcode_terminal::LocalPtySpawner::new()
+                .with_shell_integration(rustcode_terminal::ShellIntegrationConfig::default()),
+        )));
+        window.task_runner.use_pty_terminal_launcher();
+        if let Some(paths) = &self.runtime_loop.app_paths {
+            window.set_webview_state_path(Some(paths.user_data_dir.join("webview-state.json")));
+            let _ = window.configure_terminal_session_store(
+                paths.user_data_dir.join("terminal-sessions.json"),
+                false,
+            );
+        }
         self.runtime_loop.register_contributed_command_stubs(&mut window);
         // Before any folder opens: without it every folder counts as trusted.
         window.set_trust_service(self.trust_service.for_new_window());
@@ -2981,6 +3016,8 @@ impl DesktopApp {
             if !win.shutdown_done {
                 win.shutdown_done = true;
                 let _ = self.runtime_loop.flush_pending_settings_writes(&mut win.window);
+                let _ = win.window.save_terminal_sessions_for_exit();
+                let _ = win.window.save_webview_states();
                 save_native_window_state(&win);
                 finalize_window_hot_exit(&mut win.window, will_exit);
                 let _ = save_workbench_state(&win.window);
@@ -3013,6 +3050,8 @@ impl DesktopApp {
                 if !w.shutdown_done {
                     w.shutdown_done = true;
                     let _ = self.runtime_loop.flush_pending_settings_writes(&mut w.window);
+                    let _ = w.window.save_terminal_sessions_for_exit();
+                    let _ = w.window.save_webview_states();
                     save_native_window_state(w);
                     finalize_window_hot_exit(&mut w.window, true);
                     let _ = save_workbench_state(&w.window);
@@ -4115,7 +4154,13 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 let _ = flush_coalesced_input(win);
                 let scan_code = winit_physical_key_to_scan_code(event.physical_key);
-                if let Some(input_ev) = translate_winit_key_event(
+                if event.state == ElementState::Pressed
+                    && matches!(event.logical_key, Key::Named(NamedKey::Insert))
+                    && win.window.send_terminal_insert_key(win.modifiers)
+                {
+                    after_user_action(win);
+                    mark_schedule_dirty = true;
+                } else if let Some(input_ev) = translate_winit_key_event(
                     &event.logical_key,
                     Some(event.physical_key),
                     event.text.as_deref(),

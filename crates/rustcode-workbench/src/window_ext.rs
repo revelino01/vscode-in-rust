@@ -52,8 +52,13 @@ impl WorkbenchWindow {
             || !self.pending_ext_debug_starts.is_empty()
     }
 
-    /// Dispatch a custom URI (`vscode://...` / `rustcode://...`), triggering `onUri` activation.
+    /// Dispatch a custom URI (`vscode://...` / `rustcode://...` / `simple-browser://...`),
+    /// routing built-in Simple Browser URIs directly and triggering `onUri` activation otherwise.
     pub fn dispatch_uri(&mut self, uri: &str) {
+        if crate::webview::is_simple_browser_uri(uri) {
+            self.open_simple_browser(Some(uri));
+            return;
+        }
         self.queue_activation_event("onUri");
         if let Some(bridge) = self.language_bridge.clone() {
             let uri_owned = uri.to_string();
@@ -520,6 +525,12 @@ impl WorkbenchWindow {
                                 .task_manager
                                 .notify_task_started(&bridge.rpc_bridge, &exec_state);
                             if let Some(snap) = self.task_runner.execution_snapshot(&local_id) {
+                                if let Some(tid) = snap.terminal_id.as_deref() {
+                                    let bound = self
+                                        .local_terminal_id_for_task_terminal(tid)
+                                        .unwrap_or_else(|| tid.to_string());
+                                    bridge.task_manager.bind_terminal(&id, bound);
+                                }
                                 if let Some(pid) = snap.process_id {
                                     let _ = bridge.task_manager.handle_rpc_call(
                                         "tasks.reportTaskProcessStart",

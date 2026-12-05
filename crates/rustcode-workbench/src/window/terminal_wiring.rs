@@ -1,0 +1,833 @@
+//! Live Integrated Terminal wiring: `terminal.integrated.*` settings sync, workbench theme
+//! ANSI palette sync, `TerminalPanelEvent` draining, editor-area terminal tab hosting,
+//! session persistence (`TerminalSessionStore`), OSC 633 shell integration forwarding to
+//! `ExtHostTerminalManager`, `EnvironmentVariableCollection` reconciliation, and `Insert` key.
+
+use super::WorkbenchWindow;
+use crate::terminal_panel::{
+    TerminalPanelEvent, TerminalSettingsSnapshot, TerminalTabsHideCondition,
+};
+use crate::workbench_view::FocusedRegion;
+use rustcode_editor::Position;
+use rustcode_platform::keybindings::Modifiers;
+use rustcode_terminal::{
+    ShellIntegrationEvent, TerminalKey, TerminalKeyModifiers, TerminalSessionStore,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Canonical editor-tab URI prefix for terminals hosted in the editor area.
+pub const TERMINAL_EDITOR_URI_PREFIX: &str = "terminal-editor://";
+
+/// Extract the terminal ID from a `terminal-editor://<id>` tab URI.
+pub fn terminal_id_from_editor_uri(uri: &str) -> Option<&str> {
+    uri.strip_prefix(TERMINAL_EDITOR_URI_PREFIX)
+        .filter(|id| !id.is_empty())
+}
+
+/// Build the canonical `terminal-editor://<id>` URI for an editor-hosted terminal.
+pub fn editor_uri_for_terminal(terminal_id: &str) -> String {
+    format!("{TERMINAL_EDITOR_URI_PREFIX}{terminal_id}")
+}
+
+#[derive(Default)]
+pub(super) struct TerminalWiringState {
+    /// Cached latest shell integration `(cwd, active_command_line)` per local terminal ID.
+    shell_integration_ctx: HashMap<String, (Option<String>, String)>,
+    /// Recently mirrored local terminal IDs currently synced to editor tabs.
+    known_editor_terminals: HashSet<String>,
+    /// Last applied theme palette cache key so redundant rebuilds are skipped.
+    last_palette_key: Option<(String, rustcode_platform::ThemeKind, u64)>,
+}
+
+fn is_safe_external_url(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}')
+    {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
+impl WorkbenchWindow {
+    /// Open an external `http://`, `https://`, or `mailto:` URL via the extension host
+    /// external URI opener (falling back to a user-visible notification when offline/headless).
+    pub fn open_external_url(&self, url: &str) -> bool {
+        let trimmed = url.trim();
+        if !is_safe_external_url(trimmed) {
+            self.view.notifications.push_builtin_info(
+                "builtin:externalUrlBlocked",
+                &format!("Blocked unsafe external URL: {trimmed}"),
+                &[],
+            );
+            return false;
+        }
+        if let Some(bridge) = &self.language_bridge {
+            if bridge.env_manager.open_external(trimmed) {
+                return true;
+            }
+        }
+        self.view.notifications.push_builtin_info(
+            "builtin:externalUrl",
+            &format!("External link: {trimmed}"),
+            &[],
+        );
+        false
+    }
+
+    /// Resolve a file link (absolute, `file://`, or relative to `cwd_hint`/workspace root),
+    /// open it in the editor area, and reveal optional 1-based `(line, column)`.
+    pub fn open_file_link_at(
+        &mut self,
+        raw_path: &str,
+        line_1based: Option<usize>,
+        column_1based: Option<usize>,
+        cwd_hint: Option<&Path>,
+    ) -> bool {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let candidate = if rustcode_platform::is_file_uri(trimmed) {
+            rustcode_platform::file_uri_to_path(trimmed)
+        } else {
+            let p = PathBuf::from(trimmed);
+            if p.is_absolute() {
+                p
+            } else if let Some(cwd) = cwd_hint {
+                let joined = cwd.join(&p);
+                if joined.exists() {
+                    joined
+                } else if let Some(root) = self.view.workspace.folders().first() {
+                    root.path.join(&p)
+                } else {
+                    joined
+                }
+            } else if let Some(root) = self.view.workspace.folders().first() {
+                root.path.join(&p)
+            } else {
+                p
+            }
+        };
+        let opened = self.open_path(&candidate, false);
+        if opened {
+            if let Some(line) = line_1based {
+                let target_line = line.saturating_sub(1);
+                let target_col = column_1based.unwrap_or(1).saturating_sub(1);
+                if let Some(ed) = self.view.editor_area.active_editor_mut() {
+                    ed.jump_to_position_and_unfold(Position::new(target_line, target_col));
+                }
+            }
+            self.view.focused_region = FocusedRegion::Editor;
+            self.sync_focus_context_keys();
+        }
+        opened
+    }
+
+    /// Synchronize `terminal.integrated.*` settings into `TerminalPanelView::apply_settings`.
+    pub fn sync_terminal_settings(&mut self) {
+        #[cfg(target_os = "windows")]
+        let (default_profile_key, profiles_key) = (
+            "terminal.integrated.defaultProfile.windows",
+            "terminal.integrated.profiles.windows",
+        );
+        #[cfg(target_os = "macos")]
+        let (default_profile_key, profiles_key) = (
+            "terminal.integrated.defaultProfile.osx",
+            "terminal.integrated.profiles.osx",
+        );
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        let (default_profile_key, profiles_key) = (
+            "terminal.integrated.defaultProfile.linux",
+            "terminal.integrated.profiles.linux",
+        );
+
+        let snap = TerminalSettingsSnapshot {
+            shell_integration_enabled: self
+                .config
+                .get::<bool>("terminal.integrated.shellIntegration.enabled"),
+            scrollback: self
+                .config
+                .get::<u64>("terminal.integrated.scrollback")
+                .map(|v| v as usize),
+            sticky_scroll_enabled: self
+                .config
+                .get::<bool>("terminal.integrated.stickyScroll.enabled"),
+            sticky_scroll_max_line_count: self
+                .config
+                .get::<u64>("terminal.integrated.stickyScroll.maxLineCount")
+                .map(|v| v as usize),
+            tabs_enabled: self.config.get::<bool>("terminal.integrated.tabs.enabled"),
+            tabs_hide_condition: self
+                .config
+                .get::<String>("terminal.integrated.tabs.hideCondition")
+                .map(|s| TerminalTabsHideCondition::from_setting(&s)),
+            copy_on_selection: self
+                .config
+                .get::<bool>("terminal.integrated.copyOnSelection"),
+            word_separators: self
+                .config
+                .get::<String>("terminal.integrated.wordSeparators"),
+            suggest_enabled: self
+                .config
+                .get::<bool>("terminal.integrated.suggest.enabled"),
+            enable_persistent_sessions: self
+                .config
+                .get::<bool>("terminal.integrated.enablePersistentSessions"),
+            default_profile: self.config.get::<String>(default_profile_key),
+            profiles_json: self.config.get_value(profiles_key),
+        };
+        self.view.terminal_panel.apply_settings(&snap);
+    }
+
+    /// Synchronize the active workbench theme's ANSI 16-color palette into `TerminalPanelView`.
+    pub fn sync_terminal_theme_palette(&mut self) {
+        let current = self.theme.current();
+        let key = (current.name.clone(), current.kind, self.config.revision());
+        if self.terminal_wiring.last_palette_key.as_ref() == Some(&key) {
+            return;
+        }
+        let styles = self.theme_styles();
+        self.view.terminal_panel.apply_theme_palette(&styles);
+        self.terminal_wiring.last_palette_key = Some(key);
+    }
+
+    /// Forward workspace folder paths to `terminal_panel.workspace_paths` for inline Suggest.
+    pub fn sync_terminal_workspace_paths(&mut self) {
+        let mut paths = Vec::new();
+        for folder in self.view.workspace.folders() {
+            paths.push(folder.path.to_string_lossy().into_owned());
+            if let Ok(entries) = std::fs::read_dir(&folder.path) {
+                for entry in entries.flatten().take(128) {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if !name.starts_with('.') {
+                            paths.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        self.view.terminal_panel.workspace_paths = paths;
+    }
+
+    /// Configure persistent terminal session storage and optionally restore saved sessions.
+    pub fn configure_terminal_session_store(
+        &mut self,
+        path: PathBuf,
+        restore_now: bool,
+    ) -> usize {
+        self.view
+            .terminal_panel
+            .set_session_store(Some(TerminalSessionStore::new(path)));
+        if !restore_now {
+            return 0;
+        }
+        match self.view.terminal_panel.restore_sessions(true) {
+            Ok(report) => {
+                self.sync_editor_terminal_tabs();
+                self.drain_terminal_panel_events();
+                report.restored_count
+            }
+            Err(_) => 0,
+        }
+    }
+
+    /// Persist terminal sessions cleanly on window close / application exit.
+    pub fn save_terminal_sessions_for_exit(&mut self) -> Result<usize, String> {
+        if self.view.terminal_panel.session_store().is_none() {
+            return Ok(0);
+        }
+        let res = self.view.terminal_panel.save_sessions();
+        self.drain_terminal_panel_events();
+        res
+    }
+
+    /// Persist and detach live PTY sessions so a window reload can reattach immediately.
+    pub fn save_terminal_sessions_for_reload(&mut self) -> Result<(usize, usize), String> {
+        if self.view.terminal_panel.session_store().is_none() {
+            return Ok((0, 0));
+        }
+        let res = self.view.terminal_panel.save_and_detach_sessions();
+        self.drain_terminal_panel_events();
+        res
+    }
+
+    /// Route an OS `Insert` keypress directly to the focused terminal (panel or editor tab).
+    pub fn send_terminal_insert_key(&mut self, modifiers: Modifiers) -> bool {
+        let tk_mods = TerminalKeyModifiers {
+            shift: modifiers.shift,
+            alt: modifiers.alt,
+            ctrl: modifiers.ctrl,
+            meta: modifiers.meta,
+        };
+        let editor_term_id = (self.view.focused_region == FocusedRegion::Editor)
+            .then(|| {
+                self.view
+                    .editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .and_then(|t| terminal_id_from_editor_uri(&t.uri))
+                    .map(str::to_string)
+            })
+            .flatten();
+        if let Some(term_id) = editor_term_id {
+            self.view.terminal_panel.manager.set_active_terminal(&term_id);
+            let ok = self
+                .view
+                .terminal_panel
+                .send_terminal_key(TerminalKey::Insert, tk_mods)
+                .is_ok();
+            if ok {
+                self.poll_terminal_ptys();
+            }
+            return ok;
+        }
+        if self.view.focused_region == FocusedRegion::Panel
+            && self.view.layout.panel_visible
+            && self.view.layout.active_panel_tab == "terminal"
+            && self.view.terminal_panel.is_focused
+        {
+            let ok = self
+                .view
+                .terminal_panel
+                .send_terminal_key(TerminalKey::Insert, tk_mods)
+                .is_ok();
+            if ok {
+                self.poll_terminal_ptys();
+            }
+            return ok;
+        }
+        false
+    }
+
+    /// Open or focus an editor tab representing an editor-hosted terminal (`terminal-editor://<id>`).
+    fn ensure_editor_terminal_tab(&mut self, terminal_id: &str, title: &str, focus: bool) {
+        let uri = editor_uri_for_terminal(terminal_id);
+        let existing = self
+            .view
+            .editor_area
+            .model
+            .groups
+            .iter()
+            .find_map(|g| {
+                g.tabs
+                    .iter()
+                    .position(|t| t.uri == uri)
+                    .map(|idx| (g.id, idx))
+            });
+        if let Some((gid, idx)) = existing {
+            if let Some(group) = self.view.editor_area.model.group_by_id_mut(gid) {
+                if let Some(tab) = group.tabs.get_mut(idx) {
+                    tab.title = title.to_string();
+                }
+                if focus {
+                    group.active_tab_index = Some(idx);
+                }
+            }
+            if focus {
+                self.view.editor_area.focus_group(gid);
+                self.view.focused_region = FocusedRegion::Editor;
+            }
+        } else {
+            let gid = self.view.editor_area.model.active_group_id();
+            if let Some(group) = self.view.editor_area.model.group_by_id_mut(gid) {
+                group.open_tab(&uri, title, false);
+            }
+            if focus {
+                self.view.focused_region = FocusedRegion::Editor;
+            }
+        }
+        self.terminal_wiring
+            .known_editor_terminals
+            .insert(terminal_id.to_string());
+        self.view.editor_area.sync_editor_focus();
+        self.view
+            .editor_area
+            .sync_breadcrumbs(Some(&self.view.workspace));
+    }
+
+    /// Close the `terminal-editor://<id>` tab if present in any editor group.
+    fn close_editor_terminal_tab(&mut self, terminal_id: &str) {
+        let uri = editor_uri_for_terminal(terminal_id);
+        self.close_webview_tab_by_key(&uri);
+        self.terminal_wiring
+            .known_editor_terminals
+            .remove(terminal_id);
+    }
+
+    /// Reconcile `TerminalPanelView::editor_terminal_descriptors()` with open editor tabs,
+    /// closing underlying editor terminals whose tab the user closed.
+    pub fn sync_editor_terminal_tabs(&mut self) {
+        let descriptors = self.view.terminal_panel.editor_terminal_descriptors();
+        let active_ids: HashSet<String> = descriptors
+            .iter()
+            .map(|d| d.terminal_id.clone())
+            .collect();
+
+        // Collect all currently open `terminal-editor://` tab IDs in the editor area.
+        let mut open_tab_ids = HashSet::new();
+        for group in &self.view.editor_area.model.groups {
+            for tab in &group.tabs {
+                if let Some(id) = terminal_id_from_editor_uri(&tab.uri) {
+                    open_tab_ids.insert(id.to_string());
+                }
+            }
+        }
+
+        // If a previously synced editor terminal tab was closed by the user, close the terminal.
+        let user_closed: Vec<String> = self
+            .terminal_wiring
+            .known_editor_terminals
+            .iter()
+            .filter(|id| active_ids.contains(*id) && !open_tab_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in user_closed {
+            self.terminal_wiring.known_editor_terminals.remove(&id);
+            self.close_ext_terminal_if_mapped(&id);
+            self.view.terminal_panel.manager.close_terminal(&id);
+        }
+
+        // Ensure every live editor terminal descriptor has a tab with an up-to-date title.
+        for desc in descriptors {
+            if self.view.terminal_panel.manager.terminal(&desc.terminal_id).is_none() {
+                continue;
+            }
+            self.ensure_editor_terminal_tab(&desc.terminal_id, &desc.title, false);
+        }
+
+        // Remove stale `terminal-editor://` tabs whose terminal no longer lives in editor area.
+        let stale_tabs: Vec<String> = open_tab_ids
+            .into_iter()
+            .filter(|id| !active_ids.contains(id))
+            .collect();
+        for id in stale_tabs {
+            self.close_editor_terminal_tab(&id);
+        }
+    }
+
+    fn close_ext_terminal_if_mapped(&mut self, local_id: &str) {
+        if let Some(ext_id) = self
+            .ext_terminal_map
+            .iter()
+            .find(|(_, lid)| lid.as_str() == local_id)
+            .map(|(eid, _)| eid.clone())
+        {
+            self.ext_terminal_map.remove(&ext_id);
+            if let Some(bridge) = &self.language_bridge {
+                bridge.terminal_manager.dispose_terminal(&ext_id);
+            }
+        }
+    }
+
+    /// Find the `ExtHostTerminalManager` terminal ID associated with a local terminal ID.
+    pub(super) fn ext_id_for_local_terminal(&self, local_id: &str) -> Option<String> {
+        self.ext_terminal_map
+            .iter()
+            .find(|(_, lid)| lid.as_str() == local_id)
+            .map(|(eid, _)| eid.clone())
+    }
+
+    /// Apply extension terminal creation metadata (`icon_path`, `color`, `location`,
+    /// `is_transient`) and compute/mark synced effective environment variables.
+    pub(super) fn apply_ext_terminal_creation_metadata(
+        &mut self,
+        bridge: &Arc<rustcode_ext_host::provider::LanguageFeatureBridge>,
+        ext_id: &str,
+        local_id: &str,
+        ext_state: Option<&rustcode_ext_host::terminal::ExtTerminalState>,
+    ) {
+        let env_mgr = bridge.env_var_manager();
+        let ws_scope = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| rustcode_platform::path_to_file_uri(&f.path));
+        let base_env: HashMap<String, String> = std::env::vars().collect();
+        let _effective_env = bridge.terminal_manager.compute_effective_env_for_terminal(
+            ext_id,
+            Some(env_mgr),
+            ws_scope.as_deref(),
+            &base_env,
+        );
+        bridge
+            .terminal_manager
+            .mark_env_synced(ext_id, env_mgr.revision());
+
+        let Some(state) = ext_state else {
+            return;
+        };
+        if let Some(icon) = &state.icon_path {
+            let _ = self
+                .view
+                .terminal_panel
+                .set_terminal_icon(local_id, Some(icon.clone()));
+        }
+        if let Some(color) = &state.color {
+            let _ = self
+                .view
+                .terminal_panel
+                .set_terminal_color(local_id, Some(color.clone()));
+        }
+        if state
+            .location
+            .as_deref()
+            .is_some_and(|loc| loc.eq_ignore_ascii_case("editor"))
+            && self.view.terminal_panel.move_terminal_to_editor(local_id)
+        {
+            let title = state.name.clone();
+            self.ensure_editor_terminal_tab(local_id, &title, true);
+        }
+        if state.is_transient {
+            if let Some(term) = self.view.terminal_panel.manager.terminal_mut(local_id) {
+                // Keep transient marker cleanly reflected in title/session persistence skip via title hint only if empty.
+                if term.title.is_empty() {
+                    term.title = state.name.clone();
+                }
+            }
+        }
+    }
+
+    /// Forward OSC 633 shell integration events from all terminals to `ExtHostTerminalManager`.
+    pub(super) fn forward_terminal_shell_integration_events(
+        &mut self,
+        bridge: &Arc<rustcode_ext_host::provider::LanguageFeatureBridge>,
+    ) -> bool {
+        let local_ids: Vec<String> = self
+            .view
+            .terminal_panel
+            .manager
+            .terminals()
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        let mut any = false;
+        for local_id in local_ids {
+            let events = match self.view.terminal_panel.manager.terminal_mut(&local_id) {
+                Some(term) => term.drain_shell_integration_events(),
+                None => continue,
+            };
+            if events.is_empty() {
+                continue;
+            }
+            any = true;
+            let ext_id = self
+                .ext_id_for_local_terminal(&local_id)
+                .unwrap_or_else(|| local_id.clone());
+            let entry = self
+                .terminal_wiring
+                .shell_integration_ctx
+                .entry(local_id.clone())
+                .or_insert_with(|| (None, String::new()));
+            for ev in events {
+                match ev {
+                    ShellIntegrationEvent::Property { name, value }
+                        if name.eq_ignore_ascii_case("cwd") =>
+                    {
+                        entry.0 = Some(value);
+                        bridge
+                            .terminal_manager
+                            .notify_did_change_terminal_shell_integration(
+                                &bridge.rpc_bridge,
+                                &ext_id,
+                                entry.0.as_deref(),
+                            );
+                    }
+                    ShellIntegrationEvent::PromptStart => {
+                        bridge
+                            .terminal_manager
+                            .notify_did_change_terminal_shell_integration(
+                                &bridge.rpc_bridge,
+                                &ext_id,
+                                entry.0.as_deref(),
+                            );
+                    }
+                    ShellIntegrationEvent::CommandLine { command_line } => {
+                        entry.1 = command_line;
+                    }
+                    ShellIntegrationEvent::CommandExecuted => {
+                        bridge
+                            .terminal_manager
+                            .notify_did_start_terminal_shell_execution(
+                                &bridge.rpc_bridge,
+                                &ext_id,
+                                &entry.1,
+                                entry.0.as_deref(),
+                            );
+                    }
+                    ShellIntegrationEvent::CommandFinished { exit_code } => {
+                        bridge
+                            .terminal_manager
+                            .notify_did_end_terminal_shell_execution(
+                                &bridge.rpc_bridge,
+                                &ext_id,
+                                &entry.1,
+                                exit_code,
+                            );
+                        entry.1.clear();
+                    }
+                    ShellIntegrationEvent::CommandStart
+                    | ShellIntegrationEvent::ContinuationStart
+                    | ShellIntegrationEvent::ContinuationEnd
+                    | ShellIntegrationEvent::RightPromptStart
+                    | ShellIntegrationEvent::RightPromptEnd
+                    | ShellIntegrationEvent::Property { .. } => {}
+                }
+            }
+        }
+        any
+    }
+
+    /// Drain and handle all pending [`TerminalPanelEvent`]s emitted by `TerminalPanelView`.
+    pub fn drain_terminal_panel_events(&mut self) -> bool {
+        let events = self.view.terminal_panel.take_pending_events();
+        if events.is_empty() {
+            return false;
+        }
+        for ev in events {
+            match ev {
+                TerminalPanelEvent::CopyToClipboard { text, .. } => {
+                    let _ = self.clipboard_backend.write_text(&text);
+                }
+                TerminalPanelEvent::RequestPaste { terminal_id } => {
+                    if let Ok(text) = self.clipboard_backend.read_text() {
+                        if !text.is_empty() {
+                            if let Some(exec_id) =
+                                self.task_exec_id_for_local_terminal(&terminal_id)
+                            {
+                                let _ = self.task_runner.send_input(&exec_id, text.as_bytes());
+                            } else {
+                                self.view
+                                    .terminal_panel
+                                    .manager
+                                    .set_active_terminal(&terminal_id);
+                                let _ = self.view.terminal_panel.paste_text(&text);
+                            }
+                        }
+                    }
+                }
+                TerminalPanelEvent::OpenUrl { url } => {
+                    let _ = self.open_external_url(&url);
+                }
+                TerminalPanelEvent::OpenFileLink { path, line, column } => {
+                    let cwd = self
+                        .view
+                        .terminal_panel
+                        .manager
+                        .active_terminal()
+                        .map(|t| t.cwd.clone());
+                    let _ = self.open_file_link_at(&path, line, column, cwd.as_deref());
+                }
+                TerminalPanelEvent::MoveToEditorArea { terminal_id, title } => {
+                    self.ensure_editor_terminal_tab(&terminal_id, &title, true);
+                    self.sync_focus_context_keys();
+                }
+                TerminalPanelEvent::MoveToPanel { terminal_id } => {
+                    self.close_editor_terminal_tab(&terminal_id);
+                    self.view
+                        .terminal_panel
+                        .manager
+                        .set_active_terminal(&terminal_id);
+                    self.view.layout.mutate(|l| {
+                        l.panel_visible = true;
+                        l.set_panel_tab("terminal");
+                    });
+                    self.view.terminal_panel.is_focused = true;
+                    self.view.focused_region = FocusedRegion::Panel;
+                    self.sync_focus_context_keys();
+                }
+                TerminalPanelEvent::ProfileSelected { terminal_id, .. } => {
+                    self.view
+                        .terminal_panel
+                        .manager
+                        .set_active_terminal(&terminal_id);
+                    self.view.layout.mutate(|l| {
+                        l.panel_visible = true;
+                        l.set_panel_tab("terminal");
+                    });
+                    self.view.terminal_panel.is_focused = true;
+                    self.view.focused_region = FocusedRegion::Panel;
+                    self.sync_focus_context_keys();
+                }
+                TerminalPanelEvent::QuickFixApplied {
+                    terminal_id,
+                    command,
+                    ..
+                } => {
+                    self.view
+                        .announce_live(format!("Applied terminal quick fix: {command}"));
+                    self.view
+                        .terminal_panel
+                        .manager
+                        .set_active_terminal(&terminal_id);
+                }
+                TerminalPanelEvent::RelaunchForEnv { terminal_id } => {
+                    // `relaunch_terminal_with_fresh_env` already relaunched the terminal before
+                    // pushing this event; sync revision metadata on `ExtHostTerminalManager`.
+                    if let Some(ext_id) = self.ext_id_for_local_terminal(&terminal_id) {
+                        if let Some(bridge) = &self.language_bridge {
+                            let rev = bridge.env_var_manager().revision();
+                            bridge.terminal_manager.mark_env_synced(&ext_id, rev);
+                        }
+                    }
+                    self.view
+                        .announce_live("Relaunched terminal with updated environment");
+                }
+                TerminalPanelEvent::TerminalRenamed { terminal_id, title } => {
+                    let uri = editor_uri_for_terminal(&terminal_id);
+                    for group in &mut self.view.editor_area.model.groups {
+                        for tab in &mut group.tabs {
+                            if tab.uri == uri {
+                                tab.title = title.clone();
+                            }
+                        }
+                    }
+                    if let Some(ext_id) = self.ext_id_for_local_terminal(&terminal_id) {
+                        if let Some(bridge) = &self.language_bridge {
+                            let _ = bridge.terminal_manager.handle_rpc_call(
+                                "window.changeTerminalPtyName",
+                                &serde_json::json!({ "id": ext_id, "name": title }),
+                            );
+                        }
+                    }
+                }
+                TerminalPanelEvent::TerminalAppearanceChanged {
+                    terminal_id,
+                    icon,
+                    color,
+                } => {
+                    if let Some(ext_id) = self.ext_id_for_local_terminal(&terminal_id) {
+                        if let Some(bridge) = &self.language_bridge {
+                            let _ = bridge.terminal_manager.handle_rpc_call(
+                                "window.setTerminalAppearance",
+                                &serde_json::json!({
+                                    "id": ext_id,
+                                    "iconPath": icon,
+                                    "color": color,
+                                }),
+                            );
+                        }
+                    }
+                }
+                TerminalPanelEvent::SessionSaved { session_count, .. } => {
+                    self.view.announce_live(format!(
+                        "Saved {session_count} terminal session(s)"
+                    ));
+                }
+                TerminalPanelEvent::SessionRestored {
+                    restored_count,
+                    reattached_live_count,
+                } => {
+                    self.sync_editor_terminal_tabs();
+                    self.view.announce_live(format!(
+                        "Restored {restored_count} terminal session(s) ({reattached_live_count} live)"
+                    ));
+                }
+            }
+        }
+        true
+    }
+
+    /// Execute built-in terminal wiring commands (`moveToEditor`, `moveToTerminalPanel`,
+    /// `createTerminalEditor`, `relaunch`, `openFind`). Returns `true` if handled.
+    pub(super) fn handle_terminal_wiring_command(&mut self, command_id: &str) -> bool {
+        match command_id {
+            "workbench.action.terminal.moveToEditor" => {
+                if let Some(tid) = self
+                    .view
+                    .terminal_panel
+                    .manager
+                    .active_terminal()
+                    .map(|t| t.id.clone())
+                {
+                    if self.view.terminal_panel.move_terminal_to_editor(&tid) {
+                        self.drain_terminal_panel_events();
+                        self.sync_editor_terminal_tabs();
+                    }
+                }
+                true
+            }
+            "workbench.action.terminal.moveToTerminalPanel" => {
+                let tid = self
+                    .view
+                    .editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .and_then(|t| terminal_id_from_editor_uri(&t.uri))
+                    .map(str::to_string);
+                if let Some(tid) = tid {
+                    if self.view.terminal_panel.move_terminal_to_panel(&tid) {
+                        self.drain_terminal_panel_events();
+                        self.sync_editor_terminal_tabs();
+                    }
+                }
+                true
+            }
+            "workbench.action.terminal.createTerminalEditor" => {
+                self.sync_terminal_pty_mode();
+                let cwd = self.view.terminal_panel.default_cwd.clone();
+                let tid = self
+                    .view
+                    .terminal_panel
+                    .create_editor_terminal(None, None, cwd);
+                let title = self
+                    .view
+                    .terminal_panel
+                    .manager
+                    .terminal(&tid)
+                    .map(|t| t.title.clone())
+                    .unwrap_or_else(|| "Terminal".to_string());
+                self.ensure_editor_terminal_tab(&tid, &title, true);
+                self.drain_terminal_panel_events();
+                true
+            }
+            "workbench.action.terminal.relaunch" => {
+                if let Some(tid) = self
+                    .view
+                    .terminal_panel
+                    .manager
+                    .active_terminal()
+                    .map(|t| t.id.clone())
+                {
+                    let _ = self
+                        .view
+                        .terminal_panel
+                        .relaunch_terminal_with_fresh_env(&tid);
+                    self.drain_terminal_panel_events();
+                }
+                true
+            }
+            "workbench.action.terminal.focusFind" => {
+                self.view.layout.mutate(|l| {
+                    l.panel_visible = true;
+                    l.set_panel_tab("terminal");
+                });
+                self.view.terminal_panel.open_find(None);
+                self.view.terminal_panel.is_focused = true;
+                self.view.focused_region = FocusedRegion::Panel;
+                true
+            }
+            "workbench.action.terminal.toggleTabsVisibility" => {
+                let _ = self.view.terminal_panel.toggle_tabs_sidebar();
+                true
+            }
+            "workbench.action.reloadWindow" => {
+                let _ = self.save_terminal_sessions_for_reload();
+                let _ = self.save_webview_states();
+                self.pending_ext_host_restart_request = true;
+                true
+            }
+            _ => false,
+        }
+    }
+}

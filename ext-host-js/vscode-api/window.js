@@ -2321,6 +2321,55 @@ rpc.createEvent('window.onDidWriteTerminalData')((payload) => {
   });
 });
 
+rpc.createEvent('window.onDidChangeTerminalShellIntegration')((payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  const id = payload.terminalId || payload.id;
+  const term = id ? _terminalProxies.get(id) : payload.terminal;
+  const rawSi = payload.shellIntegration || {};
+  const si = {
+    cwd: typeof rawSi.cwd === 'string' ? workspace._uriFromInput(rawSi.cwd) : rawSi.cwd,
+  };
+  if (term && term.shellIntegration && typeof term.shellIntegration === 'object') {
+    term.shellIntegration.cwd = si.cwd;
+  }
+  _onDidChangeTerminalShellIntegration.fire({
+    terminal: term,
+    shellIntegration: (term && term.shellIntegration) || si,
+  });
+});
+
+rpc.createEvent('window.onDidStartTerminalShellExecution')((payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  const id = payload.terminalId || payload.id;
+  const term = id ? _terminalProxies.get(id) : payload.terminal;
+  const rawExec = payload.execution || {};
+  const execution = {
+    commandLine: rawExec.commandLine || { value: String(payload.commandLine ?? '') },
+    cwd: typeof rawExec.cwd === 'string' ? workspace._uriFromInput(rawExec.cwd) : rawExec.cwd,
+  };
+  _onDidStartTerminalShellExecution.fire({
+    terminal: term,
+    shellIntegration: term && term.shellIntegration,
+    execution,
+  });
+});
+
+rpc.createEvent('window.onDidEndTerminalShellExecution')((payload) => {
+  if (!payload || typeof payload !== 'object') return;
+  const id = payload.terminalId || payload.id;
+  const term = id ? _terminalProxies.get(id) : payload.terminal;
+  const rawExec = payload.execution || {};
+  const execution = {
+    commandLine: rawExec.commandLine || { value: String(payload.commandLine ?? '') },
+  };
+  _onDidEndTerminalShellExecution.fire({
+    terminal: term,
+    shellIntegration: term && term.shellIntegration,
+    execution,
+    exitCode: typeof payload.exitCode === 'number' ? payload.exitCode : undefined,
+  });
+});
+
 if (typeof rpc.registerInitHook === 'function') {
   rpc.registerInitHook(async () => {
     try {

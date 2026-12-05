@@ -122,11 +122,22 @@ pub use tasks::{
     TaskOutputEvent, TaskPanelKind, TaskPresentation, TaskQuotedArg, TaskRevealKind,
     TaskRunOptions, TaskRunStatus, TaskRunner, TaskType, TaskVariableContext, TasksConfigFile,
 };
-pub use terminal_panel::{TerminalAction, TerminalClickTarget, TerminalPanelView};
-pub use testing::{decode_test_uri_to_path, TestingAction, TestingSidebarView, TestingTreeRow};
+pub use terminal_panel::{
+    EditorTerminalTabDescriptor, TerminalAction, TerminalClickTarget, TerminalPanelEvent,
+    TerminalPanelView, TerminalSettingsSnapshot, TerminalTabsHideCondition,
+};
+pub use testing::{
+    decode_test_uri_to_path, EditorGutterCoverageMarker, LineCoverageStatus, TestingAction,
+    TestingExtendedAction, TestingSidebarView, TestingTreeRow,
+};
 pub use text_input::{TextInput, TextInputKeyOutcome, TextInputRenderStyle, TextInputState};
 pub use trust_ui::{TrustHitTarget, TrustManagerAction, TrustManagerView};
-pub use webview::{ParsedWebviewNode, WebviewEditorView, WebviewElementKind};
+pub use webview::{
+    is_pdf_path, is_simple_browser_uri, OcclusionDecision, OcclusionStrategy, OverlayKind,
+    OverlayOcclusionCoordinator, ParsedWebviewNode, PdfPreviewAction, PdfPreviewView,
+    SimpleBrowserAction, SimpleBrowserView, WebviewEditorView, WebviewElementKind,
+    SIMPLE_BROWSER_URI_PREFIX,
+};
 pub use welcome::{Walkthrough, WalkthroughStep, WelcomeAction, WelcomeView, WELCOME_URI};
 pub use window::WorkbenchWindow;
 pub use workbench_view::{FocusedRegion, WorkbenchAction, WorkbenchRegions, WorkbenchView};

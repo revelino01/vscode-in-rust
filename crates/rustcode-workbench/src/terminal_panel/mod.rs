@@ -1,16 +1,36 @@
 //! Interactive Terminal Panel View backed by `rustcode-terminal`.
 
+pub mod features;
+mod render_overlays;
+
+pub use features::{
+    compute_stale_env_badge, icon_short_glyph, parse_user_profiles_json,
+    resolve_terminal_badge_color, terminal_color_palette_from_theme, CommandDecorationHit,
+    EditorTerminalTabDescriptor, StaleEnvBadge, TerminalDividerDragState, TerminalFindState,
+    TerminalHoveredLink, TerminalPanelEvent, TerminalProfileDropdownState,
+    TerminalQuickFixMenuState, TerminalSelectionDragState, TerminalSettingsSnapshot,
+    TerminalTabsHideCondition, TerminalTabsSidebarState, BUILT_IN_TERMINAL_COLORS,
+    BUILT_IN_TERMINAL_ICONS,
+};
+
 use parking_lot::{Mutex, RwLock};
 use rustcode_ext_host::env::ExtHostEnvVarManager;
 use rustcode_ext_host::manifest::TerminalProfileContribution;
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
-    GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, Point, Quad, Rect, Rgba, Scene, View,
-    WorkbenchThemeStyles,
+    GlyphRun, ImeComposition, InputEvent, KeyCode, KeyEvent, MouseButton, Point, Quad, Rect, Rgba,
+    Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_terminal::{
-    PtyBackend, PtySpawnConfig, PtySpawner, TerminalGridSnapshot, TerminalManager, TerminalSignal,
+    compute_suggestions, detect_terminal_links, is_safe_osc8_uri,
+    locate_shell_integration_path_by_name, prepare_shell_integration_launch, PtyBackend,
+    PtySpawnConfig, PtySpawner, SessionRestoreReport, SplitOrientation, TerminalGridPoint,
+    TerminalGridSnapshot, TerminalKey, TerminalKeyModifiers, TerminalLinkTarget,
+    TerminalLocation, TerminalManager, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseProtocol, TerminalProfile, TerminalProfileRegistry, TerminalSelection,
+    TerminalSelectionMode, TerminalSessionStore, TerminalSignal, TerminalSuggestState,
+    DEFAULT_WORD_SEPARATORS,
 };
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -266,18 +286,64 @@ pub enum TerminalClickTarget {
     SelectTab(usize),
     CloseTab(usize),
     FocusPane(String),
+    ProfileDropdownButton,
+    SelectProfile(String),
+    ToggleTabsSidebar,
+    SplitDivider {
+        tab_index: usize,
+        divider_index: usize,
+    },
+    StickyScrollJump {
+        terminal_id: String,
+        abs_line: usize,
+    },
+    CommandQuickFix {
+        terminal_id: String,
+        abs_line: usize,
+    },
+    ApplyQuickFix(usize),
+    AcceptSuggest(usize),
+    FindToggleCase,
+    FindToggleWord,
+    FindToggleRegex,
+    FindPrev,
+    FindNext,
+    FindClose,
+    SidebarSelectTerminal {
+        tab_index: usize,
+        terminal_id: String,
+    },
+    SidebarKillTerminal(String),
+    SidebarBeginRename(String),
+    SidebarToggleAppearance(String),
+    SidebarSetIcon {
+        terminal_id: String,
+        icon: Option<String>,
+    },
+    SidebarSetColor {
+        terminal_id: String,
+        color: Option<String>,
+    },
+    SidebarMoveToEditor(String),
+    SidebarMoveToPanel(String),
+    RelaunchStaleEnv(String),
 }
 
 #[derive(Debug, Clone)]
 struct TerminalPanelLayout {
     header_rect: Rect,
     body_rect: Rect,
+    pane_area_rect: Rect,
+    sidebar_rect: Option<Rect>,
     tab_rects: Vec<(usize, Rect, Rect)>,
     new_btn_rect: Rect,
+    profile_btn_rect: Rect,
     split_btn_rect: Rect,
     clear_btn_rect: Rect,
     kill_btn_rect: Rect,
+    sidebar_toggle_rect: Rect,
     pane_rects: Vec<(String, Rect)>,
+    divider_rects: Vec<(usize, usize, Rect, SplitOrientation)>,
 }
 
 pub struct TerminalPanelView {
@@ -301,6 +367,30 @@ pub struct TerminalPanelView {
     workspace_scope: Arc<RwLock<Option<String>>>,
     ext_pty_handles: HashMap<String, ExtensionPseudoterminalHandle>,
     pub contributed_profiles: Vec<TerminalProfileContribution>,
+    pub profile_registry: TerminalProfileRegistry,
+    pub profile_dropdown: TerminalProfileDropdownState,
+    pub tabs_sidebar: TerminalTabsSidebarState,
+    pub find: TerminalFindState,
+    pub selections: HashMap<String, TerminalSelection>,
+    selection_drag: Option<TerminalSelectionDragState>,
+    divider_drag: Option<TerminalDividerDragState>,
+    active_vt_mouse_button: Option<TerminalMouseButton>,
+    pub hovered_link: Option<TerminalHoveredLink>,
+    pub hovered_decoration: Option<CommandDecorationHit>,
+    last_decoration_hits: RwLock<Vec<(Rect, CommandDecorationHit)>>,
+    pub quick_fix_menu: TerminalQuickFixMenuState,
+    pub suggest: TerminalSuggestState,
+    pub suggest_enabled: bool,
+    pub workspace_paths: Vec<String>,
+    pub sticky_scroll_enabled: bool,
+    pub sticky_scroll_max_lines: usize,
+    pub copy_on_selection: bool,
+    pub word_separators: String,
+    pub enable_persistent_sessions: bool,
+    pub last_copied_text: Option<String>,
+    pending_events: Vec<TerminalPanelEvent>,
+    session_store: Option<TerminalSessionStore>,
+    command_nav_cursor: HashMap<String, usize>,
     last_font: RwLock<FontMetrics>,
     last_ui_font: RwLock<FontMetrics>,
     last_body_height: RwLock<f32>,
@@ -339,11 +429,1145 @@ impl TerminalPanelView {
             workspace_scope: Arc::new(RwLock::new(None)),
             ext_pty_handles: HashMap::new(),
             contributed_profiles: Vec::new(),
+            profile_registry: TerminalProfileRegistry::detect(),
+            profile_dropdown: TerminalProfileDropdownState::default(),
+            tabs_sidebar: TerminalTabsSidebarState::default(),
+            find: TerminalFindState::default(),
+            selections: HashMap::new(),
+            selection_drag: None,
+            divider_drag: None,
+            active_vt_mouse_button: None,
+            hovered_link: None,
+            hovered_decoration: None,
+            last_decoration_hits: RwLock::new(Vec::new()),
+            quick_fix_menu: TerminalQuickFixMenuState::default(),
+            suggest: TerminalSuggestState::default(),
+            suggest_enabled: true,
+            workspace_paths: Vec::new(),
+            sticky_scroll_enabled: true,
+            sticky_scroll_max_lines: 3,
+            copy_on_selection: false,
+            word_separators: DEFAULT_WORD_SEPARATORS.to_string(),
+            enable_persistent_sessions: true,
+            last_copied_text: None,
+            pending_events: Vec::new(),
+            session_store: None,
+            command_nav_cursor: HashMap::new(),
             last_font: RwLock::new(FontMetrics::default_monospace()),
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
             last_body_height: RwLock::new(160.0),
             last_layout_bounds: RwLock::new(None),
         }
+    }
+
+    /// Drain outbound panel events for desktop/workbench wiring (clipboard, hyperlinks,
+    /// editor-area migration, quick fixes, relaunch-for-env, rename, session restore).
+    pub fn take_pending_events(&mut self) -> Vec<TerminalPanelEvent> {
+        std::mem::take(&mut self.pending_events)
+    }
+
+    /// Return current `ExtHostEnvVarManager` revision (0 when none wired).
+    pub fn current_env_revision(&self) -> u64 {
+        self.ext_env_var_manager
+            .read()
+            .as_ref()
+            .map(|m| m.revision())
+            .unwrap_or(0)
+    }
+
+    fn stamp_terminal_env_revision(&mut self, id: &str) {
+        let rev = self.current_env_revision();
+        if let Some(term) = self.manager.terminal_mut(id) {
+            term.env_revision_at_spawn = rev;
+        }
+    }
+
+    /// Return stale extension environment variable badge info for `terminal_id`, if stale.
+    pub fn stale_env_badge(&self, terminal_id: &str) -> Option<StaleEnvBadge> {
+        let term = self.manager.terminal(terminal_id)?;
+        let mgr = self.ext_env_var_manager.read().clone();
+        let scope = self.workspace_scope.read().clone();
+        compute_stale_env_badge(
+            terminal_id,
+            term.env_revision_at_spawn,
+            term.exited,
+            mgr.as_deref(),
+            scope.as_deref(),
+        )
+    }
+
+    /// Return stale-env badges for all currently running terminals whose env predates the latest
+    /// extension `EnvironmentVariableCollection` revision.
+    pub fn all_stale_env_badges(&self) -> Vec<StaleEnvBadge> {
+        let mgr = self.ext_env_var_manager.read().clone();
+        let scope = self.workspace_scope.read().clone();
+        let Some(ref env_mgr) = mgr else {
+            return Vec::new();
+        };
+        self.manager
+            .terminals()
+            .iter()
+            .filter_map(|t| {
+                compute_stale_env_badge(
+                    &t.id,
+                    t.env_revision_at_spawn,
+                    t.exited,
+                    Some(env_mgr.as_ref()),
+                    scope.as_deref(),
+                )
+            })
+            .collect()
+    }
+
+    /// Relaunch `terminal_id` (or refresh its env in headless mode) using the latest extension
+    /// `EnvironmentVariableCollection` mutations and clear its stale-env badge.
+    pub fn relaunch_terminal_with_fresh_env(&mut self, terminal_id: &str) -> Result<(), String> {
+        let rev = self.current_env_revision();
+        let (has_pty, rows, cols) = {
+            let term = self
+                .manager
+                .terminal(terminal_id)
+                .ok_or_else(|| format!("Terminal '{terminal_id}' not found"))?;
+            (term.has_pty(), term.rows, term.cols)
+        };
+        let fresh_env = self.resolve_ext_env_vars(&BTreeMap::new());
+        if let Some(term) = self.manager.terminal_mut(terminal_id) {
+            term.env_vars = fresh_env;
+            term.env_revision_at_spawn = rev;
+        }
+        if has_pty || self.should_spawn_pty() {
+            self.manager.spawn_pty_for_terminal(terminal_id, rows, cols)?;
+        }
+        self.pending_events.push(TerminalPanelEvent::RelaunchForEnv {
+            terminal_id: terminal_id.to_string(),
+        });
+        Ok(())
+    }
+
+    /// Apply a batch of `terminal.integrated.*` settings to the panel and manager.
+    pub fn apply_settings(&mut self, settings: &TerminalSettingsSnapshot) {
+        if let Some(si) = settings.shell_integration_enabled {
+            self.manager.set_shell_integration_enabled(si);
+        }
+        if let Some(sb) = settings.scrollback {
+            self.set_scrollback_limit(sb);
+        }
+        if let Some(sticky) = settings.sticky_scroll_enabled {
+            self.sticky_scroll_enabled = sticky;
+        }
+        if let Some(max_l) = settings.sticky_scroll_max_line_count {
+            self.sticky_scroll_max_lines = max_l.clamp(1, 10);
+        }
+        if let Some(tabs_en) = settings.tabs_enabled {
+            self.tabs_sidebar.enabled = tabs_en;
+        }
+        if let Some(hide) = settings.tabs_hide_condition {
+            self.tabs_sidebar.hide_condition = hide;
+        }
+        if let Some(cos) = settings.copy_on_selection {
+            self.copy_on_selection = cos;
+        }
+        if let Some(ref sep) = settings.word_separators {
+            self.word_separators = sep.clone();
+        }
+        if let Some(sug) = settings.suggest_enabled {
+            self.suggest_enabled = sug;
+            if !sug {
+                self.suggest.close();
+            }
+        }
+        if let Some(persist) = settings.enable_persistent_sessions {
+            self.enable_persistent_sessions = persist;
+        }
+        if settings.profiles_json.is_some() || settings.default_profile.is_some() {
+            self.configure_profiles_from_json(
+                settings.profiles_json.as_ref(),
+                settings.default_profile.clone(),
+            );
+        }
+    }
+
+    /// Enable or disable automatic OSC 633 shell integration injection
+    /// (`terminal.integrated.shellIntegration.enabled`).
+    pub fn set_shell_integration_enabled(&mut self, enabled: bool) {
+        self.manager.set_shell_integration_enabled(enabled);
+    }
+
+    /// Materialize and return the integration script path for `bash`, `zsh`, `pwsh`, or `fish`
+    /// (supports Phase 8 `--locate-shell-integration-path`).
+    pub fn locate_shell_integration_path(&self, shell_name: &str) -> Result<PathBuf, String> {
+        locate_shell_integration_path_by_name(
+            shell_name,
+            self.manager.shell_integration_config().script_dir.as_deref(),
+        )
+    }
+
+    /// Update the scrollback line cap (`terminal.integrated.scrollback`) for existing and new grids.
+    pub fn set_scrollback_limit(&mut self, max_lines: usize) {
+        self.manager.set_default_max_scrollback(max_lines, true);
+    }
+
+    /// Apply workbench theme ANSI 16-color palette + default fg/bg/cursor/selection directly
+    /// to every live terminal cell grid.
+    pub fn apply_theme_palette(&mut self, theme: &WorkbenchThemeStyles) {
+        let palette = terminal_color_palette_from_theme(theme);
+        let ids: Vec<String> = self
+            .manager
+            .terminals()
+            .iter()
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            if let Some(term) = self.manager.terminal_mut(&id) {
+                term.grid_mut().set_palette(Some(palette.clone()));
+            }
+        }
+    }
+
+    /// Apply `terminal.integrated.profiles.<os>` JSON overrides and `defaultProfile.<os>`.
+    pub fn configure_profiles_from_json(
+        &mut self,
+        profiles_json: Option<&serde_json::Value>,
+        default_profile: Option<String>,
+    ) {
+        let overrides = profiles_json
+            .map(parse_user_profiles_json)
+            .unwrap_or_default();
+        self.profile_registry
+            .apply_user_overrides(&overrides, default_profile, |p| {
+                let path = Path::new(p);
+                if p.contains('/') || p.contains('\\') {
+                    path.is_file()
+                } else {
+                    !p.trim().is_empty()
+                }
+            });
+    }
+
+    pub fn detected_profiles(&self) -> &[TerminalProfile] {
+        self.profile_registry.profiles()
+    }
+
+    pub fn default_profile(&self) -> Option<&TerminalProfile> {
+        self.profile_registry.default_profile()
+    }
+
+    /// Spawn a new terminal from a named/ID profile in `profile_registry`.
+    pub fn create_terminal_from_profile(
+        &mut self,
+        name_or_id: &str,
+        cwd: Option<PathBuf>,
+    ) -> Result<String, String> {
+        let profile = self
+            .profile_registry
+            .resolve(name_or_id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown terminal profile '{name_or_id}'"))?;
+        let id = self.create_terminal_with_args(
+            Some(&profile.name),
+            Some(&profile.path),
+            &profile.args,
+            cwd,
+        );
+        if let Some(term) = self.manager.terminal_mut(&id) {
+            term.profile_id = Some(profile.id.clone());
+            term.shell_args = profile.args.clone();
+            if profile.icon.is_some() {
+                term.icon = profile.icon.clone();
+            }
+            if profile.color.is_some() {
+                term.color = profile.color.clone();
+            }
+            if profile.override_name {
+                term.custom_title = Some(profile.name.clone());
+            }
+            TerminalProfileRegistry::apply_profile_env(&profile, &mut term.env_vars);
+        }
+        self.profile_dropdown.open = false;
+        self.pending_events.push(TerminalPanelEvent::ProfileSelected {
+            profile_id: profile.id,
+            terminal_id: id.clone(),
+        });
+        Ok(id)
+    }
+
+    /// Toggle right-side Terminal Tabs sidebar visibility.
+    pub fn toggle_tabs_sidebar(&mut self) -> bool {
+        if self.tabs_sidebar_visible() {
+            self.tabs_sidebar.enabled = false;
+        } else {
+            self.tabs_sidebar.enabled = true;
+            self.tabs_sidebar.hide_condition = TerminalTabsHideCondition::Never;
+        }
+        self.tabs_sidebar_visible()
+    }
+
+    pub fn tabs_sidebar_visible(&self) -> bool {
+        let tab_count = self.manager.tab_count();
+        let pane_count: usize = self.manager.tabs().iter().map(|t| t.pane_ids.len()).sum();
+        let editor_count = self.manager.editor_terminals().len();
+        self.tabs_sidebar
+            .should_show(tab_count, pane_count, editor_count)
+    }
+
+    /// Split active terminal vertically (top-to-bottom).
+    pub fn split_active_terminal_vertical(&mut self) -> String {
+        if let Some(tab_idx) = self.manager.active_tab_index() {
+            self.manager
+                .set_tab_split_orientation(tab_idx, SplitOrientation::Vertical);
+        }
+        self.split_active_terminal()
+    }
+
+    /// Rename a terminal inline (emits [`TerminalPanelEvent::TerminalRenamed`]).
+    pub fn rename_terminal(&mut self, id: &str, new_title: Option<String>) -> bool {
+        if !self.manager.rename_terminal(id, new_title) {
+            return false;
+        }
+        if let Some(term) = self.manager.terminal(id) {
+            self.pending_events.push(TerminalPanelEvent::TerminalRenamed {
+                terminal_id: id.to_string(),
+                title: term.display_title().to_string(),
+            });
+        }
+        true
+    }
+
+    pub fn set_terminal_icon(&mut self, id: &str, icon: Option<String>) -> bool {
+        if !self.manager.set_terminal_icon(id, icon) {
+            return false;
+        }
+        if let Some(term) = self.manager.terminal(id) {
+            self.pending_events
+                .push(TerminalPanelEvent::TerminalAppearanceChanged {
+                    terminal_id: id.to_string(),
+                    icon: term.icon.clone(),
+                    color: term.color.clone(),
+                });
+        }
+        true
+    }
+
+    pub fn set_terminal_color(&mut self, id: &str, color: Option<String>) -> bool {
+        if !self.manager.set_terminal_color(id, color) {
+            return false;
+        }
+        if let Some(term) = self.manager.terminal(id) {
+            self.pending_events
+                .push(TerminalPanelEvent::TerminalAppearanceChanged {
+                    terminal_id: id.to_string(),
+                    icon: term.icon.clone(),
+                    color: term.color.clone(),
+                });
+        }
+        true
+    }
+
+    /// Move `terminal_id` into the editor area (emitting [`TerminalPanelEvent::MoveToEditorArea`]).
+    pub fn move_terminal_to_editor(&mut self, terminal_id: &str) -> bool {
+        let Some(title) = self
+            .manager
+            .terminal(terminal_id)
+            .map(|t| t.display_title().to_string())
+        else {
+            return false;
+        };
+        if self.manager.move_terminal_to_editor(terminal_id) {
+            self.pending_events.push(TerminalPanelEvent::MoveToEditorArea {
+                terminal_id: terminal_id.to_string(),
+                title,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Move an editor-area terminal back into the bottom panel.
+    pub fn move_terminal_to_panel(&mut self, terminal_id: &str) -> bool {
+        if self.manager.move_terminal_to_panel(terminal_id) {
+            self.is_focused = true;
+            self.pending_events.push(TerminalPanelEvent::MoveToPanel {
+                terminal_id: terminal_id.to_string(),
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Create a new terminal hosted directly in the editor area.
+    pub fn create_editor_terminal(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        cwd: Option<PathBuf>,
+    ) -> String {
+        let id = self.create_terminal(title, shell, cwd);
+        self.move_terminal_to_editor(&id);
+        id
+    }
+
+    /// Describe all terminals currently hosted as editor tabs.
+    pub fn editor_terminal_descriptors(&self) -> Vec<EditorTerminalTabDescriptor> {
+        let rev = self.current_env_revision();
+        self.manager
+            .editor_terminals()
+            .into_iter()
+            .map(|t| EditorTerminalTabDescriptor {
+                terminal_id: t.id.clone(),
+                title: t.display_title().to_string(),
+                icon: t.icon.clone(),
+                color: t.color.clone(),
+                cwd: t.cwd.clone(),
+                exited: t.exited,
+                has_pty: t.has_pty(),
+                last_exit_code: t.last_exit_code,
+                env_stale: !t.exited && rev != t.env_revision_at_spawn,
+            })
+            .collect()
+    }
+
+    /// Attach a [`TerminalSessionStore`] for persistent session reconnection across reloads.
+    pub fn set_session_store(&mut self, store: Option<TerminalSessionStore>) {
+        self.session_store = store;
+    }
+
+    pub fn session_store(&self) -> Option<&TerminalSessionStore> {
+        self.session_store.as_ref()
+    }
+
+    /// Save all non-transient terminal sessions + bounded scrollback to the attached store.
+    pub fn save_sessions(&mut self) -> Result<usize, String> {
+        if !self.enable_persistent_sessions {
+            return Ok(0);
+        }
+        let store = self
+            .session_store
+            .as_ref()
+            .ok_or_else(|| "No TerminalSessionStore configured".to_string())?;
+        let count = store.save_manager(&self.manager)?;
+        self.pending_events.push(TerminalPanelEvent::SessionSaved {
+            path: store.store_path().to_path_buf(),
+            session_count: count,
+        });
+        Ok(count)
+    }
+
+    /// Save sessions AND detach running PTYs into [`rustcode_terminal::LiveSessionRegistry`]
+    /// so a reload reconnects to the live shell processes without killing them.
+    pub fn save_and_detach_sessions(&mut self) -> Result<(usize, usize), String> {
+        if !self.enable_persistent_sessions {
+            return Ok((0, 0));
+        }
+        let store = self
+            .session_store
+            .clone()
+            .ok_or_else(|| "No TerminalSessionStore configured".to_string())?;
+        let saved = store.save_manager(&self.manager)?;
+        let detached = store.detach_live_sessions(&mut self.manager);
+        self.pending_events.push(TerminalPanelEvent::SessionSaved {
+            path: store.store_path().to_path_buf(),
+            session_count: saved,
+        });
+        Ok((saved, detached))
+    }
+
+    /// Restore persisted sessions from disk, reattaching live PTYs from the registry where alive.
+    pub fn restore_sessions(
+        &mut self,
+        respawn_if_detached: bool,
+    ) -> Result<SessionRestoreReport, String> {
+        if !self.enable_persistent_sessions {
+            return Ok(SessionRestoreReport::default());
+        }
+        let store = self
+            .session_store
+            .clone()
+            .ok_or_else(|| "No TerminalSessionStore configured".to_string())?;
+        let report = store.restore_into_manager(&mut self.manager, respawn_if_detached)?;
+        for id in &report.restored_ids {
+            self.auto_scroll.insert(id.clone(), true);
+        }
+        self.pending_events.push(TerminalPanelEvent::SessionRestored {
+            restored_count: report.restored_count,
+            reattached_live_count: report.reattached_live_count,
+        });
+        Ok(report)
+    }
+
+    /// Return currently selected text for `terminal_id` (or the active terminal when `None`).
+    pub fn get_selected_text(&self, terminal_id: Option<&str>) -> Option<String> {
+        let term = match terminal_id {
+            Some(id) => self.manager.terminal(id)?,
+            None => self.manager.active_terminal()?,
+        };
+        let sel = self.selections.get(&term.id)?;
+        if sel.is_empty() {
+            return None;
+        }
+        let lines = term.all_text_lines();
+        let text = sel.extract_text(&lines);
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
+        }
+    }
+
+    pub fn clear_selection(&mut self, terminal_id: Option<&str>) {
+        match terminal_id {
+            Some(id) => {
+                self.selections.remove(id);
+            }
+            None => {
+                if let Some(id) = self.manager.active_terminal().map(|t| t.id.clone()) {
+                    self.selections.remove(&id);
+                }
+            }
+        }
+    }
+
+    pub fn select_all(&mut self, terminal_id: Option<&str>) -> bool {
+        let Some(term) = (match terminal_id {
+            Some(id) => self.manager.terminal(id),
+            None => self.manager.active_terminal(),
+        }) else {
+            return false;
+        };
+        let lines = term.all_text_lines();
+        if lines.is_empty() {
+            return false;
+        }
+        let last_line = lines.len() - 1;
+        let last_cols = lines[last_line].chars().count();
+        self.selections.insert(
+            term.id.clone(),
+            TerminalSelection::line_range(0, last_line, last_cols),
+        );
+        true
+    }
+
+    /// Copy the active selection of `terminal_id` (or active terminal), storing into
+    /// `last_copied_text` and emitting [`TerminalPanelEvent::CopyToClipboard`].
+    pub fn copy_selection(&mut self, terminal_id: Option<&str>) -> Option<String> {
+        let id = terminal_id
+            .map(str::to_string)
+            .or_else(|| self.manager.active_terminal().map(|t| t.id.clone()))?;
+        let text = self.get_selected_text(Some(&id))?;
+        self.last_copied_text = Some(text.clone());
+        self.pending_events.push(TerminalPanelEvent::CopyToClipboard {
+            terminal_id: id,
+            text: text.clone(),
+        });
+        Some(text)
+    }
+
+    /// Paste `text` into the active terminal honoring `DECSET 2004` bracketed paste mode.
+    pub fn paste_text(&mut self, text: &str) -> Result<(), String> {
+        let Some(term) = self.manager.active_terminal_mut() else {
+            return Err("No active terminal".to_string());
+        };
+        let id = term.id.clone();
+        term.send_paste(text)?;
+        if term.has_pty() {
+            term.grid_mut().scroll_to_bottom();
+        }
+        self.auto_scroll.insert(id, true);
+        Ok(())
+    }
+
+    /// Scroll a terminal viewport so `abs_line` is visible at the top of the viewport.
+    pub fn scroll_terminal_to_abs_line(&mut self, terminal_id: &str, abs_line: usize) -> bool {
+        let Some(term) = self.manager.terminal_mut(terminal_id) else {
+            return false;
+        };
+        if term.has_pty() {
+            term.grid_mut().scroll_to_abs_line(abs_line);
+            let at_bottom = term.grid().display_offset() == 0;
+            self.auto_scroll.insert(terminal_id.to_string(), at_bottom);
+        } else {
+            let line_h = self.last_font.read().line_height.max(1.0);
+            let body_h = *self.last_body_height.read();
+            let max_scroll = self.compute_max_scroll_lines(terminal_id, body_h, line_h);
+            let target = (abs_line as f32).clamp(0.0, max_scroll);
+            self.scroll_offsets.insert(terminal_id.to_string(), target);
+            self.auto_scroll
+                .insert(terminal_id.to_string(), target >= max_scroll - 0.1);
+        }
+        true
+    }
+
+    /// Jump to the previous OSC 633 command prompt (`Ctrl+Up`).
+    pub fn navigate_previous_command(&mut self) -> Option<usize> {
+        let (id, cur_line, target) = {
+            let term = self.manager.active_terminal()?;
+            let default_line = if term.has_pty() {
+                term.grid().cursor_abs_line().saturating_add(1)
+            } else {
+                term.lines.len().saturating_add(1)
+            };
+            let from = self
+                .command_nav_cursor
+                .get(&term.id)
+                .copied()
+                .unwrap_or(default_line);
+            let prev = term.shell_integration().previous_command_line(from)?;
+            (term.id.clone(), from, prev)
+        };
+        let _ = cur_line;
+        self.command_nav_cursor.insert(id.clone(), target);
+        self.scroll_terminal_to_abs_line(&id, target);
+        Some(target)
+    }
+
+    /// Jump to the next OSC 633 command prompt (`Ctrl+Down`).
+    pub fn navigate_next_command(&mut self) -> Option<usize> {
+        let (id, target) = {
+            let term = self.manager.active_terminal()?;
+            let default_line = if term.has_pty() {
+                term.grid().viewport_top_abs_line()
+            } else {
+                self.scroll_offsets
+                    .get(&term.id)
+                    .copied()
+                    .unwrap_or(0.0) as usize
+            };
+            let from = self
+                .command_nav_cursor
+                .get(&term.id)
+                .copied()
+                .unwrap_or(default_line);
+            let next = term.shell_integration().next_command_line(from)?;
+            (term.id.clone(), next)
+        };
+        self.command_nav_cursor.insert(id.clone(), target);
+        self.scroll_terminal_to_abs_line(&id, target);
+        Some(target)
+    }
+
+    /// Select lines from the current anchor/command to the previous OSC 633 command (`Ctrl+Shift+Up`).
+    pub fn select_to_previous_command(&mut self) -> Option<TerminalSelection> {
+        let (id, anchor_line, target_line, end_len) = {
+            let term = self.manager.active_terminal()?;
+            let lines = term.all_text_lines();
+            let current = self
+                .command_nav_cursor
+                .get(&term.id)
+                .copied()
+                .unwrap_or_else(|| {
+                    if term.has_pty() {
+                        term.grid().cursor_abs_line()
+                    } else {
+                        lines.len().saturating_sub(1)
+                    }
+                });
+            let target = term.shell_integration().previous_command_line(current)?;
+            let anchor = self
+                .selections
+                .get(&term.id)
+                .map(|s| s.anchor.abs_line)
+                .unwrap_or(current);
+            let end_l = anchor.max(target);
+            let end_len = lines.get(end_l).map(|l| l.chars().count()).unwrap_or(0);
+            (term.id.clone(), anchor, target, end_len)
+        };
+        self.command_nav_cursor.insert(id.clone(), target_line);
+        let sel = TerminalSelection::new(
+            TerminalGridPoint::new(anchor_line, end_len),
+            TerminalGridPoint::new(target_line, 0),
+            TerminalSelectionMode::Line,
+        );
+        self.selections.insert(id.clone(), sel);
+        self.scroll_terminal_to_abs_line(&id, target_line);
+        Some(sel)
+    }
+
+    /// Select lines from the current anchor/command to the next OSC 633 command (`Ctrl+Shift+Down`).
+    pub fn select_to_next_command(&mut self) -> Option<TerminalSelection> {
+        let (id, anchor_line, target_line, end_len) = {
+            let term = self.manager.active_terminal()?;
+            let lines = term.all_text_lines();
+            let current = self
+                .command_nav_cursor
+                .get(&term.id)
+                .copied()
+                .unwrap_or_else(|| {
+                    if term.has_pty() {
+                        term.grid().viewport_top_abs_line()
+                    } else {
+                        0
+                    }
+                });
+            let target = term.shell_integration().next_command_line(current)?;
+            let anchor = self
+                .selections
+                .get(&term.id)
+                .map(|s| s.anchor.abs_line)
+                .unwrap_or(current);
+            let end_len = lines.get(target).map(|l| l.chars().count()).unwrap_or(0);
+            (term.id.clone(), anchor, target, end_len)
+        };
+        self.command_nav_cursor.insert(id.clone(), target_line);
+        let sel = TerminalSelection::new(
+            TerminalGridPoint::new(anchor_line, 0),
+            TerminalGridPoint::new(target_line, end_len),
+            TerminalSelectionMode::Line,
+        );
+        self.selections.insert(id.clone(), sel);
+        self.scroll_terminal_to_abs_line(&id, target_line);
+        Some(sel)
+    }
+
+    /// Open Find in Terminal (`Ctrl+F`), pre-filling from single-line selection when available.
+    pub fn open_find(&mut self, initial_query: Option<String>) {
+        let q = initial_query.or_else(|| {
+            self.get_selected_text(None)
+                .filter(|t| !t.is_empty() && !t.contains('\n'))
+        });
+        self.find.open_bar(q);
+        self.recompute_find_matches();
+    }
+
+    pub fn close_find(&mut self) {
+        self.find.close();
+    }
+
+    pub fn recompute_find_matches(&mut self) {
+        let Some(term) = self.manager.active_terminal() else {
+            self.find.matches.clear();
+            self.find.active_index = None;
+            return;
+        };
+        let lines = term.all_text_lines();
+        self.find.recompute(&lines);
+    }
+
+    pub fn find_next(&mut self) -> Option<rustcode_terminal::TerminalFindMatch> {
+        let m = self.find.next_match()?;
+        if let Some(id) = self.manager.active_terminal().map(|t| t.id.clone()) {
+            self.scroll_terminal_to_abs_line(&id, m.abs_line.saturating_sub(1));
+        }
+        Some(m)
+    }
+
+    pub fn find_prev(&mut self) -> Option<rustcode_terminal::TerminalFindMatch> {
+        let m = self.find.prev_match()?;
+        if let Some(id) = self.manager.active_terminal().map(|t| t.id.clone()) {
+            self.scroll_terminal_to_abs_line(&id, m.abs_line.saturating_sub(1));
+        }
+        Some(m)
+    }
+
+    /// Open quick fixes for a specific command `abs_line` or the latest failed command.
+    pub fn open_quick_fixes(&mut self, terminal_id: Option<&str>, abs_line: Option<usize>) -> bool {
+        let Some(term) = (match terminal_id {
+            Some(id) => self.manager.terminal(id),
+            None => self.manager.active_terminal(),
+        }) else {
+            return false;
+        };
+        let tid = term.id.clone();
+        let found = if let Some(ln) = abs_line {
+            term.shell_integration()
+                .decoration_at_line(ln)
+                .filter(|d| !d.quick_fixes.is_empty())
+                .map(|d| (Some(d.abs_line), d.quick_fixes))
+        } else {
+            term.shell_integration()
+                .last_failed_quick_fixes()
+                .map(|(ln, slice)| (ln, slice.to_vec()))
+        };
+        if let Some((anchor, items)) = found {
+            self.quick_fix_menu.open_for(tid, anchor, items);
+            true
+        } else {
+            self.quick_fix_menu.close();
+            false
+        }
+    }
+
+    /// Execute the quick fix at `index` inside the active quick-fix menu.
+    pub fn apply_quick_fix(&mut self, index: usize) -> bool {
+        let Some(fix) = self.quick_fix_menu.items.get(index).cloned() else {
+            return false;
+        };
+        let Some(tid) = self
+            .quick_fix_menu
+            .terminal_id
+            .clone()
+            .or_else(|| self.manager.active_terminal().map(|t| t.id.clone()))
+        else {
+            return false;
+        };
+        self.quick_fix_menu.close();
+        if self
+            .send_text_to_terminal(&tid, &fix.command, fix.add_newline)
+            .is_ok()
+        {
+            self.pending_events.push(TerminalPanelEvent::QuickFixApplied {
+                terminal_id: tid,
+                fix_id: fix.id,
+                command: fix.command,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Trigger or refresh the inline Terminal Suggest popup for the active terminal.
+    pub fn trigger_suggest(&mut self) -> bool {
+        if !self.suggest_enabled {
+            return false;
+        }
+        let Some(term) = self.manager.active_terminal() else {
+            return false;
+        };
+        let input_before = if term.has_pty() {
+            let snap = term.grid_snapshot();
+            let row_text = snap
+                .row_text(snap.cursor_row as usize)
+                .unwrap_or_default();
+            let prefix: String = row_text.chars().take(snap.cursor_col as usize).collect();
+            // Strip common prompt prefixes (`$ `, `> `, `# `) when extracting typed PTY input.
+            extract_pty_typed_input(&prefix).to_string()
+        } else {
+            term.input_before_cursor().to_string()
+        };
+        let (replace_start, query, items) = compute_suggestions(
+            &input_before,
+            &term.cwd,
+            &term.command_history,
+            &term.shell_integration().executions,
+            &self.workspace_paths,
+            12,
+        );
+        self.suggest.open_with(items, replace_start, query);
+        self.suggest.visible
+    }
+
+    /// Accept the suggestion at `index` (or selected index when `None`).
+    pub fn accept_suggest(&mut self, index: Option<usize>) -> bool {
+        if !self.suggest.visible {
+            return false;
+        }
+        if let Some(i) = index {
+            if i < self.suggest.items.len() {
+                self.suggest.selected_index = i;
+            } else {
+                return false;
+            }
+        }
+        let Some(term) = self.manager.active_terminal_mut() else {
+            return false;
+        };
+        if term.has_pty() {
+            let Some(item) = self.suggest.selected().cloned() else {
+                return false;
+            };
+            let query_len = self.suggest.query.chars().count();
+            self.suggest.close();
+            if let Some(suffix) = item.insert_text.strip_prefix(&self.suggest.query) {
+                let _ = term.send_pty_str(suffix);
+            } else {
+                let mut payload = vec![0x7f; query_len];
+                payload.extend_from_slice(item.insert_text.as_bytes());
+                let _ = term.send_pty_input(&payload);
+            }
+            true
+        } else {
+            let before = term.input_before_cursor().to_string();
+            let Some((start_char, insert_text)) = self.suggest.accept_for_input(&before) else {
+                return false;
+            };
+            let chars_to_drop = term.cursor_pos.saturating_sub(start_char);
+            for _ in 0..chars_to_drop {
+                term.backspace();
+            }
+            term.insert_str(&insert_text);
+            true
+        }
+    }
+
+    /// Forward an explicit [`TerminalKey`] (including `TerminalKey::Insert`) directly to the active PTY.
+    pub fn send_terminal_key(
+        &mut self,
+        key: TerminalKey,
+        modifiers: TerminalKeyModifiers,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let Some(term) = self.manager.active_terminal_mut() else {
+            return Err("No active terminal".to_string());
+        };
+        let id = term.id.clone();
+        let sent = term.send_encoded_key(key, modifiers)?;
+        if term.has_pty() && sent.is_some() {
+            term.grid_mut().scroll_to_bottom();
+            let _ = term.poll_pty();
+            self.auto_scroll.insert(id, true);
+        }
+        Ok(sent)
+    }
+
+    /// Return all rendered command decoration hits from the latest frame (with exit code tooltips).
+    pub fn visible_command_decorations(&self) -> Vec<CommandDecorationHit> {
+        self.last_decoration_hits
+            .read()
+            .iter()
+            .map(|(_, h)| h.clone())
+            .collect()
+    }
+
+    /// Look up a hyperlink (OSC 8, `https?://`, or `file:line:col`) at screen position `pos`
+    /// inside a pane `pane_rect` for `term_id`.
+    pub fn link_at_point(
+        &self,
+        term_id: &str,
+        pos: Point,
+        pane_rect: Rect,
+        font: &FontMetrics,
+    ) -> Option<TerminalHoveredLink> {
+        let term = self.manager.terminal(term_id)?;
+        let (vp_row, col, abs_line) = self.point_to_cell(term, pos, pane_rect, font)?;
+        if term.has_pty() {
+            let snap = term.grid_snapshot();
+            if let Some(osc8) = snap.hyperlink_at(vp_row, col) {
+                if is_safe_osc8_uri(&osc8.uri) {
+                    let row_str = snap.row_text(vp_row).unwrap_or_default();
+                    let text: String = row_str
+                        .chars()
+                        .skip(osc8.start_col)
+                        .take(osc8.end_col.saturating_sub(osc8.start_col))
+                        .collect();
+                    return Some(TerminalHoveredLink {
+                        terminal_id: term_id.to_string(),
+                        viewport_row: vp_row,
+                        start_col: osc8.start_col,
+                        end_col: osc8.end_col,
+                        text,
+                        target: TerminalLinkTarget::Osc8 {
+                            uri: osc8.uri.clone(),
+                            id: osc8.id.clone(),
+                        },
+                    });
+                }
+            }
+            let row_text = snap.row_text(vp_row)?;
+            for lnk in detect_terminal_links(&row_text) {
+                if col >= lnk.start_col && col < lnk.end_col {
+                    return Some(TerminalHoveredLink {
+                        terminal_id: term_id.to_string(),
+                        viewport_row: vp_row,
+                        start_col: lnk.start_col,
+                        end_col: lnk.end_col,
+                        text: lnk.text,
+                        target: lnk.target,
+                    });
+                }
+            }
+        } else if let Some(row_text) = term.lines.get(abs_line) {
+            for lnk in detect_terminal_links(row_text) {
+                if col >= lnk.start_col && col < lnk.end_col {
+                    return Some(TerminalHoveredLink {
+                        terminal_id: term_id.to_string(),
+                        viewport_row: vp_row,
+                        start_col: lnk.start_col,
+                        end_col: lnk.end_col,
+                        text: lnk.text,
+                        target: lnk.target,
+                    });
+                }
+            }
+        }
+        None
+    }
+
+    fn emit_link_event(&mut self, target: TerminalLinkTarget) -> bool {
+        match target {
+            TerminalLinkTarget::Url { url } => {
+                self.pending_events.push(TerminalPanelEvent::OpenUrl { url });
+                true
+            }
+            TerminalLinkTarget::File { path, line, column } => {
+                self.pending_events.push(TerminalPanelEvent::OpenFileLink {
+                    path,
+                    line,
+                    column,
+                });
+                true
+            }
+            TerminalLinkTarget::Osc8 { uri, .. } => {
+                if !is_safe_osc8_uri(&uri) {
+                    return false;
+                }
+                if let Some(rest) = uri.strip_prefix("file://") {
+                    self.pending_events.push(TerminalPanelEvent::OpenFileLink {
+                        path: rest.to_string(),
+                        line: None,
+                        column: None,
+                    });
+                } else {
+                    self.pending_events
+                        .push(TerminalPanelEvent::OpenUrl { url: uri });
+                }
+                true
+            }
+        }
+    }
+
+    /// Map a pointer `pos` inside `pane_rect` to `(viewport_row, col, abs_line)`.
+    fn point_to_cell(
+        &self,
+        term: &rustcode_terminal::TerminalInstance,
+        pos: Point,
+        pane_rect: Rect,
+        font: &FontMetrics,
+    ) -> Option<(usize, usize, usize)> {
+        if !pane_rect.contains(pos) {
+            return None;
+        }
+        let pad_x = 10.0;
+        let pad_y = 4.0;
+        let char_w = font.char_width.max(1.0);
+        let line_h = font.line_height.max(1.0);
+        let rel_x = (pos.x - (pane_rect.min_x() + pad_x)).max(0.0);
+        let rel_y = (pos.y - (pane_rect.min_y() + pad_y)).max(0.0);
+        let vp_row = (rel_y / line_h).floor() as usize;
+        let col = (rel_x / char_w).floor() as usize;
+        let top_abs = self.viewport_top_abs_line(term, pane_rect.height(), line_h);
+        Some((vp_row, col, top_abs.saturating_add(vp_row)))
+    }
+
+    fn viewport_top_abs_line(
+        &self,
+        term: &rustcode_terminal::TerminalInstance,
+        pane_h: f32,
+        line_h: f32,
+    ) -> usize {
+        if term.has_pty() {
+            term.grid().viewport_top_abs_line()
+        } else {
+            let max_scroll = self.compute_max_scroll_lines(&term.id, pane_h, line_h);
+            let auto = self.auto_scroll.get(&term.id).copied().unwrap_or(true);
+            let scroll_top = if auto {
+                max_scroll
+            } else {
+                self.scroll_offsets
+                    .get(&term.id)
+                    .copied()
+                    .unwrap_or(max_scroll)
+                    .clamp(0.0, max_scroll)
+            };
+            scroll_top.floor().max(0.0) as usize
+        }
+    }
+
+    /// Render a single terminal session hosted inside an editor tab (Deliverable #15).
+    pub fn render_editor_terminal(
+        &self,
+        terminal_id: &str,
+        bounds: Rect,
+        focused: bool,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+    ) -> bool {
+        if !bounds.is_finite_positive() || !font.is_finite() {
+            return false;
+        }
+        let Some(term) = self.manager.terminal(terminal_id) else {
+            return false;
+        };
+        scene.push_finite_quad(Quad::new(bounds).with_background(theme.terminal.background));
+        scene.push_clip(bounds);
+        let mut dummy_targets = Vec::new();
+        let mut dummy_hits = Vec::new();
+        self.render_single_pane(
+            term,
+            bounds,
+            focused,
+            theme,
+            font,
+            scene,
+            &mut dummy_targets,
+            &mut dummy_hits,
+        );
+        scene.pop_clip();
+        theme.push_contrast_outline(scene, bounds, focused);
+        true
+    }
+
+    /// Route an input event to an editor-area hosted terminal.
+    pub fn handle_editor_terminal_event(
+        &mut self,
+        terminal_id: &str,
+        event: &InputEvent,
+        bounds: Rect,
+    ) -> EventResult {
+        if self
+            .manager
+            .terminal(terminal_id)
+            .is_none_or(|t| t.location != TerminalLocation::Editor)
+        {
+            return EventResult::Ignored;
+        }
+        let prev_active = self.manager.active_terminal().map(|t| t.id.clone());
+        self.manager.set_active_terminal(terminal_id);
+        let prev_focused = self.is_focused;
+        self.is_focused = true;
+        let res = match event {
+            InputEvent::KeyDown(_) | InputEvent::ImeCommit(_) | InputEvent::ImePreedit { .. } => {
+                self.handle_event(event, bounds)
+            }
+            InputEvent::MouseDown(mouse) if bounds.contains(mouse.position) => {
+                let font = self.last_font.read().clone();
+                self.handle_pane_mouse_down(terminal_id, mouse, bounds, &font)
+            }
+            InputEvent::MouseMove(mv) => {
+                let font = self.last_font.read().clone();
+                if let Some(drag) = self.selection_drag.clone() {
+                    if drag.terminal_id == terminal_id {
+                        if let Some(term) = self.manager.terminal(terminal_id) {
+                            let clamped = Point::new(
+                                mv.position.x.clamp(bounds.min_x(), bounds.max_x() - 1.0),
+                                mv.position.y.clamp(bounds.min_y(), bounds.max_y() - 1.0),
+                            );
+                            if let Some((_, col, abs_line)) =
+                                self.point_to_cell(term, clamped, bounds, &font)
+                            {
+                                self.selections.insert(
+                                    terminal_id.to_string(),
+                                    TerminalSelection::new(
+                                        drag.anchor,
+                                        TerminalGridPoint::new(abs_line, col),
+                                        drag.mode,
+                                    ),
+                                );
+                                return EventResult::Consumed;
+                            }
+                        }
+                    }
+                }
+                EventResult::Ignored
+            }
+            InputEvent::MouseUp(_) if self.selection_drag.is_some() => {
+                self.selection_drag = None;
+                EventResult::Consumed
+            }
+            _ => EventResult::Ignored,
+        };
+        if let Some(prev) = prev_active {
+            if prev != terminal_id
+                && self
+                    .manager
+                    .terminal(&prev)
+                    .is_some_and(|t| t.location == TerminalLocation::Panel)
+            {
+                self.manager.set_active_terminal(&prev);
+            }
+        }
+        self.is_focused = prev_focused;
+        res
     }
 
     /// Wire the window's [`ExtHostEnvVarManager`] so every local, remote, and custom PTY spawn
@@ -428,6 +1652,15 @@ impl TerminalPanelView {
     }
 
     pub fn set_contributed_profiles(&mut self, profiles: Vec<TerminalProfileContribution>) {
+        for p in &profiles {
+            let icon = p.icon.as_ref().and_then(|v| {
+                v.as_str()
+                    .or_else(|| v.get("id").and_then(|i| i.as_str()))
+                    .map(str::to_string)
+            });
+            self.profile_registry
+                .upsert_contributed_profile(p.id.clone(), p.title.clone(), icon, None);
+        }
         self.contributed_profiles = profiles;
     }
 
@@ -442,7 +1675,25 @@ impl TerminalPanelView {
         for (rect, target) in self.click_targets.read().iter().rev() {
             if rect.contains(pos) {
                 return match target {
-                    TerminalClickTarget::FocusPane(_) => CursorShape::Text,
+                    TerminalClickTarget::SplitDivider { tab_index, .. } => {
+                        match self
+                            .manager
+                            .tabs()
+                            .get(*tab_index)
+                            .map(|t| t.split_orientation)
+                            .unwrap_or(SplitOrientation::Horizontal)
+                        {
+                            SplitOrientation::Horizontal => CursorShape::ColResize,
+                            SplitOrientation::Vertical => CursorShape::RowResize,
+                        }
+                    }
+                    TerminalClickTarget::FocusPane(_) => {
+                        if self.hovered_link.is_some() {
+                            CursorShape::Pointer
+                        } else {
+                            CursorShape::Text
+                        }
+                    }
                     _ => CursorShape::Pointer,
                 };
             }
@@ -677,15 +1928,25 @@ impl TerminalPanelView {
                     .clone();
                 let program = rustcode_terminal::resolve_shell_program(resolved_shell.unwrap_or(""));
                 let env_vars = self.resolve_ext_env_vars(&BTreeMap::new());
+                let si_launch = prepare_shell_integration_launch(
+                    &program,
+                    shell_args,
+                    &env_vars,
+                    self.manager.shell_integration_config(),
+                );
                 let mut config = PtySpawnConfig::new(program)
-                    .with_args(shell_args.iter().cloned())
-                    .with_env(env_vars.clone())
+                    .with_args(si_launch.args)
+                    .with_env(si_launch.env)
                     .with_size(rows, cols);
                 if let Some(dir) = resolved_cwd {
                     config = config.with_cwd(dir);
                 }
+                let env_rev = self.current_env_revision();
                 if let Some(term) = self.manager.terminal_mut(&id) {
                     term.env_vars = env_vars;
+                    term.shell_args = shell_args.to_vec();
+                    term.env_revision_at_spawn = env_rev;
+                    term.shell_integration_script_path = si_launch.script_path;
                     if let Err(err) = term.spawn_pty_command(config) {
                         term.write_output(&format!("[Failed to start PTY: {err}]"));
                     }
@@ -718,6 +1979,7 @@ impl TerminalPanelView {
             .create_terminal(title.or(Some("sh")), resolved_shell, resolved_cwd)
             .id
             .clone();
+        self.stamp_terminal_env_revision(&id);
         self.auto_scroll.insert(id.clone(), true);
         self.is_focused = true;
         self.last_action = Some(TerminalAction::NewTerminal { id: id.clone() });
@@ -829,6 +2091,7 @@ impl TerminalPanelView {
             )?
             .id
             .clone();
+        self.stamp_terminal_env_revision(&id);
         self.auto_scroll.insert(id.clone(), true);
         if record_action {
             self.is_focused = true;
@@ -876,6 +2139,7 @@ impl TerminalPanelView {
         if let Some(bounds) = cached_bounds {
             self.resize_to_bounds(bounds);
         }
+        self.stamp_terminal_env_revision(&id);
         self.auto_scroll.insert(id.clone(), true);
         self.is_focused = true;
         self.last_action = Some(TerminalAction::SplitTerminal { id: id.clone() });
@@ -1049,7 +2313,7 @@ impl TerminalPanelView {
         let base_title = tab
             .active_pane_id()
             .and_then(|pid| self.manager.terminal(pid))
-            .map(|t| t.title.as_str())
+            .map(|t| t.display_title())
             .unwrap_or("sh");
         if tab.pane_ids.len() > 1 {
             format!("{}: {} [{}]", tab_idx + 1, base_title, tab.pane_ids.len())
@@ -1068,27 +2332,34 @@ impl TerminalPanelView {
             (bounds.height() - header_h).max(0.0),
         );
 
-        let kill_w = 40.0;
-        let clear_w = 46.0;
-        let split_w = 46.0;
-        let new_w = 26.0;
-        let gap = 4.0;
-        let pad_r = 6.0;
+        let sidebar_toggle_w = 20.0;
+        let kill_w = 34.0;
+        let clear_w = 40.0;
+        let split_w = 38.0;
+        let profile_w = 15.0;
+        let new_w = 22.0;
+        let gap = 3.0;
+        let pad_r = 5.0;
 
-        let kill_x = (header_rect.max_x() - pad_r - kill_w).max(header_rect.min_x());
+        let sidebar_toggle_x =
+            (header_rect.max_x() - pad_r - sidebar_toggle_w).max(header_rect.min_x());
+        let kill_x = (sidebar_toggle_x - gap - kill_w).max(header_rect.min_x());
         let clear_x = (kill_x - gap - clear_w).max(header_rect.min_x());
         let split_x = (clear_x - gap - split_w).max(header_rect.min_x());
-        let new_x = (split_x - gap - new_w).max(header_rect.min_x());
+        let profile_x = (split_x - gap - profile_w).max(header_rect.min_x());
+        let new_x = (profile_x - 1.0 - new_w).max(header_rect.min_x());
 
         let btn_h = (header_h - 4.0).max(0.0);
         let btn_y = header_rect.min_y() + 2.0;
 
         let new_btn_rect = Rect::from_xywh(new_x, btn_y, new_w, btn_h);
+        let profile_btn_rect = Rect::from_xywh(profile_x, btn_y, profile_w, btn_h);
         let split_btn_rect = Rect::from_xywh(split_x, btn_y, split_w, btn_h);
         let clear_btn_rect = Rect::from_xywh(clear_x, btn_y, clear_w, btn_h);
         let kill_btn_rect = Rect::from_xywh(kill_x, btn_y, kill_w, btn_h);
+        let sidebar_toggle_rect = Rect::from_xywh(sidebar_toggle_x, btn_y, sidebar_toggle_w, btn_h);
 
-        let tabs_max_x = (new_x - 6.0).max(header_rect.min_x());
+        let tabs_max_x = (new_x - 4.0).max(header_rect.min_x());
         let mut tab_rects = Vec::new();
         let mut cur_x = header_rect.min_x() + 6.0;
         for (idx, tab) in self.manager.tabs().iter().enumerate() {
@@ -1113,34 +2384,116 @@ impl TerminalPanelView {
             cur_x += clamped_w + 4.0;
         }
 
-        let active_panes = self.manager.active_tab_terminals();
+        // Right-side Terminal Tabs sidebar (VS Code `hideCondition` default: hidden when single terminal).
+        let (pane_area_rect, sidebar_rect) =
+            if self.tabs_sidebar_visible() && body_rect.width() >= 340.0 {
+                let sw = self
+                    .tabs_sidebar
+                    .width
+                    .clamp(110.0, (body_rect.width() * 0.35).max(110.0));
+                let pw = (body_rect.width() - sw).max(0.0);
+                (
+                    Rect::from_xywh(body_rect.min_x(), body_rect.min_y(), pw, body_rect.height()),
+                    Some(Rect::from_xywh(
+                        body_rect.min_x() + pw,
+                        body_rect.min_y(),
+                        sw,
+                        body_rect.height(),
+                    )),
+                )
+            } else {
+                (body_rect, None)
+            };
+
         let mut pane_rects = Vec::new();
-        if !active_panes.is_empty() && body_rect.width() > 0.0 && body_rect.height() > 0.0 {
-            let count = active_panes.len() as f32;
-            let pane_w = body_rect.width() / count;
-            for (idx, term) in active_panes.iter().enumerate() {
-                let px = body_rect.min_x() + idx as f32 * pane_w;
-                let pw = if idx + 1 == active_panes.len() {
-                    (body_rect.max_x() - px).max(0.0)
-                } else {
-                    pane_w
-                };
-                pane_rects.push((
-                    term.id.clone(),
-                    Rect::from_xywh(px, body_rect.min_y(), pw, body_rect.height()),
-                ));
+        let mut divider_rects = Vec::new();
+        if let (Some(tab_idx), Some(tab)) =
+            (self.manager.active_tab_index(), self.manager.active_tab())
+        {
+            let active_panes = self.manager.active_tab_terminals();
+            if !active_panes.is_empty()
+                && pane_area_rect.width() > 0.0
+                && pane_area_rect.height() > 0.0
+            {
+                let ratios = tab.normalized_ratios();
+                let grab_px = 6.0;
+                match tab.split_orientation {
+                    SplitOrientation::Horizontal => {
+                        let mut cursor_x = pane_area_rect.min_x();
+                        for (idx, term) in active_panes.iter().enumerate() {
+                            let ratio = ratios.get(idx).copied().unwrap_or(1.0 / active_panes.len() as f32);
+                            let pw = if idx + 1 == active_panes.len() {
+                                (pane_area_rect.max_x() - cursor_x).max(0.0)
+                            } else {
+                                (pane_area_rect.width() * ratio).max(0.0)
+                            };
+                            pane_rects.push((
+                                term.id.clone(),
+                                Rect::from_xywh(cursor_x, pane_area_rect.min_y(), pw, pane_area_rect.height()),
+                            ));
+                            cursor_x += pw;
+                            if idx + 1 < active_panes.len() {
+                                divider_rects.push((
+                                    tab_idx,
+                                    idx,
+                                    Rect::from_xywh(
+                                        (cursor_x - grab_px * 0.5).max(pane_area_rect.min_x()),
+                                        pane_area_rect.min_y(),
+                                        grab_px,
+                                        pane_area_rect.height(),
+                                    ),
+                                    SplitOrientation::Horizontal,
+                                ));
+                            }
+                        }
+                    }
+                    SplitOrientation::Vertical => {
+                        let mut cursor_y = pane_area_rect.min_y();
+                        for (idx, term) in active_panes.iter().enumerate() {
+                            let ratio = ratios.get(idx).copied().unwrap_or(1.0 / active_panes.len() as f32);
+                            let ph = if idx + 1 == active_panes.len() {
+                                (pane_area_rect.max_y() - cursor_y).max(0.0)
+                            } else {
+                                (pane_area_rect.height() * ratio).max(0.0)
+                            };
+                            pane_rects.push((
+                                term.id.clone(),
+                                Rect::from_xywh(pane_area_rect.min_x(), cursor_y, pane_area_rect.width(), ph),
+                            ));
+                            cursor_y += ph;
+                            if idx + 1 < active_panes.len() {
+                                divider_rects.push((
+                                    tab_idx,
+                                    idx,
+                                    Rect::from_xywh(
+                                        pane_area_rect.min_x(),
+                                        (cursor_y - grab_px * 0.5).max(pane_area_rect.min_y()),
+                                        pane_area_rect.width(),
+                                        grab_px,
+                                    ),
+                                    SplitOrientation::Vertical,
+                                ));
+                            }
+                        }
+                    }
+                }
             }
         }
 
         TerminalPanelLayout {
             header_rect,
             body_rect,
+            pane_area_rect,
+            sidebar_rect,
             tab_rects,
             new_btn_rect,
+            profile_btn_rect,
             split_btn_rect,
             clear_btn_rect,
             kill_btn_rect,
+            sidebar_toggle_rect,
             pane_rects,
+            divider_rects,
         }
     }
 
@@ -1151,11 +2504,22 @@ impl TerminalPanelView {
             targets.push((*close_rect, TerminalClickTarget::CloseTab(*idx)));
         }
         targets.push((layout.new_btn_rect, TerminalClickTarget::NewButton));
+        targets.push((layout.profile_btn_rect, TerminalClickTarget::ProfileDropdownButton));
         targets.push((layout.split_btn_rect, TerminalClickTarget::SplitButton));
         targets.push((layout.clear_btn_rect, TerminalClickTarget::ClearButton));
         targets.push((layout.kill_btn_rect, TerminalClickTarget::KillButton));
+        targets.push((layout.sidebar_toggle_rect, TerminalClickTarget::ToggleTabsSidebar));
         for (id, pane_rect) in &layout.pane_rects {
             targets.push((*pane_rect, TerminalClickTarget::FocusPane(id.clone())));
+        }
+        for &(tab_index, divider_index, div_rect, _) in &layout.divider_rects {
+            targets.push((
+                div_rect,
+                TerminalClickTarget::SplitDivider {
+                    tab_index,
+                    divider_index,
+                },
+            ));
         }
         targets
     }
@@ -1441,7 +2805,321 @@ fn key_event_to_char(key: &KeyEvent) -> Option<char> {
     }
 }
 
+fn key_code_to_terminal_key(code: &KeyCode) -> TerminalKey {
+    match code {
+        KeyCode::Char(c) => TerminalKey::Char(*c),
+        KeyCode::Enter => TerminalKey::Enter,
+        KeyCode::Escape => TerminalKey::Escape,
+        KeyCode::Backspace => TerminalKey::Backspace,
+        KeyCode::Tab => TerminalKey::Tab,
+        KeyCode::Space => TerminalKey::Space,
+        KeyCode::Delete => TerminalKey::Delete,
+        KeyCode::ArrowUp => TerminalKey::ArrowUp,
+        KeyCode::ArrowDown => TerminalKey::ArrowDown,
+        KeyCode::ArrowLeft => TerminalKey::ArrowLeft,
+        KeyCode::ArrowRight => TerminalKey::ArrowRight,
+        KeyCode::Home => TerminalKey::Home,
+        KeyCode::End => TerminalKey::End,
+        KeyCode::PageUp => TerminalKey::PageUp,
+        KeyCode::PageDown => TerminalKey::PageDown,
+        KeyCode::F1 => TerminalKey::F1,
+        KeyCode::F2 => TerminalKey::F2,
+        KeyCode::F3 => TerminalKey::F3,
+        KeyCode::F4 => TerminalKey::F4,
+        KeyCode::F5 => TerminalKey::F5,
+        KeyCode::F6 => TerminalKey::F6,
+        KeyCode::F7 => TerminalKey::F7,
+        KeyCode::F8 => TerminalKey::F8,
+        KeyCode::F9 => TerminalKey::F9,
+        KeyCode::F10 => TerminalKey::F10,
+        KeyCode::F11 => TerminalKey::F11,
+        KeyCode::F12 => TerminalKey::F12,
+    }
+}
+
+fn modifiers_to_terminal(m: rustcode_platform::keybindings::Modifiers) -> TerminalKeyModifiers {
+    TerminalKeyModifiers {
+        shift: m.shift,
+        alt: m.alt,
+        ctrl: m.ctrl,
+        meta: m.meta,
+    }
+}
+
+fn mouse_button_to_terminal(btn: MouseButton) -> TerminalMouseButton {
+    match btn {
+        MouseButton::Left => TerminalMouseButton::Left,
+        MouseButton::Middle => TerminalMouseButton::Middle,
+        MouseButton::Right => TerminalMouseButton::Right,
+    }
+}
+
+fn extract_pty_typed_input(row_prefix: &str) -> &str {
+    for sep in ["$ ", "# ", "> ", "% "] {
+        if let Some(pos) = row_prefix.rfind(sep) {
+            return &row_prefix[pos + sep.len()..];
+        }
+    }
+    row_prefix.trim_start()
+}
+
 impl TerminalPanelView {
+    #[allow(clippy::too_many_arguments)]
+    fn render_single_pane(
+        &self,
+        term: &rustcode_terminal::TerminalInstance,
+        pane_rect: Rect,
+        is_active_pane: bool,
+        theme: &WorkbenchThemeStyles,
+        font: &FontMetrics,
+        scene: &mut Scene,
+        overlay_targets: &mut Vec<(Rect, TerminalClickTarget)>,
+        decoration_hits: &mut Vec<(Rect, CommandDecorationHit)>,
+    ) {
+        let line_h = font.line_height.max(1.0);
+        let char_w = font.char_width.max(1.0);
+        let pad_x = 10.0;
+        let pad_y = 4.0;
+        let term_id = term.id.as_str();
+
+        let use_vt_grid = if term.has_pty() {
+            true
+        } else if term.input_buffer.is_empty() {
+            let snap = term.grid_snapshot();
+            snapshot_has_vt_formatting(&snap)
+        } else {
+            false
+        };
+
+        let (viewport_top_abs, visible_rows, pane_cols) = if use_vt_grid {
+            let snapshot = term.grid_snapshot();
+            let top_abs = snapshot.abs_line_for_viewport_row(0);
+            let vis_rows = snapshot.rows as usize;
+            let cols = snapshot.cols as usize;
+
+            if let Some(sel) = self.selections.get(term_id) {
+                render_overlays::render_selection_overlay(
+                    sel,
+                    pane_rect,
+                    pad_x,
+                    pad_y,
+                    char_w,
+                    line_h,
+                    top_abs,
+                    vis_rows,
+                    cols,
+                    is_active_pane && self.is_focused,
+                    theme,
+                    scene,
+                );
+            }
+            if is_active_pane && self.find.open {
+                render_overlays::render_find_highlights(
+                    &self.find,
+                    pane_rect,
+                    pad_x,
+                    pad_y,
+                    char_w,
+                    line_h,
+                    top_abs,
+                    vis_rows,
+                    theme,
+                    scene,
+                );
+            }
+
+            render_grid_snapshot(
+                &snapshot,
+                pane_rect,
+                is_active_pane && self.is_focused && self.cursor_blink_visible && !term.exited,
+                theme,
+                font,
+                scene,
+            );
+            (top_abs, vis_rows, cols)
+        } else {
+            let total_lines = term.lines.len() + if term.exited { 0 } else { 1 };
+            let visible_rows = ((pane_rect.height() - pad_y * 2.0).max(line_h) / line_h)
+                .ceil()
+                .max(1.0) as usize;
+            let max_scroll = self.compute_max_scroll_lines(term_id, pane_rect.height(), line_h);
+            let auto = self.auto_scroll.get(term_id).copied().unwrap_or(true);
+            let scroll_top = if auto {
+                max_scroll
+            } else {
+                self.scroll_offsets
+                    .get(term_id)
+                    .copied()
+                    .unwrap_or(max_scroll)
+                    .clamp(0.0, max_scroll)
+            };
+            let start_row = (scroll_top.floor().max(0.0) as usize).min(total_lines);
+            let end_row = (start_row + visible_rows + 1).min(total_lines);
+            let est_cols = ((pane_rect.width() - pad_x * 2.0).max(char_w) / char_w).floor() as usize;
+
+            if let Some(sel) = self.selections.get(term_id) {
+                render_overlays::render_selection_overlay(
+                    sel,
+                    pane_rect,
+                    pad_x,
+                    pad_y,
+                    char_w,
+                    line_h,
+                    start_row,
+                    visible_rows + 1,
+                    est_cols.max(1),
+                    is_active_pane && self.is_focused,
+                    theme,
+                    scene,
+                );
+            }
+            if is_active_pane && self.find.open {
+                render_overlays::render_find_highlights(
+                    &self.find,
+                    pane_rect,
+                    pad_x,
+                    pad_y,
+                    char_w,
+                    line_h,
+                    start_row,
+                    visible_rows + 1,
+                    theme,
+                    scene,
+                );
+            }
+
+            for row in start_row..end_row {
+                let visual_idx = row - start_row;
+                let y = pane_rect.min_y() + pad_y + visual_idx as f32 * line_h;
+                if y > pane_rect.max_y() {
+                    break;
+                }
+                if row < term.lines.len() {
+                    let line_text = &term.lines[row];
+                    let color = if line_text.contains("timed out") || line_text.starts_with("cd: ") {
+                        theme.terminal.ansi_bright_red
+                    } else {
+                        theme.terminal.foreground
+                    };
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            line_text.clone(),
+                            Point::new(pane_rect.min_x() + pad_x, y),
+                            Rect::from_xywh(
+                                pane_rect.min_x() + pad_x,
+                                y,
+                                (pane_rect.width() - pad_x * 2.0).max(0.0),
+                                line_h,
+                            ),
+                            color,
+                            font.font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
+                } else if !term.exited {
+                    let prompt = term.prompt_prefix();
+                    let prompt_w = font.text_width(&prompt);
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            prompt.clone(),
+                            Point::new(pane_rect.min_x() + pad_x, y),
+                            Rect::from_xywh(pane_rect.min_x() + pad_x, y, prompt_w, line_h),
+                            theme.editor_info_foreground,
+                            font.font_size,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    if !term.input_buffer.is_empty() {
+                        let input_w = font.line_full_width(&term.input_buffer, 4);
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                term.input_buffer.clone(),
+                                Point::new(pane_rect.min_x() + pad_x + prompt_w, y),
+                                Rect::from_xywh(
+                                    pane_rect.min_x() + pad_x + prompt_w,
+                                    y,
+                                    input_w,
+                                    line_h,
+                                ),
+                                theme.chrome.terminal_fg,
+                                font.font_size,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                    if is_active_pane && self.is_focused && self.cursor_blink_visible {
+                        let cursor_x = pane_rect.min_x()
+                            + pad_x
+                            + prompt_w
+                            + font.line_full_width(term.input_before_cursor(), 4);
+                        scene.push_finite_quad(
+                            Quad::new(Rect::from_xywh(cursor_x, y, 2.0, line_h))
+                                .with_background(theme.chrome.terminal_cursor),
+                        );
+                    }
+                }
+            }
+            (start_row, visible_rows + 1, est_cols)
+        };
+        let _ = pane_cols;
+
+        // Hovered hyperlink underline
+        if let Some(ref hl) = self.hovered_link {
+            if hl.terminal_id == term_id {
+                render_overlays::render_hovered_link_underline(
+                    hl, pane_rect, pad_x, pad_y, char_w, line_h, theme, scene,
+                );
+            }
+        }
+
+        // OSC 633 command decorations (pass/fail/running/neutral gutter dots + quick-fix indicator)
+        let si = term.shell_integration();
+        if si.active {
+            let decs = si.all_decorations();
+            let mut pane_hits = Vec::new();
+            render_overlays::render_command_decorations(
+                term_id,
+                pane_rect,
+                pad_y,
+                line_h,
+                viewport_top_abs,
+                visible_rows,
+                &decs,
+                theme,
+                font,
+                scene,
+                overlay_targets,
+                &mut pane_hits,
+            );
+            for h in pane_hits {
+                let hy = pane_rect.min_y() + pad_y + h.viewport_row as f32 * line_h;
+                decoration_hits.push((Rect::from_xywh(pane_rect.min_x(), hy, 12.0, line_h), h));
+            }
+
+            // Terminal sticky scroll pinned header
+            if self.sticky_scroll_enabled && !term.grid().is_alt_screen() && viewport_top_abs > 0 {
+                let all_lines = term.all_text_lines();
+                if let Some(sticky) = si.sticky_command_for_viewport(
+                    viewport_top_abs,
+                    &all_lines,
+                    self.sticky_scroll_max_lines,
+                ) {
+                    render_overlays::render_sticky_scroll_header(
+                        term_id,
+                        &sticky,
+                        pane_rect,
+                        pad_x,
+                        line_h,
+                        theme,
+                        font,
+                        scene,
+                        overlay_targets,
+                    );
+                }
+            }
+        }
+    }
+
     /// Render the terminal panel using `ui_font` for header tabs/buttons and `terminal_font`
     /// (`terminal.integrated.*`) for terminal session grids and prompt lines.
     pub fn render_with_fonts(
@@ -1462,6 +3140,10 @@ impl TerminalPanelView {
         let layout = self.compute_layout(bounds, ui_font);
         *self.last_body_height.write() = layout.body_rect.height();
 
+        let stale_badges = self.all_stale_env_badges();
+        let mut all_targets = self.build_click_targets(&layout);
+        let mut decoration_hits = Vec::new();
+
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.terminal.background));
 
         // Header toolbar
@@ -1474,23 +3156,41 @@ impl TerminalPanelView {
         let active_tab_idx = self.manager.active_tab_index();
         for (idx, tab_rect, close_rect) in &layout.tab_rects {
             let is_active = active_tab_idx == Some(*idx);
+            let active_pane = self
+                .manager
+                .tabs()
+                .get(*idx)
+                .and_then(|t| t.active_pane_id())
+                .and_then(|pid| self.manager.terminal(pid));
+            let tint = active_pane
+                .and_then(|t| t.color.as_deref())
+                .and_then(|c| resolve_terminal_badge_color(c, theme));
             if is_active {
                 scene.push_finite_quad(
                     Quad::new(*tab_rect)
                         .with_background(theme.tab_active_bg)
                         .with_border_edges(
-                            theme.chrome.terminal_tab_active_border,
+                            tint.unwrap_or(theme.chrome.terminal_tab_active_border),
                             Edges::new(0.0, 0.0, 2.0, 0.0),
                         ),
                 );
             }
             if let Some(tab) = self.manager.tabs().get(*idx) {
-                let label = self.tab_label(*idx, tab);
-                let text_color = if is_active {
+                let is_stale = tab
+                    .pane_ids
+                    .iter()
+                    .any(|pid| stale_badges.iter().any(|b| b.terminal_id == *pid));
+                let raw_label = self.tab_label(*idx, tab);
+                let label = if is_stale {
+                    format!("! {raw_label}")
+                } else {
+                    raw_label
+                };
+                let text_color = tint.unwrap_or(if is_active {
                     theme.tab_active_fg
                 } else {
                     theme.tab_inactive_fg
-                };
+                });
                 let _ = push_label_glyph_runs(
                     scene,
                     &label,
@@ -1521,25 +3221,32 @@ impl TerminalPanelView {
             );
         }
 
-        for (btn_rect, label) in [
-            (layout.new_btn_rect, "+"),
-            (layout.split_btn_rect, "Split"),
-            (layout.clear_btn_rect, "Clear"),
-            (layout.kill_btn_rect, "Kill"),
+        let sidebar_on = layout.sidebar_rect.is_some();
+        for (btn_rect, label, highlighted) in [
+            (layout.new_btn_rect, "+", false),
+            (layout.profile_btn_rect, "v", self.profile_dropdown.open),
+            (layout.split_btn_rect, "Split", false),
+            (layout.clear_btn_rect, "Clear", false),
+            (layout.kill_btn_rect, "Kill", false),
+            (layout.sidebar_toggle_rect, "||", sidebar_on),
         ] {
             scene.push_finite_quad(
                 Quad::new(btn_rect)
-                    .with_background(theme.tab_inactive_bg)
+                    .with_background(if highlighted {
+                        theme.activity_bar_active_border.with_alpha(0.3)
+                    } else {
+                        theme.tab_inactive_bg
+                    })
                     .with_border(theme.panel_border, 1.0)
                     .with_corner_radius(3.0),
             );
             scene.push_finite_text(
                 GlyphRun::new(
                     label.to_string(),
-                    Point::new(btn_rect.min_x() + 6.0, btn_rect.min_y() + 3.0),
+                    Point::new(btn_rect.min_x() + 4.0, btn_rect.min_y() + 3.0),
                     btn_rect,
                     theme.tab_active_fg,
-                    ui_font.font_size * 0.8,
+                    ui_font.font_size * 0.78,
                 )
                 .with_font_metrics(ui_font),
             );
@@ -1548,16 +3255,19 @@ impl TerminalPanelView {
         let font = terminal_font;
         // Body panes
         if self.manager.active_tab_terminals().is_empty() {
-            if layout.body_rect.height() >= font.line_height {
-                scene.push_clip(layout.body_rect);
+            if layout.pane_area_rect.height() >= font.line_height {
+                scene.push_clip(layout.pane_area_rect);
                 scene.push_finite_text(
                     GlyphRun::new(
                         "No active terminal session. Click '+' to create a new terminal.".to_string(),
-                        Point::new(layout.body_rect.min_x() + 12.0, layout.body_rect.min_y() + 10.0),
+                        Point::new(
+                            layout.pane_area_rect.min_x() + 12.0,
+                            layout.pane_area_rect.min_y() + 10.0,
+                        ),
                         Rect::from_xywh(
-                            layout.body_rect.min_x() + 12.0,
-                            layout.body_rect.min_y() + 10.0,
-                            (layout.body_rect.width() - 24.0).max(0.0),
+                            layout.pane_area_rect.min_x() + 12.0,
+                            layout.pane_area_rect.min_y() + 10.0,
+                            (layout.pane_area_rect.width() - 24.0).max(0.0),
                             font.line_height,
                         ),
                         theme.sidebar_header_fg,
@@ -1570,22 +3280,8 @@ impl TerminalPanelView {
         } else {
             let active_id = self.manager.active_terminal().map(|t| t.id.as_str());
             let multi_pane = layout.pane_rects.len() > 1;
-            let line_h = font.line_height.max(1.0);
-            let pad_x = 10.0;
-            let pad_y = 4.0;
 
-            for (pane_idx, (term_id, pane_rect)) in layout.pane_rects.iter().enumerate() {
-                if pane_idx > 0 {
-                    scene.push_finite_quad(
-                        Quad::new(Rect::from_xywh(
-                            pane_rect.min_x(),
-                            pane_rect.min_y(),
-                            1.0,
-                            pane_rect.height(),
-                        ))
-                        .with_background(theme.terminal.border),
-                    );
-                }
+            for (term_id, pane_rect) in &layout.pane_rects {
                 let is_active_pane = active_id == Some(term_id.as_str());
                 if multi_pane && is_active_pane {
                     scene.push_finite_quad(
@@ -1604,129 +3300,232 @@ impl TerminalPanelView {
                 };
 
                 scene.push_clip(*pane_rect);
-
-                let use_vt_grid = if term.has_pty() {
-                    true
-                } else if term.input_buffer.is_empty() {
-                    let snap = term.grid_snapshot();
-                    snapshot_has_vt_formatting(&snap)
-                } else {
-                    false
-                };
-
-                if use_vt_grid {
-                    let snapshot = term.grid_snapshot();
-                    render_grid_snapshot(
-                        &snapshot,
-                        *pane_rect,
-                        is_active_pane && self.is_focused && self.cursor_blink_visible && !term.exited,
-                        theme,
-                        font,
-                        scene,
-                    );
-                } else {
-                    let total_lines = term.lines.len() + if term.exited { 0 } else { 1 };
-                    let visible_rows = ((pane_rect.height() - pad_y * 2.0).max(line_h) / line_h)
-                        .ceil()
-                        .max(1.0) as usize;
-                    let max_scroll = self.compute_max_scroll_lines(term_id, pane_rect.height(), line_h);
-                    let auto = self.auto_scroll.get(term_id).copied().unwrap_or(true);
-                    let scroll_top = if auto {
-                        max_scroll
-                    } else {
-                        self.scroll_offsets
-                            .get(term_id)
-                            .copied()
-                            .unwrap_or(max_scroll)
-                            .clamp(0.0, max_scroll)
-                    };
-                    let start_row = (scroll_top.floor().max(0.0) as usize).min(total_lines);
-                    let end_row = (start_row + visible_rows + 1).min(total_lines);
-
-                    for row in start_row..end_row {
-                        let visual_idx = row - start_row;
-                        let y = pane_rect.min_y() + pad_y + visual_idx as f32 * line_h;
-                        if y > pane_rect.max_y() {
-                            break;
-                        }
-                        if row < term.lines.len() {
-                            let line_text = &term.lines[row];
-                            let color = if line_text.contains("timed out") || line_text.starts_with("cd: ") {
-                                theme.terminal.ansi_bright_red
-                            } else {
-                                theme.terminal.foreground
-                            };
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    line_text.clone(),
-                                    Point::new(pane_rect.min_x() + pad_x, y),
-                                    Rect::from_xywh(
-                                        pane_rect.min_x() + pad_x,
-                                        y,
-                                        (pane_rect.width() - pad_x * 2.0).max(0.0),
-                                        line_h,
-                                    ),
-                                    color,
-                                    font.font_size,
-                                )
-                                .with_font_metrics(font),
-                            );
-                        } else if !term.exited {
-                            let prompt = term.prompt_prefix();
-                            let prompt_w = font.text_width(&prompt);
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    prompt.clone(),
-                                    Point::new(pane_rect.min_x() + pad_x, y),
-                                    Rect::from_xywh(
-                                        pane_rect.min_x() + pad_x,
-                                        y,
-                                        prompt_w,
-                                        line_h,
-                                    ),
-                                    theme.editor_info_foreground,
-                                    font.font_size,
-                                )
-                                .with_font_metrics(font),
-                            );
-                            if !term.input_buffer.is_empty() {
-                                let input_w = font.line_full_width(&term.input_buffer, 4);
-                                scene.push_finite_text(
-                                    GlyphRun::new(
-                                        term.input_buffer.clone(),
-                                        Point::new(pane_rect.min_x() + pad_x + prompt_w, y),
-                                        Rect::from_xywh(
-                                            pane_rect.min_x() + pad_x + prompt_w,
-                                            y,
-                                            input_w,
-                                            line_h,
-                                        ),
-                                        theme.chrome.terminal_fg,
-                                        font.font_size,
-                                    )
-                                    .with_font_metrics(font),
-                                );
-                            }
-                            if is_active_pane && self.is_focused && self.cursor_blink_visible {
-                                let cursor_x = pane_rect.min_x()
-                                    + pad_x
-                                    + prompt_w
-                                    + font.line_full_width(term.input_before_cursor(), 4);
-                                scene.push_finite_quad(
-                                    Quad::new(Rect::from_xywh(cursor_x, y, 2.0, line_h))
-                                        .with_background(theme.chrome.terminal_cursor),
-                                );
-                            }
-                        }
-                    }
-                }
-
+                self.render_single_pane(
+                    term,
+                    *pane_rect,
+                    is_active_pane,
+                    theme,
+                    font,
+                    scene,
+                    &mut all_targets,
+                    &mut decoration_hits,
+                );
                 scene.pop_clip();
+            }
+
+            // Draggable split divider lines
+            for &(_, div_idx, div_rect, orientation) in &layout.divider_rects {
+                let is_dragging = self
+                    .divider_drag
+                    .is_some_and(|d| d.divider_index == div_idx);
+                let div_color = if is_dragging {
+                    theme.activity_bar_active_border
+                } else {
+                    theme.terminal.border
+                };
+                let line_rect = match orientation {
+                    SplitOrientation::Horizontal => Rect::from_xywh(
+                        div_rect.min_x() + div_rect.width() * 0.5,
+                        div_rect.min_y(),
+                        if is_dragging { 2.0 } else { 1.0 },
+                        div_rect.height(),
+                    ),
+                    SplitOrientation::Vertical => Rect::from_xywh(
+                        div_rect.min_x(),
+                        div_rect.min_y() + div_rect.height() * 0.5,
+                        div_rect.width(),
+                        if is_dragging { 2.0 } else { 1.0 },
+                    ),
+                };
+                scene.push_finite_quad(Quad::new(line_rect).with_background(div_color));
             }
         }
 
-        *self.click_targets.write() = self.build_click_targets(&layout);
+        // Right-side Terminal Tabs sidebar
+        if let Some(sidebar_rect) = layout.sidebar_rect {
+            render_overlays::render_tabs_sidebar(
+                sidebar_rect,
+                &self.tabs_sidebar,
+                &self.manager,
+                &stale_badges,
+                theme,
+                ui_font,
+                scene,
+                &mut all_targets,
+            );
+        }
+
+        // Floating overlays (pushed last so their click targets win hit-testing)
+        render_overlays::render_find_bar(
+            &self.find,
+            layout.pane_area_rect,
+            theme,
+            ui_font,
+            scene,
+            &mut all_targets,
+        );
+        render_overlays::render_quick_fix_menu(
+            &self.quick_fix_menu,
+            layout.pane_area_rect,
+            theme,
+            ui_font,
+            scene,
+            &mut all_targets,
+        );
+        render_overlays::render_suggest_popup(
+            &self.suggest,
+            layout.pane_area_rect,
+            theme,
+            ui_font,
+            scene,
+            &mut all_targets,
+        );
+        let default_prof_id = self
+            .profile_registry
+            .default_profile()
+            .map(|p| p.id.as_str());
+        render_overlays::render_profile_dropdown(
+            &self.profile_dropdown,
+            self.profile_registry.profiles(),
+            default_prof_id,
+            layout.profile_btn_rect,
+            bounds,
+            theme,
+            ui_font,
+            scene,
+            &mut all_targets,
+        );
+
+        *self.last_decoration_hits.write() = decoration_hits;
+        *self.click_targets.write() = all_targets;
         theme.push_contrast_outline(scene, bounds, self.is_focused);
+    }
+
+    fn handle_pane_mouse_down(
+        &mut self,
+        id: &str,
+        mouse: &rustcode_platform::render::MouseEvent,
+        pane_rect: Rect,
+        font: &FontMetrics,
+    ) -> EventResult {
+        if self.manager.set_active_terminal(id) {
+            self.is_focused = true;
+            self.last_action = Some(TerminalAction::FocusPane { id: id.to_string() });
+        }
+        self.profile_dropdown.open = false;
+        self.quick_fix_menu.close();
+        self.suggest.close();
+
+        // Ctrl/Cmd+Click opens hovered URL, file:line:col, or OSC 8 hyperlink
+        if mouse.button == MouseButton::Left && (mouse.modifiers.ctrl || mouse.modifiers.meta) {
+            if let Some(link) = self.link_at_point(id, mouse.position, pane_rect, font) {
+                if self.emit_link_event(link.target) {
+                    return EventResult::Consumed;
+                }
+            }
+        }
+
+        // Forward X10 / SGR mouse reporting to PTY apps unless Shift bypasses for selection
+        let forward_vt_mouse = self.manager.terminal(id).and_then(|t| {
+            let modes = t.input_modes();
+            if t.has_pty()
+                && !t.exited
+                && modes.mouse_protocol != TerminalMouseProtocol::None
+                && !mouse.modifiers.shift
+            {
+                self.point_to_cell(t, mouse.position, pane_rect, font)
+                    .map(|(vp_row, col, _)| (vp_row as u16, col as u16))
+            } else {
+                None
+            }
+        });
+        if let Some((row_0, col_0)) = forward_vt_mouse {
+            let btn = mouse_button_to_terminal(mouse.button);
+            let mods = modifiers_to_terminal(mouse.modifiers);
+            if let Some(term) = self.manager.terminal_mut(id) {
+                let _ = term.send_mouse_event(btn, TerminalMouseAction::Press, col_0, row_0, mods);
+            }
+            self.active_vt_mouse_button = Some(btn);
+            return EventResult::Consumed;
+        }
+
+        // Cell-range / double-click word / triple-click line / Alt+drag rectangular selection
+        if mouse.button == MouseButton::Left {
+            let cell_and_line = self.manager.terminal(id).and_then(|term| {
+                let (_, col, abs_line) = self.point_to_cell(term, mouse.position, pane_rect, font)?;
+                let lines = term.all_text_lines();
+                let line_text = lines.get(abs_line).cloned().unwrap_or_default();
+                Some((abs_line, col, line_text))
+            });
+            if let Some((abs_line, col, line_text)) = cell_and_line {
+                if mouse.is_triple_click() {
+                    let sel = TerminalSelection::full_line(abs_line, line_text.chars().count());
+                    self.selections.insert(id.to_string(), sel);
+                    self.selection_drag = None;
+                    if self.copy_on_selection {
+                        self.copy_selection(Some(id));
+                    }
+                } else if mouse.is_double_click() {
+                    let sel = TerminalSelection::word_at(
+                        abs_line,
+                        &line_text,
+                        col,
+                        &self.word_separators,
+                    );
+                    self.selections.insert(id.to_string(), sel);
+                    self.selection_drag = None;
+                    if self.copy_on_selection {
+                        self.copy_selection(Some(id));
+                    }
+                } else if mouse.modifiers.shift {
+                    let focus = TerminalGridPoint::new(abs_line, col);
+                    let anchor = self
+                        .selections
+                        .get(id)
+                        .map(|s| s.anchor)
+                        .unwrap_or(focus);
+                    let mode = if mouse.modifiers.alt {
+                        TerminalSelectionMode::Rectangular
+                    } else {
+                        TerminalSelectionMode::Normal
+                    };
+                    self.selections
+                        .insert(id.to_string(), TerminalSelection::new(anchor, focus, mode));
+                    self.selection_drag = Some(TerminalSelectionDragState {
+                        terminal_id: id.to_string(),
+                        anchor,
+                        mode,
+                    });
+                } else {
+                    let anchor = TerminalGridPoint::new(abs_line, col);
+                    let mode = if mouse.modifiers.alt {
+                        TerminalSelectionMode::Rectangular
+                    } else {
+                        TerminalSelectionMode::Normal
+                    };
+                    self.selections.remove(id);
+                    self.selection_drag = Some(TerminalSelectionDragState {
+                        terminal_id: id.to_string(),
+                        anchor,
+                        mode,
+                    });
+                }
+            }
+        }
+        EventResult::Consumed
+    }
+
+    fn cleanup_closed_terminal_state(&mut self, id: &str) {
+        self.scroll_offsets.remove(id);
+        self.auto_scroll.remove(id);
+        self.selections.remove(id);
+        self.command_nav_cursor.remove(id);
+        if self.tabs_sidebar.inline_rename_id.as_deref() == Some(id) {
+            self.tabs_sidebar.cancel_rename();
+        }
+        if self.tabs_sidebar.appearance_picker_id.as_deref() == Some(id) {
+            self.tabs_sidebar.appearance_picker_id = None;
+        }
     }
 }
 
@@ -1755,10 +3554,32 @@ impl View for TerminalPanelView {
                     return EventResult::Ignored;
                 }
 
-                let font = self.last_ui_font.read().clone();
-                let layout = self.compute_layout(bounds, &font);
-                let targets = self.build_click_targets(&layout);
-                *self.click_targets.write() = targets.clone();
+                let ui_font = self.last_ui_font.read().clone();
+                let term_font = self.last_font.read().clone();
+                let prev_bounds = *self.last_layout_bounds.read();
+                let layout = self.compute_layout(bounds, &ui_font);
+                let mut targets = self.build_click_targets(&layout);
+                // Preserve overlay & sidebar click targets captured during render when bounds match.
+                if prev_bounds == Some(bounds) {
+                    let cached = self.click_targets.read().clone();
+                    for (r, t) in cached {
+                        if !matches!(
+                            t,
+                            TerminalClickTarget::NewButton
+                                | TerminalClickTarget::ProfileDropdownButton
+                                | TerminalClickTarget::SplitButton
+                                | TerminalClickTarget::ClearButton
+                                | TerminalClickTarget::KillButton
+                                | TerminalClickTarget::ToggleTabsSidebar
+                                | TerminalClickTarget::SelectTab(_)
+                                | TerminalClickTarget::CloseTab(_)
+                                | TerminalClickTarget::FocusPane(_)
+                                | TerminalClickTarget::SplitDivider { .. }
+                        ) {
+                            targets.push((r, t));
+                        }
+                    }
+                }
                 *self.last_layout_bounds.write() = Some(bounds);
                 self.cursor_blink_visible = true;
 
@@ -1766,9 +3587,22 @@ impl View for TerminalPanelView {
                     if rect.contains(mouse.position) {
                         match target {
                             TerminalClickTarget::NewButton => {
+                                self.profile_dropdown.open = false;
                                 self.create_terminal(Some("sh"), None, None);
                             }
+                            TerminalClickTarget::ProfileDropdownButton => {
+                                self.profile_dropdown.open = !self.profile_dropdown.open;
+                                self.profile_dropdown.selected_index = 0;
+                            }
+                            TerminalClickTarget::SelectProfile(profile_id) => {
+                                let _ = self.create_terminal_from_profile(&profile_id, None);
+                            }
+                            TerminalClickTarget::ToggleTabsSidebar => {
+                                self.toggle_tabs_sidebar();
+                                self.resize_to_bounds(bounds);
+                            }
                             TerminalClickTarget::SplitButton => {
+                                self.profile_dropdown.open = false;
                                 self.split_active_terminal();
                             }
                             TerminalClickTarget::ClearButton => {
@@ -1777,11 +3611,14 @@ impl View for TerminalPanelView {
                                     term.clear();
                                     self.scroll_offsets.insert(id.clone(), 0.0);
                                     self.auto_scroll.insert(id.clone(), true);
+                                    self.selections.remove(&id);
                                     self.last_action = Some(TerminalAction::ClearTerminal { id });
                                 }
                             }
                             TerminalClickTarget::KillButton => {
-                                self.kill_active_terminal();
+                                if let Some(closed) = self.kill_active_terminal() {
+                                    self.cleanup_closed_terminal_state(&closed);
+                                }
                             }
                             TerminalClickTarget::CloseTab(idx) => {
                                 let (pane_ids, closed_id) = self
@@ -1797,8 +3634,7 @@ impl View for TerminalPanelView {
                                     .unwrap_or_default();
                                 if self.manager.close_tab(idx) {
                                     for pid in &pane_ids {
-                                        self.scroll_offsets.remove(pid);
-                                        self.auto_scroll.remove(pid);
+                                        self.cleanup_closed_terminal_state(pid);
                                     }
                                     if let Some(id) = closed_id {
                                         self.last_action = Some(TerminalAction::CloseTerminal { id });
@@ -1812,14 +3648,113 @@ impl View for TerminalPanelView {
                                         Some(TerminalAction::SelectTab { tab_index: idx });
                                 }
                             }
-                            TerminalClickTarget::FocusPane(id) => {
-                                if self.manager.set_active_terminal(&id) {
+                            TerminalClickTarget::SplitDivider {
+                                tab_index,
+                                divider_index,
+                            } => {
+                                self.divider_drag = Some(TerminalDividerDragState {
+                                    tab_index,
+                                    divider_index,
+                                    last_pos: mouse.position,
+                                });
+                            }
+                            TerminalClickTarget::StickyScrollJump {
+                                terminal_id,
+                                abs_line,
+                            } => {
+                                self.scroll_terminal_to_abs_line(&terminal_id, abs_line);
+                            }
+                            TerminalClickTarget::CommandQuickFix {
+                                terminal_id,
+                                abs_line,
+                            } => {
+                                self.open_quick_fixes(Some(&terminal_id), Some(abs_line));
+                            }
+                            TerminalClickTarget::ApplyQuickFix(idx) => {
+                                self.apply_quick_fix(idx);
+                            }
+                            TerminalClickTarget::AcceptSuggest(idx) => {
+                                self.accept_suggest(Some(idx));
+                            }
+                            TerminalClickTarget::FindToggleCase => {
+                                self.find.options.case_sensitive = !self.find.options.case_sensitive;
+                                self.recompute_find_matches();
+                            }
+                            TerminalClickTarget::FindToggleWord => {
+                                self.find.options.whole_word = !self.find.options.whole_word;
+                                self.recompute_find_matches();
+                            }
+                            TerminalClickTarget::FindToggleRegex => {
+                                self.find.options.regex = !self.find.options.regex;
+                                self.recompute_find_matches();
+                            }
+                            TerminalClickTarget::FindPrev => {
+                                self.find_prev();
+                            }
+                            TerminalClickTarget::FindNext => {
+                                self.find_next();
+                            }
+                            TerminalClickTarget::FindClose => {
+                                self.close_find();
+                            }
+                            TerminalClickTarget::SidebarSelectTerminal {
+                                tab_index,
+                                terminal_id,
+                            } => {
+                                self.manager.set_active_tab(tab_index);
+                                if self.manager.set_active_terminal(&terminal_id) {
                                     self.is_focused = true;
-                                    self.last_action = Some(TerminalAction::FocusPane { id });
+                                    self.last_action =
+                                        Some(TerminalAction::FocusPane { id: terminal_id });
                                 }
                             }
+                            TerminalClickTarget::SidebarKillTerminal(tid) => {
+                                if self.manager.close_terminal(&tid) {
+                                    self.cleanup_closed_terminal_state(&tid);
+                                    self.last_action = Some(TerminalAction::CloseTerminal { id: tid });
+                                }
+                            }
+                            TerminalClickTarget::SidebarBeginRename(tid) => {
+                                if let Some(title) = self
+                                    .manager
+                                    .terminal(&tid)
+                                    .map(|t| t.display_title().to_string())
+                                {
+                                    self.tabs_sidebar.begin_rename(tid, title);
+                                    self.is_focused = true;
+                                }
+                            }
+                            TerminalClickTarget::SidebarToggleAppearance(tid) => {
+                                self.tabs_sidebar.toggle_appearance_picker(&tid);
+                            }
+                            TerminalClickTarget::SidebarSetIcon { terminal_id, icon } => {
+                                self.set_terminal_icon(&terminal_id, icon);
+                                self.tabs_sidebar.appearance_picker_id = None;
+                            }
+                            TerminalClickTarget::SidebarSetColor { terminal_id, color } => {
+                                self.set_terminal_color(&terminal_id, color);
+                                self.tabs_sidebar.appearance_picker_id = None;
+                            }
+                            TerminalClickTarget::SidebarMoveToEditor(tid) => {
+                                self.move_terminal_to_editor(&tid);
+                            }
+                            TerminalClickTarget::SidebarMoveToPanel(tid) => {
+                                self.move_terminal_to_panel(&tid);
+                            }
+                            TerminalClickTarget::RelaunchStaleEnv(tid) => {
+                                let _ = self.relaunch_terminal_with_fresh_env(&tid);
+                            }
+                            TerminalClickTarget::FocusPane(id) => {
+                                let pane_rect = layout
+                                    .pane_rects
+                                    .iter()
+                                    .find(|(pid, _)| pid == &id)
+                                    .map(|(_, r)| *r)
+                                    .unwrap_or(rect);
+                                self.handle_pane_mouse_down(&id, mouse, pane_rect, &term_font);
+                            }
                         }
-                        let updated_layout = self.compute_layout(bounds, &font);
+                        let updated_layout = self.compute_layout(bounds, &ui_font);
                         *self.click_targets.write() = self.build_click_targets(&updated_layout);
                         return EventResult::Consumed;
                     }
@@ -1827,6 +3762,177 @@ impl View for TerminalPanelView {
 
                 self.is_focused = true;
                 EventResult::Consumed
+            }
+            InputEvent::MouseMove(mv) => {
+                if !mv.position.x.is_finite() || !mv.position.y.is_finite() {
+                    return EventResult::Ignored;
+                }
+                let ui_font = self.last_ui_font.read().clone();
+                let term_font = self.last_font.read().clone();
+                let layout = self.compute_layout(bounds, &ui_font);
+
+                if let Some(mut drag) = self.divider_drag {
+                    let area = layout.pane_area_rect;
+                    let orientation = self
+                        .manager
+                        .tabs()
+                        .get(drag.tab_index)
+                        .map(|t| t.split_orientation)
+                        .unwrap_or(SplitOrientation::Horizontal);
+                    let frac = match orientation {
+                        SplitOrientation::Horizontal if area.width() > 0.0 => {
+                            ((mv.position.x - area.min_x()) / area.width()).clamp(0.05, 0.95)
+                        }
+                        SplitOrientation::Vertical if area.height() > 0.0 => {
+                            ((mv.position.y - area.min_y()) / area.height()).clamp(0.05, 0.95)
+                        }
+                        _ => 0.5,
+                    };
+                    if self
+                        .manager
+                        .set_tab_divider_position(drag.tab_index, drag.divider_index, frac)
+                    {
+                        drag.last_pos = mv.position;
+                        self.divider_drag = Some(drag);
+                        self.resize_to_bounds(bounds);
+                    }
+                    return EventResult::Consumed;
+                }
+
+                if let Some(drag) = self.selection_drag.clone() {
+                    if let Some((_, pane_rect)) = layout
+                        .pane_rects
+                        .iter()
+                        .find(|(pid, _)| pid == &drag.terminal_id)
+                    {
+                        let clamped = Point::new(
+                            mv.position.x.clamp(pane_rect.min_x(), (pane_rect.max_x() - 1.0).max(pane_rect.min_x())),
+                            mv.position.y.clamp(pane_rect.min_y(), (pane_rect.max_y() - 1.0).max(pane_rect.min_y())),
+                        );
+                        if let Some(term) = self.manager.terminal(&drag.terminal_id) {
+                            if let Some((_, col, abs_line)) =
+                                self.point_to_cell(term, clamped, *pane_rect, &term_font)
+                            {
+                                self.selections.insert(
+                                    drag.terminal_id,
+                                    TerminalSelection::new(
+                                        drag.anchor,
+                                        TerminalGridPoint::new(abs_line, col),
+                                        drag.mode,
+                                    ),
+                                );
+                                return EventResult::Consumed;
+                            }
+                        }
+                    }
+                }
+
+                if !bounds.contains(mv.position) {
+                    self.hovered_link = None;
+                    self.hovered_decoration = None;
+                    return EventResult::Ignored;
+                }
+
+                // Forward VT mouse motion for AnyEvent / ButtonEvent tracking modes
+                if let Some((pid, pane_rect)) = layout
+                    .pane_rects
+                    .iter()
+                    .find(|(_, r)| r.contains(mv.position))
+                {
+                    let motion_target = self.manager.terminal(pid).and_then(|t| {
+                        let modes = t.input_modes();
+                        let should_send = match modes.mouse_protocol {
+                            TerminalMouseProtocol::AnyEvent => true,
+                            TerminalMouseProtocol::ButtonEvent => {
+                                self.active_vt_mouse_button.is_some()
+                            }
+                            _ => false,
+                        };
+                        if t.has_pty() && !t.exited && should_send {
+                            self.point_to_cell(t, mv.position, *pane_rect, &term_font)
+                                .map(|(r, c, _)| (r as u16, c as u16))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((row_0, col_0)) = motion_target {
+                        let btn = self
+                            .active_vt_mouse_button
+                            .unwrap_or(TerminalMouseButton::None);
+                        if let Some(term) = self.manager.terminal_mut(pid) {
+                            let _ = term.send_mouse_event(
+                                btn,
+                                TerminalMouseAction::Move,
+                                col_0,
+                                row_0,
+                                TerminalKeyModifiers::none(),
+                            );
+                        }
+                        return EventResult::Consumed;
+                    }
+
+                    // Hover link & command decoration tooltip detection
+                    self.hovered_link =
+                        self.link_at_point(pid, mv.position, *pane_rect, &term_font);
+                } else {
+                    self.hovered_link = None;
+                }
+
+                self.hovered_decoration = self
+                    .last_decoration_hits
+                    .read()
+                    .iter()
+                    .find(|(r, _)| r.contains(mv.position))
+                    .map(|(_, h)| h.clone());
+
+                EventResult::Ignored
+            }
+            InputEvent::MouseUp(mouse) => {
+                if self.divider_drag.take().is_some() {
+                    return EventResult::Consumed;
+                }
+                if let Some(drag) = self.selection_drag.take() {
+                    if self.copy_on_selection {
+                        self.copy_selection(Some(&drag.terminal_id));
+                    }
+                    return EventResult::Consumed;
+                }
+                if let Some(btn) = self.active_vt_mouse_button.take() {
+                    let ui_font = self.last_ui_font.read().clone();
+                    let term_font = self.last_font.read().clone();
+                    let layout = self.compute_layout(bounds, &ui_font);
+                    if let Some(active_id) = self.manager.active_terminal().map(|t| t.id.clone()) {
+                        let pane_rect = layout
+                            .pane_rects
+                            .iter()
+                            .find(|(pid, _)| pid == &active_id)
+                            .map(|(_, r)| *r)
+                            .unwrap_or(layout.pane_area_rect);
+                        let clamped = Point::new(
+                            mouse.position.x.clamp(pane_rect.min_x(), (pane_rect.max_x() - 1.0).max(pane_rect.min_x())),
+                            mouse.position.y.clamp(pane_rect.min_y(), (pane_rect.max_y() - 1.0).max(pane_rect.min_y())),
+                        );
+                        let coords = self
+                            .manager
+                            .terminal(&active_id)
+                            .and_then(|t| self.point_to_cell(t, clamped, pane_rect, &term_font))
+                            .map(|(r, c, _)| (r as u16, c as u16));
+                        if let Some((row_0, col_0)) = coords {
+                            let mods = modifiers_to_terminal(mouse.modifiers);
+                            if let Some(term) = self.manager.terminal_mut(&active_id) {
+                                let _ = term.send_mouse_event(
+                                    btn,
+                                    TerminalMouseAction::Release,
+                                    col_0,
+                                    row_0,
+                                    mods,
+                                );
+                            }
+                        }
+                    }
+                    return EventResult::Consumed;
+                }
+                EventResult::Ignored
             }
             InputEvent::ScrollWheel(scroll) => {
                 if !scroll.position.x.is_finite()
@@ -1840,16 +3946,53 @@ impl View for TerminalPanelView {
                 let font = self.last_font.read().clone();
                 let line_h = font.line_height.max(1.0);
                 let layout = self.compute_layout(bounds, &font);
-                let target_id = layout
+                let target_pair = layout
                     .pane_rects
                     .iter()
                     .find(|(_, r)| r.contains(scroll.position))
-                    .map(|(id, _)| id.clone())
-                    .or_else(|| self.manager.active_terminal().map(|t| t.id.clone()));
+                    .map(|(id, r)| (id.clone(), *r))
+                    .or_else(|| {
+                        self.manager
+                            .active_terminal()
+                            .map(|t| (t.id.clone(), layout.pane_area_rect))
+                    });
 
-                let Some(id) = target_id else {
+                let Some((id, pane_rect)) = target_pair else {
                     return EventResult::Ignored;
                 };
+
+                // Forward mouse wheel to PTY apps with mouse reporting enabled (unless Shift held)
+                let wheel_vt = self.manager.terminal(&id).and_then(|t| {
+                    if t.has_pty()
+                        && !t.exited
+                        && t.input_modes().mouse_protocol != TerminalMouseProtocol::None
+                        && !scroll.modifiers.shift
+                        && scroll.delta_y != 0.0
+                    {
+                        self.point_to_cell(t, scroll.position, pane_rect, &font)
+                            .map(|(r, c, _)| (r as u16, c as u16))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((row_0, col_0)) = wheel_vt {
+                    let action = if scroll.delta_y > 0.0 {
+                        TerminalMouseAction::WheelUp
+                    } else {
+                        TerminalMouseAction::WheelDown
+                    };
+                    let mods = modifiers_to_terminal(scroll.modifiers);
+                    if let Some(term) = self.manager.terminal_mut(&id) {
+                        let _ = term.send_mouse_event(
+                            TerminalMouseButton::None,
+                            action,
+                            col_0,
+                            row_0,
+                            mods,
+                        );
+                    }
+                    return EventResult::Consumed;
+                }
 
                 if self.manager.terminal(&id).is_some_and(|t| t.has_pty()) {
                     let lines = (scroll.delta_y.abs() / line_h).ceil().max(1.0) as i32;
@@ -1899,16 +4042,243 @@ impl View for TerminalPanelView {
                     return EventResult::Ignored;
                 }
                 self.cursor_blink_visible = true;
-                let Some(term) = self.manager.active_terminal_mut() else {
+
+                // 1. Inline rename inside right-side Terminal Tabs sidebar
+                if let Some(rename_id) = self.tabs_sidebar.inline_rename_id.clone() {
+                    match key.key {
+                        KeyCode::Escape => {
+                            self.tabs_sidebar.cancel_rename();
+                        }
+                        KeyCode::Enter => {
+                            let buf = self.tabs_sidebar.inline_rename_buffer.clone();
+                            self.tabs_sidebar.cancel_rename();
+                            self.rename_terminal(&rename_id, Some(buf));
+                        }
+                        KeyCode::Backspace => {
+                            self.tabs_sidebar.inline_rename_buffer.pop();
+                        }
+                        _ => {
+                            if let Some(ch) = key_event_to_char(key) {
+                                self.tabs_sidebar.inline_rename_buffer.push(ch);
+                            }
+                        }
+                    }
+                    return EventResult::Consumed;
+                }
+
+                // 2. Find in Terminal bar (`Ctrl+F`)
+                if self.find.open {
+                    if key.modifiers.alt && !key.modifiers.ctrl && !key.modifiers.meta {
+                        match key.key {
+                            KeyCode::Char('c') | KeyCode::Char('C') => {
+                                self.find.options.case_sensitive = !self.find.options.case_sensitive;
+                                self.recompute_find_matches();
+                                return EventResult::Consumed;
+                            }
+                            KeyCode::Char('w') | KeyCode::Char('W') => {
+                                self.find.options.whole_word = !self.find.options.whole_word;
+                                self.recompute_find_matches();
+                                return EventResult::Consumed;
+                            }
+                            KeyCode::Char('r') | KeyCode::Char('R') => {
+                                self.find.options.regex = !self.find.options.regex;
+                                self.recompute_find_matches();
+                                return EventResult::Consumed;
+                            }
+                            _ => {}
+                        }
+                    }
+                    match key.key {
+                        KeyCode::Escape => {
+                            self.close_find();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Enter | KeyCode::F3 => {
+                            if key.modifiers.shift {
+                                self.find_prev();
+                            } else {
+                                self.find_next();
+                            }
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Backspace => {
+                            self.find.query.pop();
+                            self.recompute_find_matches();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('f') | KeyCode::Char('F')
+                            if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
+                        {
+                            self.open_find(None);
+                            return EventResult::Consumed;
+                        }
+                        _ => {
+                            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
+                                if let Some(ref text) = key.text {
+                                    let clean: String = text
+                                        .chars()
+                                        .filter(|c| !c.is_control() && *c != '\0')
+                                        .collect();
+                                    if !clean.is_empty() {
+                                        self.find.query.push_str(&clean);
+                                        self.recompute_find_matches();
+                                        if let Some(m) = self.find.active_match() {
+                                            if let Some(id) = self
+                                                .manager
+                                                .active_terminal()
+                                                .map(|t| t.id.clone())
+                                            {
+                                                self.scroll_terminal_to_abs_line(
+                                                    &id,
+                                                    m.abs_line.saturating_sub(1),
+                                                );
+                                            }
+                                        }
+                                        return EventResult::Consumed;
+                                    }
+                                }
+                                if let Some(ch) = key_event_to_char(key) {
+                                    self.find.query.push(ch);
+                                    self.recompute_find_matches();
+                                    return EventResult::Consumed;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Quick Fix popup menu navigation
+                if self.quick_fix_menu.open {
+                    match key.key {
+                        KeyCode::Escape => {
+                            self.quick_fix_menu.close();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown => {
+                            self.quick_fix_menu.select_next();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowUp => {
+                            self.quick_fix_menu.select_prev();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Enter => {
+                            let idx = self.quick_fix_menu.selected_index;
+                            self.apply_quick_fix(idx);
+                            return EventResult::Consumed;
+                        }
+                        _ => {
+                            self.quick_fix_menu.close();
+                        }
+                    }
+                }
+
+                // 4. Inline Terminal Suggest popup navigation
+                if self.suggest.visible {
+                    match key.key {
+                        KeyCode::Escape => {
+                            self.suggest.close();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown => {
+                            self.suggest.select_next();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowUp => {
+                            self.suggest.select_prev();
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Tab | KeyCode::Enter => {
+                            self.accept_suggest(None);
+                            return EventResult::Consumed;
+                        }
+                        _ => {
+                            self.suggest.close();
+                        }
+                    }
+                }
+
+                let Some((term_id, has_pty, exited, in_alt_screen, has_si_prompts)) =
+                    self.manager.active_terminal().map(|t| {
+                        (
+                            t.id.clone(),
+                            t.has_pty(),
+                            t.exited,
+                            t.grid().is_alt_screen(),
+                            t.shell_integration().active
+                                && !t.shell_integration().command_prompt_lines().is_empty(),
+                        )
+                    })
+                else {
                     return EventResult::Ignored;
                 };
-                let term_id = term.id.clone();
 
-                if term.has_pty() {
-                    if term.exited {
+                // 5. Global workbench terminal shortcuts (Copy/Paste, Find, Quick Fix, Suggest, Command Nav)
+                if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
+                    match key.key {
+                        KeyCode::Char('f') | KeyCode::Char('F') if !key.modifiers.shift => {
+                            self.open_find(None);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') if key.modifiers.shift => {
+                            let _ = self.copy_selection(Some(&term_id));
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('v') | KeyCode::Char('V') if key.modifiers.shift => {
+                            self.pending_events.push(TerminalPanelEvent::RequestPaste {
+                                terminal_id: term_id,
+                            });
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') if !key.modifiers.shift => {
+                            if self.get_selected_text(Some(&term_id)).is_some() {
+                                self.copy_selection(Some(&term_id));
+                                self.selections.remove(&term_id);
+                                return EventResult::Consumed;
+                            }
+                        }
+                        KeyCode::Char('.') if !key.modifiers.shift => {
+                            if self.open_quick_fixes(Some(&term_id), None) {
+                                return EventResult::Consumed;
+                            }
+                        }
+                        KeyCode::Space if !key.modifiers.shift && self.suggest_enabled && !in_alt_screen => {
+                            if self.trigger_suggest() {
+                                return EventResult::Consumed;
+                            }
+                        }
+                        KeyCode::ArrowUp if !in_alt_screen && has_si_prompts => {
+                            if key.modifiers.shift {
+                                self.select_to_previous_command();
+                            } else {
+                                self.navigate_previous_command();
+                            }
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown if !in_alt_screen && has_si_prompts => {
+                            if key.modifiers.shift {
+                                self.select_to_next_command();
+                            } else {
+                                self.navigate_next_command();
+                            }
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // 6. Live PTY keyboard & TUI input forwarding (DECCKM, Alt+key, F1–F12, Shift+Tab, Ctrl+Arrows)
+                if has_pty {
+                    if exited {
                         return EventResult::Ignored;
                     }
-                    if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
+                    if key.modifiers.meta {
+                        return EventResult::Ignored;
+                    }
+                    let Some(term) = self.manager.active_terminal_mut() else {
+                        return EventResult::Ignored;
+                    };
+                    if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.shift {
                         match key.key {
                             KeyCode::Char('c') | KeyCode::Char('C') => {
                                 let _ = term.send_ctrl_c();
@@ -1920,63 +4290,62 @@ impl View for TerminalPanelView {
                                 term.clear();
                                 self.scroll_offsets.insert(term_id.clone(), 0.0);
                                 self.auto_scroll.insert(term_id.clone(), true);
-                                self.last_action = Some(TerminalAction::ClearTerminal { id: term_id });
+                                self.selections.remove(&term_id);
+                                self.last_action =
+                                    Some(TerminalAction::ClearTerminal { id: term_id });
                                 return EventResult::Consumed;
                             }
-                            KeyCode::Char(c) if c.is_ascii_alphabetic() => {
-                                let ctrl_byte = (c.to_ascii_lowercase() as u8) - b'a' + 1;
-                                let _ = term.send_pty_input(&[ctrl_byte]);
+                            _ => {}
+                        }
+                    }
+                    // IME / shifted-punctuation UTF-8 text takes precedence when no Ctrl/Alt held
+                    if !key.modifiers.ctrl
+                        && !key.modifiers.alt
+                        && matches!(key.key, KeyCode::Char(_) | KeyCode::Space)
+                    {
+                        if let Some(ref text) = key.text {
+                            let filtered: String = text
+                                .chars()
+                                .filter(|&c| c != '\0' && !c.is_control())
+                                .collect();
+                            if !filtered.is_empty() {
+                                let _ = term.send_pty_str(&filtered);
+                                term.grid_mut().scroll_to_bottom();
+                                self.selections.remove(&term_id);
+                                self.command_nav_cursor.remove(&term_id);
                                 self.auto_scroll.insert(term_id, true);
                                 return EventResult::Consumed;
                             }
-                            _ => return EventResult::Ignored,
                         }
                     }
-                    if key.modifiers.alt || key.modifiers.meta {
-                        return EventResult::Ignored;
-                    }
-                    let seq: Option<&[u8]> = match key.key {
-                        KeyCode::Enter => Some(b"\r"),
-                        KeyCode::Backspace => Some(b"\x7f"),
-                        KeyCode::Delete => Some(b"\x1b[3~"),
-                        KeyCode::Tab => Some(b"\t"),
-                        KeyCode::Escape => Some(b"\x1b"),
-                        KeyCode::ArrowUp => Some(b"\x1b[A"),
-                        KeyCode::ArrowDown => Some(b"\x1b[B"),
-                        KeyCode::ArrowRight => Some(b"\x1b[C"),
-                        KeyCode::ArrowLeft => Some(b"\x1b[D"),
-                        KeyCode::Home => Some(b"\x1b[H"),
-                        KeyCode::End => Some(b"\x1b[F"),
-                        KeyCode::PageUp => Some(b"\x1b[5~"),
-                        KeyCode::PageDown => Some(b"\x1b[6~"),
-                        _ => None,
-                    };
-                    if let Some(bytes) = seq {
-                        let _ = term.send_pty_input(bytes);
+                    let tkey = key_code_to_terminal_key(&key.key);
+                    let tmods = modifiers_to_terminal(key.modifiers);
+                    if let Ok(Some(_)) = term.send_encoded_key(tkey, tmods) {
                         term.grid_mut().scroll_to_bottom();
                         let _ = term.poll_pty();
+                        self.selections.remove(&term_id);
+                        self.command_nav_cursor.remove(&term_id);
                         self.auto_scroll.insert(term_id, true);
                         return EventResult::Consumed;
                     }
-                    if let Some(ref text) = key.text {
-                        let filtered: String = text.chars().filter(|&c| c != '\0').collect();
-                        if !filtered.is_empty() {
-                            let _ = term.send_pty_str(&filtered);
-                            term.grid_mut().scroll_to_bottom();
-                            self.auto_scroll.insert(term_id, true);
-                            return EventResult::Consumed;
+                    if !key.modifiers.ctrl && !key.modifiers.alt {
+                        if let Some(ref text) = key.text {
+                            let filtered: String = text.chars().filter(|&c| c != '\0').collect();
+                            if !filtered.is_empty() {
+                                let _ = term.send_pty_str(&filtered);
+                                term.grid_mut().scroll_to_bottom();
+                                self.auto_scroll.insert(term_id, true);
+                                return EventResult::Consumed;
+                            }
                         }
-                    }
-                    if let Some(ch) = key_event_to_char(key) {
-                        let mut buf = [0u8; 4];
-                        let s = ch.encode_utf8(&mut buf);
-                        let _ = term.send_pty_str(s);
-                        term.grid_mut().scroll_to_bottom();
-                        self.auto_scroll.insert(term_id, true);
-                        return EventResult::Consumed;
                     }
                     return EventResult::Ignored;
                 }
+
+                // 7. Non-PTY headless mode keyboard handling
+                let Some(term) = self.manager.active_terminal_mut() else {
+                    return EventResult::Ignored;
+                };
 
                 if key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta {
                     match key.key {
@@ -1987,6 +4356,7 @@ impl View for TerminalPanelView {
                             term.clear();
                             self.scroll_offsets.insert(term_id.clone(), 0.0);
                             self.auto_scroll.insert(term_id.clone(), true);
+                            self.selections.remove(&term_id);
                             self.last_action = Some(TerminalAction::ClearTerminal { id: term_id });
                             return EventResult::Consumed;
                         }
@@ -2014,10 +4384,66 @@ impl View for TerminalPanelView {
                     return EventResult::Ignored;
                 }
 
+                // Shift+Arrow keyboard selection across output lines in headless mode
+                if key.modifiers.shift
+                    && matches!(
+                        key.key,
+                        KeyCode::ArrowLeft
+                            | KeyCode::ArrowRight
+                            | KeyCode::ArrowUp
+                            | KeyCode::ArrowDown
+                    )
+                    && !term.lines.is_empty()
+                {
+                    let last_line = term.lines.len() - 1;
+                    let cur = self.selections.get(&term_id).copied().unwrap_or_else(|| {
+                        let c = term.lines[last_line].chars().count();
+                        let pt = TerminalGridPoint::new(last_line, c);
+                        TerminalSelection::new(pt, pt, TerminalSelectionMode::Normal)
+                    });
+                    let mut focus = cur.focus;
+                    match key.key {
+                        KeyCode::ArrowLeft => {
+                            if focus.col > 0 {
+                                focus.col -= 1;
+                            } else if focus.abs_line > 0 {
+                                focus.abs_line -= 1;
+                                focus.col = term.lines[focus.abs_line].chars().count();
+                            }
+                        }
+                        KeyCode::ArrowRight => {
+                            let len = term.lines.get(focus.abs_line).map(|l| l.chars().count()).unwrap_or(0);
+                            if focus.col < len {
+                                focus.col += 1;
+                            } else if focus.abs_line < last_line {
+                                focus.abs_line += 1;
+                                focus.col = 0;
+                            }
+                        }
+                        KeyCode::ArrowUp => {
+                            focus.abs_line = focus.abs_line.saturating_sub(1);
+                            let len = term.lines.get(focus.abs_line).map(|l| l.chars().count()).unwrap_or(0);
+                            focus.col = focus.col.min(len);
+                        }
+                        KeyCode::ArrowDown => {
+                            focus.abs_line = (focus.abs_line + 1).min(last_line);
+                            let len = term.lines.get(focus.abs_line).map(|l| l.chars().count()).unwrap_or(0);
+                            focus.col = focus.col.min(len);
+                        }
+                        _ => {}
+                    }
+                    self.selections.insert(
+                        term_id,
+                        TerminalSelection::new(cur.anchor, focus, TerminalSelectionMode::Normal),
+                    );
+                    return EventResult::Consumed;
+                }
+
                 match key.key {
                     KeyCode::Enter => {
                         let cmd = term.input_buffer.clone();
                         let res = term.submit_input();
+                        self.selections.remove(&term_id);
                         self.auto_scroll.insert(term_id.clone(), true);
                         self.last_action = Some(TerminalAction::CommandExecuted {
                             terminal_id: term_id,
@@ -2843,5 +5269,411 @@ mod tests {
                 idx
             );
         }
+    }
+
+    #[test]
+    fn test_shell_integration_decorations_sticky_scroll_and_command_navigation() {
+        use rustcode_terminal::{CommandDecorationState, HeadlessPtyBackend};
+
+        let mut panel = TerminalPanelView::new();
+        let backend = HeadlessPtyBackend::new(6, 60);
+        let stream = concat!(
+            "\x1b]633;A\x07$ \x1b]633;B\x07\x1b]633;E;echo first\x07\x1b]633;C\x07first_out\r\n\x1b]633;D;0\x07",
+            "\x1b]633;A\x07$ \x1b]633;B\x07\x1b]633;E;cargo build\x07\x1b]633;C\x07",
+            "l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nl8\r\n",
+            "error: no such command: `biuld`\r\nDid you mean `build`?\r\n",
+            "\x1b]633;D;101\x07",
+            "\x1b]633;A\x07$ \x1b]633;B\x07",
+        );
+        backend.push_output(stream.as_bytes());
+        {
+            let term = panel.manager.active_terminal_mut().unwrap();
+            term.resize(6, 60).unwrap();
+            term.attach_pty(Box::new(backend));
+        }
+        panel.poll_all_ptys();
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 140.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+
+        // Scroll mid-way through cargo build output -> sticky scroll pins `cargo build`
+        let tid = panel.manager.active_terminal().unwrap().id.clone();
+        panel.scroll_terminal_to_abs_line(&tid, 4);
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("cargo build"), "sticky scroll header should render active command");
+
+        // Click sticky scroll jumps back to prompt start line
+        let sticky_target = panel
+            .click_targets
+            .read()
+            .iter()
+            .find(|(_, t)| matches!(t, TerminalClickTarget::StickyScrollJump { .. }))
+            .cloned()
+            .expect("sticky scroll click target");
+        let sc = Point::new(
+            sticky_target.0.min_x() + 20.0,
+            sticky_target.0.min_y() + 6.0,
+        );
+        assert_eq!(
+            panel.handle_event(&InputEvent::MouseDown(MouseEvent::new(sc, MouseButton::Left)), bounds),
+            EventResult::Consumed
+        );
+        let top_after_jump = panel.manager.terminal(&tid).unwrap().grid().viewport_top_abs_line();
+        assert_eq!(top_after_jump, 1);
+
+        // Render at top -> both pass (line 0) and fail (line 1) command decorations are visible
+        panel.scroll_terminal_to_abs_line(&tid, 0);
+        let mut top_scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut top_scene);
+        let decs = panel.visible_command_decorations();
+        assert!(decs.iter().any(|d| d.state == CommandDecorationState::Success && d.exit_code == Some(0)));
+        assert!(decs.iter().any(|d| d.state == CommandDecorationState::Error && d.exit_code == Some(101) && d.tooltip.contains("101")));
+
+        // Ctrl+Up / Ctrl+Down command navigation + Ctrl+Shift+Up selection
+        let ctrl = Modifiers { ctrl: true, shift: false, alt: false, meta: false };
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, alt: false, meta: false };
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, ctrl)), bounds);
+        let jumped = panel.navigate_next_command();
+        assert!(jumped.is_some());
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, ctrl_shift)), bounds);
+        assert!(panel.get_selected_text(None).is_some());
+    }
+
+    #[test]
+    fn test_quick_fixes_and_inline_suggest_workflow() {
+        use rustcode_terminal::HeadlessPtyBackend;
+
+        let mut panel = TerminalPanelView::new();
+        let backend = HeadlessPtyBackend::new(12, 80);
+        let handle = backend.clone();
+        let fail_stream = concat!(
+            "\x1b]633;A\x07$ \x1b]633;B\x07\x1b]633;E;git push\x07\x1b]633;C\x07",
+            "fatal: The current branch feat/x has no upstream branch.\r\n",
+            "    git push --set-upstream origin feat/x\r\n",
+            "\x1b]633;D;128\x07",
+        );
+        backend.push_output(fail_stream.as_bytes());
+        panel.manager.active_terminal_mut().unwrap().attach_pty(Box::new(backend));
+        panel.poll_all_ptys();
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 640.0, 240.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+
+        // Ctrl+. opens quick-fix menu, Enter applies fix to PTY stdin
+        let ctrl = Modifiers { ctrl: true, shift: false, alt: false, meta: false };
+        assert_eq!(
+            panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), ctrl)), bounds),
+            EventResult::Consumed
+        );
+        assert!(panel.quick_fix_menu.open);
+        let mut qf_scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut qf_scene);
+        assert!(qf_scene.contains_text("Quick Fixes"));
+
+        assert_eq!(
+            panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())), bounds),
+            EventResult::Consumed
+        );
+        assert!(!panel.quick_fix_menu.open);
+        let sent = String::from_utf8_lossy(&handle.written_input()).to_string();
+        assert!(sent.contains("git push --set-upstream origin feat/x\r"));
+        assert!(panel
+            .take_pending_events()
+            .iter()
+            .any(|e| matches!(e, TerminalPanelEvent::QuickFixApplied { .. })));
+
+        // Inline suggest popup in headless prompt mode with history + workspace paths
+        let mut hpanel = TerminalPanelView::new();
+        hpanel.workspace_paths = vec!["src/main.rs".to_string(), "src/lib.rs".to_string()];
+        hpanel.manager.active_terminal_mut().unwrap().command_history =
+            vec!["cargo clippy --all-targets".to_string()];
+        hpanel.manager.active_terminal_mut().unwrap().insert_str("car");
+        assert_eq!(
+            hpanel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Space, ctrl)), bounds),
+            EventResult::Consumed
+        );
+        assert!(hpanel.suggest.visible);
+        let mut s_scene = Scene::new();
+        hpanel.render(bounds, &theme, &font, &mut s_scene);
+        assert!(s_scene.contains_text("cargo clippy --all-targets"));
+        hpanel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())), bounds);
+        assert_eq!(
+            hpanel.manager.active_terminal().unwrap().input_buffer,
+            "cargo clippy --all-targets"
+        );
+    }
+
+    #[test]
+    fn test_selection_clipboard_ctrl_c_and_bracketed_paste() {
+        use rustcode_platform::render::MouseMoveEvent;
+        use rustcode_terminal::HeadlessPtyBackend;
+
+        let mut panel = TerminalPanelView::new();
+        let backend = HeadlessPtyBackend::new(10, 60);
+        let handle = backend.clone();
+        backend.push_output(b"\x1b[?2004halpha beta_word gamma\r\nsecond line here\r\n");
+        panel.manager.active_terminal_mut().unwrap().attach_pty(Box::new(backend));
+        panel.poll_all_ptys();
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 220.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+
+        // Double-click inside `beta_word` (row 0, col ~8)
+        let word_pt = Point::new(10.0 + 8.0 * font.char_width + 1.0, 26.0 + 4.0 + 2.0);
+        panel.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(word_pt, MouseButton::Left).with_click_count(2)),
+            bounds,
+        );
+        assert_eq!(panel.get_selected_text(None).as_deref(), Some("beta_word"));
+
+        // Ctrl+C copies selection WITHOUT sending SIGINT (\x03)
+        let ctrl = Modifiers { ctrl: true, shift: false, alt: false, meta: false };
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('c'), ctrl)), bounds);
+        assert_eq!(panel.last_copied_text.as_deref(), Some("beta_word"));
+        assert!(handle.signals().is_empty(), "Ctrl+C with selection must not send SIGINT");
+        assert!(panel.get_selected_text(None).is_none());
+
+        // Second Ctrl+C with empty selection sends SIGINT (\x03)
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('c'), ctrl)), bounds);
+        assert_eq!(handle.signals(), vec![TerminalSignal::Interrupt]);
+
+        // Triple-click selects whole line; Ctrl+Shift+C copies without clearing or SIGINT
+        panel.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(word_pt, MouseButton::Left).with_click_count(3)),
+            bounds,
+        );
+        assert_eq!(
+            panel.get_selected_text(None).as_deref(),
+            Some("alpha beta_word gamma")
+        );
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, alt: false, meta: false };
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('c'), ctrl_shift)), bounds);
+        assert_eq!(handle.signals().len(), 1);
+        assert_eq!(
+            panel.last_copied_text.as_deref(),
+            Some("alpha beta_word gamma")
+        );
+
+        // Alt+drag rectangular selection across rows 0..=1, cols 0..5
+        let alt = Modifiers { ctrl: false, shift: false, alt: true, meta: false };
+        let p0 = Point::new(10.0 + 0.1, 26.0 + 4.0 + 1.0);
+        let p1 = Point::new(10.0 + 5.0 * font.char_width + 0.1, 26.0 + 4.0 + font.line_height + 1.0);
+        panel.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(p0, MouseButton::Left).with_modifiers(alt)),
+            bounds,
+        );
+        panel.handle_event(&InputEvent::MouseMove(MouseMoveEvent { position: p1 }), bounds);
+        panel.handle_event(&InputEvent::MouseUp(MouseEvent::new(p1, MouseButton::Left)), bounds);
+        assert_eq!(panel.get_selected_text(None).as_deref(), Some("alpha\nsecon"));
+
+        // Ctrl+Shift+V requests paste; paste_text wraps with DECSET 2004 bracketed paste markers
+        panel.take_pending_events();
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('v'), ctrl_shift)), bounds);
+        assert!(panel
+            .take_pending_events()
+            .iter()
+            .any(|e| matches!(e, TerminalPanelEvent::RequestPaste { .. })));
+
+        let _ = handle.take_written_input();
+        panel.paste_text("line1\nline2").unwrap();
+        assert_eq!(handle.written_input(), b"\x1b[200~line1\nline2\x1b[201~");
+    }
+
+    #[test]
+    fn test_find_in_terminal_and_hyperlinks_and_tui_modes() {
+        use rustcode_platform::render::MouseMoveEvent;
+        use rustcode_terminal::HeadlessPtyBackend;
+
+        let mut panel = TerminalPanelView::new();
+        let backend = HeadlessPtyBackend::new(10, 80);
+        let handle = backend.clone();
+        backend.push_output(
+            b"Error Foo foo foobar at src/lib.rs:14:2\r\nVisit https://rust-lang.org/learn.\r\n\x1b]8;id=l1;https://example.com\x07link\x1b]8;;\x07\r\n",
+        );
+        panel.manager.active_terminal_mut().unwrap().attach_pty(Box::new(backend));
+        panel.poll_all_ptys();
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 720.0, 240.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+
+        // Ctrl+F opens Find bar, types `foo`, checks case/whole-word/regex modes
+        let ctrl = Modifiers { ctrl: true, shift: false, alt: false, meta: false };
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('f'), ctrl)), bounds);
+        assert!(panel.find.open);
+        for ch in "foo".chars() {
+            panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())), bounds);
+        }
+        assert_eq!(panel.find.matches.len(), 3);
+        let alt = Modifiers { ctrl: false, shift: false, alt: true, meta: false };
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('c'), alt)), bounds);
+        assert_eq!(panel.find.matches.len(), 2);
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('w'), alt)), bounds);
+        assert_eq!(panel.find.matches.len(), 1);
+        // Regex mode
+        panel.find.options.whole_word = false;
+        panel.find.options.regex = true;
+        panel.find.query = r"lib\.rs:\d+:\d+".to_string();
+        panel.recompute_find_matches();
+        assert_eq!(panel.find.matches.len(), 1);
+        let mut find_scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut find_scene);
+        assert!(find_scene.contains_text("1/1"));
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())), bounds);
+        assert!(!panel.find.open);
+
+        // Hover and Ctrl+Click file:line:col link (row 0, col 26 -> `src/lib.rs:14:2`)
+        let file_pt = Point::new(10.0 + 26.0 * font.char_width + 1.0, 26.0 + 4.0 + 2.0);
+        panel.handle_event(&InputEvent::MouseMove(MouseMoveEvent { position: file_pt }), bounds);
+        assert!(panel.hovered_link.is_some());
+        assert_eq!(panel.cursor_shape_at(file_pt, bounds), CursorShape::Pointer);
+        panel.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(file_pt, MouseButton::Left).with_modifiers(ctrl)),
+            bounds,
+        );
+        let evs = panel.take_pending_events();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            TerminalPanelEvent::OpenFileLink { path, line: Some(14), column: Some(2) } if path == "src/lib.rs"
+        )));
+
+        // Ctrl+Click OSC 8 link (row 2, col 1 -> `https://example.com`)
+        let osc8_pt = Point::new(10.0 + 1.0 * font.char_width + 1.0, 26.0 + 4.0 + 2.0 * font.line_height + 2.0);
+        panel.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(osc8_pt, MouseButton::Left).with_modifiers(ctrl)),
+            bounds,
+        );
+        assert!(panel.take_pending_events().iter().any(|e| matches!(
+            e,
+            TerminalPanelEvent::OpenUrl { url } if url == "https://example.com"
+        )));
+
+        // Enable DECCKM + SGR mouse mode and verify Alt+x, F12, Shift+Tab, ArrowUp, Ctrl+Right, mouse press/wheel
+        handle.push_output(b"\x1b[?1h\x1b[?1000h\x1b[?1006h");
+        panel.poll_all_ptys();
+        let _ = handle.take_written_input();
+        let shift = Modifiers { ctrl: false, shift: true, alt: false, meta: false };
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none())), bounds);
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, ctrl)), bounds);
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, shift)), bounds);
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('x'), alt)), bounds);
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::F12, Modifiers::none())), bounds);
+        assert_eq!(handle.take_written_input(), b"\x1bOA\x1b[1;5C\x1b[Z\x1bx\x1b[24~");
+
+        // Send Insert via send_terminal_key
+        panel.send_terminal_key(TerminalKey::Insert, TerminalKeyModifiers::none()).unwrap();
+        assert_eq!(handle.take_written_input(), b"\x1b[2~");
+
+        // Mouse press + release + wheel encoded as SGR 1006
+        let cell_pt = Point::new(10.0 + 3.0 * font.char_width + 1.0, 26.0 + 4.0 + font.line_height + 2.0);
+        panel.handle_event(&InputEvent::MouseDown(MouseEvent::new(cell_pt, MouseButton::Left)), bounds);
+        panel.handle_event(&InputEvent::MouseUp(MouseEvent::new(cell_pt, MouseButton::Left)), bounds);
+        panel.handle_event(&InputEvent::ScrollWheel(ScrollEvent::new(cell_pt, 0.0, 20.0)), bounds);
+        assert_eq!(
+            handle.take_written_input(),
+            b"\x1b[<0;4;2M\x1b[<0;4;2m\x1b[<64;4;2M"
+        );
+    }
+
+    #[test]
+    fn test_profiles_sidebar_resizable_splits_editor_area_and_stale_env() {
+        use rustcode_ext_host::env::{EnvVarMutator, EnvVarMutatorOptions, EnvVarMutatorType};
+        use rustcode_platform::render::MouseMoveEvent;
+
+        let mut panel = TerminalPanelView::new();
+        let env_mgr = Arc::new(ExtHostEnvVarManager::new());
+        panel.set_env_var_manager(Some(env_mgr.clone()));
+
+        // Configure custom profile and verify spawn applies icon/color/name
+        let profiles_json = serde_json::json!({
+            "Custom Shell": {
+                "path": "sh",
+                "args": ["-i"],
+                "icon": "beaker",
+                "color": "terminal.ansiGreen",
+                "overrideName": true
+            }
+        });
+        panel.configure_profiles_from_json(Some(&profiles_json), Some("Custom Shell".to_string()));
+        let prof_tid = panel.create_terminal_from_profile("Custom Shell", None).unwrap();
+        let pt = panel.manager.terminal(&prof_tid).unwrap();
+        assert_eq!(pt.icon.as_deref(), Some("beaker"));
+        assert_eq!(pt.color.as_deref(), Some("terminal.ansiGreen"));
+        assert_eq!(pt.display_title(), "Custom Shell");
+
+        // Mutating extension env makes existing terminal stale; relaunch clears badge
+        env_mgr.upsert_mutator(
+            "ext.env",
+            None,
+            true,
+            EnvVarMutator {
+                variable: "DEMO_VAR".to_string(),
+                mutator_type: EnvVarMutatorType::Replace,
+                value: "42".to_string(),
+                options: EnvVarMutatorOptions::default(),
+            },
+        );
+        let badge = panel.stale_env_badge(&prof_tid).expect("stale env badge");
+        assert!(badge.affected_variables.contains(&"DEMO_VAR".to_string()));
+        panel.relaunch_terminal_with_fresh_env(&prof_tid).unwrap();
+        assert!(panel.stale_env_badge(&prof_tid).is_none());
+
+        // Right-side Terminal Tabs sidebar shows automatically with >1 terminal
+        assert!(panel.tabs_sidebar_visible());
+        panel.split_active_terminal();
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 260.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let mut scene = Scene::new();
+        panel.render(bounds, &theme, &font, &mut scene);
+
+        // Drag horizontal split divider to ~70%
+        let div_rect = panel
+            .click_targets
+            .read()
+            .iter()
+            .find(|(_, t)| matches!(t, TerminalClickTarget::SplitDivider { .. }))
+            .unwrap()
+            .0;
+        let div_center = Point::new(div_rect.min_x() + div_rect.width() * 0.5, div_rect.min_y() + 40.0);
+        assert_eq!(panel.cursor_shape_at(div_center, bounds), CursorShape::ColResize);
+        panel.handle_event(&InputEvent::MouseDown(MouseEvent::new(div_center, MouseButton::Left)), bounds);
+        let pane_area_w = 900.0 - panel.tabs_sidebar.width;
+        let drag_to = Point::new(pane_area_w * 0.7, div_center.y);
+        panel.handle_event(&InputEvent::MouseMove(MouseMoveEvent { position: drag_to }), bounds);
+        panel.handle_event(&InputEvent::MouseUp(MouseEvent::new(drag_to, MouseButton::Left)), bounds);
+        let ratio0 = panel.manager.active_tab().unwrap().normalized_ratios()[0];
+        assert!((ratio0 - 0.7).abs() < 0.05, "ratio0={ratio0}");
+
+        // Inline rename via sidebar state
+        panel.tabs_sidebar.begin_rename(prof_tid.clone(), "Old".to_string());
+        for _ in 0..3 {
+            panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Backspace, Modifiers::none())), bounds);
+        }
+        for ch in "API".chars() {
+            panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())), bounds);
+        }
+        panel.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())), bounds);
+        assert_eq!(panel.manager.terminal(&prof_tid).unwrap().display_title(), "API");
+
+        // Move terminal to editor area, render standalone editor terminal, and move back
+        assert!(panel.move_terminal_to_editor(&prof_tid));
+        assert_eq!(panel.editor_terminal_descriptors().len(), 1);
+        let mut ed_scene = Scene::new();
+        assert!(panel.render_editor_terminal(&prof_tid, bounds, true, &theme, &font, &mut ed_scene));
+        assert!(!ed_scene.nodes().is_empty());
+        assert!(panel.move_terminal_to_panel(&prof_tid));
+        assert!(panel.editor_terminal_descriptors().is_empty());
+
+        // Toggle tabs sidebar off
+        assert!(!panel.toggle_tabs_sidebar());
     }
 }

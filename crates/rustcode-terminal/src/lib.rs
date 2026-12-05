@@ -4,15 +4,52 @@
 //! `alacritty_terminal` VT100/xterm grid emulation, and split/tab views.
 
 pub mod grid;
+pub mod osc633_engine;
+pub mod osc633_terminal;
+pub mod profiles;
 pub mod pty;
+pub mod quick_fix;
+pub mod selection;
+pub mod session_store;
 pub mod shell_integration;
+pub mod suggest;
 
-pub use grid::{TerminalCell, TerminalCellGrid, TerminalGridSnapshot};
+pub use grid::{
+    TerminalCell, TerminalCellGrid, TerminalColorPalette, TerminalGridSnapshot, TerminalOsc8Span,
+};
+pub use osc633_engine::{
+    detect_terminal_links, encode_bracketed_paste, encode_vt_key, encode_vt_mouse,
+    is_safe_osc8_uri, parse_osc633_payload, parse_osc8_payload, unescape_osc633,
+    DetectedTerminalLink, Osc633Sequence, Osc8HyperlinkEvent, TerminalInputModes, TerminalKey,
+    TerminalKeyModifiers, TerminalLinkTarget, TerminalMouseAction, TerminalMouseButton,
+    TerminalMouseProtocol,
+};
+pub use profiles::{
+    TerminalProfile, TerminalProfilePlatform, TerminalProfileRegistry, UserTerminalProfileOverride,
+};
 pub use pty::{
     HeadlessPtyBackend, PortablePtyBackend, PtyBackend, PtySpawnConfig, TerminalSignal,
 };
+pub use quick_fix::{detect_quick_fixes, QuickFixKind, TerminalQuickFix};
+pub use selection::{
+    find_literal_matches, word_bounds_at, TerminalFindMatch, TerminalFindOptions,
+    TerminalGridPoint, TerminalSelection, TerminalSelectionMode, DEFAULT_WORD_SEPARATORS,
+};
+pub use session_store::{
+    LivePtySession, LiveSessionRegistry, PersistedTerminalSession, PersistedTerminalStore,
+    PersistedTerminalTab, SessionRestoreReport, TerminalAppearance, TerminalLocation,
+    TerminalSessionStore, DEFAULT_PERSISTED_SCROLLBACK, SESSION_STORE_VERSION,
+};
 pub use shell_integration::{
-    Osc633Parser, ShellExecutionRecord, ShellIntegrationEvent, TerminalShellIntegrationState,
+    locate_shell_integration_path, locate_shell_integration_path_by_name,
+    prepare_shell_integration_launch, shell_integration_script_content, CommandDecorationInfo,
+    CommandDecorationState, IntegrationShell, Osc633Parser, ShellExecutionRecord,
+    ShellIntegrationConfig, ShellIntegrationEvent, ShellIntegrationLaunch, StickyCommandInfo,
+    TerminalShellIntegrationState,
+};
+pub use suggest::{
+    analyze_suggest_token, compute_suggestions, TerminalSuggestItem, TerminalSuggestKind,
+    TerminalSuggestState,
 };
 
 use parking_lot::Mutex as FastMutex;
@@ -260,16 +297,92 @@ pub struct CommandExecutionResult {
     pub exited: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Orientation of split panes within a single [`TerminalTab`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SplitOrientation {
+    /// Panes laid out side-by-side (left to right), matching VS Code bottom-panel splits.
+    #[default]
+    Horizontal,
+    /// Panes stacked top-to-bottom.
+    Vertical,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalTab {
     pub id: String,
     pub pane_ids: Vec<String>,
     pub active_pane_index: usize,
+    #[serde(default)]
+    pub split_orientation: SplitOrientation,
+    /// Fractional size of each pane in `pane_ids` (normalized to sum to `1.0`).
+    #[serde(default)]
+    pub split_ratios: Vec<f32>,
 }
 
 impl TerminalTab {
+    pub const MIN_PANE_RATIO: f32 = 0.1;
+
     pub fn active_pane_id(&self) -> Option<&str> {
         self.pane_ids.get(self.active_pane_index).map(|s| s.as_str())
+    }
+
+    /// Return normalized pane ratios matching `pane_ids.len()` and summing to `1.0`.
+    pub fn normalized_ratios(&self) -> Vec<f32> {
+        let n = self.pane_ids.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if self.split_ratios.len() != n {
+            return vec![1.0 / n as f32; n];
+        }
+        let cleaned: Vec<f32> = self
+            .split_ratios
+            .iter()
+            .map(|&r| if r.is_finite() && r > 0.0 { r } else { 1.0 / n as f32 })
+            .collect();
+        let sum: f32 = cleaned.iter().sum();
+        if sum <= 0.0 || !sum.is_finite() {
+            vec![1.0 / n as f32; n]
+        } else {
+            cleaned.into_iter().map(|r| r / sum).collect()
+        }
+    }
+
+    pub fn sync_equal_ratios(&mut self) {
+        let n = self.pane_ids.len();
+        self.split_ratios = if n == 0 {
+            Vec::new()
+        } else {
+            vec![1.0 / n as f32; n]
+        };
+    }
+
+    /// Adjust the divider between pane `divider_index` and `divider_index + 1` by `delta_fraction`
+    /// (positive grows pane `divider_index` and shrinks `divider_index + 1`).
+    pub fn resize_divider_by(&mut self, divider_index: usize, delta_fraction: f32) -> bool {
+        if !delta_fraction.is_finite() || divider_index + 1 >= self.pane_ids.len() {
+            return false;
+        }
+        let mut ratios = self.normalized_ratios();
+        let pair_sum = ratios[divider_index] + ratios[divider_index + 1];
+        let min_r = Self::MIN_PANE_RATIO.min(pair_sum * 0.45);
+        let new_left = (ratios[divider_index] + delta_fraction).clamp(min_r, pair_sum - min_r);
+        let new_right = (pair_sum - new_left).max(min_r);
+        ratios[divider_index] = new_left;
+        ratios[divider_index + 1] = new_right;
+        self.split_ratios = ratios;
+        true
+    }
+
+    /// Set the exact cumulative position (`0.0..1.0`) of the divider between `divider_index` and `divider_index + 1`.
+    pub fn set_divider_position(&mut self, divider_index: usize, position_fraction: f32) -> bool {
+        if !position_fraction.is_finite() || divider_index + 1 >= self.pane_ids.len() {
+            return false;
+        }
+        let ratios = self.normalized_ratios();
+        let prefix: f32 = ratios[..=divider_index].iter().sum();
+        self.resize_divider_by(divider_index, position_fraction - prefix)
     }
 }
 
@@ -307,8 +420,29 @@ pub struct TerminalInstance {
     pub rows: u16,
     #[serde(default = "default_cols")]
     pub cols: u16,
+    #[serde(default)]
+    pub shell_args: Vec<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub custom_title: Option<String>,
+    #[serde(default)]
+    pub location: TerminalLocation,
+    #[serde(default)]
+    pub is_transient: bool,
+    /// `ExtHostEnvVarManager::revision()` observed when this terminal was spawned.
+    #[serde(default)]
+    pub env_revision_at_spawn: u64,
+    #[serde(default)]
+    pub shell_integration_script_path: Option<PathBuf>,
     #[serde(skip)]
     grid: TerminalCellGrid,
+    #[serde(skip)]
+    last_evicted_lines: usize,
     #[serde(skip)]
     pty: Option<Arc<FastMutex<Box<dyn PtyBackend>>>>,
     #[serde(default)]
@@ -360,7 +494,17 @@ impl Clone for TerminalInstance {
             env_vars: self.env_vars.clone(),
             rows: self.rows,
             cols: self.cols,
+            shell_args: self.shell_args.clone(),
+            profile_id: self.profile_id.clone(),
+            icon: self.icon.clone(),
+            color: self.color.clone(),
+            custom_title: self.custom_title.clone(),
+            location: self.location,
+            is_transient: self.is_transient,
+            env_revision_at_spawn: self.env_revision_at_spawn,
+            shell_integration_script_path: self.shell_integration_script_path.clone(),
             grid,
+            last_evicted_lines: self.last_evicted_lines,
             pty: self.pty.clone(),
             shell_integration: self.shell_integration.clone(),
             osc633_parser: Osc633Parser::new(),
@@ -442,15 +586,162 @@ impl TerminalInstance {
             env_vars: BTreeMap::new(),
             rows: DEFAULT_TERMINAL_ROWS,
             cols: DEFAULT_TERMINAL_COLS,
+            shell_args: Vec::new(),
+            profile_id: None,
+            icon: None,
+            color: None,
+            custom_title: None,
+            location: TerminalLocation::Panel,
+            is_transient: false,
+            env_revision_at_spawn: 0,
+            shell_integration_script_path: None,
             grid: TerminalCellGrid::new(
                 DEFAULT_TERMINAL_ROWS,
                 DEFAULT_TERMINAL_COLS,
                 DEFAULT_MAX_SCROLLBACK,
             ),
+            last_evicted_lines: 0,
             pty: None,
             shell_integration: TerminalShellIntegrationState::default(),
             osc633_parser: Osc633Parser::new(),
         }
+    }
+
+    pub fn display_title(&self) -> &str {
+        self.custom_title
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(self.title.as_str())
+    }
+
+    pub fn rename(&mut self, custom_title: Option<String>) {
+        self.custom_title = custom_title.and_then(|s| {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        });
+    }
+
+    pub fn set_icon(&mut self, icon: Option<String>) {
+        self.icon = icon.and_then(|s| (!s.trim().is_empty()).then_some(s));
+    }
+
+    pub fn set_color(&mut self, color: Option<String>) {
+        self.color = color.and_then(|s| (!s.trim().is_empty()).then_some(s));
+    }
+
+    /// Replace the attached PTY handle directly (used when reattaching from [`LiveSessionRegistry`]).
+    pub fn set_pty_handle(&mut self, pty: Arc<FastMutex<Box<dyn PtyBackend>>>) {
+        let _ = pty.lock().resize(self.rows.max(1), self.cols.max(1));
+        self.exited = !pty.lock().is_alive();
+        self.pty = Some(pty);
+    }
+
+    /// Detach and return the underlying PTY handle without dropping/killing the child process.
+    pub fn detach_pty_handle(&mut self) -> Option<Arc<FastMutex<Box<dyn PtyBackend>>>> {
+        self.pty.take()
+    }
+
+    /// Replay a persisted scrollback snapshot into `lines` and the VT cell grid.
+    pub fn restore_scrollback_snapshot(&mut self, snapshot_lines: &[String]) {
+        self.lines = snapshot_lines.to_vec();
+        self.trim_scrollback();
+        if !self.lines.is_empty() {
+            let payload = self.lines.join("\r\n");
+            self.grid.feed_bytes(payload.as_bytes());
+            self.grid.feed_bytes(b"\r\n");
+            self.last_evicted_lines = self.grid.evicted_lines();
+        }
+    }
+
+    /// Return the full line buffer (scrollback + viewport rows) for selection, find, and sticky scroll.
+    pub fn all_text_lines(&self) -> Vec<String> {
+        if self.has_pty() {
+            self.grid.all_lines()
+        } else {
+            self.lines.clone()
+        }
+    }
+
+    /// Tail-trimmed full line buffer suitable for persistence snapshots.
+    pub fn all_text_lines_trimmed(&self) -> Vec<String> {
+        if self.has_pty() {
+            self.grid.all_non_empty_tail_trimmed_lines()
+        } else {
+            self.lines.clone()
+        }
+    }
+
+    pub fn input_modes(&self) -> TerminalInputModes {
+        self.grid.input_modes()
+    }
+
+    /// Send pasted clipboard text, wrapping in `\x1b[200~`..`\x1b[201~` when `DECSET 2004` is active.
+    pub fn send_paste(&mut self, text: &str) -> Result<(), String> {
+        if self.exited {
+            return Err("Terminal process has exited".to_string());
+        }
+        if self.has_pty() {
+            let encoded = encode_bracketed_paste(text, self.grid.is_bracketed_paste());
+            self.send_pty_input(&encoded)
+        } else {
+            self.insert_str(text);
+            Ok(())
+        }
+    }
+
+    /// Encode and forward a logical key event honoring DECCKM application cursor mode.
+    pub fn send_encoded_key(
+        &mut self,
+        key: TerminalKey,
+        modifiers: TerminalKeyModifiers,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if self.exited {
+            return Err("Terminal process has exited".to_string());
+        }
+        let app_cursor = self.grid.is_app_cursor();
+        let Some(bytes) = encode_vt_key(key, modifiers, app_cursor) else {
+            return Ok(None);
+        };
+        if self.has_pty() {
+            self.send_pty_input(&bytes)?;
+        }
+        Ok(Some(bytes))
+    }
+
+    /// Encode and forward a mouse event if X10 or SGR (`1006`) mouse reporting is active.
+    pub fn send_mouse_event(
+        &mut self,
+        button: TerminalMouseButton,
+        action: TerminalMouseAction,
+        col_0: u16,
+        row_0: u16,
+        modifiers: TerminalKeyModifiers,
+    ) -> Result<Option<Vec<u8>>, String> {
+        if self.exited || !self.has_pty() {
+            return Ok(None);
+        }
+        let modes = self.grid.input_modes();
+        let Some(bytes) = encode_vt_mouse(
+            modes.mouse_protocol,
+            modes.sgr_mouse,
+            button,
+            action,
+            col_0,
+            row_0,
+            modifiers,
+        ) else {
+            return Ok(None);
+        };
+        self.send_pty_input(&bytes)?;
+        Ok(Some(bytes))
+    }
+
+    pub fn is_env_stale(&self, current_env_revision: u64) -> bool {
+        current_env_revision != self.env_revision_at_spawn
     }
 
     pub fn new_pty(
@@ -480,6 +771,15 @@ impl TerminalInstance {
     }
 
     pub fn spawn_pty_shell(&mut self, rows: u16, cols: u16) -> Result<(), String> {
+        self.spawn_pty_shell_with_integration(rows, cols, None)
+    }
+
+    pub fn spawn_pty_shell_with_integration(
+        &mut self,
+        rows: u16,
+        cols: u16,
+        integration: Option<&ShellIntegrationConfig>,
+    ) -> Result<(), String> {
         let rows = rows.max(1);
         let cols = cols.max(1);
         let shell_opt = if self.shell.trim().is_empty() {
@@ -487,8 +787,34 @@ impl TerminalInstance {
         } else {
             Some(self.shell.as_str())
         };
-        let backend =
-            PortablePtyBackend::spawn_shell(shell_opt, Some(&self.cwd), &self.env_vars, rows, cols)?;
+        if let Some(cfg) = integration {
+            let resolved = resolve_shell_program(shell_opt.unwrap_or(""));
+            let launch = prepare_shell_integration_launch(&resolved, &self.shell_args, &self.env_vars, cfg);
+            self.shell_integration_script_path = launch.script_path;
+            if let Some(ref nonce) = cfg.nonce {
+                self.shell_integration.expected_nonce = Some(nonce.clone());
+            }
+            let mut spawn_cfg = PtySpawnConfig::new(resolved)
+                .with_args(launch.args)
+                .with_env(launch.env)
+                .with_size(rows, cols);
+            spawn_cfg.cwd = Some(self.cwd.clone());
+            let backend = PortablePtyBackend::spawn_command(spawn_cfg)?;
+            self.rows = rows;
+            self.cols = cols;
+            self.grid.resize(rows, cols);
+            self.attach_pty(Box::new(backend));
+            return Ok(());
+        }
+        let backend = PortablePtyBackend::spawn_shell_with_integration(
+            shell_opt,
+            &self.shell_args,
+            Some(&self.cwd),
+            &self.env_vars,
+            rows,
+            cols,
+            None,
+        )?;
         self.rows = rows;
         self.cols = cols;
         self.grid.resize(rows, cols);
@@ -531,13 +857,55 @@ impl TerminalInstance {
         self.grid.scroll_display(delta);
     }
 
+    fn ingest_vt_bytes(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let start_line = self.grid.cursor_abs_line();
+        let prev_exec_count = self.shell_integration.executions.len();
+        self.osc633_parser
+            .feed_bytes_with_line(bytes, &mut self.shell_integration, Some(start_line));
+        self.grid.feed_bytes(bytes);
+
+        let now_evicted = self.grid.evicted_lines();
+        if now_evicted > self.last_evicted_lines {
+            let delta = now_evicted - self.last_evicted_lines;
+            self.last_evicted_lines = now_evicted;
+            self.shell_integration.adjust_line_indices_for_trim(delta);
+        }
+
+        // Sync cwd, history, title, and last_exit_code from live shell integration & OSC 0/2.
+        if let Some(ref si_cwd) = self.shell_integration.cwd {
+            let p = PathBuf::from(si_cwd);
+            if !si_cwd.is_empty() && p != self.cwd {
+                self.cwd = p;
+            }
+        }
+        if self.shell_integration.executions.len() > prev_exec_count {
+            for rec in &self.shell_integration.executions[prev_exec_count..] {
+                let cmd = rec.command_line.trim();
+                if !cmd.is_empty()
+                    && self.command_history.last().map(String::as_str) != Some(cmd)
+                {
+                    self.command_history.push(cmd.to_string());
+                }
+                if rec.exit_code.is_some() {
+                    self.last_exit_code = rec.exit_code;
+                }
+            }
+        }
+        if let Some(vt_title) = self.grid.title() {
+            if !vt_title.trim().is_empty() && self.custom_title.is_none() {
+                self.title = vt_title;
+            }
+        }
+    }
+
     pub fn feed_vt_bytes(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        self.osc633_parser
-            .feed_bytes(bytes, &mut self.shell_integration);
-        self.grid.feed_bytes(bytes);
+        self.ingest_vt_bytes(bytes);
         self.sync_lines_from_grid();
     }
 
@@ -578,9 +946,7 @@ impl TerminalInstance {
             guard.read_output()
         };
         if !bytes.is_empty() {
-            self.osc633_parser
-                .feed_bytes(&bytes, &mut self.shell_integration);
-            self.grid.feed_bytes(&bytes);
+            self.ingest_vt_bytes(&bytes);
             let pty_writes = self.grid.drain_pty_writes();
             if !pty_writes.is_empty() {
                 let mut guard = pty_arc.lock();
@@ -602,9 +968,7 @@ impl TerminalInstance {
                 guard.read_output()
             };
             if !tail_bytes.is_empty() {
-                self.osc633_parser
-                    .feed_bytes(&tail_bytes, &mut self.shell_integration);
-                self.grid.feed_bytes(&tail_bytes);
+                self.ingest_vt_bytes(&tail_bytes);
                 self.sync_lines_from_grid();
                 changed = true;
             }
@@ -719,7 +1083,14 @@ impl TerminalInstance {
 
     pub fn set_max_scrollback(&mut self, max_lines: usize) {
         self.max_scrollback = max_lines;
+        let before_evicted = self.grid.evicted_lines();
         self.grid.set_max_scrollback(max_lines);
+        let after_evicted = self.grid.evicted_lines();
+        if after_evicted > before_evicted {
+            self.last_evicted_lines = after_evicted;
+            self.shell_integration
+                .adjust_line_indices_for_trim(after_evicted - before_evicted);
+        }
         self.trim_scrollback();
     }
 
@@ -1262,12 +1633,31 @@ pub trait PtySpawner: Send + Sync {
 ///
 /// Leaves [`PtySpawner::label`] as `None` so remote-terminal detection (`pty_spawner_label().is_some()`)
 /// remains reserved for remote spawners such as `RemotePtySpawner`.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct LocalPtySpawner;
+#[derive(Debug, Clone)]
+pub struct LocalPtySpawner {
+    shell_integration: Option<ShellIntegrationConfig>,
+}
+
+impl Default for LocalPtySpawner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
 
 impl LocalPtySpawner {
     pub const fn new() -> Self {
-        Self
+        Self {
+            shell_integration: None,
+        }
+    }
+
+    pub fn with_shell_integration(mut self, config: ShellIntegrationConfig) -> Self {
+        self.shell_integration = Some(config);
+        self
+    }
+
+    pub fn shell_integration(&self) -> Option<&ShellIntegrationConfig> {
+        self.shell_integration.as_ref()
     }
 }
 
@@ -1280,7 +1670,15 @@ impl PtySpawner for LocalPtySpawner {
         rows: u16,
         cols: u16,
     ) -> Result<Box<dyn PtyBackend>, String> {
-        let backend = PortablePtyBackend::spawn_shell(shell, Some(cwd), env, rows, cols)?;
+        let backend = PortablePtyBackend::spawn_shell_with_integration(
+            shell,
+            &[],
+            Some(cwd),
+            env,
+            rows,
+            cols,
+            self.shell_integration.as_ref(),
+        )?;
         Ok(Box::new(backend))
     }
 }
@@ -1332,6 +1730,8 @@ pub struct TerminalManager {
     next_tab_id: u32,
     default_pty_spawner: Option<Arc<dyn PtySpawner>>,
     pty_spawner: Option<Arc<dyn PtySpawner>>,
+    default_max_scrollback: usize,
+    shell_integration_config: ShellIntegrationConfig,
 }
 
 impl Default for TerminalManager {
@@ -1351,7 +1751,37 @@ impl TerminalManager {
             next_tab_id: 1,
             default_pty_spawner: None,
             pty_spawner: None,
+            default_max_scrollback: DEFAULT_MAX_SCROLLBACK,
+            shell_integration_config: ShellIntegrationConfig::default(),
         }
+    }
+
+    /// Return the configured default scrollback limit (`terminal.integrated.scrollback`).
+    pub fn default_max_scrollback(&self) -> usize {
+        self.default_max_scrollback
+    }
+
+    /// Configure the scrollback limit applied to new terminals, and optionally update all existing ones.
+    pub fn set_default_max_scrollback(&mut self, max_lines: usize, apply_to_existing: bool) {
+        self.default_max_scrollback = max_lines;
+        if apply_to_existing {
+            for term in &mut self.terminals {
+                term.set_max_scrollback(max_lines);
+            }
+        }
+    }
+
+    /// Return the active shell integration configuration (`terminal.integrated.shellIntegration.enabled`).
+    pub fn shell_integration_config(&self) -> &ShellIntegrationConfig {
+        &self.shell_integration_config
+    }
+
+    pub fn set_shell_integration_config(&mut self, config: ShellIntegrationConfig) {
+        self.shell_integration_config = config;
+    }
+
+    pub fn set_shell_integration_enabled(&mut self, enabled: bool) {
+        self.shell_integration_config.enabled = enabled;
     }
 
     /// Install (or clear) the default PTY spawner used when no override spawner (such as
@@ -1389,14 +1819,15 @@ impl TerminalManager {
         self.active_pty_spawner().and_then(|s| s.label())
     }
 
-    /// Spawn a shell PTY for an existing terminal, honoring the active spawner.
+    /// Spawn a shell PTY for an existing terminal, honoring the active spawner and shell integration config.
     pub fn spawn_pty_for_terminal(&mut self, id: &str, rows: u16, cols: u16) -> Result<(), String> {
         let spawner = self.active_pty_spawner().cloned();
+        let si_cfg = self.shell_integration_config.clone();
         let inst = self
             .terminal_mut(id)
             .ok_or_else(|| format!("Terminal '{id}' missing"))?;
         match spawner {
-            None => inst.spawn_pty_shell(rows, cols),
+            None => inst.spawn_pty_shell_with_integration(rows, cols, Some(&si_cfg)),
             Some(spawner) => {
                 let rows = rows.max(1);
                 let cols = cols.max(1);
@@ -1445,7 +1876,10 @@ impl TerminalManager {
         let shell = shell.unwrap_or(&default_sh);
         let cwd = cwd.unwrap_or_else(|| PathBuf::from("."));
 
-        let inst = TerminalInstance::new(&id, title, shell, cwd);
+        let mut inst = TerminalInstance::new(&id, title, shell, cwd);
+        if self.default_max_scrollback != DEFAULT_MAX_SCROLLBACK {
+            inst.set_max_scrollback(self.default_max_scrollback);
+        }
         self.terminals.push(inst);
         self.active_index = Some(self.terminals.len() - 1);
 
@@ -1455,6 +1889,8 @@ impl TerminalManager {
             id: tab_id,
             pane_ids: vec![id],
             active_pane_index: 0,
+            split_orientation: SplitOrientation::Horizontal,
+            split_ratios: vec![1.0],
         });
         self.active_tab_index = Some(self.tabs.len() - 1);
 
@@ -1482,15 +1918,25 @@ impl TerminalManager {
         cols: u16,
     ) -> Result<&TerminalInstance, String> {
         let resolved_cwd = cwd.unwrap_or_else(|| PathBuf::from("."));
+        let mut injected_script_path = None;
         let backend: Box<dyn PtyBackend> = match self.active_pty_spawner() {
             Some(spawner) => spawner.spawn_pty(shell, &resolved_cwd, &env, rows, cols)?,
-            None => Box::new(PortablePtyBackend::spawn_shell(
-                shell,
-                Some(&resolved_cwd),
-                &env,
-                rows,
-                cols,
-            )?),
+            None => {
+                let resolved_prog = resolve_shell_program(shell.unwrap_or(""));
+                let launch = prepare_shell_integration_launch(
+                    &resolved_prog,
+                    &[],
+                    &env,
+                    &self.shell_integration_config,
+                );
+                injected_script_path = launch.script_path;
+                let mut spawn_cfg = PtySpawnConfig::new(resolved_prog)
+                    .with_args(launch.args)
+                    .with_env(launch.env)
+                    .with_size(rows, cols);
+                spawn_cfg.cwd = Some(resolved_cwd.clone());
+                Box::new(PortablePtyBackend::spawn_command(spawn_cfg)?)
+            }
         };
         let rows = rows.max(1);
         let cols = cols.max(1);
@@ -1503,6 +1949,13 @@ impl TerminalManager {
         let shell_str = shell.unwrap_or(&default_sh);
 
         let mut inst = TerminalInstance::new(&id, title, shell_str, resolved_cwd);
+        inst.shell_integration_script_path = injected_script_path;
+        if let Some(ref nonce) = self.shell_integration_config.nonce {
+            inst.shell_integration.expected_nonce = Some(nonce.clone());
+        }
+        if self.default_max_scrollback != DEFAULT_MAX_SCROLLBACK {
+            inst.set_max_scrollback(self.default_max_scrollback);
+        }
         inst.env_vars = env;
         let _ = inst.resize(rows, cols);
         inst.attach_pty(backend);
@@ -1516,6 +1969,8 @@ impl TerminalManager {
             id: tab_id,
             pane_ids: vec![id],
             active_pane_index: 0,
+            split_orientation: SplitOrientation::Horizontal,
+            split_ratios: vec![1.0],
         });
         self.active_tab_index = Some(self.tabs.len() - 1);
 
@@ -1593,12 +2048,18 @@ impl TerminalManager {
             for (ti, tab) in self.tabs.iter_mut().enumerate() {
                 if let Some(pane_pos) = tab.pane_ids.iter().position(|pid| pid == id) {
                     tab.pane_ids.remove(pane_pos);
+                    if pane_pos < tab.split_ratios.len() {
+                        tab.split_ratios.remove(pane_pos);
+                    }
                     if tab.pane_ids.is_empty() {
                         removed_tab_idx = Some(ti);
-                    } else if tab.active_pane_index >= tab.pane_ids.len() {
-                        tab.active_pane_index = tab.pane_ids.len() - 1;
-                    } else if tab.active_pane_index > pane_pos {
-                        tab.active_pane_index -= 1;
+                    } else {
+                        tab.split_ratios = tab.normalized_ratios();
+                        if tab.active_pane_index >= tab.pane_ids.len() {
+                            tab.active_pane_index = tab.pane_ids.len() - 1;
+                        } else if tab.active_pane_index > pane_pos {
+                            tab.active_pane_index -= 1;
+                        }
                     }
                     break;
                 }
@@ -1720,6 +2181,20 @@ impl TerminalManager {
         shell: Option<&str>,
         cwd: Option<PathBuf>,
     ) -> &TerminalInstance {
+        let orientation = self
+            .active_tab()
+            .map(|t| t.split_orientation)
+            .unwrap_or(SplitOrientation::Horizontal);
+        self.split_active_terminal_with_orientation(title, shell, cwd, orientation)
+    }
+
+    pub fn split_active_terminal_with_orientation(
+        &mut self,
+        title: Option<&str>,
+        shell: Option<&str>,
+        cwd: Option<PathBuf>,
+        orientation: SplitOrientation,
+    ) -> &TerminalInstance {
         let Some(tab_idx) = self.active_tab_index.filter(|&i| i < self.tabs.len()) else {
             return self.create_terminal(title, shell, cwd);
         };
@@ -1740,16 +2215,218 @@ impl TerminalManager {
         let final_shell = shell.unwrap_or(&inherited_shell);
         let final_cwd = cwd.unwrap_or(inherited_cwd);
 
-        let inst = TerminalInstance::new(&id, final_title, final_shell, final_cwd);
+        let mut inst = TerminalInstance::new(&id, final_title, final_shell, final_cwd);
+        if self.default_max_scrollback != DEFAULT_MAX_SCROLLBACK {
+            inst.set_max_scrollback(self.default_max_scrollback);
+        }
         self.terminals.push(inst);
         self.active_index = Some(self.terminals.len() - 1);
 
         let tab = &mut self.tabs[tab_idx];
+        tab.split_orientation = orientation;
         let insert_idx = (tab.active_pane_index + 1).min(tab.pane_ids.len());
+        let mut ratios = tab.normalized_ratios();
+        let active_ratio = ratios.get(tab.active_pane_index).copied().unwrap_or(1.0);
+        let half = active_ratio * 0.5;
+        if let Some(slot) = ratios.get_mut(tab.active_pane_index) {
+            *slot = half;
+        }
         tab.pane_ids.insert(insert_idx, id);
+        ratios.insert(insert_idx, half);
+        tab.split_ratios = ratios;
+        tab.split_ratios = tab.normalized_ratios();
         tab.active_pane_index = insert_idx;
 
         self.terminals.last().unwrap()
+    }
+
+    pub fn resize_tab_divider(
+        &mut self,
+        tab_index: usize,
+        divider_index: usize,
+        delta_fraction: f32,
+    ) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return false;
+        };
+        tab.resize_divider_by(divider_index, delta_fraction)
+    }
+
+    pub fn set_tab_divider_position(
+        &mut self,
+        tab_index: usize,
+        divider_index: usize,
+        position_fraction: f32,
+    ) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return false;
+        };
+        tab.set_divider_position(divider_index, position_fraction)
+    }
+
+    pub fn set_tab_split_orientation(
+        &mut self,
+        tab_index: usize,
+        orientation: SplitOrientation,
+    ) -> bool {
+        let Some(tab) = self.tabs.get_mut(tab_index) else {
+            return false;
+        };
+        tab.split_orientation = orientation;
+        true
+    }
+
+    pub fn rename_terminal(&mut self, id: &str, name: Option<String>) -> bool {
+        let Some(term) = self.terminal_mut(id) else {
+            return false;
+        };
+        term.rename(name);
+        true
+    }
+
+    pub fn set_terminal_icon(&mut self, id: &str, icon: Option<String>) -> bool {
+        let Some(term) = self.terminal_mut(id) else {
+            return false;
+        };
+        term.set_icon(icon);
+        true
+    }
+
+    pub fn set_terminal_color(&mut self, id: &str, color: Option<String>) -> bool {
+        let Some(term) = self.terminal_mut(id) else {
+            return false;
+        };
+        term.set_color(color);
+        true
+    }
+
+    /// Move a terminal session into the editor area (removing it from bottom-panel tab groups
+    /// without killing its PTY).
+    pub fn move_terminal_to_editor(&mut self, id: &str) -> bool {
+        let Some(term) = self.terminal_mut(id) else {
+            return false;
+        };
+        if term.location == TerminalLocation::Editor {
+            return true;
+        }
+        term.location = TerminalLocation::Editor;
+
+        let mut removed_tab_idx = None;
+        for (ti, tab) in self.tabs.iter_mut().enumerate() {
+            if let Some(pos) = tab.pane_ids.iter().position(|pid| pid == id) {
+                tab.pane_ids.remove(pos);
+                if pos < tab.split_ratios.len() {
+                    tab.split_ratios.remove(pos);
+                }
+                if tab.pane_ids.is_empty() {
+                    removed_tab_idx = Some(ti);
+                } else {
+                    tab.split_ratios = tab.normalized_ratios();
+                    if tab.active_pane_index >= tab.pane_ids.len() {
+                        tab.active_pane_index = tab.pane_ids.len() - 1;
+                    } else if tab.active_pane_index > pos {
+                        tab.active_pane_index -= 1;
+                    }
+                }
+                break;
+            }
+        }
+        if let Some(ti) = removed_tab_idx {
+            self.tabs.remove(ti);
+            if self.tabs.is_empty() {
+                self.active_tab_index = None;
+            } else if let Some(active_ti) = self.active_tab_index {
+                if active_ti >= self.tabs.len() {
+                    self.active_tab_index = Some(self.tabs.len() - 1);
+                } else if active_ti > ti {
+                    self.active_tab_index = Some(active_ti - 1);
+                }
+            }
+        }
+        self.sync_active_index_from_active_tab();
+        true
+    }
+
+    /// Move an editor-area terminal back into the bottom panel as its own active tab.
+    pub fn move_terminal_to_panel(&mut self, id: &str) -> bool {
+        let Some(pos) = self.terminals.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        self.terminals[pos].location = TerminalLocation::Panel;
+        let already_in_tab = self
+            .tabs
+            .iter()
+            .any(|tab| tab.pane_ids.iter().any(|pid| pid == id));
+        if !already_in_tab {
+            let tab_id = format!("tab-{}", self.next_tab_id);
+            self.next_tab_id += 1;
+            self.tabs.push(TerminalTab {
+                id: tab_id,
+                pane_ids: vec![id.to_string()],
+                active_pane_index: 0,
+                split_orientation: SplitOrientation::Horizontal,
+                split_ratios: vec![1.0],
+            });
+            self.active_tab_index = Some(self.tabs.len() - 1);
+        }
+        self.set_active_terminal(id)
+    }
+
+    /// List all terminals currently hosted in the editor area.
+    pub fn editor_terminals(&self) -> Vec<&TerminalInstance> {
+        self.terminals
+            .iter()
+            .filter(|t| t.location == TerminalLocation::Editor)
+            .collect()
+    }
+
+    /// Return IDs of terminals spawned before `current_env_revision` (for stale-env badges).
+    pub fn stale_env_terminal_ids(&self, current_env_revision: u64) -> Vec<String> {
+        self.terminals
+            .iter()
+            .filter(|t| !t.exited && t.is_env_stale(current_env_revision))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// Replace managed sessions and tabs from a [`TerminalSessionStore`] snapshot, advancing
+    /// internal ID counters past any restored numeric suffixes to prevent collisions.
+    pub fn replace_with_restored_state(
+        &mut self,
+        terminals: Vec<TerminalInstance>,
+        mut tabs: Vec<TerminalTab>,
+        active_terminal_id: Option<&str>,
+        active_tab_index: Option<usize>,
+    ) {
+        let mut max_term_num = self.next_id.saturating_sub(1);
+        for t in &terminals {
+            if let Some(n) = t.id.strip_prefix("term-").and_then(|s| s.parse::<u32>().ok()) {
+                max_term_num = max_term_num.max(n);
+            }
+        }
+        let mut max_tab_num = self.next_tab_id.saturating_sub(1);
+        for tab in &mut tabs {
+            if let Some(n) = tab.id.strip_prefix("tab-").and_then(|s| s.parse::<u32>().ok()) {
+                max_tab_num = max_tab_num.max(n);
+            }
+            tab.split_ratios = tab.normalized_ratios();
+        }
+        self.next_id = max_term_num.saturating_add(1);
+        self.next_tab_id = max_tab_num.saturating_add(1);
+        self.terminals = terminals;
+        self.tabs = tabs;
+        self.active_tab_index = active_tab_index
+            .filter(|&i| i < self.tabs.len())
+            .or_else(|| (!self.tabs.is_empty()).then_some(0));
+        self.active_index = active_terminal_id
+            .and_then(|id| self.terminals.iter().position(|t| t.id == id))
+            .or_else(|| {
+                self.active_tab_index
+                    .and_then(|ti| self.tabs.get(ti))
+                    .and_then(|t| t.active_pane_id())
+                    .and_then(|pid| self.terminals.iter().position(|t| t.id == pid))
+            })
+            .or_else(|| (!self.terminals.is_empty()).then_some(0));
     }
 
     pub fn set_active_pane(&mut self, pane_index: usize) -> bool {
@@ -2496,5 +3173,139 @@ mod tests {
             real_mgr.terminal(&real_id).unwrap().has_pty(),
             "LocalPtySpawner must attach a real OS PortablePtyBackend"
         );
+    }
+
+    #[test]
+    fn test_session_store_persistence_bounded_scrollback_and_live_reattach() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustcode_session_store_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store_path = dir.join("sessions.json");
+        let registry = LiveSessionRegistry::new();
+        let store = TerminalSessionStore::new(&store_path)
+            .with_max_scrollback(5)
+            .with_live_registry(registry.clone());
+
+        let mut mgr = TerminalManager::new();
+        let live_pty = HeadlessPtyBackend::new(24, 80).with_echo(true);
+        let live_handle = live_pty.clone();
+        let t1_id = mgr
+            .create_terminal(Some("build"), Some("pwsh"), Some(PathBuf::from("/work/app")))
+            .id
+            .clone();
+        {
+            let t1 = mgr.terminal_mut(&t1_id).unwrap();
+            t1.attach_pty(Box::new(live_pty));
+            t1.rename(Some("My \"Build\"\tShell".to_string()));
+            t1.set_icon(Some("rocket".to_string()));
+            t1.set_color(Some("terminal.ansiCyan".to_string()));
+            t1.env_vars.insert("FOO".to_string(), "bar\\baz".to_string());
+            t1.command_history.push("cargo test".to_string());
+            for i in 0..12 {
+                t1.feed_vt_bytes(format!("out_line_{i:02}\r\n").as_bytes());
+            }
+        }
+        let t2_id = mgr
+            .split_active_terminal_with_orientation(
+                Some("logs"),
+                Some("bash"),
+                None,
+                SplitOrientation::Vertical,
+            )
+            .id
+            .clone();
+        assert!(mgr.set_tab_divider_position(0, 0, 0.3));
+
+        // Transient terminals must not be persisted
+        let trans_id = mgr.create_terminal(Some("temp"), None, None).id.clone();
+        mgr.terminal_mut(&trans_id).unwrap().is_transient = true;
+
+        // Editor-area terminal preserves location
+        let ed_id = mgr.create_terminal(Some("editor-sh"), None, None).id.clone();
+        assert!(mgr.move_terminal_to_editor(&ed_id));
+
+        assert_eq!(store.save_manager(&mgr).unwrap(), 3);
+        assert_eq!(store.detach_live_sessions(&mut mgr), 1);
+        assert!(registry.contains(&t1_id));
+
+        // Simulate background output arriving while detached
+        live_handle.push_output(b"WHILE_DETACHED_OK\r\n");
+
+        let mut restored_mgr = TerminalManager::new();
+        let report = store.restore_into_manager(&mut restored_mgr, false).unwrap();
+        assert_eq!(report.restored_count, 3);
+        assert_eq!(report.reattached_live_count, 1);
+        assert!(restored_mgr.terminal(&trans_id).is_none());
+
+        let rt1 = restored_mgr.terminal(&t1_id).unwrap();
+        assert!(rt1.has_pty(), "live PTY should be reattached");
+        assert_eq!(rt1.display_title(), "My \"Build\"\tShell");
+        assert_eq!(rt1.icon.as_deref(), Some("rocket"));
+        assert_eq!(rt1.color.as_deref(), Some("terminal.ansiCyan"));
+        assert_eq!(rt1.env_vars.get("FOO").map(String::as_str), Some("bar\\baz"));
+        assert!(
+            rt1.all_text_lines().iter().any(|l| l.contains("WHILE_DETACHED_OK")),
+            "expected buffered detached output after reattach"
+        );
+
+        let loaded = store.load().unwrap().unwrap();
+        let s1 = loaded.sessions.iter().find(|s| s.id == t1_id).unwrap();
+        assert!(s1.scrollback_lines.len() <= 5, "scrollback must be bounded");
+        assert!(restored_mgr.terminal(&t2_id).is_some());
+        let tab0 = &restored_mgr.tabs()[0];
+        assert_eq!(tab0.split_orientation, SplitOrientation::Vertical);
+        assert!((tab0.normalized_ratios()[0] - 0.3).abs() < 0.02);
+        assert_eq!(
+            restored_mgr.terminal(&ed_id).unwrap().location,
+            TerminalLocation::Editor
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_configurable_scrollback_shrink_modes_osc8_and_palette() {
+        let mut mgr = TerminalManager::new();
+        mgr.set_default_max_scrollback(25, false);
+        let id = mgr.create_terminal(Some("vt"), None, None).id.clone();
+        let term = mgr.terminal_mut(&id).unwrap();
+        term.resize(4, 60).unwrap();
+        for i in 0..80 {
+            term.feed_vt_bytes(format!("row_{i:03}\r\n").as_bytes());
+        }
+        assert!(term.grid().history_size() <= 25);
+
+        // Shrinking scrollback on existing terminal immediately trims history
+        mgr.set_default_max_scrollback(8, true);
+        assert!(mgr.terminal(&id).unwrap().grid().history_size() <= 8);
+
+        // DECCKM, DECSET 2004 bracketed paste, SGR 1006 mouse tracking, and OSC 8 hyperlinks
+        let term = mgr.terminal_mut(&id).unwrap();
+        term.feed_vt_bytes(b"\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h");
+        let modes = term.input_modes();
+        assert!(modes.app_cursor);
+        assert!(modes.bracketed_paste);
+        assert_eq!(modes.mouse_protocol, TerminalMouseProtocol::ButtonEvent);
+        assert!(modes.sgr_mouse);
+
+        term.feed_vt_bytes(
+            b"\x1b[2J\x1b[H\x1b]8;id=doc1;https://docs.rs/serde\x07serde\x1b]8;;\x07",
+        );
+        let snap = term.grid_snapshot();
+        let hl = snap.hyperlink_at(0, 2).expect("OSC 8 hyperlink on row 0 col 2");
+        assert_eq!(hl.uri, "https://docs.rs/serde");
+        assert_eq!(hl.start_col, 0);
+        assert_eq!(hl.end_col, 5);
+
+        // Custom color palette overrides named ANSI colors without affecting truecolor
+        let mut pal = TerminalColorPalette::default();
+        pal.ansi[1] = [250, 10, 20, 255];
+        term.grid_mut().set_palette(Some(pal));
+        term.feed_vt_bytes(b"\x1b[2J\x1b[H\x1b[31mR\x1b[38;2;7;8;9mT\x1b[0m");
+        let snap2 = term.grid_snapshot();
+        assert_eq!(snap2.cell(0, 0).unwrap().fg, [250, 10, 20, 255]);
+        assert_eq!(snap2.cell(0, 1).unwrap().fg, [7, 8, 9, 255]);
     }
 }

@@ -250,12 +250,37 @@ impl PortablePtyBackend {
         rows: u16,
         cols: u16,
     ) -> Result<Self, String> {
+        Self::spawn_shell_with_integration(shell, &[], cwd, env, rows, cols, None)
+    }
+
+    pub fn spawn_shell_with_integration(
+        shell: Option<&str>,
+        args: &[String],
+        cwd: Option<&Path>,
+        env: &BTreeMap<String, String>,
+        rows: u16,
+        cols: u16,
+        integration: Option<&crate::shell_integration::ShellIntegrationConfig>,
+    ) -> Result<Self, String> {
         let resolved_shell = crate::resolve_shell_program(shell.unwrap_or(""));
-        let mut config = PtySpawnConfig::new(resolved_shell).with_size(rows, cols);
+        let (final_args, final_env) = if let Some(cfg) = integration {
+            let launch = crate::shell_integration::prepare_shell_integration_launch(
+                &resolved_shell,
+                args,
+                env,
+                cfg,
+            );
+            (launch.args, launch.env)
+        } else {
+            (args.to_vec(), env.clone())
+        };
+        let mut config = PtySpawnConfig::new(resolved_shell)
+            .with_args(final_args)
+            .with_env(final_env)
+            .with_size(rows, cols);
         if let Some(dir) = cwd {
             config.cwd = Some(dir.to_path_buf());
         }
-        config.env = env.clone();
         Self::spawn_command(config)
     }
 

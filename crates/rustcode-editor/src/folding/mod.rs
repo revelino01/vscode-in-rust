@@ -238,6 +238,21 @@ impl FoldingModel {
         self.collapsed.clear();
     }
 
+    /// Cheap deterministic fingerprint of the active collapsed fold ranges `(start_line, end_line)`.
+    /// Allows `VisualLayout` caching to detect any fold/unfold/recompute/shift mutation in
+    /// O(#collapsed_folds) with zero heap allocations.
+    pub fn collapsed_fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (self.collapsed.len() as u64);
+        for &start in &self.collapsed {
+            let end = self.range_at(start).map_or(start, |r| r.end_line);
+            h ^= start as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= end as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
     /// Fold all ranges recursively starting at or nested inside `line`.
     pub fn fold_recursively(&mut self, line: usize) -> usize {
         let Some(root) = self.range_at(line).cloned() else {

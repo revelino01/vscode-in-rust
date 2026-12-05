@@ -706,6 +706,8 @@ pub struct VisualLayout {
     max_cols: Option<usize>,
     wrapping_indent: WrappingIndent,
     tab_size: usize,
+    large_byte_threshold: usize,
+    large_line_threshold: usize,
     segments: Vec<WrapSegment>,
 }
 
@@ -759,6 +761,8 @@ impl VisualLayout {
                 max_cols,
                 wrapping_indent,
                 tab_size: tab_sz,
+                large_byte_threshold,
+                large_line_threshold,
                 segments: Vec::new(),
             };
         }
@@ -789,6 +793,8 @@ impl VisualLayout {
             max_cols,
             wrapping_indent,
             tab_size: tab_sz,
+            large_byte_threshold,
+            large_line_threshold,
             segments,
         }
     }
@@ -804,8 +810,8 @@ impl VisualLayout {
         new_end_excl: usize,
     ) {
         let new_total_lines = buf.line_count();
-        let is_large = buf.len() >= crate::LARGE_FILE_BYTE_THRESHOLD
-            || new_total_lines >= crate::LARGE_FILE_LINE_THRESHOLD;
+        let is_large = buf.len() >= self.large_byte_threshold
+            || new_total_lines >= self.large_line_threshold;
         if (self.max_cols.is_none() && !folding.has_collapsed()) || is_large {
             self.identity = true;
             self.line_count = new_total_lines;
@@ -819,8 +825,8 @@ impl VisualLayout {
                 self.max_cols,
                 self.wrapping_indent,
                 self.tab_size,
-                crate::LARGE_FILE_BYTE_THRESHOLD,
-                crate::LARGE_FILE_LINE_THRESHOLD,
+                self.large_byte_threshold,
+                self.large_line_threshold,
             );
             return;
         }

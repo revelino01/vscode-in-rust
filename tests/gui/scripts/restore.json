@@ -4,5 +4,5 @@
   { "assert_full_screen": false },
   { "assert_active_editor": "main.rs" },
   { "assert_title_contains": "main.rs" },
-  { "assert_golden": { "name": "restored" } }
+  { "assert_golden": { "name": "restored", "max_diff_fraction": 0.001 } }
 ]

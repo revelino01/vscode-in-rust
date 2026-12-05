@@ -1,0 +1,12 @@
+[
+  { "open": "main.rs" },
+  { "assert_active_editor": "main.rs" },
+  { "command": "workbench.action.togglePanel" },
+  { "wait_frames": 5 },
+  { "assert_golden": { "name": "panel-terminal", "max_diff_fraction": 0.001 } },
+  { "command": "workbench.action.output.toggleOutput" },
+  { "wait_frames": 5 },
+  { "assert_golden": { "name": "panel-output", "max_diff_fraction": 0.001 } },
+  { "command": "workbench.action.togglePanel" },
+  { "wait_frames": 5 }
+]

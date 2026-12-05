@@ -6,8 +6,11 @@ use rustcode_platform::render::{InputEvent, KeyCode, KeyEvent};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// Default fraction of pixels allowed to differ from a golden baseline PNG (1%).
-pub const DEFAULT_GOLDEN_MAX_DIFF: f64 = 0.01;
+/// Default fraction of pixels allowed to differ from a golden baseline PNG (0.1%).
+pub const DEFAULT_GOLDEN_MAX_DIFF: f64 = 0.001;
+
+/// Live GPU presentation frame budget corresponding to 120 FPS (1000 / 120 ms).
+pub const STRICT_GPU_FRAME_BUDGET_MS: f64 = 8.33;
 
 fn default_golden_max_diff() -> f64 {
     DEFAULT_GOLDEN_MAX_DIFF
@@ -167,10 +170,12 @@ mod tests {
 
     #[test]
     fn test_parse_assert_golden_default_and_custom_threshold() {
+        assert!((DEFAULT_GOLDEN_MAX_DIFF - 0.001).abs() < 1e-12);
+        assert!((STRICT_GPU_FRAME_BUDGET_MS - 8.33).abs() < 1e-12);
         let steps = parse_script(
             r#"[
                 {"assert_golden": {"name": "editor"}},
-                {"assert_golden": {"name": "unicode", "max_diff_fraction": 0.001}}
+                {"assert_golden": {"name": "unicode", "max_diff_fraction": 0.0005}}
             ]"#,
         )
         .unwrap();
@@ -185,7 +190,7 @@ mod tests {
             steps[1],
             DriverStep::AssertGolden {
                 name: "unicode".to_string(),
-                max_diff_fraction: 0.001,
+                max_diff_fraction: 0.0005,
             }
         );
     }

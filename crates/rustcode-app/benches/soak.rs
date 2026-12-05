@@ -1,10 +1,17 @@
-//! Phase 12 M1 Long-Session Soak & Resource Leak Check
+//! Long-Session Soak & Resource Leak Check
 //!
 //! Runs a sustained multi-component session loop (default 2,000 iterations, overridable via
 //! `RUSTCODE_SOAK_ITERATIONS`): opens/splits/closes editors, types and undoes keystrokes,
 //! spawns/polls/closes terminals with `HeadlessPtyBackend`, queries quick-open and command palette,
 //! toggles panels, renders frames, verifies live object counts return to baseline on every close
-//! cycle, and enforces bounded RSS growth between first and last quarter after warm-up.
+//! cycle, and enforces bounded RSS growth (`<= max(32 MB, 15%)`) between first and last quarter
+//! after warm-up.
+//!
+//! Flags:
+//!   --check              Enforce all soak budgets and exit non-zero on failure
+//!   --json-out <path>    Write an additional copy of the JSON report to `<path>`
+//!   --bench              Ignored (passed by `cargo bench` to custom harness binaries)
+//!   -h, --help           Print usage summary and exit
 
 use rustcode_app::RustCodeContext;
 use rustcode_platform::bench_support::{current_rss_bytes, BudgetReport, PerfBudget, BYTES_PER_MIB};
@@ -15,8 +22,76 @@ use rustcode_terminal::{HeadlessPtyBackend, PtyBackend, PtySpawner};
 use rustcode_workbench::{FocusedRegion, WorkbenchWindow, Workspace};
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Maximum permitted live resource drift after closing all opened items.
+const BUDGET_SOAK_LIVE_DRIFT: f64 = 0.0;
+/// Minimum absolute RSS growth allowance between Q1 and Q4 (MiB).
+const BUDGET_SOAK_RSS_GROWTH_MIN_MB: f64 = 32.0;
+/// Relative RSS growth allowance as a fraction of Q1 mean RSS (15%).
+const BUDGET_SOAK_RSS_GROWTH_RATIO: f64 = 0.15;
+
+struct CliOptions {
+    enforce_budgets: bool,
+    json_out: Option<PathBuf>,
+}
+
+fn env_flag(name: &str) -> Option<bool> {
+    let raw = std::env::var(name).ok()?;
+    let trimmed = raw.trim();
+    if trimmed == "1"
+        || trimmed.eq_ignore_ascii_case("true")
+        || trimmed.eq_ignore_ascii_case("yes")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("no")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_cli_options() -> CliOptions {
+    let mut explicit_check = false;
+    let mut json_out = std::env::var_os("RUSTCODE_PERF_JSON_PATH")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if arg == "--bench" {
+            continue;
+        } else if arg == "--check" {
+            explicit_check = true;
+        } else if arg == "--json-out" {
+            let Some(val) = args.next() else {
+                eprintln!("--json-out requires a file path");
+                std::process::exit(2);
+            };
+            json_out = Some(PathBuf::from(val));
+        } else if let Some(val) = arg.strip_prefix("--json-out=") {
+            if val.is_empty() {
+                eprintln!("--json-out requires a non-empty file path");
+                std::process::exit(2);
+            }
+            json_out = Some(PathBuf::from(val));
+        } else if arg == "-h" || arg == "--help" {
+            println!("Usage: soak [--check] [--json-out <path>]");
+            println!("Env: RUSTCODE_SOAK_ITERATIONS=2000, RUSTCODE_ENFORCE_BUDGETS=1|0, RUSTCODE_PERF_BUDGET_SCALE=<f64>");
+            std::process::exit(0);
+        } else {
+            eprintln!("Unknown argument: {arg}");
+            std::process::exit(2);
+        }
+    }
+    CliOptions {
+        enforce_budgets: explicit_check || env_flag("RUSTCODE_ENFORCE_BUDGETS").unwrap_or(true),
+        json_out,
+    }
+}
 
 struct HeadlessPtySpawner;
 
@@ -176,10 +251,13 @@ fn quarter_mean_mb(samples: &[u64]) -> f64 {
     sum / (samples.len().max(1) as f64)
 }
 
-fn run_soak() -> Result<(), String> {
+fn run_soak(opts: &CliOptions) -> Result<(), String> {
     let iterations = parse_iterations();
     println!("==========================================================================================");
-    println!(" RustCode Phase 12 M1 Soak Test ({iterations} iterations)");
+    println!(
+        " RustCode Long-Session Soak Benchmark ({iterations} iterations, enforce={})",
+        opts.enforce_budgets
+    );
     println!("==========================================================================================");
 
     let tmp_dir = tempfile::tempdir().expect("create temp soak directory");
@@ -238,7 +316,7 @@ fn run_soak() -> Result<(), String> {
 
     let mut report = BudgetReport::new("soak");
     report.record(
-        PerfBudget::new("Soak live count drift", 0.0, "leaks"),
+        PerfBudget::new("Soak live count drift", BUDGET_SOAK_LIVE_DRIFT, "leaks"),
         Some(0.0),
     );
 
@@ -247,7 +325,8 @@ fn run_soak() -> Result<(), String> {
         let q1_mb = quarter_mean_mb(&rss_samples[..quarter]);
         let q4_mb = quarter_mean_mb(&rss_samples[rss_samples.len() - quarter..]);
         let growth_mb = (q4_mb - q1_mb).max(0.0);
-        let allowed_growth_mb = (q1_mb * 0.15).max(32.0);
+        let allowed_growth_mb =
+            (q1_mb * BUDGET_SOAK_RSS_GROWTH_RATIO).max(BUDGET_SOAK_RSS_GROWTH_MIN_MB);
         println!(
             "Soak RSS progression ({} samples): Q1 avg = {q1_mb:.2} MB | Q4 avg = {q4_mb:.2} MB | Growth = {growth_mb:.2} MB (Limit: <= {allowed_growth_mb:.2} MB)",
             rss_samples.len()
@@ -258,16 +337,35 @@ fn run_soak() -> Result<(), String> {
         );
     } else {
         report.skip(
-            PerfBudget::new("Soak RSS growth (Q1 -> Q4)", 32.0, "MB"),
+            PerfBudget::new(
+                "Soak RSS growth (Q1 -> Q4)",
+                BUDGET_SOAK_RSS_GROWTH_MIN_MB,
+                "MB",
+            ),
             "skipped (unsupported)",
         );
     }
 
-    report.emit_and_check()
+    if let Some(extra_json) = &opts.json_out {
+        report
+            .write_json_to(extra_json)
+            .map_err(|e| format!("Failed to write JSON report to {}: {e}", extra_json.display()))?;
+        println!("Wrote extra performance budget JSON: {}", extra_json.display());
+    }
+
+    match report.emit_and_check() {
+        Ok(()) => Ok(()),
+        Err(err) if opts.enforce_budgets => Err(err),
+        Err(err) => {
+            eprintln!("WARN (RUSTCODE_ENFORCE_BUDGETS=0): {err}");
+            Ok(())
+        }
+    }
 }
 
 fn main() {
-    if let Err(err) = run_soak() {
+    let opts = parse_cli_options();
+    if let Err(err) = run_soak(&opts) {
         eprintln!("{err}");
         std::process::exit(1);
     }

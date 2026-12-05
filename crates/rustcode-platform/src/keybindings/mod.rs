@@ -1212,7 +1212,68 @@ mod tests {
         assert_eq!(
             mac.handle_key(&KeyCombo::parse("cmd+\\").unwrap(), &ctx)
                 .as_deref(),
+            Some("workbench.action.splitEditor")
+        );
+        ctx.set_bool("terminalProcessSupported", true);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+\\").unwrap(), &ctx)
+                .as_deref(),
             Some("workbench.action.terminal.split")
+        );
+
+        ctx.set_bool("editorHasSignatureHelpProvider", true);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("shift+cmd+space").unwrap(), &ctx)
+                .as_deref(),
+            Some("editor.action.triggerParameterHints")
+        );
+
+        ctx.set_bool("canNavigateBack", false);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("ctrl+-").unwrap(), &ctx)
+                .as_deref(),
+            None
+        );
+        ctx.set_bool("canNavigateBack", true);
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("ctrl+-").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.navigateBack")
+        );
+        assert_eq!(
+            mac.handle_key(&KeyCombo::parse("cmd+-").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.zoomOut")
+        );
+
+        let linux = KeybindingService::new_for_platform(KeybindingPlatform::Linux);
+        linux
+            .load_keybindings_json(include_str!(
+                "../../../../resources/default-keymaps/linux.json"
+            ))
+            .unwrap();
+        assert_eq!(
+            linux
+                .handle_key(&KeyCombo::parse("ctrl+shift+up").unwrap(), &ctx)
+                .as_deref(),
+            Some("editor.action.insertCursorAbove")
+        );
+        assert_eq!(
+            linux
+                .handle_key(&KeyCombo::parse("ctrl+shift+down").unwrap(), &ctx)
+                .as_deref(),
+            Some("editor.action.insertCursorBelow")
+        );
+        ctx.set_bool("workbench.panel.output.active", true);
+        assert_eq!(
+            linux.handle_key(&KeyCombo::parse("ctrl+k").unwrap(), &ctx),
+            None
+        );
+        assert_eq!(
+            linux
+                .handle_key(&KeyCombo::parse("ctrl+h").unwrap(), &ctx)
+                .as_deref(),
+            Some("workbench.action.output.toggleOutput")
         );
 
         ctx.set_bool("workbench.panel.output.active", false);

@@ -6,8 +6,13 @@
   { "assert_caret_matches_glyphs": 1.5 },
   { "key": "down" },
   { "assert_caret_matches_glyphs": 1.5 },
-  { "assert_golden": { "name": "editor" } },
+  { "assert_golden": { "name": "editor", "max_diff_fraction": 0.001 } },
+  { "key": "end" },
+  { "text": " // edited" },
+  { "wait_frames": 3 },
+  { "assert_caret_matches_glyphs": 1.5 },
+  { "assert_golden": { "name": "editor-edited", "max_diff_fraction": 0.001 } },
   { "open": "notes.md" },
   { "assert_caret_matches_glyphs": 1.5 },
-  { "assert_golden": { "name": "unicode" } }
+  { "assert_golden": { "name": "unicode", "max_diff_fraction": 0.001 } }
 ]

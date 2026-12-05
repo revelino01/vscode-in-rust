@@ -1,15 +1,14 @@
 {
-  "RustCode has no chat, agent or browser surfaces": [
+  "out-of-scope AI/Copilot/Chat/Agent surfaces (excluded from v2.0 parity)": [
     "agentsChatInput.border",
     "agentsChatInput.focusBorder",
     "agentsNewSessionButton.border",
     "agentsPanel.border",
-    "browser.border",
     "chat.editedFileForeground",
     "chat.slashCommandBackground",
     "chat.slashCommandForeground"
   ],
-  "only the classic layout is drawn (no modern activity bar or connected tabs)": [
+  "out-of-scope experimental modern layout (only classic activity bar and tabs are drawn)": [
     "editorGroupHeader.connectedTabsBackground",
     "modernActivityBar.border",
     "modernActivityBarItem.activeBackground",
@@ -18,26 +17,34 @@
     "modernActivityBarItem.hoverForeground",
     "surface.border"
   ],
-  "compact status bar item hover state is not separately tracked": [
+  "deferred workbench surface: compact status bar item hover state is not separately tracked": [
     "statusBarItem.compactHoverBackground"
   ],
-  "the unfocused active tab uses no bottom border": [
+  "deferred workbench surface: unfocused active tab uses no bottom border": [
     "tab.unfocusedActiveBorder"
   ],
-  "the status bar does not dim when the window is inactive": [
+  "deferred workbench surface: status bar does not dim when the window is inactive": [
     "statusBar.inactiveBackground"
   ],
-  "no such widget: toggle action bar, drop-down list": [
+  "deferred workbench surface: toggle action bar and drop-down list widgets": [
     "actionBar.toggledBackground",
     "dropdown.listBackground"
   ],
-  "selection icons follow the surrounding selection foreground color": [
+  "deferred workbench surface: selection icons follow surrounding selection foreground": [
     "list.activeSelectionIconForeground",
     "quickInputList.focusIconForeground"
   ],
-  "no separate surface: panel inputs, search editor box, ports process icon": [
+  "deferred workbench surface: simple browser border, panel inputs, search editor box, ports process icon": [
+    "browser.border",
     "panelInput.border",
     "ports.iconRunningProcessForeground",
     "searchEditor.textInputBorder"
+  ],
+  "deferred classic-theme surface: marker navigation, dimmed line number, settings focused row, sidebar drop": [
+    "editorLineNumber.dimmedForeground",
+    "editorMarkerNavigationError.background",
+    "editorMarkerNavigationWarning.background",
+    "settings.focusedRowBackground",
+    "sideBar.dropBackground"
   ]
 }

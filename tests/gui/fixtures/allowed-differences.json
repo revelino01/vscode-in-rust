@@ -1,27 +1,68 @@
 {
-  "windows": [
-    "mergeEditor.acceptMerge",
-    "notebook.cell.execute",
-    "search.action.openInEditor",
-    "workbench.action.terminal.focus",
-    "workbench.view.search"
-  ],
-  "linux": [
-    "editor.action.insertCursorAbove",
-    "editor.action.insertCursorBelow",
-    "mergeEditor.acceptMerge",
-    "notebook.cell.execute",
-    "search.action.openInEditor",
-    "workbench.action.output.toggleOutput",
-    "workbench.action.terminal.focus",
-    "workbench.view.search"
-  ],
-  "macos": [
-    "editor.action.triggerParameterHints",
-    "mergeEditor.acceptMerge",
-    "notebook.cell.execute",
-    "search.action.openInEditor",
-    "workbench.action.terminal.focus",
-    "workbench.view.search"
-  ]
+  "windows": {
+    "mergeEditor.acceptMerge": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds ctrl+enter when isMergeEditor; workbench window.rs does not yet publish isMergeEditor."
+    },
+    "notebook.cell.execute": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code requires notebookCellListFocused/notebookCellType/notebookKernelCount context keys not yet published by workbench window.rs."
+    },
+    "search.action.openInEditor": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds alt+enter when hasSearchResult && searchViewletFocus; workbench window.rs does not yet publish hasSearchResult."
+    },
+    "workbench.action.terminal.focus": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds ctrl+down only inside accessible view (accessibilityModeEnabled/accessibleViewOnLastLine/terminalHasBeenCreated/accessibleViewCurrentProviderId not yet published in window.rs)."
+    },
+    "workbench.view.search": {
+      "category": "vscode-never-match",
+      "reason": "VS Code sentinel entry guarded by neverMatch =~ /doesNotMatch/; ctrl+shift+f is actively bound to workbench.action.findInFiles."
+    }
+  },
+  "linux": {
+    "mergeEditor.acceptMerge": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds ctrl+enter when isMergeEditor; workbench window.rs does not yet publish isMergeEditor."
+    },
+    "notebook.cell.execute": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code requires notebookCellListFocused/notebookCellType/notebookKernelCount context keys not yet published by workbench window.rs."
+    },
+    "search.action.openInEditor": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds alt+enter when hasSearchResult && searchViewletFocus; workbench window.rs does not yet publish hasSearchResult."
+    },
+    "workbench.action.terminal.focus": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds ctrl+down only inside accessible view (accessibilityModeEnabled/accessibleViewOnLastLine/terminalHasBeenCreated/accessibleViewCurrentProviderId not yet published in window.rs)."
+    },
+    "workbench.view.search": {
+      "category": "vscode-never-match",
+      "reason": "VS Code sentinel entry guarded by neverMatch =~ /doesNotMatch/; ctrl+shift+f is actively bound to workbench.action.findInFiles."
+    }
+  },
+  "macos": {
+    "mergeEditor.acceptMerge": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds cmd+enter when isMergeEditor; workbench window.rs does not yet publish isMergeEditor."
+    },
+    "notebook.cell.execute": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code requires notebookCellListFocused/notebookCellType/notebookKernelCount context keys not yet published by workbench window.rs."
+    },
+    "search.action.openInEditor": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds cmd+enter when hasSearchResult && searchViewletFocus; workbench window.rs does not yet publish hasSearchResult."
+    },
+    "workbench.action.terminal.focus": {
+      "category": "unpublished-context-key",
+      "reason": "VS Code binds cmd+down only inside accessible view (accessibilityModeEnabled/accessibleViewOnLastLine/terminalHasBeenCreated/accessibleViewCurrentProviderId not yet published in window.rs)."
+    },
+    "workbench.view.search": {
+      "category": "vscode-never-match",
+      "reason": "VS Code sentinel entry guarded by neverMatch =~ /doesNotMatch/; shift+cmd+f is actively bound to workbench.action.findInFiles."
+    }
+  }
 }

@@ -216,8 +216,16 @@ impl CenteredLayoutConfig {
         if !self.enabled || !editor_area.is_finite_positive() {
             return (Rect::zero(), editor_area, Rect::zero());
         }
-        let ratio = self.side_margin_ratio.clamp(0.0, 0.4);
-        let max_w = self.max_width.clamp(240.0, 4096.0);
+        let ratio = if self.side_margin_ratio.is_finite() {
+            self.side_margin_ratio.clamp(0.0, 0.4)
+        } else {
+            0.15
+        };
+        let max_w = if self.max_width.is_finite() {
+            self.max_width.clamp(240.0, 4096.0)
+        } else {
+            960.0
+        };
         let min_content_w = 320.0f32.min(editor_area.width());
         let target_by_ratio = editor_area.width() * (1.0 - 2.0 * ratio);
         let content_w = target_by_ratio
@@ -1690,5 +1698,92 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, AuxiliaryWindowEvent::Closed { id: cid, .. } if *cid == id)));
+    }
+
+    #[test]
+    fn test_auxiliary_window_self_move_closed_event_and_non_finite_guards() {
+        let mut mgr = AuxiliaryWindowManager::new();
+        let entry_a = AuxiliaryEditorEntry {
+            uri: "file:///solo.rs".to_string(),
+            title: "solo.rs".to_string(),
+            origin_group_id: 0,
+            is_pinned: false,
+            cursor_line: 1,
+            cursor_column: 0,
+        };
+        let win_a = mgr.move_editor_to_new_window(entry_a.clone(), None);
+        let _ = mgr.drain_events();
+
+        // Moving the sole editor into its own window must NOT destroy the window or lose the editor.
+        let mut updated_a = entry_a.clone();
+        updated_a.cursor_line = 42;
+        assert!(mgr.move_editor_to_window(win_a, updated_a));
+        assert_eq!(mgr.window_count(), 1);
+        assert_eq!(mgr.window(win_a).unwrap().editors.len(), 1);
+        assert_eq!(mgr.window(win_a).unwrap().editors[0].cursor_line, 42);
+        let self_move_events = mgr.drain_events();
+        assert!(!self_move_events
+            .iter()
+            .any(|e| matches!(e, AuxiliaryWindowEvent::Closed { .. })));
+
+        // Moving the last editor from win_a into win_b closes win_a AND emits Closed event.
+        let win_b = mgr.move_editor_to_new_window(
+            AuxiliaryEditorEntry {
+                uri: "file:///other.rs".to_string(),
+                title: "other.rs".to_string(),
+                origin_group_id: 0,
+                is_pinned: false,
+                cursor_line: 0,
+                cursor_column: 0,
+            },
+            None,
+        );
+        let _ = mgr.drain_events();
+        assert!(mgr.move_editor_to_window(win_b, entry_a));
+        assert_eq!(mgr.window_count(), 1);
+        assert!(mgr.window(win_a).is_none());
+        assert_eq!(mgr.window(win_b).unwrap().editors.len(), 2);
+        let move_events = mgr.drain_events();
+        assert!(move_events.iter().any(|e| matches!(
+            e,
+            AuxiliaryWindowEvent::Closed {
+                id,
+                remaining_editors,
+            } if *id == win_a && remaining_editors.is_empty()
+        )));
+
+        // Non-finite x/y coordinates in update_bounds must be rejected.
+        let orig_bounds = mgr.window(win_b).unwrap().bounds;
+        assert!(!mgr.update_bounds(
+            win_b,
+            AuxiliaryWindowBounds {
+                x: f32::NAN,
+                y: 100.0,
+                width: 800.0,
+                height: 600.0,
+            },
+        ));
+        assert!(!mgr.update_bounds(
+            win_b,
+            AuxiliaryWindowBounds {
+                x: 100.0,
+                y: f32::INFINITY,
+                width: 800.0,
+                height: 600.0,
+            },
+        ));
+        assert_eq!(mgr.window(win_b).unwrap().bounds, orig_bounds);
+
+        // CenteredLayoutConfig::apply sanitizes NaN / Infinity inputs cleanly.
+        let cfg = CenteredLayoutConfig {
+            enabled: true,
+            max_width: f32::NAN,
+            side_margin_ratio: f32::INFINITY,
+            auto_resize: true,
+        };
+        let (left, center, right) = cfg.apply(Rect::from_xywh(0.0, 0.0, 1400.0, 800.0));
+        assert!(left.min_x().is_finite() && left.width().is_finite());
+        assert!(center.is_finite_positive());
+        assert!(right.min_x().is_finite() && right.width().is_finite());
     }
 }

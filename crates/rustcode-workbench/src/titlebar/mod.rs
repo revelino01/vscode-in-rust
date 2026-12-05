@@ -1522,8 +1522,9 @@ impl TitleBarView {
         let font = self.last_font.clone();
 
         // Alt+<letter> keyboard accelerators open top-level menus (Alt+F, Alt+E, Alt+V, ...).
+        // Do NOT hijack Shift+Alt+<letter> editor shortcuts (e.g. Shift+Alt+F Format Document).
         if let InputEvent::KeyDown(k) = event {
-            if k.modifiers.alt && !k.modifiers.ctrl && !k.modifiers.meta {
+            if k.modifiers.alt && !k.modifiers.ctrl && !k.modifiers.meta && !k.modifiers.shift {
                 if let KeyCode::Char(c) = k.key {
                     if self.open_menu_by_accelerator(c) {
                         return EventResult::Consumed;
@@ -2163,5 +2164,50 @@ mod tests {
             .unwrap();
         assert!(recent_entry.submenu.iter().any(|e| e.label == "alpha"));
         assert!(recent_entry.submenu.iter().any(|e| e.label == "beta"));
+    }
+
+    #[test]
+    fn test_titlebar_shift_alt_does_not_hijack_editor_shortcuts() {
+        let mut tb = TitleBarView::new();
+        let bar_bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 32.0);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+
+        let mut shift_alt = Modifiers::none();
+        shift_alt.alt = true;
+        shift_alt.shift = true;
+
+        // Shift+Alt+F (Format Document) & Shift+Alt+A (Toggle Block Comment) must NOT open menus
+        assert_eq!(
+            tb.dispatch_event_with_overlay(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('f'), shift_alt)),
+                bar_bounds,
+                win_bounds,
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(tb.open_menu_index, None);
+
+        assert_eq!(
+            tb.dispatch_event_with_overlay(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('a'), shift_alt)),
+                bar_bounds,
+                win_bounds,
+            ),
+            EventResult::Ignored
+        );
+        assert_eq!(tb.open_menu_index, None);
+
+        // Plain Alt+F still opens File menu
+        let mut alt_only = Modifiers::none();
+        alt_only.alt = true;
+        assert_eq!(
+            tb.dispatch_event_with_overlay(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('f'), alt_only)),
+                bar_bounds,
+                win_bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(tb.open_menu_index, Some(0));
     }
 }

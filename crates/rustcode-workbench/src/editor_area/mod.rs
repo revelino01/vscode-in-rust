@@ -918,6 +918,8 @@ impl EditorArea {
 
 /// Width kept at the right of a tab bar for the split and `...` buttons.
 const TITLE_ACTIONS_W: f32 = 58.0;
+/// Additional width reserved left of `split` when a group is locked (`$(lock)` badge).
+const LOCK_BADGE_W: f32 = 22.0;
 
 /// The split and `...` buttons of a group's tab bar.
 fn title_action_rects(group: Rect) -> (Rect, Rect) {
@@ -1507,6 +1509,32 @@ impl EditorAreaView {
             .sum()
     }
 
+    fn title_actions_width_for_group(&self, group: &EditorGroup) -> f32 {
+        if group.is_locked {
+            TITLE_ACTIONS_W + LOCK_BADGE_W
+        } else {
+            TITLE_ACTIONS_W
+        }
+    }
+
+    /// Rect of the locked-group indicator badge in the tab header, if locked and non-empty.
+    pub fn lock_badge_rect_for_group(&self, group_id: usize, group_rect: Rect) -> Option<Rect> {
+        let group = self.model.group_by_id(group_id)?;
+        if !group.is_locked || group.tabs.is_empty() || !group_rect.is_finite_positive() {
+            return None;
+        }
+        let (split, _) = title_action_rects(group_rect);
+        Some(
+            Rect::from_xywh(
+                split.min_x() - LOCK_BADGE_W,
+                split.min_y(),
+                20.0,
+                split.height(),
+            )
+            .clamp_to_bounds(group_rect),
+        )
+    }
+
     /// Returns `Some((left_btn, right_btn))` when `!wrap_tabs` and tabs overflow horizontally.
     pub fn tab_scroll_button_rects(
         &self,
@@ -1518,12 +1546,13 @@ impl EditorAreaView {
             return None;
         }
         let group = self.model.group_by_id(group_id)?;
-        let avail_w = (group_rect.width() - TITLE_ACTIONS_W).max(0.0);
+        let reserved_w = self.title_actions_width_for_group(group);
+        let avail_w = (group_rect.width() - reserved_w).max(0.0);
         let total_w = self.total_tabs_width_for_group(group, avail_w, font);
         if total_w <= avail_w + 1.0 || avail_w < Self::TAB_SCROLL_BTN_W * 3.0 {
             return None;
         }
-        let right_edge = group_rect.max_x() - TITLE_ACTIONS_W;
+        let right_edge = group_rect.max_x() - reserved_w;
         let right_btn = Rect::from_xywh(
             right_edge - Self::TAB_SCROLL_BTN_W,
             group_rect.min_y(),
@@ -1579,7 +1608,7 @@ impl EditorAreaView {
         let Some(group) = self.model.group_by_id(group_id) else {
             return false;
         };
-        let avail_w = (group_width - TITLE_ACTIONS_W).max(0.0);
+        let avail_w = (group_width - self.title_actions_width_for_group(group)).max(0.0);
         let total_w = self.total_tabs_width_for_group(group, avail_w, font);
         let max_scroll = (total_w - avail_w).max(0.0);
         if max_scroll <= 0.0 {
@@ -1608,7 +1637,7 @@ impl EditorAreaView {
         if group.tabs.is_empty() {
             return Self::TAB_ROW_HEIGHT;
         }
-        let row0_limit = (group_width - TITLE_ACTIONS_W).max(60.0);
+        let row0_limit = (group_width - self.title_actions_width_for_group(group)).max(60.0);
         let other_limit = group_width.max(60.0);
         let mut row = 0usize;
         let mut row_x = 0.0f32;
@@ -1635,8 +1664,9 @@ impl EditorAreaView {
         let Some(group) = self.model.group_by_id(group_id) else {
             return Vec::new();
         };
+        let reserved_w = self.title_actions_width_for_group(group);
         if self.wrap_tabs {
-            let row0_limit = (group_rect.width() - TITLE_ACTIONS_W).max(60.0);
+            let row0_limit = (group_rect.width() - reserved_w).max(60.0);
             let other_limit = group_rect.width().max(60.0);
             let mut list = Vec::with_capacity(group.tabs.len());
             let mut row = 0usize;
@@ -1662,7 +1692,7 @@ impl EditorAreaView {
             return list;
         }
 
-        let avail_w = (group_rect.width() - TITLE_ACTIONS_W).max(0.0);
+        let avail_w = (group_rect.width() - reserved_w).max(0.0);
         let mut cur_x = group_rect.min_x() - self.tab_scroll_offset(group_id, avail_w, font);
         let mut list = Vec::with_capacity(group.tabs.len());
         for (idx, tab) in group.tabs.iter().enumerate() {
@@ -1718,6 +1748,15 @@ impl EditorAreaView {
             return CursorShape::Default;
         }
         let font = self.last_ui_font.read().clone();
+        if let Some((gid, _, bc_rect)) = self.active_breadcrumb_picker_group(bounds) {
+            let bc_bar = self
+                .group_breadcrumbs
+                .get(&gid)
+                .unwrap_or(&self.breadcrumbs);
+            if bc_bar.cursor_shape_at_with_overlay(pos, bc_rect, bounds) == CursorShape::Pointer {
+                return CursorShape::Pointer;
+            }
+        }
         for (group_id, group_rect) in self.model.compute_group_rects(bounds) {
             if !group_rect.contains(pos) {
                 continue;
@@ -4192,14 +4231,7 @@ impl EditorAreaView {
                     ))
                     .with_background(theme.chrome.tabs_header_bg),
                 );
-                if group.is_locked {
-                    let lock_rect = Rect::from_xywh(
-                        split.min_x() - 22.0,
-                        split.min_y(),
-                        20.0,
-                        split.height(),
-                    )
-                    .clamp_to_bounds(group_rect);
+                if let Some(lock_rect) = self.lock_badge_rect_for_group(group_id, group_rect) {
                     let _ = push_label_glyph_runs(
                         scene,
                         "$(lock)",
@@ -4330,6 +4362,82 @@ impl View for EditorAreaView {
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
+        // 0. If any group's Breadcrumbs sibling picker overlay is open, route overlay
+        //    interactions (mouse clicks, hover, wheel, keyboard navigation/filter, IME)
+        //    to it first so clicks/typing never fall through to the editor underneath.
+        if let Some((bc_gid, bc_grect, bc_rect)) = self.active_breadcrumb_picker_group(bounds) {
+            match event {
+                InputEvent::MouseDown(mouse) => {
+                    if !bounds.contains(mouse.position) {
+                        if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                            bar.close_picker();
+                        }
+                        self.mirror_active_breadcrumbs(bc_gid);
+                        return EventResult::Ignored;
+                    }
+                    if mouse.button == MouseButton::Left {
+                        return self.dispatch_breadcrumbs_overlay_event(
+                            bc_gid, bc_grect, bc_rect, event, bounds,
+                        );
+                    }
+                    if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                        bar.close_picker();
+                    }
+                    self.mirror_active_breadcrumbs(bc_gid);
+                }
+                InputEvent::MouseMove(_) => {
+                    if self.dispatch_breadcrumbs_overlay_event(
+                        bc_gid, bc_grect, bc_rect, event, bounds,
+                    ) == EventResult::Consumed
+                    {
+                        return EventResult::Consumed;
+                    }
+                }
+                InputEvent::ScrollWheel(scroll) => {
+                    let font = self.last_ui_font.read().clone();
+                    let over_picker = self
+                        .group_breadcrumbs
+                        .get(&bc_gid)
+                        .and_then(|b| b.picker_rect(bc_rect, bounds, &font))
+                        .is_some_and(|pr| pr.contains(scroll.position));
+                    if over_picker {
+                        if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                            let step = if scroll.delta_y > 0.0 {
+                                1
+                            } else if scroll.delta_y < 0.0 {
+                                -1
+                            } else {
+                                0
+                            };
+                            if step != 0 {
+                                bar.picker.move_selection(step);
+                            }
+                        }
+                        self.mirror_active_breadcrumbs(bc_gid);
+                        return EventResult::Consumed;
+                    }
+                }
+                InputEvent::KeyDown(_) => {
+                    return self.dispatch_breadcrumbs_overlay_event(
+                        bc_gid, bc_grect, bc_rect, event, bounds,
+                    );
+                }
+                InputEvent::KeyUp(_) => {
+                    return EventResult::Consumed;
+                }
+                InputEvent::ImeCommit(text) => {
+                    if let Some(bar) = self.group_breadcrumbs.get_mut(&bc_gid) {
+                        for ch in text.chars() {
+                            bar.picker.push_filter_char(ch);
+                        }
+                    }
+                    self.mirror_active_breadcrumbs(bc_gid);
+                    return EventResult::Consumed;
+                }
+                _ => {}
+            }
+        }
+
         match event {
             InputEvent::MouseDown(mouse) => {
                 if !bounds.contains(mouse.position) {
@@ -4509,85 +4617,9 @@ impl View for EditorAreaView {
                     self.breadcrumbs_rect_for_group(group_id, group_rect)
                 {
                     if bc_rect.contains(mouse.position) {
-                        let active_gid = self.model.active_group_id();
-                        let (res, action) = {
-                            let bc_bar = self.group_breadcrumbs.entry(group_id).or_default();
-                            let r = bc_bar.handle_event(event, bc_rect);
-                            let act = bc_bar.last_action.take();
-                            if group_id == active_gid {
-                                self.breadcrumbs.items = bc_bar.items.clone();
-                                self.breadcrumbs.selected_index = bc_bar.selected_index;
-                            }
-                            (r, act)
-                        };
-                        if let Some(act) = action {
-                            match act {
-                                BreadcrumbsAction::SelectItem { item, .. } => {
-                                    if matches!(item.kind, BreadcrumbKind::Symbol(_)) {
-                                        if let Some(line) = item.line {
-                                            let col = item.column.unwrap_or(0);
-                                            let content_rect =
-                                                self.content_rect_for_group(group_id, group_rect);
-                                            let font = FontMetrics::default_monospace();
-                                            let visible_lines = (content_rect.height()
-                                                / font.line_height)
-                                                .floor()
-                                                .max(1.0);
-                                            let uri_opt = self
-                                                .model
-                                                .group_by_id(group_id)
-                                                .and_then(|g| g.active_tab())
-                                                .map(|t| t.uri.clone());
-                                            if let Some(uri) = uri_opt {
-                                                if let Some(editor) =
-                                                    self.editor_for_group_mut(group_id, &uri)
-                                                {
-                                                    editor.set_primary_position(Position::new(
-                                                        line, col,
-                                                    ));
-                                                    let line_f = line as f32;
-                                                    if line_f < editor.scroll_top
-                                                        || line_f
-                                                            >= editor.scroll_top + visible_lines
-                                                    {
-                                                        editor.scroll_top = (line_f - 2.0).max(0.0);
-                                                    }
-                                                }
-                                            }
-                                            self.sync_breadcrumbs(None);
-                                        }
-                                    }
-                                    self.last_action =
-                                        Some(EditorAreaAction::BreadcrumbSelected(item));
-                                }
-                                BreadcrumbsAction::NavigateToFile(path) => {
-                                    let uri = rustcode_platform::path_to_file_uri(&path);
-                                    let title = path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("file")
-                                        .to_string();
-                                    let content = std::fs::read_to_string(&path).unwrap_or_default();
-                                    self.open_file(&uri, &title, &content, false);
-                                }
-                                BreadcrumbsAction::NavigateToSymbol { line, column, .. } => {
-                                    let uri_opt = self
-                                        .model
-                                        .group_by_id(group_id)
-                                        .and_then(|g| g.active_tab())
-                                        .map(|t| t.uri.clone());
-                                    if let Some(uri) = uri_opt {
-                                        if let Some(editor) =
-                                            self.editor_for_group_mut(group_id, &uri)
-                                        {
-                                            editor.set_primary_position(Position::new(line, column));
-                                        }
-                                    }
-                                    self.sync_breadcrumbs(None);
-                                }
-                            }
-                        }
-                        return res;
+                        return self.dispatch_breadcrumbs_overlay_event(
+                            group_id, group_rect, bc_rect, event, bounds,
+                        );
                     }
                     let content_rect = self.content_rect_for_group(group_id, group_rect);
                     let res = self.route_event_to_group_content(group_id, event, content_rect);
@@ -4757,7 +4789,36 @@ impl View for EditorAreaView {
                     EventResult::Ignored
                 }
             }
-            InputEvent::KeyDown(_) | InputEvent::KeyUp(_) => {
+            InputEvent::KeyDown(k) => {
+                let gid = self.model.active_group_id();
+                let rect = self
+                    .model
+                    .compute_group_rects(bounds)
+                    .into_iter()
+                    .find(|(id, _)| *id == gid)
+                    .map(|(_, r)| r)
+                    .unwrap_or(bounds);
+                // `Ctrl+Shift+.` focuses breadcrumbs & opens the sibling picker overlay.
+                if (k.modifiers.ctrl || k.modifiers.meta)
+                    && k.modifiers.shift
+                    && matches!(
+                        k.key,
+                        rustcode_platform::render::KeyCode::Char('.')
+                            | rustcode_platform::render::KeyCode::Char('>')
+                    )
+                {
+                    if let Some(bc_rect) = self.breadcrumbs_rect_for_group(gid, rect) {
+                        if self.dispatch_breadcrumbs_overlay_event(gid, rect, bc_rect, event, bounds)
+                            == EventResult::Consumed
+                        {
+                            return EventResult::Consumed;
+                        }
+                    }
+                }
+                let content_rect = self.content_rect_for_group(gid, rect);
+                self.route_event_to_group_content(gid, event, content_rect)
+            }
+            InputEvent::KeyUp(_) => {
                 let gid = self.model.active_group_id();
                 let rect = self
                     .model
@@ -4821,6 +4882,132 @@ impl View for EditorAreaView {
 }
 
 impl EditorAreaView {
+    fn active_breadcrumb_picker_group(&self, bounds: Rect) -> Option<(usize, Rect, Rect)> {
+        let group_rects = self.model.compute_group_rects(bounds);
+        let active_gid = self.model.active_group_id();
+        // Check active group first, then any other split group.
+        if let Some((_, rect)) = group_rects.iter().find(|(id, _)| *id == active_gid) {
+            if let Some(bc_rect) = self.breadcrumbs_rect_for_group(active_gid, *rect) {
+                let open = self
+                    .group_breadcrumbs
+                    .get(&active_gid)
+                    .map(|b| b.is_picker_open())
+                    .unwrap_or_else(|| self.breadcrumbs.is_picker_open());
+                if open {
+                    return Some((active_gid, *rect, bc_rect));
+                }
+            }
+        }
+        for (gid, rect) in group_rects {
+            if gid == active_gid {
+                continue;
+            }
+            if let Some(bc_rect) = self.breadcrumbs_rect_for_group(gid, rect) {
+                if self
+                    .group_breadcrumbs
+                    .get(&gid)
+                    .is_some_and(|b| b.is_picker_open())
+                {
+                    return Some((gid, rect, bc_rect));
+                }
+            }
+        }
+        None
+    }
+
+    fn mirror_active_breadcrumbs(&mut self, group_id: usize) {
+        if group_id == self.model.active_group_id() {
+            if let Some(bc_bar) = self.group_breadcrumbs.get(&group_id) {
+                self.breadcrumbs.items = bc_bar.items.clone();
+                self.breadcrumbs.selected_index = bc_bar.selected_index;
+                self.breadcrumbs.picker = bc_bar.picker.clone();
+                self.breadcrumbs.cached_symbols = bc_bar.cached_symbols.clone();
+            }
+        }
+    }
+
+    fn jump_group_editor_to_location(
+        &mut self,
+        group_id: usize,
+        group_rect: Rect,
+        line: usize,
+        column: usize,
+    ) {
+        let content_rect = self.content_rect_for_group(group_id, group_rect);
+        let font = FontMetrics::default_monospace();
+        let visible_lines = (content_rect.height() / font.line_height).floor().max(1.0);
+        let uri_opt = self
+            .model
+            .group_by_id(group_id)
+            .and_then(|g| g.active_tab())
+            .map(|t| t.uri.clone());
+        if let Some(uri) = uri_opt {
+            if let Some(editor) = self.editor_for_group_mut(group_id, &uri) {
+                editor.set_primary_position(Position::new(line, column));
+                let line_f = line as f32;
+                if line_f < editor.scroll_top || line_f >= editor.scroll_top + visible_lines {
+                    editor.scroll_top = (line_f - 2.0).max(0.0);
+                }
+            }
+        }
+    }
+
+    fn apply_breadcrumbs_action(
+        &mut self,
+        group_id: usize,
+        group_rect: Rect,
+        act: BreadcrumbsAction,
+    ) {
+        match act {
+            BreadcrumbsAction::SelectItem { item, .. } => {
+                if matches!(item.kind, BreadcrumbKind::Symbol(_)) {
+                    if let Some(line) = item.line {
+                        let col = item.column.unwrap_or(0);
+                        self.jump_group_editor_to_location(group_id, group_rect, line, col);
+                        self.sync_breadcrumbs(None);
+                    }
+                }
+                self.last_action = Some(EditorAreaAction::BreadcrumbSelected(item));
+            }
+            BreadcrumbsAction::NavigateToFile(path) => {
+                let uri = rustcode_platform::path_to_file_uri(&path);
+                let title = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("file")
+                    .to_string();
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                self.focus_group(group_id);
+                self.open_file(&uri, &title, &content, false);
+            }
+            BreadcrumbsAction::NavigateToSymbol { line, column, .. } => {
+                self.jump_group_editor_to_location(group_id, group_rect, line, column);
+                self.sync_breadcrumbs(None);
+            }
+        }
+    }
+
+    fn dispatch_breadcrumbs_overlay_event(
+        &mut self,
+        group_id: usize,
+        group_rect: Rect,
+        bc_rect: Rect,
+        event: &InputEvent,
+        bounds: Rect,
+    ) -> EventResult {
+        let (res, action) = {
+            let bc_bar = self.group_breadcrumbs.entry(group_id).or_default();
+            let r = bc_bar.handle_event_with_overlay(event, bc_rect, bounds);
+            let act = bc_bar.last_action.take();
+            (r, act)
+        };
+        self.mirror_active_breadcrumbs(group_id);
+        if let Some(act) = action {
+            self.apply_breadcrumbs_action(group_id, group_rect, act);
+        }
+        res
+    }
+
     /// Return total live editor instances (primary plus split-pane editors).
     pub fn editor_count(&self) -> usize {
         self.editors.len() + self.split_editors.len()
@@ -6237,6 +6424,140 @@ mod tests {
             .any(|t| t.uri == "untitled:Untitled-1" && t.is_pinned));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_editor_area_breadcrumbs_picker_overlay_input_cursor_and_no_editor_fallthrough() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseMoveEvent};
+
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 600.0);
+        let ws = Workspace::from_folder(PathBuf::from("/demo"));
+        let src = "pub fn alpha() {}\npub fn beta() {}\npub fn gamma() {}\n";
+        view.open_file("file:///demo/src/lib.rs", "lib.rs", src, false);
+        view.sync_breadcrumbs(Some(&ws));
+
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        view.render(bounds, &theme, &font, &mut Scene::new());
+
+        // 1. Ctrl+Shift+. opens breadcrumb picker inside EditorAreaView
+        let mut cs = Modifiers::none();
+        cs.ctrl = true;
+        cs.shift = true;
+        assert_eq!(
+            view.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), cs)), bounds),
+            EventResult::Consumed
+        );
+        assert!(view.breadcrumbs.is_picker_open());
+
+        // 2. Typing filter text "gam" must NOT mutate the underlying editor text!
+        for ch in "gam".chars() {
+            assert_eq!(
+                view.handle_event(
+                    &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                    bounds,
+                ),
+                EventResult::Consumed
+            );
+        }
+        assert_eq!(view.active_editor().unwrap().text(), src);
+        assert_eq!(view.breadcrumbs.picker.filter_query, "gam");
+
+        // 3. Cursor shape over picker dropdown is Pointer, and clicking the rendered entry navigates to gamma (line 2)
+        let bc_rect = view.breadcrumbs_rect(bounds).unwrap();
+        let pr = view
+            .group_breadcrumbs
+            .get(&0)
+            .unwrap()
+            .picker_rect(bc_rect, bounds, &font)
+            .expect("picker dropdown rect");
+        let item_point = Point::new(pr.min_x() + 16.0, pr.min_y() + 4.0 + 24.0 + 10.0);
+        assert_eq!(view.cursor_shape_at(item_point, bounds), CursorShape::Pointer);
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseMove(MouseMoveEvent { position: item_point }),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(item_point, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!view.breadcrumbs.is_picker_open());
+        assert_eq!(view.active_editor().unwrap().primary_position().line, 2);
+
+        // 4. Reopen via Ctrl+Shift+. and click outside the dropdown -> closes picker without moving cursor
+        assert_eq!(
+            view.handle_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('.'), cs)), bounds),
+            EventResult::Consumed
+        );
+        assert!(view.breadcrumbs.is_picker_open());
+        let outside = Point::new(bounds.max_x() - 20.0, bounds.max_y() - 20.0);
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(outside, MouseButton::Left)),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        assert!(!view.breadcrumbs.is_picker_open());
+        assert_eq!(view.active_editor().unwrap().primary_position().line, 2);
+    }
+
+    #[test]
+    fn test_locked_group_badge_does_not_overlap_tab_scroll_buttons() {
+        use rustcode_platform::render::{MouseButton, MouseEvent};
+
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let bounds = Rect::from_xywh(0.0, 0.0, 420.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        for i in 0..8 {
+            view.open_file(
+                &format!("file:///demo/long_filename_{i}.rs"),
+                &format!("long_filename_{i}.rs"),
+                "fn main() {}\n",
+                false,
+            );
+        }
+        view.lock_group(0);
+        view.render(bounds, &theme, &font, &mut Scene::new());
+
+        let (left_btn, right_btn) = view
+            .tab_scroll_button_rects(0, bounds, &font)
+            .expect("overflowing locked group should have scroll buttons");
+        let lock_rect = view
+            .lock_badge_rect_for_group(0, bounds)
+            .expect("locked group badge rect");
+        assert!(
+            right_btn.max_x() <= lock_rect.min_x(),
+            "right scroll button ({:?}) must not overlap lock badge ({:?})",
+            right_btn,
+            lock_rect
+        );
+        assert!(left_btn.max_x() <= right_btn.min_x());
+
+        // Clicking left_btn scrolls back left (active tab is at far right initially)
+        let before = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
+        assert_eq!(
+            view.handle_event(
+                &InputEvent::MouseDown(MouseEvent::new(
+                    Point::new(left_btn.min_x() + 5.0, left_btn.min_y() + 10.0),
+                    MouseButton::Left,
+                )),
+                bounds,
+            ),
+            EventResult::Consumed
+        );
+        let after = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
+        assert!(after < before);
     }
 }
 

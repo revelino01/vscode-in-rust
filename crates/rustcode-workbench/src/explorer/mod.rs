@@ -1613,6 +1613,8 @@ pub struct FileExplorerView {
     pub auto_reveal: AutoRevealMode,
     /// `workbench.tree.renderIndentGuides`.
     pub render_indent_guides: IndentGuidesMode,
+    /// Whether the pointer is currently hovering the file tree (used by `IndentGuidesMode::OnHover`).
+    pub tree_hovered: bool,
     /// `explorer.compactFolders`: show chains of single child folders as one row.
     pub compact_folders: bool,
     /// `workbench.tree.enableStickyScroll`: keep parent folders at the top while scrolling.
@@ -1671,6 +1673,7 @@ impl FileExplorerView {
             filter: ExplorerFilterState::default(),
             auto_reveal: AutoRevealMode::True,
             render_indent_guides: IndentGuidesMode::Always,
+            tree_hovered: false,
             compact_folders: false,
             sticky_scroll: true,
             sticky_scroll_max: 7,
@@ -2313,6 +2316,28 @@ impl FileExplorerView {
         {
             targets.push(target_path.clone());
         }
+
+        // Deduplicate and prune descendants whose ancestor directory is also selected,
+        // so deleting the parent first does not cause NotFound errors on children.
+        let mut deduped: Vec<PathBuf> = Vec::with_capacity(targets.len());
+        for p in targets {
+            if !deduped
+                .iter()
+                .any(|existing| rustcode_platform::paths_equivalent(existing, &p))
+            {
+                deduped.push(p);
+            }
+        }
+        let targets: Vec<PathBuf> = deduped
+            .iter()
+            .filter(|p| {
+                !deduped.iter().any(|other| {
+                    !rustcode_platform::paths_equivalent(p, other)
+                        && rustcode_platform::path_starts_with(p, other)
+                })
+            })
+            .cloned()
+            .collect();
 
         let mut deleted = Vec::new();
         let mut trash_failed = Vec::new();
@@ -3861,7 +3886,12 @@ impl View for FileExplorerView {
             let indent_x = (row_rect.min_x() + indent_offset).min(row_rect.max_x());
 
             // Subtle vertical tree indent guides rendered per nesting depth
-            if self.render_indent_guides != IndentGuidesMode::None && row.depth >= 1 {
+            let show_indent_guides = match self.render_indent_guides {
+                IndentGuidesMode::Always => true,
+                IndentGuidesMode::OnHover => self.tree_hovered,
+                IndentGuidesMode::None => false,
+            };
+            if show_indent_guides && row.depth >= 1 {
                 for guide_depth in 1..=row.depth {
                     let gx = row_rect.min_x() + row_indent(guide_depth) + 6.0;
                     if gx < row_rect.max_x() && gx.is_finite() {
@@ -4520,6 +4550,9 @@ impl View for FileExplorerView {
                 EventResult::Ignored
             }
             InputEvent::MouseMove(mm) => {
+                let layout = self.compute_layout(bounds, &font);
+                self.tree_hovered =
+                    bounds.contains(mm.position) && layout.file_tree_rect.contains(mm.position);
                 if let Some(drag) = &mut self.drag_state {
                     drag.current_pos = mm.position;
                     let dx = mm.position.x - drag.start_pos.x;
@@ -4528,7 +4561,6 @@ impl View for FileExplorerView {
                         drag.active = true;
                     }
                     if drag.active {
-                        let layout = self.compute_layout(bounds, &font);
                         self.hovered_drop_dir = self.resolve_drop_dir_at(&layout, mm.position);
                         return EventResult::Consumed;
                     }
@@ -6098,6 +6130,99 @@ mod tests {
             assert!(loop_node.is_symlink);
             assert!(loop_node.children.as_ref().is_some_and(|c| c.is_empty()));
         }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_explorer_multi_select_delete_prunes_descendants_and_on_hover_indent_guides() {
+        let tmp = std::env::temp_dir().join(format!(
+            "rustcode_exp_prune_hover_{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let sandbox = tmp.join("_sandbox_trash");
+        let root_dir = tmp.join("ws");
+        let pkg_dir = root_dir.join("pkg");
+        let sub_dir = pkg_dir.join("sub");
+        let child_file = sub_dir.join("child.rs");
+        let sibling_file = root_dir.join("keep.rs");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::write(&child_file, "fn child() {}").unwrap();
+        std::fs::write(&sibling_file, "fn keep() {}").unwrap();
+
+        let mut model = FileExplorer::new();
+        model.roots = vec![FileTreeNode::from_path(root_dir.clone())];
+        model.expanded_paths.insert(root_dir.clone());
+        model.expanded_paths.insert(pkg_dir.clone());
+        model.expanded_paths.insert(sub_dir.clone());
+
+        let mut view = FileExplorerView::new(model);
+        let mock_trash = Arc::new(MockTrashBackend::with_sandbox_dir(sandbox.clone()));
+        view.set_trash_backend(mock_trash.clone());
+
+        // 1. IndentGuidesMode::OnHover gates guide quads on tree hover state
+        view.render_indent_guides = IndentGuidesMode::OnHover;
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 400.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        let count_indent_guides = |scene: &Scene| {
+            scene
+                .quads()
+                .iter()
+                .filter(|q| {
+                    (q.bounds.width() - 1.0).abs() < 0.01
+                        && q.background == Some(theme.interactive.tree_indent_guides_stroke)
+                })
+                .count()
+        };
+
+        let mut scene_unhovered = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_unhovered);
+        assert_eq!(count_indent_guides(&scene_unhovered), 0);
+
+        let layout = view.compute_layout(bounds, &font);
+        let inside_tree = Point::new(
+            layout.file_tree_rect.min_x() + 20.0,
+            layout.file_tree_rect.min_y() + 20.0,
+        );
+        view.handle_event(
+            &InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+                position: inside_tree,
+            }),
+            bounds,
+        );
+        assert!(view.tree_hovered);
+        let mut scene_hovered = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_hovered);
+        assert!(count_indent_guides(&scene_hovered) > 0);
+
+        // Moving pointer outside file tree clears hover and hides OnHover guides again
+        view.handle_event(
+            &InputEvent::MouseMove(rustcode_platform::render::MouseMoveEvent {
+                position: Point::new(bounds.max_x() + 50.0, bounds.max_y() + 50.0),
+            }),
+            bounds,
+        );
+        assert!(!view.tree_hovered);
+        let mut scene_left = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_left);
+        assert_eq!(count_indent_guides(&scene_left), 0);
+
+        // 2. Multi-select delete containing parent dir + its descendants prunes descendants cleanly
+        view.model.select_single(pkg_dir.clone());
+        view.model.toggle_selection(sub_dir.clone());
+        view.model.toggle_selection(child_file.clone());
+        assert_eq!(view.model.selected_paths.len(), 3);
+        assert!(view.start_delete());
+        assert!(view.execute_confirm_delete());
+        assert!(view.pending_permanent_delete_fallback.is_none());
+        assert!(!matches!(
+            view.last_extended_action,
+            Some(ExplorerExtendedAction::TrashDeleteFailed { .. })
+        ));
+        assert!(!pkg_dir.exists());
+        assert!(sibling_file.exists());
+        assert_eq!(mock_trash.trashed_paths().len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

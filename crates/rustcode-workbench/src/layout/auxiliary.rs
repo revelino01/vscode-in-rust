@@ -128,7 +128,16 @@ impl AuxiliaryWindowManager {
             y: 120.0 + ((self.order.len() % 8) as f32) * 28.0,
             ..AuxiliaryWindowBounds::default()
         };
-        let resolved_bounds = bounds.unwrap_or(default_bounds);
+        let resolved_bounds = bounds
+            .filter(|b| {
+                b.x.is_finite()
+                    && b.y.is_finite()
+                    && b.width.is_finite()
+                    && b.height.is_finite()
+                    && b.width > 0.0
+                    && b.height > 0.0
+            })
+            .unwrap_or(default_bounds);
         let initial_uri = entry.uri.clone();
         let title = format!("{} — RustCode", entry.title);
         let spec = AuxiliaryWindowSpec {
@@ -162,11 +171,18 @@ impl AuxiliaryWindowManager {
         if !self.windows.contains_key(&window_id) {
             return false;
         }
-        self.remove_uri_from_all(&entry.uri);
+        // Remove `entry.uri` only from OTHER auxiliary windows so moving an editor
+        // already in `window_id` (including its sole editor) never destroys `window_id`.
+        self.remove_uri_from_other_windows(Some(window_id), &entry.uri);
         let uri = entry.uri.clone();
         if let Some(win) = self.windows.get_mut(&window_id) {
-            win.editors.push(entry);
-            win.active_editor_index = Some(win.editors.len() - 1);
+            if let Some(existing_idx) = win.editors.iter().position(|e| e.uri == uri) {
+                win.editors[existing_idx] = entry;
+                win.active_editor_index = Some(existing_idx);
+            } else {
+                win.editors.push(entry);
+                win.active_editor_index = Some(win.editors.len() - 1);
+            }
             win.refresh_title();
             self.pending_events
                 .push(AuxiliaryWindowEvent::EditorMovedIn { id: window_id, uri });
@@ -261,7 +277,9 @@ impl AuxiliaryWindowManager {
         bounds: AuxiliaryWindowBounds,
     ) -> bool {
         if let Some(win) = self.windows.get_mut(&window_id) {
-            if bounds.width.is_finite()
+            if bounds.x.is_finite()
+                && bounds.y.is_finite()
+                && bounds.width.is_finite()
                 && bounds.height.is_finite()
                 && bounds.width > 0.0
                 && bounds.height > 0.0
@@ -313,8 +331,19 @@ impl AuxiliaryWindowManager {
     }
 
     fn remove_uri_from_all(&mut self, uri: &str) {
+        self.remove_uri_from_other_windows(None, uri);
+    }
+
+    fn remove_uri_from_other_windows(
+        &mut self,
+        preserve_window: Option<AuxiliaryWindowId>,
+        uri: &str,
+    ) {
         let mut empty_ids = Vec::new();
         for (&id, win) in &mut self.windows {
+            if preserve_window == Some(id) {
+                continue;
+            }
             if let Some(idx) = win.editors.iter().position(|e| e.uri == uri) {
                 win.editors.remove(idx);
                 if win.editors.is_empty() {
@@ -323,6 +352,8 @@ impl AuxiliaryWindowManager {
                 } else if let Some(active) = win.active_editor_index {
                     if active >= win.editors.len() {
                         win.active_editor_index = Some(win.editors.len() - 1);
+                    } else if active > idx {
+                        win.active_editor_index = Some(active - 1);
                     }
                 }
                 win.refresh_title();
@@ -331,6 +362,10 @@ impl AuxiliaryWindowManager {
         for id in empty_ids {
             self.windows.remove(&id);
             self.order.retain(|wid| *wid != id);
+            self.pending_events.push(AuxiliaryWindowEvent::Closed {
+                id,
+                remaining_editors: Vec::new(),
+            });
         }
     }
 }

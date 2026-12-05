@@ -223,12 +223,18 @@ impl BreadcrumbsBar {
         self.selected_index = Some(index);
         let entries = self.build_picker_entries_for_item(&item);
         let current_idx = entries.iter().position(|e| e.is_current).unwrap_or(0);
+        let max_scroll = entries
+            .len()
+            .saturating_sub(BreadcrumbPickerState::MAX_VISIBLE_ROWS);
+        let scroll_offset = current_idx
+            .saturating_sub(BreadcrumbPickerState::MAX_VISIBLE_ROWS / 2)
+            .min(max_scroll);
         self.picker = BreadcrumbPickerState {
             open: true,
             anchor_index: index,
             entries,
             selected_index: current_idx,
-            scroll_offset: current_idx.saturating_sub(BreadcrumbPickerState::MAX_VISIBLE_ROWS / 2),
+            scroll_offset,
             filter_query: String::new(),
         };
         true
@@ -1385,5 +1391,17 @@ mod tests {
         assert!(!bar.is_picker_open());
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_breadcrumbs_picker_clamps_initial_scroll_when_all_entries_fit() {
+        let mut bar = BreadcrumbsBar::new();
+        let code = "fn f0() {}\nfn f1() {}\nfn f2() {}\nfn f3() {}\nfn f4() {}\nfn f5() {}\nfn f6() {}\nfn f7() {}\nfn f8() {}\nfn f9() {}\n";
+        bar.update("file:///demo/many.rs", "many.rs", None, Some((code, 9)));
+        assert!(bar.focus_and_open_picker(None));
+        assert_eq!(bar.picker.entries.len(), 10);
+        assert_eq!(bar.picker.selected_index, 9);
+        // All 10 entries fit inside MAX_VISIBLE_ROWS (12), so scroll_offset MUST be 0 (top items visible).
+        assert_eq!(bar.picker.scroll_offset, 0);
     }
 }

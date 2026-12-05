@@ -12,12 +12,22 @@ use rustcode_platform::render::Rgba;
 /// Maximum lines scanned above/below cursor in `matching_bracket_pair` (zero full-buffer `to_string()`).
 pub const BRACKET_MATCH_MAX_LINE_WINDOW: usize = 2048;
 
+pub const DEFAULT_COLORIZED_BRACKET_PAIRS: &[(u8, u8)] = &[
+    (b'(', b')'),
+    (b'[', b']'),
+    (b'{', b'}'),
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct BracketColorConfig {
     pub enabled: bool,
     pub guides_enabled: bool,
     pub palette: Vec<Rgba>,
     pub unexpected_color: Rgba,
+    /// Optional explicit single-ASCII-byte `(open, close)` pairs derived from
+    /// `language-configuration.json`'s `colorizedBracketPairs`. When `None`, defaults
+    /// to `()`, `[]`, `{}`. When `Some(empty)`, bracket colorization is disabled.
+    pub colorized_pairs: Option<Vec<(u8, u8)>>,
 }
 
 impl Default for BracketColorConfig {
@@ -34,7 +44,26 @@ impl Default for BracketColorConfig {
                 Rgba::new(0.35, 0.84, 0.84, 1.0), // cyan
             ],
             unexpected_color: Rgba::new(0.95, 0.25, 0.25, 1.0),
+            colorized_pairs: None,
         }
+    }
+}
+
+impl BracketColorConfig {
+    /// Extract single-ASCII-byte `(open, close)` pairs from `LanguageConfiguration::colorizedBracketPairs`.
+    pub fn pairs_from_language_config(pairs: &[[String; 2]]) -> Vec<(u8, u8)> {
+        pairs
+            .iter()
+            .filter_map(|pair| {
+                let ob = pair[0].as_bytes();
+                let cb = pair[1].as_bytes();
+                if ob.len() == 1 && cb.len() == 1 && ob[0] != cb[0] && ob[0].is_ascii() && cb[0].is_ascii() {
+                    Some((ob[0], cb[0]))
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 }
 
@@ -85,12 +114,20 @@ pub struct BracketAnalysis {
     pub active_guide: Option<ActiveBracketGuide>,
 }
 
-fn is_open_bracket(b: u8) -> bool {
-    matches!(b, b'(' | b'[' | b'{')
+fn is_open_in_pairs(b: u8, pairs: &[(u8, u8)]) -> bool {
+    pairs.iter().any(|&(o, _)| o == b)
 }
 
-fn is_close_bracket(b: u8) -> bool {
-    matches!(b, b')' | b']' | b'}')
+fn is_close_in_pairs(b: u8, pairs: &[(u8, u8)]) -> bool {
+    pairs.iter().any(|&(_, c)| c == b)
+}
+
+fn matching_open_in_pairs(close: u8, pairs: &[(u8, u8)]) -> Option<u8> {
+    pairs.iter().find_map(|&(o, c)| (c == close).then_some(o))
+}
+
+fn is_open_bracket(b: u8) -> bool {
+    matches!(b, b'(' | b'[' | b'{')
 }
 
 fn matching_open(close: u8) -> Option<u8> {
@@ -218,8 +255,15 @@ impl BracketLexState {
         }
     }
 
-    /// Scans a single line, returning `(byte_index, bracket_byte)` for every real code bracket.
+    /// Scans a single line, returning `(byte_index, bracket_byte)` for every real code bracket
+    /// matching the standard `()`, `[]`, `{}` pairs.
     fn scan_line_brackets(&mut self, line: &str) -> Vec<(usize, u8)> {
+        self.scan_line_brackets_with_pairs(line, DEFAULT_COLORIZED_BRACKET_PAIRS)
+    }
+
+    /// Scans a single line, returning `(byte_index, bracket_byte)` for every real code bracket
+    /// belonging to `pairs`.
+    fn scan_line_brackets_with_pairs(&mut self, line: &str, pairs: &[(u8, u8)]) -> Vec<(usize, u8)> {
         if let Some(q) = self.in_string {
             let keep_multiline = q == b'`' || (q == b'"' && self.is_rust);
             if !keep_multiline {
@@ -374,7 +418,7 @@ impl BracketLexState {
                 }
             }
 
-            if is_open_bracket(b) || is_close_bracket(b) {
+            if is_open_in_pairs(b, pairs) || is_close_in_pairs(b, pairs) {
                 out.push((i, b));
             }
             i += 1;
@@ -552,6 +596,13 @@ pub fn compute_visible_brackets_with_cursor(
     if (!cfg.enabled && !cfg.guides_enabled) || cfg.palette.is_empty() {
         return BracketAnalysis::default();
     }
+    let active_pairs = cfg
+        .colorized_pairs
+        .as_deref()
+        .unwrap_or(DEFAULT_COLORIZED_BRACKET_PAIRS);
+    if active_pairs.is_empty() {
+        return BracketAnalysis::default();
+    }
     let line_count = buf.line_count();
     if line_count == 0 || start_line >= line_count {
         return BracketAnalysis::default();
@@ -591,11 +642,11 @@ pub fn compute_visible_brackets_with_cursor(
         }
 
         let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-        let line_brackets = lex.scan_line_brackets(&line);
+        let line_brackets = lex.scan_line_brackets_with_pairs(&line, active_pairs);
 
         for (byte_idx, b) in line_brackets {
             let utf16_col = byte_offset_to_utf16_col(&line, byte_idx);
-            if is_open_bracket(b) {
+            if is_open_in_pairs(b, active_pairs) {
                 let depth = stack.len();
                 stack.push(StackEntry {
                     open_byte: b,
@@ -614,7 +665,7 @@ pub fn compute_visible_brackets_with_cursor(
                         is_unmatched: false,
                     });
                 }
-            } else if let Some(expected_open) = matching_open(b) {
+            } else if let Some(expected_open) = matching_open_in_pairs(b, active_pairs) {
                 let popped = if stack
                     .last()
                     .is_some_and(|entry| entry.open_byte == expected_open)
@@ -694,10 +745,10 @@ pub fn compute_visible_brackets_with_cursor(
                     continue;
                 };
                 let indent_col = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-                let line_brackets = lex.scan_line_brackets(&line);
+                let line_brackets = lex.scan_line_brackets_with_pairs(&line, active_pairs);
                 for (byte_idx, b) in line_brackets {
                     let utf16_col = byte_offset_to_utf16_col(&line, byte_idx);
-                    if is_open_bracket(b) {
+                    if is_open_in_pairs(b, active_pairs) {
                         let depth = stack.len();
                         stack.push(StackEntry {
                             open_byte: b,
@@ -706,7 +757,7 @@ pub fn compute_visible_brackets_with_cursor(
                             open_col: utf16_col,
                             indent_col,
                         });
-                    } else if let Some(expected_open) = matching_open(b) {
+                    } else if let Some(expected_open) = matching_open_in_pairs(b, active_pairs) {
                         let popped = if stack
                             .last()
                             .is_some_and(|entry| entry.open_byte == expected_open)

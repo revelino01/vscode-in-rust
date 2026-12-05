@@ -168,20 +168,11 @@ pub fn map_path_to_lang_id(path: &str) -> &'static str {
     "plaintext"
 }
 
-/// Maps a file extension (without leading dot, case-insensitive) to a canonical VS Code language ID.
-///
-/// Preserves legacy Wave 1 compatibility for `jsx`/`tsx`/`jsonc`/`scss`/`less` while covering
-/// 50+ languages; use [`map_ext_to_lang_id_distinct`] or [`map_path_to_lang_id`] for distinct
-/// `javascriptreact`/`typescriptreact`/`jsonc`/`scss`/`less` IDs and filename detection.
+/// Maps a file extension (without leading dot, case-insensitive) to a distinct canonical
+/// VS Code language ID (`javascriptreact`, `typescriptreact`, `jsonc`, `scss`, `less`,
+/// across all 58 core languages).
 pub fn map_ext_to_lang_id(ext: &str) -> String {
-    let norm = ext.trim_start_matches('.').to_ascii_lowercase();
-    match norm.as_str() {
-        "jsx" => "javascript".to_string(),
-        "tsx" => "typescript".to_string(),
-        "jsonc" => "json".to_string(),
-        "scss" | "less" => "css".to_string(),
-        _ => map_ext_to_lang_id_distinct(&norm).to_string(),
-    }
+    map_ext_to_lang_id_distinct(ext).to_string()
 }
 
 #[cfg(test)]
@@ -238,6 +229,18 @@ mod tests {
         assert_eq!(map_ext_to_lang_id("tf"), "hcl");
         assert_eq!(map_ext_to_lang_id("sol"), "solidity");
         assert_eq!(map_ext_to_lang_id("groovy"), "groovy");
+        // Distinct VS Code IDs
+        assert_eq!(map_ext_to_lang_id("jsx"), "javascriptreact");
+        assert_eq!(map_ext_to_lang_id("tsx"), "typescriptreact");
+        assert_eq!(map_ext_to_lang_id("jsonc"), "jsonc");
+        assert_eq!(map_ext_to_lang_id("scss"), "scss");
+        assert_eq!(map_ext_to_lang_id("less"), "less");
+        assert_eq!(map_ext_to_lang_id("clj"), "clojure");
+        assert_eq!(map_ext_to_lang_id("fs"), "fsharp");
+        assert_eq!(map_ext_to_lang_id("ml"), "ocaml");
+        assert_eq!(map_ext_to_lang_id("m"), "objective-c");
+        assert_eq!(map_ext_to_lang_id("mm"), "objective-cpp");
+        assert_eq!(map_ext_to_lang_id("gitignore"), "ignore");
     }
 
     #[test]

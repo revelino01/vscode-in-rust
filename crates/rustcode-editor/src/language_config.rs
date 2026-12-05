@@ -691,6 +691,17 @@ impl LanguageConfigurationRegistry {
         }
     }
 
+    /// Zero-clone lookup of a built-in language configuration by canonical VS Code language ID.
+    pub fn get_builtin(language_id: &str) -> Option<&'static LanguageConfiguration> {
+        builtin_language_configs().get(language_id)
+    }
+
+    /// Zero-clone lookup of a built-in language configuration from a file path or filename.
+    pub fn get_builtin_for_path(path: &Path) -> Option<&'static LanguageConfiguration> {
+        let lang_id = rustcode_base::map_path_to_lang_id(&path.to_string_lossy());
+        builtin_language_configs().get(lang_id)
+    }
+
     pub fn register(&mut self, language_id: impl Into<String>, cfg: LanguageConfiguration) {
         self.configs.insert(language_id.into(), cfg);
     }

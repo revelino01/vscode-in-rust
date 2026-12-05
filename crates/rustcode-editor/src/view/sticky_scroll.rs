@@ -360,48 +360,119 @@ pub fn render_sticky_scroll_with_hover(
     font: &FontMetrics,
     scene: &mut Scene,
 ) -> f32 {
+    render_sticky_scroll_aligned(
+        lines,
+        hovered_idx,
+        bounds,
+        gutter_w,
+        bounds.min_x() + gutter_w,
+        code_area_w,
+        scroll_left,
+        theme,
+        font,
+        scene,
+    )
+}
+
+/// Renders sticky scroll scope headers aligned to `code_min_x` (so left-side minimaps
+/// positioned between the gutter and code area are never occluded by sticky code text).
+#[allow(clippy::too_many_arguments)]
+pub fn render_sticky_scroll_aligned(
+    lines: &[StickyScrollLine],
+    hovered_idx: Option<usize>,
+    bounds: Rect,
+    gutter_w: f32,
+    code_min_x: f32,
+    code_area_w: f32,
+    scroll_left: f32,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+    scene: &mut Scene,
+) -> f32 {
     if lines.is_empty() || !bounds.is_finite_positive() || !font.is_finite() {
         return 0.0;
     }
     let total_h = (lines.len() as f32 * font.line_height)
         .min((bounds.height() * 0.4).max(font.line_height));
+    let safe_code_min_x = if code_min_x.is_finite() {
+        code_min_x.max(bounds.min_x() + gutter_w)
+    } else {
+        bounds.min_x() + gutter_w
+    };
+    let has_left_inset = safe_code_min_x > bounds.min_x() + gutter_w + 0.5;
     let panel_rect = Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), total_h);
     if !panel_rect.is_finite_positive() {
         return 0.0;
     }
 
-    scene.push_finite_shadow(Shadow {
-        bounds: panel_rect,
-        offset: Point::new(0.0, 2.0),
-        blur: 4.0,
-        spread: 0.0,
-        color: theme.widgets.widget_shadow,
-    });
-    scene.push_finite_quad(
-        Quad::new(panel_rect)
-            .with_background(theme.editor_extra.sticky_scroll_bg)
-            .with_border_edges(
-                theme.editor_extra.sticky_scroll_border,
-                Edges::new(0.0, 0.0, 1.0, 0.0),
-            ),
-    );
+    if has_left_inset {
+        let gutter_rect = Rect::from_xywh(bounds.min_x(), bounds.min_y(), gutter_w.max(0.0), total_h);
+        let code_rect = Rect::from_xywh(safe_code_min_x, bounds.min_y(), code_area_w.max(0.0), total_h);
+        for strip in [gutter_rect, code_rect] {
+            if strip.is_finite_positive() {
+                scene.push_finite_shadow(Shadow {
+                    bounds: strip,
+                    offset: Point::new(0.0, 2.0),
+                    blur: 4.0,
+                    spread: 0.0,
+                    color: theme.widgets.widget_shadow,
+                });
+                scene.push_finite_quad(
+                    Quad::new(strip)
+                        .with_background(theme.editor_extra.sticky_scroll_bg)
+                        .with_border_edges(
+                            theme.editor_extra.sticky_scroll_border,
+                            Edges::new(0.0, 0.0, 1.0, 0.0),
+                        ),
+                );
+            }
+        }
+    } else {
+        scene.push_finite_shadow(Shadow {
+            bounds: panel_rect,
+            offset: Point::new(0.0, 2.0),
+            blur: 4.0,
+            spread: 0.0,
+            color: theme.widgets.widget_shadow,
+        });
+        scene.push_finite_quad(
+            Quad::new(panel_rect)
+                .with_background(theme.editor_extra.sticky_scroll_bg)
+                .with_border_edges(
+                    theme.editor_extra.sticky_scroll_border,
+                    Edges::new(0.0, 0.0, 1.0, 0.0),
+                ),
+        );
+    }
 
-    let text_x = bounds.min_x() + gutter_w + 8.0 - scroll_left * font.char_width;
+    let text_x = safe_code_min_x + 8.0 - scroll_left * font.char_width;
     for (idx, item) in lines.iter().enumerate() {
         let y = bounds.min_y() + idx as f32 * font.line_height;
         if y + font.line_height > panel_rect.max_y() + 0.5 {
             break;
         }
         if hovered_idx == Some(idx) {
-            scene.push_finite_quad(
-                Quad::new(Rect::from_xywh(
-                    bounds.min_x(),
-                    y,
-                    bounds.width(),
-                    font.line_height,
-                ))
-                .with_background(theme.editor_extra.sticky_scroll_hover_bg),
-            );
+            if has_left_inset {
+                let g_hover = Rect::from_xywh(bounds.min_x(), y, gutter_w.max(0.0), font.line_height);
+                let c_hover = Rect::from_xywh(safe_code_min_x, y, code_area_w.max(0.0), font.line_height);
+                for hr in [g_hover, c_hover] {
+                    if hr.is_finite_positive() {
+                        scene.push_finite_quad(
+                            Quad::new(hr).with_background(theme.editor_extra.sticky_scroll_hover_bg),
+                        );
+                    }
+                }
+            } else {
+                scene.push_finite_quad(
+                    Quad::new(Rect::from_xywh(
+                        bounds.min_x(),
+                        y,
+                        bounds.width(),
+                        font.line_height,
+                    ))
+                    .with_background(theme.editor_extra.sticky_scroll_hover_bg),
+                );
+            }
         }
         let line_num = (item.buffer_line + 1).to_string();
         let num_w = font.text_width(&line_num);
@@ -421,7 +492,7 @@ pub fn render_sticky_scroll_with_hover(
                 item.text.clone(),
                 Point::new(text_x, y),
                 Rect::from_xywh(
-                    bounds.min_x() + gutter_w,
+                    safe_code_min_x,
                     y,
                     code_area_w.max(16.0),
                     font.line_height,

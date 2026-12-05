@@ -619,7 +619,8 @@ impl AutocompleteWidget {
         cursor_state: &mut CursorState,
         undo_stack: &mut UndoRedoStack,
     ) -> Option<CompletionItem> {
-        self.commit_internal(buffer, cursor_state, undo_stack, None)
+        self.commit_internal(buffer, cursor_state, undo_stack, None, None, false)
+            .map(|(item, _)| item)
     }
 
     /// Commits the currently selected item and appends the triggering commit character `ch`
@@ -631,7 +632,30 @@ impl AutocompleteWidget {
         cursor_state: &mut CursorState,
         undo_stack: &mut UndoRedoStack,
     ) -> Option<CompletionItem> {
-        self.commit_internal(buffer, cursor_state, undo_stack, Some(ch))
+        self.commit_internal(buffer, cursor_state, undo_stack, Some(ch), None, false)
+            .map(|(item, _)| item)
+    }
+
+    /// Commits the currently selected item with full [`crate::snippets::SnippetContext`]
+    /// expansion, returning a live [`crate::snippets::SnippetSession`] whenever the committed
+    /// item contains interactive tabstops, mirrors, or choices.
+    pub fn commit_with_snippet_context(
+        &mut self,
+        buffer: &mut PieceTable,
+        cursor_state: &mut CursorState,
+        undo_stack: &mut UndoRedoStack,
+        commit_char: Option<char>,
+        snippet_ctx: Option<&crate::snippets::SnippetContext>,
+        use_crlf: bool,
+    ) -> Option<(CompletionItem, Option<crate::snippets::SnippetSession>)> {
+        self.commit_internal(
+            buffer,
+            cursor_state,
+            undo_stack,
+            commit_char,
+            snippet_ctx,
+            use_crlf,
+        )
     }
 
     fn commit_internal(
@@ -640,7 +664,9 @@ impl AutocompleteWidget {
         cursor_state: &mut CursorState,
         undo_stack: &mut UndoRedoStack,
         commit_char: Option<char>,
-    ) -> Option<CompletionItem> {
+        snippet_ctx: Option<&crate::snippets::SnippetContext>,
+        use_crlf: bool,
+    ) -> Option<(CompletionItem, Option<crate::snippets::SnippetSession>)> {
         self.resolve_selected();
         let item = self.selected_item()?.clone();
         let extras = self.item_extras.get(&item.label).cloned().unwrap_or_default();
@@ -660,13 +686,39 @@ impl AutocompleteWidget {
             buffer.position_to_offset(replace_start_pos.line, replace_start_pos.column);
         let end_offset = buffer.position_to_offset(current_pos.line, current_pos.column);
 
+        let raw_insert = item.effective_insert_text();
         let is_snippet = extras.is_snippet || item.kind == Some(CompletionItemKind::Snippet);
-        let (mut inserted_text, mut cursor_rel_offset) = if is_snippet
-            || item.effective_insert_text().contains('$')
-        {
-            expand_snippet(item.effective_insert_text())
+        let has_snippet_syntax = is_snippet || raw_insert.contains('$');
+
+        let mut expanded_for_session: Option<crate::snippets::ExpandedSnippet> = None;
+        let (mut inserted_text, mut cursor_rel_offset) = if has_snippet_syntax {
+            if let Some(ctx) = snippet_ctx {
+                let mut exp = crate::snippets::expand_snippet_with_context(raw_insert, ctx);
+                if use_crlf {
+                    crate::snippets::convert_expanded_snippet_to_crlf(&mut exp);
+                }
+                let needs_live_session = exp.tabstops.iter().any(|g| {
+                    g.index != 0
+                        || !g.choices.is_empty()
+                        || g.sites.len() > 1
+                        || g.sites.iter().any(|s| s.end > s.start)
+                });
+                let cursor_off = exp
+                    .tabstops
+                    .first()
+                    .and_then(|g| g.sites.first())
+                    .map(|s| s.end)
+                    .unwrap_or(exp.text.len());
+                let text = exp.text.clone();
+                if needs_live_session && commit_char.is_none() {
+                    expanded_for_session = Some(exp);
+                }
+                (text, cursor_off)
+            } else {
+                expand_snippet(raw_insert)
+            }
         } else {
-            let s = item.effective_insert_text().to_string();
+            let s = raw_insert.to_string();
             let len = s.len();
             (s, len)
         };
@@ -740,13 +792,28 @@ impl AutocompleteWidget {
             undo_stack.end_group();
         }
 
-        // Land cursor safely on a UTF-8 char boundary & convert back to UTF-16 Position
-        let final_offset = (primary_final_start + cursor_rel_offset).min(buffer.len());
-        let (new_line, new_col) = buffer.offset_to_position(final_offset);
-        cursor_state.set_primary(Position::new(new_line, new_col));
+        let live_session = expanded_for_session.and_then(|exp| {
+            crate::snippets::SnippetSession::from_expanded(primary_final_start, exp)
+        });
+
+        if let Some(ref session) = live_session {
+            if let Some((sel_start, sel_end)) = session.active_primary_span() {
+                let (s_line, s_col) = buffer.offset_to_position(sel_start.min(buffer.len()));
+                let (e_line, e_col) = buffer.offset_to_position(sel_end.min(buffer.len()));
+                cursor_state.selections = vec![crate::cursor::Selection::new(
+                    Position::new(s_line, s_col),
+                    Position::new(e_line, e_col),
+                )];
+            }
+        } else {
+            // Land cursor safely on a UTF-8 char boundary & convert back to UTF-16 Position
+            let final_offset = (primary_final_start + cursor_rel_offset).min(buffer.len());
+            let (new_line, new_col) = buffer.offset_to_position(final_offset);
+            cursor_state.set_primary(Position::new(new_line, new_col));
+        }
 
         self.hide();
-        Some(item)
+        Some((item, live_session))
     }
 
     /// Renders the autocomplete popover overlay and documentation preview panel.

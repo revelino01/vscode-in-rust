@@ -8,9 +8,10 @@
 //! - 10 virtualized `EditorView::render` frames scrolled to line 500,000
 
 use parking_lot::RwLock;
-use rustcode_editor::{EditorView, PieceTable};
+use rustcode_editor::{EditorView, GrammarRegistry, MinimapRenderMode, PieceTable, Position};
 use rustcode_platform::bench_support::{BenchmarkStats, BudgetReport};
 use rustcode_platform::render::{FontMetrics, Rect, Scene, View, WorkbenchThemeStyles};
+use rustcode_platform::theme::ThemeService;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -97,12 +98,17 @@ fn main() {
     let edit_stats = BenchmarkStats::new("3. Mid-file 50 MiB edits (500 ops)", edit_samples);
     edit_stats.print_with_ops();
 
-    // 4. Virtualized 1280x800 EditorView viewport render at line 500,000
+    // 4. Virtualized 1280x800 EditorView viewport render + minimap at line 500,000
     let buf = Arc::new(RwLock::new(table));
     let mut view = EditorView::new(buf).with_minimap(true);
+    let registry = GrammarRegistry::new();
+    view.set_language("rust", ThemeService::default_dark_theme(), &registry);
+    view.set_minimap_render_mode(MinimapRenderMode::Characters);
     assert!(view.is_large_file());
     let max_line = view.buffer.read().line_count().saturating_sub(50);
-    view.scroll_top = (500_000usize.min(max_line)) as f32;
+    let target_line = 500_000usize.min(max_line);
+    view.scroll_top = target_line as f32;
+    view.set_primary_position(Position::new(target_line, 41)); // on `{`
     let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
     let theme = WorkbenchThemeStyles::dark_default();
     let font = FontMetrics::default_monospace();
@@ -123,11 +129,51 @@ fn main() {
         assert!(!scene.glyph_runs().is_empty());
     }
     let render_stats =
-        BenchmarkStats::new("4. Virtualized Viewport Render (50 frames)", render_samples);
+        BenchmarkStats::new("4. Virtualized Viewport + Minimap Render (50 frames)", render_samples);
     render_stats.print_with_ops();
+
+    // 5. Full EditorView keystroke edit + matching_bracket_pair + refresh_merge_conflicts on 100 MiB
+    let mut view_keystroke_samples = Vec::with_capacity(100);
+    let mut bracket_samples = Vec::with_capacity(100);
+    for i in 0..100 {
+        view.set_primary_position(Position::new(target_line, 41));
+        let b_start = Instant::now();
+        let matched = view.matching_bracket_pair();
+        bracket_samples.push(b_start.elapsed());
+        assert!(matched.is_some());
+
+        view.set_primary_position(Position::new(target_line, 43));
+        let k_start = Instant::now();
+        if i % 2 == 0 {
+            view.insert_text("a");
+        } else {
+            view.delete_backwards();
+        }
+        view_keystroke_samples.push(k_start.elapsed());
+    }
+    let view_edit_stats = BenchmarkStats::new(
+        "5a. EditorView Keystroke Edit + Merge Refresh (100 MiB)",
+        view_keystroke_samples,
+    );
+    view_edit_stats.print_with_ops();
+    let bracket_stats = BenchmarkStats::new(
+        "5b. EditorView matching_bracket_pair (100 MiB)",
+        bracket_samples,
+    );
+    bracket_stats.print_with_ops();
 
     let mut report = BudgetReport::new("large_file");
     report.record_duration_ms("Mid-file 50 MiB edit mean", 3.0, Some(edit_stats.mean()));
+    report.record_duration_ms(
+        "EditorView 100 MiB keystroke mean",
+        5.0,
+        Some(view_edit_stats.mean()),
+    );
+    report.record_duration_ms(
+        "EditorView 100 MiB bracket match p95",
+        5.0,
+        Some(bracket_stats.percentile(95.0)),
+    );
     report.record_duration_ms(
         "Virtualized large-file frame p95",
         8.33,

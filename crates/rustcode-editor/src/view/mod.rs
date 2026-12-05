@@ -9,45 +9,64 @@ pub mod lsp_widgets;
 pub mod minimap;
 pub mod sticky_scroll;
 
-pub use brackets::{compute_visible_brackets, BracketColorConfig, BracketGuide, BracketSpan};
+pub use brackets::{
+    compute_visible_brackets, compute_visible_brackets_with_cursor, ActiveBracketGuide,
+    BracketAnalysis, BracketColorConfig, BracketGuide, BracketSpan, HorizontalBracketGuide,
+};
 pub use comments::{comment_config_for_language, CommentConfig};
 pub use context_menu::{ContextMenuAction, ContextMenuItem, EditorContextMenu};
 pub use decorations::{
     DecorationAttachmentStyle, DecorationTypeOptions, EditorCommentThread, EditorDecorationItem,
 };
 pub use lsp_widgets::{
-    hit_test_codelens, parse_markdown_hover, render_inline_annotations,
-    render_inline_annotations_themed, render_markdown_hover_popover,
-    render_markdown_hover_popover_interactive, EditorCodeLens, EditorDocumentLink, EditorInlayHint,
-    MarkdownBlock, MarkdownSpan, PeekKind, PeekLocationItem, PeekViewWidget, RenameInputWidget,
-    SignatureEntry, SignatureHelpWidget, SignatureParamInfo,
+    codelens_vertical_offset_for_line, compute_codelens_view_zones, hit_test_codelens,
+    hit_test_codelens_above_line, parse_markdown_hover, render_codelens_view_zone_above_line,
+    render_inline_annotations, render_inline_annotations_themed, render_line_with_inlay_hints,
+    render_markdown_hover_popover, render_markdown_hover_popover_interactive, CodeLensPlacement,
+    CodeLensViewZone, EditorCodeLens, EditorDocumentLink, EditorInlayHint, InlayLineLayout,
+    InlayLineSegment, MarkdownBlock, MarkdownSpan, PeekKind, PeekLocationItem, PeekPreviewEdit,
+    PeekViewWidget, RenameInputWidget, SignatureEntry, SignatureHelpWidget, SignatureParamInfo,
 };
-pub use minimap::MinimapState;
+pub use minimap::{
+    MinimapAutohide, MinimapGitChangeKind, MinimapMarkers, MinimapRenderMode,
+    MinimapSectionHeader, MinimapSide, MinimapState,
+};
 pub use sticky_scroll::{
-    compute_sticky_scroll_lines, hit_test_sticky_scroll, render_sticky_scroll,
-    StickyScrollConfig, StickyScrollLine,
+    compute_sticky_scroll_from_symbols, compute_sticky_scroll_lines, hit_test_sticky_scroll,
+    render_sticky_scroll, render_sticky_scroll_aligned, render_sticky_scroll_with_hover,
+    StickyScrollConfig, StickyScrollLine, StickyScrollModel, StickyScrollScopeSource,
+    StickyScrollSymbol, StickyScrollSymbolKind,
 };
+pub use crate::viewmodel::WrappingIndent;
 
-use crate::completion::{AutocompleteWidget, CompletionItem, CompletionItemKind};
+use crate::completion::{
+    AutocompleteWidget, CompletionItem, CompletionItemKind, CompletionResolveHook,
+};
 use crate::cursor::{CursorState, Position, Range, RangeEdit, Selection};
 use crate::document::{EndOfLine, TextDocument, TextEncoding};
-use crate::find_replace::{FindReplaceClickTarget, FindReplaceFocus, FindReplaceWidget};
-use crate::folding::FoldingModel;
-use crate::language_config::{LanguageConfiguration, LanguageConfigurationRegistry};
+use crate::find_replace::{
+    FindReplaceAction, FindReplaceClickTarget, FindReplaceFocus, FindReplaceWidget,
+};
+use crate::folding::{FoldingModel, FoldingPersistenceState, LspFoldingRange};
+use crate::language_config::LanguageConfiguration;
 use crate::merge::{parse_merge_conflicts, ConflictLineRange, ConflictRegion};
 use crate::model::piece_table::{
     byte_offset_to_utf16_col, display_col_to_utf16_col, utf16_col_to_byte_offset,
     utf16_col_to_display_col, PieceTable,
 };
 use crate::model::undo_redo::{TextEdit, TypingEditKind, UndoRedoStack};
-use crate::snippets::{expand_snippet_with_context, SnippetContext, SnippetSession};
+use crate::snippets::{
+    convert_expanded_snippet_to_crlf, expand_snippet_with_context, SnippetContext,
+    SnippetRegistry, SnippetSession,
+};
 use crate::syntax::{GrammarRegistry, SemanticTokenSpan, SyntaxHighlighter};
 #[cfg(all(test, feature = "desktop"))]
 use crate::syntax::SyntaxScope;
 use crate::viewmodel::{
     DecorationKind, DecorationModel, DiagnosticSeverity, EditorDiagnostic, LineDecoration,
-    OverviewRulerMarker, TextEditorDecorationType,
+    OverviewRulerMarker, TextEditorDecorationType, VisualLayout, WrapSegment,
 };
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use parking_lot::{Mutex, RwLock};
 use rustcode_platform::accessibility::{
     AccessibilitySupport, AccessibleLive, AccessibleNode, AccessibleRole, AccessibleState,
@@ -278,303 +297,20 @@ pub enum EditorGutterAction {
     FoldToggled { line: usize, collapsed: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WrapSegment {
-    pub buffer_line: usize,
-    pub visual_row: usize,
-    pub is_first_segment: bool,
-    pub is_last_segment: bool,
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub char_start: usize,
-    pub char_end: usize,
-    pub utf16_start: usize,
-    pub utf16_end: usize,
-}
-
-pub(crate) struct VisualLayout {
-    identity: bool,
-    line_count: usize,
-    segments: Vec<WrapSegment>,
-}
-
-impl VisualLayout {
-    pub fn build(buf: &PieceTable, folding: &FoldingModel, max_cols: Option<usize>) -> Self {
-        Self::build_with_thresholds(
-            buf,
-            folding,
-            max_cols,
-            LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD,
-            LARGE_FILE_OPTIMIZATION_LINE_THRESHOLD,
-        )
-    }
-
-    pub fn build_with_thresholds(
-        buf: &PieceTable,
-        folding: &FoldingModel,
-        max_cols: Option<usize>,
-        large_byte_threshold: usize,
-        large_line_threshold: usize,
-    ) -> Self {
-        let line_count = buf.line_count();
-        let is_large = buf.len() >= large_byte_threshold || line_count >= large_line_threshold;
-        if (max_cols.is_none() && !folding.has_collapsed()) || is_large {
-            return Self {
-                identity: true,
-                line_count,
-                segments: Vec::new(),
-            };
-        }
-
-        let mut segments = Vec::with_capacity(line_count);
-        let mut visual_row = 0usize;
-        for line_idx in 0..line_count {
-            if folding.is_line_hidden(line_idx) {
-                continue;
-            }
-            let line_content = buf.get_line_content(line_idx).unwrap_or_default();
-            let line_segs = wrap_line_segments(line_idx, &line_content, max_cols);
-            for mut seg in line_segs {
-                seg.visual_row = visual_row;
-                visual_row += 1;
-                segments.push(seg);
-            }
-        }
-        Self {
-            identity: false,
-            line_count,
-            segments,
-        }
-    }
-
-    pub fn total_rows(&self) -> usize {
-        if self.identity {
-            self.line_count
-        } else {
-            self.segments.len()
-        }
-    }
-
-    pub fn segment_at(&self, visual_row: usize, buf: &PieceTable) -> Option<WrapSegment> {
-        if self.identity {
-            if visual_row >= self.line_count {
-                return None;
-            }
-            let content = buf.get_line_content(visual_row).unwrap_or_default();
-            Some(identity_segment(visual_row, &content))
-        } else {
-            self.segments.get(visual_row).cloned()
-        }
-    }
-
-    pub fn segments_in_range(
-        &self,
-        start_row: usize,
-        end_row: usize,
-        buf: &PieceTable,
-    ) -> Vec<WrapSegment> {
-        if self.identity {
-            let end = end_row.min(self.line_count);
-            let start = start_row.min(end);
-            (start..end)
-                .map(|line_idx| {
-                    let content = buf.get_line_content(line_idx).unwrap_or_default();
-                    identity_segment(line_idx, &content)
-                })
-                .collect()
-        } else {
-            let end = end_row.min(self.segments.len());
-            let start = start_row.min(end);
-            self.segments[start..end].to_vec()
-        }
-    }
-
-    pub fn buffer_pos_to_visual(
-        &self,
-        pos: Position,
-        buf: &PieceTable,
-        folding: &FoldingModel,
-    ) -> (usize, usize) {
-        let (eff_line, eff_col) = if folding.is_line_hidden(pos.line) {
-            let header = folding.enclosing_collapsed_start(pos.line).unwrap_or(pos.line);
-            let h_len = buf
-                .get_line_content(header)
-                .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
-            (header, h_len)
-        } else {
-            (pos.line, pos.column)
-        };
-
-        let line_content = buf.get_line_content(eff_line).unwrap_or_default();
-
-        if self.identity {
-            let display_col = utf16_col_to_display_col(&line_content, eff_col);
-            return (eff_line.min(self.line_count.saturating_sub(1)), display_col);
-        }
-
-        for seg in &self.segments {
-            if seg.buffer_line == eff_line && (seg.is_last_segment || eff_col < seg.utf16_end) {
-                let seg_slice = &line_content[seg.byte_start..seg.byte_end];
-                let rel_utf16 = eff_col.saturating_sub(seg.utf16_start);
-                return (seg.visual_row, utf16_col_to_display_col(seg_slice, rel_utf16));
-            }
-        }
-
-        if let Some(last) = self.segments.last() {
-            (last.visual_row, 0)
-        } else {
-            (0, 0)
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn visual_to_buffer_pos(
-        &self,
-        visual_row: usize,
-        visual_display_col: usize,
-        buf: &PieceTable,
-    ) -> Position {
-        let total = self.total_rows();
-        if total == 0 {
-            return Position::new(0, 0);
-        }
-        let clamped_row = visual_row.min(total - 1);
-        let Some(seg) = self.segment_at(clamped_row, buf) else {
-            return Position::new(0, 0);
-        };
-        let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
-        let seg_slice = &line_content[seg.byte_start..seg.byte_end];
-        let rel_utf16 = display_col_to_utf16_col(seg_slice, visual_display_col);
-        Position::new(seg.buffer_line, seg.utf16_start + rel_utf16)
-    }
-
-    pub fn visual_scroll_to_buffer_scroll(&self, scroll_top: f32) -> f32 {
-        if self.identity || self.segments.is_empty() {
-            return scroll_top;
-        }
-        let safe = if scroll_top.is_finite() {
-            scroll_top.max(0.0)
-        } else {
-            0.0
-        };
-        let row = (safe.floor().clamp(0.0, usize::MAX as f32) as usize)
-            .min(self.segments.len().saturating_sub(1));
-        self.segments[row].buffer_line as f32
-    }
-
-    pub fn buffer_scroll_to_visual_scroll(&self, buf_scroll: f32) -> f32 {
-        if self.identity || self.segments.is_empty() {
-            return buf_scroll;
-        }
-        let safe = if buf_scroll.is_finite() {
-            buf_scroll.max(0.0)
-        } else {
-            0.0
-        };
-        let target_line = safe.floor().clamp(0.0, usize::MAX as f32) as usize;
-        if let Some(seg) = self.segments.iter().find(|s| s.buffer_line >= target_line) {
-            seg.visual_row as f32
-        } else {
-            self.segments.last().map_or(0.0, |s| s.visual_row as f32)
-        }
-    }
-}
-
-fn identity_segment(line_idx: usize, line_content: &str) -> WrapSegment {
-    let total_chars = line_content.chars().count();
-    let total_utf16: usize = line_content.chars().map(|c| c.len_utf16()).sum();
-    WrapSegment {
-        buffer_line: line_idx,
-        visual_row: line_idx,
-        is_first_segment: true,
-        is_last_segment: true,
-        byte_start: 0,
-        byte_end: line_content.len(),
-        char_start: 0,
-        char_end: total_chars,
-        utf16_start: 0,
-        utf16_end: total_utf16,
-    }
-}
-
-fn wrap_line_segments(
-    line_idx: usize,
-    line_content: &str,
+#[derive(Debug, Clone)]
+struct CachedVisualLayout {
+    buffer_epoch: u64,
+    folding_epoch: u64,
+    collapsed_fingerprint: u64,
     max_cols: Option<usize>,
-) -> Vec<WrapSegment> {
-    let Some(max_c) = max_cols.map(|c| c.max(1)) else {
-        return vec![identity_segment(line_idx, line_content)];
-    };
-    if line_content.is_empty() {
-        return vec![identity_segment(line_idx, line_content)];
-    }
-
-    let mut segments = Vec::new();
-    let mut seg_start_byte = 0usize;
-    let mut seg_start_char = 0usize;
-    let mut seg_start_utf16 = 0usize;
-    let mut seg_chars = 0usize;
-    let mut last_break: Option<(usize, usize, usize)> = None;
-
-    let mut char_idx = 0usize;
-    let mut utf16_idx = 0usize;
-
-    for (byte_idx, ch) in line_content.char_indices() {
-        if seg_chars >= max_c {
-            let (split_byte, split_char, split_utf16) = match last_break {
-                Some((lb_b, lb_c, lb_u)) if lb_c > seg_start_char => (lb_b, lb_c, lb_u),
-                _ => (byte_idx, char_idx, utf16_idx),
-            };
-            segments.push(WrapSegment {
-                buffer_line: line_idx,
-                visual_row: 0,
-                is_first_segment: segments.is_empty(),
-                is_last_segment: false,
-                byte_start: seg_start_byte,
-                byte_end: split_byte,
-                char_start: seg_start_char,
-                char_end: split_char,
-                utf16_start: seg_start_utf16,
-                utf16_end: split_utf16,
-            });
-            seg_start_byte = split_byte;
-            seg_start_char = split_char;
-            seg_start_utf16 = split_utf16;
-            seg_chars = char_idx - seg_start_char;
-            if let Some((_, lb_c, _)) = last_break {
-                if lb_c <= seg_start_char {
-                    last_break = None;
-                }
-            }
-        }
-
-        let next_byte = byte_idx + ch.len_utf8();
-        let next_char = char_idx + 1;
-        let next_utf16 = utf16_idx + ch.len_utf16();
-
-        if ch.is_whitespace() {
-            last_break = Some((next_byte, next_char, next_utf16));
-        }
-
-        seg_chars += 1;
-        char_idx = next_char;
-        utf16_idx = next_utf16;
-    }
-
-    segments.push(WrapSegment {
-        buffer_line: line_idx,
-        visual_row: 0,
-        is_first_segment: segments.is_empty(),
-        is_last_segment: true,
-        byte_start: seg_start_byte,
-        byte_end: line_content.len(),
-        char_start: seg_start_char,
-        char_end: char_idx,
-        utf16_start: seg_start_utf16,
-        utf16_end: utf16_idx,
-    });
-
-    segments
+    wrapping_indent: WrappingIndent,
+    tab_size: usize,
+    large_bytes: usize,
+    large_lines: usize,
+    buf_len: usize,
+    line_count: usize,
+    has_collapsed: bool,
+    layout: VisualLayout,
 }
 
 #[derive(Debug, Clone)]
@@ -614,9 +350,11 @@ pub struct EditorView {
     pub minimap_enabled: bool,
     pub minimap_width: f32,
     pub minimap_dragging: bool,
+    pub minimap_state: MinimapState,
     pub folding_model: FoldingModel,
     pub word_wrap: WordWrapMode,
     pub word_wrap_column: usize,
+    pub wrapping_indent: WrappingIndent,
     pub find_replace: FindReplaceWidget,
     pub tab_size: usize,
     pub insert_spaces: bool,
@@ -629,10 +367,13 @@ pub struct EditorView {
     pub inlay_hints: Vec<EditorInlayHint>,
     pub code_lenses: Vec<EditorCodeLens>,
     pub document_links: Vec<EditorDocumentLink>,
+    pub quick_suggestions_enabled: bool,
     pub snippet_session: Option<SnippetSession>,
+    pub snippet_registry: SnippetRegistry,
     pub language_config: Option<LanguageConfiguration>,
     pub sticky_scroll_enabled: bool,
     pub sticky_scroll_max_lines: usize,
+    pub sticky_scroll_model: StickyScrollModel,
     pub bracket_color_config: BracketColorConfig,
     pub inline_blame_enabled: bool,
     pub blame_annotations: HashMap<usize, String>,
@@ -698,6 +439,17 @@ pub struct EditorView {
     pending_quick_fix: Option<Position>,
     column_select_anchor: Option<(usize, usize)>,
     column_select_focus: Option<(usize, usize)>,
+    pub workspace_folder: Option<std::path::PathBuf>,
+    pub workspace_name: Option<String>,
+    visual_layout_cache: Mutex<Option<CachedVisualLayout>>,
+    visual_layout_rebuilds: AtomicUsize,
+    buffer_layout_epoch: AtomicU64,
+    folding_layout_epoch: AtomicU64,
+    last_effective_wrap_cols: Mutex<Option<usize>>,
+    minimap_section_headers: Mutex<(u64, Vec<MinimapSectionHeader>)>,
+    snippet_choice_bounds: Mutex<Option<Rect>>,
+    snippet_choice_window_start: Mutex<usize>,
+    in_snippet_mirror_sync: bool,
     #[cfg(feature = "desktop")]
     ts_text_cache: Mutex<Option<String>>,
 }
@@ -738,9 +490,11 @@ impl EditorView {
             minimap_enabled: true,
             minimap_width: minimap::DEFAULT_MINIMAP_WIDTH,
             minimap_dragging: false,
+            minimap_state: MinimapState::default(),
             folding_model,
             word_wrap: WordWrapMode::Off,
             word_wrap_column: 80,
+            wrapping_indent: WrappingIndent::Same,
             find_replace: FindReplaceWidget::new(),
             tab_size: 4,
             insert_spaces: true,
@@ -753,10 +507,13 @@ impl EditorView {
             inlay_hints: Vec::new(),
             code_lenses: Vec::new(),
             document_links: Vec::new(),
+            quick_suggestions_enabled: false,
             snippet_session: None,
+            snippet_registry: SnippetRegistry::with_builtins(),
             language_config: None,
             sticky_scroll_enabled: true,
             sticky_scroll_max_lines: 5,
+            sticky_scroll_model: StickyScrollModel::new(),
             bracket_color_config: BracketColorConfig::default(),
             inline_blame_enabled: false,
             blame_annotations: HashMap::new(),
@@ -821,6 +578,17 @@ impl EditorView {
             pending_quick_fix: None,
             column_select_anchor: None,
             column_select_focus: None,
+            workspace_folder: None,
+            workspace_name: None,
+            visual_layout_cache: Mutex::new(None),
+            visual_layout_rebuilds: AtomicUsize::new(0),
+            buffer_layout_epoch: AtomicU64::new(0),
+            folding_layout_epoch: AtomicU64::new(0),
+            last_effective_wrap_cols: Mutex::new(None),
+            minimap_section_headers: Mutex::new((u64::MAX, Vec::new())),
+            snippet_choice_bounds: Mutex::new(None),
+            snippet_choice_window_start: Mutex::new(0),
+            in_snippet_mirror_sync: false,
             #[cfg(feature = "desktop")]
             ts_text_cache: Mutex::new(None),
         };
@@ -1053,11 +821,11 @@ impl EditorView {
     }
 
     fn detected_language_id(&self) -> Option<String> {
-        if let Some(doc) = &self.document {
-            return Some(doc.read().language_id.clone());
-        }
         if let Some(lang_id) = &self.language_id {
             return Some(lang_id.clone());
+        }
+        if let Some(doc) = &self.document {
+            return Some(doc.read().language_id.clone());
         }
         self.syntax_highlighter
             .lock()
@@ -1069,6 +837,7 @@ impl EditorView {
         let lang = self.detected_language_id();
         let buf = self.buffer.read();
         self.folding_model.recompute(&buf, lang.as_deref());
+        self.bump_folding_layout_epoch();
     }
 
     pub fn with_syntax(mut self, highlighter: SyntaxHighlighter) -> Self {
@@ -1099,9 +868,30 @@ impl EditorView {
 
     pub fn set_minimap_enabled(&mut self, enabled: bool) {
         self.minimap_enabled = enabled;
+        self.minimap_state.enabled = enabled;
         if !enabled {
             self.minimap_dragging = false;
+            self.minimap_state.dragging = false;
         }
+    }
+
+    pub fn set_minimap_render_mode(&mut self, mode: MinimapRenderMode) {
+        self.minimap_state.render_mode = mode;
+    }
+
+    pub fn set_minimap_side(&mut self, side: MinimapSide) {
+        if self.minimap_state.side != side {
+            self.minimap_state.side = side;
+            self.invalidate_visual_layout();
+        }
+    }
+
+    pub fn set_minimap_autohide(&mut self, autohide: MinimapAutohide) {
+        self.minimap_state.autohide = autohide;
+    }
+
+    pub fn set_minimap_show_section_headers(&mut self, show: bool) {
+        self.minimap_state.show_section_headers = show;
     }
 
     pub fn with_word_wrap(mut self, mode: WordWrapMode) -> Self {
@@ -1114,6 +904,7 @@ impl EditorView {
             return;
         }
         self.word_wrap = mode;
+        self.invalidate_visual_layout();
         self.clamp_scroll_top();
     }
 
@@ -1128,11 +919,151 @@ impl EditorView {
             return;
         }
         self.word_wrap_column = clamped;
+        self.invalidate_visual_layout();
         self.clamp_scroll_top();
     }
 
+    pub fn with_wrapping_indent(mut self, indent: WrappingIndent) -> Self {
+        self.set_wrapping_indent(indent);
+        self
+    }
+
+    pub fn set_wrapping_indent(&mut self, indent: WrappingIndent) {
+        if self.wrapping_indent == indent {
+            return;
+        }
+        self.wrapping_indent = indent;
+        self.invalidate_visual_layout();
+        self.clamp_scroll_top();
+    }
+
+    pub fn invalidate_visual_layout(&self) {
+        self.buffer_layout_epoch.fetch_add(1, Ordering::Relaxed);
+        *self.visual_layout_cache.lock() = None;
+    }
+
+    fn bump_buffer_layout_epoch(&self) {
+        self.buffer_layout_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn bump_folding_layout_epoch(&self) {
+        self.folding_layout_epoch.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Incrementally update cached [`VisualLayout`] for an edited line range without re-wrapping
+    /// unaffected lines.
+    fn update_visual_layout_for_line_range(
+        &self,
+        buf: &PieceTable,
+        start_line: usize,
+        old_end_excl: usize,
+        new_end_excl: usize,
+    ) {
+        let next_epoch = self.buffer_layout_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+        let fold_epoch = self.folding_layout_epoch.load(Ordering::Relaxed);
+        let collapsed_fp = self.folding_model.collapsed_fingerprint();
+        let mut cache = self.visual_layout_cache.lock();
+        if let Some(entry) = cache.as_mut() {
+            if entry.folding_epoch == fold_epoch
+                && entry.collapsed_fingerprint == collapsed_fp
+                && entry.wrapping_indent == self.wrapping_indent
+                && entry.tab_size == self.tab_size.max(1)
+                && entry.large_bytes == self.large_file_byte_threshold
+                && entry.large_lines == self.large_file_line_threshold
+                && entry.has_collapsed == self.folding_model.has_collapsed()
+            {
+                entry.layout.update_line_range(
+                    buf,
+                    &self.folding_model,
+                    start_line,
+                    old_end_excl,
+                    new_end_excl,
+                );
+                entry.buffer_epoch = next_epoch;
+                entry.buf_len = buf.len();
+                entry.line_count = buf.line_count();
+                return;
+            }
+        }
+        *cache = None;
+    }
+
+    /// Number of full [`VisualLayout`] rebuilds performed (useful for verifying zero per-frame re-wraps).
+    pub fn visual_layout_rebuild_count(&self) -> usize {
+        self.visual_layout_rebuilds.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn with_visual_layout<R>(
+        &self,
+        buf: &PieceTable,
+        max_cols: Option<usize>,
+        f: impl FnOnce(&VisualLayout) -> R,
+    ) -> R {
+        let buffer_epoch = self.buffer_layout_epoch.load(Ordering::Relaxed);
+        let folding_epoch = self.folding_layout_epoch.load(Ordering::Relaxed);
+        let collapsed_fp = self.folding_model.collapsed_fingerprint();
+        let tab_sz = self.tab_size.max(1);
+        let buf_len = buf.len();
+        let line_count = buf.line_count();
+        let has_collapsed = self.folding_model.has_collapsed();
+        let mut cache = self.visual_layout_cache.lock();
+        let is_hit = cache.as_ref().is_some_and(|c| {
+            c.buffer_epoch == buffer_epoch
+                && c.folding_epoch == folding_epoch
+                && c.collapsed_fingerprint == collapsed_fp
+                && c.max_cols == max_cols
+                && c.wrapping_indent == self.wrapping_indent
+                && c.tab_size == tab_sz
+                && c.large_bytes == self.large_file_byte_threshold
+                && c.large_lines == self.large_file_line_threshold
+                && c.buf_len == buf_len
+                && c.line_count == line_count
+                && c.has_collapsed == has_collapsed
+        });
+        if !is_hit {
+            let layout = VisualLayout::build_with_options(
+                buf,
+                &self.folding_model,
+                max_cols,
+                self.wrapping_indent,
+                tab_sz,
+                self.large_file_byte_threshold,
+                self.large_file_line_threshold,
+            );
+            self.visual_layout_rebuilds.fetch_add(1, Ordering::Relaxed);
+            *cache = Some(CachedVisualLayout {
+                buffer_epoch,
+                folding_epoch,
+                collapsed_fingerprint: collapsed_fp,
+                max_cols,
+                wrapping_indent: self.wrapping_indent,
+                tab_size: tab_sz,
+                large_bytes: self.large_file_byte_threshold,
+                large_lines: self.large_file_line_threshold,
+                buf_len,
+                line_count,
+                has_collapsed,
+                layout,
+            });
+        }
+        f(&cache.as_ref().unwrap().layout)
+    }
+
+    fn current_wrap_columns(&self) -> Option<usize> {
+        match self.word_wrap {
+            WordWrapMode::Off => None,
+            WordWrapMode::WordWrapColumn => Some(self.word_wrap_column.max(1)),
+            WordWrapMode::On => {
+                (*self.last_effective_wrap_cols.lock()).or(Some(self.word_wrap_column.max(1)))
+            }
+            WordWrapMode::Bounded => (*self.last_effective_wrap_cols.lock())
+                .map(|c| c.min(self.word_wrap_column.max(1)).max(1))
+                .or(Some(self.word_wrap_column.max(1))),
+        }
+    }
+
     fn clamp_scroll_top(&mut self) {
-        if !self.scroll_top.is_finite() {
+        if !self.scroll_top.is_finite() || self.scroll_top <= 0.0 {
             self.scroll_top = 0.0;
             return;
         }
@@ -1142,31 +1073,34 @@ impl EditorView {
             if let Some((bounds, font)) = cached {
                 let gutter_w = self.gutter_width(&font);
                 let max_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
-                VisualLayout::build(&buf, &self.folding_model, max_cols)
-                    .total_rows()
-                    .saturating_sub(1) as f32
+                self.with_visual_layout(&buf, max_cols, |v| {
+                    v.total_rows().saturating_sub(1) as f32
+                })
             } else {
                 match self.word_wrap {
                     WordWrapMode::Off => self
                         .folding_model
                         .visible_line_count(buf.line_count())
                         .saturating_sub(1) as f32,
-                    WordWrapMode::WordWrapColumn => VisualLayout::build(
+                    WordWrapMode::WordWrapColumn => self.with_visual_layout(
                         &buf,
-                        &self.folding_model,
                         Some(self.word_wrap_column.max(1)),
-                    )
-                    .total_rows()
-                    .saturating_sub(1) as f32,
+                        |v| v.total_rows().saturating_sub(1) as f32,
+                    ),
                     WordWrapMode::On | WordWrapMode::Bounded => {
-                        // Without known viewport bounds, use the worst-case (1 char/row) visible
-                        // row bound so empty/1-char buffers clamp to 0 without over-clamping
-                        // wrapped lines for narrow viewports.
-                        let worst_case_rows: usize = (0..buf.line_count())
-                            .filter(|&i| !self.folding_model.is_line_hidden(i))
-                            .map(|i| buf.get_line_content(i).map_or(1, |s| s.chars().count().max(1)))
-                            .sum();
-                        worst_case_rows.saturating_sub(1) as f32
+                        if buf.len() >= self.large_file_byte_threshold
+                            || buf.line_count() >= self.large_file_line_threshold
+                        {
+                            buf.line_count().saturating_sub(1) as f32
+                        } else {
+                            let worst_case_rows: usize = (0..buf.line_count())
+                                .filter(|&i| !self.folding_model.is_line_hidden(i))
+                                .map(|i| {
+                                    buf.get_line_content(i).map_or(1, |s| s.chars().count().max(1))
+                                })
+                                .sum();
+                            worst_case_rows.saturating_sub(1) as f32
+                        }
                     }
                 }
             }
@@ -1217,6 +1151,20 @@ impl EditorView {
         }
     }
 
+    /// Horizontal `(code_min_x, code_max_x)` span of the code viewport accounting for gutter
+    /// and minimap placement on either `MinimapSide::Right` or `MinimapSide::Left`.
+    pub(crate) fn code_horizontal_span(&self, bounds: Rect, gutter_w: f32) -> (f32, f32) {
+        let base_left = bounds.min_x() + gutter_w;
+        let base_right = bounds.max_x();
+        let Some(mm_rect) = self.minimap_rect_with_gutter(bounds, gutter_w) else {
+            return (base_left, base_right);
+        };
+        match self.minimap_state.side {
+            MinimapSide::Right => (base_left, mm_rect.min_x().max(base_left)),
+            MinimapSide::Left => (mm_rect.max_x().min(base_right), base_right),
+        }
+    }
+
     pub(crate) fn effective_wrap_columns(
         &self,
         bounds: Rect,
@@ -1224,11 +1172,11 @@ impl EditorView {
         font: &FontMetrics,
     ) -> Option<usize> {
         if self.word_wrap == WordWrapMode::Off {
+            *self.last_effective_wrap_cols.lock() = None;
             return None;
         }
-        let text_area_x = bounds.min_x() + gutter_w + 8.0;
-        let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-        let code_right = mm_rect.map_or(bounds.max_x(), |mm| mm.min_x());
+        let (code_min_x, code_right) = self.code_horizontal_span(bounds, gutter_w);
+        let text_area_x = code_min_x + 8.0;
         let avail_w = code_right - text_area_x;
         let viewport_cols = if avail_w.is_finite()
             && avail_w > 0.0
@@ -1240,16 +1188,21 @@ impl EditorView {
             1
         };
         let configured = self.word_wrap_column.max(1);
-        Some(match self.word_wrap {
+        let cols = match self.word_wrap {
             WordWrapMode::Off => unreachable!(),
             WordWrapMode::On => viewport_cols,
             WordWrapMode::WordWrapColumn => configured,
             WordWrapMode::Bounded => viewport_cols.min(configured).max(1),
-        })
+        };
+        *self.last_effective_wrap_cols.lock() = Some(cols);
+        Some(cols)
     }
 
-    pub fn minimap_rect_with_gutter(&self, bounds: Rect, gutter_w: f32) -> Option<Rect> {
+    /// Minimap hit-test zone (ignoring `MinimapAutohide::Mouseover` visibility so hovering
+    /// over the edge can reveal an autohidden minimap).
+    fn minimap_hover_zone_with_gutter(&self, bounds: Rect, gutter_w: f32) -> Option<Rect> {
         if !self.minimap_enabled
+            || !self.minimap_state.enabled
             || !self.minimap_width.is_finite()
             || self.minimap_width <= 0.0
             || !gutter_w.is_finite()
@@ -1259,12 +1212,31 @@ impl EditorView {
         {
             return None;
         }
+        let x = match self.minimap_state.side {
+            MinimapSide::Right => bounds.max_x() - self.minimap_width,
+            MinimapSide::Left => bounds.min_x() + gutter_w,
+        };
         Some(Rect::from_xywh(
-            bounds.max_x() - self.minimap_width,
+            x,
             bounds.min_y(),
             self.minimap_width,
             bounds.height(),
         ))
+    }
+
+    pub fn minimap_rect_with_gutter(&self, bounds: Rect, gutter_w: f32) -> Option<Rect> {
+        let is_visible = self.minimap_enabled
+            && self.minimap_state.enabled
+            && match self.minimap_state.autohide {
+                MinimapAutohide::Always => true,
+                MinimapAutohide::Mouseover => {
+                    self.minimap_state.hovered || self.minimap_dragging || self.minimap_state.dragging
+                }
+            };
+        if !is_visible {
+            return None;
+        }
+        self.minimap_hover_zone_with_gutter(bounds, gutter_w)
     }
 
     pub fn minimap_rect(&self, bounds: Rect) -> Option<Rect> {
@@ -1370,8 +1342,28 @@ impl EditorView {
         let buf = self.buffer.read();
         let gutter_w = self.gutter_width(font);
         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
-        let visual = self.build_visual_layout(&buf, max_wrap_cols);
-        let total_rows = visual.total_rows().max(1);
+        let primary_pos = self.primary_position();
+        let (total_rows, vis_row, caret_rel_x) = self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+            let total_rows = visual.total_rows().max(1);
+            let (vis_row, _vis_col) =
+                visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
+            let caret_rel_x = if let Some(seg) = visual.segment_at(vis_row, &buf) {
+                let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
+                let seg_slice = line_content
+                    .get(seg.byte_start..seg.byte_end)
+                    .unwrap_or_default();
+                let rel_col = if primary_pos.line == seg.buffer_line {
+                    primary_pos.column.saturating_sub(seg.utf16_start)
+                } else {
+                    seg.utf16_end.saturating_sub(seg.utf16_start)
+                };
+                seg.wrapped_indent_cols as f32 * font.char_width
+                    + font.line_utf16_col_x(seg_slice, rel_col, self.tab_size)
+            } else {
+                0.0
+            };
+            (total_rows, vis_row, caret_rel_x)
+        });
         let max_scroll_top = total_rows.saturating_sub(1) as f32;
         let scroll_top = if self.scroll_top.is_finite() {
             self.scroll_top.clamp(0.0, max_scroll_top)
@@ -1385,22 +1377,6 @@ impl EditorView {
         } else {
             self.scroll_left.clamp(0.0, 1_000_000.0)
         };
-
-        let primary_pos = self.primary_position();
-        let (vis_row, _vis_col) =
-            visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
-        let caret_rel_x = if let Some(seg) = visual.segment_at(vis_row, &buf) {
-            let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
-            let seg_slice = &line_content[seg.byte_start..seg.byte_end];
-            let rel_col = if primary_pos.line == seg.buffer_line {
-                primary_pos.column.saturating_sub(seg.utf16_start)
-            } else {
-                seg.utf16_end.saturating_sub(seg.utf16_start)
-            };
-            font.line_utf16_col_x(seg_slice, rel_col, self.tab_size)
-        } else {
-            0.0
-        };
         let preedit_w = self
             .ime_composition
             .as_ref()
@@ -1410,7 +1386,8 @@ impl EditorView {
                 font.line_prefix_width(&c.text, sel_end, self.tab_size)
             });
 
-        let text_area_x = bounds.min_x() + gutter_w + 8.0;
+        let (code_min_x, _) = self.code_horizontal_span(bounds, gutter_w);
+        let text_area_x = code_min_x + 8.0;
         let raw_x = text_area_x - scroll_left * font.char_width + caret_rel_x + preedit_w;
         let raw_y = bounds.min_y() + (vis_row as f32 - scroll_top) * font.line_height;
         let x = raw_x.clamp(bounds.min_x(), (bounds.max_x() - 2.0).max(bounds.min_x()));
@@ -1605,8 +1582,9 @@ impl EditorView {
                 let gutter_w = self.gutter_width(font);
                 let max_cols = self.effective_wrap_columns(safe_bounds, gutter_w, font);
                 let buf = self.buffer.read();
-                let visual = VisualLayout::build(&buf, &self.folding_model, max_cols);
-                visual.visual_scroll_to_buffer_scroll(safe_scroll_top)
+                self.with_visual_layout(&buf, max_cols, |visual| {
+                    visual.visual_scroll_to_buffer_scroll(safe_scroll_top)
+                })
             };
             let cur_top = (buf_scroll_top.floor() as usize)
                 .saturating_add(1)
@@ -1720,7 +1698,90 @@ impl EditorView {
     }
 
     pub fn set_language_config(&mut self, cfg: Option<LanguageConfiguration>) {
+        self.folding_model.set_language_folding_markers(
+            cfg.as_ref()
+                .and_then(|c| c.folding.as_ref())
+                .and_then(|f| f.markers.as_ref()),
+        );
         self.language_config = cfg;
+        if !self.is_large_file() {
+            let lang = self.detected_language_id();
+            let buf = self.buffer.read();
+            self.folding_model.recompute(&buf, lang.as_deref());
+            self.bump_folding_layout_epoch();
+        }
+    }
+
+    /// Register a custom/extension [`LanguageConfiguration`] directly onto this editor view.
+    pub fn register_language_config(&mut self, cfg: LanguageConfiguration) {
+        self.set_language_config(Some(cfg));
+    }
+
+    /// Configure workspace context used by snippet `$WORKSPACE_FOLDER` / `$WORKSPACE_NAME` variables.
+    pub fn set_workspace_context(
+        &mut self,
+        folder: Option<std::path::PathBuf>,
+        name: Option<String>,
+    ) {
+        self.workspace_folder = folder;
+        self.workspace_name = name;
+    }
+
+    /// Load user or extension VS Code snippet JSON (JSONC supported) for `language_id`.
+    pub fn load_user_snippets_json(
+        &mut self,
+        language_id: &str,
+        json_str: &str,
+    ) -> Result<usize, String> {
+        self.snippet_registry.load_vscode_json(language_id, json_str)
+    }
+
+    /// Load global/project `.code-snippets` JSON into this editor's snippet registry.
+    pub fn load_global_snippets_json(&mut self, json_str: &str) -> Result<usize, String> {
+        self.snippet_registry.load_global_snippets_json(json_str)
+    }
+
+    /// Register a `completionItem/resolve` callback hook on this editor's autocomplete widget.
+    pub fn set_completion_resolve_hook(&mut self, hook: CompletionResolveHook) {
+        self.autocomplete.set_resolve_hook(hook);
+    }
+
+    /// Enable or disable automatic quick suggestions while typing identifiers.
+    pub fn set_quick_suggestions_enabled(&mut self, enabled: bool) {
+        self.quick_suggestions_enabled = enabled;
+    }
+
+    pub fn with_quick_suggestions(mut self, enabled: bool) -> Self {
+        self.quick_suggestions_enabled = enabled;
+        self
+    }
+
+    /// Set sticky-scroll hierarchical LSP `DocumentSymbol` scopes.
+    pub fn set_sticky_scroll_lsp_symbols(&mut self, symbols: Vec<StickyScrollSymbol>) {
+        self.sticky_scroll_model.set_lsp_symbols(symbols);
+    }
+
+    /// Set sticky-scroll AST outline scopes.
+    pub fn set_sticky_scroll_ast_symbols(&mut self, symbols: Vec<StickyScrollSymbol>) {
+        self.sticky_scroll_model.set_ast_symbols(symbols);
+    }
+
+    /// Clear sticky-scroll LSP/AST symbols (falling back to indentation/syntax scanner).
+    pub fn clear_sticky_scroll_symbols(&mut self) {
+        self.sticky_scroll_model.clear_symbols();
+    }
+
+    /// Detect canonical VS Code language ID from `path` (handling filenames like `Dockerfile`,
+    /// `Makefile`, `CMakeLists.txt`, `.gitignore`, `.env`, `Cargo.lock`, `Jenkinsfile`, and
+    /// distinct extensions `.jsx`/`.tsx`/`.jsonc`/`.scss`/`.less`) and apply language + config.
+    pub fn set_language_for_path(
+        &mut self,
+        path: &std::path::Path,
+        theme: ColorTheme,
+        registry: &GrammarRegistry,
+    ) {
+        let lang_id = rustcode_base::map_path_to_lang_id(&path.to_string_lossy());
+        self.set_language(lang_id, theme, registry);
     }
 
     pub fn set_sticky_scroll_enabled(&mut self, enabled: bool) {
@@ -1740,13 +1801,27 @@ impl EditorView {
     }
 
     pub fn set_language(&mut self, lang_id: &str, theme: ColorTheme, registry: &GrammarRegistry) {
-        self.language_id = Some(lang_id.to_string());
-        if self.language_config.is_none() {
-            let defaults = LanguageConfigurationRegistry::new();
-            self.language_config = defaults.get(lang_id).cloned();
-        }
+        let resolved_lang: String = if registry.has_language(lang_id) {
+            lang_id.to_string()
+        } else if let Some(by_name) = rustcode_base::map_filename_to_lang_id(lang_id) {
+            by_name.to_string()
+        } else if lang_id.contains('.') || lang_id.contains('/') || lang_id.contains('\\') {
+            rustcode_base::map_path_to_lang_id(lang_id).to_string()
+        } else {
+            lang_id.to_string()
+        };
+        let lang_ref = resolved_lang.as_str();
+        self.language_id = Some(resolved_lang.clone());
+        // Always load extension-registered or built-in LanguageConfiguration for the active language.
+        self.language_config = registry.language_config(lang_ref);
+        self.folding_model.set_language_folding_markers(
+            self.language_config
+                .as_ref()
+                .and_then(|c| c.folding.as_ref())
+                .and_then(|f| f.markers.as_ref()),
+        );
         #[allow(unused_mut)]
-        let mut sh = SyntaxHighlighter::for_language(lang_id, theme, registry);
+        let mut sh = SyntaxHighlighter::for_language(lang_ref, theme, registry);
         let buf = self.buffer.read();
         let is_large = buf.len() >= self.large_file_byte_threshold
             || buf.line_count() >= self.large_file_line_threshold;
@@ -1754,18 +1829,23 @@ impl EditorView {
         {
             *self.ts_text_cache.lock() = None;
             if !is_large {
-                let ts_lang = self
-                    .document
-                    .as_ref()
-                    .and_then(|d| d.read().path.clone())
-                    .and_then(|p| {
-                        p.extension()
-                            .and_then(|e| e.to_str())
-                            .map(|e| e.eq_ignore_ascii_case("tsx"))
-                    })
-                    .filter(|&is_tsx| is_tsx)
-                    .map(|_| "tsx")
-                    .unwrap_or(lang_id);
+                let ts_lang = if lang_ref == "typescriptreact" {
+                    "tsx"
+                } else if lang_ref == "javascriptreact" {
+                    "javascript"
+                } else {
+                    self.document
+                        .as_ref()
+                        .and_then(|d| d.read().path.clone())
+                        .and_then(|p| {
+                            p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("tsx"))
+                        })
+                        .filter(|&is_tsx| is_tsx)
+                        .map(|_| "tsx")
+                        .unwrap_or(lang_ref)
+                };
                 let initial_text = buf.to_string();
                 if sh.enable_tree_sitter(ts_lang, &initial_text) {
                     *self.ts_text_cache.lock() = Some(initial_text);
@@ -1774,10 +1854,11 @@ impl EditorView {
         }
         *self.syntax_highlighter.lock() = Some(sh);
         if !is_large {
-            self.folding_model.compute_from_buffer(&buf, Some(lang_id));
+            self.folding_model.compute_from_buffer(&buf, Some(lang_ref));
         } else {
             self.folding_model = FoldingModel::new();
         }
+        self.bump_folding_layout_epoch();
     }
 
     pub fn set_theme(&mut self, theme: ColorTheme) {
@@ -1805,7 +1886,11 @@ impl EditorView {
     }
 
     pub fn set_tab_size(&mut self, tab_size: usize) {
-        self.tab_size = tab_size.clamp(1, 16);
+        let clamped = tab_size.clamp(1, 16);
+        if self.tab_size != clamped {
+            self.tab_size = clamped;
+            self.invalidate_visual_layout();
+        }
     }
 
     pub fn set_insert_spaces(&mut self, insert_spaces: bool) {
@@ -1928,11 +2013,8 @@ impl EditorView {
             {
                 let gutter_w = self.gutter_width(&font);
                 let wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
-                let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-                let code_area_w = mm_rect.map_or(
-                    (bounds.width() - gutter_w).max(0.0),
-                    |mm| (mm.min_x() - (bounds.min_x() + gutter_w)).max(0.0),
-                );
+                let (code_min_x, code_max_x) = self.code_horizontal_span(bounds, gutter_w);
+                let code_area_w = (code_max_x - code_min_x).max(0.0);
                 let vis_lines = (bounds.height() / font.line_height).max(1.0);
                 let vis_cols = ((code_area_w - 8.0).max(0.0) / font.char_width).max(1.0);
                 (vis_lines, vis_cols, wrap_cols)
@@ -1955,12 +2037,13 @@ impl EditorView {
             } else {
                 (e_raw, s_raw)
             };
-            let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
-            let total_rows = visual.total_rows().max(1);
-            let max_st = total_rows.saturating_sub(1) as f32;
-            let (s_row, s_col) = visual.buffer_pos_to_visual(s_pos, &buf, &self.folding_model);
-            let (e_row, _) = visual.buffer_pos_to_visual(e_pos, &buf, &self.folding_model);
-            (s_row as f32, e_row as f32, s_col as f32, max_st)
+            self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                let total_rows = visual.total_rows().max(1);
+                let max_st = total_rows.saturating_sub(1) as f32;
+                let (s_row, s_col) = visual.buffer_pos_to_visual(s_pos, &buf, &self.folding_model);
+                let (e_row, _) = visual.buffer_pos_to_visual(e_pos, &buf, &self.folding_model);
+                (s_row as f32, e_row as f32, s_col as f32, max_st)
+            })
         };
 
         let cur_top = if self.scroll_top.is_finite() {
@@ -2453,6 +2536,7 @@ impl EditorView {
     }
 
     fn sync_highlighter_on_edit(&self, min_affected_line: Option<usize>) {
+        self.bump_buffer_layout_epoch();
         let mut guard = self.syntax_highlighter.lock();
         if let Some(sh) = guard.as_mut() {
             #[cfg(feature = "desktop")]
@@ -2488,6 +2572,7 @@ impl EditorView {
         applied_edits: &[(usize, usize, String)],
         min_affected_line: Option<usize>,
     ) {
+        self.bump_buffer_layout_epoch();
         let mut guard = self.syntax_highlighter.lock();
         let Some(sh) = guard.as_mut() else {
             return;
@@ -2664,40 +2749,174 @@ impl EditorView {
         }
     }
 
+    /// Returns a canonical TextMate scope context string (`"string"`, `"comment"`, `"regex"`,
+    /// or `""`) for the cursor position `(line_idx, byte_col)` using active line syntax tokens
+    /// (with a lightweight local quote/comment fallback if no highlighter is attached).
+    fn active_token_scope_at(&self, line_idx: usize, byte_col: usize) -> String {
+        let line = self
+            .buffer
+            .read()
+            .get_line_content(line_idx)
+            .unwrap_or_default();
+        if line.len() <= self.max_tokenization_line_length {
+            let mut guard = self.syntax_highlighter.lock();
+            if let Some(sh) = guard.as_mut() {
+                let tokens = sh.get_line_tokens(line_idx, &line);
+                let is_comment = |scope: crate::syntax::SyntaxScope| {
+                    matches!(
+                        scope,
+                        crate::syntax::SyntaxScope::Comment
+                            | crate::syntax::SyntaxScope::CommentLine
+                            | crate::syntax::SyntaxScope::CommentBlock
+                            | crate::syntax::SyntaxScope::CommentDoc
+                    )
+                };
+                let is_string = |scope: crate::syntax::SyntaxScope| {
+                    matches!(
+                        scope,
+                        crate::syntax::SyntaxScope::String
+                            | crate::syntax::SyntaxScope::StringQuoted
+                            | crate::syntax::SyntaxScope::StringTemplate
+                    )
+                };
+                // Strictly inside a token (e.g., between opening/closing string quotes or inside a comment)
+                if let Some(tok) = tokens.iter().find(|t| byte_col > t.start && byte_col < t.end) {
+                    if is_string(tok.scope) {
+                        return "string".to_string();
+                    }
+                    if is_comment(tok.scope) {
+                        return "comment".to_string();
+                    }
+                    return String::new();
+                }
+                // At the end of a comment token (e.g., EOL of `// comment|` or `/* ... |`): still inside comment!
+                if byte_col > 0 {
+                    let prev_probe = byte_col.saturating_sub(1);
+                    if let Some(tok) = tokens
+                        .iter()
+                        .find(|t| prev_probe >= t.start && prev_probe < t.end)
+                    {
+                        if is_comment(tok.scope) {
+                            return "comment".to_string();
+                        }
+                    }
+                }
+                if let Some(tok) = tokens.iter().find(|t| byte_col >= t.start && byte_col < t.end) {
+                    if is_comment(tok.scope) {
+                        return "comment".to_string();
+                    }
+                    return String::new();
+                }
+            }
+        }
+        // Lightweight fallback when syntax highlighter has not been attached yet
+        let prefix = if byte_col <= line.len() && line.is_char_boundary(byte_col) {
+            &line[..byte_col]
+        } else {
+            &line
+        };
+        let mut in_double = false;
+        let mut in_single = false;
+        let mut escaped = false;
+        let line_comment = self
+            .language_config
+            .as_ref()
+            .and_then(|c| c.comments.line_comment.as_deref());
+        let bytes = prefix.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if !in_double && !in_single {
+                if let Some(lc) = line_comment {
+                    if !lc.is_empty() && bytes[i..].starts_with(lc.as_bytes()) {
+                        return "comment".to_string();
+                    }
+                }
+                if bytes[i..].starts_with(b"/*") {
+                    return "comment".to_string();
+                }
+            }
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' && (in_double || in_single) {
+                escaped = true;
+            } else if b == b'"' && !in_single {
+                in_double = !in_double;
+            } else if b == b'\'' && !in_double {
+                in_single = !in_single;
+            }
+            i += 1;
+        }
+        if in_double || in_single {
+            "string".to_string()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Trigger autocomplete when `autocomplete.quick_suggestions` allows quick suggestions
+    /// at the current cursor position (respecting live comment/string token scopes).
+    pub fn maybe_trigger_quick_suggest(&mut self) -> bool {
+        if self.is_read_only || self.is_large_file() {
+            return false;
+        }
+        let pos = self.primary_position();
+        let line = self
+            .buffer
+            .read()
+            .get_line_content(pos.line)
+            .unwrap_or_default();
+        let byte_col = utf16_col_to_byte_offset(&line, pos.column);
+        let scope = self.active_token_scope_at(pos.line, byte_col);
+        let in_comment = scope == "comment";
+        let in_string = scope == "string";
+        if crate::completion::should_trigger_quick_suggest(
+            &line,
+            pos.column,
+            in_comment,
+            in_string,
+            &self.autocomplete.quick_suggestions,
+        ) {
+            self.trigger_suggest(None);
+            self.autocomplete.is_visible
+        } else {
+            false
+        }
+    }
+
     pub fn trigger_suggest(&mut self, trigger_char: Option<char>) {
         let pos = self.primary_position();
         let lang = self
-            .document
-            .as_ref()
-            .map(|d| d.read().language_id.clone())
+            .detected_language_id()
             .unwrap_or_else(|| "rust".to_string());
 
-        // Calculate trigger anchor position and prefix
+        // Calculate UTF-16-safe trigger anchor position and prefix
         let (trigger_pos, prefix) = {
             let buf = self.buffer.read();
             if let Some(line) = buf.get_line_content(pos.line) {
-                let col = pos.column.min(line.len());
+                let col_byte = utf16_col_to_byte_offset(&line, pos.column).min(line.len());
                 if trigger_char.is_none() {
-                    let mut word_start = col;
-                    while word_start > 0 {
-                        let prev_idx = line[..word_start]
+                    let mut word_start_byte = col_byte;
+                    while word_start_byte > 0 {
+                        let prev_idx = line[..word_start_byte]
                             .char_indices()
                             .last()
                             .map(|(i, _)| i)
                             .unwrap_or(0);
-                        let ch = line[prev_idx..word_start].chars().next().unwrap();
+                        let ch = line[prev_idx..word_start_byte].chars().next().unwrap();
                         if ch.is_alphanumeric() || ch == '_' {
-                            word_start = prev_idx;
+                            word_start_byte = prev_idx;
                         } else {
                             break;
                         }
                     }
-                    let prefix = if col > word_start {
-                        line[word_start..col].to_string()
+                    let prefix = if col_byte > word_start_byte {
+                        line[word_start_byte..col_byte].to_string()
                     } else {
                         String::new()
                     };
-                    (Position::new(pos.line, word_start), prefix)
+                    let word_start_u16 = byte_offset_to_utf16_col(&line, word_start_byte);
+                    (Position::new(pos.line, word_start_u16), prefix)
                 } else {
                     (pos, String::new())
                 }
@@ -2714,10 +2933,47 @@ impl EditorView {
             items.extend(prov_items);
         }
 
-        // 2. Built-in keywords, snippets, and document identifiers
-        let text = self.buffer.read().to_string();
-        let current_pref = if prefix.is_empty() { None } else { Some(prefix.as_str()) };
-        let builtin = get_builtin_completions(&lang, trigger_char, &text, current_pref);
+        // 2. Registered built-in, user, and extension snippets from `SnippetRegistry`
+        if trigger_char.is_none() {
+            for snip_item in self
+                .snippet_registry
+                .completion_items_for_language(&lang, &prefix)
+            {
+                if !items
+                    .iter()
+                    .any(|i| i.label == snip_item.label && i.kind == snip_item.kind)
+                {
+                    items.push(snip_item);
+                }
+            }
+        }
+
+        // 3. Built-in keywords, snippets, and document identifiers (bounded window on large files)
+        let scan_text = {
+            let buf = self.buffer.read();
+            if buf.len() >= self.large_file_byte_threshold
+                || buf.line_count() >= self.large_file_line_threshold
+            {
+                let start_l = pos.line.saturating_sub(64);
+                let end_l = pos.line.saturating_add(64).min(buf.line_count());
+                let mut local = String::new();
+                for l in start_l..end_l {
+                    if let Some(line_s) = buf.get_line_content(l) {
+                        local.push_str(&line_s);
+                        local.push('\n');
+                    }
+                }
+                local
+            } else {
+                buf.to_string()
+            }
+        };
+        let current_pref = if prefix.is_empty() {
+            None
+        } else {
+            Some(prefix.as_str())
+        };
+        let builtin = get_builtin_completions(&lang, trigger_char, &scan_text, current_pref);
         for b in builtin {
             if !items.iter().any(|i| i.label == b.label) {
                 items.push(b);
@@ -2733,6 +2989,16 @@ impl EditorView {
     }
 
     pub fn commit_autocomplete(&mut self) -> bool {
+        self.commit_autocomplete_internal(None)
+    }
+
+    /// Commit the selected completion item and append a triggering `commitCharacter`
+    /// (such as `.`, `(`, `;`), applying any `additionalTextEdits`.
+    pub fn commit_autocomplete_with_char(&mut self, ch: char) -> bool {
+        self.commit_autocomplete_internal(Some(ch))
+    }
+
+    fn commit_autocomplete_internal(&mut self, commit_char: Option<char>) -> bool {
         if self.is_read_only || !self.autocomplete.is_visible {
             return false;
         }
@@ -2740,19 +3006,27 @@ impl EditorView {
         let primary_before = self.primary_position();
         let pre_sels = self.cursor_state.selections.clone();
         let prev_past_len = self.undo_stack.past_len();
+        let snippet_ctx = self.build_snippet_context();
+        let use_crlf = self.end_of_line() == EndOfLine::Crlf;
         let old_line_count;
         let committed;
         {
             let mut buf = self.buffer.write();
             old_line_count = buf.line_count();
-            committed = self.autocomplete.commit(
+            committed = self.autocomplete.commit_with_snippet_context(
                 &mut buf,
                 &mut self.cursor_state,
                 &mut self.undo_stack,
+                commit_char,
+                Some(&snippet_ctx),
+                use_crlf,
             );
         }
 
-        if committed.is_some() {
+        if let Some((_item, live_session)) = committed {
+            if live_session.is_some() {
+                self.snippet_session = live_session;
+            }
             let post_sels = self.cursor_state.selections.clone();
             let lang = self.detected_language_id();
             let (fold_shifts, max_line) = {
@@ -2770,6 +3044,7 @@ impl EditorView {
                     (Vec::new(), max_l)
                 }
             };
+            self.bump_folding_layout_epoch();
             self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts);
             self.sync_highlighter_on_edit(Some(primary_before.line));
             self.refresh_merge_conflicts_for_edit(primary_before.line, max_line);
@@ -2864,6 +3139,8 @@ impl EditorView {
         let min_start_offset = mutations.iter().map(|m| m.0).min().unwrap_or(0);
         let max_end_offset = mutations.iter().map(|m| m.1).max().unwrap_or(0);
         let min_affected_line;
+        let old_max_affected_line;
+        let old_line_count;
         let mut max_affected_line;
         let mut fold_shifts: Vec<(usize, isize)> = Vec::new();
         let mut applied_byte_edits: Vec<(usize, usize, String)> =
@@ -2871,8 +3148,10 @@ impl EditorView {
 
         {
             let mut buf = self.buffer.write();
+            old_line_count = buf.line_count();
             min_affected_line = buf.offset_to_position(min_start_offset).0;
-            max_affected_line = buf.offset_to_position(max_end_offset.min(buf.len())).0;
+            old_max_affected_line = buf.offset_to_position(max_end_offset.min(buf.len())).0;
+            max_affected_line = old_max_affected_line;
 
             let use_group = mutations.len() > 1;
             let use_typing_coalesce = !use_group && !linked_applied && typing_kind.is_some();
@@ -2944,6 +3223,8 @@ impl EditorView {
         self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts.clone());
 
         let lang = self.detected_language_id();
+        let had_fold_shifts = !fold_shifts.is_empty();
+        let collapsed_fp_before = self.folding_model.collapsed_fingerprint();
         {
             let buf = self.buffer.read();
             for (edit_line, delta) in fold_shifts {
@@ -2959,13 +3240,51 @@ impl EditorView {
             .iter()
             .map(|s| s.active.line)
             .collect();
+        let mut any_unfolded = false;
         for l in cursor_lines {
-            self.folding_model.unfold_containing(l);
+            if self.folding_model.unfold_containing(l) {
+                any_unfolded = true;
+            }
+        }
+        if any_unfolded
+            || (had_fold_shifts && self.folding_model.has_collapsed())
+            || self.folding_model.collapsed_fingerprint() != collapsed_fp_before
+        {
+            self.bump_folding_layout_epoch();
         }
 
         self.sync_highlighter_on_byte_edits(&applied_byte_edits, Some(min_affected_line));
+        {
+            let buf = self.buffer.read();
+            let new_line_count = buf.line_count();
+            let old_end_excl = old_max_affected_line.saturating_add(1).min(old_line_count);
+            let new_end_excl = (old_end_excl as isize
+                + (new_line_count as isize - old_line_count as isize))
+                .clamp(min_affected_line as isize, new_line_count as isize)
+                as usize;
+            self.update_visual_layout_for_line_range(
+                &buf,
+                min_affected_line,
+                old_end_excl,
+                new_end_excl,
+            );
+        }
         self.refresh_merge_conflicts_for_edit(min_affected_line, max_affected_line);
         self.sync_document_dirty_state();
+
+        // Keep live SnippetSession mirrors synchronized across typing, backspace, delete, paste, and insert_text.
+        if !self.in_snippet_mirror_sync && self.snippet_session.is_some() {
+            if applied_byte_edits.len() == 1 && self.cursor_state.selections.len() == 1 {
+                let (actual_start, deleted_len, ref inserted) = applied_byte_edits[0];
+                self.sync_snippet_session_for_edit(
+                    actual_start,
+                    actual_start.saturating_add(deleted_len),
+                    inserted,
+                );
+            } else {
+                self.snippet_session = None;
+            }
+        }
         true
     }
 
@@ -3304,6 +3623,7 @@ impl EditorView {
         self.column_select_anchor = None;
         self.column_select_focus = None;
         self.undo_stack.push_undo_stop();
+        let wrap_cols = self.current_wrap_columns();
         {
             let buf = self.buffer.read();
             let primary_sel = self.cursor_state.primary();
@@ -3312,33 +3632,74 @@ impl EditorView {
             } else {
                 primary_sel.active
             };
-            let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
-                let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
-                utf16_col_to_display_col(&line, primary_pos.column)
-            });
-            for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
-                let pos = if !select && !sel.is_empty() {
-                    sel.start()
-                } else {
-                    sel.active
-                };
-                if let Some(target_line) = self.folding_model.prev_visible_line(pos.line) {
-                    let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
-                    let vis_col = if idx == 0 {
-                        desired_vis_col
+            if wrap_cols.is_some() {
+                let (next_desired, next_sels) =
+                    self.with_visual_layout(&buf, wrap_cols, |visual| {
+                        let (_, p_vcol) =
+                            visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
+                        let desired = self.preferred_visual_col.unwrap_or(p_vcol);
+                        let updated: Vec<Selection> = self
+                            .cursor_state
+                            .selections
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, sel)| {
+                                let pos = if !select && !sel.is_empty() {
+                                    sel.start()
+                                } else {
+                                    sel.active
+                                };
+                                let (cur_vrow, cur_vcol) =
+                                    visual.buffer_pos_to_visual(pos, &buf, &self.folding_model);
+                                if cur_vrow > 0 {
+                                    let target_vcol = if idx == 0 { desired } else { cur_vcol };
+                                    let target =
+                                        visual.visual_to_buffer_pos(cur_vrow - 1, target_vcol, &buf);
+                                    if select {
+                                        Selection::new(sel.anchor, target)
+                                    } else {
+                                        Selection::cursor(target)
+                                    }
+                                } else if !select {
+                                    Selection::cursor(pos)
+                                } else {
+                                    sel.clone()
+                                }
+                            })
+                            .collect();
+                        (Some(desired), updated)
+                    });
+                self.preferred_visual_col = next_desired;
+                self.cursor_state.selections = next_sels;
+            } else {
+                let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
+                    let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
+                    utf16_col_to_display_col(&line, primary_pos.column)
+                });
+                for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
+                    let pos = if !select && !sel.is_empty() {
+                        sel.start()
                     } else {
-                        utf16_col_to_display_col(&cur_line, pos.column)
+                        sel.active
                     };
-                    let content = buf.get_line_content(target_line).unwrap_or_default();
-                    let target_col = display_col_to_utf16_col(&content, vis_col);
-                    let target = Position::new(target_line, target_col);
-                    if select {
-                        sel.active = target;
-                    } else {
-                        *sel = Selection::cursor(target);
+                    if let Some(target_line) = self.folding_model.prev_visible_line(pos.line) {
+                        let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
+                        let vis_col = if idx == 0 {
+                            desired_vis_col
+                        } else {
+                            utf16_col_to_display_col(&cur_line, pos.column)
+                        };
+                        let content = buf.get_line_content(target_line).unwrap_or_default();
+                        let target_col = display_col_to_utf16_col(&content, vis_col);
+                        let target = Position::new(target_line, target_col);
+                        if select {
+                            sel.active = target;
+                        } else {
+                            *sel = Selection::cursor(target);
+                        }
+                    } else if !select {
+                        *sel = Selection::cursor(pos);
                     }
-                } else if !select {
-                    *sel = Selection::cursor(pos);
                 }
             }
         }
@@ -3350,6 +3711,7 @@ impl EditorView {
         self.column_select_anchor = None;
         self.column_select_focus = None;
         self.undo_stack.push_undo_stop();
+        let wrap_cols = self.current_wrap_columns();
         {
             let buf = self.buffer.read();
             let line_count = buf.line_count();
@@ -3359,89 +3721,184 @@ impl EditorView {
             } else {
                 primary_sel.active
             };
-            let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
-                let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
-                utf16_col_to_display_col(&line, primary_pos.column)
-            });
-            for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
-                let pos = if !select && !sel.is_empty() {
-                    sel.end()
-                } else {
-                    sel.active
-                };
-                if let Some(target_line) = self.folding_model.next_visible_line(pos.line, line_count) {
-                    let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
-                    let vis_col = if idx == 0 {
-                        desired_vis_col
+            if wrap_cols.is_some() {
+                let (next_desired, next_sels) =
+                    self.with_visual_layout(&buf, wrap_cols, |visual| {
+                        let total_rows = visual.total_rows();
+                        let (_, p_vcol) =
+                            visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
+                        let desired = self.preferred_visual_col.unwrap_or(p_vcol);
+                        let updated: Vec<Selection> = self
+                            .cursor_state
+                            .selections
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, sel)| {
+                                let pos = if !select && !sel.is_empty() {
+                                    sel.end()
+                                } else {
+                                    sel.active
+                                };
+                                let (cur_vrow, cur_vcol) =
+                                    visual.buffer_pos_to_visual(pos, &buf, &self.folding_model);
+                                if cur_vrow + 1 < total_rows {
+                                    let target_vcol = if idx == 0 { desired } else { cur_vcol };
+                                    let target =
+                                        visual.visual_to_buffer_pos(cur_vrow + 1, target_vcol, &buf);
+                                    if select {
+                                        Selection::new(sel.anchor, target)
+                                    } else {
+                                        Selection::cursor(target)
+                                    }
+                                } else if !select {
+                                    Selection::cursor(pos)
+                                } else {
+                                    sel.clone()
+                                }
+                            })
+                            .collect();
+                        (Some(desired), updated)
+                    });
+                self.preferred_visual_col = next_desired;
+                self.cursor_state.selections = next_sels;
+            } else {
+                let desired_vis_col = *self.preferred_visual_col.get_or_insert_with(|| {
+                    let line = buf.get_line_content(primary_pos.line).unwrap_or_default();
+                    utf16_col_to_display_col(&line, primary_pos.column)
+                });
+                for (idx, sel) in self.cursor_state.selections.iter_mut().enumerate() {
+                    let pos = if !select && !sel.is_empty() {
+                        sel.end()
                     } else {
-                        utf16_col_to_display_col(&cur_line, pos.column)
+                        sel.active
                     };
-                    let content = buf.get_line_content(target_line).unwrap_or_default();
-                    let target_col = display_col_to_utf16_col(&content, vis_col);
-                    let target = Position::new(target_line, target_col);
-                    if select {
-                        sel.active = target;
-                    } else {
-                        *sel = Selection::cursor(target);
+                    if let Some(target_line) = self.folding_model.next_visible_line(pos.line, line_count) {
+                        let cur_line = buf.get_line_content(pos.line).unwrap_or_default();
+                        let vis_col = if idx == 0 {
+                            desired_vis_col
+                        } else {
+                            utf16_col_to_display_col(&cur_line, pos.column)
+                        };
+                        let content = buf.get_line_content(target_line).unwrap_or_default();
+                        let target_col = display_col_to_utf16_col(&content, vis_col);
+                        let target = Position::new(target_line, target_col);
+                        if select {
+                            sel.active = target;
+                        } else {
+                            *sel = Selection::cursor(target);
+                        }
+                    } else if !select {
+                        *sel = Selection::cursor(pos);
                     }
-                } else if !select {
-                    *sel = Selection::cursor(pos);
                 }
             }
         }
         self.cursor_state.normalize_and_merge();
     }
 
-    /// Smart `Home`: toggles between the first non-whitespace column on the line and column 0.
+    /// Smart `Home`: when word wrap is active on a continuation row, jumps to the visual row
+    /// start first (and to logical first-non-whitespace / column 0 on second press); otherwise
+    /// toggles between the first non-whitespace column on the line and column 0.
     pub fn move_cursor_home(&mut self, select: bool) {
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
         self.column_select_anchor = None;
         self.column_select_focus = None;
         self.undo_stack.push_undo_stop();
+        let wrap_cols = self.current_wrap_columns();
         {
             let buf = self.buffer.read();
-            for sel in &mut self.cursor_state.selections {
-                let line = buf.get_line_content(sel.active.line).unwrap_or_default();
-                let first_non_ws_col = line
-                    .char_indices()
-                    .find(|(_, c)| !c.is_whitespace())
-                    .map_or(0, |(b_idx, _)| byte_offset_to_utf16_col(&line, b_idx));
-                let target_col = if sel.active.column == first_non_ws_col {
-                    0
-                } else {
-                    first_non_ws_col
-                };
-                let target = Position::new(sel.active.line, target_col);
-                if select {
-                    sel.active = target;
-                } else {
-                    *sel = Selection::cursor(target);
-                }
-            }
+            let updated: Vec<Selection> = self
+                .cursor_state
+                .selections
+                .iter()
+                .map(|sel| {
+                    let line = buf.get_line_content(sel.active.line).unwrap_or_default();
+                    let first_non_ws_col = line
+                        .char_indices()
+                        .find(|(_, c)| !c.is_whitespace())
+                        .map_or(0, |(b_idx, _)| byte_offset_to_utf16_col(&line, b_idx));
+                    let target_col = if wrap_cols.is_some() {
+                        let maybe_seg = self.with_visual_layout(&buf, wrap_cols, |visual| {
+                            visual.segment_for_buffer_pos(sel.active, &buf, &self.folding_model)
+                        });
+                        if let Some(seg) = maybe_seg.filter(|s| !s.is_first_segment) {
+                            if sel.active.column != seg.utf16_start {
+                                seg.utf16_start
+                            } else if first_non_ws_col < seg.utf16_start {
+                                first_non_ws_col
+                            } else {
+                                0
+                            }
+                        } else if sel.active.column == first_non_ws_col {
+                            0
+                        } else {
+                            first_non_ws_col
+                        }
+                    } else if sel.active.column == first_non_ws_col {
+                        0
+                    } else {
+                        first_non_ws_col
+                    };
+                    let target = Position::new(sel.active.line, target_col);
+                    if select {
+                        Selection::new(sel.anchor, target)
+                    } else {
+                        Selection::cursor(target)
+                    }
+                })
+                .collect();
+            self.cursor_state.selections = updated;
         }
         self.cursor_state.normalize_and_merge();
     }
 
+    /// Smart `End`: when word wrap is active on a non-final visual row, jumps to the visual row
+    /// end first (and to logical line end on second press); otherwise jumps to logical line end.
     pub fn move_cursor_end(&mut self, select: bool) {
         self.preferred_visual_col = None;
         self.auto_closed_offsets.clear();
         self.column_select_anchor = None;
         self.column_select_focus = None;
         self.undo_stack.push_undo_stop();
+        let wrap_cols = self.current_wrap_columns();
         {
             let buf = self.buffer.read();
-            for sel in &mut self.cursor_state.selections {
-                let line_len = buf
-                    .get_line_content(sel.active.line)
-                    .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
-                let target = Position::new(sel.active.line, line_len);
-                if select {
-                    sel.active = target;
-                } else {
-                    *sel = Selection::cursor(target);
-                }
-            }
+            let updated: Vec<Selection> = self
+                .cursor_state
+                .selections
+                .iter()
+                .map(|sel| {
+                    let line = buf.get_line_content(sel.active.line).unwrap_or_default();
+                    let line_len: usize = line.chars().map(char::len_utf16).sum();
+                    let target_col = if wrap_cols.is_some() {
+                        let maybe_seg = self.with_visual_layout(&buf, wrap_cols, |visual| {
+                            visual.segment_for_buffer_pos(sel.active, &buf, &self.folding_model)
+                        });
+                        if let Some(seg) = maybe_seg.filter(|s| !s.is_last_segment) {
+                            let seg_slice = line.get(seg.byte_start..seg.byte_end).unwrap_or_default();
+                            let last_u16 = seg_slice.chars().next_back().map_or(0, char::len_utf16);
+                            let vis_row_end = seg.utf16_end.saturating_sub(last_u16).max(seg.utf16_start);
+                            if sel.active.column != vis_row_end {
+                                vis_row_end
+                            } else {
+                                line_len
+                            }
+                        } else {
+                            line_len
+                        }
+                    } else {
+                        line_len
+                    };
+                    let target = Position::new(sel.active.line, target_col);
+                    if select {
+                        Selection::new(sel.anchor, target)
+                    } else {
+                        Selection::cursor(target)
+                    }
+                })
+                .collect();
+            self.cursor_state.selections = updated;
         }
         self.cursor_state.normalize_and_merge();
     }
@@ -3619,8 +4076,11 @@ impl EditorView {
                 Position::new(s_line, s_col),
                 Position::new(e_line, e_col),
             ));
-            self.folding_model.unfold_containing(s_line);
-            self.folding_model.unfold_containing(e_line);
+            let u1 = self.folding_model.unfold_containing(s_line);
+            let u2 = self.folding_model.unfold_containing(e_line);
+            if u1 || u2 {
+                self.bump_folding_layout_epoch();
+            }
             self.cursor_state.normalize_and_merge();
             true
         } else {
@@ -3665,6 +4125,7 @@ impl EditorView {
         };
         if let Some(start) = target {
             if self.folding_model.fold(start) {
+                self.bump_folding_layout_epoch();
                 self.clamp_cursors_to_visible();
                 self.clamp_scroll_top();
                 return true;
@@ -3676,22 +4137,208 @@ impl EditorView {
     pub fn unfold_at_cursor(&mut self) -> bool {
         let line = self.primary_position().line;
         if self.folding_model.is_collapsed(line) {
-            return self.folding_model.unfold(line);
+            if self.folding_model.unfold(line) {
+                self.bump_folding_layout_epoch();
+                return true;
+            }
+            return false;
         }
         if let Some(start) = self.folding_model.find_enclosing_collapsed_fold(line) {
-            return self.folding_model.unfold(start);
+            if self.folding_model.unfold(start) {
+                self.bump_folding_layout_epoch();
+                return true;
+            }
         }
         false
     }
 
     pub fn fold_all(&mut self) {
         self.folding_model.fold_all();
+        self.bump_folding_layout_epoch();
         self.clamp_cursors_to_visible();
         self.clamp_scroll_top();
     }
 
     pub fn unfold_all(&mut self) {
         self.folding_model.unfold_all();
+        self.bump_folding_layout_epoch();
+    }
+
+    /// Supply LSP `textDocument/foldingRange` ranges onto this editor's `FoldingModel`.
+    pub fn set_lsp_folding_ranges(&mut self, ranges: Vec<LspFoldingRange>) {
+        let line_count = self.buffer.read().line_count();
+        self.folding_model.set_lsp_ranges(ranges, line_count);
+        self.bump_folding_layout_epoch();
+        self.clamp_cursors_to_visible();
+        self.clamp_scroll_top();
+    }
+
+    /// Clear LSP folding ranges and fall back to local syntax/indentation folding.
+    pub fn clear_lsp_folding_ranges(&mut self) {
+        self.folding_model.clear_lsp_ranges();
+        let lang = self.detected_language_id();
+        {
+            let buf = self.buffer.read();
+            if !self.is_large_file() {
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
+        }
+        self.bump_folding_layout_epoch();
+        self.clamp_scroll_top();
+    }
+
+    /// Fold all ranges at nesting level `level` (`1..=7`, VS Code `Fold Level N`).
+    pub fn fold_level(&mut self, level: usize) -> usize {
+        let count = self.folding_model.fold_level(level);
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    /// Unfold all ranges at nesting level `level` (`1..=7`).
+    pub fn unfold_level(&mut self, level: usize) -> usize {
+        let count = self.folding_model.unfold_level(level);
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+        }
+        count
+    }
+
+    pub fn fold_all_comments(&mut self) -> usize {
+        let count = self.folding_model.fold_all_comments();
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    pub fn fold_all_regions(&mut self) -> usize {
+        let count = self.folding_model.fold_all_regions();
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    pub fn unfold_all_regions(&mut self) -> usize {
+        let count = self.folding_model.unfold_all_regions();
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+        }
+        count
+    }
+
+    pub fn fold_all_imports(&mut self) -> usize {
+        let count = self.folding_model.fold_all_imports();
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    pub fn fold_recursively_at_cursor(&mut self) -> usize {
+        let line = self.primary_position().line;
+        let target = if self.folding_model.is_foldable(line) {
+            Some(line)
+        } else {
+            self.folding_model.find_enclosing_fold(line)
+        };
+        let count = target.map_or(0, |start| self.folding_model.fold_recursively(start));
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    pub fn unfold_recursively_at_cursor(&mut self) -> usize {
+        let line = self.primary_position().line;
+        let target = if self.folding_model.is_foldable(line) {
+            Some(line)
+        } else {
+            self.folding_model.find_enclosing_collapsed_fold(line)
+        };
+        let count = target.map_or(0, |start| self.folding_model.unfold_recursively(start));
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+        }
+        count
+    }
+
+    /// Create and collapse a manual folding range spanning the current primary selection.
+    pub fn create_manual_fold_from_selection(&mut self) -> bool {
+        let (start_line, end_line) = self.selected_line_range();
+        let line_count = self.buffer.read().line_count();
+        let clamped_end = end_line.min(line_count.saturating_sub(1));
+        if self.folding_model.create_manual_fold(start_line, clamped_end) {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Remove any manual folding range intersecting the primary cursor line.
+    pub fn remove_manual_fold_at_cursor(&mut self) -> bool {
+        let line = self.primary_position().line;
+        let target_start = self
+            .folding_model
+            .manual_ranges()
+            .iter()
+            .find(|r| line >= r.start_line && line <= r.end_line)
+            .map(|r| r.start_line)
+            .unwrap_or(line);
+        let removed = self.folding_model.remove_manual_fold(target_start);
+        if removed {
+            let lang = self.detected_language_id();
+            let buf = self.buffer.read();
+            if !self.is_large_file() {
+                self.folding_model.recompute(&buf, lang.as_deref());
+            }
+            self.bump_folding_layout_epoch();
+        }
+        removed
+    }
+
+    pub fn save_fold_state(&self) -> FoldingPersistenceState {
+        self.folding_model.save_state()
+    }
+
+    pub fn restore_fold_state(&mut self, state: &FoldingPersistenceState) {
+        let line_count = self.buffer.read().line_count();
+        self.folding_model.restore_state(state, line_count);
+        self.bump_folding_layout_epoch();
+        self.clamp_cursors_to_visible();
+        self.clamp_scroll_top();
+    }
+
+    pub fn fold_state_json(&self) -> Result<String, String> {
+        self.folding_model
+            .to_persistent_json()
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn restore_fold_state_json(&mut self, json: &str) -> Result<(), String> {
+        let line_count = self.buffer.read().line_count();
+        self.folding_model
+            .restore_from_persistent_json(json, line_count)
+            .map_err(|e| e.to_string())?;
+        self.bump_folding_layout_epoch();
+        self.clamp_cursors_to_visible();
+        self.clamp_scroll_top();
+        Ok(())
     }
 
     pub fn undo(&mut self) -> bool {
@@ -3796,9 +4443,10 @@ impl EditorView {
             for l in cursor_lines {
                 self.folding_model.unfold_containing(l);
             }
-            self.clamp_scroll_top();
-
+            self.snippet_session = None;
+            self.bump_folding_layout_epoch();
             self.sync_highlighter_on_edit(None);
+            self.clamp_scroll_top();
             self.refresh_merge_conflicts();
             self.sync_document_dirty_state();
             true
@@ -3909,9 +4557,10 @@ impl EditorView {
             for l in cursor_lines {
                 self.folding_model.unfold_containing(l);
             }
-            self.clamp_scroll_top();
-
+            self.snippet_session = None;
+            self.bump_folding_layout_epoch();
             self.sync_highlighter_on_edit(None);
+            self.clamp_scroll_top();
             self.refresh_merge_conflicts();
             self.sync_document_dirty_state();
             true
@@ -4012,6 +4661,7 @@ impl EditorView {
         let post_sels = self.cursor_state.selections.clone();
         self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts);
         self.folding_model.unfold_containing(new_line);
+        self.bump_folding_layout_epoch();
 
         let min_line_opt = (min_affected_line != usize::MAX).then_some(min_affected_line);
         self.sync_highlighter_on_byte_edits(&applied_byte_edits, min_line_opt);
@@ -4083,9 +4733,10 @@ impl EditorView {
         let gutter_w = self.gutter_width(&font);
         let max_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
         let buf = self.buffer.read();
-        let visual = VisualLayout::build(&buf, &self.folding_model, max_cols);
         let pos = clamp_position_to_buffer(&buf, Position::new(line, 0));
-        let (vis_row, _) = visual.buffer_pos_to_visual(pos, &buf, &self.folding_model);
+        let (vis_row, _) = self.with_visual_layout(&buf, max_cols, |visual| {
+            visual.buffer_pos_to_visual(pos, &buf, &self.folding_model)
+        });
         let visible_rows = (bounds.height() / font.line_height).floor().max(1.0);
         let cur_top = if self.scroll_top.is_finite() {
             self.scroll_top.max(0.0)
@@ -4105,7 +4756,9 @@ impl EditorView {
             let buf = self.buffer.read();
             clamp_position_to_buffer(&buf, pos)
         };
-        self.folding_model.unfold_containing(clamped.line);
+        if self.folding_model.unfold_containing(clamped.line) {
+            self.bump_folding_layout_epoch();
+        }
         self.cursor_state.clear_secondary_cursors();
         self.cursor_state.set_primary(clamped);
         self.ensure_line_visible(clamped.line);
@@ -4140,9 +4793,16 @@ impl EditorView {
     pub fn open_find(&mut self) {
         self.autocomplete.hide();
         self.is_focused = true;
+        let saved_selection = {
+            let primary = self.cursor_state.primary();
+            (!primary.is_empty()).then(|| Range::new(primary.start(), primary.end()))
+        };
         let prefill = self.selected_single_line_text();
         let origin = self.primary_start_offset();
         self.find_replace.open_find(prefill, origin);
+        if saved_selection.is_some() && !self.find_replace.find_in_selection {
+            self.find_replace.selection_scope = saved_selection;
+        }
         if !self.find_replace.query.is_empty() {
             self.recompute_find_matches(true);
         }
@@ -4151,9 +4811,16 @@ impl EditorView {
     pub fn open_replace(&mut self) {
         self.autocomplete.hide();
         self.is_focused = true;
+        let saved_selection = {
+            let primary = self.cursor_state.primary();
+            (!primary.is_empty()).then(|| Range::new(primary.start(), primary.end()))
+        };
         let prefill = self.selected_single_line_text();
         let origin = self.primary_start_offset();
         self.find_replace.open_replace(prefill, origin);
+        if saved_selection.is_some() && !self.find_replace.find_in_selection {
+            self.find_replace.selection_scope = saved_selection;
+        }
         if !self.find_replace.query.is_empty() {
             self.recompute_find_matches(true);
         }
@@ -4180,8 +4847,11 @@ impl EditorView {
         let Some(m) = self.find_replace.matches.get(idx).cloned() else {
             return;
         };
-        self.folding_model.unfold_containing(m.range.start.line);
-        self.folding_model.unfold_containing(m.range.end.line);
+        let u1 = self.folding_model.unfold_containing(m.range.start.line);
+        let u2 = self.folding_model.unfold_containing(m.range.end.line);
+        if u1 || u2 {
+            self.bump_folding_layout_epoch();
+        }
         self.cursor_state.clear_secondary_cursors();
         *self.cursor_state.primary_mut() = Selection::new(m.range.start, m.range.end);
         self.ensure_line_visible(m.range.start.line);
@@ -4289,10 +4959,11 @@ impl EditorView {
         let post_sels = self.cursor_state.selections.clone();
         self.record_cursor_undo_snapshot(prev_past_len, pre_sels, post_sels, fold_shifts);
         self.folding_model.unfold_containing(new_line);
-        self.clamp_scroll_top();
+        self.bump_folding_layout_epoch();
 
         let min_line_opt = (min_affected_line != usize::MAX).then_some(min_affected_line);
         self.sync_highlighter_on_byte_edits(&applied_byte_edits, min_line_opt);
+        self.clamp_scroll_top();
         self.refresh_merge_conflicts_for_edit(min_line_opt.unwrap_or(0), max_affected_line);
         self.sync_document_dirty_state();
         true
@@ -4369,6 +5040,185 @@ impl EditorView {
         } else {
             0
         }
+    }
+
+    /// Select all current Find matches as independent multi-cursor selections (`Alt+Enter`).
+    pub fn select_all_find_matches(&mut self) -> usize {
+        if self.find_replace.matches.is_empty() {
+            return 0;
+        }
+        let selections: Vec<Selection> = self
+            .find_replace
+            .matches
+            .iter()
+            .take(5_000)
+            .map(|m| Selection::new(m.range.start, m.range.end))
+            .collect();
+        let count = selections.len();
+        if count > 0 {
+            for sel in &selections {
+                self.folding_model.unfold_containing(sel.start().line);
+            }
+            self.bump_folding_layout_epoch();
+            self.cursor_state.selections = selections;
+            self.cursor_state.normalize_and_merge();
+            if let Some(first) = self.cursor_state.selections.first() {
+                self.ensure_line_visible(first.start().line);
+            }
+        }
+        count
+    }
+
+    fn resolve_find_selection_scope(&self) -> Option<Range> {
+        let primary = self.cursor_state.primary();
+        let primary_range = (!primary.is_empty()).then(|| Range::new(primary.start(), primary.end()));
+        let current_match_range = self
+            .find_replace
+            .current_match
+            .and_then(|idx| self.find_replace.matches.get(idx))
+            .map(|m| m.range);
+        if let Some(pr) = primary_range {
+            if current_match_range == Some(pr) {
+                if let Some(saved) = self.find_replace.selection_scope {
+                    return Some(saved);
+                }
+            }
+            return Some(pr);
+        }
+        self.find_replace.selection_scope
+    }
+
+    /// Toggle `Find in Selection` (`Alt+L`), scoping search to the active primary selection
+    /// (or the selection captured when Find/Replace opened).
+    pub fn toggle_find_in_selection(&mut self) {
+        if self.find_replace.find_in_selection {
+            self.find_replace.set_find_in_selection(false, None);
+        } else if let Some(scope) = self.resolve_find_selection_scope() {
+            self.find_replace.set_find_in_selection(true, Some(scope));
+        } else {
+            self.find_replace.find_in_selection = true;
+        }
+        self.recompute_find_matches(false);
+    }
+
+    fn execute_find_replace_click_action(&mut self, action: FindReplaceAction) {
+        match action {
+            FindReplaceAction::Close => self.close_find(),
+            FindReplaceAction::FindInput => {
+                self.find_replace.focus = FindReplaceFocus::FindInput;
+            }
+            FindReplaceAction::ReplaceInput => {
+                self.find_replace.focus = FindReplaceFocus::ReplaceInput;
+            }
+            FindReplaceAction::MatchCase => {
+                self.find_replace.case_sensitive = !self.find_replace.case_sensitive;
+                self.recompute_find_matches(true);
+            }
+            FindReplaceAction::WholeWord => {
+                self.find_replace.whole_word = !self.find_replace.whole_word;
+                self.recompute_find_matches(true);
+            }
+            FindReplaceAction::Regex => {
+                self.find_replace.is_regex = !self.find_replace.is_regex;
+                self.recompute_find_matches(true);
+            }
+            FindReplaceAction::FindInSelection => {
+                self.toggle_find_in_selection();
+            }
+            FindReplaceAction::PreserveCase => {
+                self.find_replace.preserve_case = !self.find_replace.preserve_case;
+            }
+            FindReplaceAction::PrevMatch => {
+                self.find_prev();
+            }
+            FindReplaceAction::NextMatch => {
+                self.find_next();
+            }
+            FindReplaceAction::SelectAllMatches => {
+                self.select_all_find_matches();
+            }
+            FindReplaceAction::ReplaceOne => {
+                self.replace_current();
+            }
+            FindReplaceAction::ReplaceAll => {
+                self.replace_all();
+            }
+            FindReplaceAction::ToggleReplace => {
+                self.find_replace.show_replace = !self.find_replace.show_replace;
+            }
+            FindReplaceAction::Widget => {}
+        }
+    }
+
+    /// Snapshot pending edits performed inside the embedded editable Peek View preview buffer.
+    pub fn take_peek_preview_edit(&mut self) -> Option<PeekPreviewEdit> {
+        self.peek_view.current_preview_edit()
+    }
+
+    /// Set or clear a validation error banner inside the active inline Rename input widget.
+    pub fn set_rename_error(&mut self, error: Option<String>) {
+        self.rename_input.set_error(error);
+    }
+
+    fn cached_minimap_section_headers(&self, buf: &PieceTable) -> Option<Vec<MinimapSectionHeader>> {
+        if !self.minimap_state.show_section_headers {
+            return Some(Vec::new());
+        }
+        if buf.len() >= self.large_file_byte_threshold
+            || buf.line_count() >= self.large_file_line_threshold
+        {
+            // Let `render_minimap_extended` extract headers only from sampled viewport rows (O(H)).
+            return None;
+        }
+        let cur_epoch = self.buffer_layout_epoch.load(Ordering::Relaxed);
+        let mut guard = self.minimap_section_headers.lock();
+        if guard.0 != cur_epoch {
+            guard.1 = minimap::scan_section_headers(buf);
+            guard.0 = cur_epoch;
+        }
+        Some(guard.1.clone())
+    }
+
+    fn extra_view_zone_y_before_line(
+        &self,
+        line_idx: usize,
+        codelens_zones: &[CodeLensViewZone],
+        peek_zone_h: f32,
+    ) -> f32 {
+        let cl_off = if codelens_zones.is_empty() {
+            0.0
+        } else {
+            codelens_vertical_offset_for_line(codelens_zones, line_idx)
+        };
+        let peek_off = if peek_zone_h > 0.0 && line_idx > self.peek_view.anchor_line {
+            peek_zone_h
+        } else {
+            0.0
+        };
+        cl_off + peek_off
+    }
+
+    fn view_zone_scroll_base_y(
+        &self,
+        first_visible_line: usize,
+        codelens_zones: &[CodeLensViewZone],
+        peek_zone_h: f32,
+    ) -> f32 {
+        let cl_base: f32 = if codelens_zones.is_empty() {
+            0.0
+        } else {
+            codelens_zones
+                .iter()
+                .take_while(|z| z.target_line < first_visible_line)
+                .map(|z| z.height)
+                .sum()
+        };
+        let peek_base = if peek_zone_h > 0.0 && first_visible_line > self.peek_view.anchor_line {
+            peek_zone_h
+        } else {
+            0.0
+        };
+        cl_base + peek_base
     }
 
     // --- Clipboard (`Ctrl+C` / `Ctrl+X` / `Ctrl+V`) ---
@@ -4613,6 +5463,56 @@ impl EditorView {
         comments::comment_config_for_language(&lang)
     }
 
+    /// Build a full VS Code [`SnippetContext`] populated from this `EditorView`, its attached
+    /// `TextDocument`, workspace context, comment config, and clipboard.
+    pub fn build_snippet_context(&self) -> SnippetContext {
+        let primary = self.cursor_state.primary().clone();
+        let (sel_start, sel_end) = if primary.is_empty() {
+            (primary.active, primary.active)
+        } else {
+            (primary.start(), primary.end())
+        };
+        let buf = self.buffer.read();
+        let s_off = buf.position_to_offset(sel_start.line, sel_start.column);
+        let e_off = buf.position_to_offset(sel_end.line, sel_end.column);
+        let selected = if e_off > s_off {
+            buf.get_range(s_off, e_off)
+        } else {
+            String::new()
+        };
+        let line_txt = buf.get_line_content(sel_start.line).unwrap_or_default();
+        drop(buf);
+        let path = self.document.as_ref().and_then(|d| d.read().path.clone());
+        let word = self.word_at_position(sel_start);
+        let clip = self
+            .clipboard_read
+            .as_ref()
+            .and_then(|f| f())
+            .unwrap_or_else(|| self.clipboard_buffer.lock().clone());
+        let mut ctx = SnippetContext::from_editor(
+            path.as_deref(),
+            sel_start.line,
+            &line_txt,
+            &selected,
+            &word,
+            &clip,
+        )
+        .with_workspace(
+            self.workspace_folder.as_deref(),
+            self.workspace_name.as_deref(),
+        )
+        .with_cursor_index(0);
+        let cc = self.effective_comment_config();
+        if let Some(lc) = &cc.line_comment {
+            ctx.line_comment = lc.clone();
+        }
+        if let Some((bs, be)) = &cc.block_comment {
+            ctx.block_comment_start = bs.clone();
+            ctx.block_comment_end = be.clone();
+        }
+        ctx
+    }
+
     /// Insert and activate a TextMate snippet session at the current cursor/selection.
     pub fn insert_snippet(&mut self, template: &str, ctx: Option<SnippetContext>) -> bool {
         let primary = self.cursor_state.primary().clone();
@@ -4621,42 +5521,24 @@ impl EditorView {
         } else {
             (primary.start(), primary.end())
         };
-        let mut resolved_ctx = ctx.unwrap_or_else(|| {
-            let buf = self.buffer.read();
-            let s_off = buf.position_to_offset(sel_start.line, sel_start.column);
-            let e_off = buf.position_to_offset(sel_end.line, sel_end.column);
-            let selected = if e_off > s_off {
-                buf.get_range(s_off, e_off)
-            } else {
-                String::new()
-            };
-            let line_txt = buf.get_line_content(sel_start.line).unwrap_or_default();
-            let path = self.document.as_ref().and_then(|d| d.read().path.clone());
-            let word = self.word_at_position(sel_start);
-            let clip = self
-                .clipboard_read
-                .as_ref()
-                .and_then(|f| f())
-                .unwrap_or_else(|| self.clipboard_buffer.lock().clone());
-            SnippetContext::from_editor(
-                path.as_deref(),
-                sel_start.line,
-                &line_txt,
-                &selected,
-                &word,
-                &clip,
-            )
-        });
+        let mut resolved_ctx = ctx.unwrap_or_else(|| self.build_snippet_context());
         let cc = self.effective_comment_config();
-        if let Some(lc) = &cc.line_comment {
-            resolved_ctx.line_comment = lc.clone();
+        if resolved_ctx.line_comment.is_empty() {
+            if let Some(lc) = &cc.line_comment {
+                resolved_ctx.line_comment = lc.clone();
+            }
         }
-        if let Some((bs, be)) = &cc.block_comment {
-            resolved_ctx.block_comment_start = bs.clone();
-            resolved_ctx.block_comment_end = be.clone();
+        if resolved_ctx.block_comment_start.is_empty() {
+            if let Some((bs, be)) = &cc.block_comment {
+                resolved_ctx.block_comment_start = bs.clone();
+                resolved_ctx.block_comment_end = be.clone();
+            }
         }
 
-        let expanded = expand_snippet_with_context(template, &resolved_ctx);
+        let mut expanded = expand_snippet_with_context(template, &resolved_ctx);
+        if self.end_of_line() == EndOfLine::Crlf {
+            convert_expanded_snippet_to_crlf(&mut expanded);
+        }
         let ins_text = expanded.text.clone();
         let insert_off = {
             let buf = self.buffer.read();
@@ -4666,14 +5548,15 @@ impl EditorView {
             let buf = self.buffer.read();
             buf.position_to_offset(sel_end.line, sel_end.column)
         };
+        self.snippet_session = None;
         if !self.apply_offset_edits(vec![(insert_off, e_off, ins_text)]) {
             return false;
         }
         if let Some(session) = SnippetSession::from_expanded(insert_off, expanded) {
             if let Some((s, e)) = session.active_primary_span() {
                 let buf = self.buffer.read();
-                let p_s = buf.offset_to_position(s);
-                let p_e = buf.offset_to_position(e);
+                let p_s = buf.offset_to_position(s.min(buf.len()));
+                let p_e = buf.offset_to_position(e.min(buf.len()));
                 *self.cursor_state.primary_mut() =
                     Selection::new(Position::new(p_s.0, p_s.1), Position::new(p_e.0, p_e.1));
             }
@@ -4686,8 +5569,8 @@ impl EditorView {
         if let Some(session) = &self.snippet_session {
             if let Some((s, e)) = session.active_primary_span() {
                 let buf = self.buffer.read();
-                let p_s = buf.offset_to_position(s);
-                let p_e = buf.offset_to_position(e);
+                let p_s = buf.offset_to_position(s.min(buf.len()));
+                let p_e = buf.offset_to_position(e.min(buf.len()));
                 self.cursor_state.clear_secondary_cursors();
                 *self.cursor_state.primary_mut() =
                     Selection::new(Position::new(p_s.0, p_s.1), Position::new(p_e.0, p_e.1));
@@ -4695,30 +5578,71 @@ impl EditorView {
         }
     }
 
-    fn sync_snippet_mirrors_for_delta(&mut self, cursor_after_edit: usize, delta: isize) {
+    /// Apply a choice index inside the active snippet tabstop's choice dropdown (`${1|a,b,c|}`).
+    pub fn apply_snippet_choice(&mut self, choice_idx: usize) -> bool {
+        let Some(mut session) = self.snippet_session.take() else {
+            return false;
+        };
+        let Some(edits) = session.apply_choice(choice_idx) else {
+            self.snippet_session = Some(session);
+            return false;
+        };
+        if !edits.is_empty() {
+            self.in_snippet_mirror_sync = true;
+            let _ = self.apply_offset_edits(edits);
+            self.in_snippet_mirror_sync = false;
+        }
+        let span = session.active_primary_span();
+        if !session.finished {
+            self.snippet_session = Some(session);
+        }
+        if let Some((s, e)) = span {
+            let buf = self.buffer.read();
+            let p_s = buf.offset_to_position(s.min(buf.len()));
+            let p_e = buf.offset_to_position(e.min(buf.len()));
+            self.cursor_state.clear_secondary_cursors();
+            *self.cursor_state.primary_mut() =
+                Selection::new(Position::new(p_s.0, p_s.1), Position::new(p_e.0, p_e.1));
+        }
+        true
+    }
+
+    /// Synchronize active [`SnippetSession`] tabstops and mirrors (including transformed mirrors
+    /// positioned before or after the primary site) for a single-cursor buffer edit.
+    fn sync_snippet_session_for_edit(&mut self, edit_start: usize, edit_end: usize, inserted: &str) {
+        if self.in_snippet_mirror_sync {
+            return;
+        }
         let Some(mut session) = self.snippet_session.take() else {
             return;
         };
-        let Some((p_start, p_end)) = session.active_primary_span() else {
-            return;
+        let cursor_after_edit = {
+            let p = self.primary_position();
+            self.buffer.read().position_to_offset(p.line, p.column)
         };
-        let expected_new_end = (p_end as isize + delta).max(p_start as isize) as usize;
-        if cursor_after_edit < p_start || cursor_after_edit > expected_new_end {
+        let maybe_mirrors = {
+            let buf = self.buffer.read();
+            session.apply_edit_op(edit_start, edit_end, inserted, |s, e| {
+                let len = buf.len();
+                buf.get_range(s.min(len), e.min(len))
+            })
+        };
+        let Some(mirror_edits) = maybe_mirrors else {
             session.finish();
             return;
-        }
-        let new_primary_val = self.buffer.read().get_range(p_start, expected_new_end);
-        let mirror_edits = session.update_active_text(&new_primary_val, delta);
+        };
         if !mirror_edits.is_empty() {
             let shift_before: isize = mirror_edits
                 .iter()
                 .filter(|(ms, _, _)| *ms < cursor_after_edit)
                 .map(|(ms, me, rep)| rep.len() as isize - (me - ms) as isize)
                 .sum();
-            let raw_edits: Vec<(usize, usize, String)> = mirror_edits.into_iter().collect();
-            let _ = self.apply_offset_edits(raw_edits);
+            self.in_snippet_mirror_sync = true;
+            let _ = self.apply_offset_edits(mirror_edits);
+            self.in_snippet_mirror_sync = false;
             let final_cursor_off = (cursor_after_edit as isize + shift_before).max(0) as usize;
-            let pos = self.buffer.read().offset_to_position(final_cursor_off);
+            let buf = self.buffer.read();
+            let pos = buf.offset_to_position(final_cursor_off.min(buf.len()));
             self.cursor_state
                 .set_primary(Position::new(pos.0, pos.1));
         }
@@ -4757,6 +5681,11 @@ impl EditorView {
                     let so = buf.position_to_offset(s.line, s.column);
                     let eo = buf.position_to_offset(e.line, e.column);
                     let line = buf.get_line_content(s.line).unwrap_or_default();
+                    let prev_line = s
+                        .line
+                        .checked_sub(1)
+                        .and_then(|pl| buf.get_line_content(pl))
+                        .unwrap_or_default();
                     let b_start = utf16_col_to_byte_offset(&line, s.column).min(line.len());
                     let b_end = if s.line == e.line {
                         utf16_col_to_byte_offset(&line, e.column).min(line.len())
@@ -4773,7 +5702,8 @@ impl EditorView {
                     } else {
                         ""
                     };
-                    let (raw_ins, raw_back) = cfg.compute_enter_action(before, after, &indent_unit);
+                    let (raw_ins, raw_back) =
+                        cfg.compute_enter_action_with_prev(before, after, &prev_line, &indent_unit);
                     let (ins_text, adj_back) = adapt_enter_action_eol(&raw_ins, raw_back, eol);
                     back_bytes_by_sel.push(adj_back);
                     (idx, so.min(eo), so.max(eo), ins_text, true)
@@ -5334,8 +6264,10 @@ impl EditorView {
         }
         let ch = s.chars().next().unwrap();
 
-        // 1. Outdent on `}` when cursor(s) sit on a whitespace-only prefix line with indentation.
-        if ch == '}' && self.cursor_state.selections.iter().all(|sel| sel.is_empty()) {
+        // 1. Real-time electric outdent via `decreaseIndentPattern` (`}`, `end`, `elif`, etc.)
+        //    or fallback `}` outdent when no language configuration is attached.
+        if self.cursor_state.selections.iter().all(|sel| sel.is_empty()) {
+            let lang_cfg = self.language_config.clone();
             let outdent_entries: Vec<(usize, usize, usize, String, bool)> = {
                 let buf = self.buffer.read();
                 let mut out = Vec::new();
@@ -5345,26 +6277,49 @@ impl EditorView {
                     let byte_col =
                         utf16_col_to_byte_offset(&line, sel.active.column).min(line.len());
                     let prefix = &line[..byte_col];
+                    let suffix = &line[byte_col..];
                     let off = buf.position_to_offset(sel.active.line, sel.active.column);
-                    let next_is_brace = self.auto_closing_brackets && buf.get_byte(off) == Some(b'}');
-                    if !next_is_brace
-                        && !prefix.is_empty()
-                        && prefix.chars().all(|c| c == ' ' || c == '\t')
-                    {
-                        let remove = if prefix.ends_with('\t') {
+                    let next_is_brace =
+                        ch == '}' && self.auto_closing_brackets && buf.get_byte(off) == Some(b'}');
+                    let leading_ws_len = line
+                        .bytes()
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count();
+                    let removable_ws = leading_ws_len.min(byte_col);
+                    let should_outdent = if next_is_brace || removable_ws == 0 {
+                        false
+                    } else if let Some(ref cfg) = lang_cfg {
+                        let hypothetical = format!("{prefix}{ch}{suffix}");
+                        !cfg.should_decrease_indent(&line)
+                            && cfg.should_decrease_indent(&hypothetical)
+                    } else {
+                        ch == '}'
+                            && !prefix.is_empty()
+                            && prefix.chars().all(|c| c == ' ' || c == '\t')
+                    };
+                    if should_outdent {
+                        let ws_slice = &line[..removable_ws];
+                        let remove = if ws_slice.ends_with('\t') {
                             1
                         } else {
                             let trailing_spaces =
-                                prefix.bytes().rev().take_while(|&b| b == b' ').count();
+                                ws_slice.bytes().rev().take_while(|&b| b == b' ').count();
                             trailing_spaces.min(self.tab_size.max(1))
                         };
                         if remove > 0 {
                             any_outdented = true;
-                            out.push((idx, off - remove, off, "}".to_string(), true));
+                            let line_start_off =
+                                buf.get_line_offsets(sel.active.line).map_or(off, |(ls, _)| ls);
+                            let replaced_prefix = format!(
+                                "{}{}{ch}",
+                                &line[..removable_ws - remove],
+                                &line[removable_ws..byte_col]
+                            );
+                            out.push((idx, line_start_off, off, replaced_prefix, true));
                             continue;
                         }
                     }
-                    out.push((idx, off, off, "}".to_string(), true));
+                    out.push((idx, off, off, ch.to_string(), true));
                 }
                 if any_outdented {
                     out
@@ -5481,31 +6436,50 @@ impl EditorView {
             }
         }
 
-        // 4. Multi-cursor auto-close pairs for empty cursors.
+        // 4. Multi-cursor auto-close pairs for empty cursors (enforcing `notIn` & `autoCloseBefore`).
         if self.auto_closing_brackets
             && self.cursor_state.selections.iter().all(|sel| sel.is_empty())
         {
-            let custom_close = self
-                .language_config
-                .as_ref()
-                .and_then(|c| c.matching_auto_closing_pair(ch))
-                .and_then(|cl| {
-                    let mut chars = cl.chars();
-                    let first = chars.next()?;
-                    chars.next().is_none().then_some(first)
-                });
-            let pair_close = custom_close.or(match ch {
-                '(' => Some(')'),
-                '[' => Some(']'),
-                '{' => Some('}'),
-                '"' => Some('"'),
-                '\'' => Some('\''),
-                _ => None,
-            });
-            if let Some(close_ch) = pair_close {
+            let mut open_buf = [0u8; 4];
+            let open_str: &str = ch.encode_utf8(&mut open_buf);
+            let pair_close: Option<String> = if let Some(ref cfg) = self.language_config {
+                let mut resolved: Option<String> = None;
+                let mut all_allowed = true;
+                for sel in &self.cursor_state.selections {
+                    let (char_after, byte_col) = {
+                        let buf = self.buffer.read();
+                        let line = buf.get_line_content(sel.active.line).unwrap_or_default();
+                        let bc = utf16_col_to_byte_offset(&line, sel.active.column).min(line.len());
+                        let next_c = line.get(bc..).and_then(|rest| rest.chars().next());
+                        (next_c, bc)
+                    };
+                    let scope = self.active_token_scope_at(sel.active.line, byte_col);
+                    if let Some(close_s) = cfg.should_auto_close_pair(open_str, char_after, &scope) {
+                        resolved = Some(close_s.to_string());
+                    } else {
+                        all_allowed = false;
+                        break;
+                    }
+                }
+                if all_allowed {
+                    resolved
+                } else {
+                    None
+                }
+            } else {
+                match ch {
+                    '(' => Some(")".to_string()),
+                    '[' => Some("]".to_string()),
+                    '{' => Some("}".to_string()),
+                    '"' => Some("\"".to_string()),
+                    '\'' => Some("'".to_string()),
+                    _ => None,
+                }
+            };
+            if let Some(close_str) = pair_close {
                 let open_len = ch.len_utf8();
-                let close_len = close_ch.len_utf8();
-                let pair_str = format!("{ch}{close_ch}");
+                let close_len = close_str.len();
+                let pair_str = format!("{ch}{close_str}");
                 let mut cursor_offs: Vec<(usize, usize)> = {
                     let buf = self.buffer.read();
                     self.cursor_state
@@ -5530,17 +6504,26 @@ impl EditorView {
                     }
                     let new_sels: Vec<Selection> = {
                         let buf = self.buffer.read();
-                        let mut by_idx: Vec<(usize, Selection)> = Vec::with_capacity(cursor_offs.len());
-                        for (rank, &(idx, off)) in cursor_offs.iter().enumerate() {
-                            let closer_off = off + rank * pair_str.len() + open_len;
+                        if self.cursor_state.selections.len() == 1 {
+                            let p = self.primary_position();
+                            let after_pair = buf.position_to_offset(p.line, p.column);
+                            let closer_off = after_pair.saturating_sub(close_len);
                             new_auto.insert(closer_off);
                             let (l, c) = buf.offset_to_position(closer_off.min(buf.len()));
-                            by_idx.push((idx, Selection::cursor(Position::new(l, c))));
+                            vec![Selection::cursor(Position::new(l, c))]
+                        } else {
+                            let mut by_idx: Vec<(usize, Selection)> =
+                                Vec::with_capacity(cursor_offs.len());
+                            for (rank, &(idx, off)) in cursor_offs.iter().enumerate() {
+                                let closer_off = off + rank * pair_str.len() + open_len;
+                                new_auto.insert(closer_off);
+                                let (l, c) = buf.offset_to_position(closer_off.min(buf.len()));
+                                by_idx.push((idx, Selection::cursor(Position::new(l, c))));
+                            }
+                            by_idx.sort_by_key(|(idx, _)| *idx);
+                            by_idx.into_iter().map(|(_, s)| s).collect()
                         }
-                        by_idx.sort_by_key(|(idx, _)| *idx);
-                        by_idx.into_iter().map(|(_, s)| s).collect()
                     };
-                    let _ = close_len;
                     self.auto_closed_offsets = new_auto;
                     self.cursor_state.selections = new_sels;
                     self.cursor_state.normalize_and_merge();
@@ -5594,22 +6577,7 @@ impl EditorView {
                 typing_kind,
             );
             self.auto_closed_offsets = shifted;
-            if self.snippet_session.is_some() {
-                self.sync_snippet_mirrors_for_delta(off + s.len(), delta);
-            }
         } else {
-            let s_off = {
-                let buf = self.buffer.read();
-                let st = self.cursor_state.primary().start();
-                buf.position_to_offset(st.line, st.column)
-            };
-            let sel_len = {
-                let buf = self.buffer.read();
-                let st = self.cursor_state.primary().start();
-                let en = self.cursor_state.primary().end();
-                buf.position_to_offset(en.line, en.column)
-                    .saturating_sub(buf.position_to_offset(st.line, st.column))
-            };
             if self.overtype_mode {
                 let entries: Vec<(usize, usize, usize, String, bool)> = {
                     let buf = self.buffer.read();
@@ -5635,10 +6603,6 @@ impl EditorView {
                 self.apply_cursor_edits(entries);
             } else {
                 self.insert_text(s);
-            }
-            if self.snippet_session.is_some() && self.cursor_state.selections.len() == 1 {
-                let delta = s.len() as isize - sel_len as isize;
-                self.sync_snippet_mirrors_for_delta(s_off + s.len(), delta);
             }
         }
         self.maybe_trigger_format_on_type(ch);
@@ -5946,6 +6910,15 @@ impl EditorView {
         } else {
             line.grapheme_indices(true).next_back().map_or(0, |(i, _)| i)
         };
+        if let Some(cfg) = &self.language_config {
+            if let Some((start_byte, end_byte)) = cfg.find_word_span_at(line, probe_byte) {
+                let start_col = crate::model::byte_offset_to_utf16_col(line, start_byte);
+                let end_col = crate::model::byte_offset_to_utf16_col(line, end_byte);
+                if end_col > start_col {
+                    return (start_col, end_col);
+                }
+            }
+        }
         let classify = |s: &str| -> u8 {
             let c = s.chars().next().unwrap_or(' ');
             self.classify_word_char(c)
@@ -6000,6 +6973,71 @@ impl EditorView {
         }
     }
 
+    /// Shared ViewZone-aware vertical hit-test mapping a viewport Y coordinate to its
+    /// rendered [`WrapSegment`] (accounting for above-line CodeLens and inline PeekView ViewZones).
+    fn visual_segment_at_y(
+        &self,
+        y: f32,
+        bounds: Rect,
+        font: &FontMetrics,
+        buf: &PieceTable,
+        max_wrap_cols: Option<usize>,
+    ) -> (Option<WrapSegment>, f32) {
+        let effective_lenses = self.effective_code_lenses();
+        let codelens_zones = compute_codelens_view_zones(&effective_lenses, font);
+        let peek_zone_h = if self.peek_view.is_visible {
+            self.peek_view.view_zone_height(bounds, font)
+        } else {
+            0.0
+        };
+        let has_view_zones = !codelens_zones.is_empty() || peek_zone_h > 0.0;
+
+        self.with_visual_layout(buf, max_wrap_cols, |visual| {
+            let total = visual.total_rows();
+            if total == 0 {
+                return (None, 0.0);
+            }
+            let max_st = total.saturating_sub(1) as f32;
+            let clamped_scroll_top = if self.scroll_top.is_finite() {
+                self.scroll_top.clamp(0.0, max_st)
+            } else {
+                0.0
+            };
+            if !has_view_zones {
+                let clicked_row = ((y - bounds.min_y()) / font.line_height + clamped_scroll_top)
+                    .floor()
+                    .max(0.0) as usize;
+                let clamped_row = clicked_row.min(total - 1);
+                return (visual.segment_at(clamped_row, buf), clamped_scroll_top);
+            }
+            let start_row = (clamped_scroll_top.floor().clamp(0.0, usize::MAX as f32) as usize)
+                .min(total - 1);
+            let vis_rows = ((bounds.height() / font.line_height)
+                .ceil()
+                .clamp(0.0, (usize::MAX - 1) as f32) as usize)
+                .saturating_add(4);
+            let end_row = start_row.saturating_add(vis_rows).min(total);
+            let segs = visual.segments_in_range(start_row, end_row, buf);
+            let first_line = segs.first().map_or(0, |s| s.buffer_line);
+            let scroll_base_y =
+                self.view_zone_scroll_base_y(first_line, &codelens_zones, peek_zone_h);
+            let mut best: Option<WrapSegment> = None;
+            for seg in segs {
+                let extra_y =
+                    self.extra_view_zone_y_before_line(seg.buffer_line, &codelens_zones, peek_zone_h)
+                        - scroll_base_y;
+                let seg_y = bounds.min_y()
+                    + (seg.visual_row as f32 - clamped_scroll_top) * font.line_height
+                    + extra_y;
+                if y < seg_y + font.line_height {
+                    return (Some(seg), clamped_scroll_top);
+                }
+                best = Some(seg);
+            }
+            (best, clamped_scroll_top)
+        })
+    }
+
     fn point_to_buffer_pos(
         &self,
         pt: Point,
@@ -6016,34 +7054,44 @@ impl EditorView {
         } else {
             0.0
         };
+
         let buf = self.buffer.read();
-        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
-        let max_st = visual.total_rows().saturating_sub(1) as f32;
-        let clamped_scroll_top = if self.scroll_top.is_finite() {
-            self.scroll_top.clamp(0.0, max_st)
-        } else {
-            0.0
-        };
-        let total = visual.total_rows();
-        if total == 0 {
-            return Position::new(0, 0);
-        }
-        let clicked_row = ((pt.y - bounds.min_y()) / font.line_height + clamped_scroll_top)
-            .floor()
-            .max(0.0) as usize;
-        let clamped_row = clicked_row.min(total - 1);
-        let Some(seg) = visual.segment_at(clamped_row, &buf) else {
+        let (seg_opt, _) = self.visual_segment_at_y(pt.y, bounds, font, &buf, max_wrap_cols);
+        let Some(seg) = seg_opt else {
             return Position::new(0, 0);
         };
-        let text_area_x = bounds.min_x() + gutter_w + 8.0;
+        let (code_min_x, _) = self.code_horizontal_span(bounds, gutter_w);
+        let text_area_x = code_min_x + 8.0;
         let char_w = if font.char_width.is_finite() && font.char_width > 0.0 {
             font.char_width
         } else {
             8.0
         };
-        let rel_px = (pt.x - text_area_x) + eff_scroll_left * char_w;
+        let rel_px = (pt.x - text_area_x)
+            + eff_scroll_left * char_w
+            - seg.wrapped_indent_cols as f32 * char_w;
         let line_content = buf.get_line_content(seg.buffer_line).unwrap_or_default();
-        let seg_slice = &line_content[seg.byte_start..seg.byte_end];
+        if seg.is_first_segment
+            && seg.is_last_segment
+            && !self.inlay_hints.is_empty()
+            && self
+                .inlay_hints
+                .iter()
+                .any(|h| h.position.line == seg.buffer_line && !h.label.is_empty())
+        {
+            let layout = InlayLineLayout::compute(
+                seg.buffer_line,
+                &line_content,
+                &self.inlay_hints,
+                font,
+                self.tab_size,
+            );
+            let col = layout.x_to_utf16_col(&line_content, rel_px, font, self.tab_size);
+            return Position::new(seg.buffer_line, col);
+        }
+        let seg_slice = line_content
+            .get(seg.byte_start..seg.byte_end)
+            .unwrap_or_default();
         let rel_utf16 = font.hit_test_line_utf16(seg_slice, rel_px, self.tab_size, round);
         Position::new(seg.buffer_line, seg.utf16_start + rel_utf16)
     }
@@ -6053,9 +7101,8 @@ impl EditorView {
         if !bounds.is_finite_positive() || bounds.height() < 40.0 {
             return None;
         }
-        let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-        let right_edge = mm_rect.map_or(bounds.max_x(), |mm| mm.min_x());
-        if right_edge - bounds.min_x() < gutter_w + SCROLLBAR_W + 20.0 {
+        let (code_min_x, right_edge) = self.code_horizontal_span(bounds, gutter_w);
+        if right_edge - code_min_x < SCROLLBAR_W + 20.0 {
             return None;
         }
         Some(Rect::from_xywh(
@@ -6087,9 +7134,8 @@ impl EditorView {
         let vscroll_w = self
             .vertical_scrollbar_rect(bounds, gutter_w)
             .map_or(0.0, |r| r.width());
-        let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-        let right_edge = mm_rect.map_or(bounds.max_x(), |mm| mm.min_x()) - vscroll_w;
-        let track_x = bounds.min_x() + gutter_w;
+        let (track_x, code_right) = self.code_horizontal_span(bounds, gutter_w);
+        let right_edge = code_right - vscroll_w;
         let track_w = (right_edge - track_x).max(0.0);
         if track_w < 24.0 {
             return None;
@@ -6111,23 +7157,129 @@ impl EditorView {
         } else {
             return 0.0;
         };
-        let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-        let code_right = mm_rect.map_or(bounds.max_x(), |mm| mm.min_x());
-        let text_area_x = bounds.min_x() + gutter_w + 8.0;
+        let (code_min_x, code_right) = self.code_horizontal_span(bounds, gutter_w);
+        let text_area_x = code_min_x + 8.0;
         let visible_cols = ((code_right - text_area_x).max(0.0) / char_w).floor();
         let buf = self.buffer.read();
         let mut max_w = 0.0_f32;
         let line_count = buf.line_count();
-        let sample_limit = line_count.min(2000);
-        for l in 0..sample_limit {
-            if let Some(line) = buf.get_line_content(l) {
-                let w = font.line_full_width(&line, self.tab_size);
-                if w > max_w {
-                    max_w = w;
+        let is_large = buf.len() >= self.large_file_byte_threshold
+            || line_count >= self.large_file_line_threshold;
+        if is_large {
+            let start_l = if self.scroll_top.is_finite() {
+                (self.scroll_top.max(0.0).floor() as usize).min(line_count.saturating_sub(1))
+            } else {
+                0
+            };
+            let end_l = start_l.saturating_add(256).min(line_count);
+            for l in start_l..end_l {
+                if let Some(line) = buf.get_line_content(l) {
+                    let w = font.line_full_width(&line, self.tab_size);
+                    if w > max_w {
+                        max_w = w;
+                    }
+                }
+            }
+        } else {
+            let sample_limit = line_count.min(2000);
+            for l in 0..sample_limit {
+                if let Some(line) = buf.get_line_content(l) {
+                    let w = font.line_full_width(&line, self.tab_size);
+                    if w > max_w {
+                        max_w = w;
+                    }
                 }
             }
         }
         ((max_w / char_w + 4.0) - visible_cols).max(0.0)
+    }
+
+    /// Scroll editor viewport horizontally (`delta_x`, or `Shift+Wheel` via `delta_y`) and
+    /// vertically (`delta_y`), honoring word-wrap horizontal scroll constraints and smooth scrolling.
+    pub fn handle_scroll_xy(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        shift_held: bool,
+        bounds: Rect,
+    ) {
+        let font = self
+            .last_render_bounds
+            .lock()
+            .as_ref()
+            .map(|(_, f)| f.clone())
+            .unwrap_or_else(FontMetrics::default_monospace);
+        self.handle_scroll_xy_with_font(delta_x, delta_y, shift_held, bounds, &font);
+    }
+
+    fn handle_scroll_xy_with_font(
+        &mut self,
+        delta_x: f32,
+        delta_y: f32,
+        shift_held: bool,
+        bounds: Rect,
+        font: &FontMetrics,
+    ) {
+        let gutter_w = self.gutter_width(font);
+        let safe_dx = if delta_x.is_finite() { delta_x } else { 0.0 };
+        let safe_dy = if delta_y.is_finite() { delta_y } else { 0.0 };
+        // VS Code / desktop convention: Shift+Wheel scrolls horizontally when delta_x is 0.
+        let (eff_dx, eff_dy) = if shift_held && safe_dx.abs() <= f32::EPSILON && safe_dy != 0.0 {
+            (safe_dy, 0.0)
+        } else {
+            (safe_dx, safe_dy)
+        };
+
+        if eff_dy != 0.0 {
+            let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
+            let total_rows = {
+                let buf = self.buffer.read();
+                self.with_visual_layout(&buf, max_wrap_cols, |v| v.total_rows())
+            };
+            let max_st = total_rows.saturating_sub(1) as f32;
+            let safe_scroll_top = if self.scroll_top.is_finite() {
+                self.scroll_top.clamp(0.0, max_st)
+            } else {
+                0.0
+            };
+            self.scroll_top = safe_scroll_top;
+            let base = match self.scroll_target {
+                Some(target) if self.smooth_scrolling => target,
+                _ => safe_scroll_top,
+            };
+            let raw = base - eff_dy / font.line_height.max(1.0);
+            let next = if raw.is_nan() {
+                0.0
+            } else {
+                raw.clamp(0.0, max_st)
+            };
+            if self.smooth_scrolling {
+                self.scroll_target = Some(next);
+            } else {
+                self.scroll_target = None;
+                self.scroll_top = next;
+            }
+        }
+
+        if eff_dx != 0.0 && !matches!(self.word_wrap, WordWrapMode::On | WordWrapMode::Bounded) {
+            let max_sl = self.max_scroll_left(bounds, gutter_w, font);
+            let safe_scroll_left = if self.scroll_left.is_finite() {
+                self.scroll_left.clamp(0.0, max_sl)
+            } else {
+                0.0
+            };
+            let char_w = if font.char_width.is_finite() && font.char_width > 0.0 {
+                font.char_width
+            } else {
+                8.0
+            };
+            let raw_x = safe_scroll_left - eff_dx / char_w;
+            self.scroll_left = if raw_x.is_nan() {
+                0.0
+            } else {
+                raw_x.clamp(0.0, max_sl)
+            };
+        }
     }
 
     fn vertical_thumb_rect(&self, track: Rect, total_rows: usize, font: &FontMetrics) -> Rect {
@@ -6233,15 +7385,27 @@ impl View for EditorView {
         let line_count = buf.line_count();
         let gutter_w = self.gutter_width(font);
         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
-        let visual = self.build_visual_layout(&buf, max_wrap_cols);
-        let total_rows = visual.total_rows().max(1);
-        let max_scroll_top = total_rows.saturating_sub(1) as f32;
+        let (total_rows, scroll_top, segments, buf_scroll_top_for_mm) =
+            self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                let total_rows = visual.total_rows().max(1);
+                let max_scroll_top = total_rows.saturating_sub(1) as f32;
+                let scroll_top = if self.scroll_top.is_finite() {
+                    self.scroll_top.clamp(0.0, max_scroll_top)
+                } else {
+                    0.0
+                };
+                let start_row = (scroll_top.floor().clamp(0.0, usize::MAX as f32) as usize)
+                    .min(total_rows.saturating_sub(1));
+                let visible_rows = ((bounds.height() / font.line_height)
+                    .ceil()
+                    .clamp(0.0, (usize::MAX - 1) as f32) as usize)
+                    .saturating_add(1);
+                let end_row = start_row.saturating_add(visible_rows).min(total_rows);
+                let segments = visual.segments_in_range(start_row, end_row, &buf);
+                let buf_scroll_top = visual.visual_scroll_to_buffer_scroll(scroll_top);
+                (total_rows, scroll_top, segments, buf_scroll_top)
+            });
 
-        let scroll_top = if self.scroll_top.is_finite() {
-            self.scroll_top.clamp(0.0, max_scroll_top)
-        } else {
-            0.0
-        };
         let raw_scroll_left = if self.scroll_left.is_finite() {
             self.scroll_left.clamp(0.0, 1_000_000.0)
         } else {
@@ -6269,31 +7433,21 @@ impl View for EditorView {
                 ),
         );
 
-        // 3. Compute visible visual row range and minimap / clip geometry
-        let start_row = (scroll_top.floor().clamp(0.0, usize::MAX as f32) as usize)
-            .min(total_rows.saturating_sub(1));
-        let visible_rows = ((bounds.height() / font.line_height)
-            .ceil()
-            .clamp(0.0, (usize::MAX - 1) as f32) as usize)
-            .saturating_add(1);
-        let end_row = start_row.saturating_add(visible_rows).min(total_rows);
-        let segments = visual.segments_in_range(start_row, end_row, &buf);
-
+        // 3. Minimap / clip geometry and ViewZones (above-line CodeLens + inline PeekView)
         let mm_rect = self.minimap_rect_with_gutter(bounds, gutter_w);
-        let code_min_x = bounds.min_x() + gutter_w;
-        if !code_min_x.is_finite() {
+        let (code_min_x, code_max_x) = self.code_horizontal_span(bounds, gutter_w);
+        if !code_min_x.is_finite() || !code_max_x.is_finite() {
             return;
         }
-        let mut code_area_w = mm_rect.map_or(
-            (bounds.width() - gutter_w).max(0.0),
-            |mm| (mm.min_x() - code_min_x).max(0.0),
-        );
+        let mut code_area_w = (code_max_x - code_min_x).max(0.0);
         if !code_area_w.is_finite() {
             return;
         }
         if let Some(mm) = mm_rect {
-            while code_min_x + code_area_w > mm.min_x() && code_area_w > 0.0 {
-                code_area_w = f32::from_bits(code_area_w.to_bits() - 1);
+            if self.minimap_state.side == MinimapSide::Right {
+                while code_min_x + code_area_w > mm.min_x() && code_area_w > 0.0 {
+                    code_area_w = f32::from_bits(code_area_w.to_bits() - 1);
+                }
             }
         }
         let code_clip_rect = Rect::from_xywh(
@@ -6306,8 +7460,25 @@ impl View for EditorView {
             return;
         }
 
+        let effective_lenses = self.effective_code_lenses();
+        let codelens_zones = compute_codelens_view_zones(&effective_lenses, font);
+        let peek_zone_h = if self.peek_view.is_visible {
+            self.peek_view.view_zone_height(bounds, font)
+        } else {
+            0.0
+        };
+        let first_visible_line = segments.first().map_or(0, |s| s.buffer_line);
+        let scroll_base_y =
+            self.view_zone_scroll_base_y(first_visible_line, &codelens_zones, peek_zone_h);
+        let row_y_for_seg = |seg: &WrapSegment| -> f32 {
+            let extra =
+                self.extra_view_zone_y_before_line(seg.buffer_line, &codelens_zones, peek_zone_h)
+                    - scroll_base_y;
+            bounds.min_y() + (seg.visual_row as f32 - scroll_top) * font.line_height + extra
+        };
+
         let primary_pos = self.primary_position();
-        let text_area_x = bounds.min_x() + gutter_w + 8.0;
+        let text_area_x = code_min_x + 8.0;
 
         // Warm up tokenizer cache safely: bounded to local window on large files to stay O(viewport),
         // skipping lines exceeding `editor.maxTokenizationLineLength`.
@@ -6350,7 +7521,7 @@ impl View for EditorView {
                 continue;
             }
             let line_idx = seg.buffer_line;
-            let line_y = bounds.min_y() + (seg.visual_row as f32 - scroll_top) * font.line_height;
+            let line_y = row_y_for_seg(seg);
             if !line_y.is_finite() || !(line_y + font.line_height).is_finite() {
                 continue;
             }
@@ -6693,11 +7864,10 @@ impl View for EditorView {
         if self.is_focused {
             for seg in &segments {
                 if seg.buffer_line == primary_pos.line {
-                    let line_y =
-                        bounds.min_y() + (seg.visual_row as f32 - scroll_top) * font.line_height;
+                    let line_y = row_y_for_seg(seg);
                     if line_y.is_finite() && (line_y + font.line_height).is_finite() {
                         let hl_rect = Rect::from_xywh(
-                            bounds.min_x() + gutter_w,
+                            code_min_x,
                             line_y,
                             code_area_w,
                             font.line_height,
@@ -6710,35 +7880,58 @@ impl View for EditorView {
             }
         }
 
-        let (bracket_spans, bracket_guides) = if (self.bracket_color_config.enabled
+        let bracket_analysis = if (self.bracket_color_config.enabled
             || self.bracket_color_config.guides_enabled)
             && !segments.is_empty()
         {
             let first_l = segments[0].buffer_line;
             let last_l = segments.last().map_or(first_l, |s| s.buffer_line);
+            let colorized_pairs = self.language_config.as_ref().map(|cfg| {
+                BracketColorConfig::pairs_from_language_config(cfg.effective_colorized_bracket_pairs())
+            });
             let themed_bracket_cfg = BracketColorConfig {
                 enabled: self.bracket_color_config.enabled,
                 guides_enabled: self.bracket_color_config.guides_enabled,
                 palette: theme.editor_extra.bracket_foreground.to_vec(),
                 unexpected_color: theme.editor_extra.bracket_unexpected_foreground,
+                colorized_pairs,
             };
-            brackets::compute_visible_brackets(&buf, first_l, last_l, &themed_bracket_cfg)
+            let lang_for_brackets = self
+                .detected_language_id()
+                .unwrap_or_else(|| "rust".to_string());
+            brackets::compute_visible_brackets_with_cursor(
+                &buf,
+                first_l,
+                last_l,
+                Some(primary_pos),
+                &lang_for_brackets,
+                &themed_bracket_cfg,
+            )
         } else {
-            (Vec::new(), Vec::new())
+            BracketAnalysis::default()
         };
+        let bracket_spans = &bracket_analysis.spans;
+        let bracket_guides = &bracket_analysis.vertical_guides;
+        let horizontal_bracket_guides = &bracket_analysis.horizontal_guides;
+        let active_bracket_guide = &bracket_analysis.active_guide;
+
+        let mut peek_anchor_bottom_y: Option<f32> = None;
 
         for seg in &segments {
             let line_idx = seg.buffer_line;
-            let line_y = bounds.min_y() + (seg.visual_row as f32 - scroll_top) * font.line_height;
+            let line_y = row_y_for_seg(seg);
             if !line_y.is_finite() || !(line_y + font.line_height).is_finite() {
                 continue;
+            }
+            if self.peek_view.is_visible && seg.is_last_segment && line_idx == self.peek_view.anchor_line {
+                peek_anchor_bottom_y = Some(line_y + font.line_height);
             }
             let line_1based = line_idx + 1;
 
             // Current execution paused line highlight
             if self.execution_line == Some(line_1based) {
                 let hl_rect = Rect::from_xywh(
-                    bounds.min_x() + gutter_w,
+                    code_min_x,
                     line_y,
                     code_area_w,
                     font.line_height,
@@ -6752,7 +7945,7 @@ impl View for EditorView {
             if !self.merge_conflicts.is_empty() {
                 if let Some(bg) = conflict_tint_for_line(&self.merge_conflicts, line_idx, theme) {
                     let hl_rect = Rect::from_xywh(
-                        bounds.min_x() + gutter_w,
+                        code_min_x,
                         line_y,
                         code_area_w,
                         font.line_height,
@@ -6761,7 +7954,7 @@ impl View for EditorView {
                 }
             }
 
-            // Bracket & indentation guides for this line
+            // Bracket (vertical, horizontal & active) + indentation guides for this line
             if seg.is_first_segment {
                 let mut drawn_guide_cols: Vec<usize> = Vec::new();
                 if self.bracket_color_config.guides_enabled {
@@ -6773,13 +7966,52 @@ impl View for EditorView {
                             && gx <= code_clip_rect.max_x()
                             && gx.is_finite()
                         {
-                            let guide_color = theme
-                                .editor_extra
-                                .indent_guide_color(g_idx, line_idx == primary_pos.line);
+                            let is_active_v = active_bracket_guide.as_ref().is_some_and(|ag| {
+                                ag.vertical_guides
+                                    .iter()
+                                    .any(|av| av.line == line_idx && av.column == g.column)
+                            });
+                            let guide_color = if is_active_v {
+                                active_bracket_guide
+                                    .as_ref()
+                                    .map_or(g.color, |ag| ag.color)
+                            } else {
+                                theme
+                                    .editor_extra
+                                    .indent_guide_color(g_idx, line_idx == primary_pos.line)
+                            };
                             scene.push_finite_quad(
-                                Quad::new(Rect::from_xywh(gx, line_y, 1.0, font.line_height))
-                                    .with_background(guide_color),
+                                Quad::new(Rect::from_xywh(
+                                    gx,
+                                    line_y,
+                                    if is_active_v { 1.5 } else { 1.0 },
+                                    font.line_height,
+                                ))
+                                .with_background(guide_color),
                             );
+                        }
+                    }
+                    // Horizontal bracket-pair connector guides on opening/closing lines
+                    for hg in horizontal_bracket_guides.iter().filter(|h| h.line == line_idx) {
+                        if hg.end_col > hg.start_col {
+                            let hx0 = text_area_x
+                                + (hg.start_col as f32 - scroll_left) * font.char_width;
+                            let hx1 = text_area_x
+                                + (hg.end_col as f32 - scroll_left) * font.char_width;
+                            let cx0 = hx0.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            let cx1 = hx1.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                            if cx1 > cx0 && cx0.is_finite() && cx1.is_finite() {
+                                let hy = line_y + font.line_height - 1.5;
+                                scene.push_finite_quad(
+                                    Quad::new(Rect::from_xywh(
+                                        cx0,
+                                        hy,
+                                        cx1 - cx0,
+                                        if hg.is_active { 1.5 } else { 1.0 },
+                                    ))
+                                    .with_background(hg.color),
+                                );
+                            }
                         }
                     }
                 }
@@ -6813,9 +8045,68 @@ impl View for EditorView {
             }
 
             let line_content = buf.get_line_content(line_idx).unwrap_or_default();
-            let seg_text = &line_content[seg.byte_start..seg.byte_end];
+            let seg_text = line_content
+                .get(seg.byte_start..seg.byte_end)
+                .unwrap_or_default();
             let line_utf16_len: usize = line_content.chars().map(|c| c.len_utf16()).sum();
-            let seg_origin_x = text_area_x - scroll_left * font.char_width;
+            let seg_origin_x = text_area_x - scroll_left * font.char_width
+                + seg.wrapped_indent_cols as f32 * font.char_width;
+
+            // Above-line CodeLens ViewZone rendering (zero code overlap!)
+            if seg.is_first_segment && !codelens_zones.is_empty() {
+                if let Some(zone) = codelens_zones.iter().find(|z| z.target_line == line_idx) {
+                    let zone_top_y = line_y - zone.height;
+                    let leading_ws_bytes = line_content
+                        .bytes()
+                        .take_while(|&b| b == b' ' || b == b'\t')
+                        .count();
+                    let indent_px =
+                        font.line_prefix_width(&line_content, leading_ws_bytes, self.tab_size);
+                    let indent_x = text_area_x - scroll_left * font.char_width + indent_px;
+                    let _ = render_codelens_view_zone_above_line(
+                        line_idx,
+                        zone_top_y,
+                        zone.height,
+                        indent_x,
+                        code_clip_rect,
+                        &effective_lenses,
+                        theme,
+                        font,
+                        scene,
+                    );
+                }
+            }
+
+            // Precompute non-overlapping `InlayLineLayout` when this line contains inlay hints
+            let line_inlay_layout: Option<InlayLineLayout> = if seg.is_first_segment
+                && seg.is_last_segment
+                && !self.inlay_hints.is_empty()
+                && self
+                    .inlay_hints
+                    .iter()
+                    .any(|h| h.position.line == line_idx && !h.label.is_empty())
+            {
+                Some(InlayLineLayout::compute(
+                    line_idx,
+                    &line_content,
+                    &self.inlay_hints,
+                    font,
+                    self.tab_size,
+                ))
+            } else {
+                None
+            };
+            let col_to_seg_x = |u16_col: usize| -> f32 {
+                if let Some(ref il) = line_inlay_layout {
+                    il.utf16_col_to_x(&line_content, u16_col, font, self.tab_size)
+                } else {
+                    font.line_utf16_col_x(
+                        seg_text,
+                        u16_col.saturating_sub(seg.utf16_start),
+                        self.tab_size,
+                    )
+                }
+            };
 
             // 5b0. Occurrence & selection highlights (visible lines only, zero full-buffer copy)
             if let Some((ref target, is_sel_match, whole_word, ref skip_sel)) = occurrence_target {
@@ -6938,16 +8229,8 @@ impl View for EditorView {
                         let seg_sel_end = line_end_col.clamp(seg.utf16_start, seg.utf16_end);
 
                         if seg_sel_end > seg_sel_start {
-                            let start_x = font.line_utf16_col_x(
-                                seg_text,
-                                seg_sel_start - seg.utf16_start,
-                                self.tab_size,
-                            );
-                            let end_x = font.line_utf16_col_x(
-                                seg_text,
-                                seg_sel_end - seg.utf16_start,
-                                self.tab_size,
-                            );
+                            let start_x = col_to_seg_x(seg_sel_start);
+                            let end_x = col_to_seg_x(seg_sel_end);
                             let sel_x = seg_origin_x + start_x;
                             let sel_w = (end_x - start_x).max(4.0);
                             let sel_rect = Rect::from_xywh(sel_x, line_y, sel_w, font.line_height);
@@ -7326,12 +8609,17 @@ impl View for EditorView {
                         return;
                     }
                     let base_x = |b: usize| {
-                        seg_origin_x
-                            + font.line_prefix_width(
-                                seg_text,
-                                b.saturating_sub(seg.byte_start),
-                                self.tab_size,
-                            )
+                        if let Some(ref il) = line_inlay_layout {
+                            let u16_c = byte_offset_to_utf16_col(&line_content, b);
+                            seg_origin_x + il.utf16_col_to_x(&line_content, u16_c, font, self.tab_size)
+                        } else {
+                            seg_origin_x
+                                + font.line_prefix_width(
+                                    seg_text,
+                                    b.saturating_sub(seg.byte_start),
+                                    self.tab_size,
+                                )
+                        }
                     };
                     let emit_subrange = |scene: &mut Scene,
                                          s0: usize,
@@ -7340,50 +8628,85 @@ impl View for EditorView {
                                          eff_color: Rgba,
                                          eff_underline: bool,
                                          eff_strikethrough: bool| {
-                        if let Some(bg_color) = background {
-                            let x0 = base_x(s0) + extra_shift;
-                            let x1 = base_x(s1) + extra_shift;
-                            if x0.is_finite() && x1.is_finite() && x1 > x0 {
-                                let clamped_x0 =
-                                    x0.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
-                                let clamped_x1 =
-                                    x1.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
-                                if clamped_x1 > clamped_x0 {
-                                    scene.push_finite_quad(
-                                        Quad::new(Rect::from_xywh(
-                                            clamped_x0,
-                                            line_y,
-                                            clamped_x1 - clamped_x0,
-                                            font.line_height,
-                                        ))
-                                        .with_background(bg_color),
-                                    );
+                        let emit_piece = |scene: &mut Scene, p0: usize, p1: usize, piece_x: f32| {
+                            if p1 <= p0 {
+                                return;
+                            }
+                            if let Some(bg_color) = background {
+                                let w = font.line_full_width(&line_content[p0..p1], self.tab_size);
+                                let x0 = piece_x;
+                                let x1 = piece_x + w;
+                                if x0.is_finite() && x1.is_finite() && x1 > x0 {
+                                    let clamped_x0 =
+                                        x0.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                                    let clamped_x1 =
+                                        x1.clamp(code_clip_rect.min_x(), code_clip_rect.max_x());
+                                    if clamped_x1 > clamped_x0 {
+                                        scene.push_finite_quad(
+                                            Quad::new(Rect::from_xywh(
+                                                clamped_x0,
+                                                line_y,
+                                                clamped_x1 - clamped_x0,
+                                                font.line_height,
+                                            ))
+                                            .with_background(bg_color),
+                                        );
+                                    }
                                 }
                             }
-                        }
-                        let mut pos = s0;
-                        while pos < s1 {
-                            let slice = &line_content[pos..s1];
-                            if slice.starts_with('\t') {
-                                pos += 1;
-                                continue;
+                            let mut pos = p0;
+                            while pos < p1 {
+                                let slice = &line_content[pos..p1];
+                                if slice.starts_with('\t') {
+                                    pos += 1;
+                                    continue;
+                                }
+                                let end = slice.find('\t').map_or(p1, |rel| pos + rel);
+                                let local_dx = font.line_prefix_width(
+                                    &line_content[p0..p1],
+                                    pos - p0,
+                                    self.tab_size,
+                                );
+                                push_clipped_code_glyph_run(
+                                    scene,
+                                    &line_content[pos..end],
+                                    piece_x + local_dx,
+                                    line_y,
+                                    eff_color,
+                                    font,
+                                    bold,
+                                    italic,
+                                    eff_underline,
+                                    eff_strikethrough,
+                                    code_clip_rect,
+                                    self.tab_size,
+                                );
+                                pos = end;
                             }
-                            let end = slice.find('\t').map_or(s1, |rel| pos + rel);
-                            push_clipped_code_glyph_run(
-                                scene,
-                                &line_content[pos..end],
-                                base_x(pos) + extra_shift,
-                                line_y,
-                                eff_color,
-                                font,
-                                bold,
-                                italic,
-                                eff_underline,
-                                eff_strikethrough,
-                                code_clip_rect,
-                                self.tab_size,
-                            );
-                            pos = end;
+                        };
+                        if let Some(ref il) = line_inlay_layout {
+                            for iseg in &il.segments {
+                                if let InlayLineSegment::Text {
+                                    byte_start,
+                                    byte_end,
+                                    x,
+                                    ..
+                                } = *iseg
+                                {
+                                    let a = s0.max(byte_start);
+                                    let b = s1.min(byte_end);
+                                    if b > a {
+                                        let local_x = font.line_prefix_width(
+                                            &line_content[byte_start..byte_end],
+                                            a - byte_start,
+                                            self.tab_size,
+                                        );
+                                        emit_piece(scene, a, b, seg_origin_x + x + local_x + extra_shift);
+                                    }
+                                }
+                            }
+                        } else {
+                            emit_piece(scene, s0, s1, base_x(s0) + extra_shift);
                         }
                     };
                     let emit_with_ime = |scene: &mut Scene,
@@ -7590,13 +8913,20 @@ impl View for EditorView {
                             } else {
                                 0.0
                             };
-                            let bx = seg_origin_x
-                                + font.line_prefix_width(
-                                    seg_text,
-                                    bspan.byte_start.saturating_sub(seg.byte_start),
-                                    self.tab_size,
-                                )
-                                + shift;
+                            let bx = if let Some(ref il) = line_inlay_layout {
+                                let u16_c = byte_offset_to_utf16_col(&line_content, bspan.byte_start);
+                                seg_origin_x
+                                    + il.utf16_col_to_x(&line_content, u16_c, font, self.tab_size)
+                                    + shift
+                            } else {
+                                seg_origin_x
+                                    + font.line_prefix_width(
+                                        seg_text,
+                                        bspan.byte_start.saturating_sub(seg.byte_start),
+                                        self.tab_size,
+                                    )
+                                    + shift
+                            };
                             push_clipped_code_glyph_run(
                                 scene,
                                 ch_str,
@@ -7815,29 +9145,85 @@ impl View for EditorView {
                 }
             }
 
-            // 5d2. Inline Inlay Hints, CodeLens badges, Document Link underlines, and Git Blame
+            // 5d2. Non-overlapping Inlay Hint badges, Document Link underlines, and Git Blame
+            // (CodeLens items are rendered in above-line ViewZones above target lines.)
             if seg.is_last_segment
-                && (!self.inlay_hints.is_empty()
-                    || !self.code_lenses.is_empty()
-                    || !self.merge_code_lenses.is_empty()
+                && (line_inlay_layout.is_some()
                     || !self.document_links.is_empty()
                     || (self.inline_blame_enabled && line_idx == primary_pos.line))
             {
-                let effective_lenses = self.effective_code_lenses();
-                render_inline_annotations_themed(
-                    line_idx,
-                    &line_content,
-                    line_y,
-                    text_area_x,
-                    scroll_left,
-                    code_clip_rect,
-                    &self.inlay_hints,
-                    &effective_lenses,
-                    &self.document_links,
-                    theme,
-                    font,
-                    scene,
-                );
+                if let Some(ref il) = line_inlay_layout {
+                    let badge_font_size = font.font_size * 0.85;
+                    for iseg in &il.segments {
+                        if let InlayLineSegment::Hint {
+                            hint_index,
+                            badge_x,
+                            badge_width,
+                            ..
+                        } = *iseg
+                        {
+                            if let Some(hint) = self.inlay_hints.get(hint_index) {
+                                let hx = seg_origin_x + badge_x;
+                                let rect = Rect::from_xywh(
+                                    hx,
+                                    line_y + 1.0,
+                                    badge_width,
+                                    (font.line_height - 2.0).max(4.0),
+                                );
+                                if rect.max_x() >= code_clip_rect.min_x()
+                                    && rect.min_x() <= code_clip_rect.max_x()
+                                    && rect.is_finite_positive()
+                                {
+                                    let (bg, fg) = if hint.is_type {
+                                        (
+                                            theme.editor_extra.inlay_hint_type_bg,
+                                            theme.editor_extra.inlay_hint_type_fg,
+                                        )
+                                    } else {
+                                        (
+                                            theme.editor_extra.inlay_hint_parameter_bg,
+                                            theme.editor_extra.inlay_hint_parameter_fg,
+                                        )
+                                    };
+                                    scene.push_finite_quad(
+                                        Quad::new(rect)
+                                            .with_background(bg)
+                                            .with_corner_radius(3.0),
+                                    );
+                                    let _ = push_label_glyph_runs(
+                                        scene,
+                                        &hint.label,
+                                        Point::new(hx + 3.0, line_y + 1.0),
+                                        rect,
+                                        font,
+                                        badge_font_size,
+                                        fg,
+                                        false,
+                                        false,
+                                        false,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for link in &self.document_links {
+                    if link.range.start.line != line_idx {
+                        continue;
+                    }
+                    let sx = col_to_seg_x(link.range.start.column);
+                    let ex = col_to_seg_x(link.range.end.column)
+                        .max(sx + font.char_width.max(4.0));
+                    let x = seg_origin_x + sx;
+                    let w = (ex - sx).max(4.0);
+                    let ul_rect = Rect::from_xywh(x, line_y + font.line_height - 2.0, w, 1.0);
+                    if ul_rect.is_finite_positive() {
+                        scene.push_finite_quad(
+                            Quad::new(ul_rect).with_background(theme.editor_extra.link_active_fg),
+                        );
+                    }
+                }
 
                 if self.inline_blame_enabled && line_idx == primary_pos.line {
                     if let Some(blame_text) = self
@@ -7845,12 +9231,13 @@ impl View for EditorView {
                         .get(&line_idx)
                         .filter(|s| !s.is_empty())
                     {
-                        let line_w = font.line_full_width(&line_content, self.tab_size);
-                        let lens_size = font.font_size * 0.85;
-                        let mut bx = seg_origin_x + line_w + 3.0 * font.char_width;
-                        for lens in effective_lenses.iter().filter(|l| l.line == line_idx) {
-                            bx += measure_label_width(&lens.title, font, lens_size) + 16.0;
-                        }
+                        let line_w = line_inlay_layout
+                            .as_ref()
+                            .map_or_else(
+                                || font.line_full_width(&line_content, self.tab_size),
+                                |il| il.total_width,
+                            );
+                        let bx = seg_origin_x + line_w + 3.0 * font.char_width;
                         let blame_size = font.font_size * 0.88;
                         let bw = font.text_width_sized(blame_text, blame_size);
                         let blame_rect = Rect::from_xywh(
@@ -8045,6 +9432,45 @@ impl View for EditorView {
                 }
             }
 
+            // 5d4. Active snippet tabstop highlights (primary + linked mirror sites)
+            if let Some(ref sess) = self.snippet_session {
+                if !sess.finished {
+                    if let Some(group) = sess.active_group_ref() {
+                        let buf_len = buf.len();
+                        for site in &group.sites {
+                            let (sl, sc) = buf.offset_to_position(site.start.min(buf_len));
+                            let (el, ec) = buf.offset_to_position(site.end.min(buf_len));
+                            if line_idx >= sl && line_idx <= el {
+                                let l_start = if line_idx == sl { sc } else { 0 };
+                                let l_end = if line_idx == el { ec } else { line_utf16_len };
+                                let seg_s = l_start.clamp(seg.utf16_start, seg.utf16_end);
+                                let seg_e = l_end.clamp(seg.utf16_start, seg.utf16_end);
+                                let sx = col_to_seg_x(seg_s);
+                                let ex = col_to_seg_x(seg_e);
+                                let rect = Rect::from_xywh(
+                                    seg_origin_x + sx,
+                                    line_y,
+                                    (ex - sx).max(font.char_width.max(4.0)),
+                                    font.line_height,
+                                );
+                                if rect.is_finite_positive() {
+                                    scene.push_finite_quad(
+                                        Quad::new(rect)
+                                            .with_background(
+                                                theme.editor_selection.with_alpha(0.18),
+                                            )
+                                            .with_border_edges(
+                                                theme.editor_cursor.with_alpha(0.6),
+                                                Edges::all(1.0),
+                                            ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 5e. Cursors on this visual segment (`editor.cursorStyle` + overtype + drag-drop caret)
             if self.is_focused && self.cursor_blink_visible {
                 let eff_style = if self.overtype_mode && self.cursor_style == CursorStyle::Line {
@@ -8071,11 +9497,9 @@ impl View for EditorView {
                             } else {
                                 0.0
                             };
-                            let rel_u16 = sel.active.column.saturating_sub(seg.utf16_start);
-                            let rel_x = font.line_utf16_col_x(seg_text, rel_u16, self.tab_size);
+                            let rel_x = col_to_seg_x(sel.active.column);
                             let cursor_x = seg_origin_x + rel_x + extra_shift;
-                            let next_x =
-                                font.line_utf16_col_x(seg_text, rel_u16.saturating_add(1), self.tab_size);
+                            let next_x = col_to_seg_x(sel.active.column.saturating_add(1));
                             let cell_w = if next_x > rel_x {
                                 (next_x - rel_x).max(font.char_width.max(4.0))
                             } else {
@@ -8194,8 +9618,7 @@ impl View for EditorView {
                     continue;
                 }
                 let line_idx = seg.buffer_line;
-                let line_y =
-                    bounds.min_y() + (seg.visual_row as f32 - scroll_top) * font.line_height;
+                let line_y = row_y_for_seg(seg);
                 if !line_y.is_finite() {
                     continue;
                 }
@@ -8343,50 +9766,116 @@ impl View for EditorView {
 
         scene.pop_clip();
 
-        // 5f. Right-edge minimap (operates in buffer-line coordinates)
+        // 5f. Minimap (`render_minimap_extended`: Blocks/Characters, git/find/selection/error markers,
+        //     cached `MARK:` section headers, configurable `side` and `autohide`)
         if let Some(mm_rect) = mm_rect {
-            let buf_scroll_top = visual.visual_scroll_to_buffer_scroll(scroll_top);
             let layout = minimap::MinimapLayout::compute(
                 mm_rect,
                 line_count,
-                buf_scroll_top,
+                buf_scroll_top_for_mm,
                 bounds.height(),
                 font.line_height,
             );
-            minimap::render_minimap(
+            let mut mm_state = self.minimap_state.clone();
+            mm_state.enabled = self.minimap_enabled && self.minimap_state.enabled;
+            mm_state.width = self.minimap_width;
+            mm_state.dragging = self.minimap_dragging || self.minimap_state.dragging;
+
+            let git_changes: Vec<(usize, MinimapGitChangeKind)> = self
+                .git_diff_lines
+                .iter()
+                .take(1024)
+                .map(|(&l, &k)| {
+                    let mk = match k {
+                        GitGutterChangeKind::Added => MinimapGitChangeKind::Added,
+                        GitGutterChangeKind::Modified => MinimapGitChangeKind::Modified,
+                        GitGutterChangeKind::Deleted => MinimapGitChangeKind::Deleted,
+                    };
+                    (l, mk)
+                })
+                .collect();
+            let find_matches = if self.find_replace.is_visible {
+                self.find_replace
+                    .match_marker_lines()
+                    .into_iter()
+                    .take(1024)
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let selections = self
+                .cursor_state
+                .selections
+                .iter()
+                .filter(|s| !s.is_empty())
+                .take(64)
+                .map(|s| (s.start().line, s.end().line))
+                .collect();
+            let markers = MinimapMarkers {
+                diagnostics: self.diagnostics.clone(),
+                git_changes,
+                find_matches,
+                selections,
+                section_headers: self.cached_minimap_section_headers(&buf),
+            };
+            let empty_hl: Mutex<Option<SyntaxHighlighter>> = Mutex::new(None);
+            let mm_highlighter = if is_large_doc {
+                &empty_hl
+            } else {
+                &self.syntax_highlighter
+            };
+            minimap::render_minimap_extended(
                 &layout,
                 &buf,
-                &self.syntax_highlighter,
-                &self.diagnostics,
+                mm_highlighter,
+                &markers,
                 primary_pos.line,
-                self.minimap_dragging,
+                &mm_state,
                 theme,
+                Some(font),
                 scene,
             );
         }
 
         // Release buffer lock before calling helpers that acquire `buffer.read()`
+        let has_snippet_choice = self
+            .snippet_session
+            .as_ref()
+            .is_some_and(|s| !s.finished && s.is_choice_dropdown_open());
         let needs_cursor_anchor = self.autocomplete.is_visible
             || self.signature_help.is_visible
-            || self.rename_input.is_visible;
+            || self.rename_input.is_visible
+            || has_snippet_choice;
         let cursor_anchor_pt = if needs_cursor_anchor {
-            let (ac_row, _ac_col) =
-                visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
-            let rel_x = if let Some(seg) = visual.segment_at(ac_row, &buf) {
-                let lc = buf.get_line_content(seg.buffer_line).unwrap_or_default();
-                let seg_slice = &lc[seg.byte_start..seg.byte_end];
-                let rel_col = if primary_pos.line == seg.buffer_line {
-                    primary_pos.column.saturating_sub(seg.utf16_start)
+            self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                let (ac_row, _ac_col) =
+                    visual.buffer_pos_to_visual(primary_pos, &buf, &self.folding_model);
+                let (rel_x, seg_extra_y) = if let Some(seg) = visual.segment_at(ac_row, &buf) {
+                    let lc = buf.get_line_content(seg.buffer_line).unwrap_or_default();
+                    let seg_slice = lc
+                        .get(seg.byte_start..seg.byte_end)
+                        .unwrap_or_default();
+                    let rel_col = if primary_pos.line == seg.buffer_line {
+                        primary_pos.column.saturating_sub(seg.utf16_start)
+                    } else {
+                        seg.utf16_end.saturating_sub(seg.utf16_start)
+                    };
+                    let rx = seg.wrapped_indent_cols as f32 * font.char_width
+                        + font.line_utf16_col_x(seg_slice, rel_col, self.tab_size);
+                    let ey = self.extra_view_zone_y_before_line(
+                        seg.buffer_line,
+                        &codelens_zones,
+                        peek_zone_h,
+                    ) - scroll_base_y;
+                    (rx, ey)
                 } else {
-                    seg.utf16_end.saturating_sub(seg.utf16_start)
+                    (0.0, 0.0)
                 };
-                font.line_utf16_col_x(seg_slice, rel_col, self.tab_size)
-            } else {
-                0.0
-            };
-            let px = text_area_x - scroll_left * font.char_width + rel_x;
-            let py = bounds.min_y() + (ac_row as f32 - scroll_top) * font.line_height;
-            (px.is_finite() && py.is_finite()).then_some(Point::new(px, py))
+                let px = text_area_x - scroll_left * font.char_width + rel_x;
+                let py =
+                    bounds.min_y() + (ac_row as f32 - scroll_top) * font.line_height + seg_extra_y;
+                (px.is_finite() && py.is_finite()).then_some(Point::new(px, py))
+            })
         } else {
             None
         };
@@ -8396,11 +9885,15 @@ impl View for EditorView {
             None
         };
         let sticky_lines = if self.sticky_scroll_enabled && !is_large_doc && !segments.is_empty() {
-            sticky_scroll::compute_sticky_scroll_lines(
+            let sticky_cfg = StickyScrollConfig {
+                enabled: self.sticky_scroll_enabled,
+                max_lines: self.sticky_scroll_max_lines,
+            };
+            self.sticky_scroll_model.compute_lines(
                 &buf,
                 segments[0].buffer_line,
-                self.sticky_scroll_max_lines,
-                self.language_id.as_deref(),
+                &sticky_cfg,
+                self.detected_language_id().as_deref(),
             )
         } else {
             Vec::new()
@@ -8408,10 +9901,12 @@ impl View for EditorView {
         drop(buf);
 
         if !sticky_lines.is_empty() {
-            let _ = render_sticky_scroll(
+            let _ = render_sticky_scroll_aligned(
                 &sticky_lines,
+                self.sticky_scroll_model.hovered_index,
                 bounds,
                 gutter_w,
+                code_min_x,
                 code_area_w,
                 scroll_left,
                 theme,
@@ -8762,18 +10257,25 @@ impl View for EditorView {
                 );
                 let anchor_pos = hover.range.map_or(primary_pos, |r| r.start);
                 let anchor_line = self.buffer.read().get_line_content(anchor_pos.line);
+                let hover_extra_y = self.extra_view_zone_y_before_line(
+                    anchor_pos.line,
+                    &codelens_zones,
+                    peek_zone_h,
+                ) - scroll_base_y;
+                let hover_scroll_top = scroll_top - hover_extra_y / font.line_height.max(1.0);
                 let base_dir = self
                     .document
                     .as_ref()
                     .and_then(|d| d.read().path.as_ref().and_then(|p| p.parent().map(std::path::Path::to_path_buf)));
                 let mut hover_surface = self.hover_surface.lock();
+                let hover_left_offset = (code_min_x - bounds.min_x()).max(gutter_w);
                 let _ = lsp_widgets::render_markdown_hover_popover_interactive(
                     &hover.contents,
                     anchor_pos,
                     anchor_line.as_deref(),
                     scroll_left,
-                    scroll_top,
-                    gutter_w,
+                    hover_scroll_top,
+                    hover_left_offset,
                     bounds,
                     theme,
                     font,
@@ -8799,9 +10301,15 @@ impl View for EditorView {
             }
         }
 
-        // 8c. Peek References / Implementations / Type Definitions widget overlay
+        // 8c. Peek References / Implementations / Type Definitions inline ViewZone
         if self.peek_view.is_visible {
-            self.peek_view.render(bounds, theme, font, scene);
+            if let Some(anchor_y) = peek_anchor_bottom_y {
+                let _ = self
+                    .peek_view
+                    .render_view_zone(anchor_y, bounds, theme, font, scene);
+            } else {
+                self.peek_view.render(bounds, theme, font, scene);
+            }
         }
 
         // 8d. Inline Rename input widget overlay
@@ -8810,6 +10318,95 @@ impl View for EditorView {
                 self.rename_input
                     .render(anchor, bounds, theme, font, scene);
             }
+        }
+
+        // 8e. Live Snippet Choice Dropdown UI overlay (`${1|a,b,c|}`)
+        if let Some(ref sess) = self.snippet_session {
+            if !sess.finished && sess.is_choice_dropdown_open() {
+                let choices = sess.active_choices();
+                if let (false, Some(anchor)) = (choices.is_empty(), cursor_anchor_pt) {
+                    let row_h = 22.0_f32;
+                    let selected = sess
+                        .active_group_ref()
+                        .map_or(0, |g| g.current_choice)
+                        .min(choices.len().saturating_sub(1));
+                    let max_label_w = choices
+                        .iter()
+                        .map(|c| measure_label_width(c, font, font.font_size))
+                        .fold(100.0_f32, f32::max);
+                    let pop_w = (max_label_w + 24.0).clamp(120.0, (bounds.width() - 16.0).max(120.0));
+                    let max_visible = 8usize;
+                    let visible_n = choices.len().min(max_visible);
+                    let win_start = if selected >= visible_n {
+                        selected + 1 - visible_n
+                    } else {
+                        0
+                    }
+                    .min(choices.len().saturating_sub(visible_n));
+                    let pop_h = visible_n as f32 * row_h + 4.0;
+                    let mut px = anchor.x;
+                    let mut py = anchor.y + font.line_height + 2.0;
+                    if py + pop_h > bounds.max_y() - 4.0 {
+                        py = (anchor.y - pop_h - 2.0).max(bounds.min_y() + 2.0);
+                    }
+                    if px + pop_w > bounds.max_x() - 4.0 {
+                        px = (bounds.max_x() - pop_w - 4.0).max(bounds.min_x() + 2.0);
+                    }
+                    let pop_rect = Rect::from_xywh(px, py, pop_w, pop_h);
+                    if pop_rect.is_finite_positive() {
+                        *self.snippet_choice_bounds.lock() = Some(pop_rect);
+                        *self.snippet_choice_window_start.lock() = win_start;
+                        scene.push_finite_quad(
+                            Quad::new(pop_rect)
+                                .with_background(theme.widgets.suggest_bg)
+                                .with_border_edges(theme.widgets.suggest_border, Edges::all(1.0))
+                                .with_corner_radius(3.0),
+                        );
+                        for (row_idx, choice) in choices
+                            .iter()
+                            .skip(win_start)
+                            .take(visible_n)
+                            .enumerate()
+                        {
+                            let choice_idx = win_start + row_idx;
+                            let ry = py + 2.0 + row_idx as f32 * row_h;
+                            let rrect = Rect::from_xywh(px + 2.0, ry, pop_w - 4.0, row_h);
+                            if choice_idx == selected {
+                                scene.push_finite_quad(
+                                    Quad::new(rrect)
+                                        .with_background(theme.widgets.suggest_selected_bg)
+                                        .with_corner_radius(2.0),
+                                );
+                            }
+                            let fg = theme.editor_foreground;
+                            let _ = push_label_glyph_runs(
+                                scene,
+                                choice,
+                                Point::new(px + 8.0, ry + 2.0),
+                                rrect,
+                                font,
+                                font.font_size,
+                                fg,
+                                choice_idx == selected,
+                                false,
+                                false,
+                            );
+                        }
+                    } else {
+                        *self.snippet_choice_bounds.lock() = None;
+                        *self.snippet_choice_window_start.lock() = 0;
+                    }
+                } else {
+                    *self.snippet_choice_bounds.lock() = None;
+                    *self.snippet_choice_window_start.lock() = 0;
+                }
+            } else {
+                *self.snippet_choice_bounds.lock() = None;
+                *self.snippet_choice_window_start.lock() = 0;
+            }
+        } else {
+            *self.snippet_choice_bounds.lock() = None;
+            *self.snippet_choice_window_start.lock() = 0;
         }
 
         // 9. Right-click Context Menu overlay
@@ -8841,20 +10438,6 @@ impl View for EditorView {
 }
 
 impl EditorView {
-    pub(crate) fn build_visual_layout(
-        &self,
-        buf: &PieceTable,
-        max_cols: Option<usize>,
-    ) -> VisualLayout {
-        VisualLayout::build_with_thresholds(
-            buf,
-            &self.folding_model,
-            max_cols,
-            self.large_file_byte_threshold,
-            self.large_file_line_threshold,
-        )
-    }
-
     fn lightbulb_x(&self, bounds: Rect, gutter_w: f32, line_idx: usize) -> f32 {
         if self.folding_model.is_foldable(line_idx) {
             bounds.min_x() + 16.0
@@ -8936,49 +10519,38 @@ impl EditorView {
                     }
                 }
 
-                let find_target = if self.find_replace.is_visible {
-                    self.find_replace.hit_test(mouse.position, bounds, &font)
+                let find_action = if self.find_replace.is_visible {
+                    self.find_replace.hit_test_action(mouse.position, bounds, &font)
                 } else {
                     None
                 };
-                if let Some(target) = find_target {
-                    match target {
-                        FindReplaceClickTarget::Close => {
-                            self.close_find();
-                        }
-                        FindReplaceClickTarget::FindInput => {
-                            self.find_replace.focus = FindReplaceFocus::FindInput;
-                        }
-                        FindReplaceClickTarget::ReplaceInput => {
-                            self.find_replace.focus = FindReplaceFocus::ReplaceInput;
-                        }
-                        FindReplaceClickTarget::MatchCase => {
-                            self.find_replace.case_sensitive = !self.find_replace.case_sensitive;
-                            self.recompute_find_matches(true);
-                        }
-                        FindReplaceClickTarget::WholeWord => {
-                            self.find_replace.whole_word = !self.find_replace.whole_word;
-                            self.recompute_find_matches(true);
-                        }
-                        FindReplaceClickTarget::Regex => {
-                            self.find_replace.is_regex = !self.find_replace.is_regex;
-                            self.recompute_find_matches(true);
-                        }
-                        FindReplaceClickTarget::PrevMatch => {
-                            self.find_prev();
-                        }
-                        FindReplaceClickTarget::NextMatch => {
-                            self.find_next();
-                        }
-                        FindReplaceClickTarget::ReplaceOne => {
-                            self.replace_current();
-                        }
-                        FindReplaceClickTarget::ReplaceAll => {
-                            self.replace_all();
-                        }
-                        FindReplaceClickTarget::Widget => {}
-                    }
+                if let Some(action) = find_action {
+                    self.execute_find_replace_click_action(action);
                     return EventResult::Consumed;
+                }
+
+                // Signature Help overload prev/next click routing
+                if self.signature_help.is_visible && self.signature_help.handle_event(event) {
+                    return EventResult::Consumed;
+                }
+
+                // Live Snippet Choice Dropdown click selection
+                if self
+                    .snippet_session
+                    .as_ref()
+                    .is_some_and(|s| !s.finished && s.is_choice_dropdown_open())
+                {
+                    let maybe_choice_rect = *self.snippet_choice_bounds.lock();
+                    if let Some(rect) = maybe_choice_rect {
+                        if rect.contains(mouse.position) {
+                            let win_start = *self.snippet_choice_window_start.lock();
+                            let row_idx = ((mouse.position.y - rect.min_y() - 2.0) / 22.0)
+                                .floor()
+                                .max(0.0) as usize;
+                            let _ = self.apply_snippet_choice(win_start.saturating_add(row_idx));
+                            return EventResult::Consumed;
+                        }
+                    }
                 }
 
                 // Peek References/Implementations overlay interaction
@@ -9004,38 +10576,47 @@ impl EditorView {
                     self.rename_input.close();
                 }
 
-                // Sticky Scroll pinned header click jumps to scope header line
+                // Sticky Scroll pinned header click jumps to scope header line (LSP/AST/indentation)
+                let over_minimap_for_sticky = self
+                    .minimap_rect_with_gutter(bounds, gutter_w)
+                    .is_some_and(|r| r.contains(mouse.position));
                 if mouse.button == MouseButton::Left
                     && self.sticky_scroll_enabled
                     && !self.is_large_file()
                     && self.scroll_top >= 1.0
+                    && !over_minimap_for_sticky
                 {
                     let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
+                    let sticky_cfg = StickyScrollConfig {
+                        enabled: self.sticky_scroll_enabled,
+                        max_lines: self.sticky_scroll_max_lines,
+                    };
                     let maybe_target = {
                         let buf = self.buffer.read();
-                        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
-                        let max_st = visual.total_rows().saturating_sub(1) as f32;
-                        let clamped_st = if self.scroll_top.is_finite() {
-                            self.scroll_top.clamp(0.0, max_st)
-                        } else {
-                            0.0
-                        };
-                        if clamped_st >= 1.0 {
-                            let top_row = (clamped_st.floor() as usize)
-                                .min(visual.total_rows().saturating_sub(1));
-                            let top_l = visual
-                                .segment_at(top_row, &buf)
-                                .map_or(0, |s| s.buffer_line);
-                            let sticky_lines = sticky_scroll::compute_sticky_scroll_lines(
-                                &buf,
-                                top_l,
-                                self.sticky_scroll_max_lines,
-                                self.language_id.as_deref(),
-                            );
-                            hit_test_sticky_scroll(mouse.position, &sticky_lines, bounds, &font)
-                        } else {
-                            None
-                        }
+                        self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                            let max_st = visual.total_rows().saturating_sub(1) as f32;
+                            let clamped_st = if self.scroll_top.is_finite() {
+                                self.scroll_top.clamp(0.0, max_st)
+                            } else {
+                                0.0
+                            };
+                            if clamped_st >= 1.0 {
+                                let top_row = (clamped_st.floor() as usize)
+                                    .min(visual.total_rows().saturating_sub(1));
+                                let top_l = visual
+                                    .segment_at(top_row, &buf)
+                                    .map_or(0, |s| s.buffer_line);
+                                let sticky_lines = self.sticky_scroll_model.compute_lines(
+                                    &buf,
+                                    top_l,
+                                    &sticky_cfg,
+                                    self.detected_language_id().as_deref(),
+                                );
+                                hit_test_sticky_scroll(mouse.position, &sticky_lines, bounds, &font)
+                            } else {
+                                None
+                            }
+                        })
                     };
                     if let Some(target_line) = maybe_target {
                         self.jump_to_position_and_unfold(Position::new(target_line, 0));
@@ -9106,25 +10687,32 @@ impl EditorView {
                 if let Some(mm_rect) = self.minimap_rect_with_gutter(bounds, gutter_w) {
                     if mm_rect.contains(mouse.position) {
                         self.minimap_dragging = true;
+                        self.minimap_state.dragging = true;
                         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
-                        let buf = self.buffer.read();
-                        let line_count = buf.line_count();
-                        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
-                        let max_st = visual.total_rows().saturating_sub(1) as f32;
-                        let clamped_scroll_top = scroll_top.clamp(0.0, max_st);
-                        self.scroll_top = clamped_scroll_top;
-                        let buf_scroll = visual.visual_scroll_to_buffer_scroll(clamped_scroll_top);
-                        let layout = minimap::MinimapLayout::compute(
-                            mm_rect,
-                            line_count,
-                            buf_scroll,
-                            bounds.height(),
-                            font.line_height,
-                        );
+                        let next_scroll_top = {
+                            let buf = self.buffer.read();
+                            let line_count = buf.line_count();
+                            self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                                let max_st = visual.total_rows().saturating_sub(1) as f32;
+                                let clamped_scroll_top = scroll_top.clamp(0.0, max_st);
+                                let buf_scroll =
+                                    visual.visual_scroll_to_buffer_scroll(clamped_scroll_top);
+                                let layout = minimap::MinimapLayout::compute(
+                                    mm_rect,
+                                    line_count,
+                                    buf_scroll,
+                                    bounds.height(),
+                                    font.line_height,
+                                );
+                                visual
+                                    .buffer_scroll_to_visual_scroll(
+                                        layout.scroll_top_for_y(mouse.position.y),
+                                    )
+                                    .clamp(0.0, max_st)
+                            })
+                        };
                         self.scroll_target = None;
-                        self.scroll_top = visual
-                            .buffer_scroll_to_visual_scroll(layout.scroll_top_for_y(mouse.position.y))
-                            .clamp(0.0, max_st);
+                        self.scroll_top = next_scroll_top;
                         return EventResult::Consumed;
                     }
                 }
@@ -9135,9 +10723,7 @@ impl EditorView {
                         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
                         let total_rows = {
                             let buf = self.buffer.read();
-                            VisualLayout::build(&buf, &self.folding_model, max_wrap_cols)
-                                .total_rows()
-                                .max(1)
+                            self.with_visual_layout(&buf, max_wrap_cols, |v| v.total_rows().max(1))
                         };
                         let max_st = total_rows.saturating_sub(1) as f32;
                         let thumb = self.vertical_thumb_rect(vtrack, total_rows, &font);
@@ -9202,11 +10788,116 @@ impl EditorView {
                     let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
                     let total_rows = {
                         let buf = self.buffer.read();
-                        VisualLayout::build(&buf, &self.folding_model, max_wrap_cols).total_rows()
+                        self.with_visual_layout(&buf, max_wrap_cols, |v| v.total_rows())
                     };
                     let max_st = total_rows.saturating_sub(1) as f32;
                     self.scroll_top = scroll_top.clamp(0.0, max_st);
                     self.scroll_left = scroll_left;
+
+                    // Plain left click on an above-line ViewZone CodeLens executes its command
+                    if mouse.button == MouseButton::Left
+                        && !mouse.modifiers.ctrl
+                        && !mouse.modifiers.alt
+                        && !mouse.modifiers.meta
+                        && (!self.code_lenses.is_empty() || !self.merge_code_lenses.is_empty())
+                    {
+                        let effective_lenses = self.effective_code_lenses();
+                        let codelens_zones = compute_codelens_view_zones(&effective_lenses, &font);
+                        if !codelens_zones.is_empty() {
+                            let peek_zone_h = if self.peek_view.is_visible {
+                                self.peek_view.view_zone_height(bounds, &font)
+                            } else {
+                                0.0
+                            };
+                            let (code_min_x, _) = self.code_horizontal_span(bounds, gutter_w);
+                            let text_area_x = code_min_x + 8.0;
+                            let eff_scroll_left = if matches!(
+                                self.word_wrap,
+                                WordWrapMode::On | WordWrapMode::Bounded
+                            ) {
+                                0.0
+                            } else {
+                                self.scroll_left
+                            };
+                            let hit_lens = {
+                                let buf = self.buffer.read();
+                                self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                                    let total = visual.total_rows().max(1);
+                                    let start_row = (self.scroll_top.floor().max(0.0) as usize)
+                                        .min(total - 1);
+                                    let vis_rows = ((bounds.height() / font.line_height)
+                                        .ceil()
+                                        .max(1.0) as usize)
+                                        .saturating_add(4);
+                                    let end_row = start_row.saturating_add(vis_rows).min(total);
+                                    let segs = visual.segments_in_range(start_row, end_row, &buf);
+                                    let first_line = segs.first().map_or(0, |s| s.buffer_line);
+                                    let scroll_base_y = self.view_zone_scroll_base_y(
+                                        first_line,
+                                        &codelens_zones,
+                                        peek_zone_h,
+                                    );
+                                    for seg in &segs {
+                                        if !seg.is_first_segment {
+                                            continue;
+                                        }
+                                        if let Some(zone) = codelens_zones
+                                            .iter()
+                                            .find(|z| z.target_line == seg.buffer_line)
+                                        {
+                                            let extra_y = self.extra_view_zone_y_before_line(
+                                                seg.buffer_line,
+                                                &codelens_zones,
+                                                peek_zone_h,
+                                            ) - scroll_base_y;
+                                            let line_y = bounds.min_y()
+                                                + (seg.visual_row as f32 - self.scroll_top)
+                                                    * font.line_height
+                                                + extra_y;
+                                            let zone_top_y = line_y - zone.height;
+                                            let line_content = buf
+                                                .get_line_content(seg.buffer_line)
+                                                .unwrap_or_default();
+                                            let leading_ws = line_content
+                                                .bytes()
+                                                .take_while(|&b| b == b' ' || b == b'\t')
+                                                .count();
+                                            let indent_px = font.line_prefix_width(
+                                                &line_content,
+                                                leading_ws,
+                                                self.tab_size,
+                                            );
+                                            let indent_x = text_area_x
+                                                - eff_scroll_left * font.char_width
+                                                + indent_px;
+                                            if let Some(lens) = hit_test_codelens_above_line(
+                                                mouse.position,
+                                                seg.buffer_line,
+                                                zone_top_y,
+                                                zone.height,
+                                                indent_x,
+                                                &effective_lenses,
+                                                &font,
+                                            ) {
+                                                return Some(lens.clone());
+                                            }
+                                        }
+                                    }
+                                    None
+                                })
+                            };
+                            if let Some(lens) = hit_lens {
+                                if let Some(cmd) = &lens.command {
+                                    self.last_action = Some(EditorAction::ExecuteCodeLens {
+                                        command: cmd.clone(),
+                                        arguments: lens.arguments.clone(),
+                                    });
+                                    return EventResult::Consumed;
+                                }
+                            }
+                        }
+                    }
+
                     let target = self.point_to_buffer_pos(
                         mouse.position,
                         bounds,
@@ -9214,54 +10905,6 @@ impl EditorView {
                         &font,
                         true,
                     );
-
-                    // Plain left click on an inline CodeLens executes its command
-                    if mouse.button == MouseButton::Left
-                        && !mouse.modifiers.ctrl
-                        && !mouse.modifiers.alt
-                        && !mouse.modifiers.meta
-                        && (self.code_lenses.iter().any(|l| l.line == target.line)
-                            || self.merge_code_lenses.iter().any(|l| l.line == target.line))
-                    {
-                        let effective_lenses = self.effective_code_lenses();
-                        let line_content = self
-                            .buffer
-                            .read()
-                            .get_line_content(target.line)
-                            .unwrap_or_default();
-                        let visual_row = {
-                            let buf = self.buffer.read();
-                            let max_wrap_cols =
-                                self.effective_wrap_columns(bounds, gutter_w, &font);
-                            VisualLayout::build(&buf, &self.folding_model, max_wrap_cols)
-                                .buffer_pos_to_visual(
-                                    Position::new(target.line, 0),
-                                    &buf,
-                                    &self.folding_model,
-                                )
-                                .0
-                        };
-                        let line_y =
-                            bounds.min_y() + (visual_row as f32 - self.scroll_top) * font.line_height;
-                        if let Some(lens) = hit_test_codelens(
-                            mouse.position,
-                            target.line,
-                            &line_content,
-                            line_y,
-                            bounds.min_x() + gutter_w + 8.0,
-                            self.scroll_left,
-                            &effective_lenses,
-                            &font,
-                        ) {
-                            if let Some(cmd) = &lens.command {
-                                self.last_action = Some(EditorAction::ExecuteCodeLens {
-                                    command: cmd.clone(),
-                                    arguments: lens.arguments.clone(),
-                                });
-                                return EventResult::Consumed;
-                            }
-                        }
-                    }
 
                     // Ctrl+Click opens Document Link if under cursor, otherwise Go to Definition
                     if mouse.modifiers.ctrl && !mouse.modifiers.alt && !mouse.modifiers.meta {
@@ -9386,24 +11029,22 @@ impl EditorView {
                     self.drag_mode = DragSelectionMode::None;
                     self.preferred_visual_col = None;
                     // Click in gutter: fold chevron on right edge, or breakpoint/line select on left margin
+                    // Uses the same ViewZone-aware vertical hit-test as `point_to_buffer_pos`.
                     let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
                     let (line_idx, line_len, clamped_scroll_top) = {
                         let buf = self.buffer.read();
-                        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
-                        let max_st = visual.total_rows().saturating_sub(1) as f32;
-                        let clamped_scroll_top = scroll_top.clamp(0.0, max_st);
-                        let clicked_row = ((mouse.position.y - bounds.min_y()) / font.line_height
-                            + clamped_scroll_top)
-                            .floor()
-                            .max(0.0) as usize;
-                        let clamped_row = clicked_row.min(visual.total_rows().saturating_sub(1));
-                        let idx = visual
-                            .segment_at(clamped_row, &buf)
-                            .map_or(0, |s| s.buffer_line);
+                        let (seg_opt, clamped_st) = self.visual_segment_at_y(
+                            mouse.position.y,
+                            bounds,
+                            &font,
+                            &buf,
+                            max_wrap_cols,
+                        );
+                        let idx = seg_opt.map_or(0, |s| s.buffer_line);
                         let len = buf
                             .get_line_content(idx)
                             .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
-                        (idx, len, clamped_scroll_top)
+                        (idx, len, clamped_st)
                     };
                     self.scroll_top = clamped_scroll_top;
 
@@ -9411,6 +11052,7 @@ impl EditorView {
                         && self.folding_model.is_foldable(line_idx)
                     {
                         if let Some(collapsed) = self.folding_model.toggle_fold(line_idx) {
+                            self.bump_folding_layout_epoch();
                             self.last_gutter_action = Some(EditorGutterAction::FoldToggled {
                                 line: line_idx,
                                 collapsed,
@@ -9419,8 +11061,9 @@ impl EditorView {
                                 self.clamp_cursors_to_visible();
                             }
                             let buf = self.buffer.read();
-                            let visual = self.build_visual_layout(&buf, max_wrap_cols);
-                            let max_st = visual.total_rows().saturating_sub(1) as f32;
+                            let max_st = self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                                visual.total_rows().saturating_sub(1) as f32
+                            });
                             self.scroll_top = if self.scroll_top.is_finite() {
                                 self.scroll_top.clamp(0.0, max_st)
                             } else {
@@ -9452,6 +11095,24 @@ impl EditorView {
                 }
             }
             InputEvent::ScrollWheel(scroll) => {
+                // Scroll inside Peek View reference list when pointer hovers over Peek View
+                if self.peek_view.is_visible
+                    && scroll.position.x.is_finite()
+                    && scroll.position.y.is_finite()
+                    && (*self.peek_view.last_bounds.lock())
+                        .is_some_and(|r| r.contains(scroll.position))
+                {
+                    if scroll.delta_y.is_finite() && scroll.delta_y != 0.0 {
+                        if scroll.delta_y < 0.0 {
+                            self.peek_view.scroll_offset = (self.peek_view.scroll_offset + 1)
+                                .min(self.peek_view.items.len().saturating_sub(1));
+                        } else {
+                            self.peek_view.scroll_offset =
+                                self.peek_view.scroll_offset.saturating_sub(1);
+                        }
+                    }
+                    return EventResult::Consumed;
+                }
                 // Scroll inside active LSP Markdown hover card when pointer hovers over it
                 if self.lsp_hover.is_some()
                     && scroll.position.x.is_finite()
@@ -9470,39 +11131,13 @@ impl EditorView {
                         return EventResult::Consumed;
                     }
                 }
-                let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
-                let total_rows = {
-                    let buf = self.buffer.read();
-                    VisualLayout::build(&buf, &self.folding_model, max_wrap_cols).total_rows()
-                };
-                let max_st = total_rows.saturating_sub(1) as f32;
-                let safe_scroll_top = if self.scroll_top.is_finite() {
-                    self.scroll_top.clamp(0.0, max_st)
-                } else {
-                    0.0
-                };
-                self.scroll_top = safe_scroll_top;
-                let delta = if scroll.delta_y.is_finite() {
-                    scroll.delta_y
-                } else {
-                    0.0
-                };
-                let base = match self.scroll_target {
-                    Some(target) if self.smooth_scrolling => target,
-                    _ => safe_scroll_top,
-                };
-                let raw = base - delta / font.line_height;
-                let next = if raw.is_nan() {
-                    0.0
-                } else {
-                    raw.clamp(0.0, max_st)
-                };
-                if self.smooth_scrolling {
-                    self.scroll_target = Some(next);
-                } else {
-                    self.scroll_target = None;
-                    self.scroll_top = next;
-                }
+                self.handle_scroll_xy_with_font(
+                    scroll.delta_x,
+                    scroll.delta_y,
+                    scroll.modifiers.shift,
+                    bounds,
+                    &font,
+                );
                 EventResult::Consumed
             }
             InputEvent::KeyDown(key) => {
@@ -9675,99 +11310,61 @@ impl EditorView {
                     }
                 }
 
-                // Route keys to Find & Replace widget when visible
+                // Route keys to Find & Replace widget when visible (full `FindInputState`,
+                // `Alt+L` Find in Selection, `Alt+P` Preserve Case, `Alt+Enter` Select All,
+                // `Ctrl+Enter` multiline input, history `Up`/`Down`/`Alt+Up`/`Alt+Down`, `F3`).
                 if self.find_replace.is_visible {
-                    match &key.key {
-                        KeyCode::Escape => {
-                            self.close_find();
-                            return EventResult::Consumed;
+                    if key.key == KeyCode::F3
+                        && !key.modifiers.ctrl
+                        && !key.modifiers.alt
+                        && !key.modifiers.meta
+                    {
+                        if key.modifiers.shift {
+                            self.find_prev();
+                        } else {
+                            self.find_next();
                         }
-                        KeyCode::Tab if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            if self.find_replace.show_replace {
-                                self.find_replace.focus = match self.find_replace.focus {
-                                    FindReplaceFocus::FindInput => FindReplaceFocus::ReplaceInput,
-                                    FindReplaceFocus::ReplaceInput => FindReplaceFocus::FindInput,
-                                };
+                        return EventResult::Consumed;
+                    }
+                    let outcome = self.find_replace.handle_key_event(key);
+                    if let Some(action) = outcome.action {
+                        match action {
+                            FindReplaceAction::Close => {
+                                self.is_focused = true;
                             }
-                            return EventResult::Consumed;
-                        }
-                        KeyCode::F3 if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            if key.modifiers.shift {
-                                self.find_prev();
-                            } else {
+                            FindReplaceAction::FindInSelection => {
+                                if self.find_replace.find_in_selection {
+                                    if let Some(scope) = self.resolve_find_selection_scope() {
+                                        self.find_replace.set_find_in_selection(true, Some(scope));
+                                    }
+                                } else {
+                                    self.find_replace.set_find_in_selection(false, None);
+                                }
+                            }
+                            FindReplaceAction::NextMatch => {
                                 self.find_next();
                             }
-                            return EventResult::Consumed;
-                        }
-                        KeyCode::Enter if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            if key.modifiers.shift {
+                            FindReplaceAction::PrevMatch => {
                                 self.find_prev();
-                            } else if self.find_replace.focus == FindReplaceFocus::ReplaceInput {
+                            }
+                            FindReplaceAction::ReplaceOne => {
                                 self.replace_current();
-                            } else {
-                                self.find_next();
                             }
-                            return EventResult::Consumed;
-                        }
-                        KeyCode::Backspace if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            match self.find_replace.focus {
-                                FindReplaceFocus::FindInput => {
-                                    self.find_replace.query.pop();
-                                    self.recompute_find_matches(true);
-                                }
-                                FindReplaceFocus::ReplaceInput => {
-                                    self.find_replace.replacement.pop();
-                                }
+                            FindReplaceAction::ReplaceAll => {
+                                self.replace_all();
                             }
-                            return EventResult::Consumed;
-                        }
-                        KeyCode::Space if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            match self.find_replace.focus {
-                                FindReplaceFocus::FindInput => {
-                                    self.find_replace.query.push(' ');
-                                    self.recompute_find_matches(true);
-                                }
-                                FindReplaceFocus::ReplaceInput => {
-                                    self.find_replace.replacement.push(' ');
-                                }
+                            FindReplaceAction::SelectAllMatches => {
+                                self.select_all_find_matches();
                             }
-                            return EventResult::Consumed;
+                            _ => {}
                         }
-                        KeyCode::Char(c) if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
-                            let text_to_push = match &key.text {
-                                Some(txt) if !txt.is_empty() => txt.clone(),
-                                _ => {
-                                    let ch = if key.modifiers.shift {
-                                        c.to_ascii_uppercase()
-                                    } else {
-                                        *c
-                                    };
-                                    ch.to_string()
-                                }
-                            };
-                            match self.find_replace.focus {
-                                FindReplaceFocus::FindInput => {
-                                    self.find_replace.query.push_str(&text_to_push);
-                                    self.recompute_find_matches(true);
-                                }
-                                FindReplaceFocus::ReplaceInput => {
-                                    self.find_replace.replacement.push_str(&text_to_push);
-                                }
-                            }
-                            return EventResult::Consumed;
-                        }
-                        KeyCode::ArrowLeft
-                        | KeyCode::ArrowRight
-                        | KeyCode::ArrowUp
-                        | KeyCode::ArrowDown
-                        | KeyCode::Home
-                        | KeyCode::End
-                        | KeyCode::Delete
-                            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
-                        {
-                            return EventResult::Consumed;
-                        }
-                        _ => {}
+                    }
+                    if outcome.query_changed {
+                        let jump = !matches!(outcome.action, Some(FindReplaceAction::FindInSelection));
+                        self.recompute_find_matches(jump);
+                    }
+                    if outcome.consumed {
+                        return EventResult::Consumed;
                     }
                 }
 
@@ -10072,8 +11669,13 @@ impl EditorView {
                                     ch.to_string()
                                 }
                             };
-                            self.insert_text(&s);
                             let first_ch = s.chars().next().unwrap_or(*c);
+                            if self.autocomplete.is_commit_character(first_ch)
+                                && self.commit_autocomplete_with_char(first_ch)
+                            {
+                                return EventResult::Consumed;
+                            }
+                            self.insert_text(&s);
 
                             if first_ch == '.' || first_ch == ':' || first_ch == '/' {
                                 self.trigger_suggest(Some(first_ch));
@@ -10098,6 +11700,51 @@ impl EditorView {
                         }
                         _ => {}
                     }
+                }
+
+                // Live Snippet Choice Dropdown keyboard routing (`Up`/`Down`/`Enter`/`Escape`)
+                if self
+                    .snippet_session
+                    .as_ref()
+                    .is_some_and(|s| !s.finished && s.is_choice_dropdown_open())
+                {
+                    match &key.key {
+                        KeyCode::ArrowDown => {
+                            if let Some(sess) = self.snippet_session.as_mut() {
+                                sess.select_next_choice();
+                            }
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowUp => {
+                            if let Some(sess) = self.snippet_session.as_mut() {
+                                sess.select_prev_choice();
+                            }
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Enter
+                            if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta =>
+                        {
+                            let choice_idx = self
+                                .snippet_session
+                                .as_ref()
+                                .and_then(|s| s.active_group_ref())
+                                .map_or(0, |g| g.current_choice);
+                            let _ = self.apply_snippet_choice(choice_idx);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Escape => {
+                            if let Some(sess) = self.snippet_session.as_mut() {
+                                sess.choice_dropdown_open = false;
+                            }
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
+                    }
+                }
+
+                // Signature Help overload cycling (`Up`/`Down`/`PageUp`/`PageDown` when > 1 overload)
+                if self.signature_help.is_visible && self.signature_help.handle_key(key) {
+                    return EventResult::Consumed;
                 }
 
                 match &key.key {
@@ -10134,21 +11781,7 @@ impl EditorView {
                         EventResult::Consumed
                     }
                     KeyCode::Backspace => {
-                        let before_off = if self.snippet_session.is_some()
-                            && self.cursor_state.selections.len() == 1
-                        {
-                            let p = self.primary_position();
-                            Some(self.buffer.read().position_to_offset(p.line, p.column))
-                        } else {
-                            None
-                        };
                         self.delete_backwards();
-                        if let Some(b_off) = before_off {
-                            let p = self.primary_position();
-                            let a_off = self.buffer.read().position_to_offset(p.line, p.column);
-                            let delta = a_off as isize - b_off as isize;
-                            self.sync_snippet_mirrors_for_delta(a_off, delta);
-                        }
                         EventResult::Consumed
                     }
                     KeyCode::Delete => {
@@ -10160,6 +11793,15 @@ impl EditorView {
                         EventResult::Consumed
                     }
                     KeyCode::Tab if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
+                        if let Some(choice_idx) = self
+                            .snippet_session
+                            .as_ref()
+                            .filter(|s| !s.finished && s.is_choice_dropdown_open())
+                            .and_then(|s| s.active_group_ref())
+                            .map(|g| g.current_choice)
+                        {
+                            let _ = self.apply_snippet_choice(choice_idx);
+                        }
                         if let Some(sess) = self.snippet_session.as_mut() {
                             if !sess.finished {
                                 let moved = if key.modifiers.shift {
@@ -10201,6 +11843,10 @@ impl EditorView {
                         self.handle_char_input_with_brackets(&s);
                         if s == "." || s == ":" || s == "/" {
                             self.trigger_suggest(s.chars().next());
+                        } else if self.quick_suggestions_enabled
+                            && s.chars().next().is_some_and(|ch| ch.is_alphanumeric() || ch == '_')
+                        {
+                            let _ = self.maybe_trigger_quick_suggest();
                         }
                         EventResult::Consumed
                     }
@@ -10249,20 +11895,65 @@ impl EditorView {
                     return EventResult::Ignored;
                 }
 
+                // Update minimap autohide (`Mouseover`) hover state
+                let mm_hover_zone = self.minimap_hover_zone_with_gutter(bounds, gutter_w);
+                let _ = self
+                    .minimap_state
+                    .update_hover(mouse.position, mm_hover_zone);
+
                 // Clamp stale scroll_top before drag/hover hit-testing
                 if self.scrollbar_dragging.is_none() && !self.minimap_dragging {
                     let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
                     let max_st = {
                         let buf = self.buffer.read();
-                        VisualLayout::build(&buf, &self.folding_model, max_wrap_cols)
-                            .total_rows()
-                            .saturating_sub(1) as f32
+                        self.with_visual_layout(&buf, max_wrap_cols, |v| {
+                            v.total_rows().saturating_sub(1) as f32
+                        })
                     };
                     self.scroll_top = if self.scroll_top.is_finite() {
                         self.scroll_top.clamp(0.0, max_st)
                     } else {
                         0.0
                     };
+                }
+
+                // Update Sticky Scroll hovered header row index
+                if self.sticky_scroll_enabled && !self.is_large_file() && self.scroll_top >= 1.0 {
+                    let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
+                    let sticky_cfg = StickyScrollConfig {
+                        enabled: self.sticky_scroll_enabled,
+                        max_lines: self.sticky_scroll_max_lines,
+                    };
+                    let hovered = {
+                        let buf = self.buffer.read();
+                        self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                            let top_row = (self.scroll_top.floor().max(0.0) as usize)
+                                .min(visual.total_rows().saturating_sub(1));
+                            let top_l = visual
+                                .segment_at(top_row, &buf)
+                                .map_or(0, |s| s.buffer_line);
+                            let sticky_lines = self.sticky_scroll_model.compute_lines(
+                                &buf,
+                                top_l,
+                                &sticky_cfg,
+                                self.detected_language_id().as_deref(),
+                            );
+                            if !sticky_lines.is_empty()
+                                && mouse.position.x >= bounds.min_x()
+                                && mouse.position.x <= bounds.max_x()
+                                && mouse.position.y >= bounds.min_y()
+                            {
+                                let rel_y = mouse.position.y - bounds.min_y();
+                                let idx = (rel_y / font.line_height.max(1.0)).floor() as usize;
+                                (idx < sticky_lines.len()).then_some(idx)
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    self.sticky_scroll_model.hovered_index = hovered;
+                } else {
+                    self.sticky_scroll_model.hovered_index = None;
                 }
 
                 // Active vertical/horizontal scrollbar drag
@@ -10274,9 +11965,9 @@ impl EditorView {
                                     self.effective_wrap_columns(bounds, gutter_w, &font);
                                 let total_rows = {
                                     let buf = self.buffer.read();
-                                    VisualLayout::build(&buf, &self.folding_model, max_wrap_cols)
-                                        .total_rows()
-                                        .max(1)
+                                    self.with_visual_layout(&buf, max_wrap_cols, |v| {
+                                        v.total_rows().max(1)
+                                    })
                                 };
                                 let max_st = total_rows.saturating_sub(1) as f32;
                                 let thumb = self.vertical_thumb_rect(vtrack, total_rows, &font);
@@ -10337,31 +12028,37 @@ impl EditorView {
                 if self.minimap_dragging {
                     if let Some(mm_rect) = self.minimap_rect_with_gutter(bounds, gutter_w) {
                         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, &font);
-                        let buf = self.buffer.read();
-                        let line_count = buf.line_count();
-                        let visual = VisualLayout::build(&buf, &self.folding_model, max_wrap_cols);
-                        let max_st = visual.total_rows().saturating_sub(1) as f32;
-                        let clamped_st = if self.scroll_top.is_finite() {
-                            self.scroll_top.clamp(0.0, max_st)
-                        } else {
-                            0.0
+                        let next_st = {
+                            let buf = self.buffer.read();
+                            let line_count = buf.line_count();
+                            self.with_visual_layout(&buf, max_wrap_cols, |visual| {
+                                let max_st = visual.total_rows().saturating_sub(1) as f32;
+                                let clamped_st = if self.scroll_top.is_finite() {
+                                    self.scroll_top.clamp(0.0, max_st)
+                                } else {
+                                    0.0
+                                };
+                                let buf_scroll = visual.visual_scroll_to_buffer_scroll(clamped_st);
+                                let layout = minimap::MinimapLayout::compute(
+                                    mm_rect,
+                                    line_count,
+                                    buf_scroll,
+                                    bounds.height(),
+                                    font.line_height,
+                                );
+                                visual
+                                    .buffer_scroll_to_visual_scroll(
+                                        layout.scroll_top_for_y(mouse.position.y),
+                                    )
+                                    .clamp(0.0, max_st)
+                            })
                         };
-                        self.scroll_top = clamped_st;
-                        let buf_scroll = visual.visual_scroll_to_buffer_scroll(clamped_st);
-                        let layout = minimap::MinimapLayout::compute(
-                            mm_rect,
-                            line_count,
-                            buf_scroll,
-                            bounds.height(),
-                            font.line_height,
-                        );
                         self.scroll_target = None;
-                        self.scroll_top = visual
-                            .buffer_scroll_to_visual_scroll(layout.scroll_top_for_y(mouse.position.y))
-                            .clamp(0.0, max_st);
+                        self.scroll_top = next_st;
                         return EventResult::Consumed;
                     } else {
                         self.minimap_dragging = false;
+                        self.minimap_state.dragging = false;
                     }
                 }
 
@@ -10485,6 +12182,7 @@ impl EditorView {
                 let prev_drag_mode =
                     std::mem::replace(&mut self.drag_mode, DragSelectionMode::None);
                 self.minimap_dragging = false;
+                self.minimap_state.dragging = false;
                 self.scrollbar_dragging = None;
                 self.is_selecting = false;
                 if let DragSelectionMode::DragText {
@@ -14694,10 +16392,10 @@ mod tests {
         assert!(scene.glyph_runs().iter().any(|r| r.text == ": i32"));
         assert!(scene.glyph_runs().iter().any(|r| r.text == "2 references"));
 
-        // 3. Click CodeLens -> ExecuteCodeLens action
+        // 3. Click above-line ViewZone CodeLens -> ExecuteCodeLens action
         let text_area_x = bounds.min_x() + view.gutter_width(&font) + 8.0;
-        let line0_vis = view.buffer.read().get_line_content(0).unwrap().chars().count();
-        let lens_x = text_area_x + (line0_vis as f32 + 2.5) * font.char_width;
+        let zone_h = (font.line_height * 0.9).max(14.0);
+        let lens_x = text_area_x + 12.0;
         view.handle_event(
             &InputEvent::MouseDown(MouseEvent::new(Point::new(lens_x, 4.0), MouseButton::Left)),
             bounds,
@@ -14707,11 +16405,11 @@ mod tests {
             Some(EditorAction::ExecuteCodeLens { command, .. }) if command == "editor.action.showReferences"
         ));
 
-        // 4. Ctrl+Click inside DocumentLink -> OpenDocumentLink
+        // 4. Ctrl+Click inside DocumentLink on line 0 (shifted below its above-line CodeLens ViewZone) -> OpenDocumentLink
         view.handle_event(
             &InputEvent::MouseDown(
                 MouseEvent::new(
-                    Point::new(text_area_x + 4.0 * font.char_width, 4.0),
+                    Point::new(text_area_x + 4.0 * font.char_width, zone_h + 4.0),
                     MouseButton::Left,
                 )
                 .with_modifiers(Modifiers {
@@ -16482,6 +18180,1195 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_p4_wire_snippets_autocomplete_choices_mirrors_and_variables() {
+        use crate::completion::{CompletionItemExtras, CompletionTextEdit, ResolvedCompletionItem};
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyEvent, MouseEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 500.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let reg = GrammarRegistry::new();
+
+        // 1. SnippetRegistry integrated into autocomplete + live SnippetSession + $TM_*/$WORKSPACE_* + choice dropdown
+        let doc = Arc::new(RwLock::new(TextDocument::new(
+            "    ",
+            Some(std::path::PathBuf::from("/repo/src/order_handler.rs")),
+            None,
+        )));
+        let mut view = EditorView::from_document(doc);
+        view.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        view.set_workspace_context(
+            Some(std::path::PathBuf::from("/repo")),
+            Some("demo-ws".to_string()),
+        );
+        let added = view
+            .load_user_snippets_json(
+                "rust",
+                r#"{
+                    "Handler Snippet": {
+                        "prefix": "myhdl",
+                        "body": [
+                            "// ws:$WORKSPACE_NAME file:$TM_FILENAME_BASE idx:$CURSOR_INDEX mirror:${1/(.*)/${1:/upcase}/}",
+                            "pub fn ${1:handle}(arg: ${2|i32,u64,String|}) {",
+                            "    let _ = ${1};",
+                            "    $0",
+                            "}"
+                        ],
+                        "description": "Custom handler snippet"
+                    }
+                }"#,
+            )
+            .unwrap();
+        assert_eq!(added, 1);
+
+        // Type prefix "myhdl" at indented column 4 and invoke autocomplete
+        view.set_primary_position(Position::new(0, 4));
+        view.insert_text("myhdl");
+        view.trigger_suggest(None);
+        assert!(view.autocomplete.is_visible);
+        assert_eq!(view.autocomplete.selected_item().unwrap().label, "myhdl");
+        assert!(view.commit_autocomplete());
+        assert!(view.snippet_session.is_some());
+
+        let text_after_commit = view.text();
+        assert!(text_after_commit.contains("ws:demo-ws file:order_handler idx:0 mirror:HANDLE"));
+        assert!(text_after_commit.contains("\n    pub fn handle(arg: i32) {"));
+        assert!(text_after_commit.contains("\n        let _ = handle;"));
+
+        // Mirror sync across typing, Backspace, Delete, and Paste (with transformed mirror BEFORE primary!)
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('r'), Modifiers::none())),
+            bounds,
+        );
+        assert!(view.text().contains("mirror:R"));
+        assert!(view.text().contains("pub fn r(arg: i32)"));
+        assert!(view.text().contains("let _ = r;"));
+
+        view.set_clipboard_text("un_job");
+        assert!(view.paste());
+        assert!(view.text().contains("mirror:RUN_JOB"));
+        assert!(view.text().contains("pub fn run_job(arg: i32)"));
+        assert!(view.text().contains("let _ = run_job;"));
+
+        // Backspace trims last char from primary & both mirrors
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Backspace, Modifiers::none())),
+            bounds,
+        );
+        assert!(view.text().contains("mirror:RUN_JO"));
+        assert!(view.text().contains("pub fn run_jo(arg: i32)"));
+
+        // Move left 1 inside active tabstop and press Delete
+        view.move_cursor_left(false);
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Delete, Modifiers::none())),
+            bounds,
+        );
+        assert!(view.text().contains("mirror:RUN_J"));
+        assert!(view.text().contains("pub fn run_j(arg: i32)"));
+
+        // Tab advances to $2 choice dropdown (`i32`, `u64`, `String`)
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            bounds,
+        );
+        assert!(view
+            .snippet_session
+            .as_ref()
+            .unwrap()
+            .is_choice_dropdown_open());
+
+        // Render shows live choice dropdown UI
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.glyph_runs().iter().any(|g| g.text == "String"));
+        assert!(view.snippet_choice_bounds.lock().is_some());
+
+        // ArrowDown x2 -> "String", Enter applies choice
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert!(view.text().contains("pub fn run_j(arg: String)"));
+
+        // Shift+Tab retreats back to $1, Escape exits snippet session
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::Tab,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::none()
+                },
+            )),
+            bounds,
+        );
+        assert_eq!(
+            view.snippet_session
+                .as_ref()
+                .unwrap()
+                .active_group_ref()
+                .unwrap()
+                .index,
+            1
+        );
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(view.snippet_session.is_none());
+
+        // 2. UTF-16-safe autocomplete + completionItem/resolve + additionalTextEdits + commitCharacters + quickSuggestions
+        let mut ac_view = EditorView::from_str("let 🦀 = Hash");
+        ac_view.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        ac_view.set_completion_resolve_hook(Arc::new(|item, _| {
+            if item.label == "HashMap" {
+                Some(ResolvedCompletionItem {
+                    detail: Some("std::collections::HashMap".into()),
+                    documentation: Some("Hash map".into()),
+                    insert_text: None,
+                    additional_text_edits: vec![CompletionTextEdit {
+                        range: Range::new(Position::new(0, 0), Position::new(0, 0)),
+                        new_text: "use std::collections::HashMap;\n".into(),
+                    }],
+                    commit_characters: vec![':'],
+                })
+            } else {
+                None
+            }
+        }));
+        ac_view.completion_provider = Some(Arc::new(|_, _, _| {
+            vec![CompletionItem::new("HashMap").with_kind(CompletionItemKind::Struct)]
+        }));
+        // Cursor at end of "let 🦀 = Hash" (UTF-16 col = 4 + 2 + 3 + 4 = 13)
+        ac_view.set_primary_position(Position::new(0, 13));
+        ac_view.trigger_suggest(None);
+        assert!(ac_view.autocomplete.is_visible);
+        assert_eq!(ac_view.autocomplete.trigger_position, Position::new(0, 9));
+        // Typing commit character `:` commits HashMap + applies auto-import + appends `:`
+        ac_view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(':'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(
+            ac_view.text(),
+            "use std::collections::HashMap;\nlet 🦀 = HashMap:"
+        );
+
+        // Quick suggestions blocked inside comments/strings, enabled in code
+        let mut qs_view = EditorView::from_str("// fn\n\"fn\"\nfn");
+        qs_view.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        qs_view.set_primary_position(Position::new(0, 5));
+        assert!(!qs_view.maybe_trigger_quick_suggest());
+        qs_view.set_primary_position(Position::new(1, 3));
+        assert!(!qs_view.maybe_trigger_quick_suggest());
+        qs_view.set_primary_position(Position::new(2, 2));
+        assert!(qs_view.maybe_trigger_quick_suggest());
+        assert!(qs_view.autocomplete.is_visible);
+
+        // Mouse click on snippet choice dropdown
+        let mut click_snip = EditorView::from_str("");
+        assert!(click_snip.insert_snippet("let v: ${1|u8,u16,u32|} = 0;$0", None));
+        let mut cs_scene = Scene::new();
+        click_snip.render(bounds, &theme, &font, &mut cs_scene);
+        let cbox = click_snip.snippet_choice_bounds.lock().unwrap();
+        let click_row2 = Point::new(cbox.min_x() + 10.0, cbox.min_y() + 2.0 + 22.0 * 1.5);
+        click_snip.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(click_row2, MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(click_snip.text(), "let v: u16 = 0;");
+        let _ = CompletionItemExtras::default();
+    }
+
+    #[test]
+    fn test_p4_wire_full_language_configuration_runtime() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::KeyEvent;
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 500.0);
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+        let reg = GrammarRegistry::new();
+
+        // 1. Extension-registered custom language config overrides built-in cleanly on set_language
+        reg.register_language_config_from_json(
+            "mycustom",
+            r#"{
+                "comments": { "lineComment": "--" },
+                "brackets": [["{", "}"]],
+                "colorizedBracketPairs": [["{", "}"]],
+                "autoClosingPairs": [
+                    { "open": "{", "close": "}", "notIn": ["string", "comment"] },
+                    { "open": "\"", "close": "\"", "notIn": ["string", "comment"] }
+                ],
+                "autoCloseBefore": ";:.,=}])> \n\t",
+                "indentationRules": {
+                    "increaseIndentPattern": "^\\s*begin\\b",
+                    "decreaseIndentPattern": "^\\s*end\\b"
+                },
+                "folding": {
+                    "markers": {
+                        "start": "^\\s*--\\s*REGION_START\\b",
+                        "end": "^\\s*--\\s*REGION_END\\b"
+                    }
+                },
+                "wordPattern": "[A-Za-z][A-Za-z0-9_-]*"
+            }"#,
+        )
+        .unwrap();
+
+        // Switching language updates language_config (Rust -> mycustom)
+        let mut view = EditorView::from_str("let s = \"\";\n// comment \nfoo");
+        view.set_language("rust", theme.clone(), &reg);
+        assert_eq!(
+            view.language_config.as_ref().unwrap().comments.line_comment.as_deref(),
+            Some("//")
+        );
+
+        // notIn: typing `"` or `{` inside string or comment must NOT auto-close
+        view.set_primary_position(Position::new(0, 9)); // inside ""
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('{'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.buffer.read().get_line_content(0).unwrap(), "let s = \"{\";");
+
+        view.set_primary_position(Position::new(1, 11)); // inside `// comment `
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('"'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.buffer.read().get_line_content(1).unwrap(), "// comment \"");
+
+        // autoCloseBefore: typing `(` right before `foo` must NOT auto-close
+        view.set_primary_position(Position::new(2, 0));
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('('), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.buffer.read().get_line_content(2).unwrap(), "(foo");
+
+        // Fixed JSDoc/Rustdoc Enter rule (`/**|*/` -> `\n * \n` aligned)
+        let mut doc_v = EditorView::from_str("    /***/");
+        doc_v.set_language("rust", theme.clone(), &reg);
+        doc_v.set_primary_position(Position::new(0, 7)); // between `/**` and `*/`
+        doc_v.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(doc_v.text(), "    /**\n     * \n    */");
+
+        // Switch to extension-registered `mycustom`: real-time decreaseIndentPattern on `end`
+        let mut custom_v = EditorView::from_str("    begin\n        en\n-- REGION_START\n  x\n-- REGION_END\nmy-custom-token");
+        custom_v.set_language("mycustom", theme.clone(), &reg);
+        assert_eq!(
+            custom_v.language_config.as_ref().unwrap().comments.line_comment.as_deref(),
+            Some("--")
+        );
+        // Typing `d` finishes `end` -> triggers decreaseIndentPattern outdent from 8 spaces to 4
+        custom_v.set_primary_position(Position::new(1, 10));
+        custom_v.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('d'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(custom_v.buffer.read().get_line_content(1).unwrap(), "    end");
+
+        // folding.markers regex detected region lines 2..=4
+        assert!(custom_v
+            .folding_model
+            .ranges()
+            .iter()
+            .any(|r| r.start_line == 2 && r.end_line == 4));
+
+        // wordPattern selects hyphenated word `my-custom-token` cleanly
+        let (ws, we) = custom_v.word_range_at(Position::new(5, 4));
+        assert_eq!(ws, Position::new(5, 0));
+        assert_eq!(we, Position::new(5, 15));
+
+        // Filename detection via set_language_for_path
+        let mut df_v = EditorView::from_str("FROM rust:1.80\n");
+        df_v.set_language_for_path(std::path::Path::new("docker/Dockerfile"), theme, &reg);
+        assert_eq!(df_v.detected_language_id().as_deref(), Some("dockerfile"));
+        assert_eq!(
+            df_v.language_config.as_ref().unwrap().comments.line_comment.as_deref(),
+            Some("#")
+        );
+    }
+
+    #[test]
+    fn test_p4_wire_word_wrap_cache_visual_navigation_and_horizontal_wheel() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyEvent, ScrollEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 600.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // 1. Cached VisualLayout: zero per-frame rebuilds across repeated renders
+        let mut view = EditorView::from_str("    alpha bravo charlie delta echo foxtrot\nsecond line")
+            .with_minimap(false)
+            .with_word_wrap(WordWrapMode::WordWrapColumn)
+            .with_word_wrap_column(18)
+            .with_wrapping_indent(WrappingIndent::Same);
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let rebuilds_after_first = view.visual_layout_rebuild_count();
+        assert_eq!(rebuilds_after_first, 1);
+        for _ in 0..10 {
+            let mut s = Scene::new();
+            view.render(bounds, &theme, &font, &mut s);
+        }
+        assert_eq!(
+            view.visual_layout_rebuild_count(),
+            rebuilds_after_first,
+            "repeated renders must reuse cached VisualLayout with zero rebuilds"
+        );
+
+        // Changing WrappingIndent invalidates cache cleanly
+        view.set_wrapping_indent(WrappingIndent::Indent);
+        let mut s2 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s2);
+        assert_eq!(view.visual_layout_rebuild_count(), rebuilds_after_first + 1);
+
+        // 2. Visual-row Up / Down / Home / End + Shift selection on wrapped line
+        view.set_wrapping_indent(WrappingIndent::None);
+        view.set_primary_position(Position::new(0, 6));
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        // Moved down to visual row 1 STILL on logical buffer line 0!
+        let after_down = view.primary_position();
+        assert_eq!(after_down.line, 0);
+        assert!(after_down.column > 10);
+
+        // Visual Home jumps to visual row 1 start (still > 0), second Home jumps to logical first non-ws (col 4)
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Home, Modifiers::none())),
+            bounds,
+        );
+        let vis_home = view.primary_position();
+        assert_eq!(vis_home.line, 0);
+        assert!(vis_home.column > 4 && vis_home.column < after_down.column);
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Home, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.primary_position(), Position::new(0, 4));
+
+        // Shift+Down selects across visual rows on line 0
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::ArrowDown,
+                Modifiers {
+                    shift: true,
+                    ..Modifiers::none()
+                },
+            )),
+            bounds,
+        );
+        assert!(!view.cursor_state.primary().is_empty());
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 4));
+        assert!(view.cursor_state.primary().end().column > 10);
+
+        // Visual End on row 0 stops at visual row 0 end first, then logical line end on second press
+        view.set_primary_position(Position::new(0, 4));
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::End, Modifiers::none())),
+            bounds,
+        );
+        let vis_end = view.primary_position();
+        assert_eq!(vis_end.line, 0);
+        assert!(vis_end.column < 42);
+        view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::End, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(view.primary_position(), Position::new(0, 42));
+
+        // 3. Horizontal wheel scrolling (`delta_x`, `Shift+Wheel`, and `handle_scroll_xy`)
+        let long_unwrapped = "x".repeat(250);
+        let mut hview = EditorView::from_str(&long_unwrapped).with_minimap(false);
+        assert_eq!(hview.scroll_left, 0.0);
+        hview.handle_scroll_xy(-80.0, 0.0, false, bounds);
+        assert!(hview.scroll_left > 5.0);
+        let left_after_dx = hview.scroll_left;
+
+        // Shift+Wheel vertical delta scrolls horizontally
+        let shift_wheel = InputEvent::ScrollWheel(ScrollEvent {
+            position: Point::new(200.0, 100.0),
+            delta_x: 0.0,
+            delta_y: -40.0,
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        });
+        assert_eq!(hview.handle_event(&shift_wheel, bounds), EventResult::Consumed);
+        assert!(hview.scroll_left > left_after_dx);
+    }
+
+    #[test]
+    fn test_p4_wire_m4_4_widgets_find_folding_minimap_sticky_brackets_lsp() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyEvent, MouseMoveEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 500.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let reg = GrammarRegistry::new();
+
+        // 1. Upgraded Find/Replace: Preserve Case (Alt+P), Find in Selection (Alt+L), Select All (Alt+Enter), History
+        let mut fview = EditorView::from_str("Foo bar\nFOO baz\nfoo qux\nfoo outside");
+        *fview.cursor_state.primary_mut() = Selection::new(Position::new(0, 0), Position::new(2, 7));
+        fview.open_replace();
+        // Type "foo" into Find
+        for ch in "foo".chars() {
+            fview.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                bounds,
+            );
+        }
+        assert_eq!(fview.find_replace.matches.len(), 4);
+        // Alt+L scopes to selection (lines 0..=2 -> 3 matches)
+        fview.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::Char('l'),
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::none()
+                },
+            )),
+            bounds,
+        );
+        assert!(fview.find_replace.find_in_selection);
+        assert_eq!(fview.find_replace.matches.len(), 3);
+        // Alt+P enables Preserve Case; Tab to Replace, type "hello", Replace All
+        fview.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::Char('p'),
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::none()
+                },
+            )),
+            bounds,
+        );
+        assert!(fview.find_replace.preserve_case);
+        fview.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            bounds,
+        );
+        for ch in "hello".chars() {
+            fview.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                bounds,
+            );
+        }
+        assert_eq!(fview.replace_all(), 3);
+        assert_eq!(fview.text(), "Hello bar\nHELLO baz\nhello qux\nfoo outside");
+
+        // Alt+Enter selects all matches as multi-cursors
+        fview.find_replace.set_find_in_selection(false, None);
+        fview.find_replace.query = "hello".to_string();
+        fview.recompute_find_matches(false);
+        fview.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(
+                KeyCode::Enter,
+                Modifiers {
+                    alt: true,
+                    ..Modifiers::none()
+                },
+            )),
+            bounds,
+        );
+        assert_eq!(fview.cursor_state.selections.len(), 3);
+
+        // 2. Folding: LSP ranges, Fold Levels 1-7, Comments/Imports/Manual, Persistence round-trip
+        let mut fold_v = EditorView::from_str(
+            "use a;\nuse b;\nfn outer() {\n    if true {\n        let x = 1;\n    }\n}\n",
+        );
+        fold_v.set_lsp_folding_ranges(vec![
+            LspFoldingRange {
+                start_line: 0,
+                start_character: None,
+                end_line: 1,
+                end_character: None,
+                kind: Some("imports".to_string()),
+                collapsed_text: None,
+            },
+            LspFoldingRange {
+                start_line: 2,
+                start_character: None,
+                end_line: 6,
+                end_character: None,
+                kind: None,
+                collapsed_text: None,
+            },
+            LspFoldingRange {
+                start_line: 3,
+                start_character: None,
+                end_line: 5,
+                end_character: None,
+                kind: None,
+                collapsed_text: None,
+            },
+        ]);
+        assert_eq!(fold_v.fold_level(2), 1);
+        assert!(fold_v.folding_model.is_collapsed(3));
+        assert!(!fold_v.folding_model.is_collapsed(2));
+        assert_eq!(fold_v.fold_all_imports(), 1);
+        let saved_json = fold_v.fold_state_json().unwrap();
+        fold_v.unfold_all();
+        assert!(!fold_v.folding_model.has_collapsed());
+        fold_v.restore_fold_state_json(&saved_json).unwrap();
+        assert!(fold_v.folding_model.is_collapsed(0));
+        assert!(fold_v.folding_model.is_collapsed(3));
+
+        // 3. Minimap (`Characters`, `Left`, `Mouseover` autohide, `MARK:` headers) + Sticky Scroll LSP + Brackets
+        let src = "// MARK: - Core\npub mod app {\n    pub fn run<'a>(x: &'a str) {\n        let y = (1 + [2]);\n        let z = y;\n    }\n}\n";
+        let mut ui_v = EditorView::from_str(src);
+        ui_v.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        ui_v.set_minimap_render_mode(MinimapRenderMode::Characters);
+        ui_v.set_minimap_side(MinimapSide::Left);
+        ui_v.set_minimap_autohide(MinimapAutohide::Mouseover);
+        assert!(ui_v.minimap_rect(bounds).is_none()); // hidden until hover
+        let gutter_w = ui_v.gutter_width(&font);
+        // Hover over left minimap edge -> reveals minimap
+        ui_v.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(bounds.min_x() + gutter_w + 10.0, 50.0),
+            }),
+            bounds,
+        );
+        assert!(ui_v.minimap_rect_with_gutter(bounds, gutter_w).is_some());
+
+        // Sticky Scroll LSP DocumentSymbol hierarchy + hover + click
+        ui_v.set_sticky_scroll_lsp_symbols(vec![StickyScrollSymbol::new(
+            "app",
+            StickyScrollSymbolKind::Module,
+            1,
+            6,
+        )
+        .with_children(vec![StickyScrollSymbol::new(
+            "run",
+            StickyScrollSymbolKind::Function,
+            2,
+            5,
+        )])]);
+        ui_v.scroll_top = 4.0;
+        ui_v.set_primary_position(Position::new(3, 18)); // inside `(1 + [2])` after Rust `'a` lifetime
+        let mut ui_scene = Scene::new();
+        ui_v.render(bounds, &theme, &font, &mut ui_scene);
+        assert!(ui_scene.glyph_runs().iter().any(|g| g.text.contains("Core")));
+        assert!(ui_scene.glyph_runs().iter().any(|g| g.text.contains("pub fn run")));
+
+        // 4. Non-overlapping Inlay Hints + above-line ViewZone CodeLens + SignatureHelp cycling + editable Peek View + Rename error
+        let mut lsp_v = EditorView::from_str("let total = add(1, 2);\nlet next = total;\nlet third = next;");
+        lsp_v.set_minimap_enabled(false);
+        lsp_v.set_inlay_hints(vec![EditorInlayHint {
+            position: Position::new(0, 9), // after `let total`
+            label: ": i32".to_string(),
+            is_type: true,
+            padding_left: true,
+            padding_right: true,
+            tooltip: None,
+        }]);
+        lsp_v.set_code_lenses(vec![EditorCodeLens {
+            line: 0,
+            title: "Run Test".to_string(),
+            command: Some("rust.runTest".to_string()),
+            arguments: vec![],
+        }]);
+        let mut lsp_scene = Scene::new();
+        lsp_v.render(bounds, &theme, &font, &mut lsp_scene);
+
+        // Verify CodeLens sits above line 0 (`y < line0_y`) and Inlay Hint shifts `" = add(1, 2);"` right!
+        let lsp_runs = lsp_scene.glyph_runs();
+        let lens_run = lsp_runs
+            .iter()
+            .copied()
+            .find(|g| g.text == "Run Test")
+            .unwrap();
+        let hint_run = lsp_runs
+            .iter()
+            .copied()
+            .find(|g| g.text == ": i32")
+            .unwrap();
+        let tail_run = lsp_runs
+            .iter()
+            .copied()
+            .find(|g| g.text.contains("= add(1, 2);"))
+            .unwrap();
+        assert!(lens_run.origin.y < hint_run.origin.y);
+        assert!(
+            tail_run.origin.x >= hint_run.bounds.max_x() - 1.0,
+            "code after inlay hint must shift right with zero overlap: tail_x={} hint_max_x={}",
+            tail_run.origin.x,
+            hint_run.bounds.max_x()
+        );
+
+        // Hit-testing on shifted text after inlay hint maps cleanly back to UTF-16 column >= 9
+        let hit_pos = lsp_v.point_to_buffer_pos(
+            Point::new(tail_run.origin.x + 2.0 * font.char_width, hint_run.origin.y + 4.0),
+            bounds,
+            lsp_v.gutter_width(&font),
+            &font,
+            true,
+        );
+        assert_eq!(hit_pos.line, 0);
+        assert!(hit_pos.column >= 10);
+
+        // Signature Help overload cycling via ArrowDown / ArrowUp
+        lsp_v.set_signature_help(
+            Some((
+                vec![
+                    SignatureEntry {
+                        label: "add(a: i32, b: i32)".into(),
+                        documentation: None,
+                        parameters: vec![],
+                        active_parameter: None,
+                    },
+                    SignatureEntry {
+                        label: "add(a: f64, b: f64)".into(),
+                        documentation: None,
+                        parameters: vec![],
+                        active_parameter: None,
+                    },
+                ],
+                0,
+                0,
+            )),
+            Position::new(0, 16),
+        );
+        lsp_v.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(lsp_v.signature_help.active_signature, 1);
+        lsp_v.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(lsp_v.signature_help.active_signature, 0);
+        lsp_v.clear_signature_help();
+
+        // Editable inline ViewZone Peek View shifts lines below anchor_line AND supports inline editing
+        lsp_v.open_peek_view(
+            PeekKind::Definitions,
+            "add",
+            0,
+            vec![PeekLocationItem {
+                uri: "file:///math.rs".into(),
+                display_path: "math.rs:10:1".into(),
+                range: Range::new(Position::new(10, 0), Position::new(10, 3)),
+                preview_lines: vec![(10, "fn add(a: i32, b: i32) -> i32 { a + b }".into())],
+                preview_match_line: 10,
+            }],
+        );
+        let mut peek_scene = Scene::new();
+        lsp_v.render(bounds, &theme, &font, &mut peek_scene);
+        let line1_run = peek_scene
+            .glyph_runs()
+            .into_iter()
+            .find(|g| g.text.contains("let next = total;"))
+            .unwrap();
+        let peek_rect = lsp_v.peek_view.last_bounds.lock().unwrap();
+        assert!(
+            line1_run.origin.y >= peek_rect.max_y() - 2.0,
+            "line below Peek View anchor must shift below ViewZone: line1_y={} peek_max_y={}",
+            line1_run.origin.y,
+            peek_rect.max_y()
+        );
+        // Click into preview pane, type edit, and verify `take_peek_preview_edit`
+        lsp_v.peek_view.set_preview_focused(true);
+        lsp_v.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('!'), Modifiers::none())),
+            bounds,
+        );
+        let edit = lsp_v.take_peek_preview_edit().unwrap();
+        assert!(edit.full_preview_text.contains('!'));
+        lsp_v.peek_view.close();
+
+        // Inline Rename error banner
+        lsp_v.start_rename(Position::new(0, 4), "total");
+        lsp_v.set_rename_error(Some("Invalid identifier".into()));
+        let mut ren_scene = Scene::new();
+        lsp_v.render(bounds, &theme, &font, &mut ren_scene);
+        assert!(ren_scene
+            .glyph_runs()
+            .iter()
+            .any(|g| g.text.contains("Invalid identifier")));
+    }
+
+    #[test]
+    fn test_p4_wire_large_file_300k_lines_zero_o_n_stalls() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let reg = GrammarRegistry::new();
+
+        // > 22 MiB & 300,000+ lines synthetic Rust buffer
+        let line = "pub fn compute_item(val: usize) -> usize { val.saturating_mul(3) + 1 }\n";
+        let payload = line.repeat(320_000);
+        assert!(payload.len() >= LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD);
+
+        let mut view = EditorView::from_str(&payload).with_minimap(true);
+        assert!(view.is_large_file());
+        view.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        view.set_minimap_render_mode(MinimapRenderMode::Characters);
+
+        let target_line = 200_000;
+        view.scroll_top = target_line as f32;
+        view.set_primary_position(Position::new(target_line, 41)); // on `{`
+
+        // 1. Bounded bracket match on 22+ MiB / 320k-line file
+        let matched = view.matching_bracket_pair();
+        assert_eq!(
+            matched,
+            Some((Position::new(target_line, 41), Position::new(target_line, 69)))
+        );
+
+        // 2. Virtualized render + minimap emits strictly O(viewport) glyph runs & zero extra rebuilds
+        let mut scene1 = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene1);
+        let runs1 = scene1.glyph_runs().len();
+        assert!(runs1 > 0 && runs1 < 4_000, "unexpected large-file glyph count: {runs1}");
+        let rebuilds1 = view.visual_layout_rebuild_count();
+
+        let mut scene2 = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene2);
+        assert_eq!(view.visual_layout_rebuild_count(), rebuilds1);
+
+        // 3. Mid-file keystroke edit + merge conflict refresh + re-render stays fast & bounded
+        view.set_primary_position(Position::new(target_line, 43));
+        let start = std::time::Instant::now();
+        view.insert_text("/*ok*/");
+        let edit_elapsed = start.elapsed();
+        assert!(
+            view.buffer
+                .read()
+                .get_line_content(target_line)
+                .unwrap()
+                .contains("/*ok*/")
+        );
+        let mut scene3 = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene3);
+        assert!(scene3.glyph_runs().len() < 4_000);
+        // Generous debug-mode ceiling ensuring zero O(N) scan (O(N) on 22 MiB in debug takes > 1s)
+        assert!(
+            edit_elapsed.as_millis() < 500,
+            "large-file keystroke edit took {:?}, suspected O(N) stall",
+            edit_elapsed
+        );
+    }
+
+    #[test]
+    fn test_p4_review_utf8_eol_auto_close_no_panic() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::KeyEvent;
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 400.0);
+        let reg = GrammarRegistry::new();
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+
+        // Both WITH and WITHOUT syntax highlighter attached, typing auto-close chars at EOL
+        // on lines containing multi-byte UTF-8 (4-byte emoji + 2-byte accented chars) must never panic.
+        for attach_lang in [true, false] {
+            let mut view = EditorView::from_str("let 🦀 = \nlet café = \n// 🦀 comment ");
+            if attach_lang {
+                view.set_language("rust", theme.clone(), &reg);
+            } else {
+                view.set_language_config(
+                    crate::language_config::LanguageConfigurationRegistry::get_builtin("rust")
+                        .cloned(),
+                );
+            }
+
+            // Line 0: `let 🦀 = ` -> UTF-16 len = 4 + 2 + 3 = 9
+            view.set_primary_position(Position::new(0, 9));
+            view.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('('), Modifiers::none())),
+                bounds,
+            );
+            assert_eq!(view.buffer.read().get_line_content(0).unwrap(), "let 🦀 = ()");
+
+            // Line 1: `let café = ` -> UTF-16 len = 11
+            view.set_primary_position(Position::new(1, 11));
+            view.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('"'), Modifiers::none())),
+                bounds,
+            );
+            assert_eq!(view.buffer.read().get_line_content(1).unwrap(), "let café = \"\"");
+
+            // Line 2: `// 🦀 comment ` -> UTF-16 len = 3 + 2 + 9 = 14 (comment: must NOT auto-close `"`)
+            view.set_primary_position(Position::new(2, 14));
+            view.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('"'), Modifiers::none())),
+                bounds,
+            );
+            assert_eq!(
+                view.buffer.read().get_line_content(2).unwrap(),
+                "// 🦀 comment \""
+            );
+        }
+    }
+
+    #[test]
+    fn test_p4_review_decrease_indent_cursor_in_indent_and_mixed_ws() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::KeyEvent;
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 400.0);
+        let reg = GrammarRegistry::new();
+        let theme = rustcode_platform::theme::ThemeService::default_dark_theme();
+
+        // Repro 1: cursor inside leading whitespace `"    "` at col 2, typing `}` must NOT panic
+        let mut v1 = EditorView::from_str("    ");
+        v1.set_language("rust", theme.clone(), &reg);
+        v1.set_primary_position(Position::new(0, 2));
+        v1.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('}'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(v1.text(), "}  ");
+
+        // Repro 2: mixed leading whitespace `"  \t"` at col 3, typing `}` must strip the trailing `\t`
+        // (leaving `"  }"`), NOT the leading space (`" \t}"`)!
+        let mut v2 = EditorView::from_str("  \t");
+        v2.set_language("rust", theme.clone(), &reg);
+        v2.set_primary_position(Position::new(0, 3));
+        v2.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('}'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(v2.text(), "  }");
+
+        // Additional: cursor at col 0 inside `"    "` does not panic or remove trailing spaces
+        let mut v3 = EditorView::from_str("    ");
+        v3.set_language("rust", theme, &reg);
+        v3.set_primary_position(Position::new(0, 0));
+        v3.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('}'), Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(v3.text(), "}    ");
+    }
+
+    #[test]
+    fn test_p4_review_visual_layout_cache_fold_unfold_undo_redo_and_thresholds() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 500.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let reg = GrammarRegistry::new();
+
+        // 1. Two collapsed folds (0..=3 and 4..=7): jump_to_position_and_unfold unfolds fold 0
+        //    while fold 4 stays collapsed (`has_collapsed` stays `true`). Render must NOT use stale cache!
+        let src = "fn alpha() {\n    let a1 = 1;\n    let a2 = 2;\n}\nfn beta() {\n    let b1 = 1;\n    let b2 = 2;\n}\n";
+        let mut view = EditorView::from_str(src).with_minimap(false);
+        view.set_language(
+            "rust",
+            rustcode_platform::theme::ThemeService::default_dark_theme(),
+            &reg,
+        );
+        assert!(view.folding_model.fold(0));
+        assert!(view.folding_model.fold(4));
+        let mut s1 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s1);
+        assert!(!s1.glyph_runs().iter().any(|g| g.text.contains("a2")));
+        assert!(!s1.glyph_runs().iter().any(|g| g.text.contains("b2")));
+
+        // Jump inside fold 0 -> fold 0 unfolds, fold 4 stays collapsed
+        view.jump_to_position_and_unfold(Position::new(2, 4));
+        assert!(!view.folding_model.is_collapsed(0));
+        assert!(view.folding_model.is_collapsed(4));
+        let mut s2 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s2);
+        assert!(
+            s2.glyph_runs().iter().any(|g| g.text.contains("a2")),
+            "unfolded body must be visible immediately after jump_to_position_and_unfold"
+        );
+        assert!(!s2.glyph_runs().iter().any(|g| g.text.contains("b2")));
+
+        // 2. Find Next into collapsed fold 4 while re-folding fold 0 -> fold 4 unfolds and renders immediately
+        assert!(view.folding_model.fold(0));
+        let mut s3 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s3);
+        assert!(!s3.glyph_runs().iter().any(|g| g.text.contains("b2")));
+        view.open_find();
+        view.find_replace.query = "b2".to_string();
+        view.recompute_find_matches(true);
+        assert!(view.folding_model.is_collapsed(0));
+        assert!(!view.folding_model.is_collapsed(4));
+        let mut s4 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s4);
+        assert!(
+            s4.glyph_runs().iter().any(|g| g.text.contains("b2")),
+            "unfolded body must be visible immediately after find jump"
+        );
+
+        // 3. Single-line edit deleting `{` on folded header 0 while fold 4 stays collapsed
+        //    removes fold 0 on recompute; subsequent render must show `a2`!
+        view.close_find();
+        assert!(view.folding_model.fold(4));
+        let mut s5 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s5);
+        assert!(!s5.glyph_runs().iter().any(|g| g.text.contains("a2")));
+        // Delete `{` at (0, 11..12)
+        view.set_primary_position(Position::new(0, 12));
+        view.delete_backwards();
+        let mut s6 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s6);
+        assert!(
+            s6.glyph_runs().iter().any(|g| g.text.contains("a2")),
+            "body must become visible when single-line edit removes its collapsed header"
+        );
+
+        // 4. Undo/Redo clears live SnippetSession and refreshes VisualLayout before clamping scroll_top
+        let mut uv = EditorView::from_str("line0\nline1\nline2\nline3\nline4\n").with_minimap(false);
+        uv.scroll_top = 2.0;
+        let mut su1 = Scene::new();
+        uv.render(bounds, &theme, &font, &mut su1);
+        assert!(uv.insert_snippet("let ${1:x} = $1;", None));
+        assert!(uv.snippet_session.is_some());
+        assert!(uv.undo());
+        assert!(uv.snippet_session.is_none(), "undo must clear active SnippetSession");
+        assert!(uv.redo());
+        assert!(uv.snippet_session.is_none(), "redo must clear active SnippetSession");
+
+        // 5. Custom large_byte_threshold / large_line_threshold preserved across VisualLayout::update_line_range
+        let mut pbuf = PieceTable::from_str("short line one\nshort line two\nshort line three");
+        let fmodel = FoldingModel::new();
+        let mut vlayout = VisualLayout::build_with_options(
+            &pbuf,
+            &fmodel,
+            Some(8),
+            WrappingIndent::None,
+            4,
+            64,
+            10,
+        );
+        assert!(vlayout.total_rows() > 3);
+        // Push buffer above custom 64-byte threshold (well below global 20 MiB threshold!)
+        pbuf.insert(0, &"x".repeat(80));
+        vlayout.update_line_range(&pbuf, &fmodel, 0, 1, 1);
+        assert_eq!(
+            vlayout.total_rows(),
+            pbuf.line_count(),
+            "update_line_range must honor custom large_byte_threshold and switch to identity layout"
+        );
+    }
+
+    #[test]
+    fn test_p4_review_gutter_click_respects_codelens_and_peek_view_zones() {
+        use rustcode_platform::render::MouseEvent;
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 600.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // Line 0 has a CodeLens AND an open PeekView anchored below line 0.
+        // Line 1 is a foldable block (`fn target() {\n    let k = 1;\n}`).
+        let src = "let anchor = target();\nfn target() {\n    let k = 1;\n}\nlet trailing = 0;\n";
+        let mut view = EditorView::from_str(src).with_minimap(false);
+        view.set_code_lenses(vec![EditorCodeLens {
+            line: 0,
+            title: "1 reference".into(),
+            command: Some("ref.show".into()),
+            arguments: vec![],
+        }]);
+        view.open_peek_view(
+            PeekKind::Definitions,
+            "target",
+            0,
+            vec![PeekLocationItem {
+                uri: "file:///t.rs".into(),
+                display_path: "t.rs:1:1".into(),
+                range: Range::new(Position::new(1, 0), Position::new(1, 6)),
+                preview_lines: vec![(1, "fn target() {}".into())],
+                preview_match_line: 1,
+            }],
+        );
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let line1_y = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|g| g.text.contains("fn target"))
+            .unwrap()
+            .origin
+            .y;
+        let peek_rect = view.peek_view.last_bounds.lock().unwrap();
+        assert!(line1_y >= peek_rect.max_y() - 2.0);
+
+        let gutter_w = view.gutter_width(&font);
+        // Click fold chevron in gutter at line 1's ACTUAL rendered Y (shifted below CodeLens + PeekView)
+        let fold_pt = Point::new(bounds.min_x() + gutter_w - 8.0, line1_y + font.line_height * 0.5);
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(fold_pt, MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            view.last_gutter_action,
+            Some(EditorGutterAction::FoldToggled {
+                line: 1,
+                collapsed: true
+            }),
+            "gutter fold click below PeekView+CodeLens must target line 1"
+        );
+        assert!(view.folding_model.is_collapsed(1));
+
+        // Click breakpoint margin in gutter at line 1's rendered Y -> toggles 1-based line 2
+        let bp_pt = Point::new(bounds.min_x() + 6.0, line1_y + font.line_height * 0.5);
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(bp_pt, MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            view.last_gutter_action,
+            Some(EditorGutterAction::BreakpointToggled {
+                line: 2,
+                added: true
+            }),
+            "gutter breakpoint click below PeekView+CodeLens must target line 2 (1-based)"
+        );
+    }
+
+    #[test]
+    fn test_p4_review_left_minimap_sticky_scroll_hover_and_choice_dropdown_window() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyEvent, MouseEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 500.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // 1. MinimapSide::Left aligns Sticky Scroll code & LSP Hover past left minimap (`code_min_x`)
+        let mut src = String::from("pub fn outer_scope() {\n");
+        for i in 0..30 {
+            src.push_str(&format!("    let item_{i} = {i};\n"));
+        }
+        src.push_str("}\n");
+        let mut view = EditorView::from_str(&src);
+        view.set_minimap_side(MinimapSide::Left);
+        view.set_sticky_scroll_lsp_symbols(vec![StickyScrollSymbol::new(
+            "outer_scope",
+            StickyScrollSymbolKind::Function,
+            0,
+            31,
+        )]);
+        view.scroll_top = 10.0;
+        view.set_lsp_hover(
+            Some(LspHoverInfo {
+                contents: "**Hover Doc**".into(),
+                range: Some(Range::new(Position::new(12, 4), Position::new(12, 10))),
+                position: Position::new(12, 4),
+            }),
+            None,
+        );
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        let gutter_w = view.gutter_width(&font);
+        let (code_min_x, _) = view.code_horizontal_span(bounds, gutter_w);
+        assert!(code_min_x > bounds.min_x() + gutter_w + 20.0);
+
+        let sticky_run = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|g| g.text.contains("pub fn outer_scope"))
+            .unwrap();
+        assert!(
+            sticky_run.origin.x >= code_min_x,
+            "sticky scroll code must start at/after code_min_x ({code_min_x}), got {}",
+            sticky_run.origin.x
+        );
+        let hover_rect = view.hover_surface.lock().last_bounds.unwrap();
+        assert!(
+            hover_rect.min_x() >= code_min_x,
+            "LSP hover must align past left minimap ({code_min_x}), got {}",
+            hover_rect.min_x()
+        );
+
+        // 2. Snippet choice dropdown with > 8 items windows around `selected` and maps clicks accurately
+        let mut cv = EditorView::from_str("").with_minimap(false);
+        assert!(cv.insert_snippet(
+            "let v = ${1|c0,c1,c2,c3,c4,c5,c6,c7,c8,c9,c10,c11|};$0",
+            None
+        ));
+        // ArrowDown 10 times -> selects `c10` (index 10, outside 0..8!)
+        for _ in 0..10 {
+            cv.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+                bounds,
+            );
+        }
+        let mut cscene = Scene::new();
+        cv.render(bounds, &theme, &font, &mut cscene);
+        let runs = cscene.glyph_runs();
+        assert!(
+            runs.iter().any(|g| g.text == "c10"),
+            "selected choice c10 must be visible in windowed dropdown"
+        );
+        assert!(
+            runs.iter().any(|g| g.text == "c11") || runs.iter().any(|g| g.text == "c9"),
+            "neighbor choices around c10 must be visible in windowed dropdown"
+        );
+        assert!(
+            !runs.iter().any(|g| g.text == "c0"),
+            "scrolled-out choice c0 must not occupy the 8-row window"
+        );
+        // Move to c11 (index 11 -> window is 4..12, so row 7 is c11) and click row 6 (`c10`)!
+        cv.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            bounds,
+        );
+        let mut cscene2 = Scene::new();
+        cv.render(bounds, &theme, &font, &mut cscene2);
+        let cbox = cv.snippet_choice_bounds.lock().unwrap();
+        let click_row6 = Point::new(cbox.min_x() + 10.0, cbox.min_y() + 2.0 + 22.0 * 6.5);
+        cv.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(click_row6, MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(
+            cv.text(),
+            "let v = c10;",
+            "clicking windowed row 6 (win_start=4) must pick c10, not c6"
+        );
     }
 }
 

@@ -2670,6 +2670,16 @@ impl PromptOverlay {
         }
     }
 
+    /// Enable or disable password masking on the currently open input box prompt.
+    pub fn set_password_mode(&self, enabled: bool) {
+        let mut guard = self.active.write();
+        if let Some(active) = guard.as_mut() {
+            if let ActivePromptKind::InputBox { password, .. } = &mut active.kind {
+                *password = enabled;
+            }
+        }
+    }
+
     pub fn compute_dialog_bounds(bounds: Rect) -> Rect {
         if !bounds.is_finite_positive() {
             return Rect::zero();

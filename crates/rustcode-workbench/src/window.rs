@@ -207,6 +207,9 @@ mod commands;
 mod git_jobs;
 mod marketplace_jobs;
 mod notebooks;
+mod phase4_editor;
+mod phase5_workbench;
+mod phase6_dev_git;
 mod remote_views;
 pub use notebooks::NotebookRun;
 use marketplace_jobs::MarketplaceJobs;
@@ -398,6 +401,57 @@ pub struct WorkbenchWindow {
     last_config_sync_fingerprint: Option<ConfigSyncFingerprint>,
     last_focus_context_key: Option<(FocusedRegion, bool, String, bool, bool)>,
     clipboard_wired_keys: HashSet<(usize, String)>,
+    /// Disposables keeping built-in Phase 4/5/6 command registrations alive.
+    #[allow(dead_code)]
+    builtin_command_disposables: DisposableStore,
+    /// Phase 4: Live AutoSave service (defaults to `files.autoSave = "off"`).
+    pub auto_save: rustcode_editor::AutoSaveService,
+    /// Paths of recently closed documents for `take_closed_document_paths()`.
+    closed_document_paths: Vec<PathBuf>,
+    /// Phase 4: Cross-file workspace undo/redo transaction stack.
+    pub workspace_undo_stack: rustcode_editor::WorkspaceUndoStack,
+    /// Mapping from editable diff tab URI -> backing disk path for save & hunk stage/revert.
+    diff_backing_paths: HashMap<String, PathBuf>,
+    /// Cached built-in `LanguageConfigurationRegistry` (avoid rebuilding per `open_file()`).
+    builtin_language_configs: rustcode_editor::LanguageConfigurationRegistry,
+    /// Phase 5: Floating / Auxiliary editor window manager.
+    pub auxiliary_windows: crate::layout::AuxiliaryWindowManager,
+    /// Phase 5: Unsaved/untitled text snapshots preserved when detaching an editor to an auxiliary window.
+    auxiliary_editor_snapshots: HashMap<String, phase5_workbench::AuxiliaryEditorSnapshot>,
+    /// Phase 5: `(uri, doc_version_id, lang_id, buf_len)` cache for `sync_active_editor_outline()`.
+    outline_sync_cache: Option<(String, u64, String, usize)>,
+    /// Phase 5: Double-`Esc` tracker to exit Zen Mode.
+    zen_esc_tracker: crate::layout::ZenModeEscTracker,
+    /// Saved Do-Not-Disturb notification state prior to entering Zen Mode.
+    zen_prev_dnd: Option<bool>,
+    /// Phase 5: Live disk hot-reload watcher for `settings.json` / `keybindings.json`.
+    config_file_watcher: Option<rustcode_platform::configuration::watcher::ConfigurationFileWatcher>,
+    /// Optional physical hardware scan code (e.g. `"KeyZ"`) attached by `dispatch_event_with_scan_code`.
+    pending_hardware_scan_code: Option<String>,
+    /// Phase 6: Offline built-in language intelligence service (TS/JS, HTML, CSS, JSON, Markdown, Emmet).
+    pub builtin_languages: Arc<rustcode_protocols::lsp::BuiltinLanguageService>,
+    /// Tracks LSP `LspClient` pointer identities that have had Server->Client handlers installed.
+    wired_lsp_clients: HashSet<usize>,
+    /// Phase 6: Server->Client LSP callback event queue drained on the UI thread.
+    pending_lsp_server_events: Arc<Mutex<Vec<phase6_dev_git::PendingLspServerEvent>>>,
+    /// Cached workspace symbols returned by LSP `workspace/symbol` for Quick Open `#`.
+    cached_lsp_workspace_symbols: Vec<rustcode_protocols::lsp::SymbolInformation>,
+    /// Phase 6: Async DAP evaluation / disassembly / memory / completion results.
+    pending_dap_async_results: Arc<Mutex<Vec<phase6_dev_git::PendingDapAsyncResult>>>,
+    /// Pending DAP launch waiting on interactive `${input:...}` QuickInput prompts.
+    pending_dap_input_launch: Option<phase6_dev_git::PendingDapInputLaunch>,
+    /// `postDebugTask` label queued to run when the active debug session terminates.
+    active_post_debug_task: Option<String>,
+    /// Pending Git network operation waiting on interactive `GIT_ASKPASS` credentials.
+    pending_git_credential_op: Option<phase6_dev_git::PendingGitCredentialOp>,
+    /// Session-cached Git `GIT_ASKPASS` credentials (memory-only).
+    cached_git_askpass: Option<rustcode_protocols::git::GitAskPassCredentials>,
+    /// Whether a Git sync/push/pull/fetch operation is currently running.
+    git_sync_in_progress: bool,
+    /// Phase 6: Cache key `(uri, frame_id, stop_line, vars_fingerprint, doc_version_key)` for inline debug values.
+    inline_debug_values_cache: Option<(String, Option<u32>, u32, u64, u64)>,
+    /// Phase 6: Editor URIs currently carrying `"debug.inlineValues"` decorations so they clear cleanly on resume/stop.
+    inline_debug_value_uris: HashSet<String>,
 }
 
 type ConfigSyncFingerprint = (u64, usize, Option<String>, Option<bool>, bool, bool, String);
@@ -521,6 +575,19 @@ enum PendingLocalPrompt {
     RemoteContainerPick,
     RemoteTunnelInput,
     ForwardPortInput,
+    GitAskPassUsername,
+    GitAskPassPassword { username: String },
+    GitCloneUrlInput,
+    GitAddRemoteNameInput,
+    GitAddRemoteUrlInput { name: String },
+    GitRemoveRemotePick,
+    GitMergeBranchPick,
+    GitRebaseBranchPick,
+    GitCherryPickInput,
+    GitRevertCommitInput,
+    GitResetTargetInput,
+    GitAddWorktreePathInput,
+    DapInputValue { input_id: String },
 }
 
 impl Default for WorkbenchWindow {
@@ -720,7 +787,36 @@ impl WorkbenchWindow {
             last_config_sync_fingerprint: None,
             last_focus_context_key: None,
             clipboard_wired_keys: HashSet::new(),
+            builtin_command_disposables: DisposableStore::new(),
+            auto_save: rustcode_editor::AutoSaveService::new(
+                rustcode_editor::AutoSaveConfig::default(),
+            ),
+            closed_document_paths: Vec::new(),
+            workspace_undo_stack: rustcode_editor::WorkspaceUndoStack::new(),
+            diff_backing_paths: HashMap::new(),
+            builtin_language_configs: rustcode_editor::LanguageConfigurationRegistry::new(),
+            auxiliary_windows: crate::layout::AuxiliaryWindowManager::new(),
+            auxiliary_editor_snapshots: HashMap::new(),
+            outline_sync_cache: None,
+            zen_esc_tracker: crate::layout::ZenModeEscTracker::default(),
+            zen_prev_dnd: None,
+            config_file_watcher: None,
+            pending_hardware_scan_code: None,
+            builtin_languages: Arc::new(rustcode_protocols::lsp::BuiltinLanguageService::new()),
+            wired_lsp_clients: HashSet::new(),
+            pending_lsp_server_events: Arc::new(Mutex::new(Vec::new())),
+            cached_lsp_workspace_symbols: Vec::new(),
+            pending_dap_async_results: Arc::new(Mutex::new(Vec::new())),
+            pending_dap_input_launch: None,
+            active_post_debug_task: None,
+            pending_git_credential_op: None,
+            cached_git_askpass: None,
+            git_sync_in_progress: false,
+            inline_debug_values_cache: None,
+            inline_debug_value_uris: HashSet::new(),
         };
+        // Seed built-in snippets so `open_file()` / snippet propagation never wipes out builtins.
+        win.view.editor_area.snippet_registry = rustcode_editor::SnippetRegistry::with_builtins();
         win.view.defer_search_execution = true;
         win.view
             .search_view
@@ -728,11 +824,46 @@ impl WorkbenchWindow {
         win.view
             .scm_view
             .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
+        win.view
+            .debug_sidebar
+            .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
+        win.view
+            .debug_console
+            .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
+        win.view
+            .prompt_overlay
+            .set_clipboard_backend(Arc::clone(&win.clipboard_backend));
         win.wire_extensions_clipboard();
+        win.register_phase_builtin_commands();
+        win.register_phase4_default_keybindings();
+        win.register_phase5_default_keybindings();
         win.sync_configuration();
         win.sync_workspace_trust();
         win.sync_focus_context_keys();
+        win.sync_live_status_bar_items();
         win
+    }
+
+    fn register_phase_builtin_commands(&mut self) {
+        let all_ids = phase4_editor::PHASE4_COMMAND_IDS
+            .iter()
+            .chain(phase5_workbench::PHASE5_COMMAND_IDS.iter())
+            .chain(phase6_dev_git::PHASE6_COMMAND_IDS.iter());
+        for &cmd_id in all_ids {
+            if self.commands.has_command(cmd_id) {
+                continue;
+            }
+            let sink = Arc::clone(&self.command_sink);
+            let id_owned = cmd_id.to_string();
+            let disp = self.commands.register(cmd_id, move |_args| {
+                let suppressed = sink.suppress_command.lock().as_deref() == Some(id_owned.as_str());
+                if !suppressed {
+                    sink.pending_commands.lock().push(id_owned.clone());
+                }
+                Ok(serde_json::Value::Null)
+            });
+            self.builtin_command_disposables.add_boxed(disp);
+        }
     }
 
     pub fn with_text_measurer(mut self, measurer: SharedTextMeasurer) -> Self {
@@ -1150,6 +1281,52 @@ impl WorkbenchWindow {
                 }
                 self.view.notifications.dismiss_local(&id);
             }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id == "builtin:scm.discardConfirm" => {
+                self.view.notifications.dismiss_local(id);
+                if action_title.eq_ignore_ascii_case("Discard Changes")
+                    || action_title.eq_ignore_ascii_case("Delete File")
+                {
+                    if let Ok(Some(path)) = self.view.scm_view.confirm_pending_discard() {
+                        let abs = self.resolve_scm_path(&path);
+                        let _ = self.refresh_open_file_from_disk(&abs);
+                        self.after_git_ref_mutation();
+                    }
+                } else {
+                    self.view.scm_view.cancel_pending_discard();
+                }
+            }
+            NotificationUiAction::Dismiss { ref id } if id == "builtin:scm.discardConfirm" => {
+                self.view.notifications.dismiss_local(id);
+                self.view.scm_view.cancel_pending_discard();
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
+            } if id.starts_with("builtin:explorer.trashFallback:") => {
+                self.view.notifications.dismiss_local(id);
+                if action_title.eq_ignore_ascii_case("Delete Permanently") {
+                    if let Some(raw_path) = id.strip_prefix("builtin:explorer.trashFallback:") {
+                        let p = PathBuf::from(raw_path);
+                        let ok = if p.is_dir() {
+                            std::fs::remove_dir_all(&p).is_ok()
+                        } else {
+                            std::fs::remove_file(&p).is_ok()
+                        };
+                        if ok {
+                            self.view.editor_area.close_tabs_for_path(&p);
+                            self.view
+                                .explorer
+                                .model
+                                .sync_from_workspace(&self.view.workspace);
+                            self.notify_did_delete_files(&[p]);
+                            self.request_scm_refresh();
+                        }
+                    }
+                }
+            }
             NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
                 if id.starts_with("builtin:") =>
             {
@@ -1535,6 +1712,15 @@ impl WorkbenchWindow {
         self.view
             .scm_view
             .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
+        self.view
+            .debug_sidebar
+            .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
+        self.view
+            .debug_console
+            .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
+        self.view
+            .prompt_overlay
+            .set_clipboard_backend(Arc::clone(&self.clipboard_backend));
         self.wire_extensions_clipboard();
         self.clipboard_wired_keys.clear();
         self.wire_clipboard_on_open_editors();
@@ -1568,6 +1754,7 @@ impl WorkbenchWindow {
         client.add_event_listener(move |msg| {
             queue.lock().push(msg.clone());
         });
+        self.view.debug_sidebar.attach_dap_client(&client);
         self.wire_debug_custom_request_handler(Arc::clone(&client));
         self.dap_client = Some(client);
     }
@@ -2269,8 +2456,15 @@ impl WorkbenchWindow {
             ed.set_inline_blame_enabled(inline_enabled);
             ed.smooth_scrolling = smooth_scrolling;
         });
+        self.sync_auto_save_config();
+        self.sync_phase4_editor_settings();
+        self.sync_phase5_configuration();
         self.sync_font_and_zoom_config();
         self.sync_window_title();
+        self.sync_live_status_bar_items();
+        if self.config.revision() != self.synced_config_revision {
+            self.notify_lsp_configuration_changed();
+        }
         self.synced_config_revision = self.config.revision();
         self.last_config_sync_fingerprint = Some(self.current_config_sync_fingerprint());
     }
@@ -2422,6 +2616,19 @@ impl WorkbenchWindow {
 
     pub fn open_settings(&mut self) {
         self.view.open_settings(Some(self.config.clone()));
+        let ws_folders: Vec<(String, PathBuf)> = self
+            .view
+            .workspace
+            .folders()
+            .iter()
+            .map(|f| (f.name.clone(), f.path.clone()))
+            .collect();
+        let ws_settings_path = self
+            .view
+            .workspace
+            .folders()
+            .first()
+            .map(|f| f.path.join(".vscode").join("settings.json"));
         if let Some(sv) = self
             .view
             .editor_area
@@ -2429,11 +2636,13 @@ impl WorkbenchWindow {
             .get_mut("rustcode://settings")
         {
             sv.set_settings_path(self.user_settings_path.clone());
+            sv.set_workspace_settings_path(ws_settings_path);
+            sv.set_workspace_folders(ws_folders);
             if !self.contributed_settings_items.is_empty() {
                 sv.state
                     .register_extension_settings(self.contributed_settings_items.clone());
-                sv.sync_from_config(&self.config);
             }
+            sv.sync_from_config(&self.config);
         }
         self.sync_focus_context_keys();
         self.sync_configuration();
@@ -2498,6 +2707,7 @@ impl WorkbenchWindow {
             }
         }
         self.context_keys.set_bool("isWorkspaceTrusted", trusted);
+        self.sync_live_context_keys();
         self.view.cached_context_keys = Some(self.context_keys.clone());
     }
 
@@ -2562,6 +2772,7 @@ impl WorkbenchWindow {
             self.view.layout.sidebar_visible
                 && self.view.layout.active_sidebar_view.ends_with("search"),
         );
+        self.sync_live_context_keys();
     }
 
     pub fn sync_output_channels(&mut self) {
@@ -3601,6 +3812,7 @@ impl WorkbenchWindow {
             .collect();
         for (uri, lang) in closed {
             self.tracked_documents.remove(&uri);
+            self.unregister_closed_document_for_autosave(&uri);
             if let Some(bridge) = &self.language_bridge {
                 bridge.did_close_document_sync(&uri, &lang);
             }
@@ -3624,6 +3836,7 @@ impl WorkbenchWindow {
                 None => {
                     self.tracked_documents
                         .insert(uri.clone(), (lang_id.clone(), version_id));
+                    self.register_open_document_for_autosave(&uri);
                     if let Some(bridge) = &self.language_bridge {
                         bridge.did_open_document_sync(&uri, &lang_id, version_id as i32, &text);
                     }
@@ -3632,6 +3845,7 @@ impl WorkbenchWindow {
                 Some((_, prev_ver)) if prev_ver != version_id => {
                     self.tracked_documents
                         .insert(uri.clone(), (lang_id.clone(), version_id));
+                    self.notify_document_edited_for_autosave(&uri);
                     if let Some(bridge) = &self.language_bridge {
                         bridge.did_change_document_sync(&uri, &lang_id, version_id as i32, &text);
                     }
@@ -3642,7 +3856,10 @@ impl WorkbenchWindow {
         }
         for (uri, lang_id, line_count) in changed_docs {
             self.trigger_document_annotations(&uri, &lang_id, line_count);
+            self.trigger_lsp_folding_ranges(&uri, &lang_id);
+            self.trigger_pull_diagnostics(&uri, &lang_id);
             self.validate_json_document_if_applicable(&uri);
+            self.refresh_builtin_language_intel_for_uri(&uri);
         }
 
         let active_uri = self
@@ -3655,10 +3872,27 @@ impl WorkbenchWindow {
             .filter(|u| self.view.editor_area.any_editor_for_uri(u).is_some());
 
         if active_uri != self.tracked_active_uri {
+            if let Some(prev_uri) = self.tracked_active_uri.clone() {
+                if rustcode_platform::is_file_uri(&prev_uri) {
+                    let prev_path = rustcode_platform::file_uri_to_path(&prev_uri);
+                    self.on_editor_focus_lost(&prev_path);
+                }
+            }
             self.tracked_active_uri = active_uri.clone();
             if let Some(bridge) = &self.language_bridge {
                 bridge.did_change_active_editor(active_uri.as_deref());
             }
+            if let Some(ref uri) = active_uri {
+                if self.view.explorer.auto_reveal != crate::explorer::AutoRevealMode::False
+                    && rustcode_platform::is_file_uri(uri)
+                {
+                    let path = rustcode_platform::file_uri_to_path(uri);
+                    self.view.explorer.reveal_path(&path, None);
+                }
+            }
+            self.sync_active_editor_outline();
+            self.sync_active_editor_git_gutter();
+            self.sync_live_status_bar_items();
         }
         self.push_tab_groups_to_bridge();
         self.sync_backups();
@@ -3993,7 +4227,10 @@ impl WorkbenchWindow {
                 let current = self.view.scm_view.git_backend.as_ref();
                 if current.is_some_and(|backend| backend.root() == repo.root) {
                     self.view.scm_view.repo = repo;
+                    self.view.scm_view.refresh_graph_and_sync_status();
                     self.view.sync_scm_status_bar();
+                    self.sync_active_editor_git_gutter();
+                    self.sync_live_status_bar_items();
                     updated = true;
                 }
             }
@@ -4007,9 +4244,12 @@ impl WorkbenchWindow {
                 {
                     self.view.scm_view.set_git_backend(backend);
                     self.view.scm_view.repo = repo;
+                    self.view.scm_view.refresh_graph_and_sync_status();
                     self.view.sync_scm_status_bar();
                     self.invalidate_git_caches();
                     self.sync_git_blame_and_timeline();
+                    self.sync_active_editor_git_gutter();
+                    self.sync_live_status_bar_items();
                     updated = true;
                 }
             }
@@ -4071,6 +4311,35 @@ impl WorkbenchWindow {
         if self.sync_all_reporting_change() {
             changed = true;
         }
+        // Phase 4: AutoSave timer tick (`afterDelay` only when enabled; default is `"off"`).
+        if self.tick_auto_save() > 0 {
+            changed = true;
+        }
+        // Phase 5: Disk hot-reload of settings.json / keybindings.json runs automatically on
+        // `ConfigurationFileWatcher`'s background thread, bumping `self.config.revision()` which
+        // `sync_configuration_if_needed()` picks up on the next poll tick.
+        // Phase 6: Wire & drain LSP Server->Client events, DAP extended/reverse requests,
+        // Hierarchy lazy-load, SCM extended actions, Diff actions, Settings/Keybindings UI actions.
+        self.wire_all_attached_lsp_clients();
+        if self.drain_lsp_server_events() {
+            changed = true;
+        }
+        if self.poll_dap_extended() {
+            changed = true;
+        }
+        self.drain_hierarchy_lazy_requests();
+        self.drain_scm_extended_actions();
+        self.sync_active_diff_editor_actions();
+        self.process_settings_ui_open_json_requests();
+        self.process_keybindings_extended_actions();
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        if self.view.notifications.tick_toasts(now_ms) > 0 {
+            changed = true;
+        }
+        self.sync_live_status_bar_items();
         report_slow("background poll", started);
         changed
     }
@@ -4101,9 +4370,12 @@ impl WorkbenchWindow {
             return true;
         }
         if !self.pending_lsp_results.lock().is_empty()
+            || !self.pending_lsp_server_events.lock().is_empty()
             || !self.pending_dap_events.lock().is_empty()
             || !self.pending_dap_snapshots.lock().is_empty()
+            || !self.pending_dap_async_results.lock().is_empty()
             || self.dap_client.is_some()
+            || self.auto_save.next_deadline().is_some()
             || !self.command_sink.pending_commands.lock().is_empty()
             || self.notebook_runs.is_active()
             || self.remote_views.is_listing_containers()
@@ -4158,6 +4430,7 @@ impl WorkbenchWindow {
         for candidate in [
             self.next_search_deadline(),
             self.next_marketplace_wake_deadline(),
+            self.auto_save.next_deadline(),
         ]
         .into_iter()
         .flatten()
@@ -4355,9 +4628,11 @@ impl WorkbenchWindow {
         if bridge.lsp_manager.get_config(lang_id).is_none() {
             return;
         }
-        if bridge.lsp_manager.get_client(lang_id).is_some()
-            || bridge.lsp_manager.is_language_failed(lang_id)
-        {
+        if let Some(existing_client) = bridge.lsp_manager.get_client(lang_id) {
+            self.wire_lsp_client_handlers(lang_id, &existing_client);
+            return;
+        }
+        if bridge.lsp_manager.is_language_failed(lang_id) {
             return;
         }
         let ws_root = self.workspace_root_for_uri(Some(uri));
@@ -4495,6 +4770,7 @@ impl WorkbenchWindow {
         self.invalidate_git_caches();
         self.sync_workspace_backup_root();
         self.sync_workspace_trust();
+        self.apply_workspace_after_folder_change();
         self.sync_configuration();
         self.sync_focus_context_keys();
         self.sync_git_blame_and_timeline();
@@ -4512,6 +4788,22 @@ impl WorkbenchWindow {
 
     fn open_path_inner(&mut self, path: &Path, is_preview: bool) -> bool {
         let cleaned = rustcode_platform::strip_windows_verbatim_prefix(path.to_path_buf());
+        if cleaned
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("code-workspace"))
+            && cleaned.is_file()
+        {
+            return self.open_workspace_file(&cleaned).is_ok();
+        }
+        if cleaned
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("code-search"))
+            && cleaned.is_file()
+        {
+            return self.open_code_search_file(&cleaned);
+        }
         let uri = self
             .view
             .editor_area
@@ -4529,8 +4821,16 @@ impl WorkbenchWindow {
             return true;
         }
 
-        match TextDocument::open_sync(&self.file_system, &cleaned) {
+        let auto_guess = self
+            .config
+            .get_for_resource::<bool>("files.autoGuessEncoding", Some(&cleaned))
+            .unwrap_or(false);
+        match TextDocument::open_or_binary_sync(&self.file_system, &cleaned, None, auto_guess) {
             Ok(decoded_doc) => {
+                if decoded_doc.is_binary {
+                    self.open_binary_document_viewer(&uri, &title, decoded_doc, is_preview);
+                    return true;
+                }
                 let content = decoded_doc.text();
                 let encoding = decoded_doc.encoding();
                 let meta = decoded_doc.metadata.clone();
@@ -4546,6 +4846,7 @@ impl WorkbenchWindow {
                         }
                     }
                 });
+                self.sync_live_status_bar_items();
                 true
             }
             Err(_) => {
@@ -4813,10 +5114,11 @@ impl WorkbenchWindow {
         if let Some(prev) = self.search_job.take() {
             prev.cancel();
         }
+        let open_buffers = self.collect_open_editor_buffers();
         if !self.should_run_search_in_background() {
             self.view
                 .search_view
-                .execute_search(self.view.workspace.folders());
+                .execute_search_with_buffers(self.view.workspace.folders(), &open_buffers);
             return;
         }
         let generation = self.view.search_view.begin_background_search();
@@ -4826,7 +5128,13 @@ impl WorkbenchWindow {
         let folders = self.view.workspace.folders().to_vec();
         let query = self.view.search_view.query.clone();
         let wake = self.wake_callback.clone();
-        self.search_job = Some(SearchJob::spawn_with_wake(generation, folders, query, wake));
+        self.search_job = Some(SearchJob::spawn_with_buffers(
+            generation,
+            folders,
+            query,
+            open_buffers,
+            wake,
+        ));
     }
 
     /// Advance debounced auto-search timers and collect finished background search results.
@@ -4982,6 +5290,24 @@ impl WorkbenchWindow {
             }
         }
 
+        // Capture pre-replace snapshots for cross-file WorkspaceUndoStack before mutating disk/buffers.
+        let mut pre_snapshots: Vec<(PathBuf, String)> = Vec::new();
+        for wf in &workspace_matching_files {
+            if skipped.iter().any(|s| rustcode_platform::paths_equivalent(s, wf)) {
+                continue;
+            }
+            if let Ok(before) = std::fs::read_to_string(wf) {
+                pre_snapshots.push((wf.clone(), before));
+            }
+        }
+        for dirty_p in &dirty_paths {
+            if let Some(uri) = self.view.editor_area.find_open_tab_uri_for_path(dirty_p) {
+                if let Some(ed) = self.view.editor_area.any_editor_for_uri(&uri) {
+                    pre_snapshots.push((dirty_p.clone(), ed.text()));
+                }
+            }
+        }
+
         let mut outcome = replace_in_workspace_with_options(
             self.view.workspace.folders(),
             &self.view.search_view.query,
@@ -5002,6 +5328,26 @@ impl WorkbenchWindow {
                     outcome.modified_files.push(dirty_out);
                 }
             }
+        }
+
+        if !outcome.modified_files.is_empty() {
+            let mut undo_changes: Vec<(String, String, String)> = Vec::new();
+            for mf in &outcome.modified_files {
+                if let Some((_, before)) = pre_snapshots
+                    .iter()
+                    .find(|(p, _)| rustcode_platform::paths_equivalent(p, &mf.file_path))
+                {
+                    undo_changes.push((
+                        rustcode_platform::path_to_file_uri(&mf.file_path),
+                        before.clone(),
+                        mf.updated_content.clone(),
+                    ));
+                }
+            }
+            self.record_workspace_undo_transaction(
+                format!("Replace All '{}'", self.view.search_view.query.query),
+                undo_changes,
+            );
         }
 
         self.view.search_view.last_error = None;
@@ -5267,6 +5613,8 @@ impl WorkbenchWindow {
                 self.view
                     .editor_area
                     .sync_breadcrumbs(Some(&self.view.workspace));
+                let resolved_path = self.resolve_scm_path(path);
+                self.configure_diff_editor_for_uri(&path_str, Some(resolved_path));
                 self.view.focused_region = FocusedRegion::Editor;
                 self.sync_focus_context_keys();
             }
@@ -5473,6 +5821,14 @@ impl WorkbenchWindow {
     }
 
     pub async fn start_debug_session(&mut self, config_index: Option<usize>) -> Result<(), String> {
+        self.start_debug_session_full(config_index).await
+    }
+
+    #[allow(dead_code)]
+    async fn start_debug_session_legacy(
+        &mut self,
+        config_index: Option<usize>,
+    ) -> Result<(), String> {
         if !self.is_workspace_trusted() {
             self.pending_trust_action = Some(PendingTrustAction::RunDebugSession(config_index));
             self.push_restricted_action_prompt("Debugging (launch.json)");
@@ -6212,11 +6568,24 @@ impl WorkbenchWindow {
         count
     }
 
-    fn trigger_hover_at(&self, uri: String, lang_id: String, pos: Position) {
+    fn trigger_hover_at(&mut self, uri: String, lang_id: String, pos: Position) {
+        let has_lsp = self.language_bridge.as_ref().is_some_and(|b| {
+            b.lsp_manager.get_client(&lang_id).is_some()
+                || !b
+                    .provider_registry
+                    .get_providers_for_language(ProviderType::Hover, &lang_id)
+                    .is_empty()
+        });
+        if !has_lsp {
+            self.trigger_builtin_hover_fallback(&uri, &lang_id, pos);
+            return;
+        }
         let Some(bridge) = self.language_bridge.clone() else {
+            self.trigger_builtin_hover_fallback(&uri, &lang_id, pos);
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.trigger_builtin_hover_fallback(&uri, &lang_id, pos);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
@@ -6689,14 +7058,27 @@ impl WorkbenchWindow {
         });
     }
 
-    fn trigger_completions_at(&self, pos: Position, trigger_char: Option<char>) {
+    fn trigger_completions_at(&mut self, pos: Position, trigger_char: Option<char>) {
         let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
             return;
         };
+        let has_lsp = self.language_bridge.as_ref().is_some_and(|b| {
+            b.lsp_manager.get_client(&lang_id).is_some()
+                || !b
+                    .provider_registry
+                    .get_providers_for_language(ProviderType::Completion, &lang_id)
+                    .is_empty()
+        });
+        if !has_lsp {
+            self.trigger_builtin_completions_fallback(&uri, &lang_id, pos, trigger_char);
+            return;
+        }
         let Some(bridge) = self.language_bridge.clone() else {
+            self.trigger_builtin_completions_fallback(&uri, &lang_id, pos, trigger_char);
             return;
         };
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            self.trigger_builtin_completions_fallback(&uri, &lang_id, pos, trigger_char);
             return;
         };
         let queue = Arc::clone(&self.pending_lsp_results);
@@ -7138,6 +7520,39 @@ impl WorkbenchWindow {
             .active_tab()
             .map(|t| t.uri.clone());
         if let Some(ref uri) = active_uri {
+            // Editable DiffEditorView save -> write modified side to backing file & sync open editor.
+            if self.view.editor_area.diff_editors.contains_key(uri) {
+                return self.save_active_diff_editor();
+            }
+            // Live SearchEditorView save -> serialize `.code-search` document to backing path.
+            if let Some(se) = self.view.search_editors.get_mut(uri) {
+                if rustcode_platform::is_file_uri(uri) {
+                    let target = rustcode_platform::file_uri_to_path(uri);
+                    let serialized = se.doc.serialize();
+                    if self.file_system.write_atomic_sync(&target, &serialized).is_ok() {
+                        self.record_local_history_snapshot(
+                            &target,
+                            &serialized,
+                            Some("Search Editor Saved"),
+                        );
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Editable 3-Way MergeEditorView save -> reconcile result editor & write to file_path.
+            if let Some(mv) = self.view.editor_area.merge_editors.get_mut(uri) {
+                let _ = mv.reconcile_result_editor_edits();
+                let target = mv.model.file_path.clone();
+                let text = mv.result_editor.text();
+                if self.file_system.write_atomic_sync(&target, &text).is_ok() {
+                    self.record_local_history_snapshot(&target, &text, Some("Merge Saved"));
+                    let _ = self.refresh_open_file_from_disk(&target);
+                    self.sync_active_editor_git_gutter();
+                    return true;
+                }
+                return false;
+            }
             self.apply_will_save_edits_sync(uri, 1);
             if let Some(bridge) = self.language_bridge.clone() {
                 if bridge.vfs_manager.has_file_system_scheme(uri) {
@@ -7187,32 +7602,50 @@ impl WorkbenchWindow {
             if let Some(uri) = active_uri {
                 self.backup_service.remove_backup(&uri);
                 self.validate_json_document_if_applicable(&uri);
-                let lang_opt = self
+                let saved_info = self
                     .view
                     .editor_area
                     .any_editor_for_uri(&uri)
-                    .and_then(|ed| ed.document.as_ref())
-                    .map(|d| d.read().language_id.clone());
+                    .map(|ed| {
+                        let lang = ed
+                            .document
+                            .as_ref()
+                            .map(|d| d.read().language_id.clone());
+                        let path = ed
+                            .document
+                            .as_ref()
+                            .and_then(|d| d.read().path.clone())
+                            .or_else(|| {
+                                rustcode_platform::is_file_uri(&uri)
+                                    .then(|| rustcode_platform::file_uri_to_path(&uri))
+                            });
+                        (lang, path, ed.text())
+                    });
+                let (lang_opt, saved_path_opt, saved_text) = match saved_info {
+                    Some((l, p, t)) => (l, p, t),
+                    None => (None, None, String::new()),
+                };
+                if let Some(saved_path) = saved_path_opt {
+                    self.record_local_history_snapshot(&saved_path, &saved_text, Some("File Saved"));
+                }
                 if let Some(bridge) = &self.language_bridge {
                     bridge.did_save_document_sync(&uri);
                     if let Some(lang) = lang_opt {
                         if let Some(client) = bridge.lsp_manager.get_client(&lang) {
                             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                                 let uri_owned = uri.clone();
+                                let text_owned = saved_text;
                                 handle.spawn(async move {
-                                    let _ = client
-                                        .send_notification(
-                                            "textDocument/didSave",
-                                            serde_json::json!({
-                                                "textDocument": { "uri": uri_owned }
-                                            }),
-                                        )
-                                        .await;
+                                    let _ = client.did_save(&uri_owned, Some(&text_owned)).await;
                                 });
                             }
                         }
                     }
                 }
+                self.refresh_builtin_language_intel_for_uri(&uri);
+                self.sync_active_editor_outline();
+                self.sync_active_editor_git_gutter();
+                self.sync_live_status_bar_items();
             }
             self.sync_document_lifecycle();
         }
@@ -7450,16 +7883,31 @@ impl WorkbenchWindow {
 
         self.sync_focus_context_keys();
 
-        // 1. If key down, check keybindings evaluation first (unless modal overlay, popup menu, or explorer inline input is open)
+        // 1. If key down, check Zen Mode double-Esc & keybindings evaluation first
+        // (unless modal overlay, popup menu, statusbar picker, or explorer inline input is open)
         if !self.view.is_command_palette_open
             && !self.view.is_prompt_open()
             && !self.view.notifications.has_modal()
             && !self.view.is_explorer_input_active()
             && !self.view.context_menu.is_open
+            && !self.view.activity_bar.is_popup_open()
+            && !self.view.status_bar.has_overlay_open()
+            && !self.view.peek_hierarchy.is_open
+            && !self.view.gutter_diff_peek.is_open
             && !self.view.title_bar.is_dropdown_open()
             && !self.view.editor_area.is_breadcrumb_picker_open()
         {
             if let InputEvent::KeyDown(key_ev) = event {
+                if self.view.layout.zen_mode
+                    && key_ev.key == rustcode_platform::render::KeyCode::Escape
+                    && !key_ev.modifiers.ctrl
+                    && !key_ev.modifiers.alt
+                    && !key_ev.modifiers.shift
+                    && !key_ev.modifiers.meta
+                    && self.handle_zen_mode_escape()
+                {
+                    return EventResult::Consumed;
+                }
                 let is_fn_key = matches!(
                     key_ev.key,
                     rustcode_platform::render::KeyCode::F1
@@ -7496,25 +7944,32 @@ impl WorkbenchWindow {
                             && !key_ev.modifiers.alt
                             && !key_ev.modifiers.meta));
                 if !suppress_for_ext_search {
-                    let combo = key_ev.to_key_combo();
                     self.sync_when_context_keys();
-                    if let Some((cmd_id, args)) =
-                        self.keybindings.handle_key_with_args(&combo, &self.context_keys)
-                    {
-                        if self.is_command_enabled(&cmd_id) {
-                            if let Some(arg_val) = args {
-                                let arg_vec = match arg_val {
-                                    serde_json::Value::Array(arr) => arr,
-                                    other => vec![other],
-                                };
-                                self.execute_ext_or_builtin_command(&cmd_id, arg_vec);
-                            } else {
-                                self.execute_command_from_dispatch(&cmd_id);
-                                self.handle_builtin_command_effects(&cmd_id);
+                    match self.resolve_keybinding_with_scan_code(&key_ev.to_key_combo()) {
+                        rustcode_platform::keybindings::KeyDispatchResult::Command {
+                            command: cmd_id,
+                            args,
+                        } => {
+                            if self.is_command_enabled(&cmd_id) {
+                                if let Some(arg_val) = args {
+                                    let arg_vec = match arg_val {
+                                        serde_json::Value::Array(arr) => arr,
+                                        other => vec![other],
+                                    };
+                                    self.execute_ext_or_builtin_command(&cmd_id, arg_vec);
+                                } else {
+                                    self.execute_command_from_dispatch(&cmd_id);
+                                    self.handle_builtin_command_effects(&cmd_id);
+                                }
+                                self.sync_all();
+                                self.sync_live_status_bar_items();
                             }
-                            self.sync_all();
+                            return EventResult::Consumed;
                         }
-                        return EventResult::Consumed;
+                        rustcode_platform::keybindings::KeyDispatchResult::MoreChords { .. } => {
+                            return EventResult::Consumed;
+                        }
+                        rustcode_platform::keybindings::KeyDispatchResult::NoMatch => {}
                     }
                 }
             }
@@ -7647,7 +8102,7 @@ impl WorkbenchWindow {
             }
         }
 
-        if matches!(event, InputEvent::MouseMove(_)) {
+        if let InputEvent::MouseMove(mm) = event {
             let hover_pos = self
                 .view
                 .editor_area
@@ -7657,12 +8112,43 @@ impl WorkbenchWindow {
                 (Some((uri, lang)), Some(pos)) => {
                     if self.last_hover_request.as_ref() != Some(&(uri.clone(), pos)) {
                         self.last_hover_request = Some((uri.clone(), pos));
-                        self.trigger_hover_at(uri, lang, pos);
+                        if self.view.debug_sidebar.session.is_active
+                            && self.view.debug_sidebar.session.is_paused
+                        {
+                            let expr = self
+                                .view
+                                .editor_area
+                                .active_editor()
+                                .and_then(|ed| {
+                                    let line = ed.buffer.read().get_line_content(pos.line)?;
+                                    let chars: Vec<char> = line.chars().collect();
+                                    let col = pos.column.min(chars.len());
+                                    let is_ident =
+                                        |c: char| c.is_alphanumeric() || c == '_' || c == '.';
+                                    let mut start = col;
+                                    while start > 0 && is_ident(chars[start - 1]) {
+                                        start -= 1;
+                                    }
+                                    let mut end = col;
+                                    while end < chars.len() && is_ident(chars[end]) {
+                                        end += 1;
+                                    }
+                                    (end > start)
+                                        .then(|| chars[start..end].iter().collect::<String>())
+                                })
+                                .unwrap_or_default();
+                            if !expr.is_empty() {
+                                self.trigger_debug_hover_eval(&expr, mm.position);
+                            }
+                        } else {
+                            self.trigger_hover_at(uri, lang, pos);
+                        }
                     }
                 }
                 _ => {
                     if self.last_hover_request.is_some() {
                         self.last_hover_request = None;
+                        self.view.debug_hover.hide();
                         if let Some(ed) = self.view.editor_area.active_editor_mut() {
                             let had_hover = ed.lsp_hover.is_some();
                             ed.clear_lsp_hover();
@@ -7683,6 +8169,7 @@ impl WorkbenchWindow {
                     if let Some((_uri, lang)) = self.active_editor_uri_and_lang() {
                         let typed_char = match key_ev.key {
                             rustcode_platform::render::KeyCode::Char(c) => Some(c),
+                            rustcode_platform::render::KeyCode::Enter => Some('\n'),
                             _ => key_ev
                                 .text
                                 .as_deref()
@@ -7691,7 +8178,7 @@ impl WorkbenchWindow {
                         let is_trigger = typed_char.is_some_and(|ch| {
                             self.language_bridge.as_ref().is_some_and(|b| {
                                 b.lsp_manager.get_trigger_characters(&lang).contains(&ch)
-                            })
+                            }) || matches!(ch, '.' | ':' | '<' | '/')
                         });
                         if is_trigger {
                             if let Some(pos) = self
@@ -7717,10 +8204,178 @@ impl WorkbenchWindow {
                                 ed.clear_signature_help();
                             }
                         }
+                        if let Some(ch) = typed_char {
+                            if matches!(ch, '}' | ';' | '\n') {
+                                if let Some(pos) = self
+                                    .view
+                                    .editor_area
+                                    .active_editor()
+                                    .map(|ed| ed.primary_position())
+                                {
+                                    self.trigger_on_type_formatting(pos, ch);
+                                }
+                            }
+                            if matches!(
+                                lang.as_str(),
+                                "html" | "xml" | "javascriptreact" | "typescriptreact"
+                            ) && (ch.is_alphanumeric() || matches!(ch, '<' | '>'))
+                            {
+                                if let Some(pos) = self
+                                    .view
+                                    .editor_area
+                                    .active_editor()
+                                    .map(|ed| ed.primary_position())
+                                {
+                                    self.trigger_linked_editing_at(pos);
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
+
+        // 3c. Drain Phase 4/5/6 live widget actions (StatusBar picker, Git Gutter Peek,
+        // Peek Hierarchy, Problems, Explorer Extended, Search Editor, Disassembly/Memory,
+        // Format Selection, Diff Hunk actions, Settings Open JSON, Keybindings, SCM, DAP)
+        if let Some(picker_res) = self.view.status_bar.take_picker_result() {
+            self.handle_status_bar_picker_result(picker_res);
+        }
+        if let Some(line_1based) = self.view.pending_git_gutter_peek_line.take() {
+            self.open_gutter_diff_peek_at_line(line_1based);
+        }
+        if let Some(peek_act) = self.view.peek_hierarchy.take_last_action() {
+            self.handle_peek_hierarchy_action(peek_act);
+        }
+        if let Some(gutter_act) = self.view.gutter_diff_peek.last_action.take() {
+            self.handle_gutter_diff_peek_action(gutter_act);
+        }
+        if let Some(prob_act) = self.view.problems_panel.last_action.take() {
+            self.handle_problems_action(prob_act);
+        }
+        if let Some(ext_act) = self.view.explorer.last_extended_action.take() {
+            self.handle_explorer_extended_action(ext_act);
+        }
+        if let Some(active_uri) = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+            .map(|t| t.uri.clone())
+        {
+            if let Some(se_act) = self
+                .view
+                .search_editors
+                .get_mut(&active_uri)
+                .and_then(|se| se.take_last_action())
+            {
+                self.handle_search_editor_action(&active_uri, se_act);
+            }
+            if let Some(disasm_act) = self
+                .view
+                .disassembly_views
+                .get_mut(&active_uri)
+                .and_then(|dv| dv.last_action.take())
+            {
+                match disasm_act {
+                    crate::debug::views::DisassemblyAction::ToggleAddressBreakpoint {
+                        address,
+                        enabled,
+                    } => {
+                        if let Some(client) = self.dap_client.clone() {
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                let bps = if enabled {
+                                    serde_json::json!([{ "instructionReference": address }])
+                                } else {
+                                    serde_json::json!([])
+                                };
+                                handle.spawn(async move {
+                                    let _ = client
+                                        .send_request(
+                                            "setInstructionBreakpoints",
+                                            Some(serde_json::json!({ "breakpoints": bps })),
+                                        )
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                    crate::debug::views::DisassemblyAction::SelectInstruction { .. } => {}
+                    crate::debug::views::DisassemblyAction::Refresh { memory_reference } => {
+                        self.open_disassembly_view(&memory_reference);
+                    }
+                }
+            }
+            if let Some(mem_act) = self
+                .view
+                .memory_views
+                .get_mut(&active_uri)
+                .and_then(|mv| mv.last_action.take())
+            {
+                match mem_act {
+                    crate::debug::views::MemoryViewAction::WriteMemory {
+                        memory_reference,
+                        offset,
+                        base64_data,
+                        ..
+                    } => {
+                        if let Some(client) = self.dap_client.clone() {
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                handle.spawn(async move {
+                                    let _ = client
+                                        .write_memory(
+                                            &memory_reference,
+                                            Some(offset),
+                                            &base64_data,
+                                            None,
+                                        )
+                                        .await;
+                                });
+                            }
+                        }
+                    }
+                    crate::debug::views::MemoryViewAction::ReadMemory {
+                        memory_reference,
+                        offset,
+                        count,
+                    } => {
+                        if let Some(client) = self.dap_client.clone() {
+                            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                                let queue = Arc::clone(&self.pending_dap_async_results);
+                                handle.spawn(async move {
+                                    if let Ok(resp) = client
+                                        .read_memory(&memory_reference, Some(offset), count)
+                                        .await
+                                    {
+                                        queue.lock().push(
+                                            phase6_dev_git::PendingDapAsyncResult::MemoryRead {
+                                                memory_reference,
+                                                response: resp,
+                                            },
+                                        );
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(fmt_range) = self
+            .view
+            .editor_area
+            .active_editor_mut()
+            .and_then(|ed| ed.take_format_selection_request())
+        {
+            self.trigger_range_formatting(fmt_range);
+        }
+        self.sync_active_diff_editor_actions();
+        self.process_settings_ui_open_json_requests();
+        self.process_keybindings_extended_actions();
+        self.drain_scm_extended_actions();
+        self.drain_hierarchy_lazy_requests();
+        self.poll_dap_extended();
 
         if let Some(search_act) = self.view.search_view.last_action.take() {
             self.handle_search_action(&search_act);
@@ -7753,6 +8408,8 @@ impl WorkbenchWindow {
         }
         if !is_high_freq_nav {
             self.sync_window_title();
+            self.sync_active_editor_outline();
+            self.sync_live_status_bar_items();
         }
 
         res
@@ -7766,9 +8423,12 @@ impl WorkbenchWindow {
     ) {
         match action {
             WorkbenchAction::ExecuteCommand(cmd) => {
-                self.execute_command_from_dispatch(&cmd);
-                self.handle_builtin_command_effects(&cmd);
+                if !self.handle_quick_open_dynamic_command(&cmd) {
+                    self.execute_command_from_dispatch(&cmd);
+                    self.handle_builtin_command_effects(&cmd);
+                }
                 self.sync_focus_context_keys();
+                self.sync_live_status_bar_items();
             }
             WorkbenchAction::OpenFile(path) => {
                 let keep_sidebar_focus = self.view.focused_region
@@ -7896,9 +8556,12 @@ impl WorkbenchWindow {
                         .editor_area
                         .sync_breadcrumbs(Some(&self.view.workspace));
                 }
+                let resolved_path = self.resolve_scm_path(&path);
+                self.configure_diff_editor_for_uri(&path_str, Some(resolved_path));
                 self.view.sync_scm_status_bar();
                 self.view.focused_region = FocusedRegion::Editor;
                 self.sync_focus_context_keys();
+                self.sync_live_status_bar_items();
             }
             WorkbenchAction::DebugToolbar(tb) => {
                 self.handle_debug_toolbar_action(&tb);
@@ -9119,7 +9782,7 @@ impl WorkbenchWindow {
                     .set_panel_position(crate::layout::PanelPosition::Right);
             }
             "workbench.action.toggleZenMode" => {
-                self.view.layout.toggle_zen_mode();
+                self.toggle_zen_mode();
             }
             "workbench.action.zoomIn" => {
                 self.view.layout.zoom_in();
@@ -9511,97 +10174,24 @@ impl WorkbenchWindow {
     }
 
     pub fn open_command_palette(&mut self) {
-        let mut items = Vec::new();
-        for cmd_id in self.commands.list_commands() {
-            let keybinding = self.keybindings.lookup_keybinding(&cmd_id);
-            items.push(PaletteItem::command(
-                cmd_id.clone(),
-                Self::format_command_palette_label(&cmd_id),
-                Some("Command".to_string()),
-                keybinding,
-            ));
-        }
-        items.extend(self.active_document_symbol_items());
-
-        let mut palette = CommandPalette::new();
-        palette.set_items(items);
-        palette.open_mode(crate::quickinput::QuickInputMode::Command);
-        self.view.open_command_palette(CommandPaletteView::new(palette));
-        self.sync_focus_context_keys();
+        self.open_quick_input_with_mode(crate::quickinput::QuickInputMode::Command);
     }
 
     pub fn open_quick_open_files(&mut self) {
-        let mut items = Vec::new();
-
-        let files = crate::search::search_files(self.view.workspace.folders(), "", 1000);
-        for file in files {
-            let folder_opt = self.view.workspace.get_folder_for_path(&file);
-            let rel_label = folder_opt
-                .and_then(|f| f.relative_path(&file))
-                .unwrap_or_else(|| file.clone());
-            items.push(PaletteItem::file(file, rel_label.to_string_lossy()));
-        }
-
-        for cmd_id in self.commands.list_commands() {
-            let keybinding = self.keybindings.lookup_keybinding(&cmd_id);
-            items.push(PaletteItem::command(
-                cmd_id.clone(),
-                Self::format_command_palette_label(&cmd_id),
-                Some("Command".to_string()),
-                keybinding,
-            ));
-        }
-
-        items.extend(self.active_document_symbol_items());
-
-        let mut palette = CommandPalette::new();
-        palette.set_items(items);
-        palette.open_mode(crate::quickinput::QuickInputMode::File);
-        self.view.open_command_palette(CommandPaletteView::new(palette));
-        self.sync_focus_context_keys();
+        self.open_quick_input_with_mode(crate::quickinput::QuickInputMode::File);
     }
 
     pub fn open_quick_open_symbols(&mut self) {
-        let mut items = Vec::new();
-        let symbols = crate::search::search_workspace_symbols(self.view.workspace.folders(), "");
-        for s in symbols {
-            let path = rustcode_platform::file_uri_to_path(&s.location.uri);
-            items.push(PaletteItem::symbol(
-                s.name,
-                s.container_name,
-                path,
-                s.location.range.start.line as usize + 1,
-                s.location.range.start.character as usize + 1,
-            ));
-        }
-        items.extend(self.active_document_symbol_items());
-
-        let mut palette = CommandPalette::new();
-        palette.set_items(items);
-        palette.open_mode(crate::quickinput::QuickInputMode::WorkspaceSymbol);
-        self.view.open_command_palette(CommandPaletteView::new(palette));
-        self.sync_focus_context_keys();
+        self.trigger_lsp_workspace_symbols("");
+        self.open_quick_input_with_mode(crate::quickinput::QuickInputMode::WorkspaceSymbol);
     }
 
     pub fn open_goto_line(&mut self) {
-        let mut items = Vec::new();
-        items.extend(self.active_document_symbol_items());
-
-        let mut palette = CommandPalette::new();
-        palette.set_items(items);
-        palette.open_mode(crate::quickinput::QuickInputMode::Line);
-        self.view.open_command_palette(CommandPaletteView::new(palette));
-        self.sync_focus_context_keys();
+        self.open_quick_input_with_mode(crate::quickinput::QuickInputMode::Line);
     }
 
     pub fn open_goto_symbol(&mut self) {
-        let items = self.active_document_symbol_items();
-
-        let mut palette = CommandPalette::new();
-        palette.set_items(items);
-        palette.open_mode(crate::quickinput::QuickInputMode::DocumentSymbol);
-        self.view.open_command_palette(CommandPaletteView::new(palette));
-        self.sync_focus_context_keys();
+        self.open_quick_input_with_mode(crate::quickinput::QuickInputMode::DocumentSymbol);
     }
 
     pub fn open_file(&mut self, uri: &str, title: &str, content: &str, is_preview: bool) {
@@ -9704,9 +10294,11 @@ impl WorkbenchWindow {
                 }
             });
         }
+        self.sync_editor_language_and_snippets(uri);
         self.apply_decorations_to_open_editors();
         self.apply_comments_to_open_editors();
         self.validate_json_document_if_applicable(uri);
+        self.refresh_builtin_language_intel_for_uri(uri);
         self.sync_focus_context_keys();
         self.sync_configuration();
         self.wire_clipboard_on_open_editors();
@@ -9715,7 +10307,10 @@ impl WorkbenchWindow {
             self.ensure_lsp_for_language_and_open(&opened_uri, &opened_lang);
         }
         self.sync_diagnostics();
+        self.sync_active_editor_outline();
+        self.sync_active_editor_git_gutter();
         self.sync_window_title();
+        self.sync_live_status_bar_items();
     }
 
     pub fn save_active_file(&mut self) -> bool {
@@ -9899,12 +10494,33 @@ impl WorkbenchWindow {
     }
 
     pub fn apply_code_action(&mut self, action: &CodeAction) -> bool {
-        let mut executed = false;
-        if let Some(edit) = &action.edit {
-            self.view.editor_area.apply_workspace_edit(edit);
-            executed = true;
+        // Lazy LSP `codeAction/resolve` when the server deferred edit computation.
+        let mut resolved = action.clone();
+        if resolved.edit.is_none() && resolved.command.is_none() {
+            if let (Some((_, lang)), Some(bridge)) =
+                (self.active_editor_uri_and_lang(), self.language_bridge.clone())
+            {
+                if let Some(client) = bridge.lsp_manager.get_client(&lang) {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                            if let Ok(r) = tokio::task::block_in_place(|| {
+                                handle.block_on(client.code_action_resolve(&resolved))
+                            }) {
+                                resolved = r;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        if let Some(cmd) = &action.command {
+        let mut executed = false;
+        if let Some(edit) = &resolved.edit {
+            let applied = self.apply_workspace_edit_with_undo(&resolved.title, edit);
+            let has_edit = edit.changes.as_ref().is_some_and(|c| !c.is_empty())
+                || edit.document_changes.as_ref().is_some_and(|c| !c.is_empty());
+            executed = applied > 0 || has_edit;
+        }
+        if let Some(cmd) = &resolved.command {
             let args = cmd.arguments.clone().map(serde_json::Value::Array);
             self.execute_command_from_dispatch_with_args(&cmd.command, args);
             self.handle_builtin_command_effects(&cmd.command);
@@ -9926,12 +10542,36 @@ impl WorkbenchWindow {
         label: impl Into<String>,
         edit: &WorkspaceEdit,
     ) -> usize {
+        let label_str = label.into();
         let snapshot = self
             .view
             .editor_area
-            .snapshot_files_for_workspace_edit(edit, label);
+            .snapshot_files_for_workspace_edit(edit, label_str.clone());
         let count = self.view.editor_area.apply_workspace_edit(edit);
         if count > 0 {
+            let undo_changes: Vec<(String, String, String)> = snapshot
+                .snapshots
+                .iter()
+                .map(|f| {
+                    let after = self
+                        .view
+                        .editor_area
+                        .any_editor_for_uri(&f.uri)
+                        .map(|ed| ed.text())
+                        .or_else(|| {
+                            f.path
+                                .as_ref()
+                                .and_then(|p| std::fs::read_to_string(p).ok())
+                        })
+                        .unwrap_or_default();
+                    (
+                        f.uri.clone(),
+                        f.previous_content.clone().unwrap_or_default(),
+                        after,
+                    )
+                })
+                .collect();
+            self.record_workspace_undo_transaction(label_str, undo_changes);
             self.workspace_edit_undo.push(snapshot);
             self.sync_document_lifecycle();
             self.sync_configuration();
@@ -9940,16 +10580,24 @@ impl WorkbenchWindow {
     }
 
     pub fn undo_last_workspace_edit(&mut self) -> usize {
-        let Some(entry) = self.workspace_edit_undo.pop() else {
-            return 0;
-        };
-        let restored = self.view.editor_area.restore_workspace_edit_snapshot(&entry);
-        if restored > 0 {
+        let undone_stack = self.undo_workspace_edit_live();
+        if undone_stack > 0 {
+            let _ = self.workspace_edit_undo.pop();
             self.sync_document_lifecycle();
             self.sync_diagnostics();
             self.sync_configuration();
+            return undone_stack;
         }
-        restored
+        if let Some(entry) = self.workspace_edit_undo.pop() {
+            let restored = self.view.editor_area.restore_workspace_edit_snapshot(&entry);
+            if restored > 0 {
+                self.sync_document_lifecycle();
+                self.sync_diagnostics();
+                self.sync_configuration();
+            }
+            return restored;
+        }
+        0
     }
 
     pub fn preview_workspace_edit(&mut self, title: impl Into<String>, edit: WorkspaceEdit) {
@@ -11031,7 +11679,15 @@ impl WorkbenchWindow {
                             });
                         }
                     }
-                    _ => {}
+                    other => {
+                        self.handle_phase6_local_prompt(
+                            other,
+                            PromptUiAction::SubmitQuickPick {
+                                id: String::new(),
+                                value,
+                            },
+                        );
+                    }
                 }
             }
             PromptUiAction::SubmitInputBox { value, .. } => {
@@ -11128,7 +11784,15 @@ impl WorkbenchWindow {
                             None => {}
                         }
                     }
-                    _ => {}
+                    other => {
+                        self.handle_phase6_local_prompt(
+                            other,
+                            PromptUiAction::SubmitInputBox {
+                                id: String::new(),
+                                value,
+                            },
+                        );
+                    }
                 }
             }
             PromptUiAction::SelectQuickPickItem { .. }
@@ -11139,6 +11803,7 @@ impl WorkbenchWindow {
 
     fn after_git_ref_mutation(&mut self) {
         let _ = self.view.refresh_scm();
+        self.view.scm_view.refresh_graph_and_sync_status();
         self.view.sync_scm_status_bar();
         self.invalidate_git_caches();
         let active_paths: Vec<PathBuf> = self
@@ -11151,7 +11816,9 @@ impl WorkbenchWindow {
         for p in active_paths {
             let _ = self.refresh_open_file_from_disk(&p);
         }
+        self.sync_active_editor_git_gutter();
         self.sync_git_blame_and_timeline();
+        self.sync_live_status_bar_items();
     }
 
     pub fn open_merge_editor_for_path(&mut self, path: &Path) {
@@ -11195,8 +11862,11 @@ impl WorkbenchWindow {
         let Some(backend) = self.view.scm_view.git_backend.as_ref().cloned() else {
             return;
         };
-        let result = if let Some(mv) = self.view.editor_area.active_merge_editor() {
-            mv.model.complete_merge(backend.as_ref()).map(|()| mv.model.file_path.clone())
+        let result = if let Some(mv) = self.view.editor_area.active_merge_editor_mut() {
+            mv.reconcile_result_editor_edits();
+            mv.model
+                .complete_merge(backend.as_ref())
+                .map(|()| mv.model.file_path.clone())
         } else {
             return;
         };
@@ -11232,18 +11902,23 @@ impl WorkbenchWindow {
             match command_id {
                 "merge-conflict.accept.current" => {
                     let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptCurrent);
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.incoming" => {
                     let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptIncoming);
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.both" => {
                     let _ = mv.model.set_resolution(cid, ConflictResolution::AcceptBoth);
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.all-current" => {
                     mv.model.accept_all_current();
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.accept.all-incoming" => {
                     mv.model.accept_all_incoming();
+                    mv.sync_result_editor_from_model();
                 }
                 "merge-conflict.next" => {
                     mv.model.next_unresolved();

@@ -1695,31 +1695,28 @@ impl WorkbenchWindow {
     }
 
     pub fn notify_did_create_files(&self, paths: &[PathBuf]) {
-        let Some(bridge) = &self.language_bridge else {
-            return;
-        };
         let uris: Vec<String> = paths
             .iter()
             .map(|p| rustcode_platform::path_to_file_uri(p))
             .collect();
-        bridge.notify_did_create_files(&uris);
+        if let Some(bridge) = &self.language_bridge {
+            bridge.notify_did_create_files(&uris);
+        }
+        self.notify_lsp_file_events(paths, &[], &[]);
     }
 
     pub fn notify_did_delete_files(&self, paths: &[PathBuf]) {
-        let Some(bridge) = &self.language_bridge else {
-            return;
-        };
         let uris: Vec<String> = paths
             .iter()
             .map(|p| rustcode_platform::path_to_file_uri(p))
             .collect();
-        bridge.notify_did_delete_files(&uris);
+        if let Some(bridge) = &self.language_bridge {
+            bridge.notify_did_delete_files(&uris);
+        }
+        self.notify_lsp_file_events(&[], &[], paths);
     }
 
     pub fn notify_did_rename_files(&self, pairs: &[(PathBuf, PathBuf)]) {
-        let Some(bridge) = &self.language_bridge else {
-            return;
-        };
         let uri_pairs: Vec<(String, String)> = pairs
             .iter()
             .map(|(old_p, new_p)| {
@@ -1729,7 +1726,10 @@ impl WorkbenchWindow {
                 )
             })
             .collect();
-        bridge.notify_did_rename_files(&uri_pairs);
+        if let Some(bridge) = &self.language_bridge {
+            bridge.notify_did_rename_files(&uri_pairs);
+        }
+        self.notify_lsp_file_events(&[], pairs, &[]);
     }
 
     pub async fn request_will_create_files(&mut self, paths: &[PathBuf]) -> Value {
@@ -1802,7 +1802,9 @@ impl WorkbenchWindow {
         }
         let open_uris: Vec<String> = self.view.editor_area.editors.keys().cloned().collect();
         for uri in open_uris {
+            self.sync_editor_language_and_snippets(&uri);
             self.validate_json_document_if_applicable(&uri);
+            self.refresh_builtin_language_intel_for_uri(&uri);
         }
     }
 
@@ -2229,9 +2231,19 @@ impl WorkbenchWindow {
         for item in registry.custom_editors() {
             self.register_custom_editor_contribution(item.contribution.clone());
         }
-        for list in registry.views_containers().values() {
+        for (loc_key, list) in registry.views_containers() {
+            let default_loc = if loc_key.eq_ignore_ascii_case("panel") {
+                crate::layout::ViewLocation::Panel
+            } else {
+                crate::layout::ViewLocation::PrimarySidebar
+            };
             for item in list {
                 self.view.register_view_container(item.contribution.clone());
+                let c_id = item.contribution.id.clone();
+                let c_title = item.contribution.title.clone();
+                self.view.layout.mutate(|l| {
+                    l.view_placements.register_view(c_id, c_title, default_loc);
+                });
             }
         }
         for item in registry.views_welcome() {
@@ -2290,8 +2302,10 @@ impl WorkbenchWindow {
             }
         }
 
-        // Re-detect languages and re-validate open JSON files
+        // Propagate contributed LanguageConfigurations & SnippetRegistry to all open editors
+        // and re-detect languages and re-validate open JSON files.
         self.apply_contributed_languages_to_open_editors();
+        self.propagate_snippets_and_lang_configs_to_open_editors();
     }
 
     // ── M2.4 Helper Lookups & Live JSON Schema Validation ───────────────────
@@ -2378,7 +2392,9 @@ impl WorkbenchWindow {
                     }
                 });
             }
+            self.sync_editor_language_and_snippets(&uri);
             self.validate_json_document_if_applicable(&uri);
+            self.refresh_builtin_language_intel_for_uri(&uri);
         }
     }
 

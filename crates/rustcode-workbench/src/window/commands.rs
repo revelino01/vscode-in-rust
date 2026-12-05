@@ -81,62 +81,26 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         "workbench.action.debug.pause" | "debug.pause" => "Debug: Pause",
         "workbench.action.debug.restart" | "debug.restart" => "Debug: Restart",
         "workbench.action.debug.stop" => "Debug: Stop",
-        _ => return None,
+        _ => {
+            return super::phase4_editor::phase4_command_title(command_id)
+                .or_else(|| super::phase5_workbench::phase5_command_title(command_id))
+                .or_else(|| super::phase6_dev_git::phase6_command_title(command_id));
+        }
     })
 }
 
 impl WorkbenchWindow {
-    /// Put the current search results into a new editor, laid out like a search editor.
+    /// Put the current search results into a live `.code-search` Search Editor tab.
     pub(super) fn open_search_results_editor(&mut self) {
-        let search = &self.view.search_view;
-        let results = &search.results;
-        let res_word = if results.total_matches == 1 {
-            "result"
-        } else {
-            "results"
-        };
-        let file_word = if results.file_results.len() == 1 {
-            "file"
-        } else {
-            "files"
-        };
-        let mut text = format!(
-            "# Query: {}\n# {} {} - {} {}\n",
-            search.query.query,
-            results.total_matches,
-            res_word,
-            results.file_results.len(),
-            file_word
-        );
-        for file in &results.file_results {
-            text.push_str(&format!("
-{}:
-", file.relative_path.display()));
-            for found in &file.matches {
-                text.push_str(&format!(
-                    "  {}: {}
-",
-                    found.line_number,
-                    found.line_content.trim_end()
-                ));
-            }
-        }
-        self.new_untitled_file();
-        if let Some(editor) = self.view.editor_area.active_editor_mut() {
-            editor.insert_text(&text);
-            editor.set_primary_position(Position::new(0, 0));
-        }
-        self.view.editor_area.sync_dirty_states();
-        self.sync_document_lifecycle();
+        self.open_live_search_editor(false);
     }
 
     /// Show the Welcome page at startup when nothing was opened and
     /// `workbench.startupEditor` asks for it.
     pub fn show_startup_editor(&mut self) {
-        let wanted = self
-            .config
-            .get::<String>("workbench.startupEditor")
-            .is_some_and(|mode| mode.starts_with("welcomePage"));
+        let wanted = crate::welcome::startup_editor_shows_welcome(
+            self.config.get_value("workbench.startupEditor").as_ref(),
+        );
         let nothing_open = self.view.workspace.folders().is_empty()
             && self.view.editor_area.model.groups.iter().all(|g| g.tabs.is_empty());
         if wanted && nothing_open {
@@ -426,9 +390,21 @@ impl WorkbenchWindow {
             }
             "workbench.action.reopenClosedEditor" => {
                 self.observe_navigation();
-                while let Some(uri) = self.navigation.pop_closed() {
-                    if self.activate_uri(&uri) {
-                        break;
+                if let Some(reopened) = self.view.editor_area.reopen_closed_editor() {
+                    if self.view.editor_area.any_editor_for_uri(&reopened.uri).is_none()
+                        && rustcode_platform::is_file_uri(&reopened.uri)
+                    {
+                        let p = rustcode_platform::file_uri_to_path(&reopened.uri);
+                        let _ = self.open_path(&p, false);
+                    }
+                    self.view.focused_region = FocusedRegion::Editor;
+                    self.sync_document_lifecycle();
+                    self.sync_live_status_bar_items();
+                } else {
+                    while let Some(uri) = self.navigation.pop_closed() {
+                        if self.activate_uri(&uri) {
+                            break;
+                        }
                     }
                 }
             }
@@ -483,6 +459,8 @@ impl WorkbenchWindow {
                     .get_mut(crate::welcome::WELCOME_URI)
                 {
                     welcome.set_theme(resolved_theme);
+                    welcome.bind_configuration(self.config.clone(), self.user_settings_path.clone());
+                    welcome.bind_storage(Arc::clone(&self.storage_backend));
                     if !self.contributed_walkthroughs.is_empty() {
                         welcome.set_contributed_walkthroughs(self.contributed_walkthroughs.clone());
                     }
@@ -582,6 +560,14 @@ impl WorkbenchWindow {
             "workbench.action.openGlobalKeybindings" => {
                 let rows = self.keybinding_rows();
                 self.view.editor_area.open_keybindings(rows);
+                if let Some(kb_view) = self
+                    .view
+                    .editor_area
+                    .keybindings_views
+                    .get_mut(KEYBINDINGS_URI)
+                {
+                    kb_view.set_keybindings_path(self.user_keybindings_path.clone());
+                }
                 self.view.focused_region = FocusedRegion::Editor;
                 self.sync_focus_context_keys();
             }
@@ -618,7 +604,11 @@ impl WorkbenchWindow {
             "workbench.action.debug.stop" => {
                 self.handle_debug_toolbar_action(&DebugToolbarAction::Stop);
             }
-            _ => return false,
+            _ => {
+                return self.handle_phase4_editor_command(command_id)
+                    || self.handle_phase5_command(command_id)
+                    || self.handle_phase6_command(command_id);
+            }
         }
         true
     }
@@ -668,7 +658,7 @@ impl WorkbenchWindow {
         }
     }
 
-    fn keybinding_rows(&self) -> Vec<KeybindingRow> {
+    pub(super) fn keybinding_rows(&self) -> Vec<KeybindingRow> {
         let mut commands = self.commands.list_commands();
         commands.sort();
         let user = self.user_bound_commands();

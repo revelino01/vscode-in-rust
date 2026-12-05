@@ -424,6 +424,13 @@ pub mod windows_menu {
                 self.hmenu = std::ptr::null_mut();
             }
         }
+
+        /// Disarm `Drop` when Windows has already destroyed the owning `HWND` (firing
+        /// `WM_NCDESTROY`, which destroys any attached `HMENU`), avoiding Win32 calls on dead
+        /// or potentially reused handles.
+        pub fn forget_destroyed_by_os(mut self) {
+            self.hmenu = std::ptr::null_mut();
+        }
     }
 
     impl Drop for Win32NativeMenu {

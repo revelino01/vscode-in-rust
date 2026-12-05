@@ -505,8 +505,7 @@ pub fn load_disk_resources_for_locale(
             {
                 eprintln!("Warning: {err}");
             }
-        }
-        if let Err(err) = ctx.config.load_folder_settings_from_disk(root) {
+        } else if let Err(err) = ctx.config.load_folder_settings_from_disk(root) {
             eprintln!("Warning: {err}");
         }
         if !disable_extensions {
@@ -1390,7 +1389,7 @@ struct PerWindowRuntimeState {
     keybindings_dirty: Arc<AtomicBool>,
     watched_keybindings_path: Option<PathBuf>,
     config_hot_reload_enabled: bool,
-    watched_config_folders: HashSet<PathBuf>,
+    watched_config_folders: HashMap<PathBuf, bool>,
     watched_workspace_file: Option<PathBuf>,
     watched_policy_file: Option<PathBuf>,
     last_watcher_exclude_config_rev: u64,
@@ -1453,7 +1452,7 @@ impl PerWindowRuntimeState {
             keybindings_dirty: Arc::new(AtomicBool::new(false)),
             watched_keybindings_path: None,
             config_hot_reload_enabled: false,
-            watched_config_folders: HashSet::new(),
+            watched_config_folders: HashMap::new(),
             watched_workspace_file: None,
             watched_policy_file: None,
             last_watcher_exclude_config_rev: cfg_service.map_or(u64::MAX, |c| c.revision()),
@@ -2705,7 +2704,9 @@ impl RuntimeLoop {
             let already_watched = self
                 .window_state_mut(window)
                 .watched_config_folders
-                .contains(&folder);
+                .get(&folder)
+                .copied()
+                == Some(single_folder_workspace);
             if !already_watched {
                 let vscode_dir = folder.join(".vscode");
                 let settings_file = vscode_dir.join("settings.json");
@@ -2718,7 +2719,7 @@ impl RuntimeLoop {
                     window.watch_config_file(&settings_file, target);
                     self.window_state_mut(window)
                         .watched_config_folders
-                        .insert(folder);
+                        .insert(folder, single_folder_workspace);
                 }
             }
         }

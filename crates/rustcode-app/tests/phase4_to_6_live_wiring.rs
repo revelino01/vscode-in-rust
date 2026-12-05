@@ -953,3 +953,114 @@ fn test_p46_9_all_phase4_to_6_commands_registered_and_runtime_wakes() {
 
     app.runtime_loop.shutdown(&mut app.window);
 }
+
+// =============================================================================
+// 10. Regression Tests: Single-Root `.vscode/settings.json` Hot-Reload &
+//     Desktop Native Menu State Key Live Toggles
+// =============================================================================
+
+#[test]
+fn test_p46_7b_single_root_vscode_settings_hot_reload_updates_get_for_resource() {
+    let tmp = temp_dir("single_root_ws_hot_reload");
+    let _guard = DirCleanup(tmp.clone());
+    let user_data = tmp.join("user-data");
+    let exts_dir = tmp.join("extensions");
+    let ws = tmp.join("ws");
+    std::fs::create_dir_all(&user_data).unwrap();
+    std::fs::create_dir_all(&exts_dir).unwrap();
+    std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+
+    let ws_settings = ws.join(".vscode").join("settings.json");
+    let main_rs = ws.join("src").join("main.rs");
+    std::fs::write(&ws_settings, r#"{ "editor.tabSize": 2 }"#).unwrap();
+    std::fs::write(&main_rs, "fn main() {}\n").unwrap();
+
+    let opts = match parse_cli_args([
+        "--headless",
+        "--disable-extensions",
+        "--user-data-dir",
+        &user_data.to_string_lossy(),
+        "--extensions-dir",
+        &exts_dir.to_string_lossy(),
+        &ws.to_string_lossy(),
+    ])
+    .unwrap()
+    {
+        CliAction::Run(o) => o,
+        other => panic!("expected Run, got {other:?}"),
+    };
+    let mut app = bootstrap_app(&opts, false).unwrap();
+
+    // Initial tick attaches single-root workspace settings watcher.
+    app.runtime_loop.tick(&mut app.window);
+    assert_eq!(
+        app.window
+            .config
+            .get_for_resource::<u32>("editor.tabSize", Some(&main_rs)),
+        Some(2),
+        "initial single-root .vscode/settings.json must apply via get_for_resource"
+    );
+
+    // Modify `<ws>/.vscode/settings.json` on disk; must NOT be shadowed by a stale WorkspaceFolder layer!
+    std::fs::write(&ws_settings, r#"{ "editor.tabSize": 6 }"#).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut reloaded = false;
+    while Instant::now() < deadline {
+        app.runtime_loop.tick(&mut app.window);
+        if app
+            .window
+            .config
+            .get_for_resource::<u32>("editor.tabSize", Some(&main_rs))
+            == Some(6)
+        {
+            reloaded = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    assert!(
+        reloaded,
+        "editing single-root <ws>/.vscode/settings.json must hot-reload config.get_for_resource (got {:?})",
+        app.window
+            .config
+            .get_for_resource::<u32>("editor.tabSize", Some(&main_rs))
+    );
+
+    app.runtime_loop.shutdown(&mut app.window);
+}
+
+#[cfg(feature = "desktop")]
+#[test]
+fn test_p46_5b_desktop_menu_sync_state_key_updates_on_word_wrap_and_recent_workspaces() {
+    use rustcode_app::desktop::menu_sync_state_key;
+
+    let app_ctx = RustCodeContext::new();
+    let mut win = app_ctx.create_window();
+    win.open_file("untitled:hello.rs", "hello.rs", "fn main() {}\n", false);
+
+    let k_before = menu_sync_state_key(&win);
+
+    // Toggle word wrap on the active editor without touching ConfigurationService.
+    if let Some(ed) = win.view.editor_area.active_editor_mut() {
+        ed.word_wrap = rustcode_editor::view::WordWrapMode::On;
+    }
+    let k_after_wrap = menu_sync_state_key(&win);
+    assert_ne!(
+        k_before, k_after_wrap,
+        "menu_sync_state_key must change when active editor word_wrap toggles"
+    );
+
+    // Add a recent workspace to the window's storage backend.
+    let recent_ws = temp_dir("recent_menu_key");
+    let _guard = DirCleanup(recent_ws.clone());
+    win.storage_backend
+        .add_recent_workspace(&recent_ws)
+        .unwrap();
+    let k_after_recent = menu_sync_state_key(&win);
+    assert_ne!(
+        k_after_wrap, k_after_recent,
+        "menu_sync_state_key must change when recent_workspaces changes"
+    );
+}

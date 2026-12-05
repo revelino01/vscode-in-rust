@@ -502,6 +502,7 @@ mod windows_subclass {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use rustcode_platform::render::Rect;
     use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::UI::Shell::{
@@ -527,10 +528,15 @@ mod windows_subclass {
         proxy: EventLoopProxy<DesktopWakeEvent>,
     }
 
+    pub(super) struct SubclassShared {
+        state: Mutex<WindowsSubclassState>,
+        nc_destroyed: AtomicBool,
+    }
+
     pub(super) struct WindowsSubclassHandle {
         hwnd: HWND,
-        state: Arc<Mutex<WindowsSubclassState>>,
-        raw_ptr: *mut Arc<Mutex<WindowsSubclassState>>,
+        shared: Arc<SubclassShared>,
+        raw_ptr: *mut Arc<SubclassShared>,
     }
 
     pub(super) fn hwnd_from_window(window: &Window) -> Option<HWND> {
@@ -547,12 +553,15 @@ mod windows_subclass {
             proxy: EventLoopProxy<DesktopWakeEvent>,
         ) -> Option<Self> {
             let hwnd = hwnd_from_window(window)?;
-            let state = Arc::new(Mutex::new(WindowsSubclassState {
-                maximize_rect_physical: None,
-                menu_commands: HashMap::new(),
-                proxy,
-            }));
-            let raw_ptr = Box::into_raw(Box::new(Arc::clone(&state)));
+            let shared = Arc::new(SubclassShared {
+                state: Mutex::new(WindowsSubclassState {
+                    maximize_rect_physical: None,
+                    menu_commands: HashMap::new(),
+                    proxy,
+                }),
+                nc_destroyed: AtomicBool::new(false),
+            });
+            let raw_ptr = Box::into_raw(Box::new(Arc::clone(&shared)));
             // SAFETY: `hwnd` is a live top-level Win32 window on this UI thread, `subclass_proc`
             // matches `SUBCLASSPROC`, and `raw_ptr` remains valid until removed in `WM_NCDESTROY`
             // or `Drop`.
@@ -568,13 +577,17 @@ mod windows_subclass {
             }
             Some(Self {
                 hwnd,
-                state,
+                shared,
                 raw_ptr,
             })
         }
 
         pub(super) fn hwnd(&self) -> HWND {
             self.hwnd
+        }
+
+        pub(super) fn is_destroyed(&self) -> bool {
+            self.shared.nc_destroyed.load(Ordering::Acquire)
         }
 
         pub(super) fn set_maximize_rect(&self, logical: Option<Rect>, scale_factor: f32) {
@@ -589,11 +602,11 @@ mod windows_subclass {
                         (r.max_y() * s).ceil() as i32,
                     )
                 });
-            self.state.lock().maximize_rect_physical = phys;
+            self.shared.state.lock().maximize_rect_physical = phys;
         }
 
         pub(super) fn set_menu_commands(&self, commands: HashMap<u16, String>) {
-            self.state.lock().menu_commands = commands;
+            self.shared.state.lock().menu_commands = commands;
         }
     }
 
@@ -602,8 +615,14 @@ mod windows_subclass {
             if self.hwnd.is_null() || self.raw_ptr.is_null() {
                 return;
             }
-            // SAFETY: Removing the subclass before window destruction returns non-zero only if
-            // `WM_NCDESTROY` has not already removed it and reclaimed `self.raw_ptr`.
+            if self.is_destroyed() {
+                // `WM_NCDESTROY` already removed the subclass and reclaimed `self.raw_ptr`; do not
+                // touch a dead or potentially OS-reused HWND.
+                self.raw_ptr = std::ptr::null_mut();
+                return;
+            }
+            // SAFETY: `self.hwnd` has not received `WM_NCDESTROY` on this UI thread, and removing
+            // the subclass returns non-zero only if it was still installed.
             let removed =
                 unsafe { RemoveWindowSubclass(self.hwnd, Some(subclass_proc), SUBCLASS_ID) };
             if removed != 0 {
@@ -625,23 +644,24 @@ mod windows_subclass {
         ref_data: usize,
     ) -> LRESULT {
         if msg == WM_NCDESTROY {
+            if let Some(shared_arc) = (ref_data as *const Arc<SubclassShared>).as_ref() {
+                shared_arc.nc_destroyed.store(true, Ordering::Release);
+            }
             let removed = RemoveWindowSubclass(hwnd, Some(subclass_proc), uid_subclass);
             if removed != 0 && ref_data != 0 {
                 // SAFETY: `ref_data` was allocated by `Box::into_raw` in `install` and removed once.
-                drop(Box::from_raw(
-                    ref_data as *mut Arc<Mutex<WindowsSubclassState>>,
-                ));
+                drop(Box::from_raw(ref_data as *mut Arc<SubclassShared>));
             }
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         }
 
-        let Some(state_arc) = (ref_data as *const Arc<Mutex<WindowsSubclassState>>).as_ref() else {
+        let Some(shared_arc) = (ref_data as *const Arc<SubclassShared>).as_ref() else {
             return DefSubclassProc(hwnd, msg, wparam, lparam);
         };
 
         match msg {
             WM_NCHITTEST => {
-                let max_rect = state_arc.lock().maximize_rect_physical;
+                let max_rect = shared_arc.state.lock().maximize_rect_physical;
                 if let Some((left, top, right, bottom)) = max_rect {
                     let sx = (lparam as u32 & 0xffff) as i16 as i32;
                     let sy = ((lparam as u32 >> 16) & 0xffff) as i16 as i32;
@@ -674,7 +694,7 @@ mod windows_subclass {
             WM_COMMAND if ((wparam >> 16) & 0xffff) == 0 && lparam == 0 => {
                 let numeric_id = (wparam & 0xffff) as u16;
                 let maybe_send = {
-                    let guard = state_arc.lock();
+                    let guard = shared_arc.state.lock();
                     guard
                         .menu_commands
                         .get(&numeric_id)
@@ -1050,6 +1070,7 @@ struct ManagedDesktopWindow {
     last_menu_sync_key: u64,
     #[cfg(not(target_os = "macos"))]
     native_menu_tracker: NativeMenuSyncTracker,
+    editor_detach_snapshots: HashMap<String, EditorDetachSnapshot>,
     #[cfg(windows)]
     win_subclass: Option<windows_subclass::WindowsSubclassHandle>,
     #[cfg(windows)]
@@ -1062,16 +1083,36 @@ struct ManagedDesktopWindow {
     last_presented_scene: Option<Scene>,
 }
 
+/// Lightweight cached buffer snapshot of a dirty or non-empty untitled editor captured right before
+/// a command/event that may move the editor out of the main window (`keep_in_main == false`).
+#[derive(Clone, Debug)]
+struct EditorDetachSnapshot {
+    text: String,
+    position: rustcode_editor::Position,
+    is_dirty: bool,
+    buf_revision: u64,
+}
+
 #[cfg(windows)]
 impl Drop for ManagedDesktopWindow {
     fn drop(&mut self) {
         // Detach the Win32 menu bar and remove the window subclass while `self.os_window` (and its
-        // HWND) is still alive, before `os_window` drops and calls `DestroyWindow`.
+        // HWND) is still alive, before `os_window` drops and calls `DestroyWindow`. If Windows
+        // already destroyed the HWND externally (firing `WM_NCDESTROY`), disarm `Win32NativeMenu`
+        // without touching dead handles.
         if let Some(old_menu) = self.win32_menu.take() {
-            if let Some(subclass) = &self.win_subclass {
-                // SAFETY: `self.os_window` is still alive in `self`, so its HWND is valid on this UI thread.
-                unsafe {
-                    old_menu.detach_and_destroy(subclass.hwnd());
+            match &self.win_subclass {
+                Some(subclass) if subclass.is_destroyed() => {
+                    old_menu.forget_destroyed_by_os();
+                }
+                Some(subclass) => {
+                    // SAFETY: `self.os_window` is still alive and has not received `WM_NCDESTROY`.
+                    unsafe {
+                        old_menu.detach_and_destroy(subclass.hwnd());
+                    }
+                }
+                None => {
+                    drop(old_menu);
                 }
             }
         }
@@ -1390,38 +1431,96 @@ fn save_native_window_state(win: &ManagedDesktopWindow) {
     let _ = save_window_state(win.window.storage_backend.as_ref(), Some(&key), &state);
 }
 
-fn compute_menu_sync_state_key(win: &ManagedDesktopWindow) -> u64 {
+/// Compute a deterministic fingerprint key covering every live state input consumed by
+/// `WorkbenchWindow::sync_title_bar_menus()` so native OS menus refresh whenever checkmarks,
+/// editor toggles, layout visibility, keybindings, or recent workspaces change.
+pub fn menu_sync_state_key(window: &WorkbenchWindow) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    win.window.config.revision().hash(&mut h);
-    win.window.view.workspace.folders().len().hash(&mut h);
-    for f in win.window.view.workspace.folders() {
+    window.config.revision().hash(&mut h);
+    window.view.workspace.folders().len().hash(&mut h);
+    for f in window.view.workspace.folders() {
         f.path.hash(&mut h);
     }
-    win.window
+    let active_tab = window
         .view
         .editor_area
         .model
         .current_group_ref()
-        .active_tab()
+        .active_tab();
+    active_tab.is_some().hash(&mut h);
+    active_tab
         .map(|t| (t.uri.as_str(), t.is_dirty))
         .hash(&mut h);
-    win.window.is_fullscreen.hash(&mut h);
-    win.window.zen_mode_fullscreen_desired().hash(&mut h);
-    win.window.view.layout.zen_mode.hash(&mut h);
-    win.window.view.layout.centered_layout.enabled.hash(&mut h);
-    win.window.view.layout.sidebar_visible.hash(&mut h);
-    win.window.view.layout.secondary_sidebar_visible.hash(&mut h);
-    win.window.view.layout.panel_visible.hash(&mut h);
-    win.window.view.layout.status_bar_visible.hash(&mut h);
-    (win.window.title_bar_style() == TitleBarStyle::Native).hash(&mut h);
-    let active_kb = win.window.keybindings.active_keybindings();
+
+    let active_editor = window.view.editor_area.active_editor();
+    active_editor.is_some().hash(&mut h);
+    let word_wrap = active_editor
+        .map(|e| e.word_wrap != rustcode_editor::view::WordWrapMode::Off)
+        .unwrap_or_else(|| {
+            window
+                .config
+                .get::<String>("editor.wordWrap")
+                .is_some_and(|w| !w.eq_ignore_ascii_case("off"))
+        });
+    let minimap_enabled = active_editor
+        .map(|e| e.minimap_enabled)
+        .unwrap_or_else(|| {
+            window
+                .config
+                .get::<bool>("editor.minimap.enabled")
+                .unwrap_or(true)
+        });
+    let sticky_scroll = active_editor
+        .map(|e| e.sticky_scroll_enabled)
+        .unwrap_or_else(|| {
+            window
+                .config
+                .get::<bool>("editor.stickyScroll.enabled")
+                .unwrap_or(true)
+        });
+    let breadcrumbs_enabled = window
+        .config
+        .get::<bool>("breadcrumbs.enabled")
+        .unwrap_or(true);
+    let auto_save_on = window.auto_save.config().mode != rustcode_editor::AutoSaveMode::Off;
+
+    word_wrap.hash(&mut h);
+    minimap_enabled.hash(&mut h);
+    sticky_scroll.hash(&mut h);
+    breadcrumbs_enabled.hash(&mut h);
+    auto_save_on.hash(&mut h);
+
+    window.is_fullscreen.hash(&mut h);
+    window.zen_mode_fullscreen_desired().hash(&mut h);
+    window.view.layout.zen_mode.hash(&mut h);
+    window.view.layout.centered_layout.enabled.hash(&mut h);
+    window.view.layout.sidebar_visible.hash(&mut h);
+    window.view.layout.secondary_sidebar_visible.hash(&mut h);
+    window.view.layout.panel_visible.hash(&mut h);
+    window.view.layout.status_bar_visible.hash(&mut h);
+    window.view.layout.activity_bar_visible.hash(&mut h);
+    std::mem::discriminant(&window.view.layout.activity_bar_location).hash(&mut h);
+    (window.title_bar_style() == TitleBarStyle::Native).hash(&mut h);
+
+    if let Ok(recent) = window.storage_backend.recent_workspaces() {
+        recent.len().hash(&mut h);
+        for path in &recent {
+            path.hash(&mut h);
+        }
+    }
+
+    let active_kb = window.keybindings.active_keybindings();
     active_kb.len().hash(&mut h);
     for (kb, _) in &active_kb {
         kb.command.hash(&mut h);
         kb.chord.to_display_string().hash(&mut h);
     }
     h.finish()
+}
+
+fn compute_menu_sync_state_key(win: &ManagedDesktopWindow) -> u64 {
+    menu_sync_state_key(&win.window)
 }
 
 fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
@@ -1504,23 +1603,26 @@ fn sync_native_window_state(win: &mut ManagedDesktopWindow) {
                     && !win.window.view.layout.zen_mode;
                 if win.native_menu_tracker.should_apply(want_win32_menu, &model) {
                     if let Some(subclass) = &win.win_subclass {
-                        let hwnd = subclass.hwnd();
-                        if want_win32_menu {
-                            // SAFETY: `hwnd` belongs to `win.os_window` on this UI thread.
-                            if let Some(new_menu) = unsafe {
-                                crate::native_menu::windows_menu::Win32NativeMenu::attach(
-                                    hwnd, &model,
-                                )
-                            } {
-                                subclass.set_menu_commands(new_menu.commands().clone());
-                                win.win32_menu = Some(new_menu);
-                            }
-                        } else {
-                            subclass.set_menu_commands(HashMap::new());
-                            if let Some(old_menu) = win.win32_menu.take() {
-                                // SAFETY: Detaches and frees the previously attached menu bar.
-                                unsafe {
-                                    old_menu.detach_and_destroy(hwnd);
+                        if !subclass.is_destroyed() {
+                            let hwnd = subclass.hwnd();
+                            if want_win32_menu {
+                                // SAFETY: `hwnd` belongs to `win.os_window` on this UI thread and
+                                // has not received `WM_NCDESTROY`.
+                                if let Some(new_menu) = unsafe {
+                                    crate::native_menu::windows_menu::Win32NativeMenu::attach(
+                                        hwnd, &model,
+                                    )
+                                } {
+                                    subclass.set_menu_commands(new_menu.commands().clone());
+                                    win.win32_menu = Some(new_menu);
+                                }
+                            } else {
+                                subclass.set_menu_commands(HashMap::new());
+                                if let Some(old_menu) = win.win32_menu.take() {
+                                    // SAFETY: Detaches and frees the previously attached menu bar.
+                                    unsafe {
+                                        old_menu.detach_and_destroy(hwnd);
+                                    }
                                 }
                             }
                         }
@@ -1821,11 +1923,184 @@ fn deliver_input(win: &mut ManagedDesktopWindow, event: &InputEvent) {
     deliver_input_with_scan_code(win, event, None);
 }
 
+fn should_capture_detach_snapshot(win: &ManagedDesktopWindow, event: &InputEvent) -> bool {
+    match event {
+        InputEvent::MouseDown(_) | InputEvent::MouseUp(_) => true,
+        InputEvent::KeyDown(k) => {
+            k.modifiers.ctrl
+                || k.modifiers.alt
+                || k.modifiers.meta
+                || matches!(
+                    k.key,
+                    KeyCode::Enter
+                        | KeyCode::F1
+                        | KeyCode::F2
+                        | KeyCode::F3
+                        | KeyCode::F4
+                        | KeyCode::F5
+                        | KeyCode::F6
+                        | KeyCode::F7
+                        | KeyCode::F8
+                        | KeyCode::F9
+                        | KeyCode::F10
+                        | KeyCode::F11
+                        | KeyCode::F12
+                )
+                || win.window.view.has_modal_overlay()
+                || !win.window.keybindings.pending_chord_sequence().is_empty()
+        }
+        _ => false,
+    }
+}
+
+fn capture_active_editor_detach_snapshot(win: &mut ManagedDesktopWindow) {
+    let Some(tab) = win
+        .window
+        .view
+        .editor_area
+        .model
+        .current_group_ref()
+        .active_tab()
+    else {
+        return;
+    };
+    let uri = tab.uri.clone();
+    let tab_dirty = tab.is_dirty;
+    let Some(ed) = win.window.view.editor_area.active_editor() else {
+        return;
+    };
+    if ed.is_large_file() {
+        return;
+    }
+    let is_file = rustcode_platform::is_file_uri(&uri);
+    let is_dirty = ed.is_dirty() || tab_dirty;
+    let (buf_rev, buf_non_empty) = {
+        let buf = ed.buffer.read();
+        (buf.revision(), !buf.is_empty())
+    };
+    if is_dirty || (!is_file && buf_non_empty) {
+        if let Some(existing) = win.editor_detach_snapshots.get_mut(&uri) {
+            if existing.buf_revision == buf_rev && existing.is_dirty == is_dirty {
+                existing.position = ed.primary_position();
+                return;
+            }
+        }
+        if win.editor_detach_snapshots.len() >= 16
+            && !win.editor_detach_snapshots.contains_key(&uri)
+        {
+            let area = &win.window.view.editor_area;
+            win.editor_detach_snapshots
+                .retain(|u, _| area.any_editor_for_uri(u).is_some());
+        }
+        win.editor_detach_snapshots.insert(
+            uri,
+            EditorDetachSnapshot {
+                text: ed.text(),
+                position: ed.primary_position(),
+                is_dirty,
+                buf_revision: buf_rev,
+            },
+        );
+    } else {
+        win.editor_detach_snapshots.remove(&uri);
+    }
+}
+
+fn resolve_owner_editor_snapshot(
+    owner: &mut ManagedDesktopWindow,
+    uri: &str,
+) -> Option<(String, rustcode_editor::Position, bool)> {
+    let is_file = rustcode_platform::is_file_uri(uri);
+    if let Some(src_ed) = owner.window.view.editor_area.any_editor_for_uri(uri) {
+        if !src_ed.is_large_file() {
+            let is_dirty = src_ed.is_dirty();
+            let non_empty_untitled = !is_file && !src_ed.buffer.read().is_empty();
+            if is_dirty || non_empty_untitled {
+                owner.editor_detach_snapshots.remove(uri);
+                return Some((src_ed.text(), src_ed.primary_position(), is_dirty));
+            }
+        }
+        owner.editor_detach_snapshots.remove(uri);
+        return None;
+    }
+    owner
+        .editor_detach_snapshots
+        .remove(uri)
+        .map(|snap| (snap.text, snap.position, snap.is_dirty))
+}
+
+fn apply_snapshot_to_editor_area(
+    editor_area: &mut rustcode_workbench::editor_area::EditorAreaView,
+    uri: &str,
+    text: &str,
+    position: rustcode_editor::Position,
+    is_dirty: bool,
+) {
+    editor_area.for_each_editor_for_uri_mut(uri, |ed| {
+        *ed.buffer.write() = rustcode_editor::PieceTable::from_str(text);
+        if let Some(sh) = ed.syntax_highlighter.lock().as_mut() {
+            sh.invalidate_all();
+        }
+        if let Some(doc) = &ed.document {
+            let mut d = doc.write();
+            d.version_id = d.version_id.wrapping_add(1);
+            d.is_dirty = is_dirty;
+        }
+        ed.set_primary_position(position);
+    });
+    if is_dirty {
+        editor_area.sync_dirty_states();
+    }
+}
+
+/// Collect dirty and non-empty untitled editor buffer snapshots across both primary `editors` and
+/// `split_editors` of an editor area (deduplicated by URI, preferring dirty copies).
+fn collect_editor_area_snapshots(
+    editor_area: &rustcode_workbench::editor_area::EditorAreaView,
+) -> Vec<(String, String, rustcode_editor::Position, bool)> {
+    let mut by_uri: HashMap<String, (String, rustcode_editor::Position, bool)> = HashMap::new();
+    let mut consider = |uri: &str, ed: &rustcode_editor::EditorView| {
+        if ed.is_large_file() {
+            return;
+        }
+        let is_file = rustcode_platform::is_file_uri(uri);
+        let is_dirty = ed.is_dirty();
+        let non_empty_untitled = !is_file && !ed.buffer.read().is_empty();
+        if !is_dirty && !non_empty_untitled {
+            return;
+        }
+        let replace = match by_uri.get(uri) {
+            None => true,
+            Some((_, _, existing_dirty)) => !*existing_dirty && is_dirty,
+        };
+        if replace {
+            by_uri.insert(
+                uri.to_string(),
+                (ed.text(), ed.primary_position(), is_dirty),
+            );
+        }
+    };
+
+    for (uri, ed) in &editor_area.editors {
+        consider(uri, ed);
+    }
+    for ((_, uri), ed) in &editor_area.split_editors {
+        consider(uri, ed);
+    }
+    by_uri
+        .into_iter()
+        .map(|(uri, (text, pos, is_dirty))| (uri, text, pos, is_dirty))
+        .collect()
+}
+
 fn deliver_input_with_scan_code(
     win: &mut ManagedDesktopWindow,
     event: &InputEvent,
     scan_code: Option<&str>,
 ) {
+    if should_capture_detach_snapshot(win, event) {
+        capture_active_editor_detach_snapshot(win);
+    }
     reset_caret_blink(win);
     win.window
         .dispatch_event_with_scan_code(event, scan_code, win.bounds);
@@ -1989,6 +2264,7 @@ fn run_driver_step(
             done
         }
         DriverStep::Command(command) => {
+            capture_active_editor_detach_snapshot(win);
             win.window.handle_builtin_command_effects(command);
             after_user_action(win);
             done
@@ -2425,6 +2701,7 @@ impl DesktopApp {
             last_menu_sync_key: u64::MAX,
             #[cfg(not(target_os = "macos"))]
             native_menu_tracker: NativeMenuSyncTracker::new(),
+            editor_detach_snapshots: HashMap::new(),
             #[cfg(windows)]
             win_subclass,
             #[cfg(windows)]
@@ -2832,7 +3109,8 @@ impl DesktopApp {
             }
             return;
         }
-        let Some(owner) = self.windows.get(&owner_id) else {
+        let wake_cb = self.make_wake_callback();
+        let Some(owner) = self.windows.get_mut(&owner_id) else {
             return;
         };
         let spec = owner.window.auxiliary_windows().window(aux_id).cloned();
@@ -2853,7 +3131,7 @@ impl DesktopApp {
         .with_clipboard_backend(Arc::clone(&self.clipboard_backend))
         .with_file_dialog_backend(Arc::clone(&self.file_dialog_backend));
         host.set_text_measurer(rustcode_platform::render::desktop_text_measurer());
-        host.set_wake_callback(self.make_wake_callback());
+        host.set_wake_callback(wake_cb);
         host.view.layout.mutate(|l| {
             l.sidebar_visible = false;
             l.secondary_sidebar_visible = false;
@@ -2866,37 +3144,38 @@ impl DesktopApp {
         if let Some(ref s) = spec {
             for entry in &s.editors {
                 Self::open_entry_in_auxiliary_host(&mut host, entry);
-                if let Some(src_ed) = owner.window.view.editor_area.any_editor_for_uri(&entry.uri) {
-                    if src_ed.is_dirty() && !src_ed.is_large_file() {
-                        let text = src_ed.text();
-                        let pos = src_ed.primary_position();
-                        host.view
-                            .editor_area
-                            .for_each_editor_for_uri_mut(&entry.uri, |ed| {
-                                *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&text);
-                                if let Some(sh) = ed.syntax_highlighter.lock().as_mut() {
-                                    sh.invalidate_all();
-                                }
-                                if let Some(doc) = &ed.document {
-                                    let mut d = doc.write();
-                                    d.version_id = d.version_id.wrapping_add(1);
-                                    d.is_dirty = true;
-                                }
-                                ed.set_primary_position(pos);
-                            });
-                        host.view.editor_area.sync_dirty_states();
-                    }
+                if let Some((text, pos, is_dirty)) =
+                    resolve_owner_editor_snapshot(owner, &entry.uri)
+                {
+                    apply_snapshot_to_editor_area(
+                        &mut host.view.editor_area,
+                        &entry.uri,
+                        &text,
+                        pos,
+                        is_dirty,
+                    );
                 }
             }
-        } else if rustcode_platform::is_file_uri(initial_uri) {
-            let p = rustcode_platform::file_uri_to_path(initial_uri);
-            if p.is_file() {
-                host.open_path(&p, false);
+        } else {
+            if rustcode_platform::is_file_uri(initial_uri) {
+                let p = rustcode_platform::file_uri_to_path(initial_uri);
+                if p.is_file() {
+                    host.open_path(&p, false);
+                } else {
+                    host.open_file(initial_uri, initial_uri, "", false);
+                }
             } else {
                 host.open_file(initial_uri, initial_uri, "", false);
             }
-        } else {
-            host.open_file(initial_uri, initial_uri, "", false);
+            if let Some((text, pos, is_dirty)) = resolve_owner_editor_snapshot(owner, initial_uri) {
+                apply_snapshot_to_editor_area(
+                    &mut host.view.editor_area,
+                    initial_uri,
+                    &text,
+                    pos,
+                    is_dirty,
+                );
+            }
         }
 
         let width = f64::from(bounds.width.max(320.0));
@@ -2962,74 +3241,97 @@ impl DesktopApp {
         );
     }
 
-    fn drain_auxiliary_windows(&mut self, event_loop: &ActiveEventLoop) {
-        let events_by_owner: Vec<(WindowId, Vec<AuxiliaryWindowEvent>)> = self
-            .windows
-            .iter_mut()
-            .filter_map(|(&wid, win)| {
-                let evs = win.window.drain_auxiliary_window_events();
-                (!evs.is_empty()).then_some((wid, evs))
-            })
-            .collect();
-
-        for (owner_id, events) in events_by_owner {
-            for ev in events {
-                match ev {
-                    AuxiliaryWindowEvent::Created {
-                        id,
-                        bounds,
-                        initial_uri,
-                    } => {
-                        self.spawn_auxiliary_os_window(
-                            event_loop,
-                            owner_id,
-                            id,
-                            bounds,
-                            &initial_uri,
-                        );
-                    }
-                    AuxiliaryWindowEvent::EditorMovedIn { id, uri } => {
-                        let spec = self
-                            .windows
-                            .get(&owner_id)
-                            .and_then(|w| w.window.auxiliary_windows().window(id).cloned());
-                        if let Some(&winit_id) = self.aux_id_to_winit.get(&(owner_id, id)) {
-                            if let Some(aux_win) = self.auxiliary_windows.get_mut(&winit_id) {
-                                if let Some(entry) = spec
-                                    .as_ref()
-                                    .and_then(|s| s.editors.iter().find(|e| e.uri == uri))
-                                {
-                                    Self::open_entry_in_auxiliary_host(
-                                        &mut aux_win.host_window,
-                                        entry,
-                                    );
-                                }
-                                if let Some(ref s) = spec {
-                                    if s.title != aux_win.last_os_title {
-                                        aux_win.os_window.set_title(&s.title);
-                                        aux_win.last_os_title = s.title.clone();
-                                    }
-                                }
-                                aux_win.os_window.focus_window();
-                                aux_win.damage.mark_damaged();
+    fn process_auxiliary_window_events(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        owner_id: WindowId,
+        events: Vec<AuxiliaryWindowEvent>,
+    ) {
+        for ev in events {
+            match ev {
+                AuxiliaryWindowEvent::Created {
+                    id,
+                    bounds,
+                    initial_uri,
+                } => {
+                    self.spawn_auxiliary_os_window(event_loop, owner_id, id, bounds, &initial_uri);
+                }
+                AuxiliaryWindowEvent::EditorMovedIn { id, uri } => {
+                    let (spec, snapshot) = if let Some(owner) = self.windows.get_mut(&owner_id) {
+                        (
+                            owner.window.auxiliary_windows().window(id).cloned(),
+                            resolve_owner_editor_snapshot(owner, &uri),
+                        )
+                    } else {
+                        (None, None)
+                    };
+                    if let Some(&winit_id) = self.aux_id_to_winit.get(&(owner_id, id)) {
+                        if let Some(aux_win) = self.auxiliary_windows.get_mut(&winit_id) {
+                            if let Some(entry) = spec
+                                .as_ref()
+                                .and_then(|s| s.editors.iter().find(|e| e.uri == uri))
+                            {
+                                Self::open_entry_in_auxiliary_host(
+                                    &mut aux_win.host_window,
+                                    entry,
+                                );
                             }
-                        } else if let Some(s) = spec {
-                            self.spawn_auxiliary_os_window(event_loop, owner_id, id, s.bounds, &uri);
+                            if let Some((text, pos, is_dirty)) = snapshot {
+                                apply_snapshot_to_editor_area(
+                                    &mut aux_win.host_window.view.editor_area,
+                                    &uri,
+                                    &text,
+                                    pos,
+                                    is_dirty,
+                                );
+                            }
+                            if let Some(ref s) = spec {
+                                if s.title != aux_win.last_os_title {
+                                    aux_win.os_window.set_title(&s.title);
+                                    aux_win.last_os_title = s.title.clone();
+                                }
+                            }
+                            aux_win.os_window.focus_window();
+                            aux_win.damage.mark_damaged();
                         }
+                    } else if let Some(s) = spec {
+                        if let Some((text, pos, is_dirty)) = snapshot {
+                            if let Some(owner) = self.windows.get_mut(&owner_id) {
+                                owner.editor_detach_snapshots.insert(
+                                    uri.clone(),
+                                    EditorDetachSnapshot {
+                                        text,
+                                        position: pos,
+                                        is_dirty,
+                                        buf_revision: u64::MAX,
+                                    },
+                                );
+                            }
+                        }
+                        self.spawn_auxiliary_os_window(event_loop, owner_id, id, s.bounds, &uri);
                     }
-                    AuxiliaryWindowEvent::EditorReattached { from_window, entry } => {
-                        if let Some(&winit_id) = self.aux_id_to_winit.get(&(owner_id, from_window)) {
-                            let dirty_override = self
-                                .auxiliary_windows
+                }
+                AuxiliaryWindowEvent::EditorReattached { from_window, entry } => {
+                    if let Some(&winit_id) = self.aux_id_to_winit.get(&(owner_id, from_window)) {
+                        let snapshot_override =
+                            self.auxiliary_windows
                                 .get_mut(&winit_id)
                                 .and_then(|aux_win| {
+                                    let is_file = rustcode_platform::is_file_uri(&entry.uri);
                                     let snap = aux_win
                                         .host_window
                                         .view
                                         .editor_area
                                         .any_editor_for_uri(&entry.uri)
-                                        .filter(|ed| ed.is_dirty() && !ed.is_large_file())
-                                        .map(|ed| (ed.text(), ed.primary_position()));
+                                        .filter(|ed| {
+                                            !ed.is_large_file()
+                                                && (ed.is_dirty()
+                                                    || (!is_file
+                                                        && !ed.buffer.read().is_empty()))
+                                        })
+                                        .map(|ed| {
+                                            (ed.text(), ed.primary_position(), ed.is_dirty())
+                                        });
                                     let gid = aux_win
                                         .host_window
                                         .view
@@ -3055,43 +3357,50 @@ impl DesktopApp {
                                     aux_win.damage.mark_damaged();
                                     snap
                                 });
-                            if let Some((text, pos)) = dirty_override {
-                                if let Some(owner) = self.windows.get_mut(&owner_id) {
-                                    owner
-                                        .window
-                                        .view
-                                        .editor_area
-                                        .for_each_editor_for_uri_mut(&entry.uri, |ed| {
-                                            *ed.buffer.write() =
-                                                rustcode_editor::PieceTable::from_str(&text);
-                                            if let Some(sh) = ed.syntax_highlighter.lock().as_mut()
-                                            {
-                                                sh.invalidate_all();
-                                            }
-                                            if let Some(doc) = &ed.document {
-                                                let mut d = doc.write();
-                                                d.version_id = d.version_id.wrapping_add(1);
-                                                d.is_dirty = true;
-                                            }
-                                            ed.set_primary_position(pos);
-                                        });
-                                    owner.window.view.editor_area.sync_dirty_states();
-                                    owner.damage.mark_damaged();
-                                }
+                        if let Some((text, pos, is_dirty)) = snapshot_override {
+                            if let Some(owner) = self.windows.get_mut(&owner_id) {
+                                apply_snapshot_to_editor_area(
+                                    &mut owner.window.view.editor_area,
+                                    &entry.uri,
+                                    &text,
+                                    pos,
+                                    is_dirty,
+                                );
+                                owner.damage.mark_damaged();
                             }
                         }
                     }
-                    AuxiliaryWindowEvent::Closed { id, .. } => {
-                        if let Some(winit_id) = self.aux_id_to_winit.remove(&(owner_id, id)) {
-                            self.auxiliary_windows.remove(&winit_id);
-                        }
+                }
+                AuxiliaryWindowEvent::Closed { id, .. } => {
+                    if let Some(winit_id) = self.aux_id_to_winit.remove(&(owner_id, id)) {
+                        self.auxiliary_windows.remove(&winit_id);
                     }
                 }
             }
         }
     }
 
-    fn handle_auxiliary_window_event(&mut self, window_id: WindowId, event: WindowEvent) {
+    fn drain_auxiliary_windows(&mut self, event_loop: &ActiveEventLoop) {
+        let events_by_owner: Vec<(WindowId, Vec<AuxiliaryWindowEvent>)> = self
+            .windows
+            .iter_mut()
+            .filter_map(|(&wid, win)| {
+                let evs = win.window.drain_auxiliary_window_events();
+                (!evs.is_empty()).then_some((wid, evs))
+            })
+            .collect();
+
+        for (owner_id, events) in events_by_owner {
+            self.process_auxiliary_window_events(event_loop, owner_id, events);
+        }
+    }
+
+    fn handle_auxiliary_window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
         if matches!(event, WindowEvent::CloseRequested) {
             let Some(aux_win) = self.auxiliary_windows.remove(&window_id) else {
                 return;
@@ -3099,39 +3408,44 @@ impl DesktopApp {
             self.aux_id_to_winit
                 .remove(&(aux_win.owner_window_id, aux_win.aux_id));
 
-            // Capture any unsaved edits performed inside the auxiliary OS window so reattach
-            // preserves them cleanly back into the main workbench window.
-            let mut dirty_snapshots: Vec<(String, String, rustcode_editor::Position)> = Vec::new();
-            for (uri, ed) in &aux_win.host_window.view.editor_area.editors {
-                if ed.is_dirty() && !ed.is_large_file() {
-                    dirty_snapshots.push((uri.clone(), ed.text(), ed.primary_position()));
-                }
-            }
+            // Capture unsaved and non-empty untitled edits across both primary and split editors
+            // inside the auxiliary OS window so reattach preserves them cleanly in the main window.
+            let snapshots = collect_editor_area_snapshots(&aux_win.host_window.view.editor_area);
 
+            let mut sibling_events = Vec::new();
             if let Some(owner) = self.windows.get_mut(&aux_win.owner_window_id) {
                 owner.window.on_auxiliary_window_closed(aux_win.aux_id, true);
-                let _ = owner.window.drain_auxiliary_window_events();
-                for (uri, text, pos) in dirty_snapshots {
-                    owner
-                        .window
-                        .view
-                        .editor_area
-                        .for_each_editor_for_uri_mut(&uri, |ed| {
-                            *ed.buffer.write() = rustcode_editor::PieceTable::from_str(&text);
-                            if let Some(sh) = ed.syntax_highlighter.lock().as_mut() {
-                                sh.invalidate_all();
-                            }
-                            if let Some(doc) = &ed.document {
-                                let mut d = doc.write();
-                                d.version_id = d.version_id.wrapping_add(1);
-                                d.is_dirty = true;
-                            }
-                            ed.set_primary_position(pos);
-                        });
+                sibling_events = owner
+                    .window
+                    .drain_auxiliary_window_events()
+                    .into_iter()
+                    .filter(|ev| match ev {
+                        AuxiliaryWindowEvent::Closed { id, .. } => *id != aux_win.aux_id,
+                        AuxiliaryWindowEvent::EditorReattached { from_window, .. } => {
+                            *from_window != aux_win.aux_id
+                        }
+                        _ => true,
+                    })
+                    .collect();
+                for (uri, text, pos, is_dirty) in snapshots {
+                    apply_snapshot_to_editor_area(
+                        &mut owner.window.view.editor_area,
+                        &uri,
+                        &text,
+                        pos,
+                        is_dirty,
+                    );
                 }
                 owner.window.view.editor_area.sync_dirty_states();
                 after_user_action(owner);
                 self.schedule_dirty = true;
+            }
+            if !sibling_events.is_empty() {
+                self.process_auxiliary_window_events(
+                    event_loop,
+                    aux_win.owner_window_id,
+                    sibling_events,
+                );
             }
             return;
         }
@@ -3424,7 +3738,6 @@ impl DesktopApp {
                 || !win.window.command_sink.pending_commands.lock().is_empty()
                 || win.window.dap_client.is_some()
                 || win.window.has_active_background_work()
-                || !win.window.auxiliary_windows().windows().is_empty()
         })
     }
 
@@ -3438,6 +3751,9 @@ impl DesktopApp {
 
         let is_smoke = self.smoke.is_some();
         for win in self.windows.values_mut() {
+            if !win.window.command_sink.pending_commands.lock().is_empty() {
+                capture_active_editor_detach_snapshot(win);
+            }
             let changed = self.runtime_loop.tick_reporting_change(&mut win.window);
             if is_smoke {
                 SMOKE_TICKS.fetch_add(1, Ordering::Relaxed);
@@ -3548,6 +3864,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     .map(|(id, _)| *id);
                 if let Some(win) = target.and_then(|id| self.windows.get_mut(&id)) {
                     let _ = flush_coalesced_input(win);
+                    capture_active_editor_detach_snapshot(win);
                     win.window.run_menu_command(&command);
                     after_user_action(win);
                     self.schedule_dirty = true;
@@ -3562,6 +3879,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 self.schedule_dirty = true;
             }
             DesktopWakeEvent::AccessKit(ak_event) => {
+                let mut acted = false;
                 if let Some(win) = self.windows.get_mut(&ak_event.window_id) {
                     match ak_event.window_event {
                         accesskit_winit::WindowEvent::InitialTreeRequested => {
@@ -3578,12 +3896,14 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                         }
                         accesskit_winit::WindowEvent::ActionRequested(req) => {
                             if let Some(action) = win.accesskit_bridge.map_action_request(&req) {
+                                capture_active_editor_detach_snapshot(win);
                                 if win.window.dispatch_accessibility_action(action) {
                                     sync_ime_state(win);
                                     sync_native_window_state(win);
                                     sync_accessibility_tree(win);
                                     win.damage.mark_damaged();
                                     self.schedule_dirty = true;
+                                    acted = true;
                                 }
                             }
                         }
@@ -3592,6 +3912,9 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                             win.accesskit_bridge.reset_diff_state();
                         }
                     }
+                }
+                if acted {
+                    self.drain_window_spawn_or_close(event_loop);
                 }
             }
         }
@@ -3604,7 +3927,7 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
         event: WindowEvent,
     ) {
         if self.auxiliary_windows.contains_key(&window_id) {
-            self.handle_auxiliary_window_event(window_id, event);
+            self.handle_auxiliary_window_event(event_loop, window_id, event);
             return;
         }
 
@@ -3911,7 +4234,6 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                     win.window.view.set_caret_blink_visible(true);
                 }
                 self.runtime_loop.on_window_blur(&mut win.window);
-                let _ = win.window.on_window_blur_auto_save();
                 sync_accessibility_tree(win);
                 win.damage.mark_damaged();
                 mark_schedule_dirty = true;
@@ -4997,5 +5319,142 @@ mod tests {
         // Rejects flat color image
         let flat_rgba = [30u8, 30, 30, 255].repeat(4);
         assert!(verify_live_swapchain_frame(good_live, good_stats, &flat_rgba).is_err());
+    }
+
+    #[test]
+    fn test_menu_sync_state_key_tracks_word_wrap_minimap_sticky_scroll_and_recent_workspaces() {
+        let ctx = RustCodeContext::new();
+        let mut win = ctx.create_window();
+        win.open_file("untitled:note.rs", "note.rs", "fn main() {}\n", false);
+
+        let rev_before = win.config.revision();
+        let k0 = menu_sync_state_key(&win);
+
+        // Toggle active editor word_wrap directly (like Alt+Z, without bumping config.revision()).
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.word_wrap = if ed.word_wrap == rustcode_editor::view::WordWrapMode::Off {
+                rustcode_editor::view::WordWrapMode::On
+            } else {
+                rustcode_editor::view::WordWrapMode::Off
+            };
+        }
+        assert_eq!(win.config.revision(), rev_before);
+        let k_wrap = menu_sync_state_key(&win);
+        assert_ne!(k0, k_wrap, "toggling active editor word_wrap must change menu_sync_state_key");
+
+        // Toggle active editor minimap_enabled directly.
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.minimap_enabled = !ed.minimap_enabled;
+        }
+        let k_minimap = menu_sync_state_key(&win);
+        assert_ne!(
+            k_wrap, k_minimap,
+            "toggling active editor minimap_enabled must change menu_sync_state_key"
+        );
+
+        // Toggle active editor sticky_scroll_enabled directly.
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.sticky_scroll_enabled = !ed.sticky_scroll_enabled;
+        }
+        let k_sticky = menu_sync_state_key(&win);
+        assert_ne!(
+            k_minimap, k_sticky,
+            "toggling active editor sticky_scroll_enabled must change menu_sync_state_key"
+        );
+
+        // Change activity bar location.
+        win.view
+            .layout
+            .mutate(|l| l.activity_bar_location = ActivityBarLocation::Hidden);
+        let k_act = menu_sync_state_key(&win);
+        assert_ne!(
+            k_sticky, k_act,
+            "changing activity_bar_location must change menu_sync_state_key"
+        );
+
+        // Add a recent workspace to StorageBackend.
+        let recent_dir = std::env::temp_dir().join("rustcode_menu_key_recent_ws");
+        win.storage_backend
+            .add_recent_workspace(&recent_dir)
+            .unwrap();
+        let k_recent = menu_sync_state_key(&win);
+        assert_ne!(
+            k_act, k_recent,
+            "adding a recent workspace must change menu_sync_state_key"
+        );
+    }
+
+    #[test]
+    fn test_auxiliary_snapshot_collection_includes_split_editors_and_untitled_buffers() {
+        let ctx = RustCodeContext::new();
+        let mut win = ctx.create_window();
+
+        // Clean non-empty untitled buffer must still be captured (not lost on move/reattach).
+        win.open_file("untitled:scratch", "scratch", "draft notes\n", false);
+        assert!(
+            !win.view
+                .editor_area
+                .any_editor_for_uri("untitled:scratch")
+                .unwrap()
+                .is_dirty(),
+            "freshly opened untitled buffer starts clean"
+        );
+
+        // Also place a dirty editor in `split_editors` (secondary editor group).
+        let split_uri = "file:///split_only.rs".to_string();
+        let mut tmp_win = ctx.create_window();
+        tmp_win.open_file(&split_uri, "split_only.rs", "original", false);
+        let mut split_ed = tmp_win
+            .view
+            .editor_area
+            .editors
+            .remove(&split_uri)
+            .expect("open_file must create an EditorView with an attached TextDocument");
+        *split_ed.buffer.write() = rustcode_editor::PieceTable::from_str("edited in split");
+        if let Some(doc) = &split_ed.document {
+            let mut d = doc.write();
+            d.version_id = d.version_id.wrapping_add(1);
+            d.is_dirty = true;
+        }
+        split_ed.set_primary_position(rustcode_editor::Position::new(0, 6));
+        win.view
+            .editor_area
+            .split_editors
+            .insert((2, split_uri.clone()), split_ed);
+
+        let snapshots = collect_editor_area_snapshots(&win.view.editor_area);
+        let untitled_snap = snapshots
+            .iter()
+            .find(|(u, _, _, _)| u == "untitled:scratch")
+            .expect("clean non-empty untitled buffer must be captured");
+        assert_eq!(untitled_snap.1, "draft notes\n");
+        assert!(!untitled_snap.3);
+
+        let split_snap = snapshots
+            .iter()
+            .find(|(u, _, _, _)| u == &split_uri)
+            .expect("dirty editor in split_editors must be captured");
+        assert_eq!(split_snap.1, "edited in split");
+        assert_eq!(split_snap.2, rustcode_editor::Position::new(0, 6));
+        assert!(split_snap.3);
+
+        // Verify `apply_snapshot_to_editor_area` restores text, cursor, and dirty state cleanly.
+        let mut dst = ctx.create_window();
+        dst.open_file(&split_uri, "split_only.rs", "stale disk content", false);
+        apply_snapshot_to_editor_area(
+            &mut dst.view.editor_area,
+            &split_uri,
+            &split_snap.1,
+            split_snap.2,
+            split_snap.3,
+        );
+        let restored = dst
+            .view
+            .editor_area
+            .any_editor_for_uri(&split_uri)
+            .unwrap();
+        assert_eq!(restored.text(), "edited in split");
+        assert_eq!(restored.primary_position(), rustcode_editor::Position::new(0, 6));
+        assert!(restored.is_dirty());
     }
 }

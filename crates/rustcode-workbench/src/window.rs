@@ -2950,6 +2950,8 @@ impl WorkbenchWindow {
                     let is_ext_pty = ext_state
                         .as_ref()
                         .is_some_and(|s| s.is_extension_terminal);
+                    let (effective_env, env_rev) =
+                        self.compute_ext_terminal_effective_env(&bridge, &id);
                     let local_id = if is_ext_pty {
                         let rows = ext_state.as_ref().and_then(|s| s.rows);
                         let cols = ext_state.as_ref().and_then(|s| s.cols);
@@ -2978,22 +2980,15 @@ impl WorkbenchWindow {
                         lid
                     } else {
                         self.sync_terminal_pty_mode();
-                        let lid = self.view.terminal_panel.create_terminal_with_args(
-                            Some(&name),
+                        self.spawn_ext_terminal_with_effective_env(
+                            &bridge,
+                            &name,
                             shell_path.as_deref(),
                             &shell_args,
                             cwd.map(PathBuf::from),
-                        );
-                        if let Some(ext_st) = &ext_state {
-                            if let (Some(rows), Some(cols)) = (ext_st.rows, ext_st.cols) {
-                                if let Some(term) =
-                                    self.view.terminal_panel.manager.terminal_mut(&lid)
-                                {
-                                    let _ = term.resize(rows.max(1), cols.max(1));
-                                }
-                            }
-                        }
-                        lid
+                            ext_state.as_ref(),
+                            &effective_env,
+                        )
                     };
                     self.ext_terminal_map.insert(id.clone(), local_id.clone());
                     self.apply_ext_terminal_creation_metadata(
@@ -3001,6 +2996,8 @@ impl WorkbenchWindow {
                         &id,
                         &local_id,
                         ext_state.as_ref(),
+                        effective_env,
+                        env_rev,
                     );
                 }
                 ExtTerminalEvent::Shown { id, preserve_focus } => {

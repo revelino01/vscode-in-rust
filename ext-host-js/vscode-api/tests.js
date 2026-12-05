@@ -623,7 +623,7 @@ const tests = {
         cancelTestRun: (runId) => {
           const targetId = typeof runId === 'string' ? runId : (runId && runId.runId);
           const run = targetId ? _activeTestRuns.get(targetId) : undefined;
-          if (run && !run._ended) {
+          if (run && !run._ended && run._controllerId === id) {
             run._cts.cancel();
             return { cancelled: true, runId: targetId };
           }

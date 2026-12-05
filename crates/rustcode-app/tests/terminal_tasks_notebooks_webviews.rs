@@ -751,3 +751,239 @@ fn test_webview_occlusion_persistence_simple_browser_and_pdf_preview() {
         .decision_for(&format!("pdf-preview:{pdf_uri}"))
         .is_native_visible());
 }
+
+#[test]
+fn test_ext_terminal_effective_env_strict_env_and_transient_persistence() {
+    use rustcode_terminal::{HeadlessPtyBackend, PtyBackend, PtySpawner};
+    use std::collections::BTreeMap;
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    struct RecordingSpawner {
+        spawned_envs: Arc<Mutex<Vec<BTreeMap<String, String>>>>,
+    }
+
+    impl PtySpawner for RecordingSpawner {
+        fn spawn_pty(
+            &self,
+            _shell: Option<&str>,
+            _cwd: &Path,
+            env: &BTreeMap<String, String>,
+            rows: u16,
+            cols: u16,
+        ) -> Result<Box<dyn PtyBackend>, String> {
+            self.spawned_envs.lock().expect("lock").push(env.clone());
+            Ok(Box::new(HeadlessPtyBackend::new(rows, cols)))
+        }
+    }
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let session_file = dir.path().join("terminal-sessions.json");
+        let app = RustCodeContext::new();
+        let bridge = make_test_bridge();
+
+        bridge
+            .env_var_manager()
+            .handle_rpc_call(
+                "env.updateEnvironmentVariables",
+                &json!({
+                    "extensionId": "pub.env-ext",
+                    "mutators": [
+                        { "variable": "RUSTCODE_EXT_KEEP", "type": 1, "value": "from-ext" },
+                        { "variable": "RUSTCODE_EXT_UNSET", "type": 1, "value": "should-remove" }
+                    ]
+                }),
+            )
+            .expect("update env vars");
+        let expected_rev = bridge.env_var_manager().revision();
+        assert!(expected_rev > 0);
+
+        let spawned_envs = Arc::new(Mutex::new(Vec::new()));
+        let mut window = app
+            .create_window()
+            .with_pty_enabled(true)
+            .with_language_bridge(Arc::clone(&bridge));
+        window.set_pty_spawner(Some(Arc::new(RecordingSpawner {
+            spawned_envs: Arc::clone(&spawned_envs),
+        })));
+        let _ = window.configure_terminal_session_store(session_file.clone(), false);
+        let initial_non_transient = window
+            .view
+            .terminal_panel
+            .manager
+            .terminals()
+            .iter()
+            .filter(|t| !t.is_transient)
+            .count();
+
+        // 1. Non-strict terminal with per-terminal override AND `null` unset of an extension var.
+        bridge
+            .handle_rpc_message_result(
+                "window.createTerminal",
+                json!({
+                    "id": "ext-env-custom",
+                    "name": "Custom Env Term",
+                    "env": {
+                        "RUSTCODE_PER_TERM": "override-val",
+                        "RUSTCODE_EXT_UNSET": null
+                    }
+                }),
+            )
+            .await
+            .expect("create custom env terminal");
+        window.sync_ext_terminals();
+
+        // 2. Strict-env transient terminal (must exclude host + extension env and skip persistence).
+        bridge
+            .handle_rpc_message_result(
+                "window.createTerminal",
+                json!({
+                    "id": "ext-env-strict-transient",
+                    "name": "Strict Transient Term",
+                    "strictEnv": true,
+                    "isTransient": true,
+                    "env": {
+                        "RUSTCODE_STRICT_ONLY": "isolated"
+                    }
+                }),
+            )
+            .await
+            .expect("create strict transient terminal");
+        window.sync_ext_terminals();
+
+        let recorded = spawned_envs.lock().expect("lock").clone();
+        assert_eq!(recorded.len(), 2, "both custom-env terminals must spawn via PTY spawner");
+
+        // Verify spawned env for non-strict terminal honors ext env, override, and `null` unset.
+        assert_eq!(
+            recorded[0].get("RUSTCODE_EXT_KEEP").map(String::as_str),
+            Some("from-ext")
+        );
+        assert_eq!(
+            recorded[0].get("RUSTCODE_PER_TERM").map(String::as_str),
+            Some("override-val")
+        );
+        assert!(
+            !recorded[0].contains_key("RUSTCODE_EXT_UNSET"),
+            "null override must unset extension env var without EnvMutatingPtySpawner resurrecting it"
+        );
+
+        // Verify spawned env for strictEnv terminal contains ONLY explicit TerminalOptions.env.
+        assert_eq!(recorded[1].len(), 1);
+        assert_eq!(
+            recorded[1].get("RUSTCODE_STRICT_ONLY").map(String::as_str),
+            Some("isolated")
+        );
+        assert!(!recorded[1].contains_key("RUSTCODE_EXT_KEEP"));
+
+        // Verify TerminalInstance fields (`env_vars`, `env_revision_at_spawn`, `is_transient`).
+        let terms = window.view.terminal_panel.manager.terminals();
+        let custom_inst = terms
+            .iter()
+            .find(|t| t.title == "Custom Env Term")
+            .expect("custom terminal instance");
+        assert_eq!(custom_inst.env_revision_at_spawn, expected_rev);
+        assert!(!custom_inst.is_transient);
+        assert_eq!(
+            custom_inst.env_vars.get("RUSTCODE_PER_TERM").map(String::as_str),
+            Some("override-val")
+        );
+        assert!(!custom_inst.env_vars.contains_key("RUSTCODE_EXT_UNSET"));
+
+        let strict_inst = terms
+            .iter()
+            .find(|t| t.title == "Strict Transient Term")
+            .expect("strict transient terminal instance");
+        assert_eq!(strict_inst.env_revision_at_spawn, expected_rev);
+        assert!(strict_inst.is_transient);
+        assert_eq!(strict_inst.env_vars.len(), 1);
+        assert_eq!(
+            strict_inst.env_vars.get("RUSTCODE_STRICT_ONLY").map(String::as_str),
+            Some("isolated")
+        );
+
+        // Verify `ExtHostTerminalManager` also recorded the synced env revision.
+        assert_eq!(
+            bridge
+                .terminal_manager
+                .get_terminal("ext-env-custom")
+                .expect("ext custom state")
+                .env_collection_revision,
+            expected_rev
+        );
+        assert_eq!(
+            bridge
+                .terminal_manager
+                .get_terminal("ext-env-strict-transient")
+                .expect("ext strict state")
+                .env_collection_revision,
+            expected_rev
+        );
+
+        // Verify transient terminal is excluded from persisted terminal sessions.
+        let saved_count = window.save_terminal_sessions_for_exit().expect("save sessions");
+        assert_eq!(
+            saved_count,
+            initial_non_transient + 1,
+            "transient terminal must be excluded from persisted sessions"
+        );
+        let saved_json = std::fs::read_to_string(&session_file).expect("read sessions file");
+        assert!(saved_json.contains("Custom Env Term"));
+        assert!(!saved_json.contains("Strict Transient Term"));
+    });
+}
+
+#[test]
+fn test_task_presentation_reveal_silent_opens_terminal_on_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let vscode_dir = dir.path().join(".vscode");
+    std::fs::create_dir_all(&vscode_dir).expect("mkdir .vscode");
+    std::fs::write(
+        vscode_dir.join("tasks.json"),
+        r#"{
+            "version": "2.0.0",
+            "tasks": [
+                {
+                    "label": "Silent Fail Task",
+                    "type": "shell",
+                    "command": "false",
+                    "presentation": { "reveal": "silent", "panel": "shared", "echo": false }
+                }
+            ]
+        }"#,
+    )
+    .expect("write tasks.json");
+
+    let app = RustCodeContext::new();
+    let mut window = app.create_window();
+    let launcher = HeadlessTaskTerminalLauncher::new();
+    let launcher_state = Arc::clone(&launcher.state);
+    window.task_runner.set_terminal_launcher(Box::new(launcher));
+    window.open_workspace(dir.path());
+    window.view.layout.mutate(|l| l.panel_visible = false);
+
+    window.run_picked_task("Silent Fail Task");
+    window.poll_tasks();
+    assert!(
+        !window.view.layout.panel_visible,
+        "reveal: silent must keep panel hidden while task is running cleanly"
+    );
+
+    let backend = launcher_state
+        .lock()
+        .sessions
+        .values()
+        .next()
+        .cloned()
+        .expect("silent task PTY session");
+    backend.simulate_exit(1);
+    window.poll_tasks();
+
+    assert!(
+        window.view.layout.panel_visible,
+        "reveal: silent must reveal terminal panel when task exits with non-zero code"
+    );
+    assert_eq!(window.view.layout.active_panel_tab, "terminal");
+}

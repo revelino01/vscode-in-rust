@@ -271,7 +271,7 @@ impl WorkbenchWindow {
                     focus,
                     ..
                 } => {
-                    if reveal == TaskRevealKind::Always {
+                    if reveal != TaskRevealKind::Never {
                         if let Some((local_id, _)) =
                             self.tasks_testing.task_terminals.get(&terminal_id)
                         {

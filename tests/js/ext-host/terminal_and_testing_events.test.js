@@ -95,6 +95,19 @@ describe('Terminal shell integration events and TestRun profile/cancel RPC wirin
       assert.ok(activeRun);
       assert.strictEqual(activeRun.token.isCancellationRequested, false);
 
+      const otherController = vscode.tests.createTestController('ctrl_other', 'Other Tests');
+      try {
+        const foreignCancel = await rpc.handleIncomingRequest('tests.cancelTestRun', {
+          controllerId: 'ctrl_other',
+          providerId: 'ctrl_other',
+          runId: activeRun._id,
+        });
+        assert.strictEqual(foreignCancel.cancelled, false);
+        assert.strictEqual(activeRun.token.isCancellationRequested, false);
+      } finally {
+        otherController.dispose();
+      }
+
       const cancelRes = await rpc.handleIncomingRequest('tests.cancelTestRun', {
         controllerId: 'ctrl_wiring',
         providerId: 'ctrl_wiring',

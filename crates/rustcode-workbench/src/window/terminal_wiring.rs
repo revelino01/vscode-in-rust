@@ -13,7 +13,7 @@ use rustcode_platform::keybindings::Modifiers;
 use rustcode_terminal::{
     ShellIntegrationEvent, TerminalKey, TerminalKeyModifiers, TerminalSessionStore,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -436,16 +436,16 @@ impl WorkbenchWindow {
             .map(|(eid, _)| eid.clone())
     }
 
-    /// Apply extension terminal creation metadata (`icon_path`, `color`, `location`,
-    /// `is_transient`) and compute/mark synced effective environment variables.
-    pub(super) fn apply_ext_terminal_creation_metadata(
-        &mut self,
+    /// Compute the effective environment map and revision snapshot for an extension terminal
+    /// *before* spawning its PTY, honoring `strictEnv`, scoped `EnvironmentVariableCollection`
+    /// mutators, and per-terminal `TerminalOptions.env` overrides (`None` unsets a variable).
+    pub(super) fn compute_ext_terminal_effective_env(
+        &self,
         bridge: &Arc<rustcode_ext_host::provider::LanguageFeatureBridge>,
         ext_id: &str,
-        local_id: &str,
-        ext_state: Option<&rustcode_ext_host::terminal::ExtTerminalState>,
-    ) {
+    ) -> (BTreeMap<String, String>, u64) {
         let env_mgr = bridge.env_var_manager();
+        let env_rev = env_mgr.revision();
         let ws_scope = self
             .view
             .workspace
@@ -453,15 +453,129 @@ impl WorkbenchWindow {
             .first()
             .map(|f| rustcode_platform::path_to_file_uri(&f.path));
         let base_env: HashMap<String, String> = std::env::vars().collect();
-        let _effective_env = bridge.terminal_manager.compute_effective_env_for_terminal(
+        let effective = bridge.terminal_manager.compute_effective_env_for_terminal(
             ext_id,
             Some(env_mgr),
             ws_scope.as_deref(),
             &base_env,
         );
-        bridge
-            .terminal_manager
-            .mark_env_synced(ext_id, env_mgr.revision());
+        (effective.into_iter().collect(), env_rev)
+    }
+
+    /// Spawn a non-pseudoterminal extension terminal with its precomputed `effective_env`.
+    /// When PTY mode is active and `TerminalOptions` specifies custom `env` overrides or
+    /// `strictEnv`, spawns via `TerminalManager::create_pty_terminal_with_options` while
+    /// bypassing `EnvMutatingPtySpawner` re-injection so `strictEnv` and `null` unsets hold.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn spawn_ext_terminal_with_effective_env(
+        &mut self,
+        bridge: &Arc<rustcode_ext_host::provider::LanguageFeatureBridge>,
+        name: &str,
+        shell_path: Option<&str>,
+        shell_args: &[String],
+        cwd: Option<PathBuf>,
+        ext_state: Option<&rustcode_ext_host::terminal::ExtTerminalState>,
+        effective_env: &BTreeMap<String, String>,
+    ) -> String {
+        let has_custom_env = ext_state.is_some_and(|s| s.strict_env || !s.env.is_empty());
+        if has_custom_env && self.view.terminal_panel.should_spawn_pty() {
+            let resolved_cwd = cwd.or_else(|| self.view.terminal_panel.default_cwd.clone());
+            let resolved_shell = shell_path
+                .map(str::to_string)
+                .or_else(|| self.view.terminal_panel.default_shell.clone());
+            let rows = ext_state
+                .and_then(|s| s.rows)
+                .unwrap_or(rustcode_terminal::DEFAULT_TERMINAL_ROWS)
+                .max(1);
+            let cols = ext_state
+                .and_then(|s| s.cols)
+                .unwrap_or(rustcode_terminal::DEFAULT_TERMINAL_COLS)
+                .max(1);
+            let saved_mgr = Arc::new(bridge.env_var_manager().clone());
+            // Bypass `EnvMutatingPtySpawner` re-merging because `effective_env` already resolved
+            // host inheritance, scoped extension env collections, per-terminal overrides, `null`
+            // unsets, and `strictEnv`.
+            self.view.terminal_panel.set_env_var_manager(None);
+            let spawn_res = self
+                .view
+                .terminal_panel
+                .manager
+                .create_pty_terminal_with_options(
+                    Some(name),
+                    resolved_shell.as_deref(),
+                    shell_args,
+                    resolved_cwd.clone(),
+                    effective_env.clone(),
+                    rows,
+                    cols,
+                )
+                .map(|inst| inst.id.clone());
+            self.view
+                .terminal_panel
+                .set_env_var_manager(Some(saved_mgr));
+            let id = match spawn_res {
+                Ok(id) => id,
+                Err(err) => {
+                    let fallback_id = self
+                        .view
+                        .terminal_panel
+                        .manager
+                        .create_terminal(Some(name), resolved_shell.as_deref(), resolved_cwd)
+                        .id
+                        .clone();
+                    if let Some(term) = self
+                        .view
+                        .terminal_panel
+                        .manager
+                        .terminal_mut(&fallback_id)
+                    {
+                        term.shell_args = shell_args.to_vec();
+                        let _ = term.resize(rows, cols);
+                        term.write_output(&format!("[Failed to start PTY: {err}]"));
+                    }
+                    fallback_id
+                }
+            };
+            self.view.terminal_panel.auto_scroll.insert(id.clone(), true);
+            self.view.terminal_panel.is_focused = true;
+            self.view.terminal_panel.last_action =
+                Some(crate::terminal_panel::TerminalAction::NewTerminal { id: id.clone() });
+            id
+        } else {
+            let id = self.view.terminal_panel.create_terminal_with_args(
+                Some(name),
+                shell_path,
+                shell_args,
+                cwd,
+            );
+            if let Some(ext_st) = ext_state {
+                if let (Some(rows), Some(cols)) = (ext_st.rows, ext_st.cols) {
+                    if let Some(term) = self.view.terminal_panel.manager.terminal_mut(&id) {
+                        let _ = term.resize(rows.max(1), cols.max(1));
+                    }
+                }
+            }
+            id
+        }
+    }
+
+    /// Apply extension terminal creation metadata (`icon_path`, `color`, `location`,
+    /// `is_transient`), record the precomputed `effective_env` and `env_revision_at_spawn` on
+    /// `TerminalInstance`, and mark the revision synced on `ExtHostTerminalManager`.
+    pub(super) fn apply_ext_terminal_creation_metadata(
+        &mut self,
+        bridge: &Arc<rustcode_ext_host::provider::LanguageFeatureBridge>,
+        ext_id: &str,
+        local_id: &str,
+        ext_state: Option<&rustcode_ext_host::terminal::ExtTerminalState>,
+        effective_env: BTreeMap<String, String>,
+        env_rev: u64,
+    ) {
+        if let Some(term) = self.view.terminal_panel.manager.terminal_mut(local_id) {
+            term.env_vars = effective_env;
+            term.env_revision_at_spawn = env_rev;
+        }
+        bridge.terminal_manager.mark_env_synced(ext_id, env_rev);
 
         let Some(state) = ext_state else {
             return;
@@ -489,7 +603,7 @@ impl WorkbenchWindow {
         }
         if state.is_transient {
             if let Some(term) = self.view.terminal_panel.manager.terminal_mut(local_id) {
-                // Keep transient marker cleanly reflected in title/session persistence skip via title hint only if empty.
+                term.is_transient = true;
                 if term.title.is_empty() {
                     term.title = state.name.clone();
                 }

@@ -57,6 +57,166 @@ pub fn parse_extension_detail_message(val: &Value) -> Option<ExtensionDetailMess
     }
 }
 
+/// Extended detail-webview `postMessage` actions (kept distinct from `ExtensionDetailMessage`
+/// so existing exhaustive matches stay backwards-compatible until wired).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum ExtensionDetailExtendedMessage {
+    InstallWithPack {
+        extension_id: String,
+    },
+    InstallSpecificVersion {
+        extension_id: String,
+        version: String,
+        pin: bool,
+    },
+    RollbackVersion {
+        extension_id: String,
+    },
+    EnableForWorkspace {
+        extension_id: String,
+    },
+    DisableForWorkspace {
+        extension_id: String,
+    },
+    UnpinVersion {
+        extension_id: String,
+    },
+}
+
+pub fn parse_extension_detail_extended_message(
+    val: &Value,
+) -> Option<ExtensionDetailExtendedMessage> {
+    let msg_type = val.get("type").and_then(Value::as_str)?.trim();
+    let extension_id = val
+        .get("extensionId")
+        .or_else(|| val.get("id"))
+        .and_then(Value::as_str)?
+        .trim()
+        .to_string();
+    if extension_id.is_empty() {
+        return None;
+    }
+    match msg_type {
+        "installWithPack" => Some(ExtensionDetailExtendedMessage::InstallWithPack { extension_id }),
+        "installSpecificVersion" => {
+            let version = val.get("version").and_then(Value::as_str)?.trim().to_string();
+            if version.is_empty() {
+                return None;
+            }
+            let pin = val.get("pin").and_then(Value::as_bool).unwrap_or(true);
+            Some(ExtensionDetailExtendedMessage::InstallSpecificVersion {
+                extension_id,
+                version,
+                pin,
+            })
+        }
+        "rollbackVersion" => Some(ExtensionDetailExtendedMessage::RollbackVersion { extension_id }),
+        "enableForWorkspace" => {
+            Some(ExtensionDetailExtendedMessage::EnableForWorkspace { extension_id })
+        }
+        "disableForWorkspace" => {
+            Some(ExtensionDetailExtendedMessage::DisableForWorkspace { extension_id })
+        }
+        "unpinVersion" => Some(ExtensionDetailExtendedMessage::UnpinVersion { extension_id }),
+        _ => None,
+    }
+}
+
+/// Optional M8.1 enrichment context for [`render_extension_detail_html_with_extras`].
+#[derive(Debug, Clone, Default)]
+pub struct ExtensionDetailRenderExtras<'a> {
+    pub icon_data_uri: Option<&'a str>,
+    pub available_versions: &'a [String],
+    pub pinned_version: Option<&'a str>,
+    pub workspace_scoped_label: Option<&'a str>,
+    pub signature_status_label: Option<&'a str>,
+    pub has_pack_or_dependencies: bool,
+}
+
+/// Render extension detail HTML including optional validated PNG/SVG icon `data:` URI,
+/// version rollback picker, workspace enable/disable controls, pack install button, and
+/// cryptographic signature badge.
+pub fn render_extension_detail_html_with_extras(
+    ctx: &ExtensionDetailContext<'_>,
+    extras: &ExtensionDetailRenderExtras<'_>,
+) -> String {
+    let mut html = render_extension_detail_html(ctx);
+    let mut extra_badges = String::new();
+    if let Some(uri) = extras.icon_data_uri.filter(|u| {
+        u.starts_with("data:image/png;base64,") || u.starts_with("data:image/svg+xml;base64,")
+    }) {
+        extra_badges.push_str(&format!(
+            "<img class=\"ext-icon\" src=\"{}\" width=\"48\" height=\"48\" alt=\"icon\" />",
+            escape_html(uri)
+        ));
+    }
+    if let Some(pin) = extras.pinned_version {
+        extra_badges.push_str(&format!(
+            "<span class=\"version-badge\">Pinned v{}</span>",
+            escape_html(pin)
+        ));
+    }
+    if let Some(ws) = extras.workspace_scoped_label {
+        extra_badges.push_str(&format!(
+            "<span class=\"version-badge\">{}</span>",
+            escape_html(ws)
+        ));
+    }
+    if let Some(sig) = extras.signature_status_label {
+        extra_badges.push_str(&format!(
+            "<span class=\"version-badge\">{}</span>",
+            escape_html(sig)
+        ));
+    }
+    if !extra_badges.is_empty() {
+        html = html.replacen(
+            "<div class=\"title-row\">",
+            &format!("<div class=\"title-row\">{}", extra_badges),
+            1,
+        );
+    }
+
+    let mut extra_buttons = String::new();
+    if !ctx.installed && extras.has_pack_or_dependencies {
+        extra_buttons.push_str(
+            "<button class=\"btn btn-primary\" onclick=\"sendAction('installWithPack')\">Install Pack &amp; Dependencies</button>",
+        );
+    }
+    if ctx.installed {
+        extra_buttons.push_str(
+            "<button class=\"btn\" onclick=\"sendAction('enableForWorkspace')\">Enable (Workspace)</button>",
+        );
+        extra_buttons.push_str(
+            "<button class=\"btn\" onclick=\"sendAction('disableForWorkspace')\">Disable (Workspace)</button>",
+        );
+        if extras.pinned_version.is_some() {
+            extra_buttons.push_str(
+                "<button class=\"btn\" onclick=\"sendAction('unpinVersion')\">Unpin Version</button>",
+            );
+        }
+    }
+    if !extras.available_versions.is_empty() {
+        let mut opts = String::new();
+        for ver in extras.available_versions {
+            let esc = escape_html(ver);
+            opts.push_str(&format!("<option value=\"{esc}\">v{esc}</option>"));
+        }
+        extra_buttons.push_str(&format!(
+            "<select class=\"btn\" onchange=\"if(this.value) sendAction('installSpecificVersion', {{ version: this.value, pin: true }})\"><option value=\"\">Install Specific Version...</option>{}</select>",
+            opts
+        ));
+    }
+    if !extra_buttons.is_empty() {
+        html = html.replacen(
+            "</div>\n</div>\n<div class=\"section\" id=\"readme\">",
+            &format!("{}</div>\n</div>\n<div class=\"section\" id=\"readme\">", extra_buttons),
+            1,
+        );
+    }
+    html
+}
+
 pub fn escape_html(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
@@ -446,6 +606,48 @@ mod tests {
             ExtensionDetailMessage::SwitchPreRelease {
                 extension_id: "esbenp.prettier-vscode".to_string(),
                 pre_release: true,
+            }
+        );
+
+        let versions = vec!["11.1.0".to_string(), "11.0.0".to_string(), "10.0.0".to_string()];
+        let rich = render_extension_detail_html_with_extras(
+            &ExtensionDetailContext {
+                extension_id: "esbenp.prettier-vscode",
+                display_name: "Prettier",
+                publisher: "esbenp",
+                version: "11.0.0",
+                description: "Formatter",
+                installed: true,
+                enabled: true,
+                ..Default::default()
+            },
+            &ExtensionDetailRenderExtras {
+                icon_data_uri: Some("data:image/png;base64,AAAA"),
+                available_versions: &versions,
+                pinned_version: Some("11.0.0"),
+                workspace_scoped_label: Some("Enabled (Workspace)"),
+                signature_status_label: Some("Verified Signature"),
+                has_pack_or_dependencies: false,
+            },
+        );
+        assert!(rich.contains("data:image/png;base64,AAAA"));
+        assert!(rich.contains("Install Specific Version..."));
+        assert!(rich.contains("Pinned v11.0.0"));
+        assert!(rich.contains("Verified Signature"));
+
+        let ext_msg = parse_extension_detail_extended_message(&json!({
+            "type": "installSpecificVersion",
+            "extensionId": "esbenp.prettier-vscode",
+            "version": "10.0.0",
+            "pin": true
+        }))
+        .unwrap();
+        assert_eq!(
+            ext_msg,
+            ExtensionDetailExtendedMessage::InstallSpecificVersion {
+                extension_id: "esbenp.prettier-vscode".to_string(),
+                version: "10.0.0".to_string(),
+                pin: true,
             }
         );
     }

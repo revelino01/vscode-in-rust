@@ -104,8 +104,878 @@ pub struct PersistedWorkspaceState {
 
 pub const WINDOW_STATE_MEMENTO_EXT: &str = "rustcode.window";
 pub const WINDOW_STATE_MEMENTO_KEY: &str = "windowState";
+pub const WORKBENCH_LAYOUT_MEMENTO_EXT: &str = "rustcode.workbench";
+pub const WORKBENCH_LAYOUT_MEMENTO_KEY: &str = "workbenchLayout";
+pub const WORKBENCH_LAYOUT_SCHEMA_VERSION: u32 = 1;
+pub const MAX_SPLIT_TREE_DEPTH: usize = 32;
+pub const MAX_SPLIT_LAYOUT_JSON_BYTES: usize = 4 * 1024 * 1024;
+pub const SQLITE_BUSY_TIMEOUT_MS: u32 = 5_000;
 pub const MIN_RESTORED_WINDOW_WIDTH: u32 = 320;
 pub const MIN_RESTORED_WINDOW_HEIGHT: u32 = 240;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SplitOrientation {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum SidebarLocation {
+    #[default]
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelLocation {
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+impl PanelLocation {
+    pub fn from_config_str(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "top" => Self::Top,
+            "left" => Self::Left,
+            "right" => Self::Right,
+            _ => Self::Bottom,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Bottom => "bottom",
+            Self::Top => "top",
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedEditorTab {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_type: Option<String>,
+    #[serde(default)]
+    pub cursor_line: usize,
+    #[serde(default)]
+    pub cursor_col: usize,
+    #[serde(default)]
+    pub scroll_top: f32,
+    #[serde(default)]
+    pub scroll_left: f32,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub preview: bool,
+    #[serde(default)]
+    pub sticky: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedEditorGroup {
+    #[serde(default)]
+    pub id: u64,
+    #[serde(default)]
+    pub tabs: Vec<PersistedEditorTab>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_index: Option<usize>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_tab_index: Option<usize>,
+}
+
+impl PersistedEditorGroup {
+    pub fn sanitize(&mut self) {
+        for tab in &mut self.tabs {
+            if !tab.scroll_top.is_finite() || tab.scroll_top < 0.0 {
+                tab.scroll_top = 0.0;
+            }
+            if !tab.scroll_left.is_finite() || tab.scroll_left < 0.0 {
+                tab.scroll_left = 0.0;
+            }
+        }
+        self.active_tab_index = if self.tabs.is_empty() {
+            None
+        } else {
+            self.active_tab_index
+                .map(|idx| idx.min(self.tabs.len() - 1))
+                .or(Some(0))
+        };
+        self.preview_tab_index = self
+            .preview_tab_index
+            .filter(|&idx| idx < self.tabs.len());
+    }
+}
+
+/// Arbitrary recursive editor split tree supporting horizontal/vertical splits and ratios.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PersistedSplitNode {
+    Leaf {
+        group: PersistedEditorGroup,
+    },
+    Split {
+        #[serde(default)]
+        orientation: SplitOrientation,
+        #[serde(default)]
+        ratios: Vec<f32>,
+        #[serde(default)]
+        children: Vec<PersistedSplitNode>,
+    },
+}
+
+impl Default for PersistedSplitNode {
+    fn default() -> Self {
+        Self::Leaf {
+            group: PersistedEditorGroup {
+                id: 1,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+fn normalize_ratios(ratios: &mut Vec<f32>, count: usize) {
+    if count == 0 {
+        ratios.clear();
+        return;
+    }
+    if ratios.len() != count {
+        let eq = 1.0 / (count as f32);
+        *ratios = vec![eq; count];
+        return;
+    }
+    let mut sum = 0.0f32;
+    for r in ratios.iter_mut() {
+        if !r.is_finite() || *r <= 0.0 {
+            *r = 0.0;
+        } else {
+            sum += *r;
+        }
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        let eq = 1.0 / (count as f32);
+        for r in ratios.iter_mut() {
+            *r = eq;
+        }
+    } else {
+        for r in ratios.iter_mut() {
+            *r /= sum;
+        }
+    }
+}
+
+impl PersistedSplitNode {
+    pub fn depth(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 1,
+            Self::Split { children, .. } => {
+                1 + children.iter().map(Self::depth).max().unwrap_or(0)
+            }
+        }
+    }
+
+    pub fn group_count(&self) -> usize {
+        match self {
+            Self::Leaf { .. } => 1,
+            Self::Split { children, .. } => children.iter().map(Self::group_count).sum(),
+        }
+    }
+
+    pub fn collect_groups(&self, out: &mut Vec<PersistedEditorGroup>) {
+        match self {
+            Self::Leaf { group } => out.push(group.clone()),
+            Self::Split { children, .. } => {
+                for child in children {
+                    child.collect_groups(out);
+                }
+            }
+        }
+    }
+
+    pub fn first_group_id(&self) -> Option<u64> {
+        match self {
+            Self::Leaf { group } => Some(group.id),
+            Self::Split { children, .. } => children.iter().find_map(Self::first_group_id),
+        }
+    }
+
+    pub fn contains_group_id(&self, id: u64) -> bool {
+        match self {
+            Self::Leaf { group } => group.id == id,
+            Self::Split { children, .. } => children.iter().any(|c| c.contains_group_id(id)),
+        }
+    }
+
+    /// Normalize split ratios, clamp tab indices, collapse empty/singleton splits,
+    /// and cap recursion depth at `max_depth` without panicking.
+    pub fn sanitize(&mut self, max_depth: usize) {
+        self.sanitize_at_depth(1, max_depth.max(1));
+    }
+
+    fn sanitize_at_depth(&mut self, cur_depth: usize, max_depth: usize) {
+        match self {
+            Self::Leaf { group } => group.sanitize(),
+            Self::Split {
+                ratios, children, ..
+            } => {
+                if children.is_empty() {
+                    *self = Self::default();
+                    return;
+                }
+                if cur_depth >= max_depth {
+                    let mut flattened = Vec::new();
+                    for child in children.iter() {
+                        child.collect_groups(&mut flattened);
+                    }
+                    let mut merged = flattened.into_iter().next().unwrap_or_default();
+                    merged.sanitize();
+                    *self = Self::Leaf { group: merged };
+                    return;
+                }
+                for child in children.iter_mut() {
+                    child.sanitize_at_depth(cur_depth + 1, max_depth);
+                }
+                if children.len() == 1 {
+                    let single = children.remove(0);
+                    *self = single;
+                    return;
+                }
+                normalize_ratios(ratios, children.len());
+            }
+        }
+    }
+}
+
+fn default_sidebar_width() -> f32 {
+    260.0
+}
+
+fn default_panel_height() -> f32 {
+    220.0
+}
+
+fn default_true_bool() -> bool {
+    true
+}
+
+fn default_menu_bar_visibility() -> String {
+    "classic".to_string()
+}
+
+fn default_layout_schema_version() -> u32 {
+    WORKBENCH_LAYOUT_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedSidebarLayout {
+    #[serde(default = "default_true_bool")]
+    pub visible: bool,
+    #[serde(default)]
+    pub location: SidebarLocation,
+    #[serde(default = "default_sidebar_width")]
+    pub width: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_viewlet_id: Option<String>,
+}
+
+impl Default for PersistedSidebarLayout {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            location: SidebarLocation::Left,
+            width: default_sidebar_width(),
+            active_viewlet_id: Some("workbench.view.explorer".to_string()),
+        }
+    }
+}
+
+impl PersistedSidebarLayout {
+    pub fn default_secondary() -> Self {
+        Self {
+            visible: false,
+            location: SidebarLocation::Right,
+            width: default_secondary_sidebar_width(),
+            active_viewlet_id: None,
+        }
+    }
+
+    pub fn sanitize(&mut self) {
+        if !self.width.is_finite() || self.width < 120.0 {
+            self.width = default_sidebar_width();
+        } else {
+            self.width = self.width.min(2000.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedPanelLayout {
+    #[serde(default)]
+    pub visible: bool,
+    #[serde(default)]
+    pub location: PanelLocation,
+    #[serde(default = "default_panel_height")]
+    pub height: f32,
+    #[serde(default = "default_panel_width")]
+    pub width: f32,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_panel_id: Option<String>,
+}
+
+impl Default for PersistedPanelLayout {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            location: PanelLocation::Bottom,
+            height: default_panel_height(),
+            width: default_panel_width(),
+            maximized: false,
+            active_panel_id: Some("workbench.panel.terminal".to_string()),
+        }
+    }
+}
+
+impl PersistedPanelLayout {
+    pub fn sanitize(&mut self) {
+        if !self.height.is_finite() || self.height < 80.0 {
+            self.height = default_panel_height();
+        } else {
+            self.height = self.height.min(2000.0);
+        }
+        if !self.width.is_finite() || self.width < 160.0 {
+            self.width = default_panel_width();
+        } else {
+            self.width = self.width.min(2000.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedViewPlacement {
+    pub view_id: String,
+    pub container_id: String,
+    #[serde(default)]
+    pub order: usize,
+    #[serde(default = "default_true_bool")]
+    pub visible: bool,
+    #[serde(default)]
+    pub collapsed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PersistedTerminalSplitNode {
+    Pane {
+        terminal_id: String,
+        #[serde(default)]
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+    },
+    Split {
+        #[serde(default)]
+        orientation: SplitOrientation,
+        #[serde(default)]
+        ratios: Vec<f32>,
+        #[serde(default)]
+        children: Vec<PersistedTerminalSplitNode>,
+    },
+}
+
+impl PersistedTerminalSplitNode {
+    pub fn sanitize(&mut self, max_depth: usize) {
+        self.sanitize_at_depth(1, max_depth.max(1));
+    }
+
+    fn sanitize_at_depth(&mut self, cur_depth: usize, max_depth: usize) {
+        if let Self::Split {
+            ratios, children, ..
+        } = self
+        {
+            if children.is_empty() {
+                *self = Self::Pane {
+                    terminal_id: "term-0".to_string(),
+                    name: "Terminal".to_string(),
+                    profile: None,
+                    cwd: None,
+                };
+                return;
+            }
+            if cur_depth >= max_depth {
+                let first = children.remove(0);
+                *self = first;
+                if let Self::Split { .. } = self {
+                    *self = Self::Pane {
+                        terminal_id: "term-0".to_string(),
+                        name: "Terminal".to_string(),
+                        profile: None,
+                        cwd: None,
+                    };
+                }
+                return;
+            }
+            for child in children.iter_mut() {
+                child.sanitize_at_depth(cur_depth + 1, max_depth);
+            }
+            if children.len() == 1 {
+                *self = children.remove(0);
+                return;
+            }
+            normalize_ratios(ratios, children.len());
+        }
+    }
+}
+
+fn default_terminal_sidebar_width() -> f32 {
+    160.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedTerminalLayout {
+    #[serde(default)]
+    pub tabs: Vec<PersistedTerminalSplitNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_tab_index: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_terminal_id: Option<String>,
+    #[serde(default)]
+    pub sidebar_visible: bool,
+    #[serde(default = "default_terminal_sidebar_width")]
+    pub sidebar_width: f32,
+}
+
+impl Default for PersistedTerminalLayout {
+    fn default() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active_tab_index: None,
+            active_terminal_id: None,
+            sidebar_visible: false,
+            sidebar_width: default_terminal_sidebar_width(),
+        }
+    }
+}
+
+impl PersistedTerminalLayout {
+    pub fn sanitize(&mut self) {
+        for tab in &mut self.tabs {
+            tab.sanitize(MAX_SPLIT_TREE_DEPTH);
+        }
+        self.active_tab_index = if self.tabs.is_empty() {
+            None
+        } else {
+            self.active_tab_index
+                .map(|i| i.min(self.tabs.len() - 1))
+                .or(Some(0))
+        };
+        if !self.sidebar_width.is_finite() || self.sidebar_width < 80.0 {
+            self.sidebar_width = default_terminal_sidebar_width();
+        } else {
+            self.sidebar_width = self.sidebar_width.min(600.0);
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAuxiliaryWindow {
+    pub window_id: String,
+    #[serde(default)]
+    pub geometry: PersistedWindowState,
+    #[serde(default)]
+    pub editor_layout: PersistedSplitNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_group_id: Option<u64>,
+    #[serde(default)]
+    pub always_on_top: bool,
+}
+
+impl PersistedAuxiliaryWindow {
+    pub fn sanitize(&mut self) {
+        self.geometry = sanitize_window_state(self.geometry.clone(), &[]);
+        self.editor_layout.sanitize(MAX_SPLIT_TREE_DEPTH);
+        self.active_group_id = self
+            .active_group_id
+            .filter(|&id| self.editor_layout.contains_group_id(id))
+            .or_else(|| self.editor_layout.first_group_id());
+    }
+}
+
+/// Full recursive workbench split-layout persistence model with schema versioning and
+/// corrupt-JSON recovery.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedWorkbenchLayout {
+    #[serde(default = "default_layout_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub editor_layout: PersistedSplitNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_group_id: Option<u64>,
+    #[serde(default)]
+    pub primary_sidebar: PersistedSidebarLayout,
+    #[serde(default = "PersistedSidebarLayout::default_secondary")]
+    pub secondary_sidebar: PersistedSidebarLayout,
+    #[serde(default)]
+    pub panel: PersistedPanelLayout,
+    #[serde(default = "default_true_bool")]
+    pub activity_bar_visible: bool,
+    #[serde(default = "default_true_bool")]
+    pub status_bar_visible: bool,
+    #[serde(default = "default_true_bool")]
+    pub title_bar_visible: bool,
+    #[serde(default = "default_menu_bar_visibility")]
+    pub menu_bar_visibility: String,
+    #[serde(default)]
+    pub zoom_level: f32,
+    #[serde(default)]
+    pub zen_mode: bool,
+    #[serde(default)]
+    pub centered_layout: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_theme_id: Option<String>,
+    #[serde(default)]
+    pub view_placements: Vec<PersistedViewPlacement>,
+    #[serde(default)]
+    pub terminal_layout: PersistedTerminalLayout,
+    #[serde(default)]
+    pub auxiliary_windows: Vec<PersistedAuxiliaryWindow>,
+}
+
+impl Default for PersistedWorkbenchLayout {
+    fn default() -> Self {
+        Self {
+            schema_version: WORKBENCH_LAYOUT_SCHEMA_VERSION,
+            editor_layout: PersistedSplitNode::default(),
+            active_group_id: Some(1),
+            primary_sidebar: PersistedSidebarLayout::default(),
+            secondary_sidebar: PersistedSidebarLayout::default_secondary(),
+            panel: PersistedPanelLayout::default(),
+            activity_bar_visible: true,
+            status_bar_visible: true,
+            title_bar_visible: true,
+            menu_bar_visibility: default_menu_bar_visibility(),
+            zoom_level: 0.0,
+            zen_mode: false,
+            centered_layout: false,
+            active_theme_id: None,
+            view_placements: Vec::new(),
+            terminal_layout: PersistedTerminalLayout::default(),
+            auxiliary_windows: Vec::new(),
+        }
+    }
+}
+
+fn json_nesting_exceeds(raw: &str, max_depth: usize) -> bool {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for b in raw.bytes() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > max_depth {
+                    return true;
+                }
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+impl PersistedWorkbenchLayout {
+    /// Migrate a legacy flat [`PersistedWorkspaceState`] into a full [`PersistedWorkbenchLayout`].
+    pub fn from_legacy_workspace_state(state: &PersistedWorkspaceState) -> Self {
+        let tabs: Vec<PersistedEditorTab> = if !state.tab_states.is_empty() {
+            state
+                .tab_states
+                .iter()
+                .map(|t| PersistedEditorTab {
+                    uri: t.uri.clone(),
+                    cursor_line: t.cursor_line,
+                    cursor_col: t.cursor_col,
+                    scroll_top: t.scroll_top,
+                    scroll_left: t.scroll_left,
+                    ..Default::default()
+                })
+                .collect()
+        } else {
+            state
+                .open_files
+                .iter()
+                .map(|uri| PersistedEditorTab {
+                    uri: uri.clone(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let mut layout = Self {
+            editor_layout: PersistedSplitNode::Leaf {
+                group: PersistedEditorGroup {
+                    id: 1,
+                    tabs,
+                    active_tab_index: state.active_tab_index,
+                    locked: false,
+                    preview_tab_index: None,
+                },
+            },
+            active_group_id: Some(1),
+            primary_sidebar: PersistedSidebarLayout {
+                visible: state.sidebar_visible,
+                width: state.sidebar_width,
+                ..Default::default()
+            },
+            secondary_sidebar: PersistedSidebarLayout {
+                visible: state.secondary_sidebar_visible,
+                location: SidebarLocation::Right,
+                width: state.secondary_sidebar_width,
+                active_viewlet_id: None,
+            },
+            panel: PersistedPanelLayout {
+                visible: state.panel_visible,
+                location: PanelLocation::from_config_str(&state.panel_position),
+                height: state.panel_height,
+                width: state.panel_width,
+                maximized: false,
+                active_panel_id: Some("workbench.panel.terminal".to_string()),
+            },
+            title_bar_visible: state.title_bar_visible,
+            zoom_level: state.zoom_level,
+            zen_mode: state.zen_mode,
+            active_theme_id: state.active_theme_id.clone(),
+            ..Default::default()
+        };
+        layout.sanitize();
+        layout
+    }
+
+    pub fn sanitize(&mut self) {
+        self.schema_version = WORKBENCH_LAYOUT_SCHEMA_VERSION;
+        self.editor_layout.sanitize(MAX_SPLIT_TREE_DEPTH);
+        self.active_group_id = self
+            .active_group_id
+            .filter(|&id| self.editor_layout.contains_group_id(id))
+            .or_else(|| self.editor_layout.first_group_id());
+        self.primary_sidebar.sanitize();
+        self.secondary_sidebar.sanitize();
+        self.panel.sanitize();
+        if !self.zoom_level.is_finite() {
+            self.zoom_level = 0.0;
+        } else {
+            self.zoom_level = self.zoom_level.clamp(-8.0, 8.0);
+        }
+        self.terminal_layout.sanitize();
+        for aux in &mut self.auxiliary_windows {
+            aux.sanitize();
+        }
+    }
+
+    /// Deserialize a layout JSON string, recovering cleanly to [`Self::default()`] when
+    /// the payload is malformed, oversized, excessively nested, or has an unsupported schema version.
+    /// Returns `(layout, recovered_from_corrupt)`.
+    pub fn from_json_recovering(raw: &str) -> (Self, bool) {
+        if raw.trim().is_empty()
+            || raw.len() > MAX_SPLIT_LAYOUT_JSON_BYTES
+            || json_nesting_exceeds(raw, MAX_SPLIT_TREE_DEPTH * 4 + 16)
+        {
+            return (Self::default(), true);
+        }
+        let Ok(val) = serde_json::from_str::<Value>(raw) else {
+            return (Self::default(), true);
+        };
+        Self::from_value_recovering(val)
+    }
+
+    /// Deserialize a layout from a JSON [`Value`], returning `(layout, recovered_from_corrupt)`.
+    pub fn from_value_recovering(val: Value) -> (Self, bool) {
+        let Some(obj) = val.as_object() else {
+            return (Self::default(), true);
+        };
+        if let Some(ver_val) = obj.get("schemaVersion") {
+            let Some(ver) = ver_val.as_u64() else {
+                return (Self::default(), true);
+            };
+            if ver == 0 || ver > u64::from(WORKBENCH_LAYOUT_SCHEMA_VERSION) {
+                return (Self::default(), true);
+            }
+        }
+        match serde_json::from_value::<Self>(val) {
+            Ok(mut layout) => {
+                layout.sanitize();
+                (layout, false)
+            }
+            Err(_) => (Self::default(), true),
+        }
+    }
+
+    pub fn to_json_string(&self) -> Result<String, StorageError> {
+        let mut sanitized = self.clone();
+        sanitized.sanitize();
+        let json = serde_json::to_string(&sanitized)?;
+        if json.len() > MAX_SPLIT_LAYOUT_JSON_BYTES {
+            return Err(StorageError::InvalidInput(format!(
+                "Workbench layout JSON exceeds maximum size of {} bytes",
+                MAX_SPLIT_LAYOUT_JSON_BYTES
+            )));
+        }
+        Ok(json)
+    }
+}
+
+/// Persist a full recursive [`PersistedWorkbenchLayout`] atomically via `StorageBackend`.
+pub fn save_workbench_layout(
+    storage: &dyn StorageBackend,
+    workspace_key: &str,
+    layout: &PersistedWorkbenchLayout,
+) -> Result<(), StorageError> {
+    validate_workspace_key(workspace_key)?;
+    let json = layout.to_json_string()?;
+    let val: Value = serde_json::from_str(&json)?;
+    storage.memento_update(
+        MementoScope::Workspace(workspace_key.to_string()),
+        WORKBENCH_LAYOUT_MEMENTO_EXT,
+        WORKBENCH_LAYOUT_MEMENTO_KEY,
+        Some(val),
+    )
+}
+
+/// Load a persisted [`PersistedWorkbenchLayout`] (strict error if corrupt).
+pub fn load_workbench_layout(
+    storage: &dyn StorageBackend,
+    workspace_key: &str,
+) -> Result<Option<PersistedWorkbenchLayout>, StorageError> {
+    validate_workspace_key(workspace_key)?;
+    let Some(val) = storage.memento_get(
+        MementoScope::Workspace(workspace_key.to_string()),
+        WORKBENCH_LAYOUT_MEMENTO_EXT,
+        WORKBENCH_LAYOUT_MEMENTO_KEY,
+    )?
+    else {
+        return Ok(None);
+    };
+    let (layout, recovered) = PersistedWorkbenchLayout::from_value_recovering(val);
+    if recovered {
+        return Err(StorageError::InvalidInput(
+            "Persisted workbench layout is corrupt or has unsupported schemaVersion".to_string(),
+        ));
+    }
+    Ok(Some(layout))
+}
+
+/// Load a persisted [`PersistedWorkbenchLayout`], automatically falling back to legacy
+/// `PersistedWorkspaceState` when absent and recovering cleanly to defaults on corrupt payloads.
+/// Returns `(layout, recovered_from_corrupt)`.
+pub fn load_workbench_layout_recovering(
+    storage: &dyn StorageBackend,
+    workspace_key: &str,
+) -> Result<(PersistedWorkbenchLayout, bool), StorageError> {
+    validate_workspace_key(workspace_key)?;
+    match storage.memento_get(
+        MementoScope::Workspace(workspace_key.to_string()),
+        WORKBENCH_LAYOUT_MEMENTO_EXT,
+        WORKBENCH_LAYOUT_MEMENTO_KEY,
+    ) {
+        Ok(Some(val)) => Ok(PersistedWorkbenchLayout::from_value_recovering(val)),
+        Ok(None) => {
+            if let Ok(Some(legacy)) = storage.load_workspace_state(workspace_key) {
+                Ok((
+                    PersistedWorkbenchLayout::from_legacy_workspace_state(&legacy),
+                    false,
+                ))
+            } else {
+                Ok((PersistedWorkbenchLayout::default(), false))
+            }
+        }
+        Err(StorageError::Serialization(_)) => Ok((PersistedWorkbenchLayout::default(), true)),
+        Err(other) => Err(other),
+    }
+}
+
+/// Atomically persist [`PersistedWorkbenchLayout`] to a JSON file via temp-file + rename.
+pub fn save_workbench_layout_to_file(
+    path: &Path,
+    layout: &PersistedWorkbenchLayout,
+) -> Result<(), StorageError> {
+    let json = layout.to_json_string()?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("layout"),
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    std::fs::write(&tmp_path, json.as_bytes())?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        if path.exists() {
+            let _ = std::fs::remove_file(path);
+            if let Err(err2) = std::fs::rename(&tmp_path, path) {
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(err2.into());
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+/// Load a [`PersistedWorkbenchLayout`] from disk with corrupt-JSON recovery.
+/// Returns `(layout, recovered_from_corrupt)`. Missing file returns `(default, false)`.
+pub fn load_workbench_layout_from_file(path: &Path) -> (PersistedWorkbenchLayout, bool) {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => PersistedWorkbenchLayout::from_json_recovering(&raw),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (PersistedWorkbenchLayout::default(), false)
+        }
+        Err(_) => (PersistedWorkbenchLayout::default(), true),
+    }
+}
 
 fn default_window_width() -> u32 {
     1280
@@ -553,10 +1423,47 @@ mod sqlite_impl {
             self.max_recent_workspaces
         }
 
+        /// Query the active SQLite `journal_mode` pragma (e.g. `"wal"` for file-backed databases).
+        pub fn journal_mode(&self) -> Result<String, StorageError> {
+            let conn = self.conn.lock();
+            conn.query_row("PRAGMA journal_mode;", [], |row| row.get::<_, String>(0))
+                .map(|m| m.to_ascii_lowercase())
+                .map_err(map_sqlite_err)
+        }
+
+        /// Query the active SQLite `busy_timeout` pragma in milliseconds.
+        pub fn busy_timeout_ms(&self) -> Result<i64, StorageError> {
+            let conn = self.conn.lock();
+            conn.query_row("PRAGMA busy_timeout;", [], |row| row.get::<_, i64>(0))
+                .map_err(map_sqlite_err)
+        }
+
+        /// Query the active SQLite `synchronous` pragma value (`1` = `NORMAL`).
+        pub fn synchronous_mode(&self) -> Result<i64, StorageError> {
+            let conn = self.conn.lock();
+            conn.query_row("PRAGMA synchronous;", [], |row| row.get::<_, i64>(0))
+                .map_err(map_sqlite_err)
+        }
+
+        /// Query whether SQLite `foreign_keys` enforcement is enabled.
+        pub fn foreign_keys_enabled(&self) -> Result<bool, StorageError> {
+            let conn = self.conn.lock();
+            conn.query_row("PRAGMA foreign_keys;", [], |row| row.get::<_, i64>(0))
+                .map(|v| v != 0)
+                .map_err(map_sqlite_err)
+        }
+
         fn init_schema(&self) -> Result<(), StorageError> {
             let conn = self.conn.lock();
+            conn.busy_timeout(std::time::Duration::from_millis(u64::from(
+                SQLITE_BUSY_TIMEOUT_MS,
+            )))
+            .map_err(map_sqlite_err)?;
             conn.execute_batch(
                 "
+                PRAGMA journal_mode = WAL;
+                PRAGMA busy_timeout = 5000;
+                PRAGMA synchronous = NORMAL;
                 PRAGMA foreign_keys = ON;
                 CREATE TABLE IF NOT EXISTS recent_workspaces (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1104,5 +2011,245 @@ mod tests {
         assert!(!WindowRestoreMode::Folders.should_restore_workbench_session(false));
         assert!(WindowRestoreMode::Folders.should_restore_workbench_session(true));
         assert!(!WindowRestoreMode::None.should_restore_workbench_session(true));
+    }
+
+    #[test]
+    fn test_workbench_split_layout_roundtrip_sanitize_and_recovery() {
+        let storage = InMemoryStorageBackend::new();
+        let layout = PersistedWorkbenchLayout {
+            schema_version: WORKBENCH_LAYOUT_SCHEMA_VERSION,
+            editor_layout: PersistedSplitNode::Split {
+                orientation: SplitOrientation::Horizontal,
+                ratios: vec![2.0, 6.0],
+                children: vec![
+                    PersistedSplitNode::Leaf {
+                        group: PersistedEditorGroup {
+                            id: 1,
+                            tabs: vec![PersistedEditorTab {
+                                uri: "file:///ws/src/main.rs".to_string(),
+                                title: Some("main.rs".to_string()),
+                                view_type: Some("text".to_string()),
+                                cursor_line: 12,
+                                cursor_col: 4,
+                                scroll_top: 40.0,
+                                scroll_left: 0.0,
+                                pinned: true,
+                                preview: false,
+                                sticky: true,
+                            }],
+                            active_tab_index: Some(99),
+                            locked: true,
+                            preview_tab_index: None,
+                        },
+                    },
+                    PersistedSplitNode::Split {
+                        orientation: SplitOrientation::Vertical,
+                        ratios: vec![1.0, 1.0],
+                        children: vec![
+                            PersistedSplitNode::Leaf {
+                                group: PersistedEditorGroup {
+                                    id: 2,
+                                    tabs: vec![PersistedEditorTab {
+                                        uri: "file:///ws/Cargo.toml".to_string(),
+                                        preview: true,
+                                        ..Default::default()
+                                    }],
+                                    active_tab_index: Some(0),
+                                    locked: false,
+                                    preview_tab_index: Some(0),
+                                },
+                            },
+                            PersistedSplitNode::Leaf {
+                                group: PersistedEditorGroup {
+                                    id: 3,
+                                    tabs: Vec::new(),
+                                    active_tab_index: None,
+                                    locked: false,
+                                    preview_tab_index: None,
+                                },
+                            },
+                        ],
+                    },
+                ],
+            },
+            active_group_id: Some(2),
+            primary_sidebar: PersistedSidebarLayout {
+                visible: true,
+                location: SidebarLocation::Left,
+                width: 280.0,
+                active_viewlet_id: Some("workbench.view.extensions".to_string()),
+            },
+            secondary_sidebar: PersistedSidebarLayout {
+                visible: true,
+                location: SidebarLocation::Right,
+                width: 240.0,
+                active_viewlet_id: Some("workbench.view.outline".to_string()),
+            },
+            panel: PersistedPanelLayout {
+                visible: true,
+                location: PanelLocation::Bottom,
+                height: 250.0,
+                width: 400.0,
+                maximized: false,
+                active_panel_id: Some("workbench.panel.terminal".to_string()),
+            },
+            view_placements: vec![PersistedViewPlacement {
+                view_id: "outline".to_string(),
+                container_id: "workbench.panel.auxiliary".to_string(),
+                order: 0,
+                visible: true,
+                collapsed: false,
+            }],
+            terminal_layout: PersistedTerminalLayout {
+                tabs: vec![PersistedTerminalSplitNode::Split {
+                    orientation: SplitOrientation::Horizontal,
+                    ratios: vec![0.5, 0.5],
+                    children: vec![
+                        PersistedTerminalSplitNode::Pane {
+                            terminal_id: "t1".to_string(),
+                            name: "pwsh".to_string(),
+                            profile: Some("PowerShell".to_string()),
+                            cwd: Some("/ws".to_string()),
+                        },
+                        PersistedTerminalSplitNode::Pane {
+                            terminal_id: "t2".to_string(),
+                            name: "bash".to_string(),
+                            profile: None,
+                            cwd: None,
+                        },
+                    ],
+                }],
+                active_tab_index: Some(0),
+                active_terminal_id: Some("t2".to_string()),
+                sidebar_visible: true,
+                sidebar_width: 180.0,
+            },
+            auxiliary_windows: vec![PersistedAuxiliaryWindow {
+                window_id: "aux-1".to_string(),
+                geometry: PersistedWindowState {
+                    x: Some(100),
+                    y: Some(100),
+                    width: 900,
+                    height: 600,
+                    maximized: false,
+                    fullscreen: false,
+                },
+                editor_layout: PersistedSplitNode::default(),
+                active_group_id: Some(1),
+                always_on_top: true,
+            }],
+            ..Default::default()
+        };
+
+        save_workbench_layout(&storage, "ws-split", &layout).unwrap();
+        let loaded = load_workbench_layout(&storage, "ws-split")
+            .unwrap()
+            .expect("layout must exist");
+        assert_eq!(loaded.editor_layout.group_count(), 3);
+        assert_eq!(loaded.editor_layout.depth(), 3);
+        assert_eq!(loaded.active_group_id, Some(2));
+        if let PersistedSplitNode::Split {
+            ratios, children, ..
+        } = &loaded.editor_layout
+        {
+            assert!((ratios[0] - 0.25).abs() < 1e-5);
+            assert!((ratios[1] - 0.75).abs() < 1e-5);
+            if let PersistedSplitNode::Leaf { group } = &children[0] {
+                assert_eq!(group.active_tab_index, Some(0));
+                assert!(group.locked);
+                assert!(group.tabs[0].pinned);
+            } else {
+                panic!("expected leaf");
+            }
+        } else {
+            panic!("expected split");
+        }
+        assert_eq!(loaded.auxiliary_windows.len(), 1);
+        assert_eq!(loaded.view_placements.len(), 1);
+        assert_eq!(loaded.terminal_layout.tabs.len(), 1);
+
+        let (rec_bad, was_corrupt) = PersistedWorkbenchLayout::from_json_recovering("{not json");
+        assert!(was_corrupt);
+        assert_eq!(rec_bad.schema_version, WORKBENCH_LAYOUT_SCHEMA_VERSION);
+
+        let (_, future_corrupt) =
+            PersistedWorkbenchLayout::from_json_recovering(r#"{"schemaVersion":999}"#);
+        assert!(future_corrupt);
+
+        storage
+            .memento_update(
+                MementoScope::Workspace("ws-corrupt".to_string()),
+                WORKBENCH_LAYOUT_MEMENTO_EXT,
+                WORKBENCH_LAYOUT_MEMENTO_KEY,
+                Some(json!("corrupt-string-not-object")),
+            )
+            .unwrap();
+        assert!(load_workbench_layout(&storage, "ws-corrupt").is_err());
+        let (recovered_layout, flag) =
+            load_workbench_layout_recovering(&storage, "ws-corrupt").unwrap();
+        assert!(flag);
+        assert_eq!(recovered_layout.editor_layout.group_count(), 1);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("layout.json");
+        save_workbench_layout_to_file(&file, &layout).unwrap();
+        let (from_file, file_corrupt) = load_workbench_layout_from_file(&file);
+        assert!(!file_corrupt);
+        assert_eq!(from_file.editor_layout.group_count(), 3);
+
+        std::fs::write(&file, "{{broken").unwrap();
+        let (_, broken_flag) = load_workbench_layout_from_file(&file);
+        assert!(broken_flag);
+
+        storage
+            .save_workspace_state(
+                "ws-legacy",
+                &PersistedWorkspaceState {
+                    open_files: vec!["file:///legacy.rs".to_string()],
+                    active_tab_index: Some(0),
+                    sidebar_visible: true,
+                    sidebar_width: 300.0,
+                    panel_visible: true,
+                    panel_height: 200.0,
+                    panel_position: "right".to_string(),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (migrated, mig_corrupt) =
+            load_workbench_layout_recovering(&storage, "ws-legacy").unwrap();
+        assert!(!mig_corrupt);
+        assert_eq!(migrated.panel.location, PanelLocation::Right);
+        assert_eq!(migrated.editor_layout.group_count(), 1);
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn test_sqlite_storage_wal_mode_and_pragmas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db_path = tmp.path().join("wal_state.db");
+        let svc = SqliteStorageService::open(&db_path).unwrap();
+        assert_eq!(svc.journal_mode().unwrap(), "wal");
+        assert_eq!(
+            svc.busy_timeout_ms().unwrap(),
+            i64::from(SQLITE_BUSY_TIMEOUT_MS)
+        );
+        assert_eq!(svc.synchronous_mode().unwrap(), 1);
+        assert!(svc.foreign_keys_enabled().unwrap());
+
+        let layout = PersistedWorkbenchLayout {
+            active_theme_id: Some("Dark+".to_string()),
+            zen_mode: true,
+            ..Default::default()
+        };
+        save_workbench_layout(&svc, "ws-wal", &layout).unwrap();
+        drop(svc);
+
+        let reopened = SqliteStorageService::open(&db_path).unwrap();
+        assert_eq!(reopened.journal_mode().unwrap(), "wal");
+        assert_eq!(reopened.busy_timeout_ms().unwrap(), 5000);
+        let loaded = load_workbench_layout(&reopened, "ws-wal").unwrap().unwrap();
+        assert!(loaded.zen_mode);
+        assert_eq!(loaded.active_theme_id.as_deref(), Some("Dark+"));
     }
 }

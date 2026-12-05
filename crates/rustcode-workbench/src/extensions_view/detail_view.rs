@@ -8,11 +8,14 @@
 
 use parking_lot::RwLock;
 use rustcode_ext_host::manifest::ExtensionManifest;
-use rustcode_ext_host::marketplace::ExtensionMetadata;
+use rustcode_ext_host::marketplace::{
+    detect_and_validate_icon, select_rollback_version, ExtensionEnablementState,
+    ExtensionMetadata, IconFormat,
+};
 use rustcode_platform::render::{
-    push_label_glyph_runs, render_markdown, CursorShape, Edges, EventResult, FontMetrics, GlyphRun,
-    InputEvent, MarkdownRenderOptions, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
-    WorkbenchThemeStyles,
+    decode_png_bytes, push_label_glyph_runs, rasterize_svg, render_markdown, CursorShape, Edges,
+    EventResult, FontMetrics, GlyphRun, ImageData, ImageQuad, InputEvent, MarkdownRenderOptions,
+    MouseButton, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::theme::ColorTheme;
 use std::path::PathBuf;
@@ -49,10 +52,39 @@ pub enum ExtensionDetailAction {
     OpenExternalUrl(String),
 }
 
+/// Extended actions emitted by [`ExtensionDetailView`] without breaking exhaustive external
+/// matches on [`ExtensionDetailAction`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionDetailExtendedAction {
+    InstallWithPack {
+        extension_id: String,
+    },
+    InstallSpecificVersion {
+        extension_id: String,
+        version: String,
+        pin: bool,
+    },
+    RollbackVersion {
+        extension_id: String,
+        target_version: String,
+    },
+    EnableForWorkspace {
+        extension_id: String,
+    },
+    DisableForWorkspace {
+        extension_id: String,
+    },
+    UnpinVersion {
+        extension_id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DetailClickTarget {
     Tab(ExtensionDetailTab),
     Action(ExtensionDetailAction),
+    ExtendedAction(ExtensionDetailExtendedAction),
+    ToggleVersionPicker,
 }
 
 /// Deterministic pleasant badge color and 2-character monogram for an extension ID.
@@ -187,6 +219,22 @@ pub struct ExtensionDetailView {
     pub last_action: Option<ExtensionDetailAction>,
     pub color_theme: Option<ColorTheme>,
     pub base_dir: Option<PathBuf>,
+    /// Decoded PNG/SVG extension icon rendered in place of the monogram badge when loaded.
+    pub icon_image: Option<ImageData>,
+    /// Published versions sorted descending via strict SemVer 2.0 (for Install Specific Version / rollback).
+    pub available_versions: Vec<String>,
+    /// Pinned rollback version when auto-update is opted out.
+    pub pinned_version: Option<String>,
+    /// Optional workspace-scoped enablement state badge (`EnabledWorkspace` / `DisabledWorkspace`).
+    pub workspace_enablement: Option<ExtensionEnablementState>,
+    /// Whether `has_workspace` controls (`Enable (WS)` / `Disable (WS)`) should be shown.
+    pub workspace_active: bool,
+    pub extension_pack: Vec<String>,
+    pub extension_dependencies: Vec<String>,
+    /// `Some(true)` = Ed25519 signature verified, `Some(false)` = unsigned/warning, `None` = unknown.
+    pub signature_verified: Option<bool>,
+    pub version_picker_open: bool,
+    pending_extended_action: Option<ExtensionDetailExtendedAction>,
     hovered_point: Option<Point>,
     click_targets: RwLock<Vec<(Rect, DetailClickTarget)>>,
     last_content_height: RwLock<f32>,
@@ -254,6 +302,16 @@ impl ExtensionDetailView {
             last_action: None,
             color_theme: None,
             base_dir: None,
+            icon_image: None,
+            available_versions: Vec::new(),
+            pinned_version: None,
+            workspace_enablement: None,
+            workspace_active: false,
+            extension_pack: Vec::new(),
+            extension_dependencies: Vec::new(),
+            signature_verified: None,
+            version_picker_open: false,
+            pending_extended_action: None,
             hovered_point: None,
             click_targets: RwLock::new(Vec::new()),
             last_content_height: RwLock::new(0.0),
@@ -316,6 +374,47 @@ impl ExtensionDetailView {
                 meta.namespace, meta.name
             ));
         }
+        let sorted = meta.sorted_versions_desc();
+        if !sorted.is_empty() {
+            self.available_versions = sorted;
+        }
+        if !meta.extension_pack.is_empty() {
+            self.extension_pack = meta.extension_pack.clone();
+        }
+        if !meta.extension_dependencies.is_empty() {
+            self.extension_dependencies = meta.extension_dependencies.clone();
+        }
+    }
+
+    /// Validate and decode raw PNG or SVG icon bytes into `self.icon_image` for header rendering.
+    pub fn set_icon_bytes(
+        &mut self,
+        bytes: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<(), String> {
+        let fmt = detect_and_validate_icon(bytes, content_type).map_err(|e| e.to_string())?;
+        let img = match fmt {
+            IconFormat::Png => decode_png_bytes(bytes)?,
+            IconFormat::Svg => rasterize_svg(bytes, 76.0, 76.0, 2.0, None)?,
+        };
+        self.icon_image = Some(img);
+        Ok(())
+    }
+
+    pub fn set_available_versions(&mut self, versions: Vec<String>) {
+        self.available_versions = versions;
+    }
+
+    pub fn has_pack_or_dependencies(&self) -> bool {
+        !self.extension_pack.is_empty()
+            || !self.extension_dependencies.is_empty()
+            || self.manifest.as_ref().is_some_and(|m| {
+                !m.extension_pack.is_empty() || !m.extension_dependencies.is_empty()
+            })
+    }
+
+    pub fn take_extended_action(&mut self) -> Option<ExtensionDetailExtendedAction> {
+        self.pending_extended_action.take()
     }
 
     pub fn apply_manifest(&mut self, manifest: ExtensionManifest) {
@@ -717,15 +816,31 @@ impl ExtensionDetailView {
         let status_val = if self.installing {
             "Installing..."
         } else if self.installed {
-            if self.enabled {
-                "Installed"
-            } else {
-                "Disabled"
+            match self.workspace_enablement {
+                Some(ExtensionEnablementState::EnabledWorkspace) => "Enabled (Workspace)",
+                Some(ExtensionEnablementState::DisabledWorkspace) => "Disabled (Workspace)",
+                _ if self.enabled => "Installed",
+                _ => "Disabled",
             }
         } else {
             "Not Installed"
         };
         draw_kv("Status", status_val, &mut y, scene);
+        if let Some(pin) = &self.pinned_version {
+            draw_kv("Auto-Update", &format!("Pinned (v{})", pin), &mut y, scene);
+        }
+        if let Some(verified_sig) = self.signature_verified {
+            draw_kv(
+                "Signature",
+                if verified_sig {
+                    "Verified (Ed25519)"
+                } else {
+                    "Unsigned"
+                },
+                &mut y,
+                scene,
+            );
+        }
         y += 10.0;
 
         // 2. Marketplace
@@ -857,28 +972,32 @@ impl View for ExtensionDetailView {
             icon_size,
             icon_size,
         );
-        let (badge_bg, monogram) = extension_badge_style(&self.extension_id, &self.display_name);
-        scene.push_finite_quad(
-            Quad::new(icon_rect)
-                .with_background(badge_bg)
-                .with_corner_radius(10.0),
-        );
-        let mono_sz = (font.font_size * 2.0).max(16.0);
-        let mono_w = font.text_width_sized(&monogram, mono_sz);
-        scene.push_finite_text(
-            GlyphRun::new(
-                monogram,
-                Point::new(
-                    icon_rect.min_x() + ((icon_size - mono_w) * 0.5).max(4.0),
-                    icon_rect.min_y() + ((icon_size - mono_sz * 1.2) * 0.5).max(8.0),
-                ),
-                icon_rect,
-                Rgba::new(1.0, 1.0, 1.0, 1.0),
-                mono_sz,
-            )
-            .with_font_metrics(font)
-            .with_style(true, false, false),
-        );
+        if let Some(icon_img) = &self.icon_image {
+            scene.push_finite_image(ImageQuad::new(icon_rect, icon_img.clone()));
+        } else {
+            let (badge_bg, monogram) = extension_badge_style(&self.extension_id, &self.display_name);
+            scene.push_finite_quad(
+                Quad::new(icon_rect)
+                    .with_background(badge_bg)
+                    .with_corner_radius(10.0),
+            );
+            let mono_sz = (font.font_size * 2.0).max(16.0);
+            let mono_w = font.text_width_sized(&monogram, mono_sz);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    monogram,
+                    Point::new(
+                        icon_rect.min_x() + ((icon_size - mono_w) * 0.5).max(4.0),
+                        icon_rect.min_y() + ((icon_size - mono_sz * 1.2) * 0.5).max(8.0),
+                    ),
+                    icon_rect,
+                    Rgba::new(1.0, 1.0, 1.0, 1.0),
+                    mono_sz,
+                )
+                .with_font_metrics(font)
+                .with_style(true, false, false),
+            );
+        }
 
         let info_x = icon_rect.max_x() + 20.0;
         let info_w = (bounds.max_x() - info_x - pad_x).max(120.0);
@@ -1159,6 +1278,125 @@ impl View for ExtensionDetailView {
                 }),
             );
         }
+        drop(push_btn);
+
+        let mut push_ext_btn = |label: &str, primary: bool, target: DetailClickTarget| {
+            let bw = (font.text_width_sized(label, btn_sz) + 18.0).max(64.0);
+            if bx + bw > bounds.max_x() - 10.0 {
+                return None;
+            }
+            let rect = Rect::from_xywh(bx, hy, bw, btn_h);
+            let (bg, fg, border) = if primary {
+                (
+                    theme.widgets.button_bg,
+                    theme.chrome.button_fg,
+                    theme.chrome.button_border,
+                )
+            } else {
+                (
+                    theme.widgets.button_secondary_bg,
+                    theme.chrome.button_secondary_fg,
+                    theme.panel_border,
+                )
+            };
+            scene.push_finite_quad(
+                Quad::new(rect)
+                    .with_background(bg)
+                    .with_border(border, 1.0)
+                    .with_corner_radius(3.0),
+            );
+            let text_w = font.text_width_sized(label, btn_sz);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    label.to_string(),
+                    Point::new(rect.min_x() + ((bw - text_w) * 0.5).max(5.0), hy + 4.0),
+                    rect,
+                    fg,
+                    btn_sz,
+                )
+                .with_font_metrics(font),
+            );
+            targets.push((rect, target));
+            bx += bw + 8.0;
+            Some(rect)
+        };
+
+        let mut version_btn_rect: Option<Rect> = None;
+        if !self.installing {
+            if !self.installed && self.has_pack_or_dependencies() {
+                push_ext_btn(
+                    "Install Pack",
+                    false,
+                    DetailClickTarget::ExtendedAction(
+                        ExtensionDetailExtendedAction::InstallWithPack {
+                            extension_id: self.extension_id.clone(),
+                        },
+                    ),
+                );
+            }
+            if self.installed && (self.workspace_active || self.workspace_enablement.is_some()) {
+                let is_ws_enabled = self
+                    .workspace_enablement
+                    .map(|s| s.is_enabled())
+                    .unwrap_or(self.enabled);
+                if is_ws_enabled {
+                    push_ext_btn(
+                        "Disable (WS)",
+                        false,
+                        DetailClickTarget::ExtendedAction(
+                            ExtensionDetailExtendedAction::DisableForWorkspace {
+                                extension_id: self.extension_id.clone(),
+                            },
+                        ),
+                    );
+                } else {
+                    push_ext_btn(
+                        "Enable (WS)",
+                        false,
+                        DetailClickTarget::ExtendedAction(
+                            ExtensionDetailExtendedAction::EnableForWorkspace {
+                                extension_id: self.extension_id.clone(),
+                            },
+                        ),
+                    );
+                }
+            }
+            if self.available_versions.len() > 1 {
+                version_btn_rect = push_ext_btn(
+                    "Versions...",
+                    false,
+                    DetailClickTarget::ToggleVersionPicker,
+                );
+                if self.installed {
+                    if let Some(prev) =
+                        select_rollback_version(&self.available_versions, &self.version)
+                    {
+                        push_ext_btn(
+                            &format!("Rollback v{}", prev),
+                            false,
+                            DetailClickTarget::ExtendedAction(
+                                ExtensionDetailExtendedAction::RollbackVersion {
+                                    extension_id: self.extension_id.clone(),
+                                    target_version: prev,
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+            if self.installed && self.pinned_version.is_some() {
+                push_ext_btn(
+                    "Unpin",
+                    false,
+                    DetailClickTarget::ExtendedAction(
+                        ExtensionDetailExtendedAction::UnpinVersion {
+                            extension_id: self.extension_id.clone(),
+                        },
+                    ),
+                );
+            }
+        }
+        drop(push_ext_btn);
 
         if let Some(status) = &self.status_message {
             let sy = hy + btn_h + 6.0;
@@ -1360,6 +1598,54 @@ impl View for ExtensionDetailView {
             self.render_sidebar(sidebar_rect, theme, font, scene, &mut targets);
         }
 
+        // Floating version picker popup (rendered last for top z-order)
+        if self.version_picker_open && !self.available_versions.is_empty() {
+            let anchor = version_btn_rect.unwrap_or_else(|| {
+                Rect::from_xywh(info_x, hy, 120.0, btn_h)
+            });
+            let visible_count = self.available_versions.len().min(10);
+            let item_h = 22.0;
+            let menu_w = 150.0;
+            let menu_h = visible_count as f32 * item_h + 8.0;
+            let menu_x = anchor.min_x().min((bounds.max_x() - menu_w - 8.0).max(bounds.min_x()));
+            let menu_rect = Rect::from_xywh(menu_x, anchor.max_y() + 2.0, menu_w, menu_h);
+            scene.push_finite_quad(
+                Quad::new(menu_rect)
+                    .with_background(theme.widgets.menu_bg)
+                    .with_border(theme.widgets.menu_border, 1.0)
+                    .with_corner_radius(4.0),
+            );
+            for (idx, ver) in self.available_versions.iter().take(visible_count).enumerate() {
+                let iy = menu_rect.min_y() + 4.0 + idx as f32 * item_h;
+                let item_rect = Rect::from_xywh(menu_rect.min_x() + 2.0, iy, menu_w - 4.0, item_h);
+                let label = if ver == &self.version {
+                    format!("v{} (current)", ver)
+                } else {
+                    format!("v{}", ver)
+                };
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        label,
+                        Point::new(item_rect.min_x() + 8.0, iy + 3.0),
+                        item_rect,
+                        theme.widgets.menu_fg,
+                        btn_sz,
+                    )
+                    .with_font_metrics(font),
+                );
+                targets.push((
+                    item_rect,
+                    DetailClickTarget::ExtendedAction(
+                        ExtensionDetailExtendedAction::InstallSpecificVersion {
+                            extension_id: self.extension_id.clone(),
+                            version: ver.clone(),
+                            pin: true,
+                        },
+                    ),
+                ));
+            }
+        }
+
         scene.pop_clip();
         *self.click_targets.write() = targets;
     }
@@ -1381,7 +1667,17 @@ impl View for ExtensionDetailView {
                     .find(|(rect, _)| rect.contains(mouse.position))
                     .map(|(_, t)| t.clone());
                 match matched {
+                    Some(DetailClickTarget::ToggleVersionPicker) => {
+                        self.version_picker_open = !self.version_picker_open;
+                        EventResult::Consumed
+                    }
+                    Some(DetailClickTarget::ExtendedAction(ext_action)) => {
+                        self.version_picker_open = false;
+                        self.pending_extended_action = Some(ext_action);
+                        EventResult::Consumed
+                    }
                     Some(DetailClickTarget::Tab(tab)) => {
+                        self.version_picker_open = false;
                         if self.active_tab != tab {
                             self.active_tab = tab;
                             self.scroll_top = 0.0;
@@ -1389,10 +1685,14 @@ impl View for ExtensionDetailView {
                         EventResult::Consumed
                     }
                     Some(DetailClickTarget::Action(action)) => {
+                        self.version_picker_open = false;
                         self.last_action = Some(action);
                         EventResult::Consumed
                     }
-                    None => EventResult::Consumed,
+                    None => {
+                        self.version_picker_open = false;
+                        EventResult::Consumed
+                    }
                 }
             }
             InputEvent::MouseMove(mouse) => {
@@ -1678,6 +1978,59 @@ mod tests {
             Some(ExtensionDetailAction::OpenExternalUrl(
                 "https://example.com/docs".to_string()
             ))
+        );
+    }
+
+    #[test]
+    fn test_detail_view_svg_icon_version_rollback_and_pack_actions() {
+        let mut view = ExtensionDetailView::new(
+            "acme.pack-ext",
+            "Pack Ext",
+            "Acme",
+            "2.0.0",
+            "Extension pack",
+        );
+        view.installed = true;
+        view.workspace_active = true;
+        view.signature_verified = Some(true);
+        view.set_available_versions(vec!["2.0.0".into(), "1.4.0".into(), "1.0.0".into()]);
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="orange"/></svg>"#;
+        view.set_icon_bytes(svg, Some("image/svg+xml")).unwrap();
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1100.0, 720.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert_eq!(scene.images().len(), 1);
+        assert!(scene.contains_text("Signature"));
+        assert!(scene.contains_text("Verified"));
+        assert!(scene.contains_text("Ed25519"));
+
+        let rb_rect = view
+            .click_targets
+            .read()
+            .iter()
+            .find_map(|(r, t)| match t {
+                DetailClickTarget::ExtendedAction(
+                    ExtensionDetailExtendedAction::RollbackVersion { target_version, .. },
+                ) if target_version == "1.4.0" => Some(*r),
+                _ => None,
+            })
+            .expect("Rollback button should be rendered");
+        view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(rb_rect.min_x() + 4.0, rb_rect.min_y() + 4.0),
+                MouseButton::Left,
+            )),
+            bounds,
+        );
+        assert_eq!(
+            view.take_extended_action(),
+            Some(ExtensionDetailExtendedAction::RollbackVersion {
+                extension_id: "acme.pack-ext".to_string(),
+                target_version: "1.4.0".to_string(),
+            })
         );
     }
 }

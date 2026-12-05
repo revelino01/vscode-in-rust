@@ -11,34 +11,46 @@ pub mod detail_view;
 pub mod search_input;
 
 pub use detail::{
-    parse_extension_detail_message, render_extension_detail_html, ExtensionDetailContext,
-    ExtensionDetailMessage,
+    parse_extension_detail_extended_message, parse_extension_detail_message,
+    render_extension_detail_html, render_extension_detail_html_with_extras,
+    ExtensionDetailContext, ExtensionDetailExtendedMessage, ExtensionDetailMessage,
+    ExtensionDetailRenderExtras,
 };
 pub use detail_view::{
     extension_badge_style, format_byte_size, format_compact_downloads, format_count_with_commas,
-    ExtensionDetailAction, ExtensionDetailTab, ExtensionDetailView,
+    ExtensionDetailAction, ExtensionDetailExtendedAction, ExtensionDetailTab,
+    ExtensionDetailView,
 };
 pub use search_input::{ClipboardReadFn, ClipboardWriteFn, SearchTextInput, TextInputOutcome};
 
 use parking_lot::RwLock;
 use rustcode_ext_host::manifest::{ExtensionLoader, ExtensionSnapshot, LoadedExtension};
 use rustcode_ext_host::marketplace::{
-    curated_catalog, search_curated_catalog, ExtensionInstaller, ExtensionMetadata,
-    ExtensionUpdateAvailable, MarketplaceClient, MarketplaceError, SearchResponse,
+    compute_recommendations, curated_catalog, detect_and_validate_icon, filter_and_sort_metadata,
+    map_file_extension_to_recommendations, parse_marketplace_query, search_curated_catalog,
+    BisectResponse, ExtensionBisectSession, ExtensionEnablementState, ExtensionInstaller,
+    ExtensionMetadata, ExtensionRecommendation, ExtensionUpdateAvailable, IconFormat,
+    MarketplaceClient, MarketplaceError, MarketplaceQuery, RecommendationSource, SearchResponse,
 };
+use rustcode_ext_host::profiler::{CpuProfileStatus, ExtHostProfiler};
 use rustcode_platform::render::{
-    push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics, GlyphRun, InputEvent,
-    MouseButton, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
+    decode_png_bytes, push_label_glyph_runs, rasterize_svg, CursorShape, Edges, EventResult,
+    FontMetrics, GlyphRun, ImageData, ImageQuad, InputEvent, MouseButton, Point, Quad, Rect, Rgba,
+    Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Default debounce delay for auto-searching the marketplace while typing.
 pub const DEFAULT_SEARCH_DEBOUNCE_MS: u64 = 250;
+/// Default page size for marketplace pagination / infinite scroll.
+pub const DEFAULT_MARKETPLACE_PAGE_SIZE: usize = 20;
+/// Threshold in logical pixels from the bottom of the scroll viewport to trigger infinite scroll.
+const INFINITE_SCROLL_TRIGGER_PX: f32 = 120.0;
 
 /// Return the curated offline Open VSX catalog.
 pub fn curated_marketplace_extensions() -> Vec<ExtensionMetadata> {
@@ -46,27 +58,38 @@ pub fn curated_marketplace_extensions() -> Vec<ExtensionMetadata> {
 }
 
 /// Filter presets shown in the Extensions filter dropdown menu (`$(filter)`).
-const FILTER_PRESETS: [(&str, &str); 8] = [
+const FILTER_PRESETS: [(&str, &str); 12] = [
     ("Installed", "@installed"),
-    ("Popular", "@popular"),
-    ("Recommended", "@recommended"),
-    ("Updates", "@updates"),
+    ("Outdated", "@outdated"),
     ("Enabled", "@enabled"),
     ("Disabled", "@disabled"),
+    ("Built-in", "@builtin"),
+    ("Recommended", "@recommended"),
+    ("Workspace Unsupported", "@workspaceUnsupported"),
+    ("Popular", "@popular"),
+    ("Recently Published", "@recentlyPublished"),
+    ("Featured", "@featured"),
     ("Themes", "@category:\"Themes\""),
     ("Languages", "@category:\"Programming Languages\""),
 ];
 
 /// More-actions menu entries shown when clicking `$(ellipsis)` in the Extensions header.
-const MORE_MENU_ACTIONS: [(&str, &str); 4] = [
+const MORE_MENU_ACTIONS: [(&str, &str); 8] = [
     ("Check for Extension Updates", "checkUpdates"),
+    ("Update All Extensions", "applyUpdates"),
     ("Install from VSIX...", "installVsix"),
     ("Show Installed Extensions", "showInstalled"),
     ("Show Popular Extensions", "showPopular"),
+    ("Show Running Extensions", "showRunning"),
+    ("Start Extension Bisect", "startBisect"),
+    ("Start CPU Profile", "toggleCpuProfile"),
 ];
 
-/// Parsed semantics of an Extensions search box query (handling `@installed`, `@popular`,
-/// `@recommended`, `@enabled`, `@disabled`, `@updates`, `@category:...`, `@sort:...`).
+/// Parsed semantics of an Extensions search box query backed by the verified lifted
+/// `marketplace_query` parser (handling `@installed`, `@outdated`/`@updates`, `@enabled`,
+/// `@disabled`, `@builtin`, `@recommended`, `@workspaceUnsupported`, `@popular`,
+/// `@recentlyPublished`, `@featured`, `@category:"..."`, `@sort:installs|rating|name|publishedDate|updatedDate`,
+/// `@tag:...`, `@id:...`, `@ext:...`, and quoted/bare free-text tokens).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ParsedExtensionQuery {
     pub raw: String,
@@ -75,9 +98,21 @@ pub struct ParsedExtensionQuery {
     pub only_enabled: bool,
     pub only_disabled: bool,
     pub only_updates: bool,
+    pub only_builtin: bool,
     pub only_recommended: bool,
+    pub only_workspace_unsupported: bool,
     pub popular: bool,
+    pub recently_published: bool,
+    pub featured: bool,
     pub category: Option<String>,
+    pub categories: Vec<String>,
+    pub tags: Vec<String>,
+    pub ids: Vec<String>,
+    pub file_extensions: Vec<String>,
+    pub terms: Vec<String>,
+    /// Canonical VS Code sort key (`installs`, `rating`, `name`, `publishedDate`, `updatedDate`).
+    pub sort_key: Option<String>,
+    /// Open VSX REST `sortBy` query parameter (`downloadCount`, `averageRating`, `timestamp`, `relevance`).
     pub sort_by: Option<String>,
     pub sort_order: Option<String>,
 }
@@ -93,77 +128,144 @@ impl ParsedExtensionQuery {
             return parsed;
         }
 
-        let mut remaining_tokens = Vec::new();
-        let mut chars = trimmed.chars().peekable();
-        while chars.peek().is_some() {
-            while chars.peek().is_some_and(|c| c.is_whitespace()) {
-                chars.next();
-            }
-            if chars.peek().is_none() {
-                break;
-            }
-            let mut token = String::new();
-            let mut in_quotes = false;
-            while let Some(&ch) = chars.peek() {
-                if ch == '"' {
-                    in_quotes = !in_quotes;
-                    token.push(ch);
-                    chars.next();
-                } else if ch.is_whitespace() && !in_quotes {
-                    break;
-                } else {
-                    token.push(ch);
-                    chars.next();
+        let lifted = parse_marketplace_query(trimmed);
+        for flag in &lifted.flags {
+            match flag.as_str() {
+                "installed" => parsed.only_installed = true,
+                "enabled" => {
+                    parsed.only_installed = true;
+                    parsed.only_enabled = true;
                 }
-            }
-            let low = token.to_ascii_lowercase();
-            if low == "@installed" {
-                parsed.only_installed = true;
-            } else if low == "@enabled" {
-                parsed.only_installed = true;
-                parsed.only_enabled = true;
-            } else if low == "@disabled" {
-                parsed.only_installed = true;
-                parsed.only_disabled = true;
-            } else if low == "@updates" || low == "@outdated" {
-                parsed.only_installed = true;
-                parsed.only_updates = true;
-            } else if low == "@recommended" {
-                parsed.only_recommended = true;
-            } else if low == "@popular" {
-                parsed.popular = true;
-                parsed.sort_by = Some("downloadCount".to_string());
-                parsed.sort_order = Some("desc".to_string());
-            } else if let Some(cat_raw) = low.strip_prefix("@category:") {
-                let orig_rest = &token["@category:".len()..];
-                let unquoted = orig_rest.trim().trim_matches('"').trim();
-                if !unquoted.is_empty() {
-                    parsed.category = Some(unquoted.to_string());
-                } else if !cat_raw.is_empty() {
-                    parsed.category = Some(cat_raw.to_string());
+                "disabled" => {
+                    parsed.only_installed = true;
+                    parsed.only_disabled = true;
                 }
-            } else if let Some(sort_raw) = low.strip_prefix("@sort:") {
-                match sort_raw {
-                    "installs" | "downloads" | "popular" => {
-                        parsed.sort_by = Some("downloadCount".to_string());
-                        parsed.sort_order = Some("desc".to_string());
-                    }
-                    "rating" => {
-                        parsed.sort_by = Some("averageRating".to_string());
-                        parsed.sort_order = Some("desc".to_string());
-                    }
-                    "updated" | "publisheddate" => {
-                        parsed.sort_by = Some("timestamp".to_string());
-                        parsed.sort_order = Some("desc".to_string());
-                    }
-                    _ => {}
+                "outdated" => {
+                    parsed.only_installed = true;
+                    parsed.only_updates = true;
                 }
-            } else {
-                remaining_tokens.push(token);
+                "builtin" => {
+                    parsed.only_installed = true;
+                    parsed.only_builtin = true;
+                }
+                "recommended" => parsed.only_recommended = true,
+                "workspaceUnsupported" => {
+                    parsed.only_installed = true;
+                    parsed.only_workspace_unsupported = true;
+                }
+                "popular" => parsed.popular = true,
+                "recentlyPublished" => parsed.recently_published = true,
+                "featured" => parsed.featured = true,
+                _ => {}
             }
         }
-        parsed.keywords = remaining_tokens.join(" ");
+
+        // Preserve `@updates` alias compatibility while delegating core parsing to `marketplace_query`.
+        let mut remaining_terms = Vec::with_capacity(lifted.terms.len());
+        for term in lifted.terms {
+            if term.eq_ignore_ascii_case("@updates") {
+                parsed.only_installed = true;
+                parsed.only_updates = true;
+            } else {
+                remaining_terms.push(term);
+            }
+        }
+        parsed.keywords = remaining_terms.join(" ");
+        parsed.terms = remaining_terms;
+        parsed.categories = lifted.categories;
+        parsed.category = parsed.categories.first().cloned();
+        parsed.tags = lifted.tags;
+        parsed.ids = lifted.ids;
+        parsed.file_extensions = lifted.extensions;
+
+        // Canonical sort key from lifted parser, plus legacy `@sort:downloads|popular|updated` aliases.
+        let mut sort_key = lifted.sort_by;
+        if sort_key.is_none() {
+            for tok in trimmed.split_whitespace() {
+                let low = tok.to_ascii_lowercase();
+                if let Some(rest) = low.strip_prefix("@sort:") {
+                    match rest {
+                        "downloads" | "popular" => sort_key = Some("installs".to_string()),
+                        "updated" => sort_key = Some("updatedDate".to_string()),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        parsed.sort_key = sort_key.clone();
+        match sort_key.as_deref() {
+            Some("installs") => {
+                parsed.sort_by = Some("downloadCount".to_string());
+                parsed.sort_order = Some("desc".to_string());
+            }
+            Some("rating") => {
+                parsed.sort_by = Some("averageRating".to_string());
+                parsed.sort_order = Some("desc".to_string());
+            }
+            Some("publishedDate" | "updatedDate") => {
+                parsed.sort_by = Some("timestamp".to_string());
+                parsed.sort_order = Some("desc".to_string());
+            }
+            Some("name") => {
+                parsed.sort_by = Some("relevance".to_string());
+                parsed.sort_order = Some("asc".to_string());
+            }
+            _ => {
+                if parsed.popular {
+                    parsed.sort_by = Some("downloadCount".to_string());
+                    parsed.sort_order = Some("desc".to_string());
+                } else if parsed.recently_published {
+                    parsed.sort_by = Some("timestamp".to_string());
+                    parsed.sort_order = Some("desc".to_string());
+                }
+            }
+        }
+
         parsed
+    }
+
+    pub fn to_marketplace_query(&self) -> MarketplaceQuery {
+        let mut flags = Vec::new();
+        if self.only_installed {
+            flags.push("installed".to_string());
+        }
+        if self.only_updates {
+            flags.push("outdated".to_string());
+        }
+        if self.only_enabled {
+            flags.push("enabled".to_string());
+        }
+        if self.only_disabled {
+            flags.push("disabled".to_string());
+        }
+        if self.only_builtin {
+            flags.push("builtin".to_string());
+        }
+        if self.only_recommended {
+            flags.push("recommended".to_string());
+        }
+        if self.only_workspace_unsupported {
+            flags.push("workspaceUnsupported".to_string());
+        }
+        if self.popular {
+            flags.push("popular".to_string());
+        }
+        if self.recently_published {
+            flags.push("recentlyPublished".to_string());
+        }
+        if self.featured {
+            flags.push("featured".to_string());
+        }
+        MarketplaceQuery {
+            flags,
+            categories: self.categories.clone(),
+            tags: self.tags.clone(),
+            ids: self.ids.clone(),
+            extensions: self.file_extensions.clone(),
+            sort_by: self.sort_key.clone(),
+            terms: self.terms.clone(),
+            text: self.keywords.clone(),
+        }
     }
 
     pub fn should_query_remote_marketplace(&self) -> bool {
@@ -287,6 +389,50 @@ pub enum ExtensionsViewAction {
     InstallRecommended(String),
 }
 
+/// Extended M8.1 sidebar actions retrieved via [`ExtensionsSidebarView::take_extended_action`],
+/// keeping [`ExtensionsViewAction`] backwards-compatible with existing exhaustive `match` arms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExtensionsExtendedAction {
+    LoadNextPage {
+        query: String,
+        offset: usize,
+        page_size: usize,
+    },
+    InstallWithPack {
+        namespace: String,
+        name: String,
+        pre_release: bool,
+    },
+    InstallSpecificVersion {
+        id: String,
+        version: String,
+        pin: bool,
+    },
+    RollbackVersion {
+        id: String,
+    },
+    EnableForWorkspace {
+        id: String,
+        workspace_id: String,
+    },
+    DisableForWorkspace {
+        id: String,
+        workspace_id: String,
+    },
+    BisectStart,
+    BisectRespond(BisectResponse),
+    BisectStop,
+    StartCpuProfile,
+    StopCpuProfile,
+    ExportCpuProfile,
+    ToggleRunningExtensions(bool),
+    ApplyScheduledUpdates,
+    RequestIcon {
+        id: String,
+        url: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExtensionsClickTarget {
     SearchInput,
@@ -302,6 +448,7 @@ pub enum ExtensionsClickTarget {
     SelectRow(String),
     EnableBtn(String),
     DisableBtn(String),
+    ToggleWorkspaceEnableBtn(String),
     UninstallBtn(String),
     UpdateBtn(String),
     InstallBtn {
@@ -309,6 +456,20 @@ pub enum ExtensionsClickTarget {
         name: String,
         version: String,
     },
+    InstallPackBtn {
+        namespace: String,
+        name: String,
+    },
+    InstallRecommendedBtn(String),
+    LoadMoreBtn,
+    BisectGoodBtn,
+    BisectBadBtn,
+    BisectCantReproBtn,
+    BisectStopBtn,
+    CpuProfileStartBtn,
+    CpuProfileStopBtn,
+    CpuProfileExportBtn,
+    CloseRunningExtensionsBtn,
 }
 
 pub struct ExtensionsSidebarView {
@@ -323,10 +484,31 @@ pub struct ExtensionsSidebarView {
     pub catalog: Vec<ExtensionMetadata>,
     pub metadata_cache: HashMap<String, ExtensionMetadata>,
     pub recommended_extensions: Vec<String>,
+    /// Detailed recommendation provenance (`lowercase id -> RecommendationSource`).
+    pub recommendation_sources: HashMap<String, RecommendationSource>,
     pub available_updates: HashMap<String, String>,
     pub pre_release_ids: HashSet<String>,
+    pub builtin_ids: HashSet<String>,
+    pub workspace_unsupported_ids: HashSet<String>,
+    pub pinned_versions: HashMap<String, String>,
+    /// Active workspace identifier used for workspace-scoped enable/disable resolution.
+    pub active_workspace_id: Option<String>,
+    pub workspace_enablement: HashMap<String, ExtensionEnablementState>,
+    /// Decoded PNG/SVG extension icons (`lowercase id -> ImageData`).
+    pub icon_images: HashMap<String, ImageData>,
     pub trust_disabled_ids: HashSet<String>,
     pub installing_ids: HashSet<String>,
+    /// Pagination cursor state for live marketplace infinite scroll.
+    pub page_size: usize,
+    pub current_offset: usize,
+    pub total_marketplace_results: usize,
+    pub has_more_results: bool,
+    pub is_loading_more: bool,
+    /// Optional active/finished Extension Bisect binary-search session.
+    pub bisect_session: Option<ExtensionBisectSession>,
+    /// Live Extension Host CPU profiler integration ("Running Extensions" view).
+    pub profiler: Option<Arc<ExtHostProfiler>>,
+    pub show_running_extensions: bool,
     pub selected_id: Option<String>,
     pub status_message: Option<String>,
     pub is_loading: bool,
@@ -343,6 +525,7 @@ pub struct ExtensionsSidebarView {
     pub installer: Option<Arc<ExtensionInstaller>>,
     pub client: Option<Arc<MarketplaceClient>>,
     pub last_action: Option<ExtensionsViewAction>,
+    pending_extended_actions: Vec<ExtensionsExtendedAction>,
     pub localizer: Localizer,
     pub click_targets: RwLock<Vec<(Rect, ExtensionsClickTarget)>>,
     live_search_query: Option<String>,
@@ -366,11 +549,12 @@ impl ExtensionsSidebarView {
         for meta in &catalog {
             metadata_cache.insert(meta.id().to_ascii_lowercase(), meta.clone());
         }
-        let marketplace_results = catalog
+        let marketplace_results: Vec<MarketplaceExtensionItem> = catalog
             .iter()
             .map(|meta| MarketplaceExtensionItem::from_metadata(meta, &empty_ids))
             .collect();
 
+        let total_catalog = marketplace_results.len();
         Self {
             search_query: String::new(),
             search_focused: false,
@@ -383,10 +567,25 @@ impl ExtensionsSidebarView {
             catalog,
             metadata_cache,
             recommended_extensions: Vec::new(),
+            recommendation_sources: HashMap::new(),
             available_updates: HashMap::new(),
             pre_release_ids: HashSet::new(),
+            builtin_ids: HashSet::new(),
+            workspace_unsupported_ids: HashSet::new(),
+            pinned_versions: HashMap::new(),
+            active_workspace_id: None,
+            workspace_enablement: HashMap::new(),
+            icon_images: HashMap::new(),
             trust_disabled_ids: HashSet::new(),
             installing_ids: HashSet::new(),
+            page_size: DEFAULT_MARKETPLACE_PAGE_SIZE,
+            current_offset: total_catalog,
+            total_marketplace_results: total_catalog,
+            has_more_results: false,
+            is_loading_more: false,
+            bisect_session: None,
+            profiler: None,
+            show_running_extensions: false,
             selected_id: None,
             status_message: None,
             is_loading: false,
@@ -401,6 +600,7 @@ impl ExtensionsSidebarView {
             installer: None,
             client: None,
             last_action: None,
+            pending_extended_actions: Vec::new(),
             localizer: Localizer::default(),
             click_targets: RwLock::new(Vec::new()),
             live_search_query: None,
@@ -468,6 +668,484 @@ impl ExtensionsSidebarView {
 
     pub fn set_recommended_extensions(&mut self, ids: Vec<String>) {
         self.recommended_extensions = ids;
+    }
+
+    /// Populate the `RECOMMENDED` section from `.vscode/extensions.json`, workspace file
+    /// extensions, and optional popular Open VSX fallback, excluding already-installed and
+    /// unwanted/dismissed extensions.
+    pub fn load_workspace_recommendations(
+        &mut self,
+        workspace_root: Option<&Path>,
+        dismissed_ids: &HashSet<String>,
+        include_popular_fallback: bool,
+        max_popular: usize,
+    ) -> Vec<ExtensionRecommendation> {
+        let installed_ids: Vec<String> = self.installed.iter().map(|e| e.id.clone()).collect();
+        let recs = compute_recommendations(
+            workspace_root,
+            &installed_ids,
+            dismissed_ids,
+            include_popular_fallback,
+            max_popular,
+        );
+        self.recommended_extensions = recs.iter().map(|r| r.id.clone()).collect();
+        self.recommendation_sources.clear();
+        for rec in &recs {
+            self.recommendation_sources
+                .insert(rec.id.to_ascii_lowercase(), rec.source.clone());
+        }
+        recs
+    }
+
+    pub fn set_active_workspace(&mut self, workspace_id: Option<String>) {
+        self.active_workspace_id = workspace_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        self.refresh_installed();
+    }
+
+    pub fn set_profiler(&mut self, profiler: Arc<ExtHostProfiler>) {
+        self.profiler = Some(profiler);
+    }
+
+    pub fn toggle_running_extensions(&mut self, show: bool) {
+        self.show_running_extensions = show;
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::ToggleRunningExtensions(show));
+    }
+
+    pub fn mark_builtin(&mut self, id: &str, is_builtin: bool) {
+        let key = id.trim().to_ascii_lowercase();
+        if is_builtin {
+            self.builtin_ids.insert(key);
+        } else {
+            self.builtin_ids.remove(&key);
+        }
+    }
+
+    pub fn mark_workspace_unsupported(&mut self, id: &str, unsupported: bool) {
+        let key = id.trim().to_ascii_lowercase();
+        if unsupported {
+            self.workspace_unsupported_ids.insert(key);
+        } else {
+            self.workspace_unsupported_ids.remove(&key);
+        }
+    }
+
+    /// Validate and decode a PNG or SVG icon payload for `id`, caching the `ImageData` for rendering.
+    pub fn set_extension_icon_bytes(
+        &mut self,
+        id: &str,
+        bytes: &[u8],
+        content_type: Option<&str>,
+    ) -> Result<(), String> {
+        let fmt = detect_and_validate_icon(bytes, content_type).map_err(|e| e.to_string())?;
+        let img = match fmt {
+            IconFormat::Png => decode_png_bytes(bytes)?,
+            IconFormat::Svg => rasterize_svg(bytes, 36.0, 36.0, 2.0, None)?,
+        };
+        self.icon_images.insert(id.trim().to_ascii_lowercase(), img);
+        Ok(())
+    }
+
+    pub fn take_extended_action(&mut self) -> Option<ExtensionsExtendedAction> {
+        if self.pending_extended_actions.is_empty() {
+            None
+        } else {
+            Some(self.pending_extended_actions.remove(0))
+        }
+    }
+
+    pub fn drain_extended_actions(&mut self) -> Vec<ExtensionsExtendedAction> {
+        std::mem::take(&mut self.pending_extended_actions)
+    }
+
+    pub fn extension_enablement_state(&self, id: &str) -> ExtensionEnablementState {
+        let key = id.trim().to_ascii_lowercase();
+        if let Some(&state) = self.workspace_enablement.get(&key) {
+            return state;
+        }
+        if let Some(item) = self
+            .installed
+            .iter()
+            .find(|i| i.id.eq_ignore_ascii_case(id))
+        {
+            if item.enabled {
+                ExtensionEnablementState::EnabledGlobally
+            } else {
+                ExtensionEnablementState::DisabledGlobally
+            }
+        } else {
+            ExtensionEnablementState::EnabledGlobally
+        }
+    }
+
+    pub fn enable_extension_for_workspace(&mut self, id: &str) -> Result<bool, MarketplaceError> {
+        let Some(ws_id) = self.active_workspace_id.clone() else {
+            return self.set_extension_enabled(id, true);
+        };
+        if let Some(installer) = &self.installer {
+            installer.enable_for_workspace(id, &ws_id)?;
+        }
+        let key = id.trim().to_ascii_lowercase();
+        self.workspace_enablement
+            .insert(key, ExtensionEnablementState::EnabledWorkspace);
+        let mut updated = false;
+        for item in &mut self.installed {
+            if item.id.eq_ignore_ascii_case(id) {
+                item.enabled = true;
+                updated = true;
+            }
+        }
+        self.status_message = Some(format!("Enabled {} (Workspace)", id));
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::EnableForWorkspace {
+                id: id.to_string(),
+                workspace_id: ws_id,
+            });
+        Ok(updated)
+    }
+
+    pub fn disable_extension_for_workspace(&mut self, id: &str) -> Result<bool, MarketplaceError> {
+        let Some(ws_id) = self.active_workspace_id.clone() else {
+            return self.set_extension_enabled(id, false);
+        };
+        if let Some(installer) = &self.installer {
+            installer.disable_for_workspace(id, &ws_id)?;
+        }
+        let key = id.trim().to_ascii_lowercase();
+        self.workspace_enablement
+            .insert(key, ExtensionEnablementState::DisabledWorkspace);
+        let mut updated = false;
+        for item in &mut self.installed {
+            if item.id.eq_ignore_ascii_case(id) {
+                item.enabled = false;
+                updated = true;
+            }
+        }
+        self.status_message = Some(format!("Disabled {} (Workspace)", id));
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::DisableForWorkspace {
+                id: id.to_string(),
+                workspace_id: ws_id,
+            });
+        Ok(updated)
+    }
+
+    pub fn start_extension_bisect(&mut self) -> Result<ExtensionBisectSession, MarketplaceError> {
+        let session = if let Some(installer) = &self.installer {
+            let s = installer.start_bisect_session()?;
+            self.refresh_installed();
+            s
+        } else {
+            let enabled: Vec<String> = self
+                .installed
+                .iter()
+                .filter(|e| e.enabled)
+                .map(|e| e.id.clone())
+                .collect();
+            let disabled: Vec<String> = self
+                .installed
+                .iter()
+                .filter(|e| !e.enabled)
+                .map(|e| e.id.clone())
+                .collect();
+            ExtensionBisectSession::start(enabled, disabled)
+        };
+        self.status_message = Some(session.summary_message());
+        self.bisect_session = Some(session.clone());
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::BisectStart);
+        Ok(session)
+    }
+
+    pub fn respond_extension_bisect(
+        &mut self,
+        response: BisectResponse,
+    ) -> Result<ExtensionBisectSession, MarketplaceError> {
+        let session = if let Some(installer) = &self.installer {
+            let s = installer.respond_bisect_session(response)?;
+            self.refresh_installed();
+            s
+        } else if let Some(mut s) = self.bisect_session.clone() {
+            s.respond(response);
+            s
+        } else {
+            return Err(MarketplaceError::NotFound(
+                "No active Extension Bisect session".to_string(),
+            ));
+        };
+        self.status_message = Some(session.summary_message());
+        self.bisect_session = Some(session.clone());
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::BisectRespond(response));
+        Ok(session)
+    }
+
+    pub fn stop_extension_bisect(&mut self) -> Result<(), MarketplaceError> {
+        if let Some(installer) = &self.installer {
+            let _ = installer.stop_bisect_session()?;
+            self.refresh_installed();
+        }
+        if let Some(mut s) = self.bisect_session.take() {
+            s.stop();
+            self.status_message = Some(s.summary_message());
+        } else {
+            self.status_message = Some("Extension Bisect stopped".to_string());
+        }
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::BisectStop);
+        Ok(())
+    }
+
+    pub fn start_cpu_profile(&mut self) -> Result<(), String> {
+        let profiler = self
+            .profiler
+            .get_or_insert_with(|| Arc::new(ExtHostProfiler::new()));
+        profiler.start_cpu_profile(1_000)?;
+        self.show_running_extensions = true;
+        self.status_message = Some("Recording Extension Host CPU profile...".to_string());
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::StartCpuProfile);
+        Ok(())
+    }
+
+    pub fn stop_cpu_profile(&mut self) -> Result<String, String> {
+        let profiler = self
+            .profiler
+            .as_ref()
+            .ok_or_else(|| "No Extension Host profiler attached".to_string())?;
+        let profile = profiler.stop_cpu_profile()?;
+        let msg = format!(
+            "CPU profile captured ({:.1} ms, {} samples)",
+            profile.duration_us() as f64 / 1000.0,
+            profile.samples.len()
+        );
+        self.status_message = Some(msg.clone());
+        self.pending_extended_actions
+            .push(ExtensionsExtendedAction::StopCpuProfile);
+        Ok(msg)
+    }
+
+    pub fn export_cpu_profile_json(&self) -> Result<String, String> {
+        self.profiler
+            .as_ref()
+            .ok_or_else(|| "No Extension Host profiler attached".to_string())?
+            .export_cpuprofile_json()
+    }
+
+    pub fn has_pack_or_dependencies(&self, id: &str) -> bool {
+        self.cached_metadata(id).is_some_and(|m| {
+            !m.extension_pack.is_empty() || !m.extension_dependencies.is_empty()
+        })
+    }
+
+    /// Install an extension together with its transitive `extensionPack` and
+    /// `extensionDependencies` synchronously via the attached `ExtensionInstaller`.
+    pub fn install_with_pack_sync(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        pre_release: bool,
+    ) -> Result<Vec<InstalledExtensionItem>, MarketplaceError> {
+        let installer = Arc::clone(self.installer.as_ref().ok_or_else(|| {
+            MarketplaceError::NotFound("No ExtensionInstaller configured".to_string())
+        })?);
+        let ns = namespace.to_string();
+        let nm = name.to_string();
+        let root_id = ExtensionInstaller::extension_id(namespace, name);
+        self.is_loading = true;
+        self.mark_installing(&root_id, true);
+        let installer_bg = Arc::clone(&installer);
+        let res = block_on_future(async move {
+            installer_bg.install_with_pack(&ns, &nm, pre_release).await
+        });
+        self.is_loading = false;
+        self.mark_installing(&root_id, false);
+        let loaded_vec = res?;
+        let ws = self.active_workspace_id.as_deref();
+        let items: Vec<InstalledExtensionItem> = loaded_vec
+            .iter()
+            .map(|ext| {
+                let id = ExtensionInstaller::extension_id(
+                    &ext.manifest.publisher,
+                    &ext.manifest.name,
+                );
+                InstalledExtensionItem::from_loaded(ext, installer.is_enabled_in_workspace(&id, ws))
+            })
+            .collect();
+        self.refresh_installed();
+        self.status_message = Some(format!(
+            "Installed {} ({} extension(s) in pack)",
+            root_id,
+            items.len()
+        ));
+        Ok(items)
+    }
+
+    /// Install a specific version (optionally pinning it against auto-updates for rollback).
+    pub fn install_specific_version_sync(
+        &mut self,
+        namespace: &str,
+        name: &str,
+        version: &str,
+        pin_for_rollback: bool,
+    ) -> Result<InstalledExtensionItem, MarketplaceError> {
+        let installer = Arc::clone(self.installer.as_ref().ok_or_else(|| {
+            MarketplaceError::NotFound("No ExtensionInstaller configured".to_string())
+        })?);
+        let ns = namespace.to_string();
+        let nm = name.to_string();
+        let ver = version.to_string();
+        let ext_id = ExtensionInstaller::extension_id(namespace, name);
+        self.is_loading = true;
+        self.mark_installing(&ext_id, true);
+        let installer_bg = Arc::clone(&installer);
+        let res = block_on_future(async move {
+            installer_bg
+                .install_specific_version(&ns, &nm, &ver, pin_for_rollback)
+                .await
+        });
+        self.is_loading = false;
+        self.mark_installing(&ext_id, false);
+        let loaded = res?;
+        let id = ExtensionInstaller::extension_id(
+            &loaded.manifest.publisher,
+            &loaded.manifest.name,
+        );
+        let enabled = installer.is_enabled_in_workspace(&id, self.active_workspace_id.as_deref());
+        let item = InstalledExtensionItem::from_loaded(&loaded, enabled);
+        self.refresh_installed();
+        self.status_message = Some(if pin_for_rollback {
+            format!("Installed {} v{} (pinned)", id, loaded.manifest.version)
+        } else {
+            format!("Installed {} v{}", id, loaded.manifest.version)
+        });
+        Ok(item)
+    }
+
+    /// Append a subsequent page of marketplace search results, deduplicating by lowercase ID.
+    pub fn append_marketplace_page(&mut self, query: &str, response: SearchResponse) {
+        if self.search_query != query {
+            return;
+        }
+        let fetched = response.extensions.len();
+        let installed_ids = self.installed_id_set();
+        let mut seen: HashSet<String> = self
+            .marketplace_results
+            .iter()
+            .map(|item| item.id.to_ascii_lowercase())
+            .collect();
+        for meta in response.extensions {
+            let key = meta.id().to_ascii_lowercase();
+            self.metadata_cache.insert(key.clone(), meta.clone());
+            if seen.insert(key) {
+                self.marketplace_results
+                    .push(MarketplaceExtensionItem::from_metadata(&meta, &installed_ids));
+            }
+        }
+        self.current_offset = self.current_offset.saturating_add(fetched);
+        self.total_marketplace_results = response
+            .total_size
+            .max(self.marketplace_results.len());
+        self.has_more_results = fetched > 0 && self.current_offset < self.total_marketplace_results;
+        self.is_loading_more = false;
+        self.is_loading = false;
+    }
+
+    /// Load the next marketplace search page asynchronously (appending deduplicated items).
+    pub async fn load_next_page(&mut self) -> Result<usize, MarketplaceError> {
+        if !self.has_more_results || self.is_loading_more {
+            return Ok(0);
+        }
+        let query = self.search_query.clone();
+        let parsed = ParsedExtensionQuery::parse(&query);
+        if !parsed.should_query_remote_marketplace() {
+            self.has_more_results = false;
+            return Ok(0);
+        }
+        let Some(client) = self.effective_client() else {
+            self.has_more_results = false;
+            return Ok(0);
+        };
+        let offset = self.current_offset;
+        let size = self.page_size.max(1);
+        self.is_loading_more = true;
+        let res = client.search_query(&query, Some(size), Some(offset)).await;
+        match res {
+            Ok(page) => {
+                let count = page.items.len();
+                let resp = SearchResponse {
+                    total_size: page.total_size,
+                    extensions: page.items,
+                };
+                self.append_marketplace_page(&query, resp);
+                Ok(count)
+            }
+            Err(err) => {
+                self.is_loading_more = false;
+                Err(err)
+            }
+        }
+    }
+
+    /// Load the next marketplace page synchronously (or emit `LoadNextPage` in `async_mode`).
+    pub fn load_next_page_sync(&mut self) -> Result<usize, MarketplaceError> {
+        if !self.has_more_results || self.is_loading_more {
+            return Ok(0);
+        }
+        if self.async_mode {
+            self.is_loading_more = true;
+            self.pending_extended_actions
+                .push(ExtensionsExtendedAction::LoadNextPage {
+                    query: self.search_query.clone(),
+                    offset: self.current_offset,
+                    page_size: self.page_size.max(1),
+                });
+            return Ok(0);
+        }
+        let query = self.search_query.clone();
+        let Some(client) = self.effective_client() else {
+            self.has_more_results = false;
+            return Ok(0);
+        };
+        let offset = self.current_offset;
+        let size = self.page_size.max(1);
+        self.is_loading_more = true;
+        let q_bg = query.clone();
+        let res = block_on_future(async move {
+            client.search_query(&q_bg, Some(size), Some(offset)).await
+        });
+        match res {
+            Ok(page) => {
+                let count = page.items.len();
+                self.append_marketplace_page(
+                    &query,
+                    SearchResponse {
+                        total_size: page.total_size,
+                        extensions: page.items,
+                    },
+                );
+                Ok(count)
+            }
+            Err(err) => {
+                self.is_loading_more = false;
+                Err(err)
+            }
+        }
+    }
+
+    fn trigger_infinite_scroll_if_needed(&mut self, viewport_h: f32) {
+        if !self.has_more_results || self.is_loading_more || self.is_loading {
+            return;
+        }
+        let content_h = self.compute_total_content_height();
+        if content_h <= viewport_h {
+            return;
+        }
+        if self.scroll_top + viewport_h + INFINITE_SCROLL_TRIGGER_PX >= content_h {
+            let _ = self.load_next_page_sync();
+        }
     }
 
     pub fn set_available_updates(&mut self, updates: Vec<ExtensionUpdateAvailable>) {
@@ -601,10 +1279,13 @@ impl ExtensionsSidebarView {
         }
     }
 
-    /// Reload installed extensions from `self.installer` (if present) and sync `is_installed` badges.
+    /// Reload installed extensions from `self.installer` (if present), syncing workspace
+    /// enablement, rollback-pinned versions, persisted bisect state, and `is_installed` badges.
     pub fn refresh_installed(&mut self) {
         if let Some(installer) = &self.installer {
             let loaded = installer.list_installed();
+            let ws = self.active_workspace_id.as_deref();
+            self.workspace_enablement.clear();
             let mut items: Vec<InstalledExtensionItem> = loaded
                 .iter()
                 .map(|ext| {
@@ -612,8 +1293,14 @@ impl ExtensionsSidebarView {
                         &ext.manifest.publisher,
                         &ext.manifest.name,
                     );
-                    let enabled = installer.is_enabled(&id);
-                    InstalledExtensionItem::from_loaded(ext, enabled)
+                    let state = installer.enablement_state(&id, ws);
+                    self.workspace_enablement
+                        .insert(id.to_ascii_lowercase(), state);
+                    if !ext.is_supported_in_untrusted_workspace() {
+                        self.workspace_unsupported_ids
+                            .insert(id.to_ascii_lowercase());
+                    }
+                    InstalledExtensionItem::from_loaded(ext, state.is_enabled())
                 })
                 .collect();
             items.sort_by(|a, b| {
@@ -623,6 +1310,12 @@ impl ExtensionsSidebarView {
                     .then_with(|| a.id.to_ascii_lowercase().cmp(&b.id.to_ascii_lowercase()))
             });
             self.installed = items;
+            self.pinned_versions = installer.load_pinned_versions().into_iter().collect();
+            if self.bisect_session.is_none() {
+                if let Ok(Some(session)) = installer.load_bisect_session() {
+                    self.bisect_session = Some(session);
+                }
+            }
         }
         self.sync_installed_flags();
     }
@@ -631,48 +1324,201 @@ impl ExtensionsSidebarView {
         ParsedExtensionQuery::parse(&self.search_query)
     }
 
-    pub fn filtered_installed(&self) -> Vec<&InstalledExtensionItem> {
-        let parsed = self.parsed_query();
-        if parsed.popular || parsed.only_recommended {
+    /// Resolve recommended extension items (from `recommended_extensions`) for the `RECOMMENDED` section.
+    pub fn filtered_recommended(&self) -> Vec<MarketplaceExtensionItem> {
+        if self.recommended_extensions.is_empty() {
             return Vec::new();
         }
-        let kw = parsed.keywords.trim().to_ascii_lowercase();
-        let cat_lower = parsed.category.as_deref().map(|c| c.to_ascii_lowercase());
+        let parsed = self.parsed_query();
+        if parsed.only_installed || parsed.popular {
+            return Vec::new();
+        }
+        let installed_ids = self.installed_id_set();
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for rec_id in &self.recommended_extensions {
+            let trimmed = rec_id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let key = trimmed.to_ascii_lowercase();
+            if !seen.insert(key.clone()) {
+                continue;
+            }
+            let item = if let Some(meta) = self.cached_metadata(trimmed) {
+                MarketplaceExtensionItem::from_metadata(meta, &installed_ids)
+            } else {
+                let (ns, nm) = trimmed
+                    .split_once('.')
+                    .map(|(p, n)| (p.to_string(), n.to_string()))
+                    .unwrap_or_else(|| (String::new(), trimmed.to_string()));
+                MarketplaceExtensionItem {
+                    id: trimmed.to_string(),
+                    namespace: ns.clone(),
+                    name: nm.clone(),
+                    version: String::new(),
+                    display_name: nm,
+                    description: "Workspace recommended extension".to_string(),
+                    download_url: None,
+                    is_installed: installed_ids.contains(&key),
+                    publisher_display: ns,
+                    verified: false,
+                    download_count: None,
+                    average_rating: None,
+                    categories: Vec::new(),
+                }
+            };
+            if !parsed.terms.is_empty() {
+                let matches = parsed.terms.iter().all(|term| {
+                    let tl = term.to_ascii_lowercase();
+                    item.id.to_ascii_lowercase().contains(&tl)
+                        || item.display_name.to_ascii_lowercase().contains(&tl)
+                        || item.description.to_ascii_lowercase().contains(&tl)
+                });
+                if !matches {
+                    continue;
+                }
+            }
+            if !parsed.ids.is_empty() && !parsed.ids.contains(&key) {
+                continue;
+            }
+            items.push(item);
+        }
+        items
+    }
 
-        self.installed
+    fn show_recommended_section(&self, parsed: &ParsedExtensionQuery) -> bool {
+        if self.show_running_extensions {
+            return false;
+        }
+        if parsed.only_recommended {
+            return true;
+        }
+        !parsed.only_installed
+            && !parsed.popular
+            && !parsed.recently_published
+            && !parsed.featured
+            && parsed.terms.is_empty()
+            && parsed.categories.is_empty()
+            && parsed.tags.is_empty()
+            && parsed.ids.is_empty()
+            && parsed.file_extensions.is_empty()
+            && !self.recommended_extensions.is_empty()
+    }
+
+    pub fn filtered_installed(&self) -> Vec<&InstalledExtensionItem> {
+        let parsed = self.parsed_query();
+        if parsed.popular || parsed.only_recommended || parsed.recently_published {
+            return Vec::new();
+        }
+
+        let mut list: Vec<&InstalledExtensionItem> = self
+            .installed
             .iter()
             .filter(|ext| {
+                let id_low = ext.id.to_ascii_lowercase();
                 if parsed.only_enabled && !ext.enabled {
                     return false;
                 }
                 if parsed.only_disabled && ext.enabled {
                     return false;
                 }
-                if parsed.only_updates
-                    && !self
-                        .available_updates
-                        .contains_key(&ext.id.to_ascii_lowercase())
+                if parsed.only_updates && !self.available_updates.contains_key(&id_low) {
+                    return false;
+                }
+                if parsed.only_builtin && !self.builtin_ids.contains(&id_low) {
+                    return false;
+                }
+                if parsed.only_workspace_unsupported
+                    && !self.workspace_unsupported_ids.contains(&id_low)
+                    && !self.trust_disabled_ids.contains(&id_low)
                 {
                     return false;
                 }
-                if let Some(cat) = &cat_lower {
-                    let matches_cat = self
-                        .cached_metadata(&ext.id)
-                        .is_some_and(|m| m.categories.iter().any(|c| c.to_ascii_lowercase().contains(cat)));
+                if !parsed.ids.is_empty() && !parsed.ids.contains(&id_low) {
+                    return false;
+                }
+                if !parsed.categories.is_empty() {
+                    let matches_cat = self.cached_metadata(&ext.id).is_some_and(|m| {
+                        parsed.categories.iter().all(|wanted| {
+                            let wl = wanted.to_ascii_lowercase();
+                            m.categories
+                                .iter()
+                                .any(|c| c.to_ascii_lowercase().contains(&wl))
+                        })
+                    });
                     if !matches_cat {
                         return false;
                     }
                 }
-                if kw.is_empty() {
+                if !parsed.tags.is_empty() {
+                    let matches_tag = self.cached_metadata(&ext.id).is_some_and(|m| {
+                        parsed
+                            .tags
+                            .iter()
+                            .all(|t| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(t)))
+                    });
+                    if !matches_tag {
+                        return false;
+                    }
+                }
+                if !parsed.file_extensions.is_empty() {
+                    let matches_ext = parsed.file_extensions.iter().any(|fe| {
+                        map_file_extension_to_recommendations(fe)
+                            .iter()
+                            .any(|rec| rec.eq_ignore_ascii_case(&id_low))
+                    });
+                    if !matches_ext {
+                        return false;
+                    }
+                }
+                if parsed.terms.is_empty() {
                     return true;
                 }
-                ext.id.to_ascii_lowercase().contains(&kw)
-                    || ext.display_name.to_ascii_lowercase().contains(&kw)
-                    || ext.publisher.to_ascii_lowercase().contains(&kw)
-                    || ext.name.to_ascii_lowercase().contains(&kw)
-                    || ext.description.to_ascii_lowercase().contains(&kw)
+                let disp = ext.display_name.to_ascii_lowercase();
+                let pub_l = ext.publisher.to_ascii_lowercase();
+                let nm = ext.name.to_ascii_lowercase();
+                let desc = ext.description.to_ascii_lowercase();
+                parsed.terms.iter().all(|t| {
+                    let tl = t.to_ascii_lowercase();
+                    id_low.contains(&tl)
+                        || disp.contains(&tl)
+                        || pub_l.contains(&tl)
+                        || nm.contains(&tl)
+                        || desc.contains(&tl)
+                })
             })
-            .collect()
+            .collect();
+
+        if let Some(sk) = parsed.sort_key.as_deref() {
+            match sk {
+                "name" => list.sort_by(|a, b| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                }),
+                "installs" => list.sort_by_key(|a| {
+                    std::cmp::Reverse(
+                        self.cached_metadata(&a.id)
+                            .and_then(|m| m.download_count)
+                            .unwrap_or(0),
+                    )
+                }),
+                "rating" => list.sort_by(|a, b| {
+                    let ra = self
+                        .cached_metadata(&a.id)
+                        .and_then(|m| m.average_rating)
+                        .unwrap_or(0.0);
+                    let rb = self
+                        .cached_metadata(&b.id)
+                        .and_then(|m| m.average_rating)
+                        .unwrap_or(0.0);
+                    rb.partial_cmp(&ra).unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                _ => {}
+            }
+        }
+        list
     }
 
     pub fn filtered_marketplace(&self) -> Vec<&MarketplaceExtensionItem> {
@@ -686,54 +1532,90 @@ impl ExtensionsSidebarView {
                 .iter()
                 .map(|r| r.trim().to_ascii_lowercase())
                 .collect();
-            let kw = parsed.keywords.trim().to_ascii_lowercase();
             return self
                 .marketplace_results
                 .iter()
                 .filter(|ext| {
                     rec_lower.contains(&ext.id.to_ascii_lowercase())
-                        && (kw.is_empty()
-                            || ext.id.to_ascii_lowercase().contains(&kw)
-                            || ext.display_name.to_ascii_lowercase().contains(&kw)
-                            || ext.description.to_ascii_lowercase().contains(&kw))
+                        && parsed.terms.iter().all(|term| {
+                            let tl = term.to_ascii_lowercase();
+                            ext.id.to_ascii_lowercase().contains(&tl)
+                                || ext.display_name.to_ascii_lowercase().contains(&tl)
+                                || ext.description.to_ascii_lowercase().contains(&tl)
+                        })
                 })
                 .collect();
         }
 
-        let kw = parsed.keywords.trim().to_ascii_lowercase();
-        let cat_lower = parsed.category.as_deref().map(|c| c.to_ascii_lowercase());
-        if (kw.is_empty() && cat_lower.is_none())
-            || self.live_search_query.as_deref() == Some(self.search_query.as_str())
+        let no_local_filters = parsed.terms.is_empty()
+            && parsed.categories.is_empty()
+            && parsed.tags.is_empty()
+            && parsed.ids.is_empty()
+            && parsed.file_extensions.is_empty()
+            && !parsed.featured;
+        if no_local_filters || self.live_search_query.as_deref() == Some(self.search_query.as_str())
         {
             return self.marketplace_results.iter().collect();
         }
         self.marketplace_results
             .iter()
             .filter(|ext| {
-                if let Some(cat) = &cat_lower {
-                    if !ext
-                        .categories
-                        .iter()
-                        .any(|c| c.to_ascii_lowercase().contains(cat))
-                    {
+                let id_low = ext.id.to_ascii_lowercase();
+                if !parsed.ids.is_empty() && !parsed.ids.contains(&id_low) {
+                    return false;
+                }
+                if !parsed.categories.is_empty()
+                    && !parsed.categories.iter().all(|cat| {
+                        let cl = cat.to_ascii_lowercase();
+                        ext.categories
+                            .iter()
+                            .any(|c| c.to_ascii_lowercase().contains(&cl))
+                    })
+                {
+                    return false;
+                }
+                if !parsed.tags.is_empty() {
+                    let ok = self.cached_metadata(&ext.id).is_some_and(|m| {
+                        parsed
+                            .tags
+                            .iter()
+                            .all(|t| m.tags.iter().any(|mt| mt.eq_ignore_ascii_case(t)))
+                    });
+                    if !ok {
                         return false;
                     }
                 }
-                if kw.is_empty() {
-                    return true;
+                if !parsed.file_extensions.is_empty() {
+                    let ok = parsed.file_extensions.iter().any(|fe| {
+                        map_file_extension_to_recommendations(fe)
+                            .iter()
+                            .any(|rec| rec.eq_ignore_ascii_case(&id_low))
+                    });
+                    if !ok {
+                        return false;
+                    }
                 }
-                ext.id.to_ascii_lowercase().contains(&kw)
-                    || ext.display_name.to_ascii_lowercase().contains(&kw)
-                    || ext.namespace.to_ascii_lowercase().contains(&kw)
-                    || ext.name.to_ascii_lowercase().contains(&kw)
-                    || ext.description.to_ascii_lowercase().contains(&kw)
+                if parsed.featured && !ext.verified {
+                    return false;
+                }
+                parsed.terms.iter().all(|term| {
+                    let tl = term.to_ascii_lowercase();
+                    id_low.contains(&tl)
+                        || ext.display_name.to_ascii_lowercase().contains(&tl)
+                        || ext.namespace.to_ascii_lowercase().contains(&tl)
+                        || ext.name.to_ascii_lowercase().contains(&tl)
+                        || ext.description.to_ascii_lowercase().contains(&tl)
+                })
             })
             .collect()
     }
 
-    /// Update marketplace results from a live (or mocked) API response, caching rich metadata.
+    /// Update marketplace results from a live (or mocked) API response, caching rich metadata
+    /// and updating pagination cursor fields (`current_offset`, `total_marketplace_results`, `has_more_results`).
     pub fn set_marketplace_results(&mut self, response: SearchResponse) {
         let installed_ids = self.installed_id_set();
+        let fetched = response.extensions.len();
+        let total = response.total_size.max(fetched);
         for meta in &response.extensions {
             self.metadata_cache
                 .insert(meta.id().to_ascii_lowercase(), meta.clone());
@@ -743,6 +1625,10 @@ impl ExtensionsSidebarView {
             .iter()
             .map(|meta| MarketplaceExtensionItem::from_metadata(meta, &installed_ids))
             .collect();
+        self.current_offset = fetched;
+        self.total_marketplace_results = total;
+        self.has_more_results = fetched > 0 && fetched < total;
+        self.is_loading_more = false;
         self.live_search_query = Some(self.search_query.clone());
         self.is_offline_fallback = false;
     }
@@ -782,6 +1668,10 @@ impl ExtensionsSidebarView {
             .map(|meta| MarketplaceExtensionItem::from_metadata(meta, &installed_ids))
             .collect();
         self.live_search_query = None;
+        self.current_offset = self.marketplace_results.len();
+        self.total_marketplace_results = self.marketplace_results.len();
+        self.has_more_results = false;
+        self.is_loading_more = false;
         self.is_loading = false;
         self.is_offline_fallback = true;
         self.status_message = Some(format!("Offline — showing built-in catalog ({})", reason));
@@ -815,6 +1705,10 @@ impl ExtensionsSidebarView {
             .iter()
             .map(|m| MarketplaceExtensionItem::from_metadata(m, &installed_ids))
             .collect();
+        self.current_offset = self.marketplace_results.len();
+        self.total_marketplace_results = self.marketplace_results.len();
+        self.has_more_results = false;
+        self.is_loading_more = false;
         if self.async_mode && parsed.should_query_remote_marketplace() {
             self.schedule_debounced_search();
         } else {
@@ -976,13 +1870,14 @@ impl ExtensionsSidebarView {
         let res = if !parsed.should_query_remote_marketplace() {
             Ok(filter_curated_for_parsed(&self.catalog, &parsed))
         } else if let Some(client) = self.effective_client() {
+            let page_sz = self.page_size.max(1);
             client
                 .search_with_options(
                     &parsed.keywords,
                     parsed.category.as_deref(),
                     parsed.sort_by.as_deref(),
                     parsed.sort_order.as_deref(),
-                    Some(20),
+                    Some(page_sz),
                     Some(0),
                 )
                 .await
@@ -1068,9 +1963,17 @@ impl ExtensionsSidebarView {
             let cat = parsed.category.clone();
             let sb = parsed.sort_by.clone();
             let so = parsed.sort_order.clone();
+            let page_sz = self.page_size.max(1);
             let res = block_on_future(async move {
                 client
-                    .search_with_options(&kw, cat.as_deref(), sb.as_deref(), so.as_deref(), Some(20), Some(0))
+                    .search_with_options(
+                        &kw,
+                        cat.as_deref(),
+                        sb.as_deref(),
+                        so.as_deref(),
+                        Some(page_sz),
+                        Some(0),
+                    )
                     .await
             });
             self.is_loading = false;
@@ -1150,17 +2053,44 @@ impl ExtensionsSidebarView {
         60.0
     }
 
+    fn bisect_banner_height(&self) -> f32 {
+        if self.bisect_session.is_some() {
+            54.0
+        } else {
+            0.0
+        }
+    }
+
     fn compute_total_content_height(&self) -> f32 {
+        if self.show_running_extensions {
+            let act_cnt = self
+                .profiler
+                .as_ref()
+                .map(|p| p.snapshot().activations.len())
+                .unwrap_or(0);
+            let cpu_cnt = self
+                .profiler
+                .as_ref()
+                .map(|p| p.top_cpu_extensions(10).len())
+                .unwrap_or(0);
+            return 90.0 + (act_cnt.max(1) as f32 * 22.0) + (cpu_cnt as f32 * 22.0) + 32.0;
+        }
         let section_h = 24.0;
         let row_h = Self::row_height();
         let parsed = self.parsed_query();
-        let show_installed = !parsed.popular && !parsed.only_recommended;
-        let show_marketplace = !parsed.only_installed;
+        let show_installed = !parsed.popular && !parsed.only_recommended && !parsed.recently_published;
+        let show_recommended = self.show_recommended_section(&parsed);
+        let show_marketplace = !parsed.only_installed && !parsed.only_recommended;
 
         let installed_count = self.filtered_installed().len();
+        let recommended_count = if show_recommended {
+            self.filtered_recommended().len()
+        } else {
+            0
+        };
         let marketplace_count = self.filtered_marketplace().len();
 
-        let mut total = 0.0f32;
+        let mut total = self.bisect_banner_height();
         if show_installed {
             total += section_h;
             if !self.installed_collapsed {
@@ -1168,6 +2098,16 @@ impl ExtensionsSidebarView {
                     24.0
                 } else {
                     installed_count as f32 * row_h
+                };
+            }
+        }
+        if show_recommended {
+            total += section_h;
+            if !self.recommended_collapsed {
+                total += if recommended_count == 0 {
+                    24.0
+                } else {
+                    recommended_count as f32 * row_h
                 };
             }
         }
@@ -1179,6 +2119,9 @@ impl ExtensionsSidebarView {
                 } else {
                     marketplace_count as f32 * row_h
                 };
+                if self.has_more_results || self.is_loading_more {
+                    total += 28.0;
+                }
             }
         }
         total
@@ -1227,10 +2170,18 @@ impl ExtensionsSidebarView {
         let body_rect = Rect::from_xywh(safe_bounds.min_x(), cur_y, safe_bounds.width(), body_h);
 
         let parsed = self.parsed_query();
-        let show_installed = !parsed.popular && !parsed.only_recommended;
-        let show_marketplace = !parsed.only_installed;
+        let show_installed =
+            !self.show_running_extensions && !parsed.popular && !parsed.only_recommended && !parsed.recently_published;
+        let show_recommended = self.show_recommended_section(&parsed);
+        let show_marketplace =
+            !self.show_running_extensions && !parsed.only_installed && !parsed.only_recommended;
 
         let installed_items = self.filtered_installed();
+        let recommended_items = if show_recommended {
+            self.filtered_recommended()
+        } else {
+            Vec::new()
+        };
         let marketplace_items = self.filtered_marketplace();
         let total_h = self.compute_total_content_height();
 
@@ -1245,7 +2196,7 @@ impl ExtensionsSidebarView {
 
         let section_h = 24.0;
         let row_h = Self::row_height();
-        let mut y = body_rect.min_y() - scroll;
+        let mut y = body_rect.min_y() - scroll + self.bisect_banner_height();
 
         let clamp_body_y = |val: f32| -> f32 {
             let min_y = body_rect.min_y();
@@ -1292,6 +2243,50 @@ impl ExtensionsSidebarView {
             (empty, empty, Vec::new())
         };
 
+        let (recommended_header_rect, recommended_list_rect, recommended_rows) = if show_recommended
+        {
+            let hdr = Rect::from_xywh(safe_bounds.min_x(), y, safe_bounds.width(), section_h);
+            y += section_h;
+            let body_start = y;
+            let mut rows = Vec::new();
+            if !self.recommended_collapsed {
+                if recommended_items.is_empty() {
+                    y += 24.0;
+                } else {
+                    for item in &recommended_items {
+                        rows.push((
+                            item.id.clone(),
+                            Rect::from_xywh(safe_bounds.min_x(), y, safe_bounds.width(), row_h),
+                        ));
+                        y += row_h;
+                    }
+                }
+            }
+            let raw_rect = Rect::from_xywh(
+                safe_bounds.min_x(),
+                body_start,
+                safe_bounds.width(),
+                (y - body_start).max(0.0),
+            );
+            let list_rect = raw_rect.intersect(&body_rect).unwrap_or_else(|| {
+                Rect::from_xywh(
+                    safe_bounds.min_x(),
+                    clamp_body_y(body_start),
+                    safe_bounds.width(),
+                    0.0,
+                )
+            });
+            (hdr, list_rect, rows)
+        } else {
+            let empty = Rect::from_xywh(
+                safe_bounds.min_x(),
+                clamp_body_y(y),
+                safe_bounds.width(),
+                0.0,
+            );
+            (empty, empty, Vec::new())
+        };
+
         let (marketplace_header_rect, marketplace_list_rect, marketplace_rows) = if show_marketplace {
             let hdr = Rect::from_xywh(safe_bounds.min_x(), y, safe_bounds.width(), section_h);
             y += section_h;
@@ -1331,6 +2326,9 @@ impl ExtensionsSidebarView {
             installed_header_rect,
             installed_list_rect,
             installed_rows,
+            recommended_header_rect,
+            recommended_list_rect,
+            recommended_rows,
             marketplace_header_rect,
             marketplace_list_rect,
             marketplace_rows,
@@ -1358,9 +2356,12 @@ impl ExtensionsSidebarView {
             return CursorShape::Text;
         }
         if layout.installed_header_rect.contains(pos)
+            || layout.recommended_header_rect.contains(pos)
             || layout.marketplace_header_rect.contains(pos)
             || (layout.installed_list_rect.contains(pos)
                 && layout.installed_rows.iter().any(|(_, r)| r.contains(pos)))
+            || (layout.recommended_list_rect.contains(pos)
+                && layout.recommended_rows.iter().any(|(_, r)| r.contains(pos)))
             || (layout.marketplace_list_rect.contains(pos)
                 && layout.marketplace_rows.iter().any(|(_, r)| r.contains(pos)))
         {
@@ -1384,6 +2385,7 @@ impl ExtensionsSidebarView {
     }
 
     fn render_row_badge(
+        &self,
         scene: &mut Scene,
         font: &FontMetrics,
         ext_id: &str,
@@ -1393,6 +2395,10 @@ impl ExtensionsSidebarView {
     ) {
         let badge_sz = 36.0;
         let rect = Rect::from_xywh(x, y, badge_sz, badge_sz);
+        if let Some(icon) = self.icon_images.get(&ext_id.trim().to_ascii_lowercase()) {
+            scene.push_finite_image(ImageQuad::new(rect, icon.clone()));
+            return;
+        }
         let (bg, monogram) = extension_badge_style(ext_id, display_name);
         scene.push_finite_quad(Quad::new(rect).with_background(bg).with_corner_radius(6.0));
         let mono_sz = (font.font_size * 0.96).max(10.0);
@@ -1495,6 +2501,9 @@ pub struct ExtensionsSidebarLayout {
     pub installed_header_rect: Rect,
     pub installed_list_rect: Rect,
     pub installed_rows: Vec<(String, Rect)>,
+    pub recommended_header_rect: Rect,
+    pub recommended_list_rect: Rect,
+    pub recommended_rows: Vec<(String, Rect)>,
     pub marketplace_header_rect: Rect,
     pub marketplace_list_rect: Rect,
     pub marketplace_rows: Vec<(String, Rect)>,
@@ -1504,51 +2513,8 @@ fn filter_curated_for_parsed(
     catalog: &[ExtensionMetadata],
     parsed: &ParsedExtensionQuery,
 ) -> SearchResponse {
-    let kw = parsed.keywords.trim().to_ascii_lowercase();
-    let cat_lower = parsed.category.as_deref().map(|c| c.to_ascii_lowercase());
-    let mut extensions: Vec<ExtensionMetadata> = catalog
-        .iter()
-        .filter(|ext| {
-            if let Some(cat) = &cat_lower {
-                if !ext
-                    .categories
-                    .iter()
-                    .any(|c| c.to_ascii_lowercase().contains(cat))
-                {
-                    return false;
-                }
-            }
-            if kw.is_empty() {
-                return true;
-            }
-            let id = ExtensionInstaller::extension_id(&ext.namespace, &ext.name)
-                .to_ascii_lowercase();
-            let disp = ext
-                .display_name
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let desc = ext.description.as_deref().unwrap_or("").to_ascii_lowercase();
-            id.contains(&kw)
-                || ext.namespace.to_ascii_lowercase().contains(&kw)
-                || ext.name.to_ascii_lowercase().contains(&kw)
-                || disp.contains(&kw)
-                || desc.contains(&kw)
-        })
-        .cloned()
-        .collect();
-
-    if parsed.popular || parsed.sort_by.as_deref() == Some("downloadCount") {
-        extensions.sort_by_key(|a| std::cmp::Reverse(a.download_count.unwrap_or(0)));
-    } else if parsed.sort_by.as_deref() == Some("averageRating") {
-        extensions.sort_by(|a, b| {
-            b.average_rating
-                .unwrap_or(0.0)
-                .partial_cmp(&a.average_rating.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-    }
-
+    let mq = parsed.to_marketplace_query();
+    let extensions = filter_and_sort_metadata(catalog.to_vec(), &mq);
     let total_size = extensions.len();
     SearchResponse {
         total_size,
@@ -1785,12 +2751,301 @@ impl View for ExtensionsSidebarView {
         // 4. Scrollable body clipped to `body_rect`
         let body_rect = layout.body_rect;
         let parsed = self.parsed_query();
-        let show_installed = !parsed.popular && !parsed.only_recommended;
-        let show_marketplace = !parsed.only_installed;
+        let show_installed =
+            !self.show_running_extensions && !parsed.popular && !parsed.only_recommended && !parsed.recently_published;
+        let show_recommended = self.show_recommended_section(&parsed);
+        let show_marketplace =
+            !self.show_running_extensions && !parsed.only_installed && !parsed.only_recommended;
         let installed_items = self.filtered_installed();
+        let recommended_items = if show_recommended {
+            self.filtered_recommended()
+        } else {
+            Vec::new()
+        };
         let marketplace_items = self.filtered_marketplace();
 
         scene.push_clip(body_rect);
+
+        // --- RUNNING EXTENSIONS / LIVE CPU PROFILER VIEW ---
+        if self.show_running_extensions {
+            let mut ry = body_rect.min_y() + 6.0;
+            let pad = 8.0;
+            let row_w = (bounds.width() - pad * 2.0).max(40.0);
+            let title_sz = (font.font_size * 0.84).max(10.0);
+            let small_sz = (font.font_size * 0.74).max(9.0);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "RUNNING EXTENSIONS (CPU PROFILER)".to_string(),
+                    Point::new(bounds.min_x() + pad, ry),
+                    Rect::from_xywh(bounds.min_x() + pad, ry, row_w - 22.0, 18.0),
+                    theme.sidebar_header_fg,
+                    title_sz,
+                )
+                .with_font_metrics(font)
+                .with_style(true, false, false),
+            );
+            let close_rect = Rect::from_xywh(bounds.max_x() - 24.0, ry - 1.0, 18.0, 18.0);
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "×".to_string(),
+                    Point::new(close_rect.min_x() + 5.0, ry),
+                    close_rect,
+                    theme.sidebar_header_fg,
+                    title_sz,
+                )
+                .with_font_metrics(font),
+            );
+            Self::push_clipped_target(
+                &mut targets,
+                close_rect,
+                body_rect,
+                ExtensionsClickTarget::CloseRunningExtensionsBtn,
+            );
+            ry += 22.0;
+
+            let is_recording = self
+                .profiler
+                .as_ref()
+                .is_some_and(|p| p.is_cpu_profiling());
+            let mut bx = bounds.min_x() + pad;
+            let (prof_lbl, prof_target) = if is_recording {
+                ("Stop Profile", ExtensionsClickTarget::CpuProfileStopBtn)
+            } else {
+                ("Start Profile", ExtensionsClickTarget::CpuProfileStartBtn)
+            };
+            let prof_w = (font.text_width_sized(prof_lbl, small_sz) + 12.0).max(68.0);
+            let prof_rect = Rect::from_xywh(bx, ry, prof_w, 19.0);
+            scene.push_finite_quad(
+                Quad::new(prof_rect)
+                    .with_background(if is_recording {
+                        theme.editor_error_foreground
+                    } else {
+                        theme.widgets.button_bg
+                    })
+                    .with_corner_radius(2.0),
+            );
+            scene.push_finite_text(
+                GlyphRun::new(
+                    prof_lbl.to_string(),
+                    Point::new(prof_rect.min_x() + 6.0, ry + 3.0),
+                    prof_rect,
+                    theme.chrome.button_fg,
+                    small_sz,
+                )
+                .with_font_metrics(font),
+            );
+            Self::push_clipped_target(&mut targets, prof_rect, body_rect, prof_target);
+            bx = prof_rect.max_x() + 6.0;
+
+            if self
+                .profiler
+                .as_ref()
+                .and_then(|p| p.latest_cpu_profile())
+                .is_some()
+            {
+                let exp_lbl = "Export .cpuprofile";
+                let exp_w = (font.text_width_sized(exp_lbl, small_sz) + 12.0).max(86.0);
+                let exp_rect = Rect::from_xywh(bx, ry, exp_w, 19.0);
+                scene.push_finite_quad(
+                    Quad::new(exp_rect)
+                        .with_background(theme.widgets.button_secondary_bg)
+                        .with_border(theme.panel_border, 1.0)
+                        .with_corner_radius(2.0),
+                );
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        exp_lbl.to_string(),
+                        Point::new(exp_rect.min_x() + 6.0, ry + 3.0),
+                        exp_rect,
+                        theme.chrome.button_secondary_fg,
+                        small_sz,
+                    )
+                    .with_font_metrics(font),
+                );
+                Self::push_clipped_target(
+                    &mut targets,
+                    exp_rect,
+                    body_rect,
+                    ExtensionsClickTarget::CpuProfileExportBtn,
+                );
+            }
+            ry += 25.0;
+
+            if let Some(profiler) = &self.profiler {
+                let status_str = match profiler.cpu_profile_status() {
+                    CpuProfileStatus::Idle => "Profiler idle".to_string(),
+                    CpuProfileStatus::Recording {
+                        samples_collected, ..
+                    } => format!("Recording... ({} samples)", samples_collected),
+                    CpuProfileStatus::Completed {
+                        duration_us,
+                        total_samples,
+                    } => format!(
+                        "Captured {:.1} ms ({} samples)",
+                        duration_us as f64 / 1000.0,
+                        total_samples
+                    ),
+                };
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        truncate_text_to_width(&status_str, row_w, font, 0.76),
+                        Point::new(bounds.min_x() + pad, ry),
+                        Rect::from_xywh(bounds.min_x() + pad, ry, row_w, 16.0),
+                        theme.chrome.description_fg,
+                        small_sz,
+                    )
+                    .with_font_metrics(font),
+                );
+                ry += 18.0;
+
+                let snap = profiler.snapshot();
+                if let Some(mem) = &snap.memory {
+                    let mem_str = format!(
+                        "RSS {} MB | Heap {} / {} MB",
+                        mem.rss_bytes / (1024 * 1024),
+                        mem.heap_used_bytes / (1024 * 1024),
+                        mem.heap_total_bytes / (1024 * 1024)
+                    );
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            truncate_text_to_width(&mem_str, row_w, font, 0.74),
+                            Point::new(bounds.min_x() + pad, ry),
+                            Rect::from_xywh(bounds.min_x() + pad, ry, row_w, 16.0),
+                            theme.tab_inactive_fg,
+                            small_sz,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    ry += 18.0;
+                }
+
+                for act in &snap.activations {
+                    let line = format!(
+                        "{}  {}ms ({})",
+                        act.extension_id, act.duration_ms, act.activation_event
+                    );
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            truncate_text_to_width(&line, row_w, font, 0.76),
+                            Point::new(bounds.min_x() + pad, ry),
+                            Rect::from_xywh(bounds.min_x() + pad, ry, row_w, 18.0),
+                            theme.sidebar_fg,
+                            small_sz,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    ry += 20.0;
+                }
+
+                let top_cpu = profiler.top_cpu_extensions(8);
+                if !top_cpu.is_empty() {
+                    ry += 4.0;
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            "TOP CPU SAMPLES".to_string(),
+                            Point::new(bounds.min_x() + pad, ry),
+                            Rect::from_xywh(bounds.min_x() + pad, ry, row_w, 16.0),
+                            theme.sidebar_header_fg,
+                            small_sz,
+                        )
+                        .with_font_metrics(font)
+                        .with_style(true, false, false),
+                    );
+                    ry += 18.0;
+                    for sample in top_cpu {
+                        let line = format!(
+                            "{}  {:.1}% ({:.1}ms)",
+                            sample.extension_id,
+                            sample.cpu_percent,
+                            sample.self_time_us as f64 / 1000.0
+                        );
+                        scene.push_finite_text(
+                            GlyphRun::new(
+                                truncate_text_to_width(&line, row_w, font, 0.74),
+                                Point::new(bounds.min_x() + pad, ry),
+                                Rect::from_xywh(bounds.min_x() + pad, ry, row_w, 18.0),
+                                theme.editor_info_foreground,
+                                small_sz,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        ry += 18.0;
+                    }
+                }
+            }
+        }
+
+        // --- EXTENSION BISECT BANNER ---
+        if !self.show_running_extensions {
+            if let Some(bisect) = &self.bisect_session {
+                let banner_rect = Rect::from_xywh(
+                    bounds.min_x() + 6.0,
+                    body_rect.min_y() + 2.0,
+                    (bounds.width() - 12.0).max(40.0),
+                    self.bisect_banner_height() - 6.0,
+                );
+                scene.push_finite_quad(
+                    Quad::new(banner_rect)
+                        .with_background(theme.panel_bg)
+                        .with_border(theme.activity_bar_active_border, 1.0)
+                        .with_corner_radius(3.0),
+                );
+                let b_sz = (font.font_size * 0.74).max(9.0);
+                let msg = truncate_text_to_width(
+                    &bisect.summary_message(),
+                    (banner_rect.width() - 12.0).max(20.0),
+                    font,
+                    0.74,
+                );
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        msg,
+                        Point::new(banner_rect.min_x() + 6.0, banner_rect.min_y() + 4.0),
+                        banner_rect,
+                        theme.sidebar_fg,
+                        b_sz,
+                    )
+                    .with_font_metrics(font),
+                );
+                let mut bx = banner_rect.min_x() + 6.0;
+                let by = banner_rect.min_y() + 24.0;
+                let btns: Vec<(&str, ExtensionsClickTarget)> = if bisect.is_running() {
+                    vec![
+                        ("Good", ExtensionsClickTarget::BisectGoodBtn),
+                        ("Bad", ExtensionsClickTarget::BisectBadBtn),
+                        ("Can't Repro", ExtensionsClickTarget::BisectCantReproBtn),
+                        ("Stop", ExtensionsClickTarget::BisectStopBtn),
+                    ]
+                } else {
+                    vec![("Dismiss", ExtensionsClickTarget::BisectStopBtn)]
+                };
+                for (lbl, target) in btns {
+                    let bw = (font.text_width_sized(lbl, b_sz) + 10.0).max(38.0);
+                    if bx + bw > banner_rect.max_x() - 4.0 {
+                        break;
+                    }
+                    let r = Rect::from_xywh(bx, by, bw, 18.0);
+                    scene.push_finite_quad(
+                        Quad::new(r)
+                            .with_background(theme.widgets.button_secondary_bg)
+                            .with_border(theme.panel_border, 1.0)
+                            .with_corner_radius(2.0),
+                    );
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            lbl.to_string(),
+                            Point::new(r.min_x() + 5.0, by + 2.0),
+                            r,
+                            theme.chrome.button_secondary_fg,
+                            b_sz,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    Self::push_clipped_target(&mut targets, r, body_rect, target);
+                    bx = r.max_x() + 4.0;
+                }
+            }
+        }
 
         // --- INSTALLED SECTION ---
         if show_installed {
@@ -1859,9 +3114,9 @@ impl View for ExtensionsSidebarView {
                                 ExtensionsClickTarget::SelectRow(item.id.clone()),
                             );
 
-                            // Left icon badge
+                            // Left icon badge (or decoded PNG/SVG extension icon)
                             let badge_x = bounds.min_x() + 10.0;
-                            Self::render_row_badge(
+                            self.render_row_badge(
                                 scene,
                                 font,
                                 &item.id,
@@ -1873,15 +3128,40 @@ impl View for ExtensionsSidebarView {
                             let col_x = badge_x + 44.0;
                             let col_w = (bounds.max_x() - col_x - 8.0).max(40.0);
 
-                            // Line 1: Display Name + Version/Status
+                            // Line 1: Display Name + Version/Status badge
+                            let id_low = item.id.to_ascii_lowercase();
                             let disabled_by_trust = self.is_extension_disabled_by_trust(&item.id);
                             let is_effectively_enabled = item.enabled && !disabled_by_trust;
-                            let ver_label = if disabled_by_trust {
-                                format!("v{} (Restricted)", item.version)
-                            } else if item.enabled {
+                            let ws_state = self.extension_enablement_state(&item.id);
+                            let is_pinned = self.pinned_versions.contains_key(&id_low);
+                            let is_builtin = self.builtin_ids.contains(&id_low);
+                            let mut tags_buf = Vec::new();
+                            if disabled_by_trust {
+                                tags_buf.push("Restricted");
+                            } else {
+                                match ws_state {
+                                    ExtensionEnablementState::EnabledWorkspace => {
+                                        tags_buf.push("Workspace");
+                                    }
+                                    ExtensionEnablementState::DisabledWorkspace => {
+                                        tags_buf.push("Disabled in WS");
+                                    }
+                                    ExtensionEnablementState::DisabledGlobally => {
+                                        tags_buf.push("Disabled");
+                                    }
+                                    ExtensionEnablementState::EnabledGlobally => {}
+                                }
+                            }
+                            if is_pinned {
+                                tags_buf.push("Pinned");
+                            }
+                            if is_builtin {
+                                tags_buf.push("Built-in");
+                            }
+                            let ver_label = if tags_buf.is_empty() {
                                 format!("v{}", item.version)
                             } else {
-                                format!("v{} (Disabled)", item.version)
+                                format!("v{} ({})", item.version, tags_buf.join(", "))
                             };
                             let ver_size = (font.font_size * 0.76).max(9.0);
                             let ver_w = font.text_width_sized(&ver_label, ver_size);
@@ -1999,6 +3279,39 @@ impl View for ExtensionsSidebarView {
                             );
                             bx = uninst_rect.max_x() + 5.0;
 
+                            if self.active_workspace_id.is_some() {
+                                let ws_lbl = if item.enabled { "WS Off" } else { "WS On" };
+                                let ws_w = (font.text_width_sized(ws_lbl, btn_sz) + 8.0).max(38.0);
+                                if bx + ws_w <= bounds.max_x() - 6.0 {
+                                    let ws_rect = Rect::from_xywh(bx, btn_y, ws_w, btn_h);
+                                    scene.push_quad(
+                                        Quad::new(ws_rect)
+                                            .with_background(theme.widgets.button_secondary_bg)
+                                            .with_border(theme.panel_border, 1.0)
+                                            .with_corner_radius(2.0),
+                                    );
+                                    scene.push_text(
+                                        GlyphRun::new(
+                                            ws_lbl.to_string(),
+                                            Point::new(ws_rect.min_x() + 4.0, btn_y + 2.0),
+                                            ws_rect,
+                                            theme.chrome.button_secondary_fg,
+                                            btn_sz,
+                                        )
+                                        .with_font_metrics(font),
+                                    );
+                                    Self::push_clipped_target(
+                                        &mut targets,
+                                        ws_rect,
+                                        body_rect,
+                                        ExtensionsClickTarget::ToggleWorkspaceEnableBtn(
+                                            item.id.clone(),
+                                        ),
+                                    );
+                                    bx = ws_rect.max_x() + 4.0;
+                                }
+                            }
+
                             if self
                                 .available_updates
                                 .contains_key(&item.id.to_ascii_lowercase())
@@ -2030,6 +3343,156 @@ impl View for ExtensionsSidebarView {
                                     );
                                 }
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- RECOMMENDED SECTION ---
+        if show_recommended {
+            let rec_header_rect = layout.recommended_header_rect;
+            if rec_header_rect.max_y() > body_rect.min_y()
+                && rec_header_rect.min_y() < body_rect.max_y()
+            {
+                Self::render_section_header(
+                    scene,
+                    theme,
+                    font,
+                    rec_header_rect,
+                    self.recommended_collapsed,
+                    "RECOMMENDED",
+                    recommended_items.len(),
+                );
+                Self::push_clipped_target(
+                    &mut targets,
+                    rec_header_rect,
+                    body_rect,
+                    ExtensionsClickTarget::ToggleRecommendedSection,
+                );
+            }
+            if !self.recommended_collapsed {
+                if recommended_items.is_empty() {
+                    let empty_y = rec_header_rect.max_y();
+                    let empty_rect = Rect::from_xywh(bounds.min_x(), empty_y, bounds.width(), 24.0);
+                    if empty_rect.max_y() > body_rect.min_y()
+                        && empty_rect.min_y() < body_rect.max_y()
+                    {
+                        scene.push_text(
+                            GlyphRun::new(
+                                "No workspace recommendations".to_string(),
+                                Point::new(bounds.min_x() + 12.0, empty_y + 4.0),
+                                empty_rect,
+                                theme.tab_inactive_fg,
+                                font.font_size * 0.85,
+                            )
+                            .with_font_metrics(font),
+                        );
+                    }
+                } else {
+                    for (item, (_, row_rect_ref)) in
+                        recommended_items.iter().zip(layout.recommended_rows.iter())
+                    {
+                        let row_rect = *row_rect_ref;
+                        let y = row_rect.min_y();
+                        if row_rect.max_y() <= body_rect.min_y()
+                            || row_rect.min_y() >= body_rect.max_y()
+                        {
+                            continue;
+                        }
+                        Self::push_clipped_target(
+                            &mut targets,
+                            row_rect,
+                            body_rect,
+                            ExtensionsClickTarget::SelectRow(item.id.clone()),
+                        );
+                        let badge_x = bounds.min_x() + 10.0;
+                        self.render_row_badge(
+                            scene,
+                            font,
+                            &item.id,
+                            &item.display_name,
+                            badge_x,
+                            y + 10.0,
+                        );
+                        let col_x = badge_x + 44.0;
+                        let col_w = (bounds.max_x() - col_x - 8.0).max(40.0);
+                        let src_label = match self
+                            .recommendation_sources
+                            .get(&item.id.to_ascii_lowercase())
+                        {
+                            Some(RecommendationSource::WorkspaceConfig) => "Workspace".to_string(),
+                            Some(RecommendationSource::WorkspaceFileExtension { extension }) => {
+                                format!("*.{}", extension)
+                            }
+                            Some(RecommendationSource::PopularFallback) => "Popular".to_string(),
+                            None => "Recommended".to_string(),
+                        };
+                        let sz = (font.font_size * 0.74).max(9.0);
+                        let src_w = font.text_width_sized(&src_label, sz);
+                        let title_avail = (col_w - src_w - 8.0).max(36.0);
+                        scene.push_text(
+                            GlyphRun::new(
+                                truncate_text_to_width(&item.display_name, title_avail, font, 0.88),
+                                Point::new(col_x, y + 5.0),
+                                Rect::from_xywh(col_x, y + 5.0, title_avail, font.line_height),
+                                theme.sidebar_fg,
+                                font.font_size * 0.88,
+                            )
+                            .with_font_metrics(font)
+                            .with_style(true, false, false),
+                        );
+                        scene.push_text(
+                            GlyphRun::new(
+                                src_label,
+                                Point::new((bounds.max_x() - src_w - 8.0).max(col_x), y + 6.0),
+                                row_rect,
+                                theme.editor_info_foreground,
+                                sz,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        scene.push_text(
+                            GlyphRun::new(
+                                truncate_text_to_width(&item.description, col_w, font, 0.78),
+                                Point::new(col_x, y + 21.0),
+                                Rect::from_xywh(col_x, y + 21.0, col_w, font.line_height),
+                                theme.chrome.description_fg,
+                                font.font_size * 0.78,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        let btn_y = y + 38.0;
+                        let btn_h = 17.0;
+                        if !item.is_installed {
+                            let btn_w = (font.text_width_sized("Install", sz) + 14.0).max(48.0);
+                            let btn_rect = Rect::from_xywh(
+                                (bounds.max_x() - btn_w - 8.0).max(col_x),
+                                btn_y,
+                                btn_w,
+                                btn_h,
+                            );
+                            scene.push_quad(
+                                Quad::new(btn_rect)
+                                    .with_background(theme.widgets.button_bg)
+                                    .with_corner_radius(2.0),
+                            );
+                            scene.push_text(
+                                GlyphRun::new(
+                                    "Install".to_string(),
+                                    Point::new(btn_rect.min_x() + 6.0, btn_y + 2.0),
+                                    btn_rect,
+                                    theme.chrome.button_fg,
+                                    sz,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            Self::push_clipped_target(
+                                &mut targets,
+                                btn_rect,
+                                body_rect,
+                                ExtensionsClickTarget::InstallRecommendedBtn(item.id.clone()),
+                            );
                         }
                     }
                 }
@@ -2115,9 +3578,9 @@ impl View for ExtensionsSidebarView {
                                 ExtensionsClickTarget::SelectRow(item.id.clone()),
                             );
 
-                            // Left icon badge
+                            // Left icon badge (or decoded PNG/SVG extension icon)
                             let badge_x = bounds.min_x() + 10.0;
-                            Self::render_row_badge(
+                            self.render_row_badge(
                                 scene,
                                 font,
                                 &item.id,
@@ -2261,34 +3724,106 @@ impl View for ExtensionsSidebarView {
                                     .with_font_metrics(font),
                                 );
                             } else {
+                                let is_pack = self.has_pack_or_dependencies(&item.id);
+                                let install_lbl = if is_pack { "Install Pack" } else { "Install" };
+                                let draw_w = if is_pack {
+                                    (font.text_width_sized(install_lbl, btn_sz) + 12.0).max(66.0)
+                                } else {
+                                    right_w
+                                };
+                                let draw_rect = Rect::from_xywh(
+                                    (bounds.max_x() - draw_w - 8.0).max(col_x),
+                                    btn_y,
+                                    draw_w,
+                                    btn_h,
+                                );
                                 scene.push_quad(
-                                    Quad::new(btn_rect)
+                                    Quad::new(draw_rect)
                                         .with_background(theme.widgets.button_bg)
                                         .with_corner_radius(2.0),
                                 );
-                                let lbl_w = font.text_width_sized("Install", btn_sz);
+                                let lbl_w = font.text_width_sized(install_lbl, btn_sz);
                                 scene.push_text(
                                     GlyphRun::new(
-                                        "Install".to_string(),
+                                        install_lbl.to_string(),
                                         Point::new(
-                                            btn_rect.min_x() + ((right_w - lbl_w) * 0.5).max(5.0),
+                                            draw_rect.min_x() + ((draw_w - lbl_w) * 0.5).max(4.0),
                                             btn_y + 2.0,
                                         ),
-                                        btn_rect,
+                                        draw_rect,
                                         theme.chrome.button_fg,
                                         btn_sz,
                                     )
                                     .with_font_metrics(font),
                                 );
-                                Self::push_clipped_target(
-                                    &mut targets,
-                                    btn_rect,
-                                    body_rect,
+                                let click_target = if is_pack {
+                                    ExtensionsClickTarget::InstallPackBtn {
+                                        namespace: item.namespace.clone(),
+                                        name: item.name.clone(),
+                                    }
+                                } else {
                                     ExtensionsClickTarget::InstallBtn {
                                         namespace: item.namespace.clone(),
                                         name: item.name.clone(),
                                         version: item.version.clone(),
-                                    },
+                                    }
+                                };
+                                Self::push_clipped_target(
+                                    &mut targets,
+                                    draw_rect,
+                                    body_rect,
+                                    click_target,
+                                );
+                            }
+                        }
+                    }
+                    if self.has_more_results || self.is_loading_more {
+                        let more_y = layout
+                            .marketplace_rows
+                            .last()
+                            .map(|(_, r)| r.max_y() + 4.0)
+                            .unwrap_or_else(|| mkt_header_rect.max_y() + 4.0);
+                        let lm_rect = Rect::from_xywh(
+                            bounds.min_x() + 12.0,
+                            more_y,
+                            (bounds.width() - 24.0).max(60.0),
+                            22.0,
+                        );
+                        if lm_rect.max_y() > body_rect.min_y()
+                            && lm_rect.min_y() < body_rect.max_y()
+                        {
+                            let lm_lbl = if self.is_loading_more {
+                                "Loading more...".to_string()
+                            } else {
+                                format!(
+                                    "Load More ({} of {})",
+                                    self.marketplace_results.len(),
+                                    self.total_marketplace_results
+                                )
+                            };
+                            scene.push_finite_quad(
+                                Quad::new(lm_rect)
+                                    .with_background(theme.widgets.button_secondary_bg)
+                                    .with_border(theme.panel_border, 1.0)
+                                    .with_corner_radius(2.0),
+                            );
+                            let sz = (font.font_size * 0.76).max(9.0);
+                            scene.push_finite_text(
+                                GlyphRun::new(
+                                    lm_lbl,
+                                    Point::new(lm_rect.min_x() + 10.0, more_y + 4.0),
+                                    lm_rect,
+                                    theme.chrome.button_secondary_fg,
+                                    sz,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            if !self.is_loading_more {
+                                Self::push_clipped_target(
+                                    &mut targets,
+                                    lm_rect,
+                                    body_rect,
+                                    ExtensionsClickTarget::LoadMoreBtn,
                                 );
                             }
                         }
@@ -2348,8 +3883,8 @@ impl View for ExtensionsSidebarView {
 
         // 6. Floating Filter or More Actions popup menu (rendered last -> top z-order)
         if self.filter_menu_open {
-            let menu_w = (bounds.width() - 24.0).clamp(150.0, 220.0);
-            let item_h = 24.0;
+            let menu_w = (bounds.width() - 24.0).clamp(150.0, 230.0);
+            let item_h = 20.0;
             let menu_h = FILTER_PRESETS.len() as f32 * item_h + 8.0;
             let menu_rect = Rect::from_xywh(
                 (input_rect.max_x() - menu_w).max(bounds.min_x() + 8.0),
@@ -2392,8 +3927,8 @@ impl View for ExtensionsSidebarView {
                 );
             }
         } else if self.more_menu_open {
-            let menu_w = (bounds.width() - 20.0).clamp(170.0, 230.0);
-            let item_h = 24.0;
+            let menu_w = (bounds.width() - 20.0).clamp(170.0, 235.0);
+            let item_h = 21.0;
             let menu_h = MORE_MENU_ACTIONS.len() as f32 * item_h + 8.0;
             let menu_rect = Rect::from_xywh(
                 (bounds.max_x() - menu_w - 8.0).max(bounds.min_x() + 8.0),
@@ -2470,14 +4005,45 @@ impl View for ExtensionsSidebarView {
                                 "checkUpdates" => {
                                     self.last_action = Some(ExtensionsViewAction::CheckForUpdates);
                                 }
+                                "applyUpdates" => {
+                                    self.pending_extended_actions
+                                        .push(ExtensionsExtendedAction::ApplyScheduledUpdates);
+                                    self.status_message =
+                                        Some("Applying available extension updates...".to_string());
+                                }
                                 "installVsix" => {
                                     self.last_action = Some(ExtensionsViewAction::InstallVsix);
                                 }
                                 "showInstalled" => {
+                                    self.show_running_extensions = false;
                                     self.set_query_from_preset("@installed");
                                 }
                                 "showPopular" => {
+                                    self.show_running_extensions = false;
                                     self.set_query_from_preset("@popular");
+                                }
+                                "showRunning" => {
+                                    self.toggle_running_extensions(!self.show_running_extensions);
+                                }
+                                "startBisect" => {
+                                    self.show_running_extensions = false;
+                                    if let Err(err) = self.start_extension_bisect() {
+                                        self.status_message =
+                                            Some(format!("Bisect start failed: {}", err));
+                                    }
+                                }
+                                "toggleCpuProfile" => {
+                                    let recording = self
+                                        .profiler
+                                        .as_ref()
+                                        .is_some_and(|p| p.is_cpu_profiling());
+                                    if recording {
+                                        if let Err(err) = self.stop_cpu_profile() {
+                                            self.status_message = Some(err);
+                                        }
+                                    } else if let Err(err) = self.start_cpu_profile() {
+                                        self.status_message = Some(err);
+                                    }
                                 }
                                 _ => {}
                             }
@@ -2584,6 +4150,108 @@ impl View for ExtensionsSidebarView {
                         if let Err(err) = self.set_extension_enabled(&id, false) {
                             self.status_message = Some(format!("Disable failed: {}", err));
                         }
+                    }
+                    Some(ExtensionsClickTarget::ToggleWorkspaceEnableBtn(id)) => {
+                        self.filter_menu_open = false;
+                        self.more_menu_open = false;
+                        self.search_focused = false;
+                        let currently_enabled = self
+                            .installed
+                            .iter()
+                            .find(|i| i.id.eq_ignore_ascii_case(&id))
+                            .is_some_and(|i| i.enabled);
+                        let res = if currently_enabled {
+                            self.disable_extension_for_workspace(&id)
+                        } else {
+                            self.enable_extension_for_workspace(&id)
+                        };
+                        if let Err(err) = res {
+                            self.status_message = Some(format!("Workspace toggle failed: {}", err));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::InstallPackBtn { namespace, name }) => {
+                        self.filter_menu_open = false;
+                        self.more_menu_open = false;
+                        self.search_focused = false;
+                        let ext_id = ExtensionInstaller::extension_id(&namespace, &name);
+                        if !self.async_mode && self.installer.is_some() {
+                            if let Err(err) = self.install_with_pack_sync(&namespace, &name, false)
+                            {
+                                self.status_message = Some(format!("Pack install failed: {}", err));
+                            }
+                        } else {
+                            self.mark_installing(&ext_id, true);
+                            self.status_message = Some(format!("Installing pack {}...", ext_id));
+                            self.pending_extended_actions.push(
+                                ExtensionsExtendedAction::InstallWithPack {
+                                    namespace,
+                                    name,
+                                    pre_release: false,
+                                },
+                            );
+                        }
+                    }
+                    Some(ExtensionsClickTarget::InstallRecommendedBtn(id)) => {
+                        self.filter_menu_open = false;
+                        self.more_menu_open = false;
+                        self.search_focused = false;
+                        if !self.async_mode && self.installer.is_some() {
+                            if let Some((ns, nm)) = id.split_once('.') {
+                                if let Err(err) = self.execute_install_sync(ns, nm, None) {
+                                    self.status_message = Some(format!("Install failed: {}", err));
+                                }
+                            }
+                        } else {
+                            self.mark_installing(&id, true);
+                            self.status_message = Some(format!("Installing {}...", id));
+                            self.last_action = Some(ExtensionsViewAction::InstallRecommended(id));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::LoadMoreBtn) => {
+                        if let Err(err) = self.load_next_page_sync() {
+                            self.status_message = Some(format!("Load more failed: {}", err));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::BisectGoodBtn) => {
+                        if let Err(err) = self.respond_extension_bisect(BisectResponse::Good) {
+                            self.status_message = Some(format!("Bisect error: {}", err));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::BisectBadBtn) => {
+                        if let Err(err) = self.respond_extension_bisect(BisectResponse::Bad) {
+                            self.status_message = Some(format!("Bisect error: {}", err));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::BisectCantReproBtn) => {
+                        if let Err(err) =
+                            self.respond_extension_bisect(BisectResponse::CantReproduce)
+                        {
+                            self.status_message = Some(format!("Bisect error: {}", err));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::BisectStopBtn) => {
+                        if let Err(err) = self.stop_extension_bisect() {
+                            self.status_message = Some(format!("Bisect stop error: {}", err));
+                        }
+                    }
+                    Some(ExtensionsClickTarget::CpuProfileStartBtn) => {
+                        if let Err(err) = self.start_cpu_profile() {
+                            self.status_message = Some(err);
+                        }
+                    }
+                    Some(ExtensionsClickTarget::CpuProfileStopBtn) => {
+                        if let Err(err) = self.stop_cpu_profile() {
+                            self.status_message = Some(err);
+                        }
+                    }
+                    Some(ExtensionsClickTarget::CpuProfileExportBtn) => {
+                        self.pending_extended_actions
+                            .push(ExtensionsExtendedAction::ExportCpuProfile);
+                        self.status_message =
+                            Some("Exported .cpuprofile action queued".to_string());
+                    }
+                    Some(ExtensionsClickTarget::CloseRunningExtensionsBtn) => {
+                        self.toggle_running_extensions(false);
                     }
                     Some(ExtensionsClickTarget::UninstallBtn(id)) => {
                         self.filter_menu_open = false;
@@ -2790,6 +4458,7 @@ impl View for ExtensionsSidebarView {
                 } else {
                     raw.clamp(0.0, max_scroll)
                 };
+                self.trigger_infinite_scroll_if_needed(viewport_h);
                 EventResult::Consumed
             }
             _ => EventResult::Ignored,
@@ -3517,5 +5186,154 @@ mod tests {
             view.last_action, None,
             "popup click-through must NOT open underlying row"
         );
+    }
+
+    #[test]
+    fn test_at_filter_tags_pagination_recommended_icons_bisect_and_profiler_ui() {
+        let q = ParsedExtensionQuery::parse(
+            "@INSTALLED @outdated @builtin @workspaceUnsupported @category:\"Programming Languages\" @tag:lsp @id:rust-lang.rust-analyzer @ext:.RS @sort:publishedDate \"rust analyzer\"",
+        );
+        assert!(q.only_installed);
+        assert!(q.only_updates);
+        assert!(q.only_builtin);
+        assert!(q.only_workspace_unsupported);
+        assert_eq!(q.category.as_deref(), Some("Programming Languages"));
+        assert_eq!(q.tags, vec!["lsp"]);
+        assert_eq!(q.ids, vec!["rust-lang.rust-analyzer"]);
+        assert_eq!(q.file_extensions, vec!["rs"]);
+        assert_eq!(q.sort_key.as_deref(), Some("publishedDate"));
+        assert_eq!(q.sort_by.as_deref(), Some("timestamp"));
+        assert_eq!(q.keywords, "rust analyzer");
+
+        let q_feat = ParsedExtensionQuery::parse("@featured @recentlyPublished @sort:name");
+        assert!(q_feat.featured);
+        assert!(q_feat.recently_published);
+        assert_eq!(q_feat.sort_key.as_deref(), Some("name"));
+
+        // Pagination append deduplicates & updates has_more_results
+        let mut view = ExtensionsSidebarView::new();
+        view.async_mode = true;
+        view.search_query = "rust".to_string();
+        view.set_marketplace_results(SearchResponse {
+            total_size: 3,
+            extensions: vec![ExtensionMetadata {
+                namespace: "pub".into(),
+                name: "one".into(),
+                version: "1.0.0".into(),
+                ..Default::default()
+            }],
+        });
+        assert!(view.has_more_results);
+        assert_eq!(view.current_offset, 1);
+        view.append_marketplace_page(
+            "rust",
+            SearchResponse {
+                total_size: 3,
+                extensions: vec![
+                    ExtensionMetadata {
+                        namespace: "pub".into(),
+                        name: "one".into(),
+                        version: "1.0.0".into(),
+                        ..Default::default()
+                    },
+                    ExtensionMetadata {
+                        namespace: "pub".into(),
+                        name: "two".into(),
+                        version: "1.0.0".into(),
+                        ..Default::default()
+                    },
+                ],
+            },
+        );
+        assert_eq!(view.marketplace_results.len(), 2);
+        assert!(!view.has_more_results);
+
+        // RECOMMENDED section & real SVG icon rendering
+        view.search_query.clear();
+        let ws = unique_temp_dir("rustcode_ext_view_recs");
+        std::fs::create_dir_all(ws.join(".vscode")).unwrap();
+        std::fs::write(
+            ws.join(".vscode/extensions.json"),
+            r#"{"recommendations":["rust-lang.rust-analyzer"]}"#,
+        )
+        .unwrap();
+        let recs = view.load_workspace_recommendations(Some(&ws), &HashSet::new(), false, 0);
+        assert_eq!(recs[0].id, "rust-lang.rust-analyzer");
+        assert_eq!(recs[0].source, RecommendationSource::WorkspaceConfig);
+        assert!(recs.iter().any(|r| r.id == "esbenp.prettier-vscode"));
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><circle cx="12" cy="12" r="10" fill="red"/></svg>"#;
+        view.set_extension_icon_bytes("rust-lang.rust-analyzer", svg, Some("image/svg+xml"))
+            .unwrap();
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 680.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+        assert!(scene.contains_text("RECOMMENDED"));
+        assert!(!scene.images().is_empty());
+
+        // Workspace enable/disable + Bisect banner + Running Extensions CPU profiler view
+        view.installed.push(InstalledExtensionItem {
+            id: "pub.alpha".into(),
+            publisher: "pub".into(),
+            name: "alpha".into(),
+            version: "1.0.0".into(),
+            display_name: "Alpha".into(),
+            description: "First".into(),
+            enabled: true,
+            root_dir: ws.clone(),
+        });
+        view.installed.push(InstalledExtensionItem {
+            id: "pub.beta".into(),
+            publisher: "pub".into(),
+            name: "beta".into(),
+            version: "1.0.0".into(),
+            display_name: "Beta".into(),
+            description: "Second".into(),
+            enabled: true,
+            root_dir: ws.clone(),
+        });
+        view.set_active_workspace(Some("/ws/demo".into()));
+        view.disable_extension_for_workspace("pub.alpha").unwrap();
+        assert_eq!(
+            view.extension_enablement_state("pub.alpha"),
+            ExtensionEnablementState::DisabledWorkspace
+        );
+        view.enable_extension_for_workspace("pub.alpha").unwrap();
+
+        let bisect = view.start_extension_bisect().unwrap();
+        assert!(bisect.is_running());
+        let mut scene_bisect = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_bisect);
+        assert!(scene_bisect.contains_text("Bisect step 1"));
+        view.stop_extension_bisect().unwrap();
+
+        let profiler = Arc::new(ExtHostProfiler::new());
+        profiler.record_activation_duration(
+            "pub.alpha",
+            "*",
+            Duration::from_millis(33),
+            true,
+            None,
+        );
+        view.set_profiler(profiler.clone());
+        view.start_cpu_profile().unwrap();
+        profiler.record_cpu_sample(
+            Some("pub.alpha"),
+            "hotFn",
+            "ext://pub.alpha/a.js",
+            1,
+            1,
+            9000,
+        );
+        let _ = view.stop_cpu_profile().unwrap();
+        assert!(view.export_cpu_profile_json().unwrap().contains("hotFn"));
+        let mut scene_prof = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene_prof);
+        assert!(scene_prof.contains_text("RUNNING EXTENSIONS"));
+        assert!(scene_prof.contains_text("TOP CPU SAMPLES"));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

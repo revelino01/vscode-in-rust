@@ -1,25 +1,61 @@
 //! Open VSX Marketplace Client & Extension Downloader.
 
+pub mod bisect;
 pub mod catalog;
 pub mod client;
 pub mod downloader;
+pub mod icons;
 pub mod installer;
+pub mod marketplace_query;
 pub mod recommendations;
+pub mod signature;
 pub mod transport;
 pub mod types;
 pub mod updater;
 
-pub use catalog::{curated_catalog, search_curated_catalog};
-pub use client::{resolve_marketplace_url, MarketplaceClient, DEFAULT_OPEN_VSX_API_URL};
+pub use bisect::{
+    BisectFinishReason, BisectResponse, BisectState, BisectStepInfo, ExtensionBisectSession,
+};
+pub use catalog::{
+    curated_catalog, filter_and_sort_metadata, map_file_extension_to_recommendations,
+    search_curated_catalog, search_curated_catalog_page, validate_curated_entry,
+};
+pub use client::{
+    resolve_marketplace_url, resolve_marketplace_url_from_config, MarketplaceClient,
+    DEFAULT_OPEN_VSX_API_URL,
+};
 pub use downloader::ExtensionDownloader;
-pub use installer::{ExtensionInstaller, InstalledExtensionMeta};
-pub use recommendations::WorkspaceExtensionsRecommendations;
-pub use transport::{CurlHttpTransport, HttpTransport, MockHttpTransport};
+pub use icons::{
+    detect_and_validate_icon, CachedIcon, ExtensionIconCache, IconFormat, ICON_MAX_BYTES,
+};
+pub use installer::{
+    ExtensionInstaller, InstalledExtensionMeta, WorkspaceEnablementRecord, MAX_PACK_EXTENSIONS,
+};
+pub use marketplace_query::{
+    cmp_semver_versions, compare_semver, parse_marketplace_query, parse_semver,
+    satisfies_semver_range, select_target_version, MarketplaceQuery,
+};
+pub use recommendations::{
+    compute_recommendations, discover_workspace_file_extensions, ExtensionRecommendation,
+    RecommendationSource, WorkspaceExtensionsRecommendations,
+};
+pub use signature::{
+    compute_sha256_hex, sign_vsix_ed25519, sign_vsix_sigzip, verify_vsix_signature,
+    PublisherKeyring, SignatureVerificationPolicy, SignatureVerificationResult,
+    TrustedPublisherKey, VsixSignatureEnvelope,
+};
+pub use transport::{
+    validate_http_url, CurlHttpTransport, HttpClientConfig, HttpProxySupport, HttpResponse,
+    HttpTransport, MarketplaceHttpClient, MockHttpClient, MockHttpTransport, ReqwestHttpClient,
+};
 pub use types::{
-    current_target_platform, ExtensionFiles, ExtensionMetadata, MarketplaceError, SearchResponse,
+    current_target_platform, ExtensionEnablementState, ExtensionFiles, ExtensionMetadata,
+    MarketplaceError, MarketplacePage, PackInstallProgress, PackInstallStage, SearchResponse,
 };
 pub use updater::{
-    is_newer_version, ExtensionAutoUpdater, ExtensionUpdateAvailable, SemverVersion,
+    is_newer_version, select_rollback_version, ExtensionAutoUpdater, ExtensionUpdateAvailable,
+    ExtensionUpdateScheduler, SemverVersion, UpdateNotification, UpdateRunReport,
+    UpdateSchedulerCancelHandle, UpdateSchedulerConfig,
 };
 
 #[cfg(test)]
@@ -1098,6 +1134,237 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&temp_ext_dir);
+    }
+
+    #[tokio::test]
+    async fn test_specific_version_rollback_pin_and_scheduled_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockHttpClient::new());
+        let base = "https://open-vsx.org/api";
+
+        let v1_vsix = create_test_vsix(
+            r#"{"name":"demo","publisher":"acme","version":"1.0.0"}"#,
+            None,
+        );
+        let v2_vsix = create_test_vsix(
+            r#"{"name":"demo","publisher":"acme","version":"2.0.0"}"#,
+            None,
+        );
+        let v1_url = format!("{base}/acme/demo/1.0.0/file/acme.demo-1.0.0.vsix");
+        let v2_url = format!("{base}/acme/demo/2.0.0/file/acme.demo-2.0.0.vsix");
+
+        transport.set_response(
+            format!("{base}/acme/demo"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "demo",
+                "version": "2.0.0",
+                "downloadUrl": v2_url,
+                "allVersions": {
+                    "latest": format!("{base}/acme/demo/2.0.0"),
+                    "1.0.0": format!("{base}/acme/demo/1.0.0"),
+                    "2.0.0": format!("{base}/acme/demo/2.0.0"),
+                    "1.5.0-rc.1": format!("{base}/acme/demo/1.5.0-rc.1")
+                }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(
+            format!("{base}/acme/demo/1.0.0"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "demo",
+                "version": "1.0.0",
+                "downloadUrl": v1_url
+            }))
+            .unwrap(),
+        );
+        transport.set_response(
+            format!("{base}/acme/demo/2.0.0"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "demo",
+                "version": "2.0.0",
+                "downloadUrl": v2_url
+            }))
+            .unwrap(),
+        );
+        transport.set_response(&v1_url, v1_vsix);
+        transport.set_response(&v2_url, v2_vsix);
+
+        let client = Arc::new(MarketplaceClient::new(base, transport));
+        let versions = client.list_extension_versions("acme", "demo").await.unwrap();
+        assert_eq!(versions, vec!["2.0.0", "1.5.0-rc.1", "1.0.0"]);
+
+        let installer = ExtensionInstaller::new(client, tmp.path());
+        // Missing exact version fails cleanly without upgrading to latest
+        assert!(installer
+            .install_specific_version("acme", "demo", "9.9.9", true)
+            .await
+            .is_err());
+
+        // Install v2.0.0, then roll back to v1.0.0 (skips 1.5.0-rc.1 prerelease per SemVer range `*`)
+        installer
+            .install_from_marketplace("acme", "demo", None)
+            .await
+            .unwrap();
+        let rolled = installer
+            .rollback_to_previous_version("acme", "demo")
+            .await
+            .unwrap();
+        assert_eq!(rolled.manifest.version, "1.0.0");
+        assert_eq!(
+            installer.pinned_version("acme.demo").as_deref(),
+            Some("1.0.0")
+        );
+
+        // Scheduled auto-updater skips pinned extension!
+        let cfg = rustcode_platform::configuration::ConfigurationService::new();
+        let mut scheduler = ExtensionUpdateScheduler::new(UpdateSchedulerConfig::default());
+        let report = scheduler.tick(&installer, &cfg).await;
+        assert_eq!(report.updates_found.len(), 1);
+        assert!(report.updates_applied.is_empty());
+        assert_eq!(report.skipped_pinned_ids, vec!["acme.demo"]);
+        assert_eq!(installer.list_installed()[0].manifest.version, "1.0.0");
+
+        // Unpinning allows scheduled update to upgrade cleanly to v2.0.0
+        assert!(installer.unpin_version("acme.demo").unwrap());
+        let report2 = scheduler.tick(&installer, &cfg).await;
+        assert_eq!(report2.updates_applied.len(), 1);
+        assert_eq!(installer.list_installed()[0].manifest.version, "2.0.0");
+    }
+
+    #[tokio::test]
+    async fn test_workspace_enablement_pack_progress_bisect_and_signed_install() {
+        let tmp = tempfile::tempdir().unwrap();
+        let transport = Arc::new(MockHttpClient::new());
+        let base = "https://open-vsx.org/api";
+
+        // Workspace-scoped enable/disable resolution
+        let secret = [0x11u8; 32];
+        let pk = ed25519_dalek::SigningKey::from_bytes(&secret)
+            .verifying_key()
+            .to_bytes();
+        let mut keyring = PublisherKeyring::new();
+        keyring.add_key(TrustedPublisherKey::from_raw_bytes("acme", "k1", &pk));
+
+        let pack_vsix = create_test_vsix(
+            r#"{"name":"pack","publisher":"acme","version":"1.0.0","extensionPack":["acme.dep"]}"#,
+            None,
+        );
+        // Intentional cycle: dep -> pack
+        let dep_vsix = create_test_vsix(
+            r#"{"name":"dep","publisher":"acme","version":"1.0.0","extensionDependencies":["acme.pack"]}"#,
+            None,
+        );
+        let pack_sig = sign_vsix_sigzip(&pack_vsix, "acme", "k1", &secret).unwrap();
+        let dep_sig = sign_vsix_sigzip(&dep_vsix, "acme", "k1", &secret).unwrap();
+
+        transport.set_response(
+            format!("{base}/acme/pack"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "pack",
+                "version": "1.0.0",
+                "files": {
+                    "download": format!("{base}/files/pack.vsix"),
+                    "signature": format!("{base}/files/pack.sigzip")
+                }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(
+            format!("{base}/acme/dep"),
+            serde_json::to_vec(&json!({
+                "namespace": "acme",
+                "name": "dep",
+                "version": "1.0.0",
+                "files": {
+                    "download": format!("{base}/files/dep.vsix"),
+                    "signature": format!("{base}/files/dep.sigzip")
+                }
+            }))
+            .unwrap(),
+        );
+        transport.set_response(format!("{base}/files/pack.vsix"), pack_vsix.clone());
+        transport.set_response(format!("{base}/files/pack.sigzip"), pack_sig);
+        transport.set_response(format!("{base}/files/dep.vsix"), dep_vsix);
+        transport.set_response(format!("{base}/files/dep.sigzip"), dep_sig);
+
+        let client = Arc::new(MarketplaceClient::new(base, transport.clone()));
+        let installer = ExtensionInstaller::new(client.clone(), tmp.path())
+            .with_signature_verification(SignatureVerificationPolicy::Strict, Arc::new(keyring));
+
+        let mut stages = Vec::new();
+        let installed = installer
+            .install_with_pack_with_progress("acme", "pack", false, |p| stages.push(p))
+            .await
+            .unwrap();
+        assert_eq!(installed.len(), 2);
+        assert!(stages.iter().any(|p| p.stage == PackInstallStage::Completed));
+
+        // Tampered VSIX rejected under Strict policy
+        let mut bad_vsix = pack_vsix;
+        bad_vsix[0] ^= 1;
+        transport.set_response(format!("{base}/files/pack.vsix"), bad_vsix);
+        assert!(matches!(
+            installer.install_from_marketplace("acme", "pack", None).await,
+            Err(MarketplaceError::SignatureInvalid(_))
+        ));
+
+        // Workspace enablement overrides global state per workspace
+        installer.disable_for_workspace("acme.pack", "/ws/one").unwrap();
+        assert_eq!(
+            installer.enablement_state("acme.pack", Some("/ws/one")),
+            ExtensionEnablementState::DisabledWorkspace
+        );
+        assert!(!installer.is_enabled_in_workspace("acme.pack", Some("/ws/one")));
+        assert!(installer.is_enabled_in_workspace("acme.pack", Some("/ws/two")));
+
+        installer.set_enabled("acme.dep", false).unwrap();
+        installer.enable_for_workspace("acme.dep", "/ws/one").unwrap();
+        assert!(installer.is_enabled_in_workspace("acme.dep", Some("/ws/one")));
+        assert!(!installer.is_enabled_in_workspace("acme.dep", None));
+
+        // Bisect persists & restores original disabled list on finish
+        installer.set_enabled("acme.dep", true).unwrap();
+        let session = installer.start_bisect_session().unwrap();
+        assert!(session.is_running());
+        assert!(installer.bisect_file_path().is_file());
+        let stopped = installer.stop_bisect_session().unwrap().unwrap();
+        assert_eq!(stopped.state, BisectState::Stopped);
+        assert!(installer.is_enabled("acme.pack"));
+        assert!(installer.is_enabled("acme.dep"));
+
+        // Pagination cursor via search_query
+        transport.set_response(
+            format!("{base}/-/search?query=rust&size=1&offset=0&sortBy=downloadCount&sortOrder=desc"),
+            serde_json::to_vec(&json!({
+                "totalSize": 2,
+                "extensions": [{"namespace": "rust-lang", "name": "rust-analyzer", "version": "0.3.2100"}]
+            }))
+            .unwrap(),
+        );
+        let page = client
+            .search_query("@sort:installs rust", Some(1), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(page.total_size, 2);
+        assert!(page.has_more);
+        assert_eq!(page.next_offset(), 1);
+
+        // Custom gallery URL from configuration
+        let cfg = rustcode_platform::configuration::ConfigurationService::new();
+        cfg.update(
+            "extensions.gallery.serviceUrl",
+            json!("https://internal.vsx.example/api/"),
+            rustcode_platform::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_marketplace_url_from_config(&cfg),
+            "https://internal.vsx.example/api"
+        );
     }
 
     #[tokio::test]

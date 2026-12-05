@@ -81,6 +81,22 @@ const {
 } = require('./tests');
 const { authentication } = require('./authentication');
 
+// AI / `vscode.lm` language-model features are explicitly out of scope for RustCode v2.0.
+// This minimal, inert compatibility shim solely prevents non-AI native extensions
+// (for example CodeLLDB 1.12.3) from throwing on unguarded `vscode.lm.registerTool(...)`
+// calls during activation.
+const _inertChatModelsChanged = new types.EventEmitter();
+const lm = Object.freeze({
+  tools: Object.freeze([]),
+  onDidChangeChatModels: _inertChatModelsChanged.event,
+  async selectChatModels() {
+    return [];
+  },
+  registerTool(_name, _tool) {
+    return new types.Disposable(() => {});
+  },
+});
+
 const vscode = {
   // Types
   ...types,
@@ -154,6 +170,7 @@ const vscode = {
   env,
   extensions,
   l10n,
+  lm,
   version: '1.100.0',
 };
 

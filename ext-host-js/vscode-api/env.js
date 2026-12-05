@@ -199,6 +199,86 @@ const env = {
     }
     return targetUri;
   },
+
+  createTelemetryLogger(sender, options = {}) {
+    const opts = options && typeof options === 'object' ? options : {};
+    const ignoreBuiltInCommonProperties = Boolean(opts.ignoreBuiltInCommonProperties);
+    const ignoreUnhandledErrors = Boolean(opts.ignoreUnhandledErrors);
+    const enableStatesEmitter = new EventEmitter();
+    let disposed = false;
+
+    const enrichData = (data) => {
+      if (ignoreBuiltInCommonProperties) {
+        return data;
+      }
+      const common = {
+        'common.os': process.platform,
+        'common.nodeArch': process.arch,
+        'common.vscodeversion': '1.100.0',
+        'common.uikind': env.uiKind === UIKind.Web ? 'web' : 'desktop',
+      };
+      if (data && typeof data === 'object' && !Array.isArray(data)) {
+        return { ...common, ...data };
+      }
+      return data === undefined ? common : data;
+    };
+
+    const logger = {
+      get isUsageEnabled() {
+        return !disposed && Boolean(_isTelemetryEnabled);
+      },
+      get isErrorsEnabled() {
+        return !disposed && Boolean(_isTelemetryEnabled);
+      },
+      get ignoreUnhandledErrors() {
+        return ignoreUnhandledErrors;
+      },
+      onDidChangeEnableStates: enableStatesEmitter.event,
+      logUsage(eventName, data) {
+        if (disposed || !_isTelemetryEnabled || !sender || typeof sender.sendEventData !== 'function') {
+          return;
+        }
+        sender.sendEventData(String(eventName), enrichData(data));
+      },
+      logError(eventNameOrError, data) {
+        if (disposed || !_isTelemetryEnabled || !sender) {
+          return;
+        }
+        if (typeof eventNameOrError === 'string') {
+          if (typeof sender.sendEventData === 'function') {
+            sender.sendEventData(eventNameOrError, enrichData(data));
+          }
+        } else if (typeof sender.sendErrorData === 'function') {
+          sender.sendErrorData(eventNameOrError, enrichData(data));
+        }
+      },
+      dispose() {
+        if (disposed) {
+          return;
+        }
+        disposed = true;
+        if (telemetrySub && typeof telemetrySub.dispose === 'function') {
+          telemetrySub.dispose();
+        }
+        enableStatesEmitter.dispose();
+        if (sender && typeof sender.flush === 'function') {
+          try {
+            Promise.resolve(sender.flush()).catch(() => {});
+          } catch (_) {
+            // Swallow telemetry flush errors during extension teardown.
+          }
+        }
+      },
+    };
+
+    const telemetrySub = _onDidChangeTelemetryEnabled.event(() => {
+      if (!disposed) {
+        enableStatesEmitter.fire(logger);
+      }
+    });
+
+    return logger;
+  },
 };
 
 function createMemento(extensionId, scope, initialValues) {
@@ -871,6 +951,24 @@ function registerPackageConfigDefaults(pkg) {
   } catch (_) {}
 }
 
+function mergeDiskPackageJson(extensionPath, rpcPkg) {
+  const base = rpcPkg && typeof rpcPkg === 'object' ? rpcPkg : {};
+  if (!extensionPath || typeof extensionPath !== 'string') {
+    return base;
+  }
+  try {
+    const pkgPath = path.join(extensionPath, 'package.json');
+    if (fs.existsSync(pkgPath)) {
+      const rawText = fs.readFileSync(pkgPath, 'utf8').replace(/^\uFEFF/, '');
+      const diskPkg = JSON.parse(rawText);
+      if (diskPkg && typeof diskPkg === 'object' && !Array.isArray(diskPkg)) {
+        return { ...diskPkg, ...base };
+      }
+    }
+  } catch (_) {}
+  return base;
+}
+
 function normalizeExtension(raw) {
   if (!raw || typeof raw !== 'object') {
     return null;
@@ -881,7 +979,7 @@ function normalizeExtension(raw) {
     : Uri.file(extensionPath);
   const id = raw.id || '';
   const cached = id ? sharedState.activatedExtensions.get(id.toLowerCase()) : null;
-  const packageJSON = raw.packageJSON || {};
+  const packageJSON = mergeDiskPackageJson(extensionPath, raw.packageJSON);
   registerPackageConfigDefaults(packageJSON);
   const ext = {
     id,

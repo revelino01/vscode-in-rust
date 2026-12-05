@@ -2128,11 +2128,14 @@ mod tests {
         assert!(fallback_res.stdout.contains("fallback_ok"));
 
         let mut pwsh_term = TerminalInstance::new("t3", "pwsh", "pwsh", PathBuf::from("."));
+        // Allow headroom for cold .NET `pwsh` startup under parallel CI test load.
+        pwsh_term.set_command_timeout(Duration::from_millis(20_000));
         let pwsh_fallback = pwsh_term.execute_command("echo pwsh_or_fallback_ok");
         assert_eq!(
             pwsh_fallback.exit_code,
             Some(0),
-            "pwsh should execute if installed or fall back cleanly; stderr={:?}",
+            "pwsh should execute if installed or fall back cleanly; timed_out={} stderr={:?}",
+            pwsh_fallback.timed_out,
             pwsh_fallback.stderr
         );
         assert!(pwsh_fallback.stdout.contains("pwsh_or_fallback_ok"));
@@ -2170,7 +2173,7 @@ mod tests {
             if find_in_path("powershell.exe") {
                 let mut ps_term =
                     TerminalInstance::new("t_ps", "powershell", "powershell.exe", PathBuf::from("."));
-                ps_term.set_command_timeout(Duration::from_millis(10_000));
+                ps_term.set_command_timeout(Duration::from_millis(20_000));
                 assert_eq!(
                     ps_term
                         .execute_command(&format!("cd \"{}\"", tmp.display()))

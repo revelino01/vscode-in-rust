@@ -30,6 +30,7 @@ cp -a %{rustcode_bundle}/bin %{rustcode_bundle}/resources %{rustcode_bundle}/ext
 ln -s /opt/rustcode/bin/rustcode %{buildroot}%{_bindir}/rustcode
 ln -s /opt/rustcode/bin/rustcode-server %{buildroot}%{_bindir}/rustcode-server
 install -m 0644 %{rustcode_bundle}/share/applications/rustcode.desktop %{buildroot}%{_datadir}/applications/rustcode.desktop
+grep -q 'x-scheme-handler/rustcode' %{buildroot}%{_datadir}/applications/rustcode.desktop || sed -i 's|^MimeType=\(.*\)$|MimeType=\1x-scheme-handler/rustcode;x-scheme-handler/rustcode-insiders;|' %{buildroot}%{_datadir}/applications/rustcode.desktop
 for size in 16 32 48 64 128 256 512; do
   if [ -f %{rustcode_icons}/rustcode-${size}.png ]; then
     install -D -m 0644 %{rustcode_icons}/rustcode-${size}.png %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/rustcode.png

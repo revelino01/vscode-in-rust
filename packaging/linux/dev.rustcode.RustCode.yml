@@ -1,4 +1,4 @@
-# Flatpak manifest for RustCode (Phase 12 M3). Not built in CI.
+# Flatpak manifest for RustCode (hardened M8.3).
 #
 # Packages the prebuilt Linux tarball from a GitHub release (scripts/package.sh output).
 # Build locally with:
@@ -17,9 +17,19 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --socket=pulseaudio
+  - --socket=ssh-auth
   - --device=dri
-  - --filesystem=host
+  # Scoped filesystem access: home & portal documents instead of unrestricted host root.
+  - --filesystem=home
+  - --filesystem=/tmp
+  - --filesystem=xdg-run/keyring
+  # Native OS secret storage (Secret Service + KWallet), AT-SPI accessibility, notifications, and portals.
   - --talk-name=org.freedesktop.secrets
+  - --talk-name=org.kde.kwalletd6
+  - --talk-name=org.kde.kwalletd5
+  - --talk-name=org.a11y.Bus
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.portal.Desktop
   - --talk-name=org.freedesktop.Flatpak
   - --env=PATH=/app/bin:/usr/bin:/usr/lib/sdk/node22/bin
 modules:
@@ -34,13 +44,17 @@ modules:
       - cp -a bin resources ext-host-js /app/lib/rustcode/
       - ln -s /app/lib/rustcode/bin/rustcode /app/bin/rustcode
       - ln -s /app/lib/rustcode/bin/rustcode-server /app/bin/rustcode-server
-      - install -D -m 0644 share/applications/rustcode.desktop /app/share/applications/dev.rustcode.RustCode.desktop
-      - sed -i 's/^Icon=rustcode$/Icon=dev.rustcode.RustCode/' /app/share/applications/dev.rustcode.RustCode.desktop
+      - install -D -m 0644 dev.rustcode.RustCode.desktop /app/share/applications/dev.rustcode.RustCode.desktop
+      - install -D -m 0644 rustcode-url-handler.desktop /app/share/applications/dev.rustcode.RustCode-url-handler.desktop
       - install -D -m 0644 resources/icons/rustcode.svg /app/share/icons/hicolor/scalable/apps/dev.rustcode.RustCode.svg
       - install -D -m 0644 dev.rustcode.RustCode.metainfo.xml /app/share/metainfo/dev.rustcode.RustCode.metainfo.xml
     sources:
       - type: archive
         url: https://github.com/revelino01/vscode-in-rust/releases/download/v1.0.0/rustcode-1.0.0-linux-x86_64.tar.gz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
+      - type: file
+        path: dev.rustcode.RustCode.desktop
+      - type: file
+        path: rustcode-url-handler.desktop
       - type: file
         path: dev.rustcode.RustCode.metainfo.xml

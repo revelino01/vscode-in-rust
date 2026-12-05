@@ -66,6 +66,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Name: "addcontextmenufiles"; Description: "Add ""Open with {#AppName}"" action to Windows Explorer file context menu"; GroupDescription: "Other:"; Flags: unchecked
 Name: "addcontextmenufolders"; Description: "Add ""Open with {#AppName}"" action to Windows Explorer directory context menu"; GroupDescription: "Other:"; Flags: unchecked
 Name: "associatewithfiles"; Description: "Register {#AppName} as an editor for supported file types"; GroupDescription: "Other:"
+Name: "registerurlhandler"; Description: "Register rustcode:// URL protocol handler"; GroupDescription: "Other:"
 Name: "addtopath"; Description: "Add to PATH (requires shell restart)"; GroupDescription: "Other:"
 
 [Files]
@@ -107,6 +108,15 @@ Root: HKA; Subkey: "Software\Classes\.h\OpenWithProgids"; ValueType: none; Value
 Root: HKA; Subkey: "Software\Classes\.yaml\OpenWithProgids"; ValueType: none; ValueName: "RustCode.SourceFile"; Tasks: associatewithfiles; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.yml\OpenWithProgids"; ValueType: none; ValueName: "RustCode.SourceFile"; Tasks: associatewithfiles; Flags: uninsdeletevalue
 Root: HKA; Subkey: "Software\Classes\.txt\OpenWithProgids"; ValueType: none; ValueName: "RustCode.SourceFile"; Tasks: associatewithfiles; Flags: uninsdeletevalue
+; OS URL protocol handlers (rustcode:// and rustcode-insiders://).
+Root: HKA; Subkey: "Software\Classes\rustcode"; ValueType: string; ValueName: ""; ValueData: "URL:{#AppName} Protocol"; Tasks: registerurlhandler; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\rustcode"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registerurlhandler
+Root: HKA; Subkey: "Software\Classes\rustcode\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\{#AppExe},0"; Tasks: registerurlhandler
+Root: HKA; Subkey: "Software\Classes\rustcode\shell\open\command"; ValueType: expandsz; ValueName: ""; ValueData: """{app}\bin\{#AppExe}"" --open-url ""%1"""; Tasks: registerurlhandler
+Root: HKA; Subkey: "Software\Classes\rustcode-insiders"; ValueType: string; ValueName: ""; ValueData: "URL:{#AppName} Insiders Protocol"; Tasks: registerurlhandler; Flags: uninsdeletekey
+Root: HKA; Subkey: "Software\Classes\rustcode-insiders"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""; Tasks: registerurlhandler
+Root: HKA; Subkey: "Software\Classes\rustcode-insiders\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\{#AppExe},0"; Tasks: registerurlhandler
+Root: HKA; Subkey: "Software\Classes\rustcode-insiders\shell\open\command"; ValueType: expandsz; ValueName: ""; ValueData: """{app}\bin\{#AppExe}"" --open-url ""%1"""; Tasks: registerurlhandler
 
 [Run]
 Filename: "{app}\bin\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent

@@ -38,6 +38,7 @@
       <ComponentRef Id="StartMenuShortcut" />
       <ComponentRef Id="PathEntry" />
       <ComponentRef Id="ExplorerContextMenu" />
+      <ComponentRef Id="UrlProtocolHandler" />
     </Feature>
 
     <!-- Everything from the package.ps1 bundle (bin, resources, ext-host-js). -->
@@ -69,6 +70,17 @@
       <RegistryValue Root="HKLM" Key="Software\Classes\directory\background\shell\RustCode" Value="Open with RustCode" Type="string" />
       <RegistryValue Root="HKLM" Key="Software\Classes\directory\background\shell\RustCode" Name="Icon" Value="[INSTALLFOLDER]bin\rustcode.exe" Type="string" />
       <RegistryValue Root="HKLM" Key="Software\Classes\directory\background\shell\RustCode\command" Value="&quot;[INSTALLFOLDER]bin\rustcode.exe&quot; &quot;%V&quot;" Type="string" />
+    </Component>
+
+    <Component Id="UrlProtocolHandler" Directory="INSTALLFOLDER" Guid="E4B2C1D0-6F7A-48E9-A3B5-1C2D3E4F5A6B">
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode" Value="URL:RustCode Protocol" Type="string" KeyPath="yes" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode" Name="URL Protocol" Value="" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode\DefaultIcon" Value="[INSTALLFOLDER]bin\rustcode.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode\shell\open\command" Value="&quot;[INSTALLFOLDER]bin\rustcode.exe&quot; --open-url &quot;%1&quot;" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode-insiders" Value="URL:RustCode Insiders Protocol" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode-insiders" Name="URL Protocol" Value="" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode-insiders\DefaultIcon" Value="[INSTALLFOLDER]bin\rustcode.exe,0" Type="string" />
+      <RegistryValue Root="HKLM" Key="Software\Classes\rustcode-insiders\shell\open\command" Value="&quot;[INSTALLFOLDER]bin\rustcode.exe&quot; --open-url &quot;%1&quot;" Type="string" />
     </Component>
   </Package>
 </Wix>

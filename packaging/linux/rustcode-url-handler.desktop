@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=RustCode - URL Handler
+Comment=Handle rustcode:// and rustcode-insiders:// URIs
+GenericName=Text Editor
+Exec=rustcode --open-url %U
+Icon=dev.rustcode.RustCode
+Type=Application
+NoDisplay=true
+StartupNotify=true
+Categories=Utility;TextEditor;Development;IDE;
+MimeType=x-scheme-handler/rustcode;x-scheme-handler/rustcode-insiders;
+Keywords=vscode;rustcode;

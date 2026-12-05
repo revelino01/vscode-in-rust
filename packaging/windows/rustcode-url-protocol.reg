@@ -1,0 +1,32 @@
+Windows Registry Editor Version 5.00
+
+; Per-user URL protocol handler registration for portable / archive RustCode installs.
+; Replace C:\\Program Files\\RustCode\\bin\\rustcode.exe with your actual install path before importing.
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode]
+@="URL:RustCode Protocol"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode\DefaultIcon]
+@="C:\\Program Files\\RustCode\\bin\\rustcode.exe,0"
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode\shell]
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode\shell\open]
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode\shell\open\command]
+@="\"C:\\Program Files\\RustCode\\bin\\rustcode.exe\" --open-url \"%1\""
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode-insiders]
+@="URL:RustCode Insiders Protocol"
+"URL Protocol"=""
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode-insiders\DefaultIcon]
+@="C:\\Program Files\\RustCode\\bin\\rustcode.exe,0"
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode-insiders\shell]
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode-insiders\shell\open]
+
+[HKEY_CURRENT_USER\Software\Classes\rustcode-insiders\shell\open\command]
+@="\"C:\\Program Files\\RustCode\\bin\\rustcode.exe\" --open-url \"%1\""

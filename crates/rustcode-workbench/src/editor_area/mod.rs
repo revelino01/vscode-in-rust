@@ -1914,7 +1914,7 @@ impl EditorAreaView {
     }
 
     pub fn resolve_tab_drop_target(&self, bounds: Rect, pos: Point) -> Option<TabDropZone> {
-        let font = FontMetrics::default_monospace();
+        let font = self.last_ui_font.read().clone();
         let src_gid = self.active_tab_drag.as_ref().map(|d| d.source_group_id);
         for (gid, rect) in self.model.compute_group_rects(bounds) {
             if !rect.contains(pos) {
@@ -6587,6 +6587,42 @@ mod tests {
         );
         let after = view.tab_scroll_offset(0, bounds.width() - (TITLE_ACTIONS_W + LOCK_BADGE_W), &font);
         assert!(after < before);
+    }
+
+    #[test]
+    fn test_resolve_tab_drop_target_uses_last_rendered_ui_font() {
+        let mut view = EditorAreaView::new(EditorArea::new());
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1200.0, 600.0);
+        for name in [
+            "first_long_tab_name.rs",
+            "second_long_tab_name.rs",
+            "third_long_tab_name.rs",
+            "fourth_long_tab_name.rs",
+        ] {
+            view.open_file(&format!("file:///proj/{name}"), name, "fn main() {}\n", false);
+        }
+
+        let ui_font = FontMetrics::new("Segoe UI", 9.0);
+        let mono_font = FontMetrics::default_monospace();
+        view.render_with_fonts(bounds, &theme, &ui_font, &mono_font, &mut Scene::new());
+
+        let ui_tabs = view.tab_rects_for_group(0, bounds, &ui_font);
+        let mono_tabs = view.tab_rects_for_group(0, bounds, &mono_font);
+        let (_, ui_tab3, _) = ui_tabs[3];
+        let (_, mono_tab2, _) = mono_tabs[2];
+        let probe = Point::new(ui_tab3.min_x() + 4.0, bounds.min_y() + 16.0);
+        assert!(
+            mono_tab2.contains(probe),
+            "probe ({probe:?}) inside narrower UI tab 3 ({ui_tab3:?}) should fall inside stale monospace tab 2 ({mono_tab2:?})"
+        );
+        assert_eq!(
+            view.resolve_tab_drop_target(bounds, probe),
+            Some(TabDropZone::ReorderTab {
+                group_id: 0,
+                target_index: 3,
+            })
+        );
     }
 }
 

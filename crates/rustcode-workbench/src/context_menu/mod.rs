@@ -4,6 +4,7 @@
 //! clause evaluation, VS Code `group@order` sorting with auto-inserted separators,
 //! and arbitrarily nested viewport-clamped submenus.
 
+use parking_lot::RwLock;
 use rustcode_base::context_key::{ContextKeyExpr, ContextKeyService};
 use rustcode_ext_host::manifest::{MenuContribution, SubmenuContribution};
 use rustcode_platform::render::{
@@ -1220,7 +1221,7 @@ pub struct WorkbenchContextMenu {
     pub last_selected_command: Option<String>,
     pub context_path: Option<PathBuf>,
     open_submenus: Vec<OpenSubmenuState>,
-    last_font: FontMetrics,
+    last_font: RwLock<FontMetrics>,
 }
 
 impl Default for WorkbenchContextMenu {
@@ -1245,7 +1246,7 @@ impl WorkbenchContextMenu {
             last_selected_command: None,
             context_path: None,
             open_submenus: Vec::new(),
-            last_font: FontMetrics::default_monospace(),
+            last_font: RwLock::new(FontMetrics::default_monospace()),
         }
     }
 
@@ -1649,6 +1650,7 @@ impl View for WorkbenchContextMenu {
         if !self.is_open {
             return;
         }
+        *self.last_font.write() = font.clone();
         let rects = self.compute_level_rects(bounds, font);
         for (depth, rect) in rects.into_iter().enumerate() {
             if !rect.is_finite_positive() {
@@ -1667,7 +1669,8 @@ impl View for WorkbenchContextMenu {
         if !self.is_open {
             return EventResult::Ignored;
         }
-        let rects = self.compute_level_rects(bounds, &self.last_font);
+        let font = self.last_font.read().clone();
+        let rects = self.compute_level_rects(bounds, &font);
         match event {
             InputEvent::KeyDown(k) => match k.key {
                 KeyCode::Escape => {
@@ -2141,5 +2144,31 @@ mod tests {
             menu.take_selected_command().as_deref(),
             Some("ext.inlineVar")
         );
+    }
+
+    #[test]
+    fn test_context_menu_syncs_last_font_on_render() {
+        let mut menu = WorkbenchContextMenu::new();
+        menu.open(
+            "editor/context",
+            Point::new(40.0, 40.0),
+            vec![MenuDisplayEntry::Item {
+                command: "demo.action".to_string(),
+                label: "Demo Action".to_string(),
+                shortcut: None,
+            }],
+            None,
+        );
+        let ui_font = FontMetrics::new("Segoe UI", 11.0);
+        let mut scene = Scene::new();
+        menu.render(
+            Rect::from_xywh(0.0, 0.0, 800.0, 600.0),
+            &WorkbenchThemeStyles::dark_default(),
+            &ui_font,
+            &mut scene,
+        );
+        let cached = menu.last_font.read().clone();
+        assert_eq!(cached.font_family, "Segoe UI");
+        assert!((cached.font_size - 11.0).abs() < f32::EPSILON);
     }
 }

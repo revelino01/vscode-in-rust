@@ -184,6 +184,7 @@ pub struct WorkbenchView {
     pub trust_banner_rects: RwLock<Option<(Rect, Rect)>>,
     pub ui_font_metrics: Option<FontMetrics>,
     pub terminal_font_metrics: Option<FontMetrics>,
+    last_editor_font: RwLock<FontMetrics>,
     /// Number of OS files currently hovered over the window (for drag-and-drop highlight).
     pub os_drop_overlay: Option<usize>,
     /// When `true`, `WorkbenchWindow` handles search execution asynchronously instead of
@@ -265,6 +266,7 @@ impl WorkbenchView {
             trust_banner_rects: RwLock::new(None),
             ui_font_metrics: None,
             terminal_font_metrics: None,
+            last_editor_font: RwLock::new(FontMetrics::default_monospace()),
             os_drop_overlay: None,
             defer_search_execution: false,
         }
@@ -680,7 +682,7 @@ impl WorkbenchView {
         }
 
         let regions = self.compute_regions(bounds);
-        let base_font = FontMetrics::default_monospace();
+        let base_font = self.last_editor_font.read().clone();
         let eff_ui = self.effective_ui_font_metrics(&base_font);
 
         // Active drags take highest priority so cursor remains consistent while pointer moves rapidly.
@@ -706,6 +708,13 @@ impl WorkbenchView {
 
         // Topmost overlays
         if self.layout.title_bar_visible && self.title_bar.is_dropdown_open() {
+            if self
+                .title_bar
+                .submenu_rect(regions.title_bar, bounds, &eff_ui)
+                .is_some_and(|r| r.contains(pos))
+            {
+                return CursorShape::Pointer;
+            }
             if let Some(menu_idx) = self.title_bar.open_menu_index {
                 if let Some(dd_rect) =
                     self.title_bar
@@ -718,7 +727,12 @@ impl WorkbenchView {
             }
         }
         if self.context_menu.is_open {
-            if self.context_menu.compute_rect(bounds, &eff_ui).contains(pos) {
+            if self
+                .context_menu
+                .compute_level_rects(bounds, &eff_ui)
+                .iter()
+                .any(|r| r.contains(pos))
+            {
                 return CursorShape::Pointer;
             }
             return CursorShape::Default;
@@ -2987,6 +3001,7 @@ impl View for WorkbenchView {
         if !bounds.is_finite_positive() || !font.is_finite() {
             return;
         }
+        *self.last_editor_font.write() = font.clone();
         let eff_editor_font = self.effective_font_metrics(font);
         let eff_ui_font = self.effective_ui_font_metrics(font);
         let eff_terminal_font = self.effective_terminal_font_metrics(font);
@@ -4358,14 +4373,9 @@ impl View for WorkbenchView {
                                         self.editor_area.editor_for_group(gid, &tab_uri)
                                     {
                                         if !ed.git_diff_lines.is_empty() {
-                                            let font = self.effective_font_metrics(
-                                                &FontMetrics::default_monospace(),
-                                            );
-                                            let line_count = ed.buffer.read().line_count();
-                                            let digits =
-                                                line_count.max(1).to_string().len().max(2);
-                                            let gutter_w =
-                                                (digits as f32 * font.char_width + 26.0).max(46.0);
+                                            let base_font = self.last_editor_font.read().clone();
+                                            let font = self.effective_font_metrics(&base_font);
+                                            let gutter_w = ed.gutter_width(&font);
                                             let bar_x = content_rect.min_x() + gutter_w - 3.5;
                                             if mouse.position.x >= bar_x - 3.0
                                                 && mouse.position.x <= bar_x + 4.5
@@ -6142,5 +6152,48 @@ mod tests {
             bounds,
         );
         assert_eq!(wb.title_bar.hovered_menu_index, None);
+    }
+
+    #[test]
+    fn test_workbench_git_gutter_click_matches_rendered_editor_font_and_gutter() {
+        use rustcode_editor::view::GitGutterChangeKind;
+        use rustcode_platform::render::{MouseButton, MouseEvent};
+        use std::collections::BTreeMap;
+
+        let mut wb = WorkbenchView::new();
+        wb.editor_area.open_file(
+            "file:///demo/main.rs",
+            "main.rs",
+            &(0..20).map(|i| format!("let x{i} = {i};\n")).collect::<String>(),
+            false,
+        );
+        let mut diff_lines = BTreeMap::new();
+        diff_lines.insert(2, GitGutterChangeKind::Modified);
+        wb.editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_git_diff_lines(diff_lines);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let editor_font = FontMetrics::new("Consolas", 20.0);
+        wb.render(bounds, &theme, &editor_font, &mut Scene::new());
+
+        let reg = wb.compute_regions(bounds);
+        let content_rect = wb.editor_area.content_rect(reg.editor_area);
+        let gutter_w = wb
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .gutter_width(&editor_font);
+        let bar_x = content_rect.min_x() + gutter_w - 3.5;
+        let line_y = content_rect.min_y() + editor_font.line_height * 2.5;
+
+        let res = wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(bar_x, line_y), MouseButton::Left)),
+            bounds,
+        );
+        assert_eq!(res, EventResult::Consumed);
+        assert_eq!(wb.pending_git_gutter_peek_line, Some(3));
     }
 }

@@ -61,8 +61,12 @@ fn button_mnemonic(title: &str) -> Option<char> {
 }
 
 /// Split `text` into lines no wider than `width`, keeping its own line breaks.
+/// Measures `$(icon)` tokens via [`measure_label_width`] so notification labels wrap accurately.
 fn wrap_lines(text: &str, width: f32, font: &FontMetrics, size: f32) -> String {
-    let fits = |line: &str| font.text_width_sized(line, size) <= width;
+    if !width.is_finite() || width <= 0.0 {
+        return text.to_string();
+    }
+    let fits = |line: &str| measure_label_width(line, font, size) <= width;
     let mut lines: Vec<String> = Vec::new();
     for paragraph in text.split('\n') {
         let mut line = String::new();
@@ -79,7 +83,17 @@ fn wrap_lines(text: &str, width: f32, font: &FontMetrics, size: f32) -> String {
             if !line.is_empty() {
                 lines.push(std::mem::take(&mut line));
             }
-            // A word wider than the dialog, such as a long file name, breaks anywhere.
+            if fits(word)
+                || (word.starts_with("$(")
+                    && word.ends_with(')')
+                    && word[2..word.len() - 1]
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '~'))
+            {
+                line = word.to_string();
+                continue;
+            }
+            // A word wider than the container, such as a long file name, breaks anywhere.
             for ch in word.chars() {
                 line.push(ch);
                 if !fits(&line) && line.chars().count() > 1 {
@@ -91,6 +105,44 @@ fn wrap_lines(text: &str, width: f32, font: &FontMetrics, size: f32) -> String {
         lines.push(line);
     }
     lines.join("\n")
+}
+
+/// Render pre-wrapped `\n`-delimited label lines clipped strictly inside `rect`.
+fn push_wrapped_label_lines(
+    scene: &mut Scene,
+    text: &str,
+    rect: Rect,
+    font: &FontMetrics,
+    size: f32,
+    line_h: f32,
+    color: Rgba,
+) {
+    if !rect.is_finite_positive() || text.is_empty() {
+        return;
+    }
+    scene.push_clip(rect);
+    for (index, line) in text.split('\n').enumerate() {
+        let y = rect.min_y() + index as f32 * line_h;
+        if y >= rect.max_y() {
+            break;
+        }
+        if line.is_empty() {
+            continue;
+        }
+        let _ = push_label_glyph_runs(
+            scene,
+            line,
+            Point::new(rect.min_x(), y),
+            rect,
+            font,
+            size,
+            color,
+            false,
+            false,
+            false,
+        );
+    }
+    scene.pop_clip();
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -720,15 +772,47 @@ impl NotificationsOverlay {
                 let has_progress = meta.progress.is_some();
                 let has_source = meta.source.as_deref().is_some_and(|s| !s.is_empty());
 
-                let detail_h = if show_detail { line_h + 4.0 } else { 0.0 };
+                let avail_h = (cursor_bottom - bounds.min_y()).max(0.0);
+                if avail_h <= 2.0 {
+                    break;
+                }
+                let horiz_rect = Rect::from_xywh(toast_x, bounds.min_y(), toast_w, avail_h)
+                    .clamp_to_bounds(bounds);
+                if horiz_rect.width() <= 0.0 {
+                    continue;
+                }
+                let dismiss_w = 20.0f32.min(horiz_rect.width());
+                let header_controls_w =
+                    dismiss_w + 4.0 + if has_detail { dismiss_w + 2.0 } else { 0.0 };
+                let wrap_msg_w = (horiz_rect.width() - pad - header_controls_w - 4.0).max(0.0);
+                let wrap_detail_w = (horiz_rect.width() - pad * 2.0).max(0.0);
+                let message = wrap_lines(
+                    &truncate_utf8_chars(&notif.message, 200),
+                    wrap_msg_w,
+                    font,
+                    font.font_size,
+                );
+                let detail = notif.detail.as_deref().map(|d| {
+                    wrap_lines(
+                        &truncate_utf8_chars(d, 400),
+                        wrap_detail_w,
+                        font,
+                        font.font_size * 0.9,
+                    )
+                });
+                let msg_h = message.split('\n').count().max(1) as f32 * line_h;
+                let detail_text_h = detail
+                    .as_deref()
+                    .map_or(line_h, |d| d.split('\n').count().max(1) as f32 * line_h);
+                let detail_h = if show_detail { detail_text_h + 4.0 } else { 0.0 };
                 let progress_h = if has_progress { 8.0 } else { 0.0 };
                 let footer_h = if has_buttons || has_source {
                     6.0 + btn_h
                 } else {
                     0.0
                 };
-                let raw_h = pad + line_h + detail_h + progress_h + footer_h + pad;
-                let toast_h = raw_h.min((cursor_bottom - bounds.min_y()).max(0.0));
+                let raw_h = pad + msg_h + detail_h + progress_h + footer_h + pad;
+                let toast_h = raw_h.min(avail_h);
                 if toast_h <= 2.0 {
                     break;
                 }
@@ -765,21 +849,22 @@ impl NotificationsOverlay {
                 let right_header_edge = expand_rect.map_or(dismiss_rect.min_x(), |r| r.min_x());
                 let msg_x = (card_rect.min_x() + pad).min(right_header_edge);
                 let msg_w = (right_header_edge - msg_x - 4.0).max(0.0);
-                let msg_rect = Rect::from_xywh(
-                    msg_x,
-                    card_rect.min_y() + pad.min(card_rect.height() * 0.25),
-                    msg_w,
-                    line_h.min(card_rect.height()),
-                )
-                .clamp_to_bounds(card_rect);
+                let msg_y = card_rect.min_y() + pad.min(card_rect.height() * 0.25);
+                let avail_msg_h = (card_rect.max_y() - msg_y - progress_h - footer_h)
+                    .max(line_h.min((card_rect.max_y() - msg_y).max(0.0)));
+                let msg_rect = Rect::from_xywh(msg_x, msg_y, msg_w, msg_h.min(avail_msg_h))
+                    .clamp_to_bounds(card_rect);
 
                 let mut inner_y = msg_rect.max_y();
                 let detail_rect = if show_detail {
+                    let dy = (inner_y + 2.0).min(card_rect.max_y());
+                    let avail_detail_h =
+                        (card_rect.max_y() - dy - progress_h - footer_h).max(0.0);
                     let dr = Rect::from_xywh(
                         msg_x,
-                        (inner_y + 2.0).min(card_rect.max_y()),
+                        dy,
                         (card_rect.max_x() - msg_x - pad).max(0.0),
-                        line_h.min((card_rect.max_y() - inner_y).max(0.0)),
+                        detail_text_h.min(avail_detail_h),
                     )
                     .clamp_to_bounds(card_rect);
                     inner_y = dr.max_y() + 2.0;
@@ -837,8 +922,8 @@ impl NotificationsOverlay {
                     checkbox: None,
                     id: notif.id.clone(),
                     severity: notif.severity,
-                    message: truncate_utf8_chars(&notif.message, 200),
-                    detail: notif.detail.as_ref().map(|d| truncate_utf8_chars(d, 400)),
+                    message,
+                    detail,
                     source: meta.source.clone(),
                     progress: meta.progress,
                     expanded: meta.expanded,
@@ -1199,28 +1284,63 @@ impl NotificationsOverlay {
             return;
         }
 
-        let card_height_for = |e: &NotificationHistoryEntry| -> f32 {
-            let has_detail = e.notification.detail.as_deref().is_some_and(|d| !d.is_empty());
-            let detail_h = if has_detail && e.meta.expanded {
-                line_h + 4.0
-            } else {
-                0.0
-            };
-            let prog_h = if e.meta.progress.is_some() { 8.0 } else { 0.0 };
-            let has_footer = !e.notification.items.is_empty()
-                || e.meta.source.as_deref().is_some_and(|s| !s.is_empty());
-            let footer_h = if has_footer { 6.0 + btn_h } else { 0.0 };
-            pad + line_h + detail_h + prog_h + footer_h + pad
-        };
+        let prepared: Vec<(&NotificationHistoryEntry, String, Option<String>, f32, f32, f32)> =
+            entries
+                .iter()
+                .rev()
+                .map(|e| {
+                    let has_detail = e.notification.detail.as_deref().is_some_and(|d| !d.is_empty());
+                    let dis_min_x = (body_rect.max_x() - 24.0).max(body_rect.min_x());
+                    let mut right_hdr = dis_min_x - 2.0;
+                    if has_detail {
+                        right_hdr = (right_hdr - 18.0).max(body_rect.min_x()) - 4.0;
+                    }
+                    let msg_x = body_rect.min_x() + pad;
+                    let msg_w = (right_hdr - msg_x - 4.0).max(0.0);
+                    let detail_w = (body_rect.max_x() - msg_x - pad).max(0.0);
+                    let wrapped_msg = wrap_lines(
+                        &truncate_utf8_chars(&e.notification.message, 200),
+                        msg_w,
+                        font,
+                        font.font_size,
+                    );
+                    let wrapped_detail = (has_detail && e.meta.expanded)
+                        .then(|| {
+                            e.notification.detail.as_deref().map(|d| {
+                                wrap_lines(
+                                    &truncate_utf8_chars(d, 400),
+                                    detail_w,
+                                    font,
+                                    font.font_size * 0.88,
+                                )
+                            })
+                        })
+                        .flatten();
+                    let msg_h = wrapped_msg.split('\n').count().max(1) as f32 * line_h;
+                    let detail_text_h = wrapped_detail
+                        .as_deref()
+                        .map_or(0.0, |d| d.split('\n').count().max(1) as f32 * line_h);
+                    let detail_h = if detail_text_h > 0.0 {
+                        detail_text_h + 4.0
+                    } else {
+                        0.0
+                    };
+                    let prog_h = if e.meta.progress.is_some() { 8.0 } else { 0.0 };
+                    let has_footer = !e.notification.items.is_empty()
+                        || e.meta.source.as_deref().is_some_and(|s| !s.is_empty());
+                    let footer_h = if has_footer { 6.0 + btn_h } else { 0.0 };
+                    let total_card_h = pad + msg_h + detail_h + prog_h + footer_h + pad;
+                    (e, wrapped_msg, wrapped_detail, msg_h, detail_text_h, total_card_h)
+                })
+                .collect();
 
-        let total_h: f32 = entries.iter().rev().map(|e| card_height_for(e) + 1.0).sum();
+        let total_h: f32 = prepared.iter().map(|(_, _, _, _, _, ch)| ch + 1.0).sum();
         let max_scroll = (total_h - body_rect.height()).max(0.0);
         let scroll = (*self.center_scroll_top.read()).clamp(0.0, max_scroll);
         let pulse_phase = *self.pulse_phase.read();
 
         let mut cur_y = body_rect.min_y() - scroll;
-        for entry in entries.iter().rev() {
-            let ch = card_height_for(entry);
+        for (entry, wrapped_msg, wrapped_detail, msg_h, detail_text_h, ch) in prepared {
             let card_rect = Rect::from_xywh(body_rect.min_x(), cur_y, body_rect.width(), ch);
             cur_y += ch + 1.0;
             if card_rect.max_y() <= body_rect.min_y() {
@@ -1295,44 +1415,36 @@ impl NotificationsOverlay {
             }
 
             let msg_x = card_rect.min_x() + pad;
-            let msg_w = (right_hdr - msg_x).max(0.0);
-            let msg_r = Rect::from_xywh(msg_x, card_rect.min_y() + pad, msg_w, line_h);
-            let _ = push_label_glyph_runs(
+            let msg_w = (right_hdr - msg_x - 4.0).max(0.0);
+            let msg_r = Rect::from_xywh(msg_x, card_rect.min_y() + pad, msg_w, msg_h);
+            push_wrapped_label_lines(
                 scene,
-                &truncate_utf8_chars(&notif.message, 200),
-                msg_r.origin,
+                &wrapped_msg,
                 msg_r,
                 font,
                 font.font_size,
+                line_h,
                 theme.widgets.notification_fg,
-                false,
-                false,
-                false,
             );
 
             let mut iy = msg_r.max_y();
-            if has_detail && meta.expanded {
-                if let Some(detail) = notif.detail.as_deref() {
-                    let dr = Rect::from_xywh(
-                        msg_x,
-                        iy + 2.0,
-                        (card_rect.max_x() - msg_x - pad).max(0.0),
-                        line_h,
-                    );
-                    let _ = push_label_glyph_runs(
-                        scene,
-                        &truncate_utf8_chars(detail, 400),
-                        dr.origin,
-                        dr,
-                        font,
-                        font.font_size * 0.88,
-                        theme.tab_inactive_fg,
-                        false,
-                        false,
-                        false,
-                    );
-                    iy = dr.max_y() + 2.0;
-                }
+            if let Some(detail) = wrapped_detail.as_deref() {
+                let dr = Rect::from_xywh(
+                    msg_x,
+                    iy + 2.0,
+                    (card_rect.max_x() - msg_x - pad).max(0.0),
+                    detail_text_h,
+                );
+                push_wrapped_label_lines(
+                    scene,
+                    detail,
+                    dr,
+                    font,
+                    font.font_size * 0.88,
+                    line_h,
+                    theme.tab_inactive_fg,
+                );
+                iy = dr.max_y() + 2.0;
             }
 
             if let Some(prog) = meta.progress {
@@ -1362,6 +1474,7 @@ impl NotificationsOverlay {
                         .with_border(theme.chrome.button_border, 1.0)
                         .with_corner_radius(3.0),
                 );
+                scene.push_clip(br);
                 let _ = push_label_glyph_runs(
                     scene,
                     &item.title,
@@ -1374,6 +1487,7 @@ impl NotificationsOverlay {
                     false,
                     false,
                 );
+                scene.pop_clip();
                 if let Some(clipped) = br.intersect(&body_rect) {
                     hits.push((
                         clipped,
@@ -1669,17 +1783,15 @@ impl View for NotificationsOverlay {
 
             // Message
             if !card.modal && card.message_rect.width() > 0.0 && card.message_rect.height() > 0.0 {
-                let _ = push_label_glyph_runs(
+                let line_h = font.line_height.max(12.0);
+                push_wrapped_label_lines(
                     scene,
                     &card.message,
-                    card.message_rect.origin,
                     card.message_rect,
                     font,
                     font.font_size,
+                    line_h,
                     theme.widgets.notification_fg,
-                    false,
-                    false,
-                    false,
                 );
             }
 
@@ -1688,17 +1800,15 @@ impl View for NotificationsOverlay {
                 (&card.detail, card.detail_rect, card.modal)
             {
                 if d_rect.width() > 0.0 && d_rect.height() > 0.0 {
-                    let _ = push_label_glyph_runs(
+                    let line_h = font.line_height.max(12.0);
+                    push_wrapped_label_lines(
                         scene,
                         detail,
-                        d_rect.origin,
                         d_rect,
                         font,
                         font.font_size * 0.9,
+                        line_h,
                         theme.tab_inactive_fg,
-                        false,
-                        false,
-                        false,
                     );
                 }
             }
@@ -1842,6 +1952,7 @@ impl View for NotificationsOverlay {
                     font.line_height.min(btn_rect.height()),
                 )
                 .clamp_to_bounds(*btn_rect);
+                scene.push_clip(*btn_rect);
                 let _ = push_label_glyph_runs(
                     scene,
                     title,
@@ -1854,6 +1965,7 @@ impl View for NotificationsOverlay {
                     false,
                     false,
                 );
+                scene.pop_clip();
             }
         }
     }
@@ -4160,5 +4272,104 @@ mod tests {
             ActivePromptKind::InputBox { ref input_text, .. } => assert_eq!(input_text, "abc"),
             _ => panic!("expected InputBox"),
         }
+    }
+
+    #[test]
+    fn test_toast_and_center_wrap_and_clip_long_messages_before_dismiss_button() {
+        use rustcode_platform::render::SceneNode;
+
+        let overlay = NotificationsOverlay::new();
+        let long_msg = "'1796553243.txt' is outside the trusted workspace. Do you trust the authors of the files in this folder?";
+        overlay.push_builtin_info("builtin:untrustedExternalFilePrompt", long_msg, &[]);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let font = FontMetrics::default_ui();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        // 1. Non-modal toast wraps to multiple lines, grows vertically, stays left of dismiss [✕], and pushes a clip rect.
+        let layouts = overlay.compute_layouts(bounds, &font);
+        assert_eq!(layouts.len(), 1);
+        let card = &layouts[0];
+        let lines: Vec<&str> = card.message.split('\n').collect();
+        assert!(
+            lines.len() >= 2,
+            "expected long toast message to wrap across multiple lines, got: {:?}",
+            card.message
+        );
+        assert!(
+            card.message_rect.max_x() <= card.dismiss_rect.min_x(),
+            "message_rect ({:?}) must stay left of dismiss_rect ({:?})",
+            card.message_rect,
+            card.dismiss_rect
+        );
+        assert!(card.message_rect.height() >= lines.len() as f32 * font.line_height.max(12.0) - 0.1);
+        for line in &lines {
+            assert!(
+                measure_label_width(line, &font, font.font_size) <= card.message_rect.width() + 0.1,
+                "wrapped line {line:?} exceeded message_rect width {}",
+                card.message_rect.width()
+            );
+        }
+
+        let mut toast_scene = Scene::new();
+        overlay.render(bounds, &theme, &font, &mut toast_scene);
+        let mut active_clips: Vec<Rect> = Vec::new();
+        let mut saw_message_run = false;
+        for node in toast_scene.nodes() {
+            match node {
+                SceneNode::PushClip(r) => active_clips.push(*r),
+                SceneNode::PopClip => {
+                    assert!(active_clips.pop().is_some(), "unbalanced PopClip");
+                }
+                SceneNode::GlyphRun(run) if run.text != "✕" => {
+                    saw_message_run = true;
+                    let clip = active_clips
+                        .last()
+                        .expect("toast message text must be rendered inside PushClip");
+                    assert!(
+                        clip.max_x() <= card.dismiss_rect.min_x(),
+                        "toast text clip ({clip:?}) must not cross dismiss_rect ({:?})",
+                        card.dismiss_rect
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_message_run);
+        assert!(active_clips.is_empty(), "unclosed PushClip in toast scene");
+
+        // 2. Notification Center card also wraps and clips before its dismiss button.
+        overlay.open_center();
+        let mut center_scene = Scene::new();
+        overlay.render(bounds, &theme, &font, &mut center_scene);
+        let dismiss_x = overlay
+            .center_hits
+            .read()
+            .iter()
+            .find_map(|(r, t)| matches!(t, NotificationHitTarget::Dismiss { .. }).then_some(r.min_x()))
+            .expect("center dismiss hit target");
+        let mut center_clips: Vec<Rect> = Vec::new();
+        let mut center_msg_runs = 0usize;
+        for node in center_scene.nodes() {
+            match node {
+                SceneNode::PushClip(r) => center_clips.push(*r),
+                SceneNode::PopClip => {
+                    assert!(center_clips.pop().is_some(), "unbalanced PopClip in center");
+                }
+                SceneNode::GlyphRun(run) if run.text.contains("1796553243.txt") || run.text.contains("authors") => {
+                    center_msg_runs += 1;
+                    let clip = center_clips
+                        .last()
+                        .expect("center message text must be clipped");
+                    assert!(
+                        clip.max_x() <= dismiss_x,
+                        "center message clip ({clip:?}) must stay left of dismiss x={dismiss_x}"
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert!(center_msg_runs >= 2, "expected wrapped lines in Notification Center");
+        assert!(center_clips.is_empty(), "unclosed PushClip in center scene");
     }
 }

@@ -202,7 +202,7 @@ pub struct TitleBarView {
     /// The window does not have keyboard focus.
     pub inactive: bool,
     pub chrome: RwLock<TitleBarState>,
-    last_font: FontMetrics,
+    last_font: RwLock<FontMetrics>,
 }
 
 impl Default for TitleBarView {
@@ -237,7 +237,7 @@ impl TitleBarView {
             is_maximized: false,
             inactive: false,
             chrome: RwLock::new(TitleBarState::default()),
-            last_font: FontMetrics::default_monospace(),
+            last_font: RwLock::new(FontMetrics::default_monospace()),
         }
     }
 
@@ -260,7 +260,8 @@ impl TitleBarView {
         if !self.show_window_controls || !bounds.is_finite_positive() {
             return None;
         }
-        let layout = self.compute_layout(bounds, &self.last_font);
+        let font = self.last_font.read();
+        let layout = self.compute_layout(bounds, &font);
         layout
             .maximize_rect
             .is_finite_positive()
@@ -941,6 +942,7 @@ impl TitleBarView {
 
     pub fn close_dropdown(&mut self) {
         self.open_menu_index = None;
+        self.hovered_menu_index = None;
         self.hovered_dropdown_index = None;
         self.open_submenu_parent_index = None;
         self.hovered_submenu_index = None;
@@ -964,7 +966,7 @@ impl TitleBarView {
             .position(|m| m.accelerator == Some(lower))
         {
             self.open_menu_index = Some(idx);
-            self.hovered_menu_index = Some(idx);
+            self.hovered_menu_index = None;
             self.hovered_dropdown_index = Self::first_selectable_index(&self.menus[idx].items);
             self.open_submenu_parent_index = None;
             self.hovered_submenu_index = None;
@@ -1309,6 +1311,7 @@ impl TitleBarView {
         if !bounds.is_finite_positive() {
             return;
         }
+        *self.last_font.write() = font.clone();
         let layout = self.compute_layout(bounds, font);
         let (bar_bg, bar_fg) = if self.inactive {
             (
@@ -1480,6 +1483,7 @@ impl TitleBarView {
         let Some(menu_idx) = self.open_menu_index else {
             return;
         };
+        *self.last_font.write() = font.clone();
         let Some(menu) = self.menus.get(menu_idx) else {
             return;
         };
@@ -1519,7 +1523,7 @@ impl TitleBarView {
         bar_bounds: Rect,
         window_bounds: Rect,
     ) -> EventResult {
-        let font = self.last_font.clone();
+        let font = self.last_font.read().clone();
 
         // Alt+<letter> keyboard accelerators open top-level menus (Alt+F, Alt+E, Alt+V, ...).
         // Do NOT hijack Shift+Alt+<letter> editor shortcuts (e.g. Shift+Alt+F Format Document).
@@ -1557,6 +1561,7 @@ impl TitleBarView {
                             menu_idx - 1
                         };
                         self.open_menu_index = Some(prev);
+                        self.hovered_menu_index = None;
                         self.hovered_dropdown_index =
                             Self::first_selectable_index(&self.menus[prev].items);
                         return EventResult::Consumed;
@@ -1576,6 +1581,7 @@ impl TitleBarView {
                         }
                         let next = (menu_idx + 1) % self.menus.len();
                         self.open_menu_index = Some(next);
+                        self.hovered_menu_index = None;
                         self.hovered_dropdown_index =
                             Self::first_selectable_index(&self.menus[next].items);
                         self.open_submenu_parent_index = None;
@@ -1769,6 +1775,7 @@ impl TitleBarView {
                     if let Some(r) = layout.menu_rects.get(menu_idx) {
                         if r.contains(mouse.position) {
                             self.close_dropdown();
+                            self.hovered_menu_index = Some(menu_idx);
                             return EventResult::Consumed;
                         }
                     }
@@ -1888,14 +1895,15 @@ impl TitleBarView {
         if !pos.x.is_finite() || !pos.y.is_finite() {
             return CursorShape::Default;
         }
-        if let Some(sub_rect) = self.submenu_rect(bar_bounds, window_bounds, &self.last_font) {
+        let font = self.last_font.read();
+        if let Some(sub_rect) = self.submenu_rect(bar_bounds, window_bounds, &font) {
             if sub_rect.contains(pos) {
                 return CursorShape::Pointer;
             }
         }
         if let Some(menu_idx) = self.open_menu_index {
             if let Some(dd_rect) =
-                self.dropdown_rect(bar_bounds, window_bounds, menu_idx, &self.last_font)
+                self.dropdown_rect(bar_bounds, window_bounds, menu_idx, &font)
             {
                 if dd_rect.contains(pos) {
                     return CursorShape::Pointer;
@@ -1905,7 +1913,7 @@ impl TitleBarView {
         if !bar_bounds.is_finite_positive() || !bar_bounds.contains(pos) {
             return CursorShape::Default;
         }
-        let layout = self.compute_layout(bar_bounds, &self.last_font);
+        let layout = self.compute_layout(bar_bounds, &font);
         if layout
             .menu_rects
             .iter()
@@ -2209,5 +2217,163 @@ mod tests {
             EventResult::Consumed
         );
         assert_eq!(tb.open_menu_index, Some(0));
+    }
+
+    #[test]
+    fn test_titlebar_hit_test_and_cursor_match_rendered_font() {
+        use rustcode_platform::render::MouseMoveEvent;
+
+        let mut tb = TitleBarView::new();
+        let theme = WorkbenchThemeStyles::dark_default();
+        let bar_bounds = Rect::from_xywh(0.0, 0.0, 1920.0, TitleBarView::HEIGHT);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1920.0, 1080.0);
+
+        let default_font = FontMetrics::default_monospace();
+        let ui_font = FontMetrics::new("Segoe UI", 10.0);
+        let stale_layout = tb.compute_layout(bar_bounds, &default_font);
+        let rendered_layout = tb.compute_layout(bar_bounds, &ui_font);
+        let help_idx = tb.menus.len() - 1;
+        assert_eq!(tb.menus[help_idx].id, "Help");
+
+        let stale_help = stale_layout.menu_rects[help_idx];
+        let rendered_help = rendered_layout.menu_rects[help_idx];
+        assert!(
+            stale_help.min_x() > rendered_help.max_x(),
+            "stale monospace Help rect ({stale_help:?}) should sit right of narrower rendered Help rect ({rendered_help:?})"
+        );
+        assert!(
+            stale_help.max_x() < rendered_layout.back_rect.min_x(),
+            "stale Help rect ({stale_help:?}) should lie in empty bar space before back button ({:?})",
+            rendered_layout.back_rect
+        );
+
+        let mut scene = Scene::new();
+        tb.render_bar(bar_bounds, &theme, &ui_font, &mut scene);
+
+        // Pointer in the blank area where the stale monospace Help rect used to be.
+        let stale_center = Point::new(
+            (stale_help.min_x() + stale_help.max_x()) * 0.5,
+            (stale_help.min_y() + stale_help.max_y()) * 0.5,
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: stale_center,
+            }),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.hovered_menu_index, None);
+        assert_eq!(
+            tb.cursor_shape_at(stale_center, bar_bounds, win_bounds),
+            CursorShape::Default
+        );
+
+        // Pointer over the actual rendered Help rect highlights and opens Help.
+        let rendered_center = Point::new(
+            (rendered_help.min_x() + rendered_help.max_x()) * 0.5,
+            (rendered_help.min_y() + rendered_help.max_y()) * 0.5,
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: rendered_center,
+            }),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.hovered_menu_index, Some(help_idx));
+        assert_eq!(
+            tb.cursor_shape_at(rendered_center, bar_bounds, win_bounds),
+            CursorShape::Pointer
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(rendered_center, MouseButton::Left)),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.open_menu_index, Some(help_idx));
+
+        // Clicking the open Help header toggles it closed while keeping hover on Help.
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(rendered_center, MouseButton::Left)),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.open_menu_index, None);
+        assert_eq!(tb.hovered_menu_index, Some(help_idx));
+    }
+
+    #[test]
+    fn test_titlebar_hover_clears_on_close_and_keyboard_switch() {
+        use rustcode_platform::render::MouseMoveEvent;
+
+        let mut tb = TitleBarView::new();
+        let font = FontMetrics::default_monospace();
+        let bar_bounds = Rect::from_xywh(0.0, 0.0, 1280.0, TitleBarView::HEIGHT);
+        let win_bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let layout = tb.compute_layout(bar_bounds, &font);
+
+        // Hover File, then open Help with Alt+H -> File must not stay hovered.
+        let file_center = Point::new(
+            (layout.menu_rects[0].min_x() + layout.menu_rects[0].max_x()) * 0.5,
+            16.0,
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: file_center,
+            }),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.hovered_menu_index, Some(0));
+
+        let mut alt = Modifiers::none();
+        alt.alt = true;
+        tb.dispatch_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('h'), alt)),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.open_menu_index, Some(tb.menus.len() - 1));
+        assert_eq!(tb.hovered_menu_index, None);
+
+        // Escape closes without leaving Help highlighted.
+        tb.dispatch_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.open_menu_index, None);
+        assert_eq!(tb.hovered_menu_index, None);
+
+        // Hover + open File, then ArrowRight to Edit clears stale File hover.
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: file_center,
+            }),
+            bar_bounds,
+            win_bounds,
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(file_center, MouseButton::Left)),
+            bar_bounds,
+            win_bounds,
+        );
+        tb.dispatch_event_with_overlay(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.open_menu_index, Some(1));
+        assert_eq!(tb.hovered_menu_index, None);
+
+        // Clicking outside the bar closes dropdown and clears hover.
+        tb.hovered_menu_index = Some(1);
+        tb.dispatch_event_with_overlay(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(600.0, 400.0), MouseButton::Left)),
+            bar_bounds,
+            win_bounds,
+        );
+        assert_eq!(tb.open_menu_index, None);
+        assert_eq!(tb.hovered_menu_index, None);
     }
 }

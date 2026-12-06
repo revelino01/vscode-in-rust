@@ -3919,6 +3919,8 @@ impl View for WorkbenchView {
                 if res == EventResult::Consumed {
                     return EventResult::Consumed;
                 }
+            } else if matches!(event, InputEvent::MouseMove(_)) {
+                self.title_bar.hovered_menu_index = None;
             }
         }
 
@@ -6109,5 +6111,36 @@ mod tests {
             wb.cursor_shape_at(Point::new(400.0, 20.0), bounds),
             CursorShape::Grab
         );
+    }
+
+    #[test]
+    fn test_workbench_titlebar_menu_hover_clears_when_pointer_leaves_bar() {
+        use rustcode_platform::render::MouseMoveEvent;
+
+        let mut wb = WorkbenchView::new();
+        wb.layout.mutate(|l| l.title_bar_visible = true);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::new("Segoe UI", 10.0);
+        let mut scene = Scene::new();
+        wb.render(bounds, &theme, &font, &mut scene);
+
+        // Hover over "File" menu in the title bar.
+        let _ = wb.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(24.0, 16.0),
+            }),
+            bounds,
+        );
+        assert_eq!(wb.title_bar.hovered_menu_index, Some(0));
+
+        // Move straight down below the title bar into the workbench body.
+        let _ = wb.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(24.0, TitleBarView::HEIGHT + 40.0),
+            }),
+            bounds,
+        );
+        assert_eq!(wb.title_bar.hovered_menu_index, None);
     }
 }

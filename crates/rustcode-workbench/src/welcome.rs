@@ -315,6 +315,8 @@ pub struct WelcomeView {
     config: Option<ConfigurationService>,
     user_settings_path: Option<PathBuf>,
     hovered_point: Option<Point>,
+    scroll_top: RwLock<f32>,
+    max_scroll: RwLock<f32>,
     hit_targets: RwLock<Vec<(Rect, WelcomeAction)>>,
     step_targets: RwLock<Vec<(Rect, usize)>>,
     step_checkbox_targets: RwLock<Vec<(Rect, usize)>>,
@@ -347,6 +349,8 @@ impl WelcomeView {
             config: None,
             user_settings_path: None,
             hovered_point: None,
+            scroll_top: RwLock::new(0.0),
+            max_scroll: RwLock::new(0.0),
             hit_targets: RwLock::new(Vec::new()),
             step_targets: RwLock::new(Vec::new()),
             step_checkbox_targets: RwLock::new(Vec::new()),
@@ -760,7 +764,7 @@ impl WelcomeView {
         &self,
         origin: Point,
         col_w: f32,
-        max_y: f32,
+        content_clip: Rect,
         theme: &WorkbenchThemeStyles,
         font: &FontMetrics,
         scene: &mut Scene,
@@ -796,37 +800,45 @@ impl WelcomeView {
                     y += pill_h + 4.0;
                 }
                 let pill_rect = Rect::from_xywh(pill_x, y, pill_w, pill_h);
-                let is_sel = wt_idx == self.active_walkthrough_index;
-                scene.push_finite_quad(
-                    Quad::new(pill_rect)
-                        .with_background(if is_sel {
-                            theme.interactive.welcome_tile_hover_bg
-                        } else {
-                            theme.interactive.welcome_tile_bg
-                        })
-                        .with_border(
-                            if is_sel {
-                                theme.activity_bar_active_border
+                if let Some(visible_pill) = pill_rect.intersect(&content_clip) {
+                    let is_sel = wt_idx == self.active_walkthrough_index;
+                    scene.push_finite_quad(
+                        Quad::new(pill_rect)
+                            .with_background(if is_sel {
+                                theme.interactive.welcome_tile_hover_bg
                             } else {
-                                theme.panel_border
-                            },
-                            1.0,
-                        )
-                        .with_corner_radius(3.0),
-                );
-                let _ = push_label_glyph_runs(
-                    scene,
-                    &wt.title,
-                    Point::new(pill_x + 7.0, y + 2.0),
-                    Rect::from_xywh(pill_x + 7.0, y, (pill_w - 14.0).max(8.0), pill_h),
-                    font,
-                    font.font_size * 0.9,
-                    theme.editor_foreground,
-                    is_sel,
-                    false,
-                    false,
-                );
-                wt_targets.push((pill_rect, wt_idx));
+                                theme.interactive.welcome_tile_bg
+                            })
+                            .with_border(
+                                if is_sel {
+                                    theme.activity_bar_active_border
+                                } else {
+                                    theme.panel_border
+                                },
+                                1.0,
+                            )
+                            .with_corner_radius(3.0),
+                    );
+                    let label_rect =
+                        Rect::from_xywh(pill_x + 7.0, y, (pill_w - 14.0).max(0.0), pill_h);
+                    if label_rect.is_finite_positive() {
+                        scene.push_clip(label_rect);
+                        let _ = push_label_glyph_runs(
+                            scene,
+                            &wt.title,
+                            Point::new(pill_x + 7.0, y + 2.0),
+                            label_rect,
+                            font,
+                            font.font_size * 0.9,
+                            theme.editor_foreground,
+                            is_sel,
+                            false,
+                            false,
+                        );
+                        scene.pop_clip();
+                    }
+                    wt_targets.push((visible_pill, wt_idx));
+                }
                 pill_x += pill_w + 6.0;
             }
             y += pill_h + 8.0;
@@ -876,9 +888,6 @@ impl WelcomeView {
             .map(PathBuf::as_path);
 
         for (idx, step) in active_wt.steps.iter().enumerate() {
-            if y >= max_y {
-                break;
-            }
             let is_active = idx == self.active_step;
             let header_h = (font.line_height * 1.75).max(28.0);
             let md_opts = MarkdownRenderOptions {
@@ -888,7 +897,9 @@ impl WelcomeView {
                 base_dir,
                 color_theme: self.color_theme.as_ref(),
                 monospace_font: None,
-                hovered_point: self.hovered_point,
+                hovered_point: self
+                    .hovered_point
+                    .filter(|p| content_clip.contains(*p)),
                 default_foreground: Some(theme.editor_foreground),
                 draw_scrollbar: false,
                 clip_to_bounds: true,
@@ -907,11 +918,16 @@ impl WelcomeView {
             };
             let tile_h = header_h + if is_active { body_h + 6.0 } else { 0.0 };
             let tile_rect = Rect::from_xywh(x, y, col_w, tile_h);
+            if tile_rect.max_y() <= content_clip.min_y() || tile_rect.min_y() >= content_clip.max_y()
+            {
+                y += tile_h + 8.0;
+                continue;
+            }
             let header_rect = Rect::from_xywh(x, y, col_w, header_h);
             let checkbox_hit_rect = Rect::from_xywh(x + 2.0, y, 26.0_f32.min(col_w), header_h);
             let is_hovered = self
                 .hovered_point
-                .is_some_and(|p| header_rect.contains(p));
+                .is_some_and(|p| content_clip.contains(p) && header_rect.contains(p));
             let tile_bg = if is_hovered {
                 theme.interactive.welcome_tile_hover_bg
             } else {
@@ -936,20 +952,29 @@ impl WelcomeView {
             };
             let step_label = format!("{} {}", check_icon, step.title);
             let text_y = y + (header_h - font.line_height) * 0.5;
-            let _ = push_label_glyph_runs(
-                scene,
-                &step_label,
-                Point::new(x + 10.0, text_y),
-                Rect::from_xywh(x + 10.0, y, (col_w - 20.0).max(20.0), header_h),
-                font,
-                font.font_size,
-                theme.editor_foreground,
-                is_active,
-                false,
-                false,
-            );
-            step_checkbox_targets.push((checkbox_hit_rect, idx));
-            step_targets.push((header_rect, idx));
+            let step_label_rect = Rect::from_xywh(x + 10.0, y, (col_w - 20.0).max(0.0), header_h);
+            if step_label_rect.is_finite_positive() {
+                scene.push_clip(step_label_rect);
+                let _ = push_label_glyph_runs(
+                    scene,
+                    &step_label,
+                    Point::new(x + 10.0, text_y),
+                    step_label_rect,
+                    font,
+                    font.font_size,
+                    theme.editor_foreground,
+                    is_active,
+                    false,
+                    false,
+                );
+                scene.pop_clip();
+            }
+            if let Some(vis_cb) = checkbox_hit_rect.intersect(&content_clip) {
+                step_checkbox_targets.push((vis_cb, idx));
+            }
+            if let Some(vis_hdr) = header_rect.intersect(&content_clip) {
+                step_targets.push((vis_hdr, idx));
+            }
 
             if is_active && body_h > 0.0 {
                 let body_rect = Rect::from_xywh(
@@ -970,7 +995,9 @@ impl WelcomeView {
                     if let Some(cmd) = hit.url.strip_prefix("command:") {
                         let cmd_id = cmd.split('?').next().unwrap_or(cmd).trim();
                         if !cmd_id.is_empty() {
-                            targets.push((hit.rect, WelcomeAction::Command(cmd_id.to_string())));
+                            if let Some(vis_hit) = hit.rect.intersect(&content_clip) {
+                                targets.push((vis_hit, WelcomeAction::Command(cmd_id.to_string())));
+                            }
                         }
                     }
                 }
@@ -993,10 +1020,14 @@ fn line(
     color: Rgba,
 ) -> Rect {
     let height = (size * 1.8).round();
-    let rect = Rect::from_xywh(origin.x, origin.y, width, height);
-    let _ = push_label_glyph_runs(
-        scene, text, origin, rect, font, size, color, false, false, false,
-    );
+    let rect = Rect::from_xywh(origin.x, origin.y, width.max(0.0), height);
+    if rect.is_finite_positive() {
+        scene.push_clip(rect);
+        let _ = push_label_glyph_runs(
+            scene, text, origin, rect, font, size, color, false, false, false,
+        );
+        scene.pop_clip();
+    }
     rect
 }
 
@@ -1018,41 +1049,112 @@ impl View for WelcomeView {
         scene.push_finite_quad(Quad::new(bounds).with_background(theme.editor_background));
 
         let footer_h = 34.0;
-        let content_max_y = (bounds.max_y() - footer_h - 8.0).max(bounds.min_y() + 40.0);
-
-        let x = bounds.min_x() + 40.0;
-        let width = (bounds.width() - 80.0).max(120.0);
-        let mut y = bounds.min_y() + 32.0;
-        let title_size = font.font_size * 2.2;
-        let heading_size = font.font_size * 1.4;
-        let link = theme.chrome.link_fg;
-
-        let title = line(
-            scene,
-            "RustCode",
-            Point::new(x, y),
-            width,
-            font,
-            title_size,
-            theme.editor_foreground,
+        let footer_y = (bounds.max_y() - footer_h).max(bounds.min_y());
+        let content_clip = Rect::from_xywh(
+            bounds.min_x(),
+            bounds.min_y(),
+            bounds.width(),
+            (footer_y - bounds.min_y()).max(0.0),
         );
-        y += title.height() + 16.0;
+        let footer_rect = Rect::from_xywh(
+            bounds.min_x(),
+            footer_y,
+            bounds.width(),
+            (bounds.max_y() - footer_y).max(0.0),
+        );
 
-        let two_column = width >= 540.0;
-        let left_w = if two_column {
-            ((width - 36.0) * 0.44).clamp(200.0, 340.0)
+        let pad_x = if bounds.width() >= 240.0 {
+            40.0
         } else {
-            width
+            (bounds.width() * 0.12).max(8.0)
         };
-        let columns_top_y = y;
+        let x = bounds.min_x() + pad_x;
+        let width = (bounds.width() - pad_x * 2.0).max(0.0);
+        let prev_max = (*self.max_scroll.read()).max(0.0);
+        let scroll = (*self.scroll_top.read()).clamp(0.0, prev_max);
+        let mut recent_targets = Vec::new();
 
-        for (heading, links) in [
-            ("Start", START_LINKS.as_slice()),
-            ("Help", HELP_LINKS.as_slice()),
-        ] {
+        if content_clip.is_finite_positive() && width > 0.0 {
+            scene.push_clip(content_clip);
+
+            let mut y = bounds.min_y() + 32.0 - scroll;
+            let title_size = font.font_size * 2.2;
+            let heading_size = font.font_size * 1.4;
+            let link = theme.chrome.link_fg;
+
+            let title = line(
+                scene,
+                "RustCode",
+                Point::new(x, y),
+                width,
+                font,
+                title_size,
+                theme.editor_foreground,
+            );
+            y += title.height() + 16.0;
+
+            let two_column = width >= 540.0;
+            let left_w = if two_column {
+                ((width - 36.0) * 0.44).clamp(200.0, 340.0)
+            } else {
+                width
+            };
+            let columns_top_y = y;
+
+            for (heading, links) in [
+                ("Start", START_LINKS.as_slice()),
+                ("Help", HELP_LINKS.as_slice()),
+            ] {
+                let rect = line(
+                    scene,
+                    heading,
+                    Point::new(x, y),
+                    left_w,
+                    font,
+                    heading_size,
+                    theme.editor_foreground,
+                );
+                y += rect.height() + 4.0;
+                for &(label, command) in links {
+                    let rect = line(
+                        scene,
+                        label,
+                        Point::new(x, y),
+                        left_w.min(320.0),
+                        font,
+                        font.font_size,
+                        link,
+                    );
+                    if let Some(vis) = rect.intersect(&content_clip) {
+                        targets.push((vis, WelcomeAction::Command(command.to_string())));
+                    }
+                    y += rect.height();
+                }
+                y += 16.0;
+            }
+
+            // Render Walkthroughs before pushing Recent hit targets so `link_targets().pop()`
+            // keeps returning the last Recent entry for callers/tests expecting Recent last.
+            let mut right_bottom_y = columns_top_y;
+            if two_column {
+                let right_x = x + left_w + 36.0;
+                let right_w = (x + width - right_x).max(180.0);
+                right_bottom_y = self.render_walkthrough(
+                    Point::new(right_x, columns_top_y),
+                    right_w,
+                    content_clip,
+                    theme,
+                    font,
+                    scene,
+                    &mut targets,
+                    &mut step_targets,
+                    &mut step_checkbox_targets,
+                );
+            }
+
             let rect = line(
                 scene,
-                heading,
+                "Recent",
                 Point::new(x, y),
                 left_w,
                 font,
@@ -1060,164 +1162,157 @@ impl View for WelcomeView {
                 theme.editor_foreground,
             );
             y += rect.height() + 4.0;
-            for &(label, command) in links {
+            if self.recent.is_empty() {
+                let empty_r = line(
+                    scene,
+                    "You have no recent folders or workspaces.",
+                    Point::new(x, y),
+                    left_w,
+                    font,
+                    font.font_size,
+                    theme.chrome.description_fg,
+                );
+                y += empty_r.height() + 12.0;
+            }
+            for path in &self.recent {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.display().to_string());
+                let text = if is_workspace_file(path) {
+                    format!("$(root-folder) {name} (Workspace)   {}", path.display())
+                } else {
+                    format!("$(folder) {name}   {}", path.display())
+                };
                 let rect = line(
                     scene,
-                    label,
+                    &text,
                     Point::new(x, y),
-                    left_w.min(320.0),
+                    left_w,
                     font,
                     font.font_size,
                     link,
                 );
-                targets.push((rect, WelcomeAction::Command(command.to_string())));
+                if let Some(vis) = rect.intersect(&content_clip) {
+                    recent_targets.push((vis, WelcomeAction::OpenRecent(path.clone())));
+                }
                 y += rect.height();
             }
-            y += 16.0;
+
+            if !two_column {
+                y += 16.0;
+                y = self.render_walkthrough(
+                    Point::new(x, y),
+                    width,
+                    content_clip,
+                    theme,
+                    font,
+                    scene,
+                    &mut targets,
+                    &mut step_targets,
+                    &mut step_checkbox_targets,
+                );
+            }
+
+            let content_bottom_y = y.max(right_bottom_y);
+            let total_h = (content_bottom_y + scroll - bounds.min_y() + 16.0).max(0.0);
+            let new_max_scroll = (total_h - content_clip.height()).max(0.0);
+            *self.max_scroll.write() = new_max_scroll;
+            if scroll > new_max_scroll {
+                *self.scroll_top.write() = new_max_scroll;
+            }
+            if new_max_scroll > 0.0 {
+                theme.push_scrollbar(scene, content_clip, total_h, scroll.min(new_max_scroll));
+            }
+            scene.pop_clip();
+        } else {
+            self.walkthrough_targets.write().clear();
+            *self.max_scroll.write() = 0.0;
+            *self.scroll_top.write() = 0.0;
         }
 
-        // Render Walkthroughs before pushing Recent hit targets so `link_targets().pop()`
-        // keeps returning the last Recent entry for callers/tests expecting Recent last.
-        if two_column {
-            let right_x = x + left_w + 36.0;
-            let right_w = (x + width - right_x).max(180.0);
-            self.render_walkthrough(
-                Point::new(right_x, columns_top_y),
-                right_w,
-                content_max_y,
-                theme,
-                font,
-                scene,
-                &mut targets,
-                &mut step_targets,
-                &mut step_checkbox_targets,
+        // Render footer with opaque backdrop so scrolled content can never bleed through.
+        let mut startup_cb = None;
+        if footer_rect.is_finite_positive() {
+            scene.push_clip(footer_rect);
+            scene.push_finite_quad(Quad::new(footer_rect).with_background(theme.editor_background));
+            let sep_rect = Rect::from_xywh(
+                bounds.min_x() + 24.0f32.min(bounds.width() * 0.25),
+                footer_y,
+                (bounds.width() - 48.0f32.min(bounds.width() * 0.5)).max(0.0),
+                1.0,
             );
-        }
+            scene.push_finite_quad(Quad::new(sep_rect).with_background(theme.panel_border));
 
-        let rect = line(
-            scene,
-            "Recent",
-            Point::new(x, y),
-            left_w,
-            font,
-            heading_size,
-            theme.editor_foreground,
-        );
-        y += rect.height() + 4.0;
-        if self.recent.is_empty() {
-            let empty_r = line(
-                scene,
-                "You have no recent folders or workspaces.",
-                Point::new(x, y),
-                left_w,
-                font,
-                font.font_size,
-                theme.chrome.description_fg,
+            let cb_label = "Show welcome page on startup";
+            let box_size = 15.0;
+            let label_w = font.text_width(cb_label);
+            let total_cb_w = (box_size + 8.0 + label_w + 8.0).min(width);
+            let cb_x = x;
+            let cb_y = footer_y + ((footer_h - box_size) * 0.5).max(4.0);
+            let box_rect = Rect::from_xywh(cb_x, cb_y, box_size, box_size);
+            let cb_hit_rect = Rect::from_xywh(
+                cb_x,
+                footer_y + 4.0,
+                total_cb_w,
+                (footer_h - 8.0).max(box_size),
             );
-            y += empty_r.height() + 12.0;
-        }
-        let mut recent_targets = Vec::new();
-        for path in &self.recent {
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let text = if is_workspace_file(path) {
-                format!("$(root-folder) {name} (Workspace)   {}", path.display())
-            } else {
-                format!("$(folder) {name}   {}", path.display())
-            };
-            let rect = line(
-                scene,
-                &text,
-                Point::new(x, y),
-                left_w,
-                font,
-                font.font_size,
-                link,
-            );
-            recent_targets.push((rect, WelcomeAction::OpenRecent(path.clone())));
-            y += rect.height();
-        }
+            startup_cb = cb_hit_rect.intersect(&footer_rect);
 
-        if !two_column {
-            y += 16.0;
-            self.render_walkthrough(
-                Point::new(x, y),
-                width,
-                content_max_y,
-                theme,
-                font,
-                scene,
-                &mut targets,
-                &mut step_targets,
-                &mut step_checkbox_targets,
-            );
-        }
-
-        // Render footer with `"Show welcome page on startup"` checkbox bound to `workbench.startupEditor`.
-        let footer_y = (bounds.max_y() - footer_h).max(bounds.min_y());
-        let sep_rect = Rect::from_xywh(bounds.min_x() + 24.0, footer_y, (bounds.width() - 48.0).max(0.0), 1.0);
-        scene.push_finite_quad(Quad::new(sep_rect).with_background(theme.panel_border));
-
-        let cb_label = "Show welcome page on startup";
-        let box_size = 15.0;
-        let label_w = font.text_width(cb_label);
-        let total_cb_w = (box_size + 8.0 + label_w + 8.0).min(width);
-        let cb_x = x;
-        let cb_y = footer_y + ((footer_h - box_size) * 0.5).max(4.0);
-        let box_rect = Rect::from_xywh(cb_x, cb_y, box_size, box_size);
-        let cb_hit_rect = Rect::from_xywh(cb_x, footer_y + 4.0, total_cb_w, (footer_h - 8.0).max(box_size));
-
-        scene.push_finite_quad(
-            Quad::new(box_rect)
-                .with_background(if self.show_on_startup {
-                    theme.activity_bar_active_border
-                } else {
-                    theme.interactive.welcome_tile_bg
-                })
-                .with_border(
-                    if self.show_on_startup {
+            scene.push_finite_quad(
+                Quad::new(box_rect)
+                    .with_background(if self.show_on_startup {
                         theme.activity_bar_active_border
                     } else {
-                        theme.panel_border
-                    },
-                    1.0,
-                )
-                .with_corner_radius(3.0),
-        );
-        if self.show_on_startup {
-            let _ = push_label_glyph_runs(
-                scene,
-                "✓",
-                Point::new(cb_x + 2.5, cb_y - 1.0),
-                box_rect,
-                font,
-                font.font_size * 0.85,
-                theme.editor_background,
-                true,
-                false,
-                false,
+                        theme.interactive.welcome_tile_bg
+                    })
+                    .with_border(
+                        if self.show_on_startup {
+                            theme.activity_bar_active_border
+                        } else {
+                            theme.panel_border
+                        },
+                        1.0,
+                    )
+                    .with_corner_radius(3.0),
             );
-        }
-        let label_y = footer_y + ((footer_h - font.line_height) * 0.5).max(2.0);
-        let _ = push_label_glyph_runs(
-            scene,
-            cb_label,
-            Point::new(cb_x + box_size + 8.0, label_y),
-            Rect::from_xywh(
+            if self.show_on_startup {
+                let _ = push_label_glyph_runs(
+                    scene,
+                    "✓",
+                    Point::new(cb_x + 2.5, cb_y - 1.0),
+                    box_rect,
+                    font,
+                    font.font_size * 0.85,
+                    theme.editor_background,
+                    true,
+                    false,
+                    false,
+                );
+            }
+            let label_y = footer_y + ((footer_h - font.line_height) * 0.5).max(2.0);
+            let label_rect = Rect::from_xywh(
                 cb_x + box_size + 8.0,
                 footer_y,
-                (width - box_size - 8.0).max(20.0),
+                (width - box_size - 8.0).max(0.0),
                 footer_h,
-            ),
-            font,
-            font.font_size,
-            theme.editor_foreground,
-            false,
-            false,
-            false,
-        );
+            );
+            if label_rect.is_finite_positive() {
+                let _ = push_label_glyph_runs(
+                    scene,
+                    cb_label,
+                    Point::new(cb_x + box_size + 8.0, label_y),
+                    label_rect,
+                    font,
+                    font.font_size,
+                    theme.editor_foreground,
+                    false,
+                    false,
+                    false,
+                );
+            }
+            scene.pop_clip();
+        }
 
         targets.extend(recent_targets);
 
@@ -1225,7 +1320,7 @@ impl View for WelcomeView {
         *self.hit_targets.write() = targets;
         *self.step_targets.write() = step_targets;
         *self.step_checkbox_targets.write() = step_checkbox_targets;
-        *self.startup_checkbox_target.write() = Some(cb_hit_rect);
+        *self.startup_checkbox_target.write() = startup_cb;
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
@@ -1233,6 +1328,23 @@ impl View for WelcomeView {
             InputEvent::MouseMove(mouse) => {
                 self.hovered_point = bounds.contains(mouse.position).then_some(mouse.position);
                 EventResult::Ignored
+            }
+            InputEvent::ScrollWheel(scroll) => {
+                if !bounds.contains(scroll.position) || !scroll.delta_y.is_finite() {
+                    return EventResult::Ignored;
+                }
+                let max_scroll = *self.max_scroll.read();
+                if max_scroll <= 0.0 {
+                    return EventResult::Ignored;
+                }
+                let mut scroll_top = self.scroll_top.write();
+                let prev = *scroll_top;
+                *scroll_top = (prev.min(max_scroll) - scroll.delta_y).clamp(0.0, max_scroll);
+                if (*scroll_top - prev).abs() > f32::EPSILON {
+                    EventResult::Consumed
+                } else {
+                    EventResult::Ignored
+                }
             }
             InputEvent::MouseDown(mouse) => {
                 if mouse.button != MouseButton::Left || !bounds.contains(mouse.position) {
@@ -1673,5 +1785,101 @@ mod tests {
         assert!(wt.steps[2].description_md.contains("SAFE_EXTENSION_DOC"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_welcome_small_window_clips_content_above_footer_and_scrolls() {
+        use rustcode_platform::render::{SceneNode, ScrollEvent};
+
+        let mut view = WelcomeView::new(vec![
+            PathBuf::from("/work/alpha"),
+            PathBuf::from("/work/beta"),
+            PathBuf::from("/work/gamma"),
+        ]);
+        // Narrow single-column viewport where the first walkthrough step straddles the footer.
+        let bounds = Rect::from_xywh(0.0, 0.0, 480.0, 695.0);
+        let footer_y = bounds.max_y() - 34.0;
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // Every visible non-footer glyph run must be clipped at or above footer_y
+        // (matching `wgpu_surface::ClipStack`, where disjoint clips collapse to `Rect::zero()`).
+        let mut clips: Vec<Rect> = Vec::new();
+        let mut saw_footer_label = false;
+        let mut saw_visible_step = false;
+        for node in scene.nodes() {
+            match node {
+                SceneNode::PushClip(r) => {
+                    let eff = match clips.last() {
+                        Some(prev) => prev.intersect(r).unwrap_or_else(Rect::zero),
+                        None => *r,
+                    };
+                    clips.push(eff);
+                }
+                SceneNode::PopClip => {
+                    assert!(clips.pop().is_some(), "unbalanced PopClip in WelcomeView");
+                }
+                SceneNode::GlyphRun(run) => {
+                    let clip = clips.last().expect("glyph run must be clipped");
+                    if !clip.is_finite_positive() {
+                        continue;
+                    }
+                    if run.text == "Show welcome page on startup" || run.text == "✓" {
+                        saw_footer_label = true;
+                        assert!(clip.min_y() >= footer_y - 0.1);
+                    } else {
+                        if run.text.contains("Choose your Color & Icon Themes") {
+                            saw_visible_step = true;
+                        }
+                        assert!(
+                            clip.max_y() <= footer_y + 0.1,
+                            "content glyph {:?} had clip max_y {} crossing footer_y {}",
+                            run.text,
+                            clip.max_y(),
+                            footer_y
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_footer_label);
+        assert!(saw_visible_step, "expected first walkthrough step to appear straddling footer");
+        assert!(clips.is_empty(), "unclosed PushClip in WelcomeView");
+
+        // All content hit targets stay strictly above footer_y.
+        for (r, _) in view.link_targets() {
+            assert!(r.max_y() <= footer_y + 0.1, "link target {r:?} crosses footer");
+        }
+        for (r, _) in view.step_targets.read().iter() {
+            assert!(r.max_y() <= footer_y + 0.1, "step target {r:?} crosses footer");
+        }
+        for (r, _) in view.walkthrough_targets.read().iter() {
+            assert!(
+                r.max_y() <= footer_y + 0.1,
+                "walkthrough pill target {r:?} crosses footer"
+            );
+        }
+
+        // Scrolling down (-delta_y) brings the lower walkthrough steps into view.
+        assert!(*view.max_scroll.read() > 0.0);
+        let res = view.handle_event(
+            &InputEvent::ScrollWheel(ScrollEvent::new(
+                Point::new(200.0, 200.0),
+                0.0,
+                -400.0,
+            )),
+            bounds,
+        );
+        assert_eq!(res, EventResult::Consumed);
+        assert!(*view.scroll_top.read() > 0.0);
+
+        let mut scrolled_scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scrolled_scene);
+        assert!(scrolled_scene.contains_text("Choose your Color & Icon Themes"));
+        assert!(scrolled_scene.contains_text("Show welcome page on startup"));
     }
 }

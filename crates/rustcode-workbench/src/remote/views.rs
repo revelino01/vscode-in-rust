@@ -5,8 +5,8 @@
 use super::{RemoteRequest, SshAuthPromptView};
 use parking_lot::RwLock;
 use rustcode_platform::render::{
-    push_label_glyph_runs, EventResult, FontMetrics, InputEvent, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, View, WorkbenchThemeStyles,
+    push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, MouseButton,
+    Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_remote::{ExtHostPlacement, OnAutoForward, ResolvedPortAttributes, WslDistro};
 use std::collections::BTreeMap;
@@ -136,6 +136,39 @@ impl Rows<'_> {
 
     fn next_row(&mut self) {
         self.y += ROW_H;
+    }
+
+    /// Draw a canonical 24px uppercase sidebar section header matching other sidebar views.
+    fn section(&mut self, title: &str, bounds: Rect, theme: &WorkbenchThemeStyles) {
+        let section_h = 24.0;
+        let rect = Rect::from_xywh(bounds.min_x(), self.y, bounds.width(), section_h);
+        self.scene.push_finite_quad(
+            Quad::new(rect)
+                .with_background(theme.chrome.side_section_bg)
+                .with_border_edges(
+                    theme.chrome.side_section_border,
+                    Edges::new(1.0, 0.0, 0.0, 0.0),
+                ),
+        );
+        let text_y = rect.min_y() + ((section_h - self.font.line_height) * 0.5).max(0.0);
+        let _ = push_label_glyph_runs(
+            self.scene,
+            &format!("$(chevron-down) {title}"),
+            Point::new(rect.min_x() + 8.0, text_y),
+            Rect::from_xywh(
+                rect.min_x() + 8.0,
+                rect.min_y(),
+                (rect.width() - 16.0).max(0.0),
+                section_h,
+            ),
+            self.font,
+            (self.font.font_size * 0.82).max(10.0),
+            theme.sidebar_header_fg,
+            true,
+            false,
+            false,
+        );
+        self.y += section_h;
     }
 }
 
@@ -332,7 +365,28 @@ impl View for RemoteExplorerView {
             return;
         }
         scene.push_clip(bounds);
-        scene.push_finite_quad(Quad::new(bounds).with_background(theme.sidebar_bg));
+        scene.push_finite_quad(
+            Quad::new(bounds)
+                .with_background(theme.sidebar_bg)
+                .with_border_edges(theme.sidebar_border, Edges::new(0.0, 1.0, 0.0, 0.0)),
+        );
+        let header_h = 28.0f32.min(bounds.height());
+        let title_x = bounds.min_x() + 12.0;
+        let title_y = bounds.min_y() + ((header_h - font.line_height) * 0.5).max(0.0);
+        let title_w = (bounds.width() - 24.0).max(0.0);
+        if title_w > 0.0 && header_h > 0.0 {
+            scene.push_finite_text(
+                GlyphRun::new(
+                    "REMOTE EXPLORER".to_string(),
+                    Point::new(title_x, title_y),
+                    Rect::from_xywh(title_x, title_y, title_w, font.line_height.min(header_h)),
+                    theme.sidebar_header_fg,
+                    font.font_size * 0.85,
+                )
+                .with_font_metrics(font),
+            );
+        }
+
         let fg = theme.editor_foreground;
         let muted = theme.chrome.description_fg;
         let link = theme.chrome.link_fg;
@@ -342,12 +396,10 @@ impl View for RemoteExplorerView {
             font,
             left: bounds.min_x() + 12.0,
             width,
-            y: bounds.min_y() + 6.0,
+            y: bounds.min_y() + header_h,
             hits: Vec::new(),
         };
-        rows.cell("REMOTE EXPLORER", 0.0, width, theme.sidebar_header_fg, None);
         if let Some(current) = &self.current {
-            rows.next_row();
             rows.cell(
                 &format!("$(remote) Connected: {current}"),
                 0.0,
@@ -363,9 +415,9 @@ impl View for RemoteExplorerView {
                 link,
                 Some(RemoteViewAction::Connect(RemoteRequest::Close)),
             );
+            rows.next_row();
         }
         if let Some(prompt) = &self.pending_ssh_prompt {
-            rows.next_row();
             rows.cell(
                 &format!("$(shield) {}", prompt.title),
                 0.0,
@@ -375,37 +427,36 @@ impl View for RemoteExplorerView {
                     "remote-ssh.respondAuthPrompt".to_string(),
                 )),
             );
+            rows.next_row();
             if let Some(fp) = &prompt.fingerprint {
-                rows.next_row();
                 rows.cell(fp, 16.0, width, muted, None);
+                rows.next_row();
             }
         }
-        rows.next_row();
-        rows.cell("WSL TARGETS", 0.0, width, muted, None);
+        rows.section("WSL TARGETS", bounds, theme);
         for distro in &self.wsl_distros {
-            rows.next_row();
             let star = if distro.is_default { "* " } else { "" };
             rows.cell(
                 &format!(
                     "$(terminal-linux) {star}{} [WSL{} · {}]",
                     distro.name, distro.version, distro.state
                 ),
-                16.0,
+                12.0,
                 width,
                 fg,
                 Some(RemoteViewAction::Connect(RemoteRequest::ConnectWsl {
                     distro: Some(distro.name.clone()),
                 })),
             );
+            rows.next_row();
         }
         if let Some(err) = &self.wsl_error {
+            rows.cell(err, 12.0, width, muted, None);
             rows.next_row();
-            rows.cell(err, 16.0, width, muted, None);
         }
-        rows.next_row();
         rows.cell(
             "Connect to WSL...",
-            16.0,
+            12.0,
             width,
             link,
             Some(RemoteViewAction::Command(
@@ -413,23 +464,22 @@ impl View for RemoteExplorerView {
             )),
         );
         rows.next_row();
-        rows.cell("SSH", 0.0, width, muted, None);
+        rows.section("SSH", bounds, theme);
         for host in &self.ssh_hosts {
-            rows.next_row();
             rows.cell(
                 &format!("$(vm) {host}"),
-                16.0,
+                12.0,
                 width,
                 fg,
                 Some(RemoteViewAction::Connect(RemoteRequest::ConnectSsh {
                     host: host.clone(),
                 })),
             );
+            rows.next_row();
         }
-        rows.next_row();
         rows.cell(
             "Connect to Host...",
-            16.0,
+            12.0,
             width,
             link,
             Some(RemoteViewAction::Command(
@@ -437,12 +487,11 @@ impl View for RemoteExplorerView {
             )),
         );
         rows.next_row();
-        rows.cell("DEV CONTAINERS", 0.0, width, muted, None);
+        rows.section("DEV CONTAINERS", bounds, theme);
         for compose in &self.compose_services {
-            rows.next_row();
             rows.cell(
                 &format!("$(layers) {} [compose:{}]", compose.name, compose.service),
-                16.0,
+                12.0,
                 width,
                 fg,
                 Some(RemoteViewAction::Connect(
@@ -453,24 +502,24 @@ impl View for RemoteExplorerView {
                     },
                 )),
             );
+            rows.next_row();
         }
         for container in &self.containers {
-            rows.next_row();
             rows.cell(
                 &format!("$(package) {container}"),
-                16.0,
+                12.0,
                 width,
                 fg,
                 Some(RemoteViewAction::Connect(RemoteRequest::AttachContainer {
                     container: container.clone(),
                 })),
             );
+            rows.next_row();
         }
         if let Some(folder) = &self.active_devcontainer_folder {
-            rows.next_row();
             rows.cell(
                 "Rebuild Container",
-                16.0,
+                12.0,
                 width,
                 link,
                 Some(RemoteViewAction::Connect(RemoteRequest::RebuildContainer {
@@ -481,7 +530,7 @@ impl View for RemoteExplorerView {
             rows.next_row();
             rows.cell(
                 "Rebuild Without Cache",
-                16.0,
+                12.0,
                 width,
                 link,
                 Some(RemoteViewAction::Connect(RemoteRequest::RebuildContainer {
@@ -489,31 +538,29 @@ impl View for RemoteExplorerView {
                     no_cache: true,
                 })),
             );
+            rows.next_row();
         }
         if let Some(error) = &self.containers_error {
+            rows.cell(error, 12.0, width, muted, None);
             rows.next_row();
-            rows.cell(error, 16.0, width, muted, None);
         }
         if !self.extension_badges.is_empty() {
-            rows.next_row();
-            rows.cell("EXTENSIONS (LOCAL / REMOTE)", 0.0, width, muted, None);
+            rows.section("EXTENSIONS (LOCAL / REMOTE)", bounds, theme);
             for ext in &self.extension_badges {
-                rows.next_row();
                 rows.cell(
                     &format!("{} {} [{}]", ext.label, ext.version, ext.placement.badge()),
-                    16.0,
+                    12.0,
                     width,
                     fg,
                     None,
                 );
+                rows.next_row();
             }
         }
-        rows.next_row();
-        rows.cell("TUNNELS", 0.0, width, muted, None);
-        rows.next_row();
+        rows.section("TUNNELS", bounds, theme);
         rows.cell(
             "Connect to Tunnel...",
-            16.0,
+            12.0,
             width,
             link,
             Some(RemoteViewAction::Command(

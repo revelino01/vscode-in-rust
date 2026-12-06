@@ -6196,4 +6196,86 @@ mod tests {
         assert_eq!(res, EventResult::Consumed);
         assert_eq!(wb.pending_git_gutter_peek_line, Some(3));
     }
+
+    #[test]
+    fn test_all_sidebar_views_share_consistent_header_font_size_position_and_no_bottom_border() {
+        let mut wb = WorkbenchView::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let ui_font = FontMetrics::new("Segoe UI", 13.0);
+        wb.ui_font_metrics = Some(ui_font.clone());
+        wb.layout.mutate(|l| l.sidebar_visible = true);
+        let regions = wb.compute_regions(bounds);
+        let sb = regions.sidebar;
+
+        let expected_x = sb.min_x() + 12.0;
+        let expected_y = sb.min_y() + ((28.0 - ui_font.line_height) * 0.5).max(0.0);
+        let expected_size = ui_font.font_size * 0.85;
+
+        for (view_id, expected_title) in [
+            ("explorer", "EXPLORER"),
+            ("search", "SEARCH"),
+            ("scm", "SOURCE CONTROL"),
+            ("debug", "RUN AND DEBUG"),
+            ("extensions", "EXTENSIONS"),
+            ("testing", "TESTING"),
+            ("remote", "REMOTE EXPLORER"),
+        ] {
+            wb.layout.set_sidebar_view(view_id);
+            let mut scene = Scene::new();
+            wb.render_placed_view(view_id, sb, &theme, &ui_font, &ui_font, &mut scene, true);
+
+            let runs = scene.glyph_runs();
+            let title_run = runs
+                .iter()
+                .find(|r| r.text == expected_title)
+                .unwrap_or_else(|| panic!("sidebar '{view_id}' missing header '{expected_title}'"));
+            assert_eq!(
+                title_run.font_family, "Segoe UI",
+                "sidebar '{view_id}' header must use UI font family"
+            );
+            assert!(
+                (title_run.font_size - expected_size).abs() < 0.01,
+                "sidebar '{view_id}' header size {} != expected {expected_size}",
+                title_run.font_size
+            );
+            assert!(
+                (title_run.origin.x - expected_x).abs() < 0.1,
+                "sidebar '{view_id}' header x {} != expected {expected_x}",
+                title_run.origin.x
+            );
+            assert!(
+                (title_run.origin.y - expected_y).abs() < 0.1,
+                "sidebar '{view_id}' header y {} != expected {expected_y}",
+                title_run.origin.y
+            );
+            assert_eq!(
+                title_run.color, theme.sidebar_header_fg,
+                "sidebar '{view_id}' header color mismatch"
+            );
+
+            // No sidebar text run may accidentally fall back to default "monospace" when ui_font is Segoe UI.
+            for run in &runs {
+                assert_ne!(
+                    run.font_family, "monospace",
+                    "sidebar '{view_id}' leaked monospace fallback on glyph run {:?}",
+                    run.text
+                );
+            }
+
+            // No view-container header may draw a mismatched bottom border line.
+            for q in scene.quads() {
+                if (q.bounds.min_y() - sb.min_y()).abs() < 0.1
+                    && (q.bounds.height() - 28.0).abs() < 0.1
+                    || ((q.bounds.min_y() - sb.min_y()).abs() < 0.1
+                        && (q.bounds.height() - 36.0).abs() < 0.1)
+                {
+                    assert!(
+                        q.border_width.bottom == 0.0,
+                        "sidebar '{view_id}' header should not draw a bottom separator border: {q:?}"
+                    );
+                }
+            }
+        }
+    }
 }

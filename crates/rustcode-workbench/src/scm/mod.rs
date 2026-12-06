@@ -496,7 +496,7 @@ impl ScmView {
         {
             return None;
         }
-        let header_h = 36.0;
+        let header_h = 28.0;
         let input_padding = 10.0;
         let input_w = (bounds.width() - input_padding * 2.0).max(0.0);
         let input_h = self.compute_commit_input_height(font);
@@ -1715,14 +1715,8 @@ impl View for ScmView {
                 .with_border_edges(theme.sidebar_border, Edges::new(0.0, 1.0, 0.0, 0.0)),
         );
 
-        // 2. Header (height 36.0)
-        let header_h = 36.0;
-        let header_rect = Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), header_h);
-        scene.push_quad(
-            Quad::new(header_rect)
-                .with_background(theme.panel_bg)
-                .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
-        );
+        // 2. Header (height 28.0, matching Explorer / Search / Extensions)
+        let header_h = 28.0;
 
         let is_active = self.is_repo_active();
         let title_text = if is_active {
@@ -3920,23 +3914,27 @@ fn render_section_header(
     theme: &WorkbenchThemeStyles,
     font: &FontMetrics,
 ) {
-    scene.push_quad(Quad::new(rect).with_background(theme.chrome.side_section_bg));
+    scene.push_quad(
+        Quad::new(rect)
+            .with_background(theme.chrome.side_section_bg)
+            .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+    );
     let chevron = if collapsed {
         "$(chevron-right)"
     } else {
         "$(chevron-down)"
     };
     let full = format!("{chevron} {title}");
-    let size = font.font_size * 0.8;
+    let size = (font.font_size * 0.82).max(10.0);
     let text_y = rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0);
     let _ = push_label_glyph_runs(
         scene,
         &full,
-        Point::new(rect.min_x() + 6.0, text_y),
+        Point::new(rect.min_x() + 8.0, text_y),
         Rect::from_xywh(
-            rect.min_x() + 6.0,
+            rect.min_x() + 8.0,
             rect.min_y(),
-            (rect.width() - 12.0).max(0.0),
+            (rect.width() - 16.0).max(0.0),
             rect.height(),
         ),
         font,

@@ -32,8 +32,9 @@ use rustcode_ext_host::debug::{ExtDebugBreakpoint, ExtDebugSessionState};
 use rustcode_ext_host::manifest::DebuggerContribution;
 use rustcode_platform::os_ux::ClipboardBackend;
 use rustcode_platform::render::{
-    Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect,
-    Rgba, Scene, Shadow, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
+    InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, Shadow, View,
+    WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use rustcode_protocols::dap::{
@@ -439,13 +440,16 @@ impl View for DebugToolbarView {
             let text_x = slot_x + (slot_w - text_w) / 2.0;
             let text_y = bounds.min_y() + (bounds.height() - font.line_height) / 2.0;
 
-            scene.push_text(GlyphRun::new(
-                label.to_string(),
-                Point::new(text_x, text_y),
-                Rect::from_xywh(text_x, text_y, text_w, font.line_height),
-                *color,
-                font.font_size * 0.9,
-            ));
+            scene.push_text(
+                GlyphRun::new(
+                    label.to_string(),
+                    Point::new(text_x, text_y),
+                    Rect::from_xywh(text_x, text_y, text_w, font.line_height),
+                    *color,
+                    font.font_size * 0.9,
+                )
+                .with_font_metrics(font),
+            );
         }
 
         *self.button_bounds.write() = targets;
@@ -1483,13 +1487,17 @@ impl DebugSidebarView {
                     let arrow_rect =
                         Rect::from_xywh(bounds.min_x() + indent - 14.0, *cur_y, 16.0, 20.0);
                     ui_targets.push((arrow_rect, SidebarUiTarget::ToggleVarExpand(var.variables_reference)));
-                    scene.push_finite_text(GlyphRun::new(
-                        if expanded { "▾" } else { "▸" }.to_string(),
-                        Point::new(arrow_rect.min_x() + 2.0, *cur_y + 2.0),
-                        arrow_rect,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.8,
-                    ));
+                    scene.push_finite_text(
+                        GlyphRun::new(
+                            if expanded { "▾" } else { "▸" }.to_string(),
+                            Point::new(arrow_rect.min_x() + 2.0, *cur_y),
+                            arrow_rect,
+                            theme.sidebar_header_fg,
+                            font.font_size * 0.85,
+                        )
+                        .with_font_metrics(font)
+                        .with_line_height(arrow_rect.height()),
+                    );
                 }
 
                 // Inline edit & copy buttons at right side of variable row
@@ -1502,23 +1510,11 @@ impl DebugSidebarView {
                         current_value: var.value.clone(),
                     },
                 ));
-                scene.push_finite_text(GlyphRun::new(
-                    "✎".to_string(),
-                    Point::new(edit_btn.min_x() + 2.0, *cur_y + 2.0),
-                    edit_btn,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.75,
-                ));
+                push_debug_centered_glyph(scene, "✎", edit_btn, theme.sidebar_header_fg, font, font.font_size * 0.78);
 
                 let copy_btn = Rect::from_xywh(bounds.max_x() - 22.0, *cur_y + 2.0, 16.0, 16.0);
                 ui_targets.push((copy_btn, SidebarUiTarget::CopyVariableValue(var.value.clone())));
-                scene.push_finite_text(GlyphRun::new(
-                    "⎘".to_string(),
-                    Point::new(copy_btn.min_x() + 2.0, *cur_y + 2.0),
-                    copy_btn,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.75,
-                ));
+                push_debug_centered_glyph(scene, "⎘", copy_btn, theme.sidebar_header_fg, font, font.font_size * 0.78);
 
                 let var_display = format!(
                     "{}: {} ({})",
@@ -1526,18 +1522,22 @@ impl DebugSidebarView {
                     var.value,
                     var.type_name.as_deref().unwrap_or("")
                 );
-                scene.push_finite_text(GlyphRun::new(
-                    var_display,
-                    Point::new(bounds.min_x() + indent, *cur_y + 2.0),
-                    Rect::from_xywh(
-                        bounds.min_x() + indent,
-                        *cur_y + 2.0,
-                        (bounds.width() - indent - 44.0).max(20.0),
-                        font.line_height,
-                    ),
-                    theme.editor_foreground,
-                    font.font_size * 0.8,
-                ));
+                let row_text_y = *cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        var_display,
+                        Point::new(bounds.min_x() + indent, row_text_y),
+                        Rect::from_xywh(
+                            bounds.min_x() + indent,
+                            *cur_y,
+                            (bounds.width() - indent - 44.0).max(20.0),
+                            20.0,
+                        ),
+                        theme.editor_foreground,
+                        font.font_size * 0.88,
+                    )
+                    .with_font_metrics(font),
+                );
                 let _ = row_rect;
             }
             *cur_y += 20.0;
@@ -1563,6 +1563,68 @@ impl DebugSidebarView {
     }
 }
 
+fn push_debug_centered_glyph(
+    scene: &mut Scene,
+    glyph: &str,
+    rect: Rect,
+    color: Rgba,
+    font: &FontMetrics,
+    font_size: f32,
+) {
+    if !rect.is_finite_positive() {
+        return;
+    }
+    let w = font.text_width_sized(glyph, font_size);
+    let x = rect.min_x() + ((rect.width() - w) * 0.5).max(0.0);
+    scene.push_finite_text(
+        GlyphRun::new(glyph.to_string(), Point::new(x, rect.min_y()), rect, color, font_size)
+            .with_font_metrics(font)
+            .with_line_height(rect.height()),
+    );
+}
+
+fn render_debug_section_header(
+    scene: &mut Scene,
+    rect: Rect,
+    collapsed: bool,
+    title: &str,
+    right_reserve: f32,
+    theme: &WorkbenchThemeStyles,
+    font: &FontMetrics,
+) {
+    scene.push_quad(
+        Quad::new(rect)
+            .with_background(theme.chrome.side_section_bg)
+            .with_border_edges(
+                theme.chrome.side_section_border,
+                Edges::new(1.0, 0.0, 0.0, 0.0),
+            ),
+    );
+    let chevron = if collapsed {
+        "$(chevron-right)"
+    } else {
+        "$(chevron-down)"
+    };
+    let text_y = rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0);
+    let _ = push_label_glyph_runs(
+        scene,
+        &format!("{chevron} {title}"),
+        Point::new(rect.min_x() + 8.0, text_y),
+        Rect::from_xywh(
+            rect.min_x() + 8.0,
+            rect.min_y(),
+            (rect.width() - 8.0 - right_reserve).max(0.0),
+            rect.height(),
+        ),
+        font,
+        (font.font_size * 0.82).max(10.0),
+        theme.sidebar_header_fg,
+        true,
+        false,
+        false,
+    );
+}
+
 impl View for DebugSidebarView {
     fn render(
         &self,
@@ -1584,14 +1646,8 @@ impl View for DebugSidebarView {
                 .with_border_edges(theme.sidebar_border, Edges::new(0.0, 1.0, 0.0, 0.0)),
         );
 
-        // 2. Header with Launch Config Dropdown + Start button
-        let header_h = 36.0;
-        let header_rect = Rect::from_xywh(bounds.min_x(), bounds.min_y(), bounds.width(), header_h);
-        scene.push_quad(
-            Quad::new(header_rect)
-                .with_background(theme.panel_bg)
-                .with_border_edges(theme.panel_border, Edges::new(0.0, 0.0, 1.0, 0.0)),
-        );
+        // 2. Header (height 28.0, matching Explorer / Search / Source Control / Extensions)
+        let header_h = 28.0;
 
         let header_title = if let Some(ref cname) = self.active_compound_name {
             format!("RUN AND DEBUG: [Compound] {cname} ▾")
@@ -1607,38 +1663,57 @@ impl View for DebugSidebarView {
         };
         let dropdown_btn = Rect::from_xywh(
             bounds.min_x() + 6.0,
-            bounds.min_y() + 6.0,
+            bounds.min_y() + 2.0,
             (bounds.width() - 42.0).max(40.0),
             24.0,
         );
         ui_targets.push((dropdown_btn, SidebarUiTarget::ToggleLaunchDropdown));
-        scene.push_text(GlyphRun::new(
-            header_title,
-            Point::new(bounds.min_x() + 12.0, bounds.min_y() + 10.0),
-            Rect::from_xywh(
-                bounds.min_x() + 12.0,
-                bounds.min_y() + 10.0,
-                (bounds.width() - 48.0).max(40.0),
-                font.line_height,
-            ),
-            theme.sidebar_header_fg,
-            font.font_size * 0.85,
-        ));
+        let title_y = bounds.min_y() + ((header_h - font.line_height) * 0.5).max(0.0);
+        scene.push_text(
+            GlyphRun::new(
+                header_title,
+                Point::new(bounds.min_x() + 12.0, title_y),
+                Rect::from_xywh(
+                    bounds.min_x() + 12.0,
+                    title_y,
+                    (bounds.width() - 48.0).max(40.0),
+                    font.line_height.min(header_h),
+                ),
+                theme.sidebar_header_fg,
+                font.font_size * 0.85,
+            )
+            .with_font_metrics(font),
+        );
 
-        let start_btn_rect = Rect::from_xywh(bounds.max_x() - 28.0, bounds.min_y() + 8.0, 20.0, 20.0);
+        let start_btn_rect = Rect::from_xywh(
+            bounds.max_x() - 28.0,
+            bounds.min_y() + ((header_h - 20.0) * 0.5).max(0.0),
+            20.0,
+            20.0,
+        );
         targets.push((
             start_btn_rect,
             DebugViewAction::StartDebugging {
                 config_index: self.active_launch_config_index,
             },
         ));
-        scene.push_text(GlyphRun::new(
-            "▶".to_string(),
-            Point::new(start_btn_rect.min_x() + 4.0, start_btn_rect.min_y() + 2.0),
+        let start_icon_sz = (font.font_size * 0.95).max(11.0);
+        let start_icon_w = measure_label_width("$(play)", font, start_icon_sz);
+        let _ = push_label_glyph_runs(
+            scene,
+            "$(play)",
+            Point::new(
+                start_btn_rect.min_x() + ((start_btn_rect.width() - start_icon_w) * 0.5).max(0.0),
+                start_btn_rect.min_y() + ((start_btn_rect.height() - font.line_height) * 0.5).max(0.0),
+            ),
             start_btn_rect,
+            font,
+            start_icon_sz,
             theme.editor_info_foreground,
-            font.font_size * 0.85,
-        ));
+            false,
+            false,
+            false,
+        );
 
         let body_top = bounds.min_y() + header_h;
         let body_rect = Rect::from_xywh(
@@ -1652,7 +1727,7 @@ impl View for DebugSidebarView {
         } else {
             0.0
         };
-        let start_y = body_top + 4.0 - safe_scroll;
+        let start_y = body_top - safe_scroll;
         let mut cur_y = start_y;
         let section_h = 24.0;
 
@@ -1665,30 +1740,36 @@ impl View for DebugSidebarView {
         // 3. Section: VARIABLES
         let var_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         targets.push((var_hdr_rect, DebugViewAction::ToggleVariables));
-        scene.push_quad(
-            Quad::new(var_hdr_rect)
-                .with_background(theme.chrome.side_section_bg)
-                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+        render_debug_section_header(
+            scene,
+            var_hdr_rect,
+            self.variables_collapsed,
+            "VARIABLES",
+            8.0,
+            theme,
+            font,
         );
-        let arrow = if self.variables_collapsed { "▶" } else { "▼" };
-        scene.push_text(GlyphRun::new(
-            format!("{} VARIABLES", arrow),
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, 150.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
         cur_y += section_h;
 
         if !self.variables_collapsed {
             for scope in &self.session.scopes {
-                scene.push_text(GlyphRun::new(
-                    scope.name.clone(),
-                    Point::new(bounds.min_x() + 16.0, cur_y + 2.0),
-                    Rect::from_xywh(bounds.min_x() + 16.0, cur_y + 2.0, 150.0, font.line_height),
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.8,
-                ));
+                let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                scene.push_text(
+                    GlyphRun::new(
+                        scope.name.clone(),
+                        Point::new(bounds.min_x() + 16.0, row_y),
+                        Rect::from_xywh(
+                            bounds.min_x() + 16.0,
+                            cur_y,
+                            (bounds.width() - 24.0).max(20.0),
+                            20.0,
+                        ),
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font)
+                    .with_style(true, false, false),
+                );
                 cur_y += 20.0;
 
                 let mut visited = HashSet::new();
@@ -1707,33 +1788,28 @@ impl View for DebugSidebarView {
             }
         }
 
-        cur_y += 6.0;
-
         // 4. Section: WATCH
         let watch_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         ui_targets.push((watch_hdr_rect, SidebarUiTarget::ToggleWatchSection));
-        scene.push_quad(
-            Quad::new(watch_hdr_rect)
-                .with_background(theme.chrome.side_section_bg)
-                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+        render_debug_section_header(
+            scene,
+            watch_hdr_rect,
+            self.watch.collapsed,
+            &format!("WATCH ({})", self.watch.expressions.len()),
+            28.0,
+            theme,
+            font,
         );
-        let w_arrow = if self.watch.collapsed { "▶" } else { "▼" };
-        scene.push_text(GlyphRun::new(
-            format!("{} WATCH ({})", w_arrow, self.watch.expressions.len()),
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, 160.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
         let add_watch_btn = Rect::from_xywh(bounds.max_x() - 24.0, cur_y + 3.0, 18.0, 18.0);
         ui_targets.push((add_watch_btn, SidebarUiTarget::AddWatchButton));
-        scene.push_text(GlyphRun::new(
-            "+".to_string(),
-            Point::new(add_watch_btn.min_x() + 4.0, add_watch_btn.min_y() + 1.0),
+        push_debug_centered_glyph(
+            scene,
+            "+",
             add_watch_btn,
             theme.sidebar_header_fg,
-            font.font_size * 0.85,
-        ));
+            font,
+            font.font_size * 0.9,
+        );
         cur_y += section_h;
 
         if !self.watch.collapsed {
@@ -1796,32 +1872,21 @@ impl View for DebugSidebarView {
                     if w.variables_reference > 0 {
                         let exp_r = Rect::from_xywh(bounds.min_x() + 8.0, cur_y, 16.0, 20.0);
                         ui_targets.push((exp_r, SidebarUiTarget::ToggleWatchExpand(w.id)));
-                        scene.push_text(GlyphRun::new(
-                            if w.expanded { "▾" } else { "▸" }.to_string(),
-                            Point::new(exp_r.min_x() + 2.0, cur_y + 2.0),
+                        push_debug_centered_glyph(
+                            scene,
+                            if w.expanded { "▾" } else { "▸" },
                             exp_r,
                             theme.sidebar_header_fg,
-                            font.font_size * 0.8,
-                        ));
+                            font,
+                            font.font_size * 0.85,
+                        );
                     }
                     let edit_btn = Rect::from_xywh(bounds.max_x() - 40.0, cur_y + 2.0, 16.0, 16.0);
                     ui_targets.push((edit_btn, SidebarUiTarget::EditWatchItem(w.id)));
-                    scene.push_text(GlyphRun::new(
-                        "✎".to_string(),
-                        Point::new(edit_btn.min_x() + 2.0, cur_y + 2.0),
-                        edit_btn,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.75,
-                    ));
+                    push_debug_centered_glyph(scene, "✎", edit_btn, theme.sidebar_header_fg, font, font.font_size * 0.78);
                     let del_btn = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 2.0, 16.0, 16.0);
                     ui_targets.push((del_btn, SidebarUiTarget::RemoveWatchItem(w.id)));
-                    scene.push_text(GlyphRun::new(
-                        "×".to_string(),
-                        Point::new(del_btn.min_x() + 3.0, cur_y + 1.0),
-                        del_btn,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.8,
-                    ));
+                    push_debug_centered_glyph(scene, "×", del_btn, theme.sidebar_header_fg, font, font.font_size * 0.82);
 
                     let line = format!("{}: {}", w.expression, w.display_value());
                     let color = if w.error.is_some() {
@@ -1829,36 +1894,44 @@ impl View for DebugSidebarView {
                     } else {
                         theme.editor_foreground
                     };
-                    scene.push_text(GlyphRun::new(
-                        line,
-                        Point::new(bounds.min_x() + 24.0, cur_y + 2.0),
-                        Rect::from_xywh(
-                            bounds.min_x() + 24.0,
-                            cur_y + 2.0,
-                            (bounds.width() - 68.0).max(20.0),
-                            font.line_height,
-                        ),
-                        color,
-                        font.font_size * 0.8,
-                    ));
+                    let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                    scene.push_text(
+                        GlyphRun::new(
+                            line,
+                            Point::new(bounds.min_x() + 24.0, row_y),
+                            Rect::from_xywh(
+                                bounds.min_x() + 24.0,
+                                cur_y,
+                                (bounds.width() - 68.0).max(20.0),
+                                20.0,
+                            ),
+                            color,
+                            font.font_size * 0.88,
+                        )
+                        .with_font_metrics(font),
+                    );
                 }
                 cur_y += 20.0;
 
                 if w.expanded && w.variables_reference > 0 {
                     if let Some(children) = self.watch.children_cache.get(&w.variables_reference) {
                         for child in children {
-                            scene.push_text(GlyphRun::new(
-                                format!("{}: {}", child.name, child.value),
-                                Point::new(bounds.min_x() + 36.0, cur_y + 2.0),
-                                Rect::from_xywh(
-                                    bounds.min_x() + 36.0,
-                                    cur_y + 2.0,
-                                    (bounds.width() - 44.0).max(20.0),
-                                    font.line_height,
-                                ),
-                                theme.editor_foreground,
-                                font.font_size * 0.78,
-                            ));
+                            let child_y = cur_y + ((18.0 - font.line_height) * 0.5).max(0.0);
+                            scene.push_text(
+                                GlyphRun::new(
+                                    format!("{}: {}", child.name, child.value),
+                                    Point::new(bounds.min_x() + 36.0, child_y),
+                                    Rect::from_xywh(
+                                        bounds.min_x() + 36.0,
+                                        cur_y,
+                                        (bounds.width() - 44.0).max(20.0),
+                                        18.0,
+                                    ),
+                                    theme.editor_foreground,
+                                    font.font_size * 0.85,
+                                )
+                                .with_font_metrics(font),
+                            );
                             cur_y += 18.0;
                         }
                     }
@@ -1866,24 +1939,18 @@ impl View for DebugSidebarView {
             }
         }
 
-        cur_y += 6.0;
-
         // 5. Section: CALL STACK (Multi-session & Multi-thread)
         let cs_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         targets.push((cs_hdr_rect, DebugViewAction::ToggleCallStack));
-        scene.push_quad(
-            Quad::new(cs_hdr_rect)
-                .with_background(theme.chrome.side_section_bg)
-                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
+        render_debug_section_header(
+            scene,
+            cs_hdr_rect,
+            self.callstack_collapsed,
+            "CALL STACK",
+            8.0,
+            theme,
+            font,
         );
-        let arrow = if self.callstack_collapsed { "▶" } else { "▼" };
-        scene.push_text(GlyphRun::new(
-            format!("{} CALL STACK", arrow),
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, 150.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
         cur_y += section_h;
 
         if !self.callstack_collapsed {
@@ -1894,13 +1961,17 @@ impl View for DebugSidebarView {
                     ui_targets.push((srect, SidebarUiTarget::ToggleSubSession(sub.id.clone())));
                     let status = if sub.is_paused { "Paused" } else { "Running" };
                     let s_arrow = if sub.expanded { "▾" } else { "▸" };
-                    scene.push_text(GlyphRun::new(
-                        format!("{} {} [{}]", s_arrow, sub.name, status),
-                        Point::new(bounds.min_x() + 10.0, cur_y + 2.0),
-                        srect,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.8,
-                    ));
+                    let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                    scene.push_text(
+                        GlyphRun::new(
+                            format!("{} {} [{}]", s_arrow, sub.name, status),
+                            Point::new(bounds.min_x() + 10.0, row_y),
+                            srect,
+                            theme.sidebar_header_fg,
+                            font.font_size * 0.88,
+                        )
+                        .with_font_metrics(font),
+                    );
                     cur_y += 20.0;
                     if sub.expanded {
                         for th in &sub.threads {
@@ -1925,30 +1996,35 @@ impl View for DebugSidebarView {
                                     }
                                 },
                             ));
-                            scene.push_text(GlyphRun::new(
-                                format!(
-                                    "Thread {}: {} ({})",
-                                    th.id,
-                                    th.name,
-                                    if paused { "Paused" } else { "Running" }
-                                ),
-                                Point::new(bounds.min_x() + 20.0, cur_y + 2.0),
-                                Rect::from_xywh(
-                                    bounds.min_x() + 20.0,
-                                    cur_y + 2.0,
-                                    (bounds.width() - 48.0).max(20.0),
-                                    font.line_height,
-                                ),
-                                theme.editor_foreground,
-                                font.font_size * 0.78,
-                            ));
-                            scene.push_text(GlyphRun::new(
-                                if paused { "▶" } else { "⏸" }.to_string(),
-                                Point::new(act_btn.min_x() + 3.0, cur_y + 2.0),
+                            let th_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                            scene.push_text(
+                                GlyphRun::new(
+                                    format!(
+                                        "Thread {}: {} ({})",
+                                        th.id,
+                                        th.name,
+                                        if paused { "Paused" } else { "Running" }
+                                    ),
+                                    Point::new(bounds.min_x() + 20.0, th_y),
+                                    Rect::from_xywh(
+                                        bounds.min_x() + 20.0,
+                                        cur_y,
+                                        (bounds.width() - 48.0).max(20.0),
+                                        20.0,
+                                    ),
+                                    theme.editor_foreground,
+                                    font.font_size * 0.85,
+                                )
+                                .with_font_metrics(font),
+                            );
+                            push_debug_centered_glyph(
+                                scene,
+                                if paused { "▶" } else { "⏸" },
                                 act_btn,
                                 theme.editor_info_foreground,
-                                font.font_size * 0.75,
-                            ));
+                                font,
+                                font.font_size * 0.78,
+                            );
                             cur_y += 20.0;
 
                             if let Some(frames) = sub.thread_frames.get(&th.id) {
@@ -1991,25 +2067,30 @@ impl View for DebugSidebarView {
                                             .unwrap_or_default(),
                                         frame.line
                                     );
-                                    scene.push_text(GlyphRun::new(
-                                        frame_text,
-                                        Point::new(bounds.min_x() + 30.0, cur_y + 3.0),
-                                        Rect::from_xywh(
-                                            bounds.min_x() + 30.0,
-                                            cur_y + 3.0,
-                                            (bounds.width() - 56.0).max(20.0),
-                                            font.line_height,
-                                        ),
-                                        theme.editor_foreground,
-                                        font.font_size * 0.78,
-                                    ));
-                                    scene.push_text(GlyphRun::new(
-                                        "↻".to_string(),
-                                        Point::new(restart_btn.min_x() + 3.0, cur_y + 3.0),
+                                    let fr_y = cur_y + ((22.0 - font.line_height) * 0.5).max(0.0);
+                                    scene.push_text(
+                                        GlyphRun::new(
+                                            frame_text,
+                                            Point::new(bounds.min_x() + 30.0, fr_y),
+                                            Rect::from_xywh(
+                                                bounds.min_x() + 30.0,
+                                                cur_y,
+                                                (bounds.width() - 56.0).max(20.0),
+                                                22.0,
+                                            ),
+                                            theme.editor_foreground,
+                                            font.font_size * 0.85,
+                                        )
+                                        .with_font_metrics(font),
+                                    );
+                                    push_debug_centered_glyph(
+                                        scene,
+                                        "↻",
                                         restart_btn,
                                         theme.editor_warning_foreground,
-                                        font.font_size * 0.75,
-                                    ));
+                                        font,
+                                        font.font_size * 0.78,
+                                    );
                                     cur_y += 22.0;
                                 }
                             }
@@ -2042,30 +2123,35 @@ impl View for DebugSidebarView {
                                 }
                             },
                         ));
-                        scene.push_text(GlyphRun::new(
-                            format!(
-                                "Thread {}: {} ({})",
-                                th.id,
-                                th.name,
-                                if paused { "Paused" } else { "Running" }
-                            ),
-                            Point::new(bounds.min_x() + 12.0, cur_y + 2.0),
-                            Rect::from_xywh(
-                                bounds.min_x() + 12.0,
-                                cur_y + 2.0,
-                                (bounds.width() - 40.0).max(20.0),
-                                font.line_height,
-                            ),
-                            theme.sidebar_header_fg,
-                            font.font_size * 0.78,
-                        ));
-                        scene.push_text(GlyphRun::new(
-                            if paused { "▶" } else { "⏸" }.to_string(),
-                            Point::new(act_btn.min_x() + 3.0, cur_y + 2.0),
+                        let th_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                        scene.push_text(
+                            GlyphRun::new(
+                                format!(
+                                    "Thread {}: {} ({})",
+                                    th.id,
+                                    th.name,
+                                    if paused { "Paused" } else { "Running" }
+                                ),
+                                Point::new(bounds.min_x() + 12.0, th_y),
+                                Rect::from_xywh(
+                                    bounds.min_x() + 12.0,
+                                    cur_y,
+                                    (bounds.width() - 40.0).max(20.0),
+                                    20.0,
+                                ),
+                                theme.sidebar_header_fg,
+                                font.font_size * 0.85,
+                            )
+                            .with_font_metrics(font),
+                        );
+                        push_debug_centered_glyph(
+                            scene,
+                            if paused { "▶" } else { "⏸" },
                             act_btn,
                             theme.editor_info_foreground,
-                            font.font_size * 0.75,
-                        ));
+                            font,
+                            font.font_size * 0.78,
+                        );
                         cur_y += 20.0;
                     }
                 }
@@ -2104,76 +2190,68 @@ impl View for DebugSidebarView {
                             .unwrap_or_default(),
                         frame.line
                     );
-                    scene.push_text(GlyphRun::new(
-                        frame_text,
-                        Point::new(bounds.min_x() + 16.0, cur_y + 3.0),
-                        Rect::from_xywh(
-                            bounds.min_x() + 16.0,
-                            cur_y + 3.0,
-                            (bounds.width() - 44.0).max(20.0),
-                            font.line_height,
-                        ),
-                        theme.editor_foreground,
-                        font.font_size * 0.8,
-                    ));
-                    scene.push_text(GlyphRun::new(
-                        "↻".to_string(),
-                        Point::new(restart_btn.min_x() + 3.0, cur_y + 3.0),
+                    let fr_y = cur_y + ((22.0 - font.line_height) * 0.5).max(0.0);
+                    scene.push_text(
+                        GlyphRun::new(
+                            frame_text,
+                            Point::new(bounds.min_x() + 16.0, fr_y),
+                            Rect::from_xywh(
+                                bounds.min_x() + 16.0,
+                                cur_y,
+                                (bounds.width() - 44.0).max(20.0),
+                                22.0,
+                            ),
+                            theme.editor_foreground,
+                            font.font_size * 0.88,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    push_debug_centered_glyph(
+                        scene,
+                        "↻",
                         restart_btn,
                         theme.editor_warning_foreground,
-                        font.font_size * 0.75,
-                    ));
+                        font,
+                        font.font_size * 0.78,
+                    );
                     cur_y += 22.0;
                 }
             }
         }
 
-        cur_y += 6.0;
-
         // 6. Section: BREAKPOINTS (Global toggle, Remove all, Exception, Function, Data, Source/Logpoint/Column)
         let bp_hdr_rect = Rect::from_xywh(bounds.min_x(), cur_y, bounds.width(), section_h);
         targets.push((bp_hdr_rect, DebugViewAction::ToggleBreakpoints));
-        scene.push_quad(Quad::new(bp_hdr_rect).with_background(theme.panel_bg));
-        let arrow = if self.breakpoints_collapsed { "▶" } else { "▼" };
         let bp_title = if self.breakpoints_state.global_enabled {
-            format!("{} BREAKPOINTS", arrow)
+            "BREAKPOINTS"
         } else {
-            format!("{} BREAKPOINTS (muted)", arrow)
+            "BREAKPOINTS (muted)"
         };
-        scene.push_text(GlyphRun::new(
+        render_debug_section_header(
+            scene,
+            bp_hdr_rect,
+            self.breakpoints_collapsed,
             bp_title,
-            Point::new(bounds.min_x() + 8.0, cur_y + 4.0),
-            Rect::from_xywh(bounds.min_x() + 8.0, cur_y + 4.0, 180.0, font.line_height),
-            theme.sidebar_header_fg,
-            font.font_size * 0.8,
-        ));
+            66.0,
+            theme,
+            font,
+        );
         let add_fn_btn = Rect::from_xywh(bounds.max_x() - 62.0, cur_y + 3.0, 18.0, 18.0);
         ui_targets.push((add_fn_btn, SidebarUiTarget::AddFunctionBreakpointButton));
-        scene.push_text(GlyphRun::new(
-            "+".to_string(),
-            Point::new(add_fn_btn.min_x() + 4.0, add_fn_btn.min_y() + 1.0),
-            add_fn_btn,
-            theme.sidebar_header_fg,
-            font.font_size * 0.82,
-        ));
+        push_debug_centered_glyph(scene, "+", add_fn_btn, theme.sidebar_header_fg, font, font.font_size * 0.88);
         let mute_btn = Rect::from_xywh(bounds.max_x() - 42.0, cur_y + 3.0, 18.0, 18.0);
         ui_targets.push((mute_btn, SidebarUiTarget::ToggleGlobalBreakpoints));
-        scene.push_text(GlyphRun::new(
-            if self.breakpoints_state.global_enabled { "◉" } else { "○" }.to_string(),
-            Point::new(mute_btn.min_x() + 3.0, mute_btn.min_y() + 1.0),
+        push_debug_centered_glyph(
+            scene,
+            if self.breakpoints_state.global_enabled { "◉" } else { "○" },
             mute_btn,
             theme.sidebar_header_fg,
-            font.font_size * 0.82,
-        ));
+            font,
+            font.font_size * 0.85,
+        );
         let clear_bp_btn = Rect::from_xywh(bounds.max_x() - 22.0, cur_y + 3.0, 18.0, 18.0);
         ui_targets.push((clear_bp_btn, SidebarUiTarget::RemoveAllBreakpoints));
-        scene.push_text(GlyphRun::new(
-            "×".to_string(),
-            Point::new(clear_bp_btn.min_x() + 4.0, clear_bp_btn.min_y() + 1.0),
-            clear_bp_btn,
-            theme.editor_error_foreground,
-            font.font_size * 0.82,
-        ));
+        push_debug_centered_glyph(scene, "×", clear_bp_btn, theme.editor_error_foreground, font, font.font_size * 0.88);
         cur_y += section_h;
 
         if !self.breakpoints_collapsed {
@@ -2259,18 +2337,22 @@ impl View for DebugSidebarView {
                     Some(c) => format!("{} {} [if {}]", chk, ef.label, c),
                     None => format!("{} {}", chk, ef.label),
                 };
-                scene.push_text(GlyphRun::new(
-                    label,
-                    Point::new(bounds.min_x() + 12.0, cur_y + 2.0),
-                    Rect::from_xywh(
-                        bounds.min_x() + 12.0,
-                        cur_y + 2.0,
-                        (bounds.width() - 24.0).max(20.0),
-                        font.line_height,
-                    ),
-                    theme.editor_foreground,
-                    font.font_size * 0.78,
-                ));
+                let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                scene.push_text(
+                    GlyphRun::new(
+                        label,
+                        Point::new(bounds.min_x() + 12.0, row_y),
+                        Rect::from_xywh(
+                            bounds.min_x() + 12.0,
+                            cur_y,
+                            (bounds.width() - 24.0).max(20.0),
+                            20.0,
+                        ),
+                        theme.editor_foreground,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
                 cur_y += 20.0;
             }
 
@@ -2285,25 +2367,23 @@ impl View for DebugSidebarView {
                 } else {
                     "[ ]"
                 };
-                scene.push_text(GlyphRun::new(
-                    format!("{} fn {}", chk, fbp.name),
-                    Point::new(bounds.min_x() + 12.0, cur_y + 2.0),
-                    Rect::from_xywh(
-                        bounds.min_x() + 12.0,
-                        cur_y + 2.0,
-                        (bounds.width() - 40.0).max(20.0),
-                        font.line_height,
-                    ),
-                    theme.editor_foreground,
-                    font.font_size * 0.78,
-                ));
-                scene.push_text(GlyphRun::new(
-                    "×".to_string(),
-                    Point::new(del_r.min_x() + 3.0, cur_y + 1.0),
-                    del_r,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.78,
-                ));
+                let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                scene.push_text(
+                    GlyphRun::new(
+                        format!("{} fn {}", chk, fbp.name),
+                        Point::new(bounds.min_x() + 12.0, row_y),
+                        Rect::from_xywh(
+                            bounds.min_x() + 12.0,
+                            cur_y,
+                            (bounds.width() - 40.0).max(20.0),
+                            20.0,
+                        ),
+                        theme.editor_foreground,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
+                push_debug_centered_glyph(scene, "×", del_r, theme.sidebar_header_fg, font, font.font_size * 0.82);
                 cur_y += 20.0;
             }
 
@@ -2318,25 +2398,23 @@ impl View for DebugSidebarView {
                 } else {
                     "[ ]"
                 };
-                scene.push_text(GlyphRun::new(
-                    format!("{} data {} ({})", chk, dbp.label, dbp.access_label()),
-                    Point::new(bounds.min_x() + 12.0, cur_y + 2.0),
-                    Rect::from_xywh(
-                        bounds.min_x() + 12.0,
-                        cur_y + 2.0,
-                        (bounds.width() - 40.0).max(20.0),
-                        font.line_height,
-                    ),
-                    theme.editor_foreground,
-                    font.font_size * 0.78,
-                ));
-                scene.push_text(GlyphRun::new(
-                    "×".to_string(),
-                    Point::new(del_r.min_x() + 3.0, cur_y + 1.0),
-                    del_r,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.78,
-                ));
+                let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                scene.push_text(
+                    GlyphRun::new(
+                        format!("{} data {} ({})", chk, dbp.label, dbp.access_label()),
+                        Point::new(bounds.min_x() + 12.0, row_y),
+                        Rect::from_xywh(
+                            bounds.min_x() + 12.0,
+                            cur_y,
+                            (bounds.width() - 40.0).max(20.0),
+                            20.0,
+                        ),
+                        theme.editor_foreground,
+                        font.font_size * 0.85,
+                    )
+                    .with_font_metrics(font),
+                );
+                push_debug_centered_glyph(scene, "×", del_r, theme.sidebar_header_fg, font, font.font_size * 0.82);
                 cur_y += 20.0;
             }
 
@@ -2378,36 +2456,28 @@ impl View for DebugSidebarView {
                         .map(ToString::to_string)
                         .unwrap_or_else(|| bp.path.clone());
                     let label = format!("{}:{}{}", fname, bp.line, bp.badge_suffix());
-                    scene.push_text(GlyphRun::new(
-                        label,
-                        Point::new(bounds.min_x() + 30.0, cur_y + 2.0),
-                        Rect::from_xywh(
-                            bounds.min_x() + 30.0,
-                            cur_y + 2.0,
-                            (bounds.width() - 74.0).max(20.0),
-                            font.line_height,
-                        ),
-                        if active {
-                            theme.editor_foreground
-                        } else {
-                            theme.editor_line_number
-                        },
-                        font.font_size * 0.8,
-                    ));
-                    scene.push_text(GlyphRun::new(
-                        "✎".to_string(),
-                        Point::new(edit_r.min_x() + 2.0, cur_y + 1.0),
-                        edit_r,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.78,
-                    ));
-                    scene.push_text(GlyphRun::new(
-                        "×".to_string(),
-                        Point::new(del_r.min_x() + 3.0, cur_y + 1.0),
-                        del_r,
-                        theme.sidebar_header_fg,
-                        font.font_size * 0.78,
-                    ));
+                    let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                    scene.push_text(
+                        GlyphRun::new(
+                            label,
+                            Point::new(bounds.min_x() + 30.0, row_y),
+                            Rect::from_xywh(
+                                bounds.min_x() + 30.0,
+                                cur_y,
+                                (bounds.width() - 74.0).max(20.0),
+                                20.0,
+                            ),
+                            if active {
+                                theme.editor_foreground
+                            } else {
+                                theme.editor_line_number
+                            },
+                            font.font_size * 0.88,
+                        )
+                        .with_font_metrics(font),
+                    );
+                    push_debug_centered_glyph(scene, "✎", edit_r, theme.sidebar_header_fg, font, font.font_size * 0.78);
+                    push_debug_centered_glyph(scene, "×", del_r, theme.sidebar_header_fg, font, font.font_size * 0.82);
                     cur_y += 20.0;
                 }
             } else {
@@ -2434,18 +2504,22 @@ impl View for DebugSidebarView {
                                 .map_or(path.as_str(), |n| n.to_str().unwrap_or("")),
                             bp.line
                         );
-                        scene.push_text(GlyphRun::new(
-                            label,
-                            Point::new(bounds.min_x() + 30.0, cur_y + 2.0),
-                            Rect::from_xywh(
-                                bounds.min_x() + 30.0,
-                                cur_y + 2.0,
-                                (bounds.width() - 40.0).max(20.0),
-                                font.line_height,
-                            ),
-                            theme.editor_foreground,
-                            font.font_size * 0.8,
-                        ));
+                        let row_y = cur_y + ((20.0 - font.line_height) * 0.5).max(0.0);
+                        scene.push_text(
+                            GlyphRun::new(
+                                label,
+                                Point::new(bounds.min_x() + 30.0, row_y),
+                                Rect::from_xywh(
+                                    bounds.min_x() + 30.0,
+                                    cur_y,
+                                    (bounds.width() - 40.0).max(20.0),
+                                    20.0,
+                                ),
+                                theme.editor_foreground,
+                                font.font_size * 0.88,
+                            )
+                            .with_font_metrics(font),
+                        );
                         cur_y += 20.0;
                     }
                 }
@@ -2528,13 +2602,17 @@ impl View for DebugSidebarView {
                     );
                 }
                 ui_targets.push((irect, SidebarUiTarget::SelectLaunchConfigItem(idx)));
-                scene.push_finite_text(GlyphRun::new(
-                    format!("{} ({})", cfg.name, cfg.adapter_type),
-                    Point::new(irect.min_x() + 8.0, iy + 3.0),
-                    irect,
-                    theme.editor_foreground,
-                    font.font_size * 0.82,
-                ));
+                let item_y = iy + ((item_h - font.line_height) * 0.5).max(0.0);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        format!("{} ({})", cfg.name, cfg.adapter_type),
+                        Point::new(irect.min_x() + 8.0, item_y),
+                        irect,
+                        theme.editor_foreground,
+                        font.font_size * 0.88,
+                    )
+                    .with_font_metrics(font),
+                );
                 iy += item_h;
             }
             for comp in &self.launch_compounds {
@@ -2548,25 +2626,33 @@ impl View for DebugSidebarView {
                     );
                 }
                 ui_targets.push((irect, SidebarUiTarget::SelectCompoundItem(comp.name.clone())));
-                scene.push_finite_text(GlyphRun::new(
-                    format!("[Compound] {}", comp.name),
-                    Point::new(irect.min_x() + 8.0, iy + 3.0),
-                    irect,
-                    theme.editor_info_foreground,
-                    font.font_size * 0.82,
-                ));
+                let item_y = iy + ((item_h - font.line_height) * 0.5).max(0.0);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        format!("[Compound] {}", comp.name),
+                        Point::new(irect.min_x() + 8.0, item_y),
+                        irect,
+                        theme.editor_info_foreground,
+                        font.font_size * 0.88,
+                    )
+                    .with_font_metrics(font),
+                );
                 iy += item_h;
             }
             if iy + item_h <= popup_rect.max_y() {
                 let add_r = Rect::from_xywh(popup_rect.min_x() + 2.0, iy, popup_rect.width() - 4.0, item_h);
                 ui_targets.push((add_r, SidebarUiTarget::AddLaunchConfigItem));
-                scene.push_finite_text(GlyphRun::new(
-                    "Add Configuration...".to_string(),
-                    Point::new(add_r.min_x() + 8.0, iy + 3.0),
-                    add_r,
-                    theme.sidebar_header_fg,
-                    font.font_size * 0.82,
-                ));
+                let item_y = iy + ((item_h - font.line_height) * 0.5).max(0.0);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        "Add Configuration...".to_string(),
+                        Point::new(add_r.min_x() + 8.0, item_y),
+                        add_r,
+                        theme.sidebar_header_fg,
+                        font.font_size * 0.88,
+                    )
+                    .with_font_metrics(font),
+                );
             }
         }
 
@@ -2588,7 +2674,7 @@ impl View for DebugSidebarView {
                     return EventResult::Ignored;
                 }
                 let content_h = *self.last_content_height.read();
-                let view_h = (bounds.height() - 36.0).max(0.0);
+                let view_h = (bounds.height() - 28.0).max(0.0);
                 let max_scroll = (content_h - view_h).max(0.0);
                 let safe = if self.scroll_top.is_finite() {
                     self.scroll_top.clamp(0.0, max_scroll)
@@ -4232,11 +4318,11 @@ mod tests {
         let mut scrolled_scene = Scene::new();
         sidebar.render(bounds, &theme, &font, &mut scrolled_scene);
 
-        // No body UI target may leak into the top 36px header region
+        // No body UI target may leak into the top 28px header region
         for (rect, target) in sidebar.ui_targets.read().iter() {
             if !matches!(target, SidebarUiTarget::ToggleLaunchDropdown) {
                 assert!(
-                    rect.min_y() >= bounds.min_y() + 36.0,
+                    rect.min_y() >= bounds.min_y() + 28.0,
                     "body target {:?} leaked into header at y={}",
                     target,
                     rect.min_y()
@@ -4245,7 +4331,7 @@ mod tests {
         }
 
         // Clicking launch dropdown in header opens dropdown and does NOT toggle Watch section
-        let dropdown_pt = Point::new(bounds.min_x() + 60.0, bounds.min_y() + 18.0);
+        let dropdown_pt = Point::new(bounds.min_x() + 60.0, bounds.min_y() + 14.0);
         assert!(!sidebar.watch.collapsed);
         assert!(!sidebar.launch_dropdown_open);
         assert_eq!(

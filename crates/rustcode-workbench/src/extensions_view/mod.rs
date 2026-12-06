@@ -2451,7 +2451,7 @@ impl ExtensionsSidebarView {
         scene.push_finite_quad(
             Quad::new(rect)
                 .with_background(theme.chrome.side_section_bg)
-                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 1.0, 0.0)),
+                .with_border_edges(theme.chrome.side_section_border, Edges::new(1.0, 0.0, 0.0, 0.0)),
         );
         let chevron = if collapsed {
             "$(chevron-right)"
@@ -2461,10 +2461,11 @@ impl ExtensionsSidebarView {
         let label = format!("{} {} ({})", chevron, title, count);
         let sz = (font.font_size * 0.82).max(10.0);
         let pill_reserve = if count > 0 { 32.0 } else { 8.0 };
+        let text_y = rect.min_y() + ((rect.height() - font.line_height) * 0.5).max(0.0);
         let _ = push_label_glyph_runs(
             scene,
             &label,
-            Point::new(rect.min_x() + 8.0, rect.min_y() + 4.0),
+            Point::new(rect.min_x() + 8.0, text_y),
             Rect::from_xywh(
                 rect.min_x() + 8.0,
                 rect.min_y() + 2.0,
@@ -2610,15 +2611,16 @@ impl View for ExtensionsSidebarView {
             icon_btn_sz,
         );
         let title_max_w = (refresh_rect.min_x() - bounds.min_x() - 16.0).max(20.0);
+        let title_y = cur_y + ((28.0 - font.line_height) * 0.5).max(0.0);
         scene.push_text(
             GlyphRun::new(
                 self.localizer.t("extensions.title", "EXTENSIONS"),
-                Point::new(bounds.min_x() + 12.0, cur_y + 6.0),
+                Point::new(bounds.min_x() + 12.0, title_y),
                 Rect::from_xywh(
                     bounds.min_x() + 12.0,
-                    cur_y + 6.0,
+                    title_y,
                     title_max_w,
-                    font.line_height,
+                    font.line_height.min(28.0),
                 ),
                 theme.sidebar_header_fg,
                 font.font_size * 0.85,

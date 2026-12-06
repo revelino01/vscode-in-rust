@@ -33,8 +33,8 @@ use rustcode_ext_host::testing::{
 };
 use rustcode_platform::accessibility::{AccessibleNode, AccessibleRole};
 use rustcode_platform::render::{
-    push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun, InputEvent, KeyCode, Point,
-    Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
+    measure_label_width, push_label_glyph_runs, Edges, EventResult, FontMetrics, GlyphRun,
+    InputEvent, KeyCode, Point, Quad, Rect, Rgba, Scene, View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use serde_json::Value;
@@ -1338,27 +1338,39 @@ impl TestingSidebarView {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_small_icon_btn(
     scene: &mut Scene,
     rect: Rect,
     bounds: Rect,
-    glyph: &str,
-    bg: Rgba,
+    label: &str,
+    bg: Option<Rgba>,
     fg: Rgba,
+    font: &FontMetrics,
     font_size: f32,
 ) {
     let clamped = rect.clamp_to_bounds(bounds);
     if clamped.width() <= 2.0 || clamped.height() <= 2.0 {
         return;
     }
-    scene.push_finite_quad(Quad::new(clamped).with_background(bg).with_corner_radius(2.0));
-    scene.push_finite_text(GlyphRun::new(
-        glyph.to_string(),
-        Point::new(clamped.min_x() + 3.0, clamped.min_y() + 1.0),
+    if let Some(bg) = bg {
+        scene.push_finite_quad(Quad::new(clamped).with_background(bg).with_corner_radius(3.0));
+    }
+    let w = measure_label_width(label, font, font_size);
+    let x = clamped.min_x() + ((clamped.width() - w) * 0.5).max(0.0);
+    let y = clamped.min_y() + ((clamped.height() - font.line_height) * 0.5).max(0.0);
+    let _ = push_label_glyph_runs(
+        scene,
+        label,
+        Point::new(x, y),
         clamped,
-        fg,
+        font,
         font_size,
-    ));
+        fg,
+        false,
+        false,
+        false,
+    );
 }
 
 impl View for TestingSidebarView {
@@ -1393,7 +1405,7 @@ impl View for TestingSidebarView {
                 .or(layout.cancel_rect)
                 .map(|r| r.min_x())
                 .unwrap_or(layout.run_all_rect.min_x());
-            let title_x = (layout.header_rect.min_x() + 10.0).min(layout.header_rect.max_x());
+            let title_x = (layout.header_rect.min_x() + 12.0).min(layout.header_rect.max_x());
             let title_y = layout.header_rect.min_y()
                 + ((layout.header_rect.height() - font.line_height) * 0.5).max(0.0);
             let title_w = (left_btn_x - title_x - 4.0).max(0.0);
@@ -1417,15 +1429,17 @@ impl View for TestingSidebarView {
                 );
             }
 
+            let hdr_icon_sz = (font.font_size * 0.95).max(11.0);
             if let Some(r) = layout.expand_all_rect {
                 draw_small_icon_btn(
                     scene,
                     r,
                     bounds,
-                    "+",
-                    theme.tab_inactive_bg,
-                    theme.tab_active_fg,
-                    font.font_size * 0.8,
+                    "$(expand-all)",
+                    None,
+                    theme.sidebar_header_fg,
+                    font,
+                    hdr_icon_sz,
                 );
             }
             if let Some(r) = layout.collapse_all_rect {
@@ -1433,10 +1447,11 @@ impl View for TestingSidebarView {
                     scene,
                     r,
                     bounds,
-                    "-",
-                    theme.tab_inactive_bg,
-                    theme.tab_active_fg,
-                    font.font_size * 0.8,
+                    "$(collapse-all)",
+                    None,
+                    theme.sidebar_header_fg,
+                    font,
+                    hdr_icon_sz,
                 );
             }
             if let Some(r) = layout.watch_rect {
@@ -1444,14 +1459,15 @@ impl View for TestingSidebarView {
                     scene,
                     r,
                     bounds,
-                    "W",
+                    "$(eye)",
+                    watch_global.then_some(theme.activity_bar_active_border),
                     if watch_global {
-                        theme.activity_bar_active_border
+                        theme.chrome.button_fg
                     } else {
-                        theme.tab_inactive_bg
+                        theme.sidebar_header_fg
                     },
-                    theme.tab_active_fg,
-                    font.font_size * 0.78,
+                    font,
+                    hdr_icon_sz,
                 );
             }
             if let Some(r) = layout.cancel_rect {
@@ -1459,38 +1475,34 @@ impl View for TestingSidebarView {
                     scene,
                     r,
                     bounds,
-                    "■",
-                    theme.editor_error_foreground.with_alpha(0.35),
+                    "$(debug-stop)",
+                    Some(theme.editor_error_foreground.with_alpha(0.25)),
                     theme.editor_error_foreground,
-                    font.font_size * 0.75,
+                    font,
+                    hdr_icon_sz,
                 );
             }
 
             if layout.run_all_rect.width() > 4.0 && layout.run_all_rect.height() > 4.0 {
+                let run_rect = layout.run_all_rect.clamp_to_bounds(bounds);
                 scene.push_finite_quad(
-                    Quad::new(layout.run_all_rect.clamp_to_bounds(bounds))
-                        .with_background(theme.command_palette_selected_bg)
-                        .with_corner_radius(3.0),
+                    Quad::new(run_rect)
+                        .with_background(theme.widgets.button_bg)
+                        .with_corner_radius(2.0),
                 );
-                let btn_x = (layout.run_all_rect.min_x() + 6.0).min(layout.run_all_rect.max_x());
-                let btn_y = layout.run_all_rect.min_y()
-                    + ((layout.run_all_rect.height() - font.line_height) * 0.5).max(0.0);
-                let br = Rect::from_xywh(
-                    btn_x,
-                    btn_y,
-                    (layout.run_all_rect.max_x() - btn_x).max(0.0),
-                    font.line_height.min(layout.run_all_rect.height()),
-                )
-                .clamp_to_bounds(layout.run_all_rect);
+                let run_sz = (font.font_size * 0.78).max(9.5);
+                let run_w = font.text_width_sized("Run All", run_sz);
+                let btn_x = run_rect.min_x() + ((run_rect.width() - run_w) * 0.5).max(0.0);
                 scene.push_finite_text(
                     GlyphRun::new(
                         "Run All".to_string(),
-                        Point::new(btn_x, btn_y),
-                        br,
-                        theme.activity_bar_fg,
-                        font.font_size * 0.85,
+                        Point::new(btn_x, run_rect.min_y()),
+                        run_rect,
+                        theme.chrome.button_fg,
+                        run_sz,
                     )
-                    .with_font_metrics(font),
+                    .with_font_metrics(font)
+                    .with_line_height(run_rect.height()),
                 );
             }
         }
@@ -1698,15 +1710,17 @@ impl View for TestingSidebarView {
                 }
 
                 // Inline per-test / suite action buttons
+                let row_icon_sz = (font.font_size * 0.85).max(10.0);
                 if let Some(r) = item_layout.run_btn_rect {
                     draw_small_icon_btn(
                         scene,
                         r,
                         bounds,
-                        "▶",
-                        theme.tab_inactive_bg,
+                        "$(play)",
+                        None,
                         theme.editor_info_foreground,
-                        font.font_size * 0.68,
+                        font,
+                        row_icon_sz,
                     );
                 }
                 if let Some(r) = item_layout.cancel_btn_rect {
@@ -1714,10 +1728,11 @@ impl View for TestingSidebarView {
                         scene,
                         r,
                         bounds,
-                        "■",
-                        theme.editor_error_foreground.with_alpha(0.25),
+                        "$(debug-stop)",
+                        Some(theme.editor_error_foreground.with_alpha(0.25)),
                         theme.editor_error_foreground,
-                        font.font_size * 0.68,
+                        font,
+                        row_icon_sz,
                     );
                 }
                 if let Some(r) = item_layout.debug_btn_rect {
@@ -1725,10 +1740,11 @@ impl View for TestingSidebarView {
                         scene,
                         r,
                         bounds,
-                        "D",
-                        theme.tab_inactive_bg,
+                        "$(debug-start)",
+                        None,
                         theme.editor_warning_foreground,
-                        font.font_size * 0.68,
+                        font,
+                        row_icon_sz,
                     );
                 }
                 if let Some(r) = item_layout.watch_btn_rect {
@@ -1736,14 +1752,15 @@ impl View for TestingSidebarView {
                         scene,
                         r,
                         bounds,
-                        "W",
+                        "$(eye)",
+                        row.is_watched.then_some(theme.activity_bar_active_border),
                         if row.is_watched {
-                            theme.activity_bar_active_border
+                            theme.chrome.button_fg
                         } else {
-                            theme.tab_inactive_bg
+                            theme.sidebar_header_fg
                         },
-                        theme.tab_active_fg,
-                        font.font_size * 0.68,
+                        font,
+                        row_icon_sz,
                     );
                 }
 
@@ -1780,25 +1797,44 @@ impl View for TestingSidebarView {
         if let Some(ch) = layout.coverage_header_rect {
             let totals = self.coverage_totals();
             let expanded = self.state.read().coverage_section_expanded;
-            let chev = if expanded { "▾" } else { "▸" };
+            let chev = if expanded {
+                "$(chevron-down)"
+            } else {
+                "$(chevron-right)"
+            };
+            let clamped_ch = ch.clamp_to_bounds(bounds);
             scene.push_finite_quad(
-                Quad::new(ch.clamp_to_bounds(bounds))
-                    .with_background(theme.panel_bg)
-                    .with_border_edges(theme.panel_border, Edges::new(1.0, 0.0, 1.0, 0.0)),
+                Quad::new(clamped_ch)
+                    .with_background(theme.chrome.side_section_bg)
+                    .with_border_edges(
+                        theme.chrome.side_section_border,
+                        Edges::new(1.0, 0.0, 0.0, 0.0),
+                    ),
             );
-            scene.push_finite_text(GlyphRun::new(
-                format!(
+            let ch_text_y = ch.min_y() + ((ch.height() - font.line_height) * 0.5).max(0.0);
+            let _ = push_label_glyph_runs(
+                scene,
+                &format!(
                     "{} TEST COVERAGE  {:.1}% ({}/{})",
                     chev,
                     totals.statement_percent(),
                     totals.statement_covered,
                     totals.statement_total
                 ),
-                Point::new(ch.min_x() + 8.0, ch.min_y() + 3.0),
-                ch,
+                Point::new(ch.min_x() + 8.0, ch_text_y),
+                Rect::from_xywh(
+                    ch.min_x() + 8.0,
+                    ch.min_y(),
+                    (ch.width() - 16.0).max(0.0),
+                    ch.height(),
+                ),
+                font,
+                (font.font_size * 0.82).max(10.0),
                 theme.sidebar_header_fg,
-                font.font_size * 0.78,
-            ));
+                true,
+                false,
+                false,
+            );
             for (crow, cr) in &layout.coverage_rows {
                 let pct_color = if crow.coverage_percent >= 80.0 {
                     Rgba::rgb(0.24, 0.80, 0.45)
@@ -1809,17 +1845,21 @@ impl View for TestingSidebarView {
                 };
                 let indent = 10.0 + crow.depth as f32 * 10.0;
                 let line = format!("{}  {:.0}%", crow.label, crow.coverage_percent);
-                scene.push_finite_text(GlyphRun::new(
-                    line,
-                    Point::new((cr.min_x() + indent).min(cr.max_x()), cr.min_y() + 2.0),
-                    *cr,
-                    if crow.is_folder {
-                        theme.sidebar_header_fg
-                    } else {
-                        pct_color
-                    },
-                    font.font_size * 0.78,
-                ));
+                let row_y = cr.min_y() + ((cr.height() - font.line_height) * 0.5).max(0.0);
+                scene.push_finite_text(
+                    GlyphRun::new(
+                        line,
+                        Point::new((cr.min_x() + indent).min(cr.max_x()), row_y),
+                        *cr,
+                        if crow.is_folder {
+                            theme.sidebar_header_fg
+                        } else {
+                            pct_color
+                        },
+                        font.font_size * 0.88,
+                    )
+                    .with_font_metrics(font),
+                );
             }
         }
     }

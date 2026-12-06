@@ -9615,6 +9615,8 @@ impl WorkbenchWindow {
             }
             ExtensionsViewAction::Refresh => {
                 self.view.extensions_view.refresh_installed();
+                self.hydrate_installed_extension_icons();
+                self.marketplace_jobs.clear_attempted_icon_fetches();
                 if self.background_marketplace {
                     let q = self.view.extensions_view.search_query.clone();
                     self.request_marketplace_search(&q);

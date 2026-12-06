@@ -2384,6 +2384,32 @@ impl ExtensionsSidebarView {
         )
     }
 
+    /// Draw a single-line pill/badge/button label centered horizontally and vertically inside `rect`.
+    /// Sets `GlyphRun::line_height` to `rect.height()` so smaller labels don't inherit the full UI
+    /// `font.line_height` and sink toward the bottom edge of compact badges/buttons.
+    fn push_centered_pill_text(
+        scene: &mut Scene,
+        text: impl Into<String>,
+        rect: Rect,
+        color: Rgba,
+        font: &FontMetrics,
+        font_size: f32,
+        bold: bool,
+    ) {
+        if !rect.is_finite_positive() {
+            return;
+        }
+        let text = text.into();
+        let text_w = font.measure_styled_text(&text, &font.font_family, font_size, bold, false);
+        let x = rect.min_x() + ((rect.width() - text_w) * 0.5).max(0.0);
+        scene.push_finite_text(
+            GlyphRun::new(text, Point::new(x, rect.min_y()), rect, color, font_size)
+                .with_font_metrics(font)
+                .with_line_height(rect.height())
+                .with_style(bold, false, false),
+        );
+    }
+
     fn render_row_badge(
         &self,
         scene: &mut Scene,
@@ -2402,20 +2428,14 @@ impl ExtensionsSidebarView {
         let (bg, monogram) = extension_badge_style(ext_id, display_name);
         scene.push_finite_quad(Quad::new(rect).with_background(bg).with_corner_radius(6.0));
         let mono_sz = (font.font_size * 0.96).max(10.0);
-        let mono_w = font.text_width_sized(&monogram, mono_sz);
-        scene.push_finite_text(
-            GlyphRun::new(
-                monogram,
-                Point::new(
-                    rect.min_x() + ((badge_sz - mono_w) * 0.5).max(2.0),
-                    rect.min_y() + ((badge_sz - font.line_height) * 0.5).max(2.0),
-                ),
-                rect,
-                Rgba::new(1.0, 1.0, 1.0, 1.0),
-                mono_sz,
-            )
-            .with_font_metrics(font)
-            .with_style(true, false, false),
+        Self::push_centered_pill_text(
+            scene,
+            monogram,
+            rect,
+            Rgba::new(1.0, 1.0, 1.0, 1.0),
+            font,
+            mono_sz,
+            true,
         );
     }
 
@@ -2476,19 +2496,14 @@ impl ExtensionsSidebarView {
                     .with_background(theme.activity_bar_badge_bg)
                     .with_corner_radius(8.0),
             );
-            let tw = font.text_width_sized(&cnt_str, badge_sz);
-            scene.push_finite_text(
-                GlyphRun::new(
-                    cnt_str,
-                    Point::new(
-                        badge_rect.min_x() + ((bw - tw) * 0.5).max(3.0),
-                        badge_rect.min_y() + 1.5,
-                    ),
-                    badge_rect,
-                    theme.activity_bar_badge_fg,
-                    badge_sz,
-                )
-                .with_font_metrics(font),
+            Self::push_centered_pill_text(
+                scene,
+                cnt_str,
+                badge_rect,
+                theme.activity_bar_badge_fg,
+                font,
+                badge_sz,
+                false,
             );
         }
     }
@@ -3234,15 +3249,14 @@ impl View for ExtensionsSidebarView {
                                     .with_border(theme.panel_border, 1.0)
                                     .with_corner_radius(2.0),
                             );
-                            scene.push_text(
-                                GlyphRun::new(
-                                    toggle_label.to_string(),
-                                    Point::new(toggle_rect.min_x() + 5.0, btn_y + 2.0),
-                                    toggle_rect,
-                                    theme.chrome.button_secondary_fg,
-                                    btn_sz,
-                                )
-                                .with_font_metrics(font),
+                            Self::push_centered_pill_text(
+                                scene,
+                                toggle_label,
+                                toggle_rect,
+                                theme.chrome.button_secondary_fg,
+                                font,
+                                btn_sz,
+                                false,
                             );
                             let toggle_target = if item.enabled {
                                 ExtensionsClickTarget::DisableBtn(item.id.clone())
@@ -3261,15 +3275,14 @@ impl View for ExtensionsSidebarView {
                                     .with_border(theme.editor_error_foreground, 1.0)
                                     .with_corner_radius(2.0),
                             );
-                            scene.push_text(
-                                GlyphRun::new(
-                                    uninst_label.to_string(),
-                                    Point::new(uninst_rect.min_x() + 5.0, btn_y + 2.0),
-                                    uninst_rect,
-                                    theme.editor_error_foreground,
-                                    btn_sz,
-                                )
-                                .with_font_metrics(font),
+                            Self::push_centered_pill_text(
+                                scene,
+                                uninst_label,
+                                uninst_rect,
+                                theme.editor_error_foreground,
+                                font,
+                                btn_sz,
+                                false,
                             );
                             Self::push_clipped_target(
                                 &mut targets,
@@ -3290,15 +3303,14 @@ impl View for ExtensionsSidebarView {
                                             .with_border(theme.panel_border, 1.0)
                                             .with_corner_radius(2.0),
                                     );
-                                    scene.push_text(
-                                        GlyphRun::new(
-                                            ws_lbl.to_string(),
-                                            Point::new(ws_rect.min_x() + 4.0, btn_y + 2.0),
-                                            ws_rect,
-                                            theme.chrome.button_secondary_fg,
-                                            btn_sz,
-                                        )
-                                        .with_font_metrics(font),
+                                    Self::push_centered_pill_text(
+                                        scene,
+                                        ws_lbl,
+                                        ws_rect,
+                                        theme.chrome.button_secondary_fg,
+                                        font,
+                                        btn_sz,
+                                        false,
                                     );
                                     Self::push_clipped_target(
                                         &mut targets,
@@ -3325,15 +3337,14 @@ impl View for ExtensionsSidebarView {
                                             .with_background(theme.widgets.button_bg)
                                             .with_corner_radius(2.0),
                                     );
-                                    scene.push_text(
-                                        GlyphRun::new(
-                                            upd_label.to_string(),
-                                            Point::new(upd_rect.min_x() + 5.0, btn_y + 2.0),
-                                            upd_rect,
-                                            theme.chrome.button_fg,
-                                            btn_sz,
-                                        )
-                                        .with_font_metrics(font),
+                                    Self::push_centered_pill_text(
+                                        scene,
+                                        upd_label,
+                                        upd_rect,
+                                        theme.chrome.button_fg,
+                                        font,
+                                        btn_sz,
+                                        false,
                                     );
                                     Self::push_clipped_target(
                                         &mut targets,
@@ -3477,15 +3488,14 @@ impl View for ExtensionsSidebarView {
                                     .with_background(theme.widgets.button_bg)
                                     .with_corner_radius(2.0),
                             );
-                            scene.push_text(
-                                GlyphRun::new(
-                                    "Install".to_string(),
-                                    Point::new(btn_rect.min_x() + 6.0, btn_y + 2.0),
-                                    btn_rect,
-                                    theme.chrome.button_fg,
-                                    sz,
-                                )
-                                .with_font_metrics(font),
+                            Self::push_centered_pill_text(
+                                scene,
+                                "Install",
+                                btn_rect,
+                                theme.chrome.button_fg,
+                                font,
+                                sz,
+                                false,
                             );
                             Self::push_clipped_target(
                                 &mut targets,
@@ -3702,26 +3712,24 @@ impl View for ExtensionsSidebarView {
                                         .with_background(theme.widgets.button_secondary_bg)
                                         .with_corner_radius(2.0),
                                 );
-                                scene.push_text(
-                                    GlyphRun::new(
-                                        "Installing...".to_string(),
-                                        Point::new(btn_rect.min_x() + 6.0, btn_y + 2.0),
-                                        btn_rect,
-                                        theme.tab_inactive_fg,
-                                        btn_sz,
-                                    )
-                                    .with_font_metrics(font),
+                                Self::push_centered_pill_text(
+                                    scene,
+                                    "Installing...",
+                                    btn_rect,
+                                    theme.tab_inactive_fg,
+                                    font,
+                                    btn_sz,
+                                    false,
                                 );
                             } else if item.is_installed {
-                                scene.push_text(
-                                    GlyphRun::new(
-                                        "Installed".to_string(),
-                                        Point::new(btn_rect.min_x() + 4.0, btn_y + 2.0),
-                                        btn_rect,
-                                        theme.editor_info_foreground,
-                                        btn_sz,
-                                    )
-                                    .with_font_metrics(font),
+                                Self::push_centered_pill_text(
+                                    scene,
+                                    "Installed",
+                                    btn_rect,
+                                    theme.editor_info_foreground,
+                                    font,
+                                    btn_sz,
+                                    false,
                                 );
                             } else {
                                 let is_pack = self.has_pack_or_dependencies(&item.id);
@@ -3742,19 +3750,14 @@ impl View for ExtensionsSidebarView {
                                         .with_background(theme.widgets.button_bg)
                                         .with_corner_radius(2.0),
                                 );
-                                let lbl_w = font.text_width_sized(install_lbl, btn_sz);
-                                scene.push_text(
-                                    GlyphRun::new(
-                                        install_lbl.to_string(),
-                                        Point::new(
-                                            draw_rect.min_x() + ((draw_w - lbl_w) * 0.5).max(4.0),
-                                            btn_y + 2.0,
-                                        ),
-                                        draw_rect,
-                                        theme.chrome.button_fg,
-                                        btn_sz,
-                                    )
-                                    .with_font_metrics(font),
+                                Self::push_centered_pill_text(
+                                    scene,
+                                    install_lbl,
+                                    draw_rect,
+                                    theme.chrome.button_fg,
+                                    font,
+                                    btn_sz,
+                                    false,
                                 );
                                 let click_target = if is_pack {
                                     ExtensionsClickTarget::InstallPackBtn {
@@ -3808,15 +3811,14 @@ impl View for ExtensionsSidebarView {
                                     .with_corner_radius(2.0),
                             );
                             let sz = (font.font_size * 0.76).max(9.0);
-                            scene.push_finite_text(
-                                GlyphRun::new(
-                                    lm_lbl,
-                                    Point::new(lm_rect.min_x() + 10.0, more_y + 4.0),
-                                    lm_rect,
-                                    theme.chrome.button_secondary_fg,
-                                    sz,
-                                )
-                                .with_font_metrics(font),
+                            Self::push_centered_pill_text(
+                                scene,
+                                lm_lbl,
+                                lm_rect,
+                                theme.chrome.button_secondary_fg,
+                                font,
+                                sz,
+                                false,
                             );
                             if !self.is_loading_more {
                                 Self::push_clipped_target(
@@ -5335,5 +5337,61 @@ mod tests {
         assert!(scene_prof.contains_text("TOP CPU SAMPLES"));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn test_extensions_sidebar_count_badges_and_buttons_are_centered() {
+        let mut view = ExtensionsSidebarView::new();
+        view.set_recommended_extensions(vec![
+            "ms-python.python".to_string(),
+            "esbenp.prettier-vscode".to_string(),
+        ]);
+        let bounds = Rect::from_xywh(0.0, 0.0, 320.0, 720.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_ui();
+        let mut scene = Scene::new();
+        view.render(bounds, &theme, &font, &mut scene);
+
+        // Recommended count badge ("2") is centered vertically & horizontally inside its 16px pill.
+        let rec_badge = scene
+            .glyph_runs()
+            .into_iter()
+            .find(|g| g.text == "2" && (g.bounds.height() - 16.0).abs() < 0.1)
+            .expect("expected RECOMMENDED count badge run");
+        let badge_w = font.measure_styled_text("2", &font.font_family, rec_badge.font_size, false, false);
+        assert_eq!(rec_badge.line_height, Some(rec_badge.bounds.height()));
+        assert!((rec_badge.origin.y - rec_badge.bounds.min_y()).abs() < 0.01);
+        let expected_bx = rec_badge.bounds.min_x() + (rec_badge.bounds.width() - badge_w) * 0.5;
+        assert!(
+            (rec_badge.origin.x - expected_bx).abs() < 0.1,
+            "badge x={} expected centered x={}",
+            rec_badge.origin.x,
+            expected_bx
+        );
+
+        // Every visible "Install" button (recommended + marketplace) is centered on both axes.
+        let install_runs: Vec<_> = scene
+            .glyph_runs()
+            .into_iter()
+            .filter(|g| g.text == "Install")
+            .collect();
+        assert!(
+            install_runs.len() >= 3,
+            "expected recommended and marketplace Install buttons, found {}",
+            install_runs.len()
+        );
+        for run in install_runs {
+            let tw = font.measure_styled_text("Install", &font.font_family, run.font_size, false, false);
+            let expected_x = run.bounds.min_x() + (run.bounds.width() - tw) * 0.5;
+            assert!(
+                (run.origin.x - expected_x).abs() < 0.1,
+                "Install x={} expected centered x={} in {:?}",
+                run.origin.x,
+                expected_x,
+                run.bounds
+            );
+            assert!((run.origin.y - run.bounds.min_y()).abs() < 0.01);
+            assert_eq!(run.line_height, Some(run.bounds.height()));
+        }
     }
 }

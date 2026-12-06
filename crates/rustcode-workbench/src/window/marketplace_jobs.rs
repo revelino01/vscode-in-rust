@@ -57,8 +57,12 @@ pub(super) struct PackInstallJobOutcome {
 
 pub(super) struct IconFetchOutcome {
     pub extension_id: String,
+    pub metadata: Option<ExtensionMetadata>,
     pub result: Result<(Vec<u8>, String), String>,
 }
+
+/// Cap parallel sidebar icon fetch threads so opening the Extensions view stays lightweight.
+const MAX_CONCURRENT_ICON_FETCHES: usize = 6;
 
 pub(super) struct ScheduledUpdateOutcome {
     pub scheduler: ExtensionUpdateScheduler,
@@ -141,6 +145,7 @@ pub(super) struct MarketplaceJobs {
     installs: HashMap<String, PendingJob<InstallJobOutcome>>,
     pack_installs: HashMap<String, PendingJob<PackInstallJobOutcome>>,
     icon_fetches: HashMap<String, PendingJob<IconFetchOutcome>>,
+    attempted_icon_fetches: HashSet<String>,
     update_check: Option<PendingJob<Result<Vec<ExtensionUpdateAvailable>, String>>>,
     scheduled_update: Option<PendingJob<ScheduledUpdateOutcome>>,
     update_scheduler: Option<ExtensionUpdateScheduler>,
@@ -618,32 +623,99 @@ impl MarketplaceJobs {
         true
     }
 
+    pub fn clear_attempted_icon_fetches(&mut self) {
+        self.attempted_icon_fetches.clear();
+    }
+
+    pub fn active_icon_fetch_count(&self) -> usize {
+        self.icon_fetches.len()
+    }
+
+    pub fn icon_fetch_in_flight_or_attempted(&self, id: &str) -> bool {
+        let key = id.trim().to_ascii_lowercase();
+        self.icon_fetches.contains_key(&key) || self.attempted_icon_fetches.contains(&key)
+    }
+
     pub fn spawn_icon_fetch(
         &mut self,
         client: Arc<MarketplaceClient>,
-        cache_dir: PathBuf,
+        cache_dir: Option<PathBuf>,
         meta: ExtensionMetadata,
     ) {
         let ext_id = meta.id();
-        let key = ext_id.to_ascii_lowercase();
+        let key = ext_id.trim().to_ascii_lowercase();
         if key.is_empty() || self.icon_fetches.contains_key(&key) {
             return;
         }
+        self.attempted_icon_fetches.insert(key.clone());
         let wake = self.wake_callback.clone();
         self.icon_fetches.insert(
             key,
             PendingJob::spawn_with_wake(wake, move || {
-                let res = run_async_on_worker(async move {
-                    let cache = ExtensionIconCache::new(cache_dir);
-                    cache
-                        .get_or_fetch(&client, &meta)
-                        .await
-                        .map(|ci| (ci.bytes, ci.format.mime_type().to_string()))
-                        .map_err(|e| e.to_string())
-                })
-                .and_then(|inner| inner);
+                async fn fetch_with_optional_cache(
+                    client: &MarketplaceClient,
+                    cache_dir: Option<&Path>,
+                    meta: &ExtensionMetadata,
+                ) -> Result<(Vec<u8>, String), String> {
+                    if let Some(dir) = cache_dir {
+                        ExtensionIconCache::new(dir.to_path_buf())
+                            .get_or_fetch(client, meta)
+                            .await
+                            .map(|ci| (ci.bytes, ci.format.mime_type().to_string()))
+                            .map_err(|e| e.to_string())
+                    } else {
+                        client
+                            .download_extension_icon(meta)
+                            .await
+                            .map(|(b, ct)| (b, ct.unwrap_or_default()))
+                            .map_err(|e| e.to_string())
+                    }
+                }
+
+                let (fresh_meta, res) = match run_async_on_worker(async move {
+                    let has_usable_direct = meta.icon_url().is_some()
+                        && !meta.version.is_empty()
+                        && meta.version != "0.0.0";
+                    let initial = if has_usable_direct {
+                        Some(fetch_with_optional_cache(&client, cache_dir.as_deref(), &meta).await)
+                    } else {
+                        None
+                    };
+                    if let Some(Ok(ok)) = initial {
+                        return (None, Ok(ok));
+                    }
+                    // Curated offline entries or stubs may have a missing or stale icon URL (e.g. 404);
+                    // resolve current metadata from Open VSX once, matching `spawn_detail_fetch`.
+                    if !meta.namespace.is_empty() && !meta.name.is_empty() {
+                        if let Ok(fresh) = client
+                            .get_extension_metadata(&meta.namespace, &meta.name)
+                            .await
+                        {
+                            if fresh.icon_url().is_some() {
+                                let fetched =
+                                    fetch_with_optional_cache(&client, cache_dir.as_deref(), &fresh)
+                                        .await;
+                                return (Some(fresh), fetched);
+                            }
+                            return (
+                                Some(fresh),
+                                Err(format!("No icon URL for extension '{}'", meta.id())),
+                            );
+                        }
+                    }
+                    (
+                        None,
+                        initial.unwrap_or_else(|| {
+                            Err(format!("No icon URL for extension '{}'", meta.id()))
+                        }),
+                    )
+                }) {
+                    Ok(pair) => pair,
+                    Err(e) => (None, Err(e)),
+                };
                 IconFetchOutcome {
                     extension_id: ext_id,
+                    metadata: fresh_meta,
                     result: res,
                 }
             }),
@@ -981,6 +1053,17 @@ impl WorkbenchWindow {
             if changelog_md.is_none() {
                 detail_view.changelog_md =
                     read_local_extension_doc(&ext.root_dir, CHANGELOG_CANDIDATES);
+            }
+        }
+        if detail_view.icon_image.is_none() {
+            if let Some(img) = self
+                .view
+                .extensions_view
+                .icon_images
+                .get(&id.trim().to_ascii_lowercase())
+                .cloned()
+            {
+                detail_view.icon_image = Some(img);
             }
         }
         if detail_view.icon_image.is_none() {
@@ -1800,7 +1883,8 @@ impl WorkbenchWindow {
                                 }
                             }
                         } else {
-                            self.marketplace_jobs.spawn_icon_fetch(client, cache_dir, meta);
+                            self.marketplace_jobs
+                                .spawn_icon_fetch(client, Some(cache_dir), meta);
                         }
                     }
                 }
@@ -2074,6 +2158,9 @@ impl WorkbenchWindow {
 
         // 4b. Collect completed icon cache fetches
         for icon_res in self.marketplace_jobs.poll_icon_fetches() {
+            if let Some(meta) = icon_res.metadata {
+                self.view.extensions_view.cache_metadata(meta);
+            }
             if let Ok((bytes, mime)) = icon_res.result {
                 let ct = if mime.is_empty() { None } else { Some(mime.as_str()) };
                 if self
@@ -2181,6 +2268,111 @@ impl WorkbenchWindow {
         if let Some(sched_res) = self.marketplace_jobs.poll_scheduled_update() {
             changed = true;
             self.apply_scheduled_update_report(sched_res.report, sched_res.notifications);
+        }
+
+        // 7. Hydrate cached icons and enqueue bounded background icon fetches for sidebar rows
+        if ext_sidebar_visible && self.prefetch_sidebar_extension_icons() {
+            changed = true;
+        }
+
+        changed
+    }
+
+    /// Hydrate disk-cached extension icons synchronously and enqueue up to
+    /// `MAX_CONCURRENT_ICON_FETCHES` background fetches for visible `RECOMMENDED` and
+    /// `MARKETPLACE` sidebar rows that don't have icons loaded yet.
+    pub(super) fn prefetch_sidebar_extension_icons(&mut self) -> bool {
+        let mut changed = false;
+        let cache_dir = self
+            .view
+            .extensions_view
+            .installer
+            .as_ref()
+            .map(|inst| inst.icon_cache_dir());
+        let allow_remote = self.background_marketplace
+            && !self.view.extensions_view.is_offline_fallback
+            && !self.marketplace_jobs.has_active_search();
+        let client_opt = if allow_remote {
+            self.view.extensions_view.effective_client()
+        } else {
+            None
+        };
+
+        let mut candidates: Vec<(String, String, String, String)> = Vec::new();
+        let mut seen = HashSet::new();
+        if !self.view.extensions_view.recommended_collapsed {
+            for item in self.view.extensions_view.filtered_recommended() {
+                let key = item.id.trim().to_ascii_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    candidates.push((item.id, item.namespace, item.name, item.version));
+                }
+            }
+        }
+        if !self.view.extensions_view.marketplace_collapsed {
+            for item in self.view.extensions_view.filtered_marketplace() {
+                let key = item.id.trim().to_ascii_lowercase();
+                if !key.is_empty() && seen.insert(key) {
+                    candidates.push((
+                        item.id.clone(),
+                        item.namespace.clone(),
+                        item.name.clone(),
+                        item.version.clone(),
+                    ));
+                }
+            }
+        }
+
+        for (id, namespace, name, version) in candidates {
+            let key = id.trim().to_ascii_lowercase();
+            if self.view.extensions_view.icon_images.contains_key(&key) {
+                continue;
+            }
+            let meta = self
+                .view
+                .extensions_view
+                .cached_metadata(&id)
+                .cloned()
+                .unwrap_or_else(|| ExtensionMetadata {
+                    namespace,
+                    name,
+                    version,
+                    ..Default::default()
+                });
+            if let Some(dir) = cache_dir.as_ref() {
+                if !meta.version.is_empty() && meta.version != "0.0.0" {
+                    if let Some(cached) =
+                        ExtensionIconCache::new(dir.clone()).get_cached(&meta.id(), &meta.version)
+                    {
+                        if self
+                            .view
+                            .extensions_view
+                            .set_extension_icon_bytes(
+                                &id,
+                                &cached.bytes,
+                                Some(cached.format.mime_type()),
+                            )
+                            .is_ok()
+                        {
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            let Some(client) = client_opt.as_ref() else {
+                continue;
+            };
+            if self.marketplace_jobs.icon_fetch_in_flight_or_attempted(&key) {
+                continue;
+            }
+            if self.marketplace_jobs.active_icon_fetch_count() >= MAX_CONCURRENT_ICON_FETCHES {
+                break;
+            }
+            if meta.icon_url().is_none() && (meta.namespace.is_empty() || meta.name.is_empty()) {
+                continue;
+            }
+            self.marketplace_jobs
+                .spawn_icon_fetch(Arc::clone(client), cache_dir.clone(), meta);
         }
 
         changed
@@ -2743,6 +2935,113 @@ mod tests {
         assert!(detail.installed);
         assert!(detail.color_theme.is_some());
         assert!(detail.base_dir.is_some());
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sidebar_prefetches_marketplace_and_recommended_icons_without_opening_detail() {
+        let temp_dir = unique_temp_dir("rustcode_sidebar_icon_prefetch");
+        let transport = Arc::new(MockHttpTransport::new());
+        let svg_icon = br##"<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"><rect width="32" height="32" fill="#3776ab"/></svg>"##;
+        let search_icon_url = "https://open-vsx.org/api/demopub/demo-ext/1.0.0/file/logo.svg";
+        let rec_icon_url = "https://open-vsx.org/api/ms-python/python/2026.2.0/file/images/python.svg";
+
+        // 1. Live search result supplies its icon URL directly.
+        transport.set_response(
+            "https://open-vsx.org/api/-/search?query=&size=25&offset=0&sortBy=downloadCount&sortOrder=desc",
+            serde_json::to_vec(&json!({
+                "totalSize": 1,
+                "extensions": [{
+                    "namespace": "demopub",
+                    "name": "demo-ext",
+                    "version": "1.0.0",
+                    "displayName": "Demo Ext",
+                    "description": "Has direct icon URL",
+                    "files": { "icon": search_icon_url }
+                }]
+            }))
+            .unwrap(),
+        );
+        transport.set_response_with_content_type(
+            search_icon_url,
+            "image/svg+xml",
+            svg_icon.to_vec(),
+        );
+
+        // 2. Recommended item's curated synthetic `/icon.png` URL is absent (404), so prefetcher
+        //    resolves live metadata and downloads `files.icon`.
+        transport.set_response(
+            "https://open-vsx.org/api/ms-python/python",
+            serde_json::to_vec(&json!({
+                "namespace": "ms-python",
+                "name": "python",
+                "version": "2026.2.0",
+                "displayName": "Python",
+                "description": "Python extension",
+                "files": { "icon": rec_icon_url }
+            }))
+            .unwrap(),
+        );
+        transport.set_response_with_content_type(
+            rec_icon_url,
+            "image/svg+xml",
+            svg_icon.to_vec(),
+        );
+
+        let client = Arc::new(MarketplaceClient::new("https://open-vsx.org/api", transport));
+        let installer = Arc::new(ExtensionInstaller::new(client, &temp_dir));
+
+        let mut window = WorkbenchWindow::default();
+        window.view.extensions_view.set_installer(installer);
+        window
+            .view
+            .extensions_view
+            .set_recommended_extensions(vec![
+                "ms-python.python".to_string(),
+                "missingpub.no-icon".to_string(),
+            ]);
+        window.set_background_marketplace(true);
+        window.handle_builtin_command_effects("workbench.view.extensions");
+
+        poll_until(&mut window, |w| {
+            w.view.extensions_view.icon_images.contains_key("demopub.demo-ext")
+                && w.view.extensions_view.icon_images.contains_key("ms-python.python")
+                && !w.marketplace_jobs.has_pending()
+        });
+
+        // No detail view was opened to populate sidebar icons.
+        assert!(window.view.editor_area.extension_detail_views.is_empty());
+        assert_eq!(
+            window
+                .view
+                .extensions_view
+                .cached_metadata("ms-python.python")
+                .map(|m| m.version.as_str()),
+            Some("2026.2.0")
+        );
+        // Failed extension is recorded so polling doesn't infinitely respawn fetches.
+        assert!(window
+            .marketplace_jobs
+            .icon_fetch_in_flight_or_attempted("missingpub.no-icon"));
+        assert!(!window.poll_marketplace_jobs());
+        assert_eq!(window.marketplace_jobs.active_icon_fetch_count(), 0);
+
+        // Opening the detail tab immediately reuses the already-loaded sidebar icon.
+        window.open_extension_detail_tab("ms-python.python", None, None);
+        let detail = window
+            .view
+            .editor_area
+            .extension_detail_views
+            .get("extension-detail:ms-python.python")
+            .unwrap();
+        assert!(detail.icon_image.is_some());
+
+        // Manual refresh clears attempted_icon_fetches so retries are allowed.
+        window.marketplace_jobs.clear_attempted_icon_fetches();
+        assert!(!window
+            .marketplace_jobs
+            .icon_fetch_in_flight_or_attempted("missingpub.no-icon"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

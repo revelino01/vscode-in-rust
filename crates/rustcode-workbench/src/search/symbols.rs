@@ -340,74 +340,139 @@ fn walk_and_extract_symbols(
     }
 }
 
+#[inline]
+fn strip_keyword_ws<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = s.strip_prefix(kw)?;
+    let trimmed = rest.trim_start();
+    (trimmed.len() < rest.len()).then_some(trimmed)
+}
+
+#[inline]
+fn take_word_ident(s: &str) -> Option<&str> {
+    let end = s
+        .char_indices()
+        .find(|&(_, ch)| !(ch.is_alphanumeric() || ch == '_'))
+        .map_or(s.len(), |(idx, _)| idx);
+    (end > 0).then_some(&s[..end])
+}
+
+#[inline]
+fn strip_rust_visibility(s: &str) -> &str {
+    let Some(after_pub) = s.strip_prefix("pub") else {
+        return s;
+    };
+    let ws = after_pub.trim_start();
+    if let Some(after_lparen) = ws.strip_prefix('(') {
+        if let Some(close) = after_lparen.find(')') {
+            let after_vis = &after_lparen[close + 1..];
+            let trimmed = after_vis.trim_start();
+            if trimmed.len() < after_vis.len() {
+                return trimmed;
+            }
+        }
+        return s;
+    }
+    if ws.len() < after_pub.len() {
+        ws
+    } else {
+        s
+    }
+}
+
 fn extract_rust_symbols(content: &str, uri: &str) -> Vec<SymbolInformation> {
-    static FN_RE: OnceLock<Regex> = OnceLock::new();
-    static STRUCT_RE: OnceLock<Regex> = OnceLock::new();
-    static ENUM_RE: OnceLock<Regex> = OnceLock::new();
-    static TRAIT_RE: OnceLock<Regex> = OnceLock::new();
-    static TYPE_RE: OnceLock<Regex> = OnceLock::new();
-    static CONST_RE: OnceLock<Regex> = OnceLock::new();
-    static MOD_RE: OnceLock<Regex> = OnceLock::new();
     static IMPL_RE: OnceLock<Regex> = OnceLock::new();
 
     let mut symbols = Vec::new();
-    let fn_re = cached_regex(
-        &FN_RE,
-        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:const\s+)?(?:unsafe\s+)?fn\s+(\w+)",
-    );
-    let struct_re = cached_regex(
-        &STRUCT_RE,
-        r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?struct\s+(\w+)",
-    );
-    let enum_re = cached_regex(&ENUM_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?enum\s+(\w+)");
-    let trait_re = cached_regex(&TRAIT_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?trait\s+(\w+)");
-    let type_re = cached_regex(&TYPE_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?type\s+(\w+)");
-    let const_re = cached_regex(&CONST_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?const\s+(\w+)");
-    let mod_re = cached_regex(&MOD_RE, r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)");
-    let impl_re = cached_regex(
-        &IMPL_RE,
-        r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:]+\s+for\s+)?(\w+)",
-    );
-
     let mut current_container: Option<String> = None;
 
     for (line_idx, line) in content.lines().enumerate() {
+        let trimmed = line.trim_start();
         let line_num = line_idx as u32;
 
-        if let Some(caps) = impl_re.captures(line) {
-            current_container = Some(caps[1].to_string());
+        if trimmed.starts_with("impl") {
+            let impl_re = cached_regex(
+                &IMPL_RE,
+                r"^\s*impl(?:<[^>]*>)?\s+(?:[\w:]+\s+for\s+)?(\w+)",
+            );
+            if let Some(caps) = impl_re.captures(trimmed) {
+                current_container = Some(caps[1].to_string());
+            }
         }
 
-        if let Some(caps) = fn_re.captures(line) {
-            let name = &caps[1];
-            let kind = if current_container.is_some() {
-                SymbolKind::Method
-            } else {
-                SymbolKind::Function
-            };
-            symbols.push(make_symbol(name, kind, uri, line_num, line, current_container.clone()));
-        } else if let Some(caps) = struct_re.captures(line) {
-            let name = &caps[1];
-            current_container = Some(name.to_string());
-            symbols.push(make_symbol(name, SymbolKind::Struct, uri, line_num, line, None));
-        } else if let Some(caps) = enum_re.captures(line) {
-            let name = &caps[1];
-            symbols.push(make_symbol(name, SymbolKind::Enum, uri, line_num, line, None));
-        } else if let Some(caps) = trait_re.captures(line) {
-            let name = &caps[1];
-            symbols.push(make_symbol(name, SymbolKind::Interface, uri, line_num, line, None));
-        } else if let Some(caps) = type_re.captures(line) {
-            let name = &caps[1];
-            symbols.push(make_symbol(name, SymbolKind::TypeParameter, uri, line_num, line, None));
-        } else if let Some(caps) = const_re.captures(line) {
-            let name = &caps[1];
-            symbols.push(make_symbol(name, SymbolKind::Constant, uri, line_num, line, None));
-        } else if let Some(caps) = mod_re.captures(line) {
-            let name = &caps[1];
-            symbols.push(make_symbol(name, SymbolKind::Module, uri, line_num, line, None));
+        let first_byte = trimmed.as_bytes().first().copied();
+        if matches!(
+            first_byte,
+            Some(b'p' | b'a' | b'c' | b'u' | b'f' | b's' | b'e' | b't' | b'm')
+        ) {
+            let after_vis = strip_rust_visibility(trimmed);
+            let mut fn_head = after_vis;
+            if let Some(r) = strip_keyword_ws(fn_head, "async") {
+                fn_head = r;
+            }
+            if let Some(r) = strip_keyword_ws(fn_head, "const") {
+                fn_head = r;
+            }
+            if let Some(r) = strip_keyword_ws(fn_head, "unsafe") {
+                fn_head = r;
+            }
+            if let Some(name) = strip_keyword_ws(fn_head, "fn").and_then(take_word_ident) {
+                let kind = if current_container.is_some() {
+                    SymbolKind::Method
+                } else {
+                    SymbolKind::Function
+                };
+                symbols.push(make_symbol(
+                    name,
+                    kind,
+                    uri,
+                    line_num,
+                    line,
+                    current_container.clone(),
+                ));
+            } else if let Some(name) = strip_keyword_ws(after_vis, "struct").and_then(take_word_ident)
+            {
+                current_container = Some(name.to_string());
+                symbols.push(make_symbol(name, SymbolKind::Struct, uri, line_num, line, None));
+            } else if let Some(name) = strip_keyword_ws(after_vis, "enum").and_then(take_word_ident)
+            {
+                symbols.push(make_symbol(name, SymbolKind::Enum, uri, line_num, line, None));
+            } else if let Some(name) = strip_keyword_ws(after_vis, "trait").and_then(take_word_ident)
+            {
+                symbols.push(make_symbol(
+                    name,
+                    SymbolKind::Interface,
+                    uri,
+                    line_num,
+                    line,
+                    None,
+                ));
+            } else if let Some(name) = strip_keyword_ws(after_vis, "type").and_then(take_word_ident)
+            {
+                symbols.push(make_symbol(
+                    name,
+                    SymbolKind::TypeParameter,
+                    uri,
+                    line_num,
+                    line,
+                    None,
+                ));
+            } else if let Some(name) = strip_keyword_ws(after_vis, "const").and_then(take_word_ident)
+            {
+                symbols.push(make_symbol(
+                    name,
+                    SymbolKind::Constant,
+                    uri,
+                    line_num,
+                    line,
+                    None,
+                ));
+            } else if let Some(name) = strip_keyword_ws(after_vis, "mod").and_then(take_word_ident)
+            {
+                symbols.push(make_symbol(name, SymbolKind::Module, uri, line_num, line, None));
+            }
         }
 
-        if line.contains('}') && current_container.is_some() && !line.contains('{') {
+        if current_container.is_some() && line.contains('}') && !line.contains('{') {
             current_container = None;
         }
     }

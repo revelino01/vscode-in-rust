@@ -187,6 +187,21 @@ pub fn parse_mark_section_header(line: &str) -> Option<(String, bool)> {
     }
 }
 
+#[inline]
+fn line_might_contain_mark_header(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 5 {
+        return false;
+    }
+    bytes.windows(5).any(|w| {
+        (w[0] == b'M' || w[0] == b'm')
+            && (w[1] == b'A' || w[1] == b'a')
+            && (w[2] == b'R' || w[2] == b'r')
+            && (w[3] == b'K' || w[3] == b'k')
+            && w[4] == b':'
+    })
+}
+
 /// Scans `buf` for all `MARK:` section headers (intended to be called on edit / precomputed into
 /// `MinimapMarkers::section_headers`; capped for huge files to stay bounded).
 pub fn scan_section_headers(buf: &PieceTable) -> Vec<MinimapSectionHeader> {
@@ -196,7 +211,19 @@ pub fn scan_section_headers(buf: &PieceTable) -> Vec<MinimapSectionHeader> {
     {
         return Vec::new();
     }
-    scan_section_headers_in_range(buf, 0, line_count)
+    let mut headers = Vec::new();
+    buf.for_each_line(|line_idx, line| {
+        if line_might_contain_mark_header(line) {
+            if let Some((label, has_separator)) = parse_mark_section_header(line) {
+                headers.push(MinimapSectionHeader {
+                    line: line_idx,
+                    label,
+                    has_separator,
+                });
+            }
+        }
+    });
+    headers
 }
 
 /// Scans half-open line range `[start_line, end_line)` in `buf` for `MARK:` section headers.
@@ -208,9 +235,26 @@ pub fn scan_section_headers_in_range(
     let line_count = buf.line_count();
     let start = start_line.min(line_count);
     let end = end_line.min(line_count);
+    if start == 0 && end == line_count {
+        let mut headers = Vec::new();
+        buf.for_each_line(|line_idx, line| {
+            if line_might_contain_mark_header(line) {
+                if let Some((label, has_separator)) = parse_mark_section_header(line) {
+                    headers.push(MinimapSectionHeader {
+                        line: line_idx,
+                        label,
+                        has_separator,
+                    });
+                }
+            }
+        });
+        return headers;
+    }
     let mut headers = Vec::new();
+    let mut line = String::new();
     for line_idx in start..end {
-        if let Some(line) = buf.get_line_content(line_idx) {
+        if buf.copy_line_content_into(line_idx, &mut line) && line_might_contain_mark_header(&line)
+        {
             if let Some((label, has_separator)) = parse_mark_section_header(&line) {
                 headers.push(MinimapSectionHeader {
                     line: line_idx,
@@ -544,6 +588,7 @@ pub fn render_minimap_extended(
         && block_h.is_finite()
     {
         let mut highlighter_guard = syntax_highlighter.lock();
+        let mut line_content = String::new();
         if total_lines <= SyntaxHighlighter::MAX_LINE_CACHE_ENTRIES
             && buf.len() < crate::LARGE_FILE_BYTE_THRESHOLD
         {
@@ -552,8 +597,9 @@ pub fn render_minimap_extended(
                     let last_cached = highlighter.cache_len();
                     if last_cached < total_lines {
                         for l in last_cached..total_lines {
-                            let content = buf.get_line_content(l).unwrap_or_default();
-                            highlighter.get_line_tokens(l, &content);
+                            if buf.copy_line_content_into(l, &mut line_content) {
+                                highlighter.get_line_tokens(l, &line_content);
+                            }
                         }
                     }
                 }
@@ -561,7 +607,9 @@ pub fn render_minimap_extended(
         }
 
         for line_idx in (0..total_lines).step_by(sample_step) {
-            let line_content = buf.get_line_content(line_idx).unwrap_or_default();
+            if !buf.copy_line_content_into(line_idx, &mut line_content) {
+                continue;
+            }
             if line_content.trim().is_empty() {
                 continue;
             }

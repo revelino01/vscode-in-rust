@@ -1283,14 +1283,79 @@ impl PieceTable {
 
     /// Get content of a line (0-indexed). Returns line content without trailing newline in O(log n + line_len).
     pub fn get_line_content(&self, line_index: usize) -> Option<String> {
-        let (start_offset, end_offset) = self.get_line_offsets(line_index)?;
-        let mut line_str = self.get_range(start_offset, end_offset);
-        if line_str.ends_with("\r\n") {
-            line_str.truncate(line_str.len() - 2);
-        } else if line_str.ends_with('\n') {
-            line_str.truncate(line_str.len() - 1);
+        let mut line_str = String::new();
+        self.copy_line_content_into(line_index, &mut line_str)
+            .then_some(line_str)
+    }
+
+    /// Copy the content of 0-indexed `line_index` (without trailing `\r\n` or `\n`) into `out`,
+    /// clearing `out` first so callers can reuse its heap allocation across lines.
+    pub fn copy_line_content_into(&self, line_index: usize, out: &mut String) -> bool {
+        let Some((start_offset, end_offset)) = self.get_line_offsets(line_index) else {
+            return false;
+        };
+        out.clear();
+        self.copy_range_into(start_offset, end_offset, out);
+        if out.ends_with("\r\n") {
+            out.truncate(out.len() - 2);
+        } else if out.ends_with('\n') {
+            out.truncate(out.len() - 1);
         }
-        Some(line_str)
+        true
+    }
+
+    fn visit_piece_strs_in_order<'a>(
+        &'a self,
+        node: &'a Option<Box<Node>>,
+        visitor: &mut impl FnMut(&'a str),
+    ) {
+        let Some(n) = node else {
+            return;
+        };
+        self.visit_piece_strs_in_order(&n.left, visitor);
+        if n.piece.length > 0 {
+            let slice = match n.piece.source {
+                PieceSource::Original => {
+                    &self.original[n.piece.start..n.piece.start + n.piece.length]
+                }
+                PieceSource::Add => {
+                    &self.add_buffer[n.piece.start..n.piece.start + n.piece.length]
+                }
+            };
+            visitor(slice);
+        }
+        self.visit_piece_strs_in_order(&n.right, visitor);
+    }
+
+    /// Visit every 0-indexed logical line (`0..self.line_count()`) in document order with
+    /// trailing `\r\n` or `\n` stripped, borrowing directly from piece buffers when a line
+    /// does not cross a piece boundary.
+    pub fn for_each_line(&self, mut visitor: impl FnMut(usize, &str)) {
+        let mut line_idx = 0usize;
+        let mut carry = String::new();
+        self.visit_piece_strs_in_order(&self.root, &mut |slice| {
+            let mut rest = slice;
+            while let Some(nl) = rest.find('\n') {
+                let head = &rest[..nl];
+                if carry.is_empty() {
+                    let line = head.strip_suffix('\r').unwrap_or(head);
+                    visitor(line_idx, line);
+                } else {
+                    carry.push_str(head);
+                    if carry.ends_with('\r') {
+                        carry.pop();
+                    }
+                    visitor(line_idx, &carry);
+                    carry.clear();
+                }
+                line_idx += 1;
+                rest = &rest[nl + 1..];
+            }
+            if !rest.is_empty() {
+                carry.push_str(rest);
+            }
+        });
+        visitor(line_idx, &carry);
     }
 
     /// Document byte offset of the 0-indexed `lf_idx`-th `\n` character in O(log n + log L).
@@ -1976,5 +2041,32 @@ mod tests {
         assert_eq!(table.detect_eol_counts(), (0, 4));
         assert_eq!(table.get_line_content(0).as_deref(), Some("alpha 🦀"));
         assert_eq!(table.get_line_content(1).as_deref(), Some("<<<<<<< HEAD"));
+    }
+
+    #[test]
+    fn test_for_each_line_and_copy_line_content_into_across_split_crlf() {
+        let mut empty_lines = Vec::new();
+        PieceTable::from_str("").for_each_line(|idx, line| empty_lines.push((idx, line.to_string())));
+        assert_eq!(empty_lines, vec![(0, String::new())]);
+
+        let mut split = PieceTable::from_str("first\r");
+        split.insert(split.len(), "\nsecond\nthird\n");
+        let mut visited = Vec::new();
+        split.for_each_line(|idx, line| visited.push((idx, line.to_string())));
+        assert_eq!(
+            visited,
+            vec![
+                (0, "first".to_string()),
+                (1, "second".to_string()),
+                (2, "third".to_string()),
+                (3, String::new()),
+            ]
+        );
+        let mut buf = String::new();
+        for (idx, expected) in visited {
+            assert!(split.copy_line_content_into(idx, &mut buf));
+            assert_eq!(buf, expected);
+        }
+        assert!(!split.copy_line_content_into(99, &mut buf));
     }
 }

@@ -6,7 +6,8 @@
 
 use crate::model::piece_table::PieceTable;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, OnceLock};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 pub enum FoldingRangeKind {
@@ -84,10 +85,120 @@ impl FoldingPersistenceState {
     pub const CURRENT_VERSION: u32 = 1;
 }
 
+#[derive(Debug)]
+enum CompiledMarkerRegex {
+    Fast(regex::Regex),
+    Fancy(fancy_regex::Regex),
+}
+
+impl CompiledMarkerRegex {
+    fn compile(pattern: &str) -> Option<Self> {
+        if let Ok(re) = regex::Regex::new(pattern) {
+            return Some(Self::Fast(re));
+        }
+        fancy_regex::Regex::new(pattern).ok().map(Self::Fancy)
+    }
+
+    #[inline]
+    fn is_match(&self, line: &str) -> bool {
+        match self {
+            Self::Fast(re) => re.is_match(line),
+            Self::Fancy(re) => re.is_match(line).unwrap_or(false),
+        }
+    }
+}
+
+fn pattern_requires_ascii_region(pattern: &str) -> bool {
+    if pattern.contains('|') {
+        return false;
+    }
+    let lower = pattern.to_ascii_lowercase();
+    let Some(pos) = lower.find("region") else {
+        return false;
+    };
+    let after = lower.as_bytes().get(pos + 6).copied();
+    if matches!(after, Some(b'?' | b'*' | b'{')) {
+        return false;
+    }
+    // Reject if inside an optional group or character class before `region`.
+    let before = &lower.as_bytes()[..pos];
+    let mut in_class = false;
+    let mut escaped = false;
+    let mut open_parens = 0usize;
+    for &b in before {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match b {
+            b'\\' => escaped = true,
+            b'[' => in_class = true,
+            b']' => in_class = false,
+            b'(' if !in_class => open_parens += 1,
+            b')' if !in_class => open_parens = open_parens.saturating_sub(1),
+            _ => {}
+        }
+    }
+    !in_class && open_parens == 0
+}
+
+#[inline]
+fn contains_ascii_region_ci(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 6 {
+        return false;
+    }
+    bytes.windows(6).any(|w| {
+        (w[0] | 0x20) == b'r'
+            && (w[1] | 0x20) == b'e'
+            && (w[2] | 0x20) == b'g'
+            && (w[3] | 0x20) == b'i'
+            && (w[4] | 0x20) == b'o'
+            && (w[5] | 0x20) == b'n'
+    })
+}
+
 #[derive(Debug, Clone)]
 struct RegexFoldingMarkers {
-    start: std::sync::Arc<fancy_regex::Regex>,
-    end: std::sync::Arc<fancy_regex::Regex>,
+    start_pattern: Arc<str>,
+    end_pattern: Arc<str>,
+    start: Arc<CompiledMarkerRegex>,
+    end: Arc<CompiledMarkerRegex>,
+    requires_region: bool,
+}
+
+type FoldingMarkerCache = HashMap<(String, String), Option<RegexFoldingMarkers>>;
+
+fn cached_regex_folding_markers(start_pat: &str, end_pat: &str) -> Option<RegexFoldingMarkers> {
+    static CACHE: OnceLock<parking_lot::Mutex<FoldingMarkerCache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| parking_lot::Mutex::new(HashMap::new()));
+    let key = (start_pat.to_string(), end_pat.to_string());
+    {
+        let guard = cache.lock();
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+    let compiled = match (
+        CompiledMarkerRegex::compile(start_pat),
+        CompiledMarkerRegex::compile(end_pat),
+    ) {
+        (Some(start), Some(end)) => Some(RegexFoldingMarkers {
+            start_pattern: Arc::from(start_pat),
+            end_pattern: Arc::from(end_pat),
+            start: Arc::new(start),
+            end: Arc::new(end),
+            requires_region: pattern_requires_ascii_region(start_pat)
+                && pattern_requires_ascii_region(end_pat),
+        }),
+        _ => None,
+    };
+    let mut guard = cache.lock();
+    if guard.len() >= 128 {
+        guard.clear();
+    }
+    guard.insert(key, compiled.clone());
+    compiled
 }
 
 #[derive(Debug, Clone, Default)]
@@ -147,16 +258,35 @@ impl FoldingModel {
     pub fn set_regex_markers(&mut self, start_pattern: Option<&str>, end_pattern: Option<&str>) {
         self.regex_markers = match (start_pattern, end_pattern) {
             (Some(s), Some(e)) if !s.is_empty() && !e.is_empty() => {
-                match (fancy_regex::Regex::new(s), fancy_regex::Regex::new(e)) {
-                    (Ok(start), Ok(end)) => Some(RegexFoldingMarkers {
-                        start: std::sync::Arc::new(start),
-                        end: std::sync::Arc::new(end),
-                    }),
-                    _ => None,
+                if self
+                    .regex_markers
+                    .as_ref()
+                    .is_some_and(|cur| &*cur.start_pattern == s && &*cur.end_pattern == e)
+                {
+                    return;
                 }
+                cached_regex_folding_markers(s, e)
             }
             _ => None,
         };
+    }
+
+    /// Returns `true` when `markers` describe the exact same regex folding patterns already loaded.
+    pub fn has_same_language_folding_markers(
+        &self,
+        markers: Option<&crate::language_config::FoldingMarkers>,
+    ) -> bool {
+        match (
+            &self.regex_markers,
+            markers.and_then(|m| match (m.start.as_deref(), m.end.as_deref()) {
+                (Some(s), Some(e)) if !s.is_empty() && !e.is_empty() => Some((s, e)),
+                _ => None,
+            }),
+        ) {
+            (None, None) => true,
+            (Some(cur), Some((s, e))) => &*cur.start_pattern == s && &*cur.end_pattern == e,
+            _ => false,
+        }
     }
 
     /// Sync folding markers directly from a [`crate::language_config::FoldingMarkers`] definition.
@@ -649,8 +779,10 @@ impl FoldingModel {
 
     pub fn recompute(&mut self, buf: &PieceTable, language_id: Option<&str>) {
         self.recompute_internal(buf, language_id);
-        let valid_starts: BTreeSet<usize> = self.ranges.iter().map(|r| r.start_line).collect();
-        self.collapsed.retain(|s| valid_starts.contains(s));
+        if !self.collapsed.is_empty() {
+            let valid_starts: BTreeSet<usize> = self.ranges.iter().map(|r| r.start_line).collect();
+            self.collapsed.retain(|s| valid_starts.contains(s));
+        }
     }
 
     pub fn shift_lines_for_edit(&mut self, edit_start_line: usize, lines_delta: isize) {
@@ -720,11 +852,17 @@ impl FoldingModel {
 
     fn normalize_ranges(&mut self) {
         self.ranges.retain(|r| r.end_line > r.start_line);
-        self.ranges.sort_by(|a, b| {
-            a.start_line
-                .cmp(&b.start_line)
-                .then_with(|| a.end_line.cmp(&b.end_line))
-        });
+        let already_sorted = self
+            .ranges
+            .windows(2)
+            .all(|w| (w[0].start_line, w[0].end_line) <= (w[1].start_line, w[1].end_line));
+        if !already_sorted {
+            self.ranges.sort_unstable_by(|a, b| {
+                a.start_line
+                    .cmp(&b.start_line)
+                    .then_with(|| a.end_line.cmp(&b.end_line))
+            });
+        }
         self.ranges
             .dedup_by(|a, b| a.start_line == b.start_line && a.end_line == b.end_line);
     }
@@ -770,6 +908,71 @@ fn shift_range_list(list: &mut Vec<FoldingRange>, edit_start_line: usize, lines_
     *list = next;
 }
 
+#[inline]
+fn feed_marker_line(
+    line_idx: usize,
+    line: &str,
+    custom: Option<&FoldingMarkers>,
+    regex: Option<&RegexFoldingMarkers>,
+    stack: &mut Vec<usize>,
+    ranges: &mut Vec<FoldingRange>,
+) {
+    if let Some(rm) = regex {
+        if !rm.requires_region || contains_ascii_region_ci(line) {
+            if rm.start.is_match(line) {
+                stack.push(line_idx);
+                return;
+            }
+            if rm.end.is_match(line) {
+                if let Some(start) = stack.pop() {
+                    if line_idx > start {
+                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                    }
+                }
+                return;
+            }
+        }
+    }
+    let trimmed = line.trim();
+    if let Some(m) = custom {
+        if !m.start_marker.is_empty() && trimmed.contains(&m.start_marker) {
+            stack.push(line_idx);
+            return;
+        }
+        if !m.end_marker.is_empty() && trimmed.contains(&m.end_marker) {
+            if let Some(start) = stack.pop() {
+                if line_idx > start {
+                    ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                }
+            }
+            return;
+        }
+    }
+
+    // Standard multi-language region markers (`# region`, `<!-- #region`, `/* #region`, `-- #region`)
+    let first = trimmed.as_bytes().first().copied();
+    if !matches!(first, Some(b'#' | b'<' | b'/' | b'-')) {
+        return;
+    }
+    let body = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("<!--"))
+        .or_else(|| trimmed.strip_prefix("/*"))
+        .or_else(|| trimmed.strip_prefix("--"))
+        .map(str::trim_start);
+    if let Some(b) = body {
+        if b.starts_with("#region") || b.starts_with("region ") || b == "region" {
+            stack.push(line_idx);
+        } else if b.starts_with("#endregion") || b.starts_with("endregion") {
+            if let Some(start) = stack.pop() {
+                if line_idx > start {
+                    ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
+                }
+            }
+        }
+    }
+}
+
 fn detect_ranges(
     buf: &PieceTable,
     language_id: Option<&str>,
@@ -782,94 +985,313 @@ fn detect_ranges(
         return Vec::new();
     }
 
-    let mut ranges = match lang.as_str() {
-        "markdown" | "md" => detect_markdown_ranges(buf, line_count),
+    let mut marker_stack: Vec<usize> = Vec::new();
+    match lang.as_str() {
+        "markdown" | "md" => {
+            let mut ranges = Vec::new();
+            let mut fence_start: Option<(usize, char, usize)> = None;
+            let mut heading_stack: Vec<(usize, usize)> = Vec::new();
+            let mut last_non_blank_line = 0usize;
+            buf.for_each_line(|line_idx, line| {
+                feed_markdown_line(
+                    line_idx,
+                    line,
+                    &mut fence_start,
+                    &mut heading_stack,
+                    &mut last_non_blank_line,
+                    &mut ranges,
+                );
+                feed_marker_line(
+                    line_idx,
+                    line,
+                    custom_markers,
+                    regex_markers,
+                    &mut marker_stack,
+                    &mut ranges,
+                );
+            });
+            while let Some((top_line, _)) = heading_stack.pop() {
+                if last_non_blank_line > top_line {
+                    ranges.push(FoldingRange::new(
+                        top_line,
+                        last_non_blank_line,
+                        FoldingRangeKind::Region,
+                    ));
+                }
+            }
+            ranges
+        }
         "python" | "py" => {
-            let mut r = detect_indentation_ranges(buf, line_count);
-            r.extend(detect_import_and_line_comment_ranges(buf, line_count, &lang));
-            r
+            let mut ranges = Vec::new();
+            let mut indent_stack: Vec<(usize, usize)> = Vec::new();
+            let mut last_non_blank_line = 0usize;
+            let mut import_start: Option<usize> = None;
+            let mut import_end = 0usize;
+            let mut comment_start: Option<usize> = None;
+            let mut comment_end = 0usize;
+            buf.for_each_line(|line_idx, line| {
+                feed_indentation_line(
+                    line_idx,
+                    line,
+                    &mut indent_stack,
+                    &mut last_non_blank_line,
+                    &mut ranges,
+                );
+                feed_import_comment_line(
+                    line_idx,
+                    line,
+                    &lang,
+                    &mut import_start,
+                    &mut import_end,
+                    &mut comment_start,
+                    &mut comment_end,
+                    &mut ranges,
+                );
+                feed_marker_line(
+                    line_idx,
+                    line,
+                    custom_markers,
+                    regex_markers,
+                    &mut marker_stack,
+                    &mut ranges,
+                );
+            });
+            while let Some((top_line, _)) = indent_stack.pop() {
+                if last_non_blank_line > top_line {
+                    ranges.push(FoldingRange::new(
+                        top_line,
+                        last_non_blank_line,
+                        FoldingRangeKind::Indentation,
+                    ));
+                }
+            }
+            flush_run(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
+            flush_run(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
+            ranges
         }
-        "plaintext" | "text" | "" => detect_indentation_ranges(buf, line_count),
+        "plaintext" | "text" | "" => {
+            let mut ranges = Vec::new();
+            let mut indent_stack: Vec<(usize, usize)> = Vec::new();
+            let mut last_non_blank_line = 0usize;
+            buf.for_each_line(|line_idx, line| {
+                feed_indentation_line(
+                    line_idx,
+                    line,
+                    &mut indent_stack,
+                    &mut last_non_blank_line,
+                    &mut ranges,
+                );
+                feed_marker_line(
+                    line_idx,
+                    line,
+                    custom_markers,
+                    regex_markers,
+                    &mut marker_stack,
+                    &mut ranges,
+                );
+            });
+            while let Some((top_line, _)) = indent_stack.pop() {
+                if last_non_blank_line > top_line {
+                    ranges.push(FoldingRange::new(
+                        top_line,
+                        last_non_blank_line,
+                        FoldingRangeKind::Indentation,
+                    ));
+                }
+            }
+            ranges
+        }
         _ => {
-            let mut r = detect_brace_and_comment_ranges(buf, line_count, &lang);
-            if r.is_empty() {
-                r = detect_indentation_ranges(buf, line_count);
+            let mut brace_ranges = Vec::new();
+            let mut extra_ranges = Vec::new();
+            let mut brace_state = BraceScanState::new(&lang);
+            let mut import_start: Option<usize> = None;
+            let mut import_end = 0usize;
+            let mut comment_start: Option<usize> = None;
+            let mut comment_end = 0usize;
+            buf.for_each_line(|line_idx, line| {
+                brace_state.feed_line(line_idx, line, &mut brace_ranges);
+                feed_import_comment_line(
+                    line_idx,
+                    line,
+                    &lang,
+                    &mut import_start,
+                    &mut import_end,
+                    &mut comment_start,
+                    &mut comment_end,
+                    &mut extra_ranges,
+                );
+                feed_marker_line(
+                    line_idx,
+                    line,
+                    custom_markers,
+                    regex_markers,
+                    &mut marker_stack,
+                    &mut extra_ranges,
+                );
+            });
+            flush_run(
+                &mut import_start,
+                import_end,
+                FoldingRangeKind::Imports,
+                &mut extra_ranges,
+            );
+            flush_run(
+                &mut comment_start,
+                comment_end,
+                FoldingRangeKind::Comment,
+                &mut extra_ranges,
+            );
+            if brace_ranges.is_empty() {
+                brace_ranges = detect_indentation_ranges(buf);
             }
-            r.extend(detect_import_and_line_comment_ranges(buf, line_count, &lang));
-            r
-        }
-    };
-
-    ranges.extend(detect_marker_ranges(
-        buf,
-        line_count,
-        custom_markers,
-        regex_markers,
-    ));
-    ranges
-}
-
-fn detect_marker_ranges(
-    buf: &PieceTable,
-    line_count: usize,
-    custom: Option<&FoldingMarkers>,
-    regex: Option<&RegexFoldingMarkers>,
-) -> Vec<FoldingRange> {
-    let mut ranges = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-
-    for line_idx in 0..line_count {
-        let line = buf.get_line_content(line_idx).unwrap_or_default();
-        if let Some(rm) = regex {
-            if rm.start.is_match(&line).unwrap_or(false) {
-                stack.push(line_idx);
-                continue;
-            }
-            if rm.end.is_match(&line).unwrap_or(false) {
-                if let Some(start) = stack.pop() {
-                    if line_idx > start {
-                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
-                    }
-                }
-                continue;
-            }
-        }
-        let trimmed = line.trim();
-        if let Some(m) = custom {
-            if !m.start_marker.is_empty() && trimmed.contains(&m.start_marker) {
-                stack.push(line_idx);
-                continue;
-            }
-            if !m.end_marker.is_empty() && trimmed.contains(&m.end_marker) {
-                if let Some(start) = stack.pop() {
-                    if line_idx > start {
-                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
-                    }
-                }
-                continue;
-            }
-        }
-
-        // Standard multi-language region markers (`# region`, `<!-- #region`, `/* #region`, `-- #region`)
-        let body = trimmed
-            .strip_prefix('#')
-            .or_else(|| trimmed.strip_prefix("<!--"))
-            .or_else(|| trimmed.strip_prefix("/*"))
-            .or_else(|| trimmed.strip_prefix("--"))
-            .map(str::trim_start);
-        if let Some(b) = body {
-            if b.starts_with("#region") || b.starts_with("region ") || b == "region" {
-                stack.push(line_idx);
-            } else if b.starts_with("#endregion") || b.starts_with("endregion") {
-                if let Some(start) = stack.pop() {
-                    if line_idx > start {
-                        ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
-                    }
-                }
-            }
+            brace_ranges.extend(extra_ranges);
+            brace_ranges
         }
     }
-    ranges
+}
+
+#[inline]
+fn flush_run(
+    start: &mut Option<usize>,
+    end: usize,
+    kind: FoldingRangeKind,
+    out: &mut Vec<FoldingRange>,
+) {
+    if let Some(s) = start.take() {
+        if end > s {
+            out.push(FoldingRange::new(s, end, kind));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn feed_import_comment_line(
+    line_idx: usize,
+    line: &str,
+    lang: &str,
+    import_start: &mut Option<usize>,
+    import_end: &mut usize,
+    comment_start: &mut Option<usize>,
+    comment_end: &mut usize,
+    ranges: &mut Vec<FoldingRange>,
+) {
+    let trimmed = line.trim();
+    if is_import_line(trimmed, lang) {
+        flush_run(comment_start, *comment_end, FoldingRangeKind::Comment, ranges);
+        if import_start.is_none() {
+            *import_start = Some(line_idx);
+        }
+        *import_end = line_idx;
+        return;
+    }
+    if is_single_line_comment(trimmed, lang) {
+        flush_run(import_start, *import_end, FoldingRangeKind::Imports, ranges);
+        if comment_start.is_none() {
+            *comment_start = Some(line_idx);
+        }
+        *comment_end = line_idx;
+        return;
+    }
+    flush_run(import_start, *import_end, FoldingRangeKind::Imports, ranges);
+    flush_run(comment_start, *comment_end, FoldingRangeKind::Comment, ranges);
+}
+
+#[inline]
+fn feed_markdown_line(
+    line_idx: usize,
+    line: &str,
+    fence_start: &mut Option<(usize, char, usize)>,
+    heading_stack: &mut Vec<(usize, usize)>,
+    last_non_blank_line: &mut usize,
+    ranges: &mut Vec<FoldingRange>,
+) {
+    let trimmed = line.trim_start();
+    if !trimmed.is_empty() {
+        let first = trimmed.chars().next();
+        if let Some(fc) = first.filter(|&c| c == '`' || c == '~') {
+            let flen = trimmed.chars().take_while(|&c| c == fc).count();
+            if flen >= 3 {
+                if let Some((start, open_ch, open_len)) = *fence_start {
+                    if fc == open_ch
+                        && flen >= open_len
+                        && trimmed[flen * fc.len_utf8()..].trim().is_empty()
+                    {
+                        if line_idx > start {
+                            ranges.push(FoldingRange::new(
+                                start,
+                                line_idx,
+                                FoldingRangeKind::Region,
+                            ));
+                        }
+                        *fence_start = None;
+                        *last_non_blank_line = line_idx;
+                        return;
+                    }
+                } else {
+                    *fence_start = Some((line_idx, fc, flen));
+                    *last_non_blank_line = line_idx;
+                    return;
+                }
+            }
+        }
+
+        if fence_start.is_none() && trimmed.starts_with('#') {
+            let hashes = trimmed.chars().take_while(|&c| c == '#').count();
+            let after = trimmed[hashes..].chars().next();
+            if (1..=6).contains(&hashes)
+                && (after.is_none() || matches!(after, Some(' ' | '\t')))
+            {
+                while let Some(&(top_line, top_level)) = heading_stack.last() {
+                    if top_level >= hashes {
+                        heading_stack.pop();
+                        let end_line = (*last_non_blank_line).min(line_idx.saturating_sub(1));
+                        if end_line > top_line {
+                            ranges.push(FoldingRange::new(
+                                top_line,
+                                end_line,
+                                FoldingRangeKind::Region,
+                            ));
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                heading_stack.push((line_idx, hashes));
+            }
+        }
+
+        *last_non_blank_line = line_idx;
+    }
+}
+
+#[inline]
+fn feed_indentation_line(
+    line_idx: usize,
+    line: &str,
+    stack: &mut Vec<(usize, usize)>,
+    last_non_blank_line: &mut usize,
+    ranges: &mut Vec<FoldingRange>,
+) {
+    if let Some(cur_indent) = leading_indent(line) {
+        while let Some(&(top_line, top_indent)) = stack.last() {
+            if cur_indent <= top_indent {
+                stack.pop();
+                if *last_non_blank_line > top_line {
+                    ranges.push(FoldingRange::new(
+                        top_line,
+                        *last_non_blank_line,
+                        FoldingRangeKind::Indentation,
+                    ));
+                }
+            } else {
+                break;
+            }
+        }
+        stack.push((line_idx, cur_indent));
+        *last_non_blank_line = line_idx;
+    }
 }
 
 fn is_import_line(trimmed: &str, lang: &str) -> bool {
@@ -912,135 +1334,6 @@ fn is_single_line_comment(trimmed: &str, lang: &str) -> bool {
     }
 }
 
-fn detect_import_and_line_comment_ranges(
-    buf: &PieceTable,
-    line_count: usize,
-    lang: &str,
-) -> Vec<FoldingRange> {
-    let mut ranges = Vec::new();
-    let mut import_start: Option<usize> = None;
-    let mut import_end = 0usize;
-    let mut comment_start: Option<usize> = None;
-    let mut comment_end = 0usize;
-
-    let flush = |start: &mut Option<usize>, end: usize, kind: FoldingRangeKind, out: &mut Vec<FoldingRange>| {
-        if let Some(s) = start.take() {
-            if end > s {
-                out.push(FoldingRange::new(s, end, kind));
-            }
-        }
-    };
-
-    for line_idx in 0..line_count {
-        let line = buf.get_line_content(line_idx).unwrap_or_default();
-        let trimmed = line.trim();
-
-        if is_import_line(trimmed, lang) {
-            flush(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
-            if import_start.is_none() {
-                import_start = Some(line_idx);
-            }
-            import_end = line_idx;
-            continue;
-        }
-        if is_single_line_comment(trimmed, lang) {
-            flush(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
-            if comment_start.is_none() {
-                comment_start = Some(line_idx);
-            }
-            comment_end = line_idx;
-            continue;
-        }
-        // Blank lines break comment runs; imports also break on non-import lines.
-        flush(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
-        flush(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
-    }
-
-    flush(&mut import_start, import_end, FoldingRangeKind::Imports, &mut ranges);
-    flush(&mut comment_start, comment_end, FoldingRangeKind::Comment, &mut ranges);
-    ranges
-}
-
-fn detect_markdown_ranges(buf: &PieceTable, line_count: usize) -> Vec<FoldingRange> {
-    let mut ranges = Vec::new();
-    let mut fence_start: Option<(usize, char, usize)> = None;
-    let mut heading_stack: Vec<(usize, usize)> = Vec::new();
-    let mut last_non_blank_line = 0usize;
-
-    for line_idx in 0..line_count {
-        let line = buf.get_line_content(line_idx).unwrap_or_default();
-        let trimmed = line.trim_start();
-        if !trimmed.is_empty() {
-            let first = trimmed.chars().next();
-            if let Some(fc) = first.filter(|&c| c == '`' || c == '~') {
-                let flen = trimmed.chars().take_while(|&c| c == fc).count();
-                if flen >= 3 {
-                    if let Some((start, open_ch, open_len)) = fence_start {
-                        if fc == open_ch
-                            && flen >= open_len
-                            && trimmed[flen * fc.len_utf8()..].trim().is_empty()
-                        {
-                            if line_idx > start {
-                                ranges.push(FoldingRange::new(
-                                    start,
-                                    line_idx,
-                                    FoldingRangeKind::Region,
-                                ));
-                            }
-                            fence_start = None;
-                            last_non_blank_line = line_idx;
-                            continue;
-                        }
-                    } else {
-                        fence_start = Some((line_idx, fc, flen));
-                        last_non_blank_line = line_idx;
-                        continue;
-                    }
-                }
-            }
-
-            if fence_start.is_none() && trimmed.starts_with('#') {
-                let hashes = trimmed.chars().take_while(|&c| c == '#').count();
-                let after = trimmed[hashes..].chars().next();
-                if (1..=6).contains(&hashes)
-                    && (after.is_none() || matches!(after, Some(' ' | '\t')))
-                {
-                    while let Some(&(top_line, top_level)) = heading_stack.last() {
-                        if top_level >= hashes {
-                            heading_stack.pop();
-                            let end_line = last_non_blank_line.min(line_idx.saturating_sub(1));
-                            if end_line > top_line {
-                                ranges.push(FoldingRange::new(
-                                    top_line,
-                                    end_line,
-                                    FoldingRangeKind::Region,
-                                ));
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    heading_stack.push((line_idx, hashes));
-                }
-            }
-
-            last_non_blank_line = line_idx;
-        }
-    }
-
-    while let Some((top_line, _)) = heading_stack.pop() {
-        if last_non_blank_line > top_line {
-            ranges.push(FoldingRange::new(
-                top_line,
-                last_non_blank_line,
-                FoldingRangeKind::Region,
-            ));
-        }
-    }
-
-    ranges
-}
-
 fn leading_indent(line: &str) -> Option<usize> {
     let mut indent = 0usize;
     for ch in line.chars() {
@@ -1053,32 +1346,20 @@ fn leading_indent(line: &str) -> Option<usize> {
     None
 }
 
-fn detect_indentation_ranges(buf: &PieceTable, line_count: usize) -> Vec<FoldingRange> {
+fn detect_indentation_ranges(buf: &PieceTable) -> Vec<FoldingRange> {
     let mut ranges = Vec::new();
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let mut last_non_blank_line = 0usize;
 
-    for line_idx in 0..line_count {
-        let line = buf.get_line_content(line_idx).unwrap_or_default();
-        if let Some(cur_indent) = leading_indent(&line) {
-            while let Some(&(top_line, top_indent)) = stack.last() {
-                if cur_indent <= top_indent {
-                    stack.pop();
-                    if last_non_blank_line > top_line {
-                        ranges.push(FoldingRange::new(
-                            top_line,
-                            last_non_blank_line,
-                            FoldingRangeKind::Indentation,
-                        ));
-                    }
-                } else {
-                    break;
-                }
-            }
-            stack.push((line_idx, cur_indent));
-            last_non_blank_line = line_idx;
-        }
-    }
+    buf.for_each_line(|line_idx, line| {
+        feed_indentation_line(
+            line_idx,
+            line,
+            &mut stack,
+            &mut last_non_blank_line,
+            &mut ranges,
+        );
+    });
 
     while let Some((top_line, _)) = stack.pop() {
         if last_non_blank_line > top_line {
@@ -1133,32 +1414,48 @@ fn is_rust_ident_boundary(prev_byte: u8) -> bool {
     !prev_byte.is_ascii_alphanumeric() && prev_byte != b'_' && prev_byte < 0x80
 }
 
-fn detect_brace_and_comment_ranges(
-    buf: &PieceTable,
-    line_count: usize,
-    lang: &str,
-) -> Vec<FoldingRange> {
-    let mut ranges = Vec::new();
-    let is_rust = matches!(lang, "rust" | "rs");
-    let track_brackets = matches!(lang, "json" | "jsonc");
-    let allow_backtick_template =
-        matches!(lang, "javascript" | "typescript" | "js" | "ts" | "javascriptreact" | "typescriptreact");
-    let allow_single_quote_string =
-        matches!(lang, "javascript" | "typescript" | "js" | "ts" | "javascriptreact" | "typescriptreact");
-    let allow_multiline_double_quote = is_rust;
+struct BraceScanState {
+    is_rust: bool,
+    track_brackets: bool,
+    allow_backtick_template: bool,
+    allow_single_quote_string: bool,
+    allow_multiline_double_quote: bool,
+    in_block_comment_start: Option<usize>,
+    in_string: Option<char>,
+    in_raw_string: Option<usize>,
+    brace_stack: Vec<(usize, char)>,
+    region_stack: Vec<usize>,
+    pending_closes: Vec<(usize, usize)>,
+}
 
-    let mut in_block_comment_start: Option<usize> = None;
-    let mut in_string: Option<char> = None;
-    let mut in_raw_string: Option<usize> = None;
-    let mut brace_stack: Vec<(usize, char)> = Vec::new();
-    let mut region_stack: Vec<usize> = Vec::new();
+impl BraceScanState {
+    fn new(lang: &str) -> Self {
+        let is_rust = matches!(lang, "rust" | "rs");
+        let is_js_ts = matches!(
+            lang,
+            "javascript" | "typescript" | "js" | "ts" | "javascriptreact" | "typescriptreact"
+        );
+        Self {
+            is_rust,
+            track_brackets: matches!(lang, "json" | "jsonc"),
+            allow_backtick_template: is_js_ts,
+            allow_single_quote_string: is_js_ts,
+            allow_multiline_double_quote: is_rust,
+            in_block_comment_start: None,
+            in_string: None,
+            in_raw_string: None,
+            brace_stack: Vec::new(),
+            region_stack: Vec::new(),
+            pending_closes: Vec::new(),
+        }
+    }
 
-    for line_idx in 0..line_count {
-        let line = buf.get_line_content(line_idx).unwrap_or_default();
+    #[inline]
+    fn feed_line(&mut self, line_idx: usize, line: &str, ranges: &mut Vec<FoldingRange>) {
         let trimmed = line.trim_start();
-        if in_block_comment_start.is_none()
-            && in_string.is_none()
-            && in_raw_string.is_none()
+        if self.in_block_comment_start.is_none()
+            && self.in_string.is_none()
+            && self.in_raw_string.is_none()
             && trimmed.starts_with("//")
         {
             let comment_body = trimmed[2..].trim_start();
@@ -1166,11 +1463,11 @@ fn detect_brace_and_comment_ranges(
                 || comment_body.starts_with("region ")
                 || comment_body == "region"
             {
-                region_stack.push(line_idx);
+                self.region_stack.push(line_idx);
             } else if comment_body.starts_with("#endregion")
                 || comment_body.starts_with("endregion")
             {
-                if let Some(start) = region_stack.pop() {
+                if let Some(start) = self.region_stack.pop() {
                     if line_idx > start {
                         ranges.push(FoldingRange::new(start, line_idx, FoldingRangeKind::Region));
                     }
@@ -1178,20 +1475,20 @@ fn detect_brace_and_comment_ranges(
             }
         }
 
-        if let Some(q) = in_string {
-            let keep_multiline = q == '`' || (q == '"' && allow_multiline_double_quote);
+        if let Some(q) = self.in_string {
+            let keep_multiline = q == '`' || (q == '"' && self.allow_multiline_double_quote);
             if !keep_multiline {
-                in_string = None;
+                self.in_string = None;
             }
         }
 
         let bytes = line.as_bytes();
         let mut i = 0usize;
         let mut escaped = false;
-        let mut pending_closes: Vec<(usize, usize)> = Vec::new();
+        self.pending_closes.clear();
 
         while i < bytes.len() {
-            if let Some(comment_start) = in_block_comment_start {
+            if let Some(comment_start) = self.in_block_comment_start {
                 if bytes[i] == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
                     if line_idx > comment_start {
                         ranges.push(FoldingRange::new(
@@ -1200,7 +1497,7 @@ fn detect_brace_and_comment_ranges(
                             FoldingRangeKind::Comment,
                         ));
                     }
-                    in_block_comment_start = None;
+                    self.in_block_comment_start = None;
                     i += 2;
                 } else {
                     i += 1;
@@ -1208,12 +1505,12 @@ fn detect_brace_and_comment_ranges(
                 continue;
             }
 
-            if let Some(hashes) = in_raw_string {
+            if let Some(hashes) = self.in_raw_string {
                 if bytes[i] == b'"'
                     && i + 1 + hashes <= bytes.len()
                     && bytes[i + 1..i + 1 + hashes].iter().all(|&b| b == b'#')
                 {
-                    in_raw_string = None;
+                    self.in_raw_string = None;
                     i += 1 + hashes;
                 } else {
                     i += 1;
@@ -1221,7 +1518,7 @@ fn detect_brace_and_comment_ranges(
                 continue;
             }
 
-            if let Some(q) = in_string {
+            if let Some(q) = self.in_string {
                 if escaped {
                     escaped = false;
                     i += 1;
@@ -1233,7 +1530,7 @@ fn detect_brace_and_comment_ranges(
                     continue;
                 }
                 if bytes[i] == q as u8 {
-                    in_string = None;
+                    self.in_string = None;
                 }
                 i += 1;
                 continue;
@@ -1244,13 +1541,13 @@ fn detect_brace_and_comment_ranges(
                     break;
                 }
                 if bytes[i + 1] == b'*' {
-                    in_block_comment_start = Some(line_idx);
+                    self.in_block_comment_start = Some(line_idx);
                     i += 2;
                     continue;
                 }
             }
 
-            if is_rust {
+            if self.is_rust {
                 let r_pos = if bytes[i] == b'r'
                     && (i == 0 || is_rust_ident_boundary(bytes[i - 1]))
                 {
@@ -1271,7 +1568,7 @@ fn detect_brace_and_comment_ranges(
                     }
                     if j < bytes.len() && bytes[j] == b'"' {
                         let hashes = j - (rp + 1);
-                        in_raw_string = Some(hashes);
+                        self.in_raw_string = Some(hashes);
                         i = j + 1;
                         continue;
                     }
@@ -1279,20 +1576,20 @@ fn detect_brace_and_comment_ranges(
             }
 
             if bytes[i] == b'"' {
-                in_string = Some('"');
+                self.in_string = Some('"');
                 i += 1;
                 continue;
             }
 
-            if bytes[i] == b'`' && allow_backtick_template {
-                in_string = Some('`');
+            if bytes[i] == b'`' && self.allow_backtick_template {
+                self.in_string = Some('`');
                 i += 1;
                 continue;
             }
 
             if bytes[i] == b'\'' {
-                if allow_single_quote_string {
-                    in_string = Some('\'');
+                if self.allow_single_quote_string {
+                    self.in_string = Some('\'');
                     i += 1;
                     continue;
                 } else if let Some(next_i) = is_single_line_char_literal(bytes, i) {
@@ -1304,14 +1601,14 @@ fn detect_brace_and_comment_ranges(
                 }
             }
 
-            if bytes[i] == b'{' || (track_brackets && bytes[i] == b'[') {
-                brace_stack.push((line_idx, bytes[i] as char));
-            } else if bytes[i] == b'}' || (track_brackets && bytes[i] == b']') {
+            if bytes[i] == b'{' || (self.track_brackets && bytes[i] == b'[') {
+                self.brace_stack.push((line_idx, bytes[i] as char));
+            } else if bytes[i] == b'}' || (self.track_brackets && bytes[i] == b']') {
                 let expected = if bytes[i] == b'}' { '{' } else { '[' };
-                if let Some(pos) = brace_stack.iter().rposition(|&(_, c)| c == expected) {
-                    let (open_line, _) = brace_stack.remove(pos);
+                if let Some(pos) = self.brace_stack.iter().rposition(|&(_, c)| c == expected) {
+                    let (open_line, _) = self.brace_stack.remove(pos);
                     if line_idx > open_line {
-                        pending_closes.push((open_line, line_idx));
+                        self.pending_closes.push((open_line, line_idx));
                     }
                 }
             }
@@ -1319,24 +1616,25 @@ fn detect_brace_and_comment_ranges(
             i += 1;
         }
 
-        let line_opened_new_block = brace_stack.last().is_some_and(|&(l, _)| l == line_idx);
-        for (open_line, close_line) in pending_closes {
-            let end_line = if line_opened_new_block {
-                close_line - 1
-            } else {
-                close_line
-            };
-            if end_line > open_line {
-                ranges.push(FoldingRange::new(
-                    open_line,
-                    end_line,
-                    FoldingRangeKind::Brace,
-                ));
+        if !self.pending_closes.is_empty() {
+            let line_opened_new_block =
+                self.brace_stack.last().is_some_and(|&(l, _)| l == line_idx);
+            for &(open_line, close_line) in &self.pending_closes {
+                let end_line = if line_opened_new_block {
+                    close_line - 1
+                } else {
+                    close_line
+                };
+                if end_line > open_line {
+                    ranges.push(FoldingRange::new(
+                        open_line,
+                        end_line,
+                        FoldingRangeKind::Brace,
+                    ));
+                }
             }
         }
     }
-
-    ranges
 }
 
 #[cfg(test)]

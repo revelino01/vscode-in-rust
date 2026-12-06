@@ -3,7 +3,7 @@
 
 use rustcode_protocols::lsp::types::{DocumentSymbol, LspPosition, LspRange, SymbolInformation, SymbolKind};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Sorting mode for the Explorer Outline pane (`outline.sortBy`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -200,8 +200,8 @@ impl OutlineSectionState {
                 }
             })
             .collect();
-        // Nest children under matching container by name when unambiguous.
-        let mut roots: Vec<OutlineSymbolNode> = Vec::new();
+        // Nest children under matching container by name when unambiguous (O(N)).
+        let mut roots: Vec<OutlineSymbolNode> = Vec::with_capacity(nodes.len());
         let mut pending: Vec<OutlineSymbolNode> = Vec::new();
         for node in nodes.drain(..) {
             if node.detail.is_some() {
@@ -210,14 +210,23 @@ impl OutlineSectionState {
                 roots.push(node);
             }
         }
-        for child in pending {
-            if let Some(container) = &child.detail {
-                if let Some(parent) = roots.iter_mut().find(|r| &r.name == container) {
-                    parent.children.push(child);
-                    continue;
-                }
+        if !pending.is_empty() {
+            let mut root_index_by_name: HashMap<String, usize> =
+                HashMap::with_capacity(roots.len());
+            for (idx, root) in roots.iter().enumerate() {
+                root_index_by_name.entry(root.name.clone()).or_insert(idx);
             }
-            roots.push(child);
+            for child in pending {
+                if let Some(container) = &child.detail {
+                    if let Some(&parent_idx) = root_index_by_name.get(container) {
+                        roots[parent_idx].children.push(child);
+                        continue;
+                    }
+                }
+                let idx = roots.len();
+                root_index_by_name.entry(child.name.clone()).or_insert(idx);
+                roots.push(child);
+            }
         }
         self.symbols = roots;
         self.expanded_ids.clear();
@@ -304,9 +313,19 @@ impl OutlineSectionState {
     /// Return visible outline rows sorted according to `self.sort_order` and filtered by
     /// `self.filter_query` (retaining ancestor nodes of matching descendants).
     pub fn flattened_rows(&self) -> Vec<OutlineRow> {
+        self.flattened_rows_limited(usize::MAX)
+    }
+
+    /// Return at most `limit` visible outline rows sorted according to `self.sort_order` and
+    /// filtered by `self.filter_query`, avoiding O(N) row allocations when only the viewport slice
+    /// can be displayed.
+    pub fn flattened_rows_limited(&self, limit: usize) -> Vec<OutlineRow> {
+        if limit == 0 || self.symbols.is_empty() {
+            return Vec::new();
+        }
         let query = self.filter_query.trim().to_ascii_lowercase();
-        let mut out = Vec::new();
-        self.flatten_nodes(&self.symbols, 0, &query, &mut out);
+        let mut out = Vec::with_capacity(self.symbols.len().min(limit));
+        self.flatten_nodes(&self.symbols, 0, &query, limit, &mut out);
         out
     }
 
@@ -327,8 +346,47 @@ impl OutlineSectionState {
         nodes: &[OutlineSymbolNode],
         depth: usize,
         query_lower: &str,
+        limit: usize,
         out: &mut Vec<OutlineRow>,
     ) {
+        if out.len() >= limit || nodes.is_empty() {
+            return;
+        }
+        // Fast path: when unfiltered, sorted by position, and already ordered by position
+        // (the common case for extracted symbols), stream only up to `limit` rows without
+        // cloning or sorting all N nodes.
+        let already_pos_sorted = query_lower.is_empty()
+            && self.sort_order == OutlineSortOrder::ByPosition
+            && nodes.windows(2).all(|w| {
+                (w[0].selection_range.start.line, w[0].selection_range.start.character)
+                    <= (w[1].selection_range.start.line, w[1].selection_range.start.character)
+            });
+        if already_pos_sorted {
+            for node in nodes {
+                if out.len() >= limit {
+                    return;
+                }
+                let has_children = !node.children.is_empty();
+                let is_expanded = has_children && self.expanded_ids.contains(&node.id);
+                out.push(OutlineRow {
+                    id: node.id.clone(),
+                    name: node.name.clone(),
+                    detail: node.detail.clone(),
+                    kind: node.kind,
+                    depth,
+                    has_children,
+                    is_expanded,
+                    is_selected: self.selected_id.as_deref() == Some(node.id.as_str()),
+                    range: node.range,
+                    selection_range: node.selection_range,
+                });
+                if is_expanded {
+                    self.flatten_nodes(&node.children, depth + 1, query_lower, limit, out);
+                }
+            }
+            return;
+        }
+
         let mut ordered: Vec<&OutlineSymbolNode> = nodes
             .iter()
             .filter(|n| Self::node_or_descendant_matches(n, query_lower))
@@ -376,6 +434,9 @@ impl OutlineSectionState {
         }
 
         for node in ordered {
+            if out.len() >= limit {
+                return;
+            }
             let has_children = !node.children.is_empty();
             let is_expanded =
                 has_children && (!query_lower.is_empty() || self.expanded_ids.contains(&node.id));
@@ -392,7 +453,7 @@ impl OutlineSectionState {
                 selection_range: node.selection_range,
             });
             if is_expanded {
-                self.flatten_nodes(&node.children, depth + 1, query_lower, out);
+                self.flatten_nodes(&node.children, depth + 1, query_lower, limit, out);
             }
         }
     }

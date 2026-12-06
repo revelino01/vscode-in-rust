@@ -475,8 +475,18 @@ pub struct EditorView {
 
 impl EditorView {
     pub fn new(buffer: Arc<RwLock<PieceTable>>) -> Self {
+        Self::new_inner(buffer, true)
+    }
+
+    /// Construct an `EditorView` without eagerly computing plaintext indentation folding ranges,
+    /// intended for callers that immediately call [`Self::set_language`].
+    pub fn new_without_folding(buffer: Arc<RwLock<PieceTable>>) -> Self {
+        Self::new_inner(buffer, false)
+    }
+
+    fn new_inner(buffer: Arc<RwLock<PieceTable>>, compute_folding: bool) -> Self {
         let mut folding_model = FoldingModel::new();
-        {
+        if compute_folding {
             let buf = buffer.read();
             if buf.len() < LARGE_FILE_OPTIMIZATION_BYTE_THRESHOLD
                 && buf.line_count() < LARGE_FILE_OPTIMIZATION_LINE_THRESHOLD
@@ -1718,13 +1728,16 @@ impl EditorView {
     }
 
     pub fn set_language_config(&mut self, cfg: Option<LanguageConfiguration>) {
-        self.folding_model.set_language_folding_markers(
-            cfg.as_ref()
-                .and_then(|c| c.folding.as_ref())
-                .and_then(|f| f.markers.as_ref()),
-        );
+        let markers = cfg
+            .as_ref()
+            .and_then(|c| c.folding.as_ref())
+            .and_then(|f| f.markers.as_ref());
+        let markers_changed = !self.folding_model.has_same_language_folding_markers(markers);
+        if markers_changed {
+            self.folding_model.set_language_folding_markers(markers);
+        }
         self.language_config = cfg;
-        if !self.is_large_file() {
+        if markers_changed && !self.is_large_file() {
             let lang = self.detected_language_id();
             let buf = self.buffer.read();
             self.folding_model.recompute(&buf, lang.as_deref());
@@ -2587,6 +2600,48 @@ impl EditorView {
     /// Incrementally update `tree-sitter` via `apply_tree_sitter_edit` using an in-place
     /// cached text mirror, eliminating per-keystroke `PieceTable::to_string()` copies and
     /// O(N) prefix/suffix scans.
+    #[cfg(feature = "desktop")]
+    fn sync_tree_sitter_with_buf(
+        &self,
+        sh: &mut SyntaxHighlighter,
+        applied_edits: &[(usize, usize, String)],
+        buf: &PieceTable,
+    ) {
+        if buf.len() >= self.large_file_byte_threshold
+            || buf.line_count() >= self.large_file_line_threshold
+        {
+            *self.ts_text_cache.lock() = None;
+            sh.invalidate_all();
+            return;
+        }
+        let expected_len = buf.len();
+        let mut cache_guard = self.ts_text_cache.lock();
+        if let Some(cached) = cache_guard.as_mut() {
+            let mut valid = true;
+            for (start, del_len, ins) in applied_edits {
+                let end = start.saturating_add(*del_len);
+                if end <= cached.len()
+                    && cached.is_char_boundary(*start)
+                    && cached.is_char_boundary(end)
+                {
+                    cached.replace_range(*start..end, ins);
+                    sh.apply_tree_sitter_edit(*start, *del_len, ins, cached);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && cached.len() == expected_len {
+                return;
+            }
+        }
+        // Fallback if cache was uninitialized or buffer was mutated externally.
+        let scratch = cache_guard.get_or_insert_with(String::new);
+        scratch.clear();
+        buf.copy_range_into(0, buf.len(), scratch);
+        sh.sync_tree_sitter_text(scratch);
+    }
+
     fn sync_highlighter_on_byte_edits(
         &self,
         applied_edits: &[(usize, usize, String)],
@@ -2600,40 +2655,8 @@ impl EditorView {
 
         #[cfg(feature = "desktop")]
         if sh.has_tree_sitter() {
-            if self.is_large_file() {
-                *self.ts_text_cache.lock() = None;
-                sh.invalidate_all();
-                return;
-            }
-            let expected_len = self.buffer.read().len();
-            let mut cache_guard = self.ts_text_cache.lock();
-            if let Some(cached) = cache_guard.as_mut() {
-                let mut valid = true;
-                for (start, del_len, ins) in applied_edits {
-                    let end = start.saturating_add(*del_len);
-                    if end <= cached.len()
-                        && cached.is_char_boundary(*start)
-                        && cached.is_char_boundary(end)
-                    {
-                        cached.replace_range(*start..end, ins);
-                        sh.apply_tree_sitter_edit(*start, *del_len, ins, cached);
-                    } else {
-                        valid = false;
-                        break;
-                    }
-                }
-                if valid && cached.len() == expected_len {
-                    return;
-                }
-            }
-            // Fallback if cache was uninitialized or buffer was mutated externally.
-            let scratch = cache_guard.get_or_insert_with(String::new);
-            scratch.clear();
-            {
-                let buf = self.buffer.read();
-                buf.copy_range_into(0, buf.len(), scratch);
-            }
-            sh.sync_tree_sitter_text(scratch);
+            let buf = self.buffer.read();
+            self.sync_tree_sitter_with_buf(sh, applied_edits, &buf);
             return;
         }
 
@@ -2643,6 +2666,36 @@ impl EditorView {
         } else {
             sh.invalidate_all();
         }
+    }
+
+    fn sync_highlighter_on_byte_edits_with_range(
+        &self,
+        applied_edits: &[(usize, usize, String)],
+        start_line: usize,
+        old_end_excl: usize,
+        new_end_excl: usize,
+        buf: &PieceTable,
+    ) {
+        self.bump_buffer_layout_epoch();
+        let mut guard = self.syntax_highlighter.lock();
+        let Some(sh) = guard.as_mut() else {
+            return;
+        };
+
+        #[cfg(feature = "desktop")]
+        if sh.has_tree_sitter() {
+            self.sync_tree_sitter_with_buf(sh, applied_edits, buf);
+            return;
+        }
+
+        let _ = applied_edits;
+        sh.invalidate_line_edit_incremental(
+            start_line,
+            old_end_excl,
+            new_end_excl,
+            self.max_tokenization_line_length,
+            |line_idx, out| buf.copy_line_content_into(line_idx, out),
+        );
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -2736,6 +2789,13 @@ impl EditorView {
     pub fn from_document(doc: Arc<RwLock<TextDocument>>) -> Self {
         let buffer = doc.read().buffer.clone();
         Self::new(buffer).with_document(doc)
+    }
+
+    /// Construct an `EditorView` backed by `doc` while deferring initial folding computation
+    /// until the caller invokes [`Self::set_language`].
+    pub fn from_document_without_folding(doc: Arc<RwLock<TextDocument>>) -> Self {
+        let buffer = doc.read().buffer.clone();
+        Self::new_without_folding(buffer).with_document(doc)
     }
 
     pub fn primary_position(&self) -> Position {
@@ -3273,7 +3333,6 @@ impl EditorView {
             self.bump_folding_layout_epoch();
         }
 
-        self.sync_highlighter_on_byte_edits(&applied_byte_edits, Some(min_affected_line));
         {
             let buf = self.buffer.read();
             let new_line_count = buf.line_count();
@@ -3282,6 +3341,13 @@ impl EditorView {
                 + (new_line_count as isize - old_line_count as isize))
                 .clamp(min_affected_line as isize, new_line_count as isize)
                 as usize;
+            self.sync_highlighter_on_byte_edits_with_range(
+                &applied_byte_edits,
+                min_affected_line,
+                old_end_excl,
+                new_end_excl,
+                &buf,
+            );
             self.update_visual_layout_for_line_range(
                 &buf,
                 min_affected_line,
@@ -7262,22 +7328,20 @@ impl EditorView {
             let mut min_cols = 0usize;
             let mut min_weighted = 0usize;
 
+            let mut line_buf = String::new();
             for l in scan_start..scan_end {
-                let Some(line) = buf.get_line_content(l) else {
-                    continue;
-                };
-                if line.is_empty() {
+                if !buf.copy_line_content_into(l, &mut line_buf) || line_buf.is_empty() {
                     continue;
                 }
-                let (cols, weighted) = estimate_line_width_candidates(&line, tab_size);
+                let (cols, weighted) = estimate_line_width_candidates(&line_buf, tab_size);
                 if top_cols.len() < TOP_K || cols > min_cols {
-                    top_cols.push((cols, l, line.clone()));
+                    top_cols.push((cols, l, line_buf.clone()));
                     top_cols.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                     top_cols.truncate(TOP_K);
                     min_cols = top_cols.last().map_or(0, |x| x.0);
                 }
                 if top_weighted.len() < TOP_K || weighted > min_weighted {
-                    top_weighted.push((weighted, l, line));
+                    top_weighted.push((weighted, l, line_buf.clone()));
                     top_weighted.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
                     top_weighted.truncate(TOP_K);
                     min_weighted = top_weighted.last().map_or(0, |x| x.0);

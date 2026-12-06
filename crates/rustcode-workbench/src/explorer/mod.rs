@@ -2911,7 +2911,12 @@ impl FileExplorerView {
             let flat_outline = if self.outline.collapsed {
                 Vec::new()
             } else {
-                let rows = self.outline.flattened_rows();
+                // Only materialize rows that can fit inside `body_rect` (+ small slack so desired
+                // height still triggers overflow splitting identically for large files).
+                let max_visible_outline = ((body_rect.height().max(0.0) / row_h).ceil() as usize)
+                    .saturating_add(4)
+                    .max(16);
+                let rows = self.outline.flattened_rows_limited(max_visible_outline);
                 if rows.is_empty() {
                     vec![(
                         ContributedTreeNode {

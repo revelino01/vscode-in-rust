@@ -1470,11 +1470,15 @@ fn primary_doc_for_extension(
     }
 }
 
-fn find_rg_on_path() -> Option<PathBuf> {
-    let binary_name = if cfg!(windows) { "rg.exe" } else { "rg" };
+fn find_binary_on_path(stem: &str) -> Option<PathBuf> {
+    let binary_name = if cfg!(windows) {
+        format!("{stem}.exe")
+    } else {
+        stem.to_string()
+    };
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(binary_name);
+        let candidate = dir.join(&binary_name);
         if candidate.is_file() {
             return Some(candidate);
         }
@@ -1510,7 +1514,7 @@ async fn run_live_extension_probe(
     let config_service = ConfigurationService::new();
     let mut todo_tree_rg_used: Option<String> = None;
     if ext_id.eq_ignore_ascii_case("gruntfuggly.todo-tree") {
-        if let Some(rg_path) = find_rg_on_path() {
+        if let Some(rg_path) = find_binary_on_path("rg") {
             let rg_str = rg_path.to_string_lossy().into_owned();
             let _ = config_service.update(
                 "todo-tree.ripgrep.ripgrep",
@@ -1518,6 +1522,20 @@ async fn run_live_extension_probe(
                 ConfigurationTarget::User,
             );
             todo_tree_rg_used = Some(rg_str);
+        }
+    } else if ext_id.eq_ignore_ascii_case("johnnymorganz.stylua") {
+        if let Some(stylua_path) = find_binary_on_path("stylua") {
+            let stylua_str = stylua_path.to_string_lossy().into_owned();
+            let _ = config_service.update(
+                "stylua.styluaPath",
+                json!(stylua_str),
+                ConfigurationTarget::User,
+            );
+            let _ = config_service.update(
+                "stylua.disableVersionCheck",
+                json!(true),
+                ConfigurationTarget::User,
+            );
         }
     }
 

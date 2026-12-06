@@ -4264,7 +4264,7 @@ impl WorkbenchWindow {
                 .document
                 .as_ref()
                 .map_or_else(|| editor.text(), |doc| doc.read().text());
-            let line_count = text.lines().count().max(1) as u32;
+            let line_count = editor.buffer.read().line_count().max(1) as u32;
             match previous {
                 None => {
                     self.tracked_documents

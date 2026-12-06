@@ -725,20 +725,20 @@ impl WorkbenchWindow {
             .editor_area
             .any_editor_for_uri(uri)
             .filter(|ed| !ed.is_large_file())
-            .map(|ed| {
+            .and_then(|ed| {
                 let l = ed
                     .document
                     .as_ref()
                     .map(|d| d.read().language_id.clone())
                     .unwrap_or_else(|| "plaintext".to_string());
-                (l, ed.text())
+                if !rustcode_protocols::lsp::BuiltinLanguageService::supports_language(&l) {
+                    return None;
+                }
+                Some((l, ed.text()))
             })
         else {
             return;
         };
-        if !rustcode_protocols::lsp::BuiltinLanguageService::supports_language(&lang_id) {
-            return;
-        }
         let has_external_lsp = self
             .language_bridge
             .as_ref()

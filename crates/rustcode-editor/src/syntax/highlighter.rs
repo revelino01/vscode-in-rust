@@ -186,6 +186,110 @@ impl SyntaxHighlighter {
         self.cache.split_off(&line_idx);
     }
 
+    /// Incrementally update cached tokenization after an edit replacing
+    /// `[start_line, old_end_excl)` with `[start_line, new_end_excl)`.
+    ///
+    /// Re-tokenizes only the edited lines and preserves cached lines below the edit whenever the
+    /// outgoing `GrammarState` is unchanged (stopping propagation like VS Code's TextMate cache).
+    /// Falls back to [`Self::invalidate_from`] on large multi-line edits, active semantic overlays,
+    /// uncached neighbors, lines exceeding `max_tokenization_line_len`, or `GrammarState` divergence.
+    pub fn invalidate_line_edit_incremental(
+        &mut self,
+        start_line: usize,
+        old_end_excl: usize,
+        new_end_excl: usize,
+        max_tokenization_line_len: usize,
+        mut copy_line: impl FnMut(usize, &mut String) -> bool,
+    ) {
+        const MAX_INCREMENTAL_LINES: usize = 64;
+        if self.cache.is_empty()
+            || self.semantic_overlay.is_some()
+            || old_end_excl < start_line
+            || new_end_excl < start_line
+            || new_end_excl.saturating_sub(start_line) > MAX_INCREMENTAL_LINES
+        {
+            self.invalidate_from(start_line);
+            return;
+        }
+        if start_line > 0 && !self.cache.contains_key(&(start_line - 1)) {
+            self.invalidate_from(start_line);
+            return;
+        }
+        let prev_tail_end_state: Option<GrammarState> = if old_end_excl > start_line {
+            let Some(entry) = self.cache.get(&(old_end_excl - 1)) else {
+                self.invalidate_from(start_line);
+                return;
+            };
+            entry.end_state.clone()
+        } else if start_line > 0 {
+            self.cache
+                .get(&(start_line - 1))
+                .and_then(|e| e.end_state.clone())
+        } else {
+            None
+        };
+
+        let mut line_buf = String::new();
+        if old_end_excl == new_end_excl {
+            for l in start_line..old_end_excl {
+                self.cache.remove(&l);
+            }
+            for l in start_line..new_end_excl {
+                if !copy_line(l, &mut line_buf) || line_buf.len() > max_tokenization_line_len {
+                    self.invalidate_from(l);
+                    return;
+                }
+                let _ = self.get_line_tokens(l, &line_buf);
+            }
+            let new_tail_end_state = if new_end_excl > start_line {
+                self.cache
+                    .get(&(new_end_excl - 1))
+                    .and_then(|e| e.end_state.clone())
+            } else if start_line > 0 {
+                self.cache
+                    .get(&(start_line - 1))
+                    .and_then(|e| e.end_state.clone())
+            } else {
+                None
+            };
+            if new_tail_end_state != prev_tail_end_state {
+                self.invalidate_from(new_end_excl);
+            }
+            return;
+        }
+
+        let tail = self.cache.split_off(&old_end_excl);
+        self.cache.split_off(&start_line);
+        for l in start_line..new_end_excl {
+            if !copy_line(l, &mut line_buf) || line_buf.len() > max_tokenization_line_len {
+                self.invalidate_from(l);
+                return;
+            }
+            let _ = self.get_line_tokens(l, &line_buf);
+        }
+        let new_tail_end_state = if new_end_excl > start_line {
+            self.cache
+                .get(&(new_end_excl - 1))
+                .and_then(|e| e.end_state.clone())
+        } else if start_line > 0 {
+            self.cache
+                .get(&(start_line - 1))
+                .and_then(|e| e.end_state.clone())
+        } else {
+            None
+        };
+        if new_tail_end_state == prev_tail_end_state {
+            let delta = new_end_excl as isize - old_end_excl as isize;
+            for (k, entry) in tail {
+                if self.cache.len() >= MAX_LINE_CACHE_ENTRIES {
+                    break;
+                }
+                let shifted = (k as isize + delta) as usize;
+                self.cache.insert(shifted, entry);
+            }
+        }
+    }
+
     /// Clear entire syntax cache.
     pub fn invalidate_all(&mut self) {
         self.cache.clear();
@@ -759,5 +863,60 @@ mod tests {
                 .any(|t| t.tm_scope.as_deref().is_some_and(|s| s.contains("comment.line.regular"))),
             "expected regular comment rule on line 1, got {line1:?}"
         );
+    }
+
+    #[test]
+    fn test_invalidate_line_edit_incremental_preserves_and_invalidates_by_state() {
+        let registry = GrammarRegistry::new();
+        let theme = ThemeService::default_dark_theme();
+        let mut hl = SyntaxHighlighter::for_language("rust", theme, &registry);
+        let mut lines = vec![
+            "let a = 1;".to_string(),
+            "let b = 2;".to_string(),
+            "let c = 3;".to_string(),
+        ];
+        for (i, l) in lines.iter().enumerate() {
+            hl.get_line_tokens(i, l);
+        }
+        assert_eq!(hl.cache_len(), 3);
+
+        // Same-line edit preserving Normal end state keeps lines 1 and 2 cached.
+        lines[0] = "let alpha = 10;".to_string();
+        hl.invalidate_line_edit_incremental(0, 1, 1, 20_000, |idx, out| {
+            out.clear();
+            if let Some(s) = lines.get(idx) {
+                out.push_str(s);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(hl.cache_len(), 3);
+
+        // Inserting a newline with matching end state shifts downstream cached lines.
+        lines.insert(1, "let mid = 5;".to_string());
+        hl.invalidate_line_edit_incremental(0, 1, 2, 20_000, |idx, out| {
+            out.clear();
+            if let Some(s) = lines.get(idx) {
+                out.push_str(s);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(hl.cache_len(), 4);
+
+        // Opening an unclosed block comment changes end state and invalidates lines below.
+        lines[0] = "/* start comment".to_string();
+        hl.invalidate_line_edit_incremental(0, 1, 1, 20_000, |idx, out| {
+            out.clear();
+            if let Some(s) = lines.get(idx) {
+                out.push_str(s);
+                true
+            } else {
+                false
+            }
+        });
+        assert_eq!(hl.cache_len(), 1);
     }
 }

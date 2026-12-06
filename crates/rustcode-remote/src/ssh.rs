@@ -57,8 +57,8 @@ pub struct ControlMasterConfig {
     pub enabled: bool,
     /// OpenSSH `ControlPersist` value (e.g. `"10m"`, `"600"`, `"yes"`).
     pub persist: String,
-    /// Optional base directory for control sockets; falls back to `/tmp` if the resulting
-    /// path would exceed [`MAX_UNIX_CONTROL_PATH_BYTES`].
+    /// Optional base directory for control sockets; falls back to `XDG_RUNTIME_DIR` (if set and
+    /// short enough) and then `/tmp` if the resulting path would exceed [`MAX_UNIX_CONTROL_PATH_BYTES`].
     pub socket_dir: Option<PathBuf>,
 }
 
@@ -79,20 +79,39 @@ pub fn compute_control_socket_path_for_unix(
     port: Option<u16>,
     socket_dir: Option<&Path>,
 ) -> PathBuf {
+    let xdg_runtime_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    compute_control_socket_path_for_unix_with_runtime(
+        destination,
+        port,
+        socket_dir,
+        xdg_runtime_dir.as_deref(),
+    )
+}
+
+fn compute_control_socket_path_for_unix_with_runtime(
+    destination: &str,
+    port: Option<u16>,
+    socket_dir: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+) -> PathBuf {
     let key = format!("{destination}:{}", port.unwrap_or(22));
     let digest = sha256_hex(key.as_bytes());
     let file_name = format!("rc-{}.sock", &digest[..16]);
 
-    let candidates: Vec<PathBuf> = socket_dir
-        .map(Path::to_path_buf)
+    let candidates: Vec<&Path> = socket_dir
         .into_iter()
-        .chain(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from))
-        .chain(std::iter::once(PathBuf::from("/tmp")))
+        .chain(xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()))
+        .chain(std::iter::once(Path::new("/tmp")))
         .collect();
 
     for dir in candidates {
         let base = dir.to_string_lossy().replace('\\', "/");
         let base = base.trim_end_matches('/');
+        if base.is_empty() {
+            continue;
+        }
         let joined = format!("{base}/{file_name}");
         if joined.len() <= MAX_UNIX_CONTROL_PATH_BYTES {
             return PathBuf::from(joined);
@@ -2384,17 +2403,73 @@ mod tests {
     #[test]
     fn control_socket_path_stays_below_104_byte_unix_limit() {
         let long_dir = PathBuf::from(format!("/{}", "very-long-directory-segment/".repeat(6)));
-        let sock = compute_control_socket_path_for_unix(
-            "very-long-username@very-long-hostname.internal.corp.example.com",
+        let dest = "very-long-username@very-long-hostname.internal.corp.example.com";
+
+        // Without XDG_RUNTIME_DIR (or when it is also too long), falls back to /tmp/rc-*.sock.
+        let sock_tmp = compute_control_socket_path_for_unix_with_runtime(
+            dest,
             Some(2222),
             Some(&long_dir),
+            None,
         );
         assert!(
-            sock.to_string_lossy().len() <= MAX_UNIX_CONTROL_PATH_BYTES,
+            sock_tmp.to_string_lossy().len() <= MAX_UNIX_CONTROL_PATH_BYTES,
             "path too long: {}",
-            sock.display()
+            sock_tmp.display()
         );
-        assert!(sock.to_string_lossy().starts_with("/tmp/rc-"));
+        assert!(
+            sock_tmp.to_string_lossy().starts_with("/tmp/rc-"),
+            "expected /tmp fallback, got {}",
+            sock_tmp.display()
+        );
+
+        let sock_long_xdg = compute_control_socket_path_for_unix_with_runtime(
+            dest,
+            Some(2222),
+            Some(&long_dir),
+            Some(&long_dir),
+        );
+        assert_eq!(sock_long_xdg, sock_tmp);
+
+        // With a short XDG_RUNTIME_DIR (e.g. Linux systemd /run/user/<uid>), prefers it over /tmp.
+        let sock_xdg = compute_control_socket_path_for_unix_with_runtime(
+            dest,
+            Some(2222),
+            Some(&long_dir),
+            Some(Path::new("/run/user/1001")),
+        );
+        assert!(sock_xdg.to_string_lossy().len() <= MAX_UNIX_CONTROL_PATH_BYTES);
+        assert!(
+            sock_xdg.to_string_lossy().starts_with("/run/user/1001/rc-"),
+            "expected XDG_RUNTIME_DIR fallback, got {}",
+            sock_xdg.display()
+        );
+
+        // Public entrypoint honors host XDG_RUNTIME_DIR (when short) or falls back to /tmp.
+        let sock = compute_control_socket_path_for_unix(dest, Some(2222), Some(&long_dir));
+        let sock_str = sock.to_string_lossy();
+        assert!(
+            sock_str.len() <= MAX_UNIX_CONTROL_PATH_BYTES,
+            "path too long: {sock_str}"
+        );
+        let expected_xdg_prefix = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(|v| {
+                let b = v.to_string_lossy().replace('\\', "/");
+                format!("{}/rc-", b.trim_end_matches('/'))
+            })
+            .filter(|p| p != "/rc-" && p.len() + 21 <= MAX_UNIX_CONTROL_PATH_BYTES);
+        match expected_xdg_prefix {
+            Some(prefix) => assert!(
+                sock_str.starts_with(&prefix),
+                "expected {prefix}*, got {sock_str}"
+            ),
+            None => assert!(
+                sock_str.starts_with("/tmp/rc-"),
+                "expected /tmp/rc-*, got {sock_str}"
+            ),
+        }
+
         let short = compute_control_socket_path_for_unix("me@box", Some(22), Some(Path::new("/tmp")));
         assert_ne!(sock, short);
     }

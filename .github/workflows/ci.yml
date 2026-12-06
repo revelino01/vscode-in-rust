@@ -201,6 +201,48 @@ jobs:
           restore-keys: |
             vsix-50-${{ runner.os }}-${{ runner.arch }}-
 
+      - name: Cache StyLua CLI tool for Top-50 VSIX matrix
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vsix-tools
+          key: stylua-v2.6.0-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install StyLua CLI (authenticated GitHub Release to avoid API 403 rate limits)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TOOLS_DIR: ${{ runner.temp }}/vsix-tools
+        run: |
+          mkdir -p "${TOOLS_DIR}"
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)   asset="stylua-linux-x86_64-musl.zip"; bin="stylua" ;;
+            Linux-ARM64) asset="stylua-linux-aarch64-musl.zip"; bin="stylua" ;;
+            macOS-ARM64) asset="stylua-macos-aarch64.zip"; bin="stylua" ;;
+            macOS-X64)   asset="stylua-macos-x86_64.zip"; bin="stylua" ;;
+            Windows-X64) asset="stylua-windows-x86_64.zip"; bin="stylua.exe" ;;
+            *)           echo "Unsupported runner ${RUNNER_OS}-${RUNNER_ARCH}; skipping StyLua pre-install"; exit 0 ;;
+          esac
+          if [ ! -f "${TOOLS_DIR}/${bin}" ]; then
+            zip_path="${TOOLS_DIR}/${asset}"
+            gh release download v2.6.0 --repo JohnnyMorganz/StyLua --pattern "${asset}" --output "${zip_path}" --clobber
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              ZIP_PATH="${zip_path}" pwsh -NoProfile -Command 'Expand-Archive -LiteralPath $env:ZIP_PATH -DestinationPath $env:TOOLS_DIR -Force'
+            else
+              unzip -o "${zip_path}" -d "${TOOLS_DIR}"
+              chmod +x "${TOOLS_DIR}/${bin}"
+              if [ "${RUNNER_OS}" = "macOS" ]; then
+                xattr -d com.apple.quarantine "${TOOLS_DIR}/${bin}" 2>/dev/null || true
+              fi
+            fi
+            rm -f "${zip_path}"
+          fi
+          if [ "${RUNNER_OS}" = "Windows" ] && command -v cygpath >/dev/null 2>&1; then
+            cygpath -w "${TOOLS_DIR}" >> "${GITHUB_PATH}"
+          else
+            echo "${TOOLS_DIR}" >> "${GITHUB_PATH}"
+          fi
+          "${TOOLS_DIR}/${bin}" --version
+
       - name: Run offline VSIX catalog and fixture tests
         run: "cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate::"
 

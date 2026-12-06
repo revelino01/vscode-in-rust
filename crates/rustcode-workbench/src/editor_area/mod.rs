@@ -3470,7 +3470,7 @@ impl EditorAreaView {
                 Some(grammar.language_id()),
             )));
 
-            let mut editor = EditorView::from_document(doc)
+            let mut editor = EditorView::from_document_without_folding(doc)
                 .with_minimap(self.minimap_enabled)
                 .with_word_wrap(self.word_wrap_mode)
                 .with_word_wrap_column(self.word_wrap_column);
@@ -3496,7 +3496,7 @@ impl EditorAreaView {
                     let d = doc.read();
                     (d.buffer.clone(), d.language_id.clone())
                 };
-                let mut v = EditorView::new(buf)
+                let mut v = EditorView::new_without_folding(buf)
                     .with_document(doc)
                     .with_minimap(self.minimap_enabled)
                     .with_word_wrap(self.word_wrap_mode)

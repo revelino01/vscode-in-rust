@@ -1,6 +1,6 @@
 [package]
 name = "rustcode-ext-host"
-version = "1.0.0"
+version = "2.0.0"
 edition = "2021"
 # All integration tests link into one binary (tests/main.rs) to save disk & link time.
 autotests = false

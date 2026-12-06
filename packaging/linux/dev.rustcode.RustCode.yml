@@ -50,7 +50,7 @@ modules:
       - install -D -m 0644 dev.rustcode.RustCode.metainfo.xml /app/share/metainfo/dev.rustcode.RustCode.metainfo.xml
     sources:
       - type: archive
-        url: https://github.com/revelino01/vscode-in-rust/releases/download/v1.0.0/rustcode-1.0.0-linux-x86_64.tar.gz
+        url: https://github.com/revelino01/vscode-in-rust/releases/download/v2.0.0/rustcode-2.0.0-linux-x86_64.tar.gz
         sha256: 0000000000000000000000000000000000000000000000000000000000000000
       - type: file
         path: dev.rustcode.RustCode.desktop

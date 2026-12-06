@@ -4468,7 +4468,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-app"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "accesskit_winit",
  "base64 0.22.1",
@@ -4500,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-base"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "parking_lot",
  "regex",
@@ -4533,7 +4533,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-editor"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "encoding_rs",
  "fancy-regex",
@@ -4557,7 +4557,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-ext-host"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4581,7 +4581,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-platform"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "accesskit",
  "arboard",
@@ -4615,7 +4615,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-protocols"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "parking_lot",
  "serde",
@@ -4626,7 +4626,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-remote"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
@@ -4657,7 +4657,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-terminal"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "alacritty_terminal",
  "parking_lot",
@@ -4667,7 +4667,7 @@ dependencies = [
 
 [[package]]
 name = "rustcode-workbench"
-version = "1.0.0"
+version = "2.0.0"
 dependencies = [
  "grep-matcher",
  "grep-regex",

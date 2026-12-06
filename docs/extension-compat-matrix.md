@@ -1,6 +1,6 @@
 # Extension Compatibility Matrix (v2.0 Tracker)
 
-> **Honest, Code-Verified Compatibility Tracker** of the RustCode Extension Host (`crates/rustcode-ext-host` + `ext-host-js/`) against Microsoft VS Code's Extension API (`vscode.version = '1.100.0'` advertised; **v2.0 Phases 1–9 complete**, locally certified on Windows `win32-x64` @ `aaa5b8d`; Linux & macOS 3-OS CI run pending `git push origin main`).
+> **Honest, Code-Verified Compatibility Tracker** of the RustCode Extension Host (`crates/rustcode-ext-host` + `ext-host-js/`) against Microsoft VS Code's Extension API (`vscode.version = '1.100.0'` advertised; **v2.0 Phases 1–9 complete**, **verified across Linux, macOS, and Windows in 11/11 GREEN GitHub Actions CI run [`47587143076`](https://github.com/revelino01/vscode-in-rust/actions/runs/47587143076)**, `main` @ `f02a743`).
 >
 > Legacy v1.0 phase trackers (Phases 7–13) have been cleared and replaced by the **v2.0 Original Extension Compatibility Tracker** below, synchronized with [rustcode-implementation-plan.md](../rustcode-implementation-plan.md).
 >
@@ -25,7 +25,7 @@
 | **`vscode.tests`** (`tests.js`) | ✅ Parity | `createTestController`, live recursive `TestItem` patch sync, `tests.cancelTestRun` RPC with `_controllerId` guard, coverage APIs (`TestRun.addCoverage`, `FileCoverage`, `StatementCoverage`, `BranchCoverage`, `DeclarationCoverage`, `loadDetailedCoverage`, `tests.setDetailedCoverage`), plus Phase 7 `M7.2` collapsible Testing tree, per-test Run/Debug/Cancel, Continuous Run, `"test_results"` panel (`RunOutputAppended`), inline `TestPeekView` diff, `@tag` filters, Run/Debug at Cursor, and editor gutter coverage bars | Verified live across 3/3 `testing` extensions (`Vitest` `1.52.2`, `Jest / Vitest Runner` `0.4.152`, `Coverage Gutters` `2.15.0`). | Phase 2 (`M2.3`) ✅, Phase 7 (`M7.2`) ✅ |
 | **`vscode.authentication`** (`authentication.js`) | ✅ Parity | `ExtHostAuthManager` wired live; full `getSession` provider flow & options (`createIfNone`, `forceNewSession`, `silent`, `clearSessionPreference`, `account`), `getAccounts`, `registerAuthenticationProvider`, `onDidChangeSessions`, Activity Bar Accounts popup menu, backed by Phase 8 `M8.3` hardened native OS secret storage (DPAPI, macOS Keychain C FFI w/o `argv` exposure, Linux `secret-tool`/`kwallet-query` stdin-only, `RCSEC0` XOR fallback removed) | Complete end-to-end across Phases 2, 5, and 8. | Phase 2 ✅, Phase 5 ✅, Phase 8 (`M8.3`) ✅ |
 | **`vscode.env` & `ExtensionContext`** (`env.js`) | ✅ Parity | `appName` (`'RustCode'`), `uriScheme` (`'rustcode'`), `clipboard`, `openExternal`, `remoteName`, `secrets` (native OS keyring + SHA-256 `.sec` filenames), `asExternalUri`, `logLevel` / `onDidChangeLogLevel`, `createTelemetryLogger` (disabled by default per v2.0 zero-telemetry rule) + `mergeDiskPackageJson` (preserves extra top-level keys like `aiKey`), SQLite WAL Memento (`globalState`/`workspaceState`), isolated `<user-data>/{globalStorage,workspaceStorage/<hash>,logs}`, pre-spawn `environmentVariableCollection` -> PTY (`EnvMutatingPtySpawner` + relaunch), OS `rustcode://` URL protocol handler registration | `createTelemetryLogger` + `mergeDiskPackageJson` fixed live activation of `streetsidesoftware.code-spell-checker` `4.10.0` & `ms-vscode.hexeditor` `1.12.0`. | Phase 2 ✅, Phase 7 (`M7.1`) ✅, Phase 8 (`M8.1`, `M8.3`) ✅, Phase 9 (`M9.1`) ✅ |
-| **`vscode.l10n`** (`l10n.js`) | ✅ Parity | `RUSTCODE_L10N_BUNDLE` + `VSCODE_NLS_CONFIG` forwarded into `NodeExtHostProcess`; `t(...)`, `bundle`, real `Uri` `uri`, plus Phase 8 `M8.3` VS Code Marketplace language-pack discovery, section-scoped keys, and `/rust-anything` `i18n/icu.rs` (`1,363/1,363`) ICU plural/select formatting | Verified live with `MS-CEINTL.vscode-language-pack-fr` `1.148.0` (`l10n=95` declarative bundle entries verified). | Phase 2 (`M2.1`) ✅, Phase 8 (`M8.3`) ✅ |
+| **`vscode.l10n`** (`l10n.js`) | ✅ Parity | `RUSTCODE_L10N_BUNDLE` + `VSCODE_NLS_CONFIG` forwarded into `NodeExtHostProcess`; `t(...)`, `bundle`, real `Uri` `uri`, plus Phase 8 `M8.3` VS Code Marketplace language-pack discovery, section-scoped keys, and `/rust-anything` `i18n/icu.rs` (`1,363/1,363`, 2 `// recorded-literal:` markers for ECMAScript `±Infinity`) ICU plural/select formatting | Verified live with `MS-CEINTL.vscode-language-pack-fr` `1.148.0` (`l10n=95` declarative bundle entries verified). | Phase 2 (`M2.1`) ✅, Phase 8 (`M8.3`) ✅ |
 | **`vscode.extensions`** (`env.js`) | ✅ Parity | `all`, `getExtension`, `onDidChange`, `Extension.activate()`, CJS `require()` + ESM (`"type": "module"` / `.mjs` / `.cjs`) dynamic `import()`, `deactivate()` lifecycle, `ExtensionKind` enum & manifest `extensionKind`, plus Phase 8 `M8.2` dual local-UI + remote-Workspace split (`partition_extensions`, `sync_extension_badges`, remote install/uninstall RPC) | Verified live with CJS, ESM (`Prettier` `12.4.0`), and `.cjs` under `"type": "module"` (`Material Icon Theme` `5.41.0`). | Phase 2 ✅, Phase 8 (`M8.2`) ✅ |
 | **`vscode.lm`, `vscode.chat`, `vscode.speech`, `vscode.interactive`** | ⛔ Out of Scope | Documented inert `vscode.lm.registerTool` no-op `Disposable` shim in `index.js` only | AI/Chat/Agent APIs remain explicitly out of scope for RustCode v2.0; the inert `lm.registerTool` no-op prevents non-AI extensions (`vadimcn.vscode-lldb` `1.12.3`) from crashing on unguarded startup calls. | Out of Scope |
 
@@ -73,17 +73,21 @@
 
 ---
 
-## 4. Top-50 Real Unmodified `.vsix` Compatibility Matrix (M9.1 — Verified `48/50 = 96.0%` PASS)
+## 4. Top-50 Real Unmodified `.vsix` Compatibility Matrix (M9.1 — Verified `48/50 = 96.0%` PASS on All 3 OSes)
 
 > **v2.0 Rule:** An extension only earns `✅ PASS` when its **unmodified real `.vsix` package** from Open VSX (`tests/vsix-gate/catalog.json`, `schemaVersion: 2`) passes streaming SHA-256 verification, installs cleanly, validates manifest/assets, and (for `code`/`universal` kinds) activates & executes its live check in `NodeExtHostProcess`, followed by clean `deactivate()` without crashing the host.
 >
 > **Run Command:** `RUSTCODE_LIVE_VSIX=1 cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate:: -- --ignored --nocapture`
 >
-> **Verified Live Run (`win32-x64` / `windows/x86_64`, merged @ `f3408d2`):**
-> - **Verdict:** **PASS — `48/50` (`96.0%`, threshold `≥ 95%` / `48/50`)** · `0` PARTIAL · `2` FAIL
-> - **Integrity & Scale:** `50/50` SHA-256 verified · `106.91 MB` (`112,106,508` bytes) total `.vsix` size · `112.86 s` (`112,859 ms`) elapsed · `29` `code` / `15` `universal` / `6` `declarative` · `44/44` live probes kept host alive · `42/42` passing live extensions passed `deactivate()` cleanly
-> - **Catalog Note:** Upstream-broken `foxundermoon.shell-format` `7.2.8` (missing `dist/one_ini_bg.wasm` inside the published package) was replaced with `mkhl.shfmt` `1.5.2`.
-> - **Platform Caveat:** Certified live locally on Windows `win32-x64`; the 3-OS GitHub Actions `vsix-matrix` job (`ubuntu-latest`, `macos-latest`, `windows-latest`) is wired in `.github/workflows/ci.yml` and pending the upcoming `git push origin main`.
+> **Verified Live 3-OS GitHub Actions CI Run ([`47587143076`](https://github.com/revelino01/vscode-in-rust/actions/runs/47587143076), `main` @ `f02a743`):**
+> - **Verdict:** **PASS on all 3 OSes — `48/50` (`96.0%`, threshold `≥ 95%` / `48/50`)** · `0` PARTIAL · `2` FAIL · **0 status differences** across Linux, macOS, and Windows · `29` `code` / `15` `universal` / `6` `declarative` · `50/50` SHA-256 verified · `44/44` live probes kept host alive · `42/42` passing live extensions passed `deactivate()` cleanly on every OS.
+> - **Cross-OS Fixes & Catalog Notes:** `bde929e` restored POSIX `.vsix` `unix_mode` execute bits via `fchmod` (unblocking bundled `server/rust-analyzer` on Linux/macOS); `f02a743` added authenticated StyLua CLI caching on `vsix-matrix`. Upstream-broken `foxundermoon.shell-format` `7.2.8` (missing `dist/one_ini_bg.wasm` inside the published package) was replaced with `mkhl.shfmt` `1.5.2`.
+
+| Runner (`vsix-matrix`) | Target Platform | Verdict | Pass Rate | SHA-256 | Total `.vsix` Size | Probe Elapsed | CI Job Time | Live Host Alive | Clean `deactivate()` |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`ubuntu-latest`** | `linux-x64` (`linux/x86_64`) | ✅ PASS (`48/50`, `0` partial, `2` fail) | `96.0%` | `50/50` | `104.25 MB` (`109,313,108` B) | `91.93 s` | `2m18s` | `44/44` | `42/42` |
+| **`macos-latest`** | `darwin-arm64` (`macos/aarch64`) | ✅ PASS (`48/50`, `0` partial, `2` fail) | `96.0%` | `50/50` | `103.25 MB` (`108,270,218` B) | `95.40 s` | `4m39s` | `44/44` | `42/42` |
+| **`windows-latest`** | `win32-x64` (`windows/x86_64`) | ✅ PASS (`48/50`, `0` partial, `2` fail) | `96.0%` | `50/50` | `106.91 MB` (`112,106,508` B) | `122.95 s` | `3m55s` | `44/44` | `42/42` |
 
 ### Category Summary (`11/12` Categories at `100.0%`)
 
@@ -102,7 +106,9 @@
 | `tasks` | 3 | 0 | 0 | 3 | 100.0% |
 | `vfs-utils` | 4 | 0 | 0 | 4 | 100.0% |
 
-### Full 50-Extension Pinned Table (`vsix-50-report.json`, all `50/50` SHA-256 Verified)
+### Full 50-Extension Pinned Table (`vsix-50-report.json`, all `50/50` SHA-256 Verified — Identical `48 PASS / 2 FAIL` on Linux, macOS & Windows)
+
+*(Per-row sizes & activation timings reflect the `win32-x64` baseline unless platform-specific variants are noted inline; CI run `47587143076` produced identical PASS/FAIL verdicts on all 50 rows across `linux-x64`, `darwin-arm64`, and `win32-x64`.)*
 
 | # | Extension | Version | Category | Kind | Size (MB) | Status | Activate | Deactivate | Verified APIs & Notes |
 |---:|---|---|---|---|---:|:---:|---:|:---:|---|
@@ -115,14 +121,14 @@
 | 7 | **vscode-icons** (`vscode-icons-team.vscode-icons`) | `13.0.0` | `icon-theme` | `universal` | 2.39 | ✅ PASS | 122 ms | ok | cmds=0; 1504 SVGs on disk |
 | 8 | **Catppuccin Icons for VSCode** (`Catppuccin.catppuccin-vsc-icons`) | `1.26.0` | `icon-theme` | `universal` | 1.86 | ✅ PASS | 181 ms | ok | commands(1); 2624 SVGs on disk |
 | 9 | **Material Product Icons** (`PKief.material-product-icons`) | `1.7.1` | `icon-theme` | `declarative` | 0.06 | ✅ PASS | n/a | n/a | productIcons(1, fonts=1) — declarative assets verified |
-| 10 | **rust-analyzer** (`rust-lang.rust-analyzer`) | `0.4.3143` | `language` | `code` | 18.70 | ✅ PASS | 922 ms | ok | commands(58), providers(23), statusBar(1), output(2), watchers(6), tasks(1); win32-x64 bundled `server/rust-analyzer.exe`, `workspaceContains:Cargo.toml` matched |
+| 10 | **rust-analyzer** (`rust-lang.rust-analyzer`) | `0.4.3143` | `language` | `code` | 18.70 | ✅ PASS | 922 ms | ok | commands(58), providers(23), statusBar(1), output(2), watchers(6), tasks(1); `workspaceContains:Cargo.toml` matched; platform binaries verified: `linux-x64` `16.04 MB` (`177 ms`), `darwin-arm64` `15.05 MB` (`211 ms`), `win32-x64` `18.70 MB` (`594 ms` CI / `922 ms` local) |
 | 11 | **YAML** (`redhat.vscode-yaml`) | `2.1.2026120508` | `language` | `universal` | 1.06 | ✅ PASS | 957 ms | ok | commands(2), providers(13), statusBar(1), output(1), watchers(1); live LSP `docSymbols=3` |
 | 12 | **Markdown All in One** (`yzhang.markdown-all-in-one`) | `3.6.2` | `language` | `code` | 1.04 | ✅ PASS | 252 ms | ok | commands(32), providers(4), decorations(2); Completion, CodeLens, DocumentFormatting, DocumentRangeFormatting |
-| 13 | **Go** (`golang.Go`) | `0.58.0` | `language` | `code` | 0.77 | ❌ FAIL | FAIL (950 ms) | - | `EXTENSION_ACTIVATION_FAILED: JS_ERROR: undefined` — no `go` binary on local Windows `PATH` |
+| 13 | **Go** (`golang.Go`) | `0.58.0` | `language` | `code` | 0.77 | ❌ FAIL | FAIL | - | `ubuntu-latest`: 25s timeout installing `vscgo` (`25,004 ms`); `windows-latest`: 25s RPC timeout (`25,011 ms`; local Win w/o `go`: `JS_ERROR: undefined`); `macos-latest`: `JS_ERROR: undefined` (`165 ms`, no `go` on `PATH`) |
 | 14 | **clangd** (`llvm-vs-code-extensions.vscode-clangd`) | `0.6.0` | `language` | `code` | 0.61 | ✅ PASS | 979 ms | ok | commands(3), output(1) |
 | 15 | **Vue (Official)** (`Vue.volar`) | `3.4.0` | `language` | `universal` | 1.05 | ✅ PASS | 106 ms | ok | commands(2), decorations(11), output(1) |
 | 16 | **Tailwind CSS IntelliSense** (`bradlc.vscode-tailwindcss`) | `0.16.0` | `language` | `code` | 1.68 | ✅ PASS | 544 ms | ok | commands(2), decorations(1), output(1), watchers(2) |
-| 17 | **BasedPyright** (`detachhead.basedpyright`) | `1.40.2` | `language` | `code` | 6.14 | ❌ FAIL | FAIL (119 ms) | - | `EXTENSION_ACTIVATION_FAILED: JS_ERROR: Python extension is not installed or is disabled` — undeclared runtime dep (`extensionDependencies: []`) |
+| 17 | **BasedPyright** (`detachhead.basedpyright`) | `1.40.2` | `language` | `code` | 6.14 | ❌ FAIL | FAIL | - | `EXTENSION_ACTIVATION_FAILED: JS_ERROR: Python extension is not installed or is disabled` on all 3 OSes (`74 ms` Linux, `198 ms` macOS, `215 ms` Win CI) — undeclared runtime dep (`extensionDependencies: []`) |
 | 18 | **Even Better TOML** (`tamasfe.even-better-toml`) | `0.21.2` | `language` | `universal` | 20.03 | ✅ PASS | 937 ms | ok | commands(5), providers(8), statusBar(1), output(2) |
 | 19 | **Prettier - Code formatter** (`esbenp.prettier-vscode`) | `12.4.0` | `formatter` | `universal` | 3.47 | ✅ PASS | 284 ms | ok | commands(3), providers(3), statusBar(1), output(1), watchers(6); ESM format returned 1 edit |
 | 20 | **Biome** (`biomejs.biome`) | `2026.11.20920` | `formatter` | `code` | 0.36 | ✅ PASS | 1794 ms | ok | commands(2), providers(1), statusBar(1), output(3), watchers(1) |
@@ -157,10 +163,13 @@
 | 49 | **Path Intellisense** (`christian-kohler.path-intellisense`) | `2.8.0` | `vfs-utils` | `universal` | 0.21 | ✅ PASS | 89 ms | ok | providers(1), watchers(1) |
 | 50 | **French Language Pack for Visual Studio Code** (`MS-CEINTL.vscode-language-pack-fr`) | `1.148.0` | `vfs-utils` | `declarative` | 0.98 | ✅ PASS | n/a | n/a | l10n(95) — declarative assets verified |
 
-### Honest Local Failures (Retained in Catalog — `2/50`)
+### Honest Failures Across All 3 OSes (Retained in Catalog — `2/50`, CI Run `47587143076`)
 
-1. **`golang.Go` (`0.58.0` · `FAIL`, `950 ms`):** `activate()` rejects with `EXTENSION_ACTIVATION_FAILED: JS_ERROR: undefined` because no `go` toolchain binary is present on the local Windows `PATH` (`if (!goRuntimePath) return Promise.reject();`). The extension host stayed alive (`commands(1)`, `output(2)` registered before abort).
-2. **`detachhead.basedpyright` (`1.40.2` · `FAIL`, `119 ms`):** Throws `EXTENSION_ACTIVATION_FAILED: JS_ERROR: Python extension is not installed or is disabled` due to an undeclared runtime dependency (`extensionDependencies: []` in manifest) when probed in isolation.
+1. **`golang.Go` (`0.58.0` · `FAIL`, host stayed alive on all 3 OSes):**
+   - **`ubuntu-latest` (`25,004 ms`, `cmds=3`, `output=2`):** `Activation timed out after 25s` while bootstrapping `vscgo` on stderr (`installing vscgo: install -trimpath github.com/golang/vscode-go/vscgo@v0.58.0`).
+   - **`windows-latest` (`25,011 ms`, `cmds=3`, `output=2`):** `EXTENSION_ACTIVATION_FAILED: RPC request 'extensions.activate' timed out after 25s` (on local Windows without `go` on `PATH`, it rejected immediately in `950 ms` with `JS_ERROR: undefined`).
+   - **`macos-latest` (`165 ms`, `cmds=1`, `output=2`):** `EXTENSION_ACTIVATION_FAILED: JS_ERROR: undefined` (no `go` toolchain binary on runner `PATH`; `if (!goRuntimePath) return Promise.reject();`).
+2. **`detachhead.basedpyright` (`1.40.2` · `FAIL`, host stayed alive on all 3 OSes):** Throws `EXTENSION_ACTIVATION_FAILED: JS_ERROR: Python extension is not installed or is disabled` on **`ubuntu-latest` (`74 ms`)**, **`macos-latest` (`198 ms`)**, and **`windows-latest` (`215 ms`)** due to an undeclared runtime dependency (`extensionDependencies: []` in manifest) when probed in isolation.
 
 ### Real `ext-host-js` Compatibility Fixes Discovered by the Top-50 Run (`tests/js/ext-host/telemetry_and_compat_shims.test.js`)
 

@@ -4673,6 +4673,8 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "libc",
+ "memchr",
  "nucleo-matcher",
  "parking_lot",
  "raw-window-handle",
@@ -4686,8 +4688,10 @@ dependencies = [
  "rustcode-terminal",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "uuid",
+ "windows-sys 0.61.2",
  "wry",
 ]
 

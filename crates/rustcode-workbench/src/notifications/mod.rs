@@ -1284,7 +1284,7 @@ impl NotificationsOverlay {
             return;
         }
 
-        let prepared: Vec<(&NotificationHistoryEntry, String, Option<String>, f32, f32, f32)> =
+        let prepared: Vec<_> =
             entries
                 .iter()
                 .rev()

@@ -50,6 +50,9 @@ describe('generate-keymaps command discovery and helpers', () => {
       'workbench.action.focusSideBar',
       'workbench.action.zoomReset',
       'workbench.action.showCommands',
+      'workbench.action.terminal.toggleTerminal',
+      'workbench.action.terminal.focus',
+      'workbench.action.output.toggleOutput',
     ]) {
       assert.ok(ids.has(id), `expected built-in command '${id}'`);
     }
@@ -96,6 +99,8 @@ describe('generate-keymaps command discovery and helpers', () => {
         impl App {
           fn register_builtin_commands(&self) {
             self.commands.register("app.direct", |_| Ok(json!({ "opened": "settings.json" })));
+            self.commands
+                .register("app.multilineRegister", |_| Ok(json!({})));
             self.register_queue_command(&mut store, "undo", json!({ "undone": true }));
             self.register_sidebar_view_command(&mut store, &layout, "workbench.view.custom", "not.a.command", json!({}));
             for cmd_id in ["app.loopOne", "renameFile"] {}
@@ -154,6 +159,7 @@ describe('generate-keymaps command discovery and helpers', () => {
       const ids = gen.registeredCommands(tmp);
       for (const expected of [
         'app.direct',
+        'app.multilineRegister',
         'undo',
         'workbench.view.custom',
         'app.loopOne',

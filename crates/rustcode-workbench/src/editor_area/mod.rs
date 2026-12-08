@@ -438,6 +438,12 @@ pub enum MoveEditorTarget {
     Last,
 }
 
+/// A `(group_id, uri)` pair identifying an open editor tab for batch close operations.
+pub type TabUriTarget = (usize, String);
+
+/// `(tabs_to_close, keep_active)` plan passed to `WorkbenchWindow::close_editors`.
+pub type CloseTabsPlan = (Vec<TabUriTarget>, Option<TabUriTarget>);
+
 /// Built-in editor grid layouts matching VS Code's `View > Editor Layout` commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum EditorLayoutPreset {
@@ -3453,10 +3459,7 @@ impl EditorAreaView {
     }
 
     /// Collect `(tabs_to_close, keep_active)` for `Close Others`, skipping pinned tabs.
-    pub fn tabs_to_close_other(
-        &self,
-        target: Option<(usize, usize)>,
-    ) -> (Vec<(usize, String)>, Option<(usize, String)>) {
+    pub fn tabs_to_close_other(&self, target: Option<(usize, usize)>) -> CloseTabsPlan {
         let Some((gid, keep_idx)) = self.resolve_target_tab(target) else {
             return (Vec::new(), None);
         };
@@ -3475,10 +3478,7 @@ impl EditorAreaView {
     }
 
     /// Collect `(tabs_to_close, keep_active)` for `Close to the Right`, skipping pinned tabs.
-    pub fn tabs_to_close_right(
-        &self,
-        target: Option<(usize, usize)>,
-    ) -> (Vec<(usize, String)>, Option<(usize, String)>) {
+    pub fn tabs_to_close_right(&self, target: Option<(usize, usize)>) -> CloseTabsPlan {
         let Some((gid, anchor_idx)) = self.resolve_target_tab(target) else {
             return (Vec::new(), None);
         };

@@ -290,10 +290,10 @@ function collectAppBuiltinCommands(cleanLibSrc, out) {
   const scopes = fns.length > 0 ? fns.map((f) => f.body) : [cleanLibSrc];
   for (const regBody of scopes) {
     for (const re of [
-      /\.commands\.register\(\s*"([^"]+)"/g,
-      /\bregister_queue_command\(\s*[^,]+,\s*"([^"]+)"/g,
-      /\bregister_sidebar_view_command\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"/g,
-      /\bregister_layout_cmd\(\s*[^,]+,\s*"([^"]+)"/g,
+      /\.\s*commands\s*\.\s*register\s*\(\s*"([^"]+)"/g,
+      /\bregister_queue_command\s*\(\s*[^,]+,\s*"([^"]+)"/g,
+      /\bregister_sidebar_view_command\s*\(\s*[^,]+,\s*[^,]+,\s*"([^"]+)"/g,
+      /\bregister_layout_cmd\s*\(\s*[^,]+,\s*"([^"]+)"/g,
     ]) {
       for (const m of regBody.matchAll(re)) {
         if (isValidCommandId(m[1])) out.add(m[1]);

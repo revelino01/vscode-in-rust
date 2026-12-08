@@ -1890,7 +1890,7 @@ enum AsciiAnchor {
 enum LiteralPrefilter {
     None,
     Exact {
-        finder: memchr::memmem::Finder<'static>,
+        finder: Box<memchr::memmem::Finder<'static>>,
         /// Minimum file byte length across both UTF-8 and UTF-16 (with 2-byte BOM).
         /// For 3-byte UTF-8 chars (e.g. `"日本語"`, 9 UTF-8 bytes), UTF-16 + BOM is only
         /// `2 + 3 * 2 = 8` bytes, so using UTF-8 length alone would drop valid UTF-16 matches.
@@ -1943,7 +1943,7 @@ impl LiteralPrefilter {
                     .min(2 + query.query.encode_utf16().count() * 2)
             };
             return Self::Exact {
-                finder: memchr::memmem::Finder::new(query.query.as_bytes()).into_owned(),
+                finder: Box::new(memchr::memmem::Finder::new(query.query.as_bytes()).into_owned()),
                 min_file_bytes,
             };
         }

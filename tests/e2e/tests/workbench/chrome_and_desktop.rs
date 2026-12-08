@@ -323,7 +323,12 @@ async fn notifications_small_window_bounds_render_finite_positive_rects() {
 
     win.trigger_sync();
     let scene = win.render();
-    assert!(scene.contains_text("Compact viewport warning"));
+    let expected_toast = "Compact viewport warning";
+    assert!(
+        scene.all_text().contains(expected_toast),
+        "expected toast text (possibly wrapped across lines) {expected_toast:?}, got: {}",
+        scene.all_text()
+    );
     for quad in scene.quads() {
         assert!(
             quad.bounds.origin.x.is_finite()

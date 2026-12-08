@@ -1358,7 +1358,8 @@ fn test_e2e_split_editor_grid_side_by_side_stacked_focus_and_close() {
     let scene = window.render(&mut surface);
     assert!(scene.contains_text("b.rs"));
 
-    // 4. Focus switching via Ctrl+1, Ctrl+2, Ctrl+K Ctrl+Left, Ctrl+K Ctrl+Right, and mouse click
+    // 4. Spatial focus switching via Ctrl+1, Ctrl+2, Ctrl+K Ctrl+Arrow{Left,Right,Up,Down}, and
+    //    mouse click. Layout is `[0 | (gid1 / gid2)]` (gid2 is stacked below gid1).
     let ctrl_1 = InputEvent::KeyDown(KeyEvent::new(
         KeyCode::Char('1'),
         Modifiers {
@@ -1383,34 +1384,52 @@ fn test_e2e_split_editor_grid_side_by_side_stacked_focus_and_close() {
     assert_eq!(window.dispatch_event(&ctrl_2, bounds), EventResult::Consumed);
     assert_eq!(window.view.editor_area.model.active_group_id(), gid1);
 
-    let ctrl_right = InputEvent::KeyDown(KeyEvent::new(
-        KeyCode::ArrowRight,
-        Modifiers {
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-        },
-    ));
+    let ctrl_mod = Modifiers {
+        ctrl: true,
+        shift: false,
+        alt: false,
+        meta: false,
+    };
+    let ctrl_right = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, ctrl_mod));
+    let ctrl_left = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, ctrl_mod));
+    let ctrl_down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, ctrl_mod));
+    let ctrl_up = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, ctrl_mod));
+
+    // Nothing sits to the right of gid1, so Ctrl+K Ctrl+Right stays on gid1.
     window.dispatch_event(&ctrl_k, bounds);
     assert_eq!(
         window.dispatch_event(&ctrl_right, bounds),
         EventResult::Consumed
     );
+    assert_eq!(window.view.editor_area.model.active_group_id(), gid1);
+
+    // gid2 is stacked directly below gid1.
+    window.dispatch_event(&ctrl_k, bounds);
+    assert_eq!(
+        window.dispatch_event(&ctrl_down, bounds),
+        EventResult::Consumed
+    );
     assert_eq!(window.view.editor_area.model.active_group_id(), gid2);
 
-    let ctrl_left = InputEvent::KeyDown(KeyEvent::new(
-        KeyCode::ArrowLeft,
-        Modifiers {
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-        },
-    ));
+    // Ctrl+K Ctrl+Up returns to gid1 above gid2.
+    window.dispatch_event(&ctrl_k, bounds);
+    assert_eq!(
+        window.dispatch_event(&ctrl_up, bounds),
+        EventResult::Consumed
+    );
+    assert_eq!(window.view.editor_area.model.active_group_id(), gid1);
+
+    // Ctrl+K Ctrl+Left moves to group 0; Ctrl+K Ctrl+Right returns to top-most gid1.
     window.dispatch_event(&ctrl_k, bounds);
     assert_eq!(
         window.dispatch_event(&ctrl_left, bounds),
+        EventResult::Consumed
+    );
+    assert_eq!(window.view.editor_area.model.active_group_id(), 0);
+
+    window.dispatch_event(&ctrl_k, bounds);
+    assert_eq!(
+        window.dispatch_event(&ctrl_right, bounds),
         EventResult::Consumed
     );
     assert_eq!(window.view.editor_area.model.active_group_id(), gid1);
@@ -1446,11 +1465,11 @@ fn test_e2e_split_editor_grid_side_by_side_stacked_focus_and_close() {
         .iter()
         .any(|c| c.state.focused));
 
-    // 5. Focus group 2 and close via Ctrl+K W (workbench.action.closeEditorsInGroup)
+    // 5. Focus group 2 (below gid1) and close via Ctrl+K W (workbench.action.closeEditorsInGroup)
     assert_eq!(window.dispatch_event(&ctrl_2, bounds), EventResult::Consumed);
     window.dispatch_event(&ctrl_k, bounds);
     assert_eq!(
-        window.dispatch_event(&ctrl_right, bounds),
+        window.dispatch_event(&ctrl_down, bounds),
         EventResult::Consumed
     );
     assert_eq!(window.view.editor_area.model.active_group_id(), gid2);

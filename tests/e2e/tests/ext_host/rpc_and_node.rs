@@ -2014,11 +2014,20 @@ async fn extension_activation_and_interactive_command_workflow() {
         .await;
     win.dispatch_key(KeyCode::Escape, Modifiers::none(), None);
     let scene = win.render();
-    assert!(scene.contains_text("Hello World from RustCode Extension Host!"));
+    let toast_text = "Hello World from RustCode Extension Host!";
+    assert!(
+        scene.all_text().contains(toast_text),
+        "expected toast text (possibly wrapped across lines) {toast_text:?}, got: {}",
+        scene.all_text()
+    );
     assert!(win.click_a11y_node("Acknowledge") || win.click_scene_text("Acknowledge"));
-    assert!(!win
-        .render()
-        .contains_text("Hello World from RustCode Extension Host!"));
+    let dismissed_text = win.render().all_text();
+    assert!(
+        !dismissed_text.contains(toast_text)
+            && !dismissed_text.contains("Hello World from RustCode")
+            && !dismissed_text.contains("Acknowledge"),
+        "expected toast to be dismissed after clicking Acknowledge, got: {dismissed_text}"
+    );
 }
 
 #[tokio::test]

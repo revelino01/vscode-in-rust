@@ -2291,7 +2291,8 @@ impl WorkbenchWindow {
             .map(|inst| inst.icon_cache_dir());
         let allow_remote = self.background_marketplace
             && !self.view.extensions_view.is_offline_fallback
-            && !self.marketplace_jobs.has_active_search();
+            && !self.marketplace_jobs.has_active_search()
+            && self.view.extensions_view.next_debounce_deadline().is_none();
         let client_opt = if allow_remote {
             self.view.extensions_view.effective_client()
         } else {
@@ -3042,6 +3043,36 @@ mod tests {
         assert!(!window
             .marketplace_jobs
             .icon_fetch_in_flight_or_attempted("missingpub.no-icon"));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn test_sidebar_icon_prefetch_defers_remote_fetches_during_search_debounce() {
+        let temp_dir = unique_temp_dir("rustcode_sidebar_icon_debounce");
+        let transport = Arc::new(MockHttpTransport::new());
+        let client = Arc::new(MarketplaceClient::new("https://open-vsx.org/api", transport));
+        let installer = Arc::new(ExtensionInstaller::new(client, &temp_dir));
+
+        let mut window = WorkbenchWindow::default();
+        window.view.extensions_view.set_installer(installer);
+        window.view.extensions_view.has_loaded_live_marketplace = true;
+        window.set_background_marketplace(true);
+        window.view.layout.mutate(|l| l.sidebar_visible = true);
+        window.view.layout.set_sidebar_view("extensions");
+        window.view.extensions_view.debounce_duration = Duration::from_secs(10);
+        window.view.extensions_view.search_query = "rust".to_string();
+        window.view.extensions_view.schedule_debounced_search();
+
+        assert!(
+            !window.view.extensions_view.filtered_marketplace().is_empty(),
+            "curated catalog should supply candidate rows that would otherwise be prefetched"
+        );
+        assert!(window.view.extensions_view.next_debounce_deadline().is_some());
+        assert!(!window.poll_marketplace_jobs());
+        assert_eq!(window.marketplace_jobs.active_icon_fetch_count(), 0);
+        assert!(!window.marketplace_jobs.has_pending());
+        assert!(!window.has_active_background_work());
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

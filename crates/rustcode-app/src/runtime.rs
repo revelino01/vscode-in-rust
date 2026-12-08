@@ -6735,7 +6735,8 @@ exports.activate = (context) => {
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut ext_collected = false;
         while Instant::now() < deadline {
-            if app.runtime_loop.tick_reporting_change(&mut app.window)
+            let changed = app.runtime_loop.tick_reporting_change(&mut app.window);
+            if changed
                 && app
                     .window
                     .view
@@ -6745,6 +6746,10 @@ exports.activate = (context) => {
                     .any(|e| e.id.eq_ignore_ascii_case("rust-lang.rust-analyzer"))
             {
                 ext_collected = true;
+            }
+            // Wait for any follow-up sidebar icon prefetch spawned when results land to drain
+            // (failed icon fetches clear `icon_fetches` with `changed == false`).
+            if ext_collected && !app.window.has_active_background_work() {
                 break;
             }
             std::thread::sleep(Duration::from_millis(5));

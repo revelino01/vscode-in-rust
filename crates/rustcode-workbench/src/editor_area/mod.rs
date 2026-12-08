@@ -79,6 +79,8 @@ pub struct EditorGroup {
     pub is_locked: bool,
     pub selected_tabs: HashSet<usize>,
     pub selection_anchor: Option<usize>,
+    /// Tab URIs ordered most-recently-used first (index `0` is most recent).
+    mru_uris: Vec<String>,
 }
 
 impl EditorGroup {
@@ -94,6 +96,50 @@ impl EditorGroup {
             is_locked: false,
             selected_tabs: HashSet::new(),
             selection_anchor: None,
+            mru_uris: Vec::new(),
+        }
+    }
+
+    /// Record the current `active_tab_index` at the front of this group's MRU history and
+    /// prune any URIs that are no longer open in this group.
+    pub fn record_active_mru(&mut self) {
+        let open: HashSet<&str> = self.tabs.iter().map(|t| t.uri.as_str()).collect();
+        self.mru_uris.retain(|u| open.contains(u.as_str()));
+        if let Some(uri) = self.active_tab().map(|t| t.uri.clone()) {
+            self.mru_uris.retain(|u| u != &uri);
+            self.mru_uris.insert(0, uri);
+        }
+    }
+
+    /// Tab indices ordered most-recently-used first, placing the active tab at index `0` and
+    /// appending any tabs not yet recorded in MRU history in tab-strip order.
+    pub fn mru_tab_indices(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.tabs.len());
+        if let Some(active) = self.active_tab_index {
+            if active < self.tabs.len() {
+                out.push(active);
+            }
+        }
+        for uri in &self.mru_uris {
+            if let Some(idx) = self.tabs.iter().position(|t| &t.uri == uri) {
+                if !out.contains(&idx) {
+                    out.push(idx);
+                }
+            }
+        }
+        for idx in 0..self.tabs.len() {
+            if !out.contains(&idx) {
+                out.push(idx);
+            }
+        }
+        out
+    }
+
+    fn rename_mru_uri(&mut self, old_uri: &str, new_uri: &str) {
+        for uri in &mut self.mru_uris {
+            if uri == old_uri {
+                *uri = new_uri.to_string();
+            }
         }
     }
 
@@ -180,6 +226,7 @@ impl EditorGroup {
             self.active_tab_index = Some(index);
             self.selected_tabs.insert(index);
             self.selection_anchor = Some(index);
+            self.record_active_mru();
         }
     }
 
@@ -203,6 +250,7 @@ impl EditorGroup {
         } else if self.active_tab_index == Some(index) {
             self.active_tab_index = self.selected_tabs.iter().copied().min();
         }
+        self.record_active_mru();
     }
 
     /// Select an inclusive range of tabs from `selection_anchor` (or `active_tab_index`) to `to_index` (`Shift+Click`).
@@ -226,6 +274,7 @@ impl EditorGroup {
             self.selected_tabs.insert(i);
         }
         self.active_tab_index = Some(to_index);
+        self.record_active_mru();
     }
 
     pub fn is_tab_selected(&self, index: usize) -> bool {
@@ -270,6 +319,7 @@ impl EditorGroup {
                 self.tabs[idx].is_preview = false;
             }
             self.clear_multi_selection();
+            self.record_active_mru();
             return idx;
         }
 
@@ -279,6 +329,7 @@ impl EditorGroup {
                 if tab.is_preview && !tab.is_dirty && !tab.is_pinned {
                     *tab = EditorTab::new(uri, title, is_preview);
                     self.clear_multi_selection();
+                    self.record_active_mru();
                     return idx;
                 }
             }
@@ -289,6 +340,7 @@ impl EditorGroup {
         let new_idx = self.tabs.len() - 1;
         self.active_tab_index = Some(new_idx);
         self.clear_multi_selection();
+        self.record_active_mru();
         new_idx
     }
 
@@ -304,6 +356,7 @@ impl EditorGroup {
             self.active_tab_index = None;
             self.selected_tabs.clear();
             self.selection_anchor = None;
+            self.mru_uris.clear();
         } else {
             if let Some(active) = self.active_tab_index {
                 if active >= self.tabs.len() {
@@ -336,6 +389,7 @@ impl EditorGroup {
                     Some(a)
                 }
             });
+            self.record_active_mru();
         }
         true
     }
@@ -360,6 +414,85 @@ pub const SASH_THICKNESS: f32 = 4.0;
 pub enum SplitDirection {
     Horizontal,
     Vertical,
+}
+
+/// Spatial navigation or split placement direction relative to an editor group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum GroupDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// Target group for moving an editor across groups (`Ctrl+Alt+Left/Right`, `Shift+Alt+1/9`, etc.).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MoveEditorTarget {
+    Left,
+    Right,
+    Up,
+    Down,
+    Previous,
+    Next,
+    First,
+    Last,
+}
+
+/// Built-in editor grid layouts matching VS Code's `View > Editor Layout` commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EditorLayoutPreset {
+    Single,
+    TwoColumns,
+    ThreeColumns,
+    TwoRows,
+    TwoByTwoGrid,
+}
+
+/// Codicon label rendered in a tab's trailing close/pin button slot.
+///
+/// Matches VS Code tab behavior:
+/// - Unpinned clean tabs show `$(close)` only when active or hovered (`""` otherwise).
+/// - Unpinned dirty tabs show `$(circle-filled)` until hovered, then `$(close)`.
+/// - Pinned clean tabs show `$(pinned)` at rest and `$(unpin)` when hovering the pin button.
+/// - Pinned dirty tabs show `$(pinned-dirty)` at rest and when hovering the tab body, and
+///   `$(unpin)` when hovering the pin button directly (dirty state remains accented in the tab).
+pub fn tab_trailing_icon(
+    is_active: bool,
+    is_dirty: bool,
+    is_pinned: bool,
+    is_hovered: bool,
+    is_close_hovered: bool,
+) -> &'static str {
+    let hovered = is_hovered || is_close_hovered;
+    if is_pinned {
+        if is_close_hovered {
+            "$(unpin)"
+        } else if is_dirty {
+            "$(pinned-dirty)"
+        } else {
+            "$(pinned)"
+        }
+    } else if is_dirty && !hovered {
+        "$(circle-filled)"
+    } else if is_active || hovered {
+        "$(close)"
+    } else {
+        ""
+    }
+}
+
+fn uri_to_local_path(uri: &str) -> Option<PathBuf> {
+    if rustcode_platform::is_file_uri(uri) {
+        return Some(rustcode_platform::file_uri_to_path(uri));
+    }
+    if uri.is_empty() || uri.contains("://") || uri.starts_with("untitled:") {
+        return None;
+    }
+    Some(rustcode_platform::file_uri_to_path(uri))
+}
+
+fn normalized_grid_bounds() -> Rect {
+    Rect::from_xywh(0.0, 0.0, 1000.0, 1000.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -435,6 +568,14 @@ impl EditorArea {
     }
 
     pub fn split_active_group(&mut self, direction: SplitDirection) -> usize {
+        self.split_active_group_with_order(direction, false)
+    }
+
+    pub fn split_active_group_with_order(
+        &mut self,
+        direction: SplitDirection,
+        insert_before: bool,
+    ) -> usize {
         let active_id = self.active_group_id();
         let new_id = self.next_group_id;
         self.next_group_id += 1;
@@ -444,12 +585,38 @@ impl EditorArea {
             cloned_tab.is_preview = false;
             new_group.tabs.push(cloned_tab);
             new_group.active_tab_index = Some(0);
+            new_group.record_active_mru();
         }
 
-        Self::split_leaf(&mut self.grid, active_id, new_id, direction);
+        Self::split_leaf_with_order(&mut self.grid, active_id, new_id, direction, insert_before);
         self.groups.push(new_group);
         self.active_group = self.groups.len() - 1;
         new_id
+    }
+
+    pub fn split_up(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Vertical, true)
+    }
+
+    pub fn split_down(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Vertical, false)
+    }
+
+    pub fn split_left(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Horizontal, true)
+    }
+
+    pub fn split_right(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Horizontal, false)
+    }
+
+    /// Close the active group when it has no tabs and at least one other group exists.
+    pub fn close_active_empty_group(&mut self) -> bool {
+        if self.groups.len() <= 1 || !self.current_group_ref().tabs.is_empty() {
+            return false;
+        }
+        let active_id = self.active_group_id();
+        self.close_group(active_id)
     }
 
     pub fn close_group(&mut self, group_id: usize) -> bool {
@@ -597,27 +764,685 @@ impl EditorArea {
     }
 
     pub fn focus_next_group(&mut self) {
-        if !self.groups.is_empty() {
-            self.active_group = (self.active_group + 1) % self.groups.len();
+        let order = self.group_ids_in_grid_order();
+        if order.is_empty() {
+            return;
         }
+        let active_id = self.active_group_id();
+        let pos = order.iter().position(|&id| id == active_id).unwrap_or(0);
+        let next_id = order[(pos + 1) % order.len()];
+        let _ = self.focus_group(next_id);
     }
 
     pub fn focus_previous_group(&mut self) {
-        if !self.groups.is_empty() {
-            self.active_group = if self.active_group == 0 {
-                self.groups.len() - 1
-            } else {
-                self.active_group - 1
-            };
+        let order = self.group_ids_in_grid_order();
+        if order.is_empty() {
+            return;
         }
+        let active_id = self.active_group_id();
+        let pos = order.iter().position(|&id| id == active_id).unwrap_or(0);
+        let prev_id = order[(pos + order.len() - 1) % order.len()];
+        let _ = self.focus_group(prev_id);
+    }
+
+    /// Focus the editor group at 0-based `index` in grid appearance order (`0` = first group /
+    /// `Ctrl+1`, `1` = second group / `Ctrl+2`, ..., `7` = eighth group / `Ctrl+8`).
+    ///
+    /// Matches VS Code's `registerFocusEditorGroupAtIndexCommands`: if `index == group_count`,
+    /// splits a new empty group to the right of the last group and focuses it. Indices beyond
+    /// `group_count` return `false` without creating extra empty groups.
+    pub fn focus_editor_group_at_index(&mut self, index: usize) -> bool {
+        let order = self.group_ids_in_grid_order();
+        if let Some(&group_id) = order.get(index) {
+            return self.focus_group(group_id);
+        }
+        if index == order.len() {
+            if let Some(&last_id) = order.last() {
+                if let Some(new_id) =
+                    self.split_group_empty(last_id, SplitDirection::Horizontal, false)
+                {
+                    return self.focus_group(new_id);
+                }
+            }
+        }
+        false
     }
 
     pub fn focus_first_editor_group(&mut self) -> bool {
-        self.focus_group_index(0)
+        self.focus_editor_group_at_index(0)
     }
 
     pub fn focus_second_editor_group(&mut self) -> bool {
-        self.focus_group_index(1)
+        self.focus_editor_group_at_index(1)
+    }
+
+    /// Focus the last editor group in grid appearance order (`Ctrl+9` / `focusLastEditorGroup`).
+    pub fn focus_last_editor_group(&mut self) -> bool {
+        let Some(last_id) = self.group_ids_in_grid_order().last().copied() else {
+            return false;
+        };
+        self.focus_group(last_id)
+    }
+
+    /// Group IDs in visual grid appearance order (VS Code's `GroupsOrder.GRID_APPEARANCE`).
+    pub fn group_ids_in_grid_order(&self) -> Vec<usize> {
+        fn walk(node: &EditorGridNode, out: &mut Vec<usize>) {
+            match node {
+                EditorGridNode::Leaf(id) => out.push(*id),
+                EditorGridNode::Split { first, second, .. } => {
+                    walk(first, out);
+                    walk(second, out);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(self.groups.len());
+        walk(&self.grid, &mut out);
+        out.retain(|id| self.group_by_id(*id).is_some());
+        for group in &self.groups {
+            if !out.contains(&group.id) {
+                out.push(group.id);
+            }
+        }
+        out
+    }
+
+    /// Swap where two groups sit in the layout grid while keeping their tabs and IDs intact.
+    pub fn swap_group_positions(&mut self, a: usize, b: usize) {
+        fn walk(node: &mut EditorGridNode, a: usize, b: usize) {
+            match node {
+                EditorGridNode::Leaf(id) if *id == a => *id = b,
+                EditorGridNode::Leaf(id) if *id == b => *id = a,
+                EditorGridNode::Leaf(_) => {}
+                EditorGridNode::Split { first, second, .. } => {
+                    walk(first, a, b);
+                    walk(second, a, b);
+                }
+            }
+        }
+        if a != b {
+            walk(&mut self.grid, a, b);
+        }
+    }
+
+    /// Find the nearest spatially overlapping group in `direction` using layout geometry within
+    /// `bounds` (falling back to a normalized `1000x1000` rect when `bounds` is empty).
+    pub fn neighbor_group_in_direction(
+        &self,
+        direction: GroupDirection,
+        bounds: Rect,
+    ) -> Option<usize> {
+        self.neighbor_group_for_source(self.active_group_id(), direction, bounds)
+    }
+
+    pub fn neighbor_group(&self, direction: GroupDirection) -> Option<usize> {
+        self.neighbor_group_in_direction(direction, normalized_grid_bounds())
+    }
+
+    pub fn focus_group_in_direction_with_bounds(
+        &mut self,
+        direction: GroupDirection,
+        bounds: Rect,
+    ) -> bool {
+        let Some(target_id) = self.neighbor_group_in_direction(direction, bounds) else {
+            return false;
+        };
+        self.focus_group(target_id)
+    }
+
+    pub fn focus_group_in_direction(&mut self, direction: GroupDirection) -> bool {
+        self.focus_group_in_direction_with_bounds(direction, normalized_grid_bounds())
+    }
+
+    pub fn focus_left_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Left)
+    }
+
+    pub fn focus_right_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Right)
+    }
+
+    pub fn focus_up_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Up)
+    }
+
+    pub fn focus_down_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Down)
+    }
+
+    /// Merge all tabs into the first group (deduplicating by URI) and rebuild `preset`.
+    /// Note: callers owning an [`EditorAreaView`] should prefer
+    /// `EditorAreaView::apply_editor_layout` so split editor/webview views stay synchronized.
+    pub fn apply_editor_layout(&mut self, preset: EditorLayoutPreset) -> bool {
+        let order = self.group_ids_in_grid_order();
+        let Some(&first) = order.first() else {
+            return false;
+        };
+        for group_id in order.into_iter().skip(1) {
+            let drained: Vec<EditorTab> = self
+                .group_by_id_mut(group_id)
+                .map(|g| std::mem::take(&mut g.tabs))
+                .unwrap_or_default();
+            if let Some(dst) = self.group_by_id_mut(first) {
+                for tab in drained {
+                    if let Some(existing) = dst.tabs.iter().position(|t| t.uri == tab.uri) {
+                        dst.tabs[existing].is_preview = false;
+                        if tab.is_pinned && !dst.tabs[existing].is_pinned {
+                            dst.pin_tab(existing);
+                        }
+                    } else if tab.is_pinned {
+                        let insert_at = dst.pinned_count();
+                        dst.tabs.insert(insert_at, tab);
+                        if let Some(active) = dst.active_tab_index {
+                            if active >= insert_at {
+                                dst.active_tab_index = Some(active + 1);
+                            }
+                        } else {
+                            dst.active_tab_index = Some(insert_at);
+                        }
+                    } else {
+                        dst.tabs.push(tab);
+                        if dst.active_tab_index.is_none() {
+                            dst.active_tab_index = Some(dst.tabs.len() - 1);
+                        }
+                    }
+                }
+                dst.record_active_mru();
+            }
+            self.close_group(group_id);
+        }
+        let _ = self.build_empty_layout_from_single(first, preset);
+        self.focus_group(first)
+    }
+
+    fn build_empty_layout_from_single(
+        &mut self,
+        first: usize,
+        preset: EditorLayoutPreset,
+    ) -> Vec<usize> {
+        let mut created = Vec::new();
+        match preset {
+            EditorLayoutPreset::Single => {}
+            EditorLayoutPreset::TwoColumns => {
+                if let Some(second) =
+                    self.split_group_empty(first, SplitDirection::Horizontal, false)
+                {
+                    created.push(second);
+                }
+            }
+            EditorLayoutPreset::ThreeColumns => {
+                if let Some(second) =
+                    self.split_group_empty(first, SplitDirection::Horizontal, false)
+                {
+                    created.push(second);
+                    if let Some(third) =
+                        self.split_group_empty(second, SplitDirection::Horizontal, false)
+                    {
+                        created.push(third);
+                        if let EditorGridNode::Split { ratio, .. } = &mut self.grid {
+                            *ratio = 1.0 / 3.0;
+                        }
+                    }
+                }
+            }
+            EditorLayoutPreset::TwoRows => {
+                if let Some(bottom) =
+                    self.split_group_empty(first, SplitDirection::Vertical, false)
+                {
+                    created.push(bottom);
+                }
+            }
+            EditorLayoutPreset::TwoByTwoGrid => {
+                // Split vertically first so pre-order grid order is row-major [TL, TR, BL, BR].
+                if let Some(bottom) =
+                    self.split_group_empty(first, SplitDirection::Vertical, false)
+                {
+                    created.push(bottom);
+                    if let Some(top_right) =
+                        self.split_group_empty(first, SplitDirection::Horizontal, false)
+                    {
+                        created.push(top_right);
+                    }
+                    if let Some(bottom_right) =
+                        self.split_group_empty(bottom, SplitDirection::Horizontal, false)
+                    {
+                        created.push(bottom_right);
+                    }
+                }
+            }
+        }
+        created
+    }
+
+    /// Activate the tab at 0-based `index` in the active group (`Alt+1` = `0` .. `Alt+9` = `8`).
+    pub fn open_editor_at_index(&mut self, index: usize) -> bool {
+        let group = self.current_group();
+        if index < group.tabs.len() {
+            group.select_single_tab(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_first_editor_in_group(&mut self) -> bool {
+        self.open_editor_at_index(0)
+    }
+
+    /// Activate the last tab in the active group (`Alt+0` / `lastEditorInGroup`).
+    pub fn open_last_editor_in_group(&mut self) -> bool {
+        let len = self.current_group_ref().tabs.len();
+        if len == 0 {
+            false
+        } else {
+            self.open_editor_at_index(len - 1)
+        }
+    }
+
+    /// Move the active tab one slot left within its group (`Ctrl+Shift+PageUp`).
+    /// Respects the pinned/unpinned tab boundary.
+    pub fn move_active_tab_left(&mut self) -> bool {
+        let gid = self.active_group_id();
+        let Some(index) = self.current_group_ref().active_tab_index else {
+            return false;
+        };
+        if index == 0 {
+            return false;
+        }
+        self.reorder_tab_in_group(gid, index, index - 1)
+    }
+
+    /// Move the active tab one slot right within its group (`Ctrl+Shift+PageDown`).
+    /// Respects the pinned/unpinned tab boundary.
+    pub fn move_active_tab_right(&mut self) -> bool {
+        let gid = self.active_group_id();
+        let group = self.current_group_ref();
+        let Some(index) = group.active_tab_index else {
+            return false;
+        };
+        if index + 1 >= group.tabs.len() {
+            return false;
+        }
+        self.reorder_tab_in_group(gid, index, index + 1)
+    }
+
+    /// Focus the next tab in the active group, wrapping around (`Ctrl+K Ctrl+PageDown`).
+    pub fn next_editor_in_group(&mut self) -> bool {
+        let group = self.current_group();
+        let count = group.tabs.len();
+        if count <= 1 {
+            return false;
+        }
+        let current = group.active_tab_index.unwrap_or(0).min(count - 1);
+        let next = (current + 1) % count;
+        group.select_single_tab(next);
+        true
+    }
+
+    /// Focus the previous tab in the active group, wrapping around (`Ctrl+K Ctrl+PageUp`).
+    pub fn previous_editor_in_group(&mut self) -> bool {
+        let group = self.current_group();
+        let count = group.tabs.len();
+        if count <= 1 {
+            return false;
+        }
+        let current = group.active_tab_index.unwrap_or(0).min(count - 1);
+        let prev = (current + count - 1) % count;
+        group.select_single_tab(prev);
+        true
+    }
+
+    /// Switch to the previously active (next-most-recently-used) tab in the active group.
+    pub fn next_mru_editor_in_group(&mut self) -> bool {
+        let group = self.current_group();
+        let mru = group.mru_tab_indices();
+        let Some(&target) = mru.get(1) else {
+            return false;
+        };
+        group.select_single_tab(target);
+        true
+    }
+
+    /// Switch to the least-recently-used tab in the active group (`Ctrl+Shift+Tab`).
+    pub fn previous_mru_editor_in_group(&mut self) -> bool {
+        let group = self.current_group();
+        let mru = group.mru_tab_indices();
+        if mru.len() <= 1 {
+            return false;
+        }
+        let target = mru[mru.len() - 1];
+        group.select_single_tab(target);
+        true
+    }
+
+    /// Tabs in the active group ordered most-recently-used first.
+    pub fn mru_tabs_in_active_group(&self) -> Vec<(usize, &EditorTab)> {
+        let group = self.current_group_ref();
+        group
+            .mru_tab_indices()
+            .into_iter()
+            .filter_map(|idx| group.tabs.get(idx).map(|tab| (idx, tab)))
+            .collect()
+    }
+
+    /// Resolve (or lazily split) the destination group ID for moving a tab from `source_group`.
+    /// Returns `(target_group_id, created_new)`.
+    ///
+    /// For directional and `Previous`/`Next` targets without an existing neighbor, a new empty
+    /// split group is created only when `source_group` contains more than one tab (splitting a
+    /// single-tab group would immediately collapse the source group back into one group).
+    pub fn resolve_move_target_group(
+        &mut self,
+        source_group: usize,
+        target: MoveEditorTarget,
+        bounds: Rect,
+    ) -> Option<(usize, bool)> {
+        let tab_count = self.group_by_id(source_group)?.tabs.len();
+        if tab_count == 0 {
+            return None;
+        }
+        let order = self.group_ids_in_grid_order();
+        let pos = order.iter().position(|&id| id == source_group)?;
+        let (existing, fallback_split) = match target {
+            MoveEditorTarget::Left => (
+                self.neighbor_group_for_source(source_group, GroupDirection::Left, bounds),
+                Some((SplitDirection::Horizontal, true)),
+            ),
+            MoveEditorTarget::Right => (
+                self.neighbor_group_for_source(source_group, GroupDirection::Right, bounds),
+                Some((SplitDirection::Horizontal, false)),
+            ),
+            MoveEditorTarget::Up => (
+                self.neighbor_group_for_source(source_group, GroupDirection::Up, bounds),
+                Some((SplitDirection::Vertical, true)),
+            ),
+            MoveEditorTarget::Down => (
+                self.neighbor_group_for_source(source_group, GroupDirection::Down, bounds),
+                Some((SplitDirection::Vertical, false)),
+            ),
+            MoveEditorTarget::Previous => (
+                pos.checked_sub(1).and_then(|p| order.get(p).copied()),
+                Some((SplitDirection::Horizontal, true)),
+            ),
+            MoveEditorTarget::Next => (
+                order.get(pos + 1).copied(),
+                Some((SplitDirection::Horizontal, false)),
+            ),
+            MoveEditorTarget::First => (order.first().copied(), None),
+            MoveEditorTarget::Last => (order.last().copied(), None),
+        };
+        if let Some(target_id) = existing {
+            return (target_id != source_group).then_some((target_id, false));
+        }
+        let (dir, insert_before) = fallback_split?;
+        if tab_count <= 1 {
+            return None;
+        }
+        let created = self.split_group_empty(source_group, dir, insert_before)?;
+        Some((created, true))
+    }
+
+    fn neighbor_group_for_source(
+        &self,
+        source_group: usize,
+        direction: GroupDirection,
+        bounds: Rect,
+    ) -> Option<usize> {
+        let eff_bounds = if bounds.is_finite_positive() {
+            bounds
+        } else {
+            normalized_grid_bounds()
+        };
+        let rects = self.compute_group_rects(eff_bounds);
+        let source = rects.iter().find(|(id, _)| *id == source_group)?.1;
+        let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.0);
+        rects
+            .iter()
+            .filter(|(id, _)| *id != source_group)
+            .filter_map(|&(id, r)| {
+                let (gap, shared, cross_origin) = match direction {
+                    GroupDirection::Left => (
+                        source.min_x() - r.max_x(),
+                        overlap(source.min_y(), source.max_y(), r.min_y(), r.max_y()),
+                        r.min_y(),
+                    ),
+                    GroupDirection::Right => (
+                        r.min_x() - source.max_x(),
+                        overlap(source.min_y(), source.max_y(), r.min_y(), r.max_y()),
+                        r.min_y(),
+                    ),
+                    GroupDirection::Up => (
+                        source.min_y() - r.max_y(),
+                        overlap(source.min_x(), source.max_x(), r.min_x(), r.max_x()),
+                        r.min_x(),
+                    ),
+                    GroupDirection::Down => (
+                        r.min_y() - source.max_y(),
+                        overlap(source.min_x(), source.max_x(), r.min_x(), r.max_x()),
+                        r.min_x(),
+                    ),
+                };
+                (gap >= -1.0 && shared > 0.0).then_some((id, gap, shared, cross_origin))
+            })
+            .min_by(|a, b| {
+                let gap_cmp = if (a.1 - b.1).abs() <= 1.0 {
+                    std::cmp::Ordering::Equal
+                } else {
+                    a.1.total_cmp(&b.1)
+                };
+                let overlap_cmp = if (a.2 - b.2).abs() <= 0.5 {
+                    std::cmp::Ordering::Equal
+                } else {
+                    b.2.total_cmp(&a.2)
+                };
+                gap_cmp
+                    .then(overlap_cmp)
+                    .then_with(|| a.3.total_cmp(&b.3))
+                    .then_with(|| a.0.cmp(&b.0))
+            })
+            .map(|(id, _, _, _)| id)
+    }
+
+    /// Move the active tab to `target` group in the model.
+    /// Callers owning an [`EditorAreaView`] should prefer
+    /// `EditorAreaView::move_active_editor_to_group` to keep editor/webview instances in sync.
+    pub fn move_active_editor_to_group(&mut self, target: MoveEditorTarget) -> bool {
+        let source = self.active_group_id();
+        let Some(index) = self.current_group_ref().active_tab_index else {
+            return false;
+        };
+        let Some((dest, _)) =
+            self.resolve_move_target_group(source, target, normalized_grid_bounds())
+        else {
+            return false;
+        };
+        let Some(tab) = self.group_by_id_mut(source).and_then(|g| {
+            let removed = g.tabs.get(index).cloned()?;
+            g.close_tab(index);
+            Some(removed)
+        }) else {
+            return false;
+        };
+        if let Some(dst) = self.group_by_id_mut(dest) {
+            if let Some(existing) = dst.tabs.iter().position(|t| t.uri == tab.uri) {
+                dst.tabs[existing].is_preview = false;
+                let final_idx = if tab.is_pinned && !dst.tabs[existing].is_pinned {
+                    dst.pin_tab(existing).unwrap_or(existing)
+                } else {
+                    existing
+                };
+                dst.select_single_tab(final_idx);
+            } else if tab.is_pinned {
+                let insert_at = dst.pinned_count();
+                dst.tabs.insert(insert_at, tab);
+                dst.select_single_tab(insert_at);
+            } else {
+                dst.tabs.push(tab);
+                let new_idx = dst.tabs.len() - 1;
+                dst.select_single_tab(new_idx);
+            }
+        }
+        if self.group_by_id(source).is_some_and(|g| g.tabs.is_empty()) && self.groups.len() > 1 {
+            self.close_group(source);
+        }
+        self.focus_group(dest)
+    }
+
+    pub fn move_active_editor_to_left_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Left)
+    }
+
+    pub fn move_active_editor_to_right_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Right)
+    }
+
+    pub fn move_active_editor_to_up_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Up)
+    }
+
+    pub fn move_active_editor_to_down_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Down)
+    }
+
+    pub fn move_active_editor_to_previous_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Previous)
+    }
+
+    pub fn move_active_editor_to_next_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Next)
+    }
+
+    pub fn move_active_editor_to_first_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::First)
+    }
+
+    pub fn move_active_editor_to_last_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Last)
+    }
+
+    /// Resolve an explicit `(group_id, tab_index)` target or fall back to the active tab.
+    pub fn resolve_target_tab(&self, target: Option<(usize, usize)>) -> Option<(usize, usize)> {
+        if let Some((gid, idx)) = target {
+            let group = self.group_by_id(gid)?;
+            return (idx < group.tabs.len()).then_some((gid, idx));
+        }
+        let group = self.current_group_ref();
+        let idx = group.active_tab_index?;
+        (idx < group.tabs.len()).then_some((group.id, idx))
+    }
+
+    pub fn active_or_target_tab(
+        &self,
+        target: Option<(usize, usize)>,
+    ) -> Option<(usize, usize, &EditorTab)> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        let tab = self.group_by_id(gid)?.tabs.get(idx)?;
+        Some((gid, idx, tab))
+    }
+
+    /// File system path for the targeted `(group_id, tab_index)` tab, or the active tab when
+    /// `target` is `None`. Returns `None` for untitled and virtual (`rustcode://`, `diff://`) tabs.
+    pub fn active_or_target_tab_path(&self, target: Option<(usize, usize)>) -> Option<PathBuf> {
+        let (_, _, tab) = self.active_or_target_tab(target)?;
+        uri_to_local_path(&tab.uri)
+    }
+
+    /// Close all unpinned tabs strictly to the right of `target` (or active tab) in the model.
+    pub fn close_editors_to_the_right(&mut self, target: Option<(usize, usize)>) -> usize {
+        let Some((gid, anchor)) = self.resolve_target_tab(target) else {
+            return 0;
+        };
+        let Some(group) = self.group_by_id_mut(gid) else {
+            return 0;
+        };
+        let indices: Vec<usize> = group
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i > anchor && !t.is_pinned)
+            .map(|(i, _)| i)
+            .collect();
+        let mut closed = 0;
+        for idx in indices.into_iter().rev() {
+            if group.close_tab(idx) {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// Close all unpinned clean tabs in `group_id` (or the active group) in the model.
+    pub fn close_saved_editors(&mut self, group_id: Option<usize>) -> usize {
+        let gid = group_id.unwrap_or_else(|| self.active_group_id());
+        let indices: Vec<usize> = self
+            .group_by_id(gid)
+            .map(|g| {
+                g.tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| !t.is_pinned && !t.is_dirty)
+                    .map(|(i, _)| i)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut closed = 0;
+        if let Some(group) = self.group_by_id_mut(gid) {
+            for idx in indices.into_iter().rev() {
+                if group.close_tab(idx) {
+                    closed += 1;
+                }
+            }
+        }
+        if self.group_by_id(gid).is_some_and(|g| g.tabs.is_empty()) && self.groups.len() > 1 {
+            self.close_group(gid);
+        }
+        closed
+    }
+
+    /// Clear all tabs in `group_id` (or the active group) and collapse it when `groups.len() > 1`.
+    pub fn close_all_editors_in_group(&mut self, group_id: Option<usize>) -> bool {
+        let gid = group_id.unwrap_or_else(|| self.active_group_id());
+        let had_tabs = self
+            .group_by_id(gid)
+            .is_some_and(|g| !g.tabs.is_empty());
+        if let Some(group) = self.group_by_id_mut(gid) {
+            group.tabs.clear();
+            group.active_tab_index = None;
+            group.selected_tabs.clear();
+            group.selection_anchor = None;
+            group.mru_uris.clear();
+        } else {
+            return false;
+        }
+        let collapsed = if self.groups.len() > 1 {
+            self.close_group(gid)
+        } else {
+            false
+        };
+        had_tabs || collapsed
+    }
+
+    /// Promote a preview tab (`target`, or active tab) to a permanent tab (`keepEditor`).
+    pub fn keep_editor_open(&mut self, target: Option<(usize, usize)>) -> bool {
+        let Some((gid, idx)) = self.resolve_target_tab(target) else {
+            return false;
+        };
+        self.group_by_id_mut(gid)
+            .is_some_and(|g| g.promote_preview_tab(idx))
+    }
+
+    pub fn pin_editor(&mut self, target: Option<(usize, usize)>) -> Option<usize> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.group_by_id_mut(gid)?.pin_tab(idx)
+    }
+
+    pub fn unpin_editor(&mut self, target: Option<(usize, usize)>) -> Option<usize> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.group_by_id_mut(gid)?.unpin_tab(idx)
+    }
+
+    pub fn toggle_pin_editor(&mut self, target: Option<(usize, usize)>) -> Option<usize> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.group_by_id_mut(gid)?.toggle_pin_tab(idx)
     }
 
     pub fn compute_group_rects(&self, bounds: Rect) -> Vec<(usize, Rect)> {
@@ -652,15 +1477,6 @@ impl EditorArea {
             return false;
         }
         Self::set_sash_ratio(&mut self.grid, split_path, pointer, parent_bounds)
-    }
-
-    fn split_leaf(
-        node: &mut EditorGridNode,
-        target_id: usize,
-        new_id: usize,
-        direction: SplitDirection,
-    ) -> bool {
-        Self::split_leaf_with_order(node, target_id, new_id, direction, false)
     }
 
     fn split_leaf_with_order(
@@ -1009,6 +1825,12 @@ pub struct EditorAreaView {
     pub extension_detail_views: HashMap<String, ExtensionDetailView>,
     pub markdown_previews: HashMap<String, MarkdownPreviewView>,
     pub title_menu_anchor: Point,
+    /// `(group_id, tab_index)` currently under the pointer.
+    pub hovered_tab: Option<(usize, usize)>,
+    /// `(group_id, tab_index)` whose trailing close/unpin button is under the pointer.
+    pub hovered_close_button: Option<(usize, usize)>,
+    /// `(group_id, tab_index)` captured on tab right-click without switching the active tab.
+    pub context_menu_tab: Option<(usize, usize)>,
     /// `workbench.editor.enablePreview`.
     pub preview_enabled: bool,
     /// `workbench.editor.wrapTabs` multi-row tab strip.
@@ -1044,6 +1866,7 @@ pub struct EditorAreaView {
     pub active_tab_drag: Option<TabDragState>,
     known_workspace: Option<Workspace>,
     last_ui_font: RwLock<FontMetrics>,
+    last_bounds: RwLock<Rect>,
     pub file_icons: FileIcons,
 }
 
@@ -1077,6 +1900,9 @@ impl EditorAreaView {
             extension_detail_views: HashMap::new(),
             markdown_previews: HashMap::new(),
             title_menu_anchor: Point::zero(),
+            hovered_tab: None,
+            hovered_close_button: None,
+            context_menu_tab: None,
             preview_enabled: true,
             wrap_tabs: false,
             tab_sizing: TabSizingMode::Fit,
@@ -1103,6 +1929,7 @@ impl EditorAreaView {
             active_tab_drag: None,
             known_workspace: None,
             last_ui_font: RwLock::new(FontMetrics::default_monospace()),
+            last_bounds: RwLock::new(Rect::zero()),
             file_icons: FileIcons::default(),
         }
     }
@@ -1244,6 +2071,9 @@ impl EditorAreaView {
     /// Move what is keyed by URI after tabs were renamed: `(old URI, new URI, new path)`.
     fn apply_renames(&mut self, renamed_entries: Vec<(String, String, PathBuf)>) {
         for (old_uri, new_uri, updated_path) in renamed_entries {
+            for group in &mut self.model.groups {
+                group.rename_mru_uri(&old_uri, &new_uri);
+            }
             let new_lang = self.grammar_registry.get_for_path(&updated_path).language_id();
 
             if let Some(mut editor) = self.editors.remove(&old_uri) {
@@ -1720,6 +2550,179 @@ impl EditorAreaView {
             })
     }
 
+    fn tab_hit_test(&self, bounds: Rect, pos: Point) -> Option<(usize, usize, bool)> {
+        if !bounds.is_finite_positive() || !bounds.contains(pos) {
+            return None;
+        }
+        let font = self.last_ui_font.read().clone();
+        let (group_id, group_rect) = self
+            .model
+            .compute_group_rects(bounds)
+            .into_iter()
+            .find(|(_, rect)| rect.contains(pos))?;
+        let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
+        if pos.y >= group_rect.min_y() + tab_bar_h {
+            return None;
+        }
+        let group = self.model.group_by_id(group_id)?;
+        if group.tabs.is_empty() {
+            return None;
+        }
+        let (split, more) = title_action_rects(group_rect);
+        if split.contains(pos) || more.contains(pos) {
+            return None;
+        }
+        if self
+            .lock_badge_rect_for_group(group_id, group_rect)
+            .is_some_and(|r| r.contains(pos))
+        {
+            return None;
+        }
+        if let Some((left_btn, right_btn)) =
+            self.tab_scroll_button_rects(group_id, group_rect, &font)
+        {
+            if left_btn.contains(pos) || right_btn.contains(pos) {
+                return None;
+            }
+        }
+        if !self.wrap_tabs {
+            let reserved_w = self.title_actions_width_for_group(group);
+            let strip_max_x = (group_rect.max_x() - reserved_w).max(group_rect.min_x());
+            if pos.x >= strip_max_x {
+                return None;
+            }
+        }
+        self.tab_rects_for_group(group_id, group_rect, &font)
+            .into_iter()
+            .find(|(_, rect, _)| rect.contains(pos))
+            .map(|(index, _, close_min_x)| (group_id, index, pos.x >= close_min_x))
+    }
+
+    /// Returns `(group_id, tab_index)` for the visible tab at `pos`, excluding title action,
+    /// lock badge, and tab-scroll buttons.
+    pub fn tab_at_point(&self, bounds: Rect, pos: Point) -> Option<(usize, usize)> {
+        self.tab_hit_test(bounds, pos).map(|(gid, idx, _)| (gid, idx))
+    }
+
+    /// Returns `(group_id, tab_index)` when `pos` lies inside a visible tab's trailing close/pin button.
+    pub fn tab_close_at_point(&self, bounds: Rect, pos: Point) -> Option<(usize, usize)> {
+        self.tab_hit_test(bounds, pos)
+            .and_then(|(gid, idx, over_close)| over_close.then_some((gid, idx)))
+    }
+
+    /// Whether any tab or tab close/unpin button is currently hovered.
+    pub fn has_hover(&self) -> bool {
+        self.hovered_tab.is_some() || self.hovered_close_button.is_some()
+    }
+
+    /// Clear tab and close-button hover state (call when the pointer leaves `editor_area`).
+    /// Returns `true` if hover state changed.
+    pub fn clear_hover(&mut self) -> bool {
+        let changed = self.hovered_tab.is_some() || self.hovered_close_button.is_some();
+        self.hovered_tab = None;
+        self.hovered_close_button = None;
+        changed
+    }
+
+    /// Update `hovered_tab` and `hovered_close_button` for pointer position `pos` within `bounds`.
+    /// Returns `true` if either hover target changed.
+    pub fn update_tab_hover(&mut self, bounds: Rect, pos: Point) -> bool {
+        let (next_tab, next_close) = match self.tab_hit_test(bounds, pos) {
+            Some((gid, idx, true)) => (Some((gid, idx)), Some((gid, idx))),
+            Some((gid, idx, false)) => (Some((gid, idx)), None),
+            None => (None, None),
+        };
+        let changed = self.hovered_tab != next_tab || self.hovered_close_button != next_close;
+        self.hovered_tab = next_tab;
+        self.hovered_close_button = next_close;
+        changed
+    }
+
+    /// Consume and return the tab targeted by the most recent tab right-click, if still valid.
+    pub fn take_context_menu_tab(&mut self) -> Option<(usize, usize)> {
+        let target = self.context_menu_tab.take()?;
+        self.model.resolve_target_tab(Some(target))
+    }
+
+    /// Clear any recorded tab context-menu target (call when dismissing `editor/title/context`).
+    pub fn clear_context_menu_tab(&mut self) {
+        self.context_menu_tab = None;
+    }
+
+    /// Resolve an explicit `(group_id, tab_index)` target, or fall back to the active tab.
+    /// Does not implicitly read `context_menu_tab` so keyboard shortcuts cannot pick up a
+    /// target left behind by an Escape-dismissed menu; pass `take_context_menu_tab()` when
+    /// dispatching from `editor/title/context`.
+    pub fn resolve_target_tab(&self, target: Option<(usize, usize)>) -> Option<(usize, usize)> {
+        self.model.resolve_target_tab(target)
+    }
+
+    pub fn tab_ref(&self, group_id: usize, index: usize) -> Option<&EditorTab> {
+        self.model.group_by_id(group_id)?.tabs.get(index)
+    }
+
+    pub fn tab_is_pinned(&self, target: Option<(usize, usize)>) -> bool {
+        self.resolve_target_tab(target)
+            .and_then(|(gid, idx)| self.tab_ref(gid, idx))
+            .is_some_and(|t| t.is_pinned)
+    }
+
+    pub fn tab_is_preview(&self, target: Option<(usize, usize)>) -> bool {
+        self.resolve_target_tab(target)
+            .and_then(|(gid, idx)| self.tab_ref(gid, idx))
+            .is_some_and(|t| t.is_preview)
+    }
+
+    /// Resolve the local file system path for `(group_id, index)`, checking URI first and falling
+    /// back to live editor or notebook document paths.
+    pub fn tab_path(&self, group_id: usize, index: usize) -> Option<PathBuf> {
+        let uri = &self.tab_ref(group_id, index)?.uri;
+        if let Some(path) = uri_to_local_path(uri) {
+            return Some(path);
+        }
+        self.editor_for_group(group_id, uri)
+            .or_else(|| self.any_editor_for_uri(uri))
+            .and_then(|e| e.document.as_ref())
+            .and_then(|d| d.read().path.clone())
+            .or_else(|| self.notebooks.get(uri).and_then(|n| n.document.path.clone()))
+    }
+
+    /// File system path for `target`, or the active tab when `target` is `None`.
+    pub fn active_or_target_tab_path(&self, target: Option<(usize, usize)>) -> Option<PathBuf> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.tab_path(gid, idx)
+    }
+
+    fn invalidate_tab_pointers_for_group(&mut self, group_id: usize) {
+        if self.hovered_tab.is_some_and(|(g, _)| g == group_id) {
+            self.hovered_tab = None;
+        }
+        if self.hovered_close_button.is_some_and(|(g, _)| g == group_id) {
+            self.hovered_close_button = None;
+        }
+        if self.context_menu_tab.is_some_and(|(g, _)| g == group_id) {
+            self.context_menu_tab = None;
+        }
+    }
+
+    fn effective_grid_bounds(&self) -> Rect {
+        let cached = *self.last_bounds.read();
+        if cached.is_finite_positive() {
+            cached
+        } else {
+            normalized_grid_bounds()
+        }
+    }
+
+    fn ensure_group_breadcrumbs(&mut self, group_id: usize) {
+        let icons = self.file_icons.clone();
+        self.group_breadcrumbs.entry(group_id).or_insert_with(|| {
+            let mut bar = BreadcrumbsBar::new();
+            bar.file_icons = icons;
+            bar
+        });
+    }
+
     pub fn cursor_shape_at(&self, pos: Point, bounds: Rect) -> CursorShape {
         if !bounds.is_finite_positive() {
             return CursorShape::Default;
@@ -1859,6 +2862,7 @@ impl EditorAreaView {
                         src.active_tab_index = Some(active - 1);
                     }
                 }
+                src.record_active_mru();
                 Some(removed)
             } else {
                 None
@@ -1890,12 +2894,25 @@ impl EditorAreaView {
         if let Some(dst) = self.model.group_by_id_mut(to_group) {
             if let Some(existing_idx) = dst.tabs.iter().position(|t| t.uri == tab.uri) {
                 dst.tabs[existing_idx].is_preview = false;
-                dst.active_tab_index = Some(existing_idx);
+                let final_idx = if tab.is_pinned && !dst.tabs[existing_idx].is_pinned {
+                    dst.pin_tab(existing_idx).unwrap_or(existing_idx)
+                } else {
+                    existing_idx
+                };
+                dst.select_single_tab(final_idx);
+            } else if tab.is_pinned {
+                let insert_idx = dst.pinned_count();
+                dst.tabs.insert(insert_idx, tab);
+                dst.select_single_tab(insert_idx);
             } else {
                 dst.tabs.push(tab);
-                dst.active_tab_index = Some(dst.tabs.len() - 1);
+                let new_idx = dst.tabs.len() - 1;
+                dst.select_single_tab(new_idx);
             }
         }
+
+        self.invalidate_tab_pointers_for_group(from_group);
+        self.invalidate_tab_pointers_for_group(to_group);
 
         let src_empty = self
             .model
@@ -2360,6 +3377,11 @@ impl EditorAreaView {
     /// Close the unpinned tabs of the active group that have no unsaved changes.
     pub fn close_saved_editors(&mut self) {
         let group_id = self.model.active_group_id();
+        let _ = self.close_saved_editors_in_group(group_id);
+    }
+
+    /// Close all unpinned unmodified tabs in `group_id`. Returns the number closed.
+    pub fn close_saved_editors_in_group(&mut self, group_id: usize) -> usize {
         let saved: Vec<usize> = self
             .model
             .group_by_id(group_id)
@@ -2368,29 +3390,156 @@ impl EditorAreaView {
                     .tabs
                     .iter()
                     .enumerate()
-                    .filter(|(_, tab)| {
-                        !tab.is_pinned
-                            && !tab.is_dirty
-                            && !self
-                                .any_editor_for_uri(&tab.uri)
-                                .is_some_and(|e| e.is_dirty())
-                            && !self
-                                .notebooks
-                                .get(&tab.uri)
-                                .is_some_and(|n| n.document.is_dirty)
-                    })
+                    .filter(|(_, tab)| !tab.is_pinned && !self.is_tab_dirty(tab))
                     .map(|(index, _)| index)
                     .collect()
             })
             .unwrap_or_default();
+        let mut closed = 0;
         for index in saved.into_iter().rev() {
-            self.close_tab_in_group(group_id, index);
+            if self.close_tab_in_group(group_id, index) {
+                closed += 1;
+            }
         }
+        closed
+    }
+
+    /// Close all unpinned tabs strictly to the right of `target` (or the active tab when `None`).
+    /// Callers handling unsaved-change prompts should prefer [`Self::tabs_to_close_right`] routed
+    /// through `WorkbenchWindow::close_editors`.
+    pub fn close_editors_to_the_right(&mut self, target: Option<(usize, usize)>) -> usize {
+        let Some((gid, idx)) = self.resolve_target_tab(target) else {
+            return 0;
+        };
+        self.clear_context_menu_tab();
+        self.close_tabs_to_right(gid, idx)
+    }
+
+    /// Promote a preview tab (`target`, or the active tab when `None`) to a permanent tab.
+    pub fn keep_editor_open(&mut self, target: Option<(usize, usize)>) -> bool {
+        let Some((gid, idx)) = self.resolve_target_tab(target) else {
+            return false;
+        };
+        self.clear_context_menu_tab();
+        let promoted = self
+            .model
+            .group_by_id_mut(gid)
+            .is_some_and(|g| g.promote_preview_tab(idx));
+        if promoted {
+            self.last_action = Some(EditorAreaAction::TabPromoted(idx));
+        }
+        promoted
+    }
+
+    /// Pin `target` (or the active tab when `None`).
+    pub fn pin_editor(&mut self, target: Option<(usize, usize)>) -> Option<usize> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.clear_context_menu_tab();
+        self.pin_tab_in_group(gid, idx)
+    }
+
+    /// Unpin `target` (or the active tab when `None`).
+    pub fn unpin_editor(&mut self, target: Option<(usize, usize)>) -> Option<usize> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.clear_context_menu_tab();
+        self.unpin_tab_in_group(gid, idx)
+    }
+
+    /// Toggle pin state of `target` (or the active tab when `None`).
+    pub fn toggle_pin_editor(&mut self, target: Option<(usize, usize)>) -> Option<usize> {
+        let (gid, idx) = self.resolve_target_tab(target)?;
+        self.clear_context_menu_tab();
+        self.toggle_pin_tab_in_group(gid, idx)
+    }
+
+    /// Collect `(tabs_to_close, keep_active)` for `Close Others`, skipping pinned tabs.
+    pub fn tabs_to_close_other(
+        &self,
+        target: Option<(usize, usize)>,
+    ) -> (Vec<(usize, String)>, Option<(usize, String)>) {
+        let Some((gid, keep_idx)) = self.resolve_target_tab(target) else {
+            return (Vec::new(), None);
+        };
+        let Some(group) = self.model.group_by_id(gid) else {
+            return (Vec::new(), None);
+        };
+        let keep = group.tabs.get(keep_idx).map(|t| (gid, t.uri.clone()));
+        let others = group
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i != keep_idx && !t.is_pinned)
+            .map(|(_, t)| (gid, t.uri.clone()))
+            .collect();
+        (others, keep)
+    }
+
+    /// Collect `(tabs_to_close, keep_active)` for `Close to the Right`, skipping pinned tabs.
+    pub fn tabs_to_close_right(
+        &self,
+        target: Option<(usize, usize)>,
+    ) -> (Vec<(usize, String)>, Option<(usize, String)>) {
+        let Some((gid, anchor_idx)) = self.resolve_target_tab(target) else {
+            return (Vec::new(), None);
+        };
+        let Some(group) = self.model.group_by_id(gid) else {
+            return (Vec::new(), None);
+        };
+        let keep = match group.active_tab_index {
+            Some(active_idx)
+                if active_idx <= anchor_idx
+                    || group.tabs.get(active_idx).is_some_and(|t| t.is_pinned) =>
+            {
+                group.tabs.get(active_idx)
+            }
+            _ => group.tabs.get(anchor_idx),
+        }
+        .map(|t| (gid, t.uri.clone()));
+        let right = group
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| *i > anchor_idx && !t.is_pinned)
+            .map(|(_, t)| (gid, t.uri.clone()))
+            .collect();
+        (right, keep)
+    }
+
+    /// Collect unpinned unmodified `(group_id, uri)` entries in `group_id` (or the active group).
+    pub fn tabs_to_close_saved(&self, group_id: Option<usize>) -> Vec<(usize, String)> {
+        let gid = group_id.unwrap_or_else(|| self.model.active_group_id());
+        self.model
+            .group_by_id(gid)
+            .map(|group| {
+                group
+                    .tabs
+                    .iter()
+                    .filter(|tab| !tab.is_pinned && !self.is_tab_dirty(tab))
+                    .map(|tab| (gid, tab.uri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Collect all `(group_id, uri)` entries in `group_id` (or the active group).
+    pub fn tabs_to_close_in_group(&self, group_id: Option<usize>) -> Vec<(usize, String)> {
+        let gid = group_id.unwrap_or_else(|| self.model.active_group_id());
+        self.model
+            .group_by_id(gid)
+            .map(|group| {
+                group
+                    .tabs
+                    .iter()
+                    .map(|tab| (gid, tab.uri.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Pin a tab in `group_id` (moves to pinned left zone and promotes out of preview).
     pub fn pin_tab_in_group(&mut self, group_id: usize, index: usize) -> Option<usize> {
         let new_idx = self.model.group_by_id_mut(group_id)?.pin_tab(index)?;
+        self.invalidate_tab_pointers_for_group(group_id);
         self.last_action = Some(EditorAreaAction::TabPinChanged {
             group_id,
             index: new_idx,
@@ -2404,6 +3553,7 @@ impl EditorAreaView {
     /// Unpin a tab in `group_id` (moves to start of unpinned zone).
     pub fn unpin_tab_in_group(&mut self, group_id: usize, index: usize) -> Option<usize> {
         let new_idx = self.model.group_by_id_mut(group_id)?.unpin_tab(index)?;
+        self.invalidate_tab_pointers_for_group(group_id);
         self.last_action = Some(EditorAreaAction::TabPinChanged {
             group_id,
             index: new_idx,
@@ -2976,67 +4126,83 @@ impl EditorAreaView {
         }
     }
 
+    fn clone_tab_view_into_group(&mut self, src_gid: usize, dst_gid: usize, uri: &str) {
+        if let Some(primary) = self.editor_for_group(src_gid, uri) {
+            let doc_opt = primary.document.clone();
+            let diags = primary.diagnostics.clone();
+            let mut cloned_view = if let Some(doc) = doc_opt {
+                let (buf, lang_id) = {
+                    let d = doc.read();
+                    (d.buffer.clone(), d.language_id.clone())
+                };
+                let mut v = EditorView::new(buf)
+                    .with_document(doc)
+                    .with_minimap(self.minimap_enabled)
+                    .with_word_wrap(self.word_wrap_mode)
+                    .with_word_wrap_column(self.word_wrap_column);
+                let theme = ThemeService::default_dark_theme();
+                v.set_language(&lang_id, theme, &self.grammar_registry);
+                v
+            } else {
+                let content = primary.text();
+                EditorView::from_str(&content)
+                    .with_minimap(self.minimap_enabled)
+                    .with_word_wrap(self.word_wrap_mode)
+                    .with_word_wrap_column(self.word_wrap_column)
+            };
+            if !diags.is_empty() {
+                cloned_view.set_diagnostics(diags);
+            }
+            self.primary_editor_group
+                .entry(uri.to_string())
+                .or_insert(src_gid);
+            self.split_editors
+                .insert((dst_gid, uri.to_string()), cloned_view);
+        } else if let Some(primary_wv) = self.webview_for_group(src_gid, uri) {
+            let mut cloned_wv = WebviewEditorView::new(
+                &primary_wv.id,
+                &primary_wv.view_type,
+                &primary_wv.title,
+                &primary_wv.html,
+                primary_wv.options.clone(),
+                primary_wv.ext_host_manager.clone(),
+            );
+            cloned_wv.inbound_messages = primary_wv.inbound_messages.clone();
+            cloned_wv.outbound_messages = primary_wv.outbound_messages.clone();
+            self.primary_webview_group
+                .entry(uri.to_string())
+                .or_insert(src_gid);
+            self.split_webviews
+                .insert((dst_gid, uri.to_string()), cloned_wv);
+        }
+    }
+
     pub fn split_active_group(&mut self, direction: SplitDirection) -> usize {
+        self.split_active_group_with_order(direction, false)
+    }
+
+    pub fn split_active_group_with_order(
+        &mut self,
+        direction: SplitDirection,
+        insert_before: bool,
+    ) -> usize {
         let prev_gid = self.model.active_group_id();
         let active_uri = self
             .model
             .current_group_ref()
             .active_tab()
             .map(|t| t.uri.clone());
-        let new_gid = self.model.split_active_group(direction);
-        let icons = self.file_icons.clone();
-        self.group_breadcrumbs.entry(new_gid).or_insert_with(|| {
-            let mut bar = BreadcrumbsBar::new();
-            bar.file_icons = icons;
-            bar
-        });
+        let new_gid = self
+            .model
+            .split_active_group_with_order(direction, insert_before);
+        self.ensure_group_breadcrumbs(new_gid);
 
         if let Some(uri) = active_uri {
-            if let Some(primary) = self.editor_for_group(prev_gid, &uri) {
-                let doc_opt = primary.document.clone();
-                let diags = primary.diagnostics.clone();
-                let mut cloned_view = if let Some(doc) = doc_opt {
-                    let (buf, lang_id) = {
-                        let d = doc.read();
-                        (d.buffer.clone(), d.language_id.clone())
-                    };
-                    let mut v = EditorView::new(buf)
-                        .with_document(doc)
-                        .with_minimap(self.minimap_enabled)
-                        .with_word_wrap(self.word_wrap_mode)
-                        .with_word_wrap_column(self.word_wrap_column);
-                    let theme = ThemeService::default_dark_theme();
-                    v.set_language(&lang_id, theme, &self.grammar_registry);
-                    v
-                } else {
-                    let content = primary.text();
-                    EditorView::from_str(&content)
-                        .with_minimap(self.minimap_enabled)
-                        .with_word_wrap(self.word_wrap_mode)
-                        .with_word_wrap_column(self.word_wrap_column)
-                };
-                if !diags.is_empty() {
-                    cloned_view.set_diagnostics(diags);
-                }
-                self.split_editors.insert((new_gid, uri), cloned_view);
-            } else if let Some(primary_wv) = self.webview_for_group(prev_gid, &uri) {
-                let mut cloned_wv = WebviewEditorView::new(
-                    &primary_wv.id,
-                    &primary_wv.view_type,
-                    &primary_wv.title,
-                    &primary_wv.html,
-                    primary_wv.options.clone(),
-                    primary_wv.ext_host_manager.clone(),
-                );
-                cloned_wv.inbound_messages = primary_wv.inbound_messages.clone();
-                cloned_wv.outbound_messages = primary_wv.outbound_messages.clone();
-                self.primary_webview_group
-                    .entry(uri.clone())
-                    .or_insert(prev_gid);
-                self.split_webviews.insert((new_gid, uri), cloned_wv);
-            }
+            self.clone_tab_view_into_group(prev_gid, new_gid, &uri);
         }
 
+        self.clear_hover();
+        self.clear_context_menu_tab();
         self.sync_editor_focus();
         self.sync_breadcrumbs(None);
         self.last_action = Some(EditorAreaAction::GroupSplit {
@@ -3044,6 +4210,108 @@ impl EditorAreaView {
             direction,
         });
         new_gid
+    }
+
+    pub fn split_up(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Vertical, true)
+    }
+
+    pub fn split_down(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Vertical, false)
+    }
+
+    pub fn split_left(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Horizontal, true)
+    }
+
+    pub fn split_right(&mut self) -> usize {
+        self.split_active_group_with_order(SplitDirection::Horizontal, false)
+    }
+
+    /// Split a specific tab (`target`, or the active tab when `None`) into a newly created group
+    /// placed in `direction` without altering the source group's active tab.
+    pub fn split_tab(
+        &mut self,
+        target: Option<(usize, usize)>,
+        direction: GroupDirection,
+    ) -> Option<usize> {
+        let (src_gid, src_idx) = self.resolve_target_tab(target)?;
+        let mut cloned_tab = self.tab_ref(src_gid, src_idx)?.clone();
+        cloned_tab.is_preview = false;
+        let uri = cloned_tab.uri.clone();
+        let (split_dir, insert_before) = match direction {
+            GroupDirection::Left => (SplitDirection::Horizontal, true),
+            GroupDirection::Right => (SplitDirection::Horizontal, false),
+            GroupDirection::Up => (SplitDirection::Vertical, true),
+            GroupDirection::Down => (SplitDirection::Vertical, false),
+        };
+        let new_gid = self
+            .model
+            .split_group_empty(src_gid, split_dir, insert_before)?;
+        if let Some(dst) = self.model.group_by_id_mut(new_gid) {
+            dst.tabs.push(cloned_tab);
+            dst.select_single_tab(0);
+        }
+        let _ = self.model.focus_group(new_gid);
+        self.ensure_group_breadcrumbs(new_gid);
+        self.clone_tab_view_into_group(src_gid, new_gid, &uri);
+        self.clear_hover();
+        self.clear_context_menu_tab();
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+        self.last_action = Some(EditorAreaAction::GroupSplit {
+            group_id: new_gid,
+            direction: split_dir,
+        });
+        Some(new_gid)
+    }
+
+    /// Merge every group's tabs into the first group (preserving split editor/webview state) and
+    /// close the remaining groups. Returns the surviving group ID.
+    pub fn join_all_groups(&mut self) -> Option<usize> {
+        let order = self.model.group_ids_in_grid_order();
+        let first = *order.first()?;
+        for group_id in order.into_iter().skip(1) {
+            loop {
+                let count = self
+                    .model
+                    .group_by_id(group_id)
+                    .map_or(0, |g| g.tabs.len());
+                if count == 0 {
+                    break;
+                }
+                if !self.move_tab_to_group(group_id, 0, first) {
+                    break;
+                }
+            }
+            if self.model.close_group(group_id) {
+                self.active_sash_drag = None;
+            }
+        }
+        self.clear_hover();
+        self.clear_context_menu_tab();
+        self.retain_open_resources();
+        Some(first)
+    }
+
+    /// Merge all open editors into the first group and apply a built-in VS Code layout preset.
+    pub fn apply_editor_layout(&mut self, preset: EditorLayoutPreset) -> bool {
+        let Some(first) = self.join_all_groups() else {
+            return false;
+        };
+        let created = self.model.build_empty_layout_from_single(first, preset);
+        for gid in created {
+            self.ensure_group_breadcrumbs(gid);
+        }
+        self.focus_group(first)
+    }
+
+    /// Close the active editor group when it is empty and another group exists (`Ctrl+W`).
+    pub fn close_active_empty_group(&mut self) -> bool {
+        if self.model.groups.len() <= 1 || !self.model.current_group_ref().tabs.is_empty() {
+            return false;
+        }
+        self.close_editors_in_active_group()
     }
 
     pub fn focus_group(&mut self, group_id: usize) -> bool {
@@ -3073,8 +4341,34 @@ impl EditorAreaView {
         self.last_action = Some(EditorAreaAction::GroupFocused(gid));
     }
 
+    /// Focus (or lazily create when `index == group_count`) the 0-based group in grid order.
+    pub fn focus_editor_group_at_index(&mut self, index: usize) -> bool {
+        let prev_count = self.model.groups.len();
+        if self.model.focus_editor_group_at_index(index) {
+            let gid = self.model.active_group_id();
+            self.ensure_group_breadcrumbs(gid);
+            if self.model.groups.len() > prev_count {
+                self.clear_hover();
+            }
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::GroupFocused(gid));
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn focus_first_editor_group(&mut self) -> bool {
-        if self.model.focus_first_editor_group() {
+        self.focus_editor_group_at_index(0)
+    }
+
+    pub fn focus_second_editor_group(&mut self) -> bool {
+        self.focus_editor_group_at_index(1)
+    }
+
+    pub fn focus_last_editor_group(&mut self) -> bool {
+        if self.model.focus_last_editor_group() {
             let gid = self.model.active_group_id();
             self.sync_editor_focus();
             self.sync_breadcrumbs(None);
@@ -3085,8 +4379,12 @@ impl EditorAreaView {
         }
     }
 
-    pub fn focus_second_editor_group(&mut self) -> bool {
-        if self.model.focus_second_editor_group() {
+    pub fn focus_group_in_direction(&mut self, direction: GroupDirection) -> bool {
+        let bounds = self.effective_grid_bounds();
+        if self
+            .model
+            .focus_group_in_direction_with_bounds(direction, bounds)
+        {
             let gid = self.model.active_group_id();
             self.sync_editor_focus();
             self.sync_breadcrumbs(None);
@@ -3095,6 +4393,173 @@ impl EditorAreaView {
         } else {
             false
         }
+    }
+
+    pub fn focus_left_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Left)
+    }
+
+    pub fn focus_right_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Right)
+    }
+
+    pub fn focus_up_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Up)
+    }
+
+    pub fn focus_down_group(&mut self) -> bool {
+        self.focus_group_in_direction(GroupDirection::Down)
+    }
+
+    pub fn open_editor_at_index(&mut self, index: usize) -> bool {
+        if self.model.open_editor_at_index(index) {
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(index));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_first_editor_in_group(&mut self) -> bool {
+        self.open_editor_at_index(0)
+    }
+
+    pub fn open_last_editor_in_group(&mut self) -> bool {
+        if self.model.open_last_editor_in_group() {
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_active_tab_left(&mut self) -> bool {
+        let gid = self.model.active_group_id();
+        if self.model.move_active_tab_left() {
+            self.invalidate_tab_pointers_for_group(gid);
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_active_tab_right(&mut self) -> bool {
+        let gid = self.model.active_group_id();
+        if self.model.move_active_tab_right() {
+            self.invalidate_tab_pointers_for_group(gid);
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next_editor_in_group(&mut self) -> bool {
+        if self.model.next_editor_in_group() {
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn previous_editor_in_group(&mut self) -> bool {
+        if self.model.previous_editor_in_group() {
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn next_mru_editor_in_group(&mut self) -> bool {
+        if self.model.next_mru_editor_in_group() {
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn previous_mru_editor_in_group(&mut self) -> bool {
+        if self.model.previous_mru_editor_in_group() {
+            let idx = self.model.current_group_ref().active_tab_index.unwrap_or(0);
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+            self.last_action = Some(EditorAreaAction::TabSelected(idx));
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_active_editor_to_group(&mut self, target: MoveEditorTarget) -> bool {
+        let source = self.model.active_group_id();
+        let Some(index) = self.model.current_group_ref().active_tab_index else {
+            return false;
+        };
+        let bounds = self.effective_grid_bounds();
+        let Some((dest, created)) = self.model.resolve_move_target_group(source, target, bounds)
+        else {
+            return false;
+        };
+        if created {
+            self.ensure_group_breadcrumbs(dest);
+        }
+        self.move_tab_to_group(source, index, dest)
+    }
+
+    pub fn move_active_editor_to_left_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Left)
+    }
+
+    pub fn move_active_editor_to_right_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Right)
+    }
+
+    pub fn move_active_editor_to_up_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Up)
+    }
+
+    pub fn move_active_editor_to_down_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Down)
+    }
+
+    pub fn move_active_editor_to_previous_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Previous)
+    }
+
+    pub fn move_active_editor_to_next_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Next)
+    }
+
+    pub fn move_active_editor_to_first_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::First)
+    }
+
+    pub fn move_active_editor_to_last_group(&mut self) -> bool {
+        self.move_active_editor_to_group(MoveEditorTarget::Last)
     }
 
     fn retain_open_resources(&mut self) {
@@ -3225,6 +4690,7 @@ impl EditorAreaView {
         };
         let closed = group.close_tab(index);
         if closed {
+            self.invalidate_tab_pointers_for_group(group_id);
             if let Some(snap) = closed_snapshot {
                 self.closed_editors_stack.push(snap);
                 if self.closed_editors_stack.len() > Self::MAX_CLOSED_EDITORS_STACK {
@@ -3257,6 +4723,14 @@ impl EditorAreaView {
 
     pub fn close_editors_in_active_group(&mut self) -> bool {
         let gid = self.model.active_group_id();
+        self.close_all_editors_in_group(Some(gid))
+    }
+
+    /// Clear all tabs in `group_id` (or the active group) and collapse it if another group
+    /// remains. Callers handling unsaved-change prompts should prefer
+    /// [`Self::tabs_to_close_in_group`] routed through `WorkbenchWindow::close_editors`.
+    pub fn close_all_editors_in_group(&mut self, group_id: Option<usize>) -> bool {
+        let gid = group_id.unwrap_or_else(|| self.model.active_group_id());
         let had_tabs = self
             .model
             .group_by_id(gid)
@@ -3264,7 +4738,13 @@ impl EditorAreaView {
         if let Some(group) = self.model.group_by_id_mut(gid) {
             group.tabs.clear();
             group.active_tab_index = None;
+            group.selected_tabs.clear();
+            group.selection_anchor = None;
+            group.mru_uris.clear();
+        } else {
+            return false;
         }
+        self.invalidate_tab_pointers_for_group(gid);
         let collapsed = if self.model.groups.len() > 1 {
             self.model.close_group(gid)
         } else {
@@ -3998,6 +5478,7 @@ impl EditorAreaView {
             return;
         }
         *self.last_ui_font.write() = ui_font.clone();
+        *self.last_bounds.write() = bounds;
 
         let font = ui_font;
         let group_rects = self.model.compute_group_rects(bounds);
@@ -4038,6 +5519,9 @@ impl EditorAreaView {
                 };
                 let is_active = group.active_tab_index == Some(idx);
                 let is_multi_sel = multi_selected && group.selected_tabs.contains(&idx);
+                let is_hovered = self.hovered_tab == Some((group_id, idx));
+                let is_close_hovered = self.hovered_close_button == Some((group_id, idx));
+                let dirty = self.is_tab_dirty(tab);
                 if !tab_rect.is_finite() {
                     break;
                 }
@@ -4046,18 +5530,31 @@ impl EditorAreaView {
                     theme.tab_active_bg
                 } else if is_multi_sel {
                     theme.list_active_selection_bg
+                } else if is_hovered {
+                    if !multi_group || is_active_group {
+                        theme.interactive.tab_hover_bg
+                    } else {
+                        theme.interactive.tab_unfocused_hover_bg
+                    }
                 } else {
                     theme.tab_inactive_bg
                 };
 
                 let mut tab_quad = Quad::new(tab_rect).with_background(bg_color);
                 if is_active {
-                    let top = if !multi_group || is_active_group {
+                    let top = if tab.is_pinned && dirty && is_close_hovered {
+                        theme.interactive.tab_active_modified_border
+                    } else if !multi_group || is_active_group {
                         theme.chrome.tab_active_border_top
                     } else {
                         theme.chrome.tab_unfocused_border_top
                     };
                     tab_quad = tab_quad.with_border_edges(top, Edges::new(2.0, 0.0, 0.0, 0.0));
+                } else if tab.is_pinned && dirty && is_close_hovered {
+                    tab_quad = tab_quad.with_border_edges(
+                        theme.interactive.tab_inactive_modified_border,
+                        Edges::new(2.0, 0.0, 0.0, 0.0),
+                    );
                 } else if is_multi_sel {
                     tab_quad = tab_quad.with_border_edges(
                         theme.activity_bar_active_border,
@@ -4073,6 +5570,12 @@ impl EditorAreaView {
 
                 let fg_color = if is_active || is_multi_sel {
                     theme.tab_active_fg
+                } else if is_hovered {
+                    if !multi_group || is_active_group {
+                        theme.interactive.tab_hover_fg
+                    } else {
+                        theme.interactive.tab_unfocused_hover_fg
+                    }
                 } else {
                     theme.tab_inactive_fg
                 };
@@ -4108,27 +5611,44 @@ impl EditorAreaView {
                     );
                 }
 
-                // Pinned tabs show a pin indicator; dirty tabs show a dot; others show close.
+                // VS Code: close shows only on active/hovered tabs; dirty shows a dot until
+                // hovered; pinned shows pin/pinned-dirty and unpin when hovering the pin button.
                 let close_x = tab_rect.max_x() - if compact_pinned { 16.0 } else { 20.0 };
-                let trailing_icon = if tab.is_pinned {
-                    "$(pinned)"
-                } else if self.is_tab_dirty(tab) {
-                    "$(circle-filled)"
-                } else {
-                    "$(close)"
-                };
-                let _ = push_label_glyph_runs(
-                    scene,
-                    trailing_icon,
-                    Point::new(close_x, title_y),
-                    Rect::from_xywh(close_x, title_y, 16.0, font.line_height),
-                    font,
-                    font.font_size,
-                    fg_color,
-                    false,
-                    false,
-                    false,
+                let trailing_icon = tab_trailing_icon(
+                    is_active,
+                    dirty,
+                    tab.is_pinned,
+                    is_hovered,
+                    is_close_hovered,
                 );
+                if !trailing_icon.is_empty() {
+                    if is_close_hovered {
+                        let btn_rect = Rect::from_xywh(
+                            close_x - 2.0,
+                            tab_rect.min_y() + (tab_rect.height() - 20.0) * 0.5,
+                            20.0,
+                            20.0,
+                        )
+                        .clamp_to_bounds(tab_rect);
+                        scene.push_finite_quad(
+                            Quad::new(btn_rect)
+                                .with_background(theme.interactive.toolbar_hover_bg)
+                                .with_corner_radius(3.0),
+                        );
+                    }
+                    let _ = push_label_glyph_runs(
+                        scene,
+                        trailing_icon,
+                        Point::new(close_x, title_y),
+                        Rect::from_xywh(close_x, title_y, 16.0, font.line_height),
+                        font,
+                        font.font_size,
+                        fg_color,
+                        false,
+                        false,
+                        false,
+                    );
+                }
             }
 
             if let Some(bc_rect) = self.breadcrumbs_rect_for_group(group_id, group_rect) {
@@ -4396,6 +5916,7 @@ impl View for EditorAreaView {
                         bc_gid, bc_grect, bc_rect, event, bounds,
                     ) == EventResult::Consumed
                     {
+                        self.clear_hover();
                         return EventResult::Consumed;
                     }
                 }
@@ -4444,6 +5965,10 @@ impl View for EditorAreaView {
             }
         }
 
+        if bounds.is_finite_positive() {
+            *self.last_bounds.write() = bounds;
+        }
+
         match event {
             InputEvent::MouseDown(mouse) => {
                 if !bounds.contains(mouse.position) {
@@ -4459,6 +5984,7 @@ impl View for EditorAreaView {
                         sash.rect.height() + 4.0,
                     );
                     if hit_rect.contains(mouse.position) {
+                        self.context_menu_tab = None;
                         self.active_sash_drag = Some((sash.split_path, sash.parent_bounds));
                         return EventResult::Consumed;
                     }
@@ -4471,16 +5997,38 @@ impl View for EditorAreaView {
                     .into_iter()
                     .find(|(_, rect)| rect.contains(mouse.position))
                 else {
+                    self.context_menu_tab = None;
                     return EventResult::Ignored;
                 };
+
+                let font = self.last_ui_font.read().clone();
+                let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
+
+                // Right-clicking a tab records it as the context-menu target without switching
+                // the active tab or active group, matching VS Code.
+                if mouse.button == MouseButton::Right
+                    && mouse.position.y < group_rect.min_y() + tab_bar_h
+                {
+                    if let Some((hit_gid, hit_idx)) = self.tab_at_point(bounds, mouse.position) {
+                        self.context_menu_tab = Some((hit_gid, hit_idx));
+                        return EventResult::Consumed;
+                    }
+                    self.context_menu_tab = None;
+                    let group_changed = group_id != self.model.active_group_id();
+                    if group_changed {
+                        self.focus_group(group_id);
+                        return EventResult::Consumed;
+                    }
+                    return EventResult::Ignored;
+                }
+
+                self.context_menu_tab = None;
 
                 let group_changed = group_id != self.model.active_group_id();
                 if group_changed {
                     self.focus_group(group_id);
                 }
 
-                let font = self.last_ui_font.read().clone();
-                let tab_bar_h = self.tab_bar_height_for_group(group_id, group_rect.width(), &font);
                 if mouse.position.y < group_rect.min_y() + tab_bar_h {
                     let has_tabs = self
                         .model
@@ -4645,6 +6193,7 @@ impl View for EditorAreaView {
                 }
             }
             InputEvent::MouseMove(mouse) => {
+                let mut tab_dragging = false;
                 if let Some(drag) = &mut self.active_tab_drag {
                     drag.current_pos = mouse.position;
                     let dx = mouse.position.x - drag.start_pos.x;
@@ -4652,16 +6201,21 @@ impl View for EditorAreaView {
                     if !drag.active && (dx * dx + dy * dy).sqrt() >= 6.0 {
                         drag.active = true;
                     }
-                    if drag.active {
-                        return EventResult::Consumed;
-                    }
+                    tab_dragging = drag.active;
+                }
+                if tab_dragging {
+                    self.clear_hover();
+                    return EventResult::Consumed;
                 }
 
                 if let Some((path, parent_bounds)) = self.active_sash_drag.clone() {
+                    self.clear_hover();
                     self.model
                         .update_sash_ratio(&path, mouse.position, parent_bounds);
                     return EventResult::Consumed;
                 }
+
+                let hover_changed = self.update_tab_hover(bounds, mouse.position);
 
                 // Route to any editor currently dragging minimap
                 let dragging_target = self
@@ -4688,11 +6242,16 @@ impl View for EditorAreaView {
                         .find(|(_, rect)| rect.contains(mouse.position))
                 };
 
-                if let Some((gid, rect)) = target_group {
+                let res = if let Some((gid, rect)) = target_group {
                     let content_rect = self.content_rect_for_group(gid, rect);
                     self.route_event_to_group_content(gid, event, content_rect)
                 } else {
                     EventResult::Ignored
+                };
+                if res == EventResult::Ignored && hover_changed {
+                    EventResult::Consumed
+                } else {
+                    res
                 }
             }
             InputEvent::MouseUp(mouse) => {
@@ -4796,6 +6355,7 @@ impl View for EditorAreaView {
                 }
             }
             InputEvent::KeyDown(k) => {
+                self.context_menu_tab = None;
                 let gid = self.model.active_group_id();
                 let rect = self
                     .model
@@ -6623,6 +8183,483 @@ mod tests {
                 target_index: 3,
             })
         );
+    }
+
+    #[test]
+    fn test_focus_editor_group_at_index_creates_next_and_uses_grid_order() {
+        let mut area = EditorArea::new();
+        assert_eq!(area.groups.len(), 1);
+
+        // Ctrl+3 with only 1 group is a no-op (does not spawn multiple empty groups).
+        assert!(!area.focus_editor_group_at_index(2));
+        assert_eq!(area.groups.len(), 1);
+
+        // Ctrl+2 with 1 group creates the 2nd empty group and focuses it.
+        assert!(area.focus_second_editor_group());
+        assert_eq!(area.groups.len(), 2);
+        let second_id = area.active_group_id();
+        assert_ne!(second_id, 0);
+        assert!(area.current_group_ref().tabs.is_empty());
+
+        // Ctrl+3..Ctrl+8 sequentially grow up to 8 groups.
+        for idx in 2..8 {
+            assert!(area.focus_editor_group_at_index(idx));
+            assert_eq!(area.groups.len(), idx + 1);
+        }
+        assert_eq!(area.group_ids_in_grid_order().len(), 8);
+
+        // Ctrl+1 returns to the first group in grid order; Ctrl+9 focuses the last without adding.
+        assert!(area.focus_first_editor_group());
+        assert_eq!(area.active_group_id(), 0);
+        assert!(area.focus_last_editor_group());
+        assert_eq!(
+            area.active_group_id(),
+            *area.group_ids_in_grid_order().last().unwrap()
+        );
+        assert_eq!(area.groups.len(), 8);
+
+        // Splitting left places the new group before group 0 in GRID_APPEARANCE order.
+        let mut view = EditorAreaView::default();
+        view.open_file("file:///a.rs", "a.rs", "fn a() {}\n", false);
+        let left_id = view.split_left();
+        assert_eq!(view.model.group_ids_in_grid_order(), vec![left_id, 0]);
+        assert!(view.focus_second_editor_group());
+        assert_eq!(view.model.active_group_id(), 0);
+        assert!(view.focus_first_editor_group());
+        assert_eq!(view.model.active_group_id(), left_id);
+
+        // View-level lazy creation seeds per-group breadcrumbs.
+        assert!(view.focus_editor_group_at_index(2));
+        let third_id = view.model.active_group_id();
+        assert!(view.group_breadcrumbs.contains_key(&third_id));
+        assert_eq!(view.last_action, Some(EditorAreaAction::GroupFocused(third_id)));
+    }
+
+    #[test]
+    fn test_close_active_empty_group_collapses_split_and_keeps_last_group() {
+        let mut view = EditorAreaView::default();
+        // Single empty group must stay open.
+        assert!(!view.close_active_empty_group());
+        assert_eq!(view.group_count(), 1);
+
+        // Open a file in group 0, then create an empty 2nd split via Ctrl+2.
+        view.open_file("file:///main.rs", "main.rs", "fn main() {}\n", false);
+        assert!(view.focus_second_editor_group());
+        let empty_gid = view.model.active_group_id();
+        assert_eq!(view.group_count(), 2);
+        assert!(view.model.current_group_ref().tabs.is_empty());
+
+        // Ctrl+W on the empty split closes it and restores focus to group 0.
+        assert!(view.close_active_empty_group());
+        assert_eq!(view.group_count(), 1);
+        assert_eq!(view.model.active_group_id(), 0);
+        assert_eq!(view.last_action, Some(EditorAreaAction::GroupClosed(empty_gid)));
+
+        // Non-empty split group is NOT closed by close_active_empty_group.
+        let _ = view.split_right();
+        assert_eq!(view.group_count(), 2);
+        assert!(!view.close_active_empty_group());
+        assert_eq!(view.group_count(), 2);
+    }
+
+    #[test]
+    fn test_spatial_group_focus_uses_geometry_not_creation_order() {
+        let mut area = EditorArea::new();
+        let middle = area.active_group_id();
+        let right = area.split_right();
+        assert!(area.focus_group(middle));
+        // Created LAST, positioned FIRST (leftmost): Vec order is [middle, right, left].
+        let left = area.split_left();
+        assert_eq!(
+            area.groups.iter().map(|g| g.id).collect::<Vec<_>>(),
+            vec![middle, right, left]
+        );
+        assert_eq!(area.group_ids_in_grid_order(), vec![left, middle, right]);
+
+        assert!(area.focus_group(middle));
+        assert!(area.focus_left_group());
+        assert_eq!(area.active_group_id(), left);
+        assert!(!area.focus_left_group());
+
+        assert!(area.focus_right_group());
+        assert_eq!(area.active_group_id(), middle);
+        assert!(area.focus_right_group());
+        assert_eq!(area.active_group_id(), right);
+        assert!(!area.focus_right_group());
+
+        // 2x2 Grid navigation in all four directions.
+        assert!(area.apply_editor_layout(EditorLayoutPreset::TwoByTwoGrid));
+        let order = area.group_ids_in_grid_order();
+        assert_eq!(order.len(), 4);
+        let (tl, tr, bl, br) = (order[0], order[1], order[2], order[3]);
+        assert!(area.focus_group(tl));
+        assert!(!area.focus_left_group());
+        assert!(!area.focus_up_group());
+        assert!(area.focus_right_group());
+        assert_eq!(area.active_group_id(), tr);
+        assert!(area.focus_down_group());
+        assert_eq!(area.active_group_id(), br);
+        assert!(!area.focus_right_group());
+        assert!(!area.focus_down_group());
+        assert!(area.focus_left_group());
+        assert_eq!(area.active_group_id(), bl);
+        assert!(area.focus_up_group());
+        assert_eq!(area.active_group_id(), tl);
+
+        // Asymmetric T-layout: tall left pane beside top-right (30%) and bottom-right (70%).
+        let mut t_area = EditorArea::new();
+        let tall_left = t_area.active_group_id();
+        let top_right = t_area.split_right();
+        let bottom_right = t_area.split_down();
+        if let EditorGridNode::Split { second, .. } = &mut t_area.grid {
+            if let EditorGridNode::Split { ratio, .. } = second.as_mut() {
+                *ratio = 0.3;
+            }
+        }
+        assert!(t_area.focus_group(tall_left));
+        assert!(t_area.focus_right_group());
+        assert_eq!(t_area.active_group_id(), bottom_right);
+        assert!(t_area.focus_left_group());
+        assert_eq!(t_area.active_group_id(), tall_left);
+
+        // Equal overlap deterministically picks top-most pane.
+        if let EditorGridNode::Split { second, .. } = &mut t_area.grid {
+            if let EditorGridNode::Split { ratio, .. } = second.as_mut() {
+                *ratio = 0.5;
+            }
+        }
+        assert!(t_area.focus_right_group());
+        assert_eq!(t_area.active_group_id(), top_right);
+    }
+
+    #[test]
+    fn test_split_directions_and_editor_layout_presets() {
+        let mut view = EditorAreaView::default();
+        view.open_file("file:///a.rs", "a.rs", "fn a() {}\n", false);
+        view.open_file("file:///b.rs", "b.rs", "fn b() {}\n", false);
+        // Active tab is b.rs (index 1); split inactive a.rs (index 0) to the left.
+        let left_gid = view
+            .split_tab(Some((0, 0)), GroupDirection::Left)
+            .expect("split inactive tab left");
+        let bounds = Rect::from_xywh(0.0, 0.0, 908.0, 600.0);
+        let rects = view.model.compute_group_rects(bounds);
+        let left_rect = rects.iter().find(|(id, _)| *id == left_gid).unwrap().1;
+        let orig_rect = rects.iter().find(|(id, _)| *id == 0).unwrap().1;
+        assert!(left_rect.max_x() < orig_rect.min_x());
+        assert_eq!(
+            view.model.group_by_id(0).unwrap().active_tab().unwrap().title,
+            "b.rs"
+        );
+        assert_eq!(
+            view.model.group_by_id(left_gid).unwrap().active_tab().unwrap().title,
+            "a.rs"
+        );
+        assert!(view.editor_for_group(left_gid, "file:///a.rs").is_some());
+
+        // Split up places the new group above the active one.
+        let up_gid = view.split_up();
+        let rects_up = view.model.compute_group_rects(bounds);
+        let up_r = rects_up.iter().find(|(id, _)| *id == up_gid).unwrap().1;
+        let below_r = rects_up.iter().find(|(id, _)| *id == left_gid).unwrap().1;
+        assert!(up_r.max_y() < below_r.min_y());
+
+        // ThreeColumns merges tabs into first group and balances columns to ~1/3 each.
+        assert!(view.apply_editor_layout(EditorLayoutPreset::ThreeColumns));
+        assert_eq!(view.group_count(), 3);
+        let col_rects = view.model.compute_group_rects(bounds);
+        assert_eq!(col_rects.len(), 3);
+        let widths: Vec<f32> = col_rects.iter().map(|(_, r)| r.width()).collect();
+        assert!((widths[0] - widths[1]).abs() < 4.0, "widths={widths:?}");
+        assert!((widths[1] - widths[2]).abs() < 1.0, "widths={widths:?}");
+        assert_eq!(view.tab_count(), 2);
+        assert!(view.any_editor_for_uri("file:///a.rs").is_some());
+        assert!(view.any_editor_for_uri("file:///b.rs").is_some());
+
+        assert!(view.apply_editor_layout(EditorLayoutPreset::TwoRows));
+        assert_eq!(view.group_count(), 2);
+        assert!(view.apply_editor_layout(EditorLayoutPreset::Single));
+        assert_eq!(view.group_count(), 1);
+    }
+
+    #[test]
+    fn test_tab_navigation_mru_and_move_within_and_across_groups() {
+        let mut view = EditorAreaView::default();
+        assert!(!view.open_editor_at_index(0));
+        assert!(!view.open_last_editor_in_group());
+        assert!(!view.next_editor_in_group());
+
+        view.open_file("file:///a.rs", "a.rs", "a", false);
+        assert!(!view.next_editor_in_group());
+        // Single-tab group with no neighbor must not perform a pointless split-and-collapse.
+        assert!(!view.move_active_editor_to_right_group());
+        assert_eq!(view.group_count(), 1);
+        assert_eq!(view.model.active_group_id(), 0);
+
+        view.open_file("file:///b.rs", "b.rs", "b", false);
+        view.open_file("file:///c.rs", "c.rs", "c", false);
+
+        // Alt+1 / Alt+0 / out-of-bounds
+        assert!(view.open_editor_at_index(0));
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "a.rs");
+        assert!(!view.open_editor_at_index(9));
+        assert!(view.open_last_editor_in_group());
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "c.rs");
+
+        // Next/previous wrap around in group.
+        assert!(view.next_editor_in_group());
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "a.rs");
+        assert!(view.previous_editor_in_group());
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "c.rs");
+
+        // MRU order: [c, a, b] -> next_mru jumps to a, previous_mru jumps to least-recent b.
+        assert!(view.next_mru_editor_in_group());
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "a.rs");
+        assert!(view.previous_mru_editor_in_group());
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "b.rs");
+
+        // Move tab left/right respects pinned boundary.
+        assert_eq!(view.pin_editor(Some((0, 0))), Some(0)); // pin a.rs
+        assert!(view.open_editor_at_index(1)); // b.rs
+        assert!(!view.move_active_tab_left()); // blocked by pinned a.rs
+        assert!(view.move_active_tab_right());
+        let titles: Vec<&str> = view.model.current_group_ref().tabs.iter().map(|t| t.title.as_str()).collect();
+        assert_eq!(titles, vec!["a.rs", "c.rs", "b.rs"]);
+
+        // Moving active tab right from a multi-tab group splits a new group on the right.
+        assert!(view.move_active_editor_to_right_group());
+        assert_eq!(view.group_count(), 2);
+        let right_gid = view.model.active_group_id();
+        assert_eq!(view.model.group_by_id(right_gid).unwrap().tabs[0].title, "b.rs");
+
+        // Moving pinned a.rs into right_gid keeps it at index 0 (pinned zone).
+        assert!(view.focus_first_editor_group());
+        assert!(view.open_editor_at_index(0)); // pinned a.rs
+        assert!(view.move_active_editor_to_last_group());
+        let right_tabs = &view.model.group_by_id(right_gid).unwrap().tabs;
+        assert_eq!(right_tabs[0].title, "a.rs");
+        assert!(right_tabs[0].is_pinned);
+        assert_eq!(right_tabs[1].title, "b.rs");
+
+        // Move back to first group.
+        assert!(view.move_active_editor_to_first_group());
+        assert_eq!(view.model.active_group_id(), 0);
+
+        // Moving a pinned tab onto an existing unpinned tab of the same URI preserves `is_pinned`
+        // (both on EditorAreaView::move_tab_to_group and EditorArea::move_active_editor_to_group).
+        assert!(view.focus_group(right_gid));
+        view.open_file("file:///a.rs", "a.rs", "a", false); // unpinned at index 1 after b.rs
+        assert!(!view.model.group_by_id(right_gid).unwrap().tabs[1].is_pinned);
+        assert!(view.focus_group(0));
+        assert!(view.open_editor_at_index(0)); // pinned a.rs
+        assert!(view.move_active_editor_to_last_group());
+        let merged_tabs = &view.model.group_by_id(right_gid).unwrap().tabs;
+        assert_eq!(merged_tabs.len(), 2);
+        assert_eq!(merged_tabs[0].title, "a.rs");
+        assert!(merged_tabs[0].is_pinned);
+        assert_eq!(view.model.group_by_id(right_gid).unwrap().active_tab_index, Some(0));
+
+        let mut area = EditorArea::new();
+        area.current_group().open_tab("file:///x.rs", "x.rs", false);
+        area.current_group().open_tab("file:///y.rs", "y.rs", false);
+        let g2 = area.split_right(); // contains y.rs (unpinned)
+        assert!(area.focus_group(g2));
+        area.current_group().open_tab("file:///x.rs", "x.rs", false); // unpinned at index 1
+        assert!(area.focus_group(0));
+        assert_eq!(area.pin_editor(Some((0, 0))), Some(0)); // pin x.rs in group 0
+        assert!(area.open_editor_at_index(0));
+        assert!(area.move_active_editor_to_right_group());
+        let g2_tabs = &area.group_by_id(g2).unwrap().tabs;
+        assert_eq!(g2_tabs[0].uri, "file:///x.rs");
+        assert!(g2_tabs[0].is_pinned);
+        assert_eq!(area.group_by_id(g2).unwrap().active_tab_index, Some(0));
+    }
+
+    #[test]
+    fn test_tab_context_menu_targeting_and_actions() {
+        let mut view = EditorAreaView::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        view.open_file("file:///proj/p.rs", "p.rs", "p", false);
+        view.open_file("file:///proj/a.rs", "a.rs", "a", false);
+        view.open_file("file:///proj/b.rs", "b.rs", "b", false);
+        view.open_file("file:///proj/c.rs", "c.rs", "c", true); // preview & active
+        assert_eq!(view.pin_editor(Some((0, 0))), Some(0));
+        view.model.groups[0].set_dirty(2, true); // b.rs dirty
+
+        view.render(bounds, &theme, &font, &mut Scene::new());
+        let tab_rects = view.tab_rects_for_group(0, bounds, &font);
+        let a_rect = tab_rects[1].1;
+
+        // Right-clicking inactive tab a.rs captures target without changing active tab (c.rs).
+        let res = view.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(
+                Point::new(a_rect.min_x() + 12.0, a_rect.min_y() + 14.0),
+                MouseButton::Right,
+            )),
+            bounds,
+        );
+        assert_eq!(res, EventResult::Consumed);
+        assert_eq!(view.context_menu_tab, Some((0, 1)));
+        assert_eq!(view.model.current_group_ref().active_tab().unwrap().title, "c.rs");
+
+        // Explicit target resolves inactive tab path; None still resolves active tab path.
+        let target_path = view.active_or_target_tab_path(Some((0, 1))).unwrap();
+        assert!(target_path.to_string_lossy().ends_with("a.rs"));
+        let active_path = view.active_or_target_tab_path(None).unwrap();
+        assert!(active_path.to_string_lossy().ends_with("c.rs"));
+
+        // Keep open promotes preview tab c.rs (do this before opening untitled so c.rs isn't replaced).
+        assert!(view.tab_is_preview(Some((0, 3))));
+        assert!(view.keep_editor_open(Some((0, 3))));
+        assert!(!view.tab_is_preview(Some((0, 3))));
+
+        // Untitled and virtual tabs return None for file path.
+        view.model.groups[0].open_tab("untitled:Untitled-1", "Untitled-1", false);
+        let untitled_idx = view.model.groups[0].tabs.len() - 1;
+        assert_eq!(untitled_idx, 4);
+        assert_eq!(view.active_or_target_tab_path(Some((0, untitled_idx))), None);
+        view.model.groups[0].close_tab(untitled_idx);
+        assert!(view.open_editor_at_index(3)); // restore c.rs active
+
+        // tabs_to_close_other / tabs_to_close_right skip pinned p.rs.
+        let (others, keep) = view.tabs_to_close_other(Some((0, 1)));
+        assert_eq!(keep, Some((0, "file:///proj/a.rs".to_string())));
+        assert_eq!(
+            others,
+            vec![
+                (0, "file:///proj/b.rs".to_string()),
+                (0, "file:///proj/c.rs".to_string()),
+            ]
+        );
+        let (right, keep_r) = view.tabs_to_close_right(Some((0, 1)));
+        assert_eq!(keep_r, Some((0, "file:///proj/a.rs".to_string())));
+        assert_eq!(right.len(), 2);
+
+        // When the active tab to the right of anchor is pinned, keep_active stays on it (not shifted).
+        view.model.groups[0].open_tab("file:///proj/p2.rs", "p2.rs", false);
+        let p2_pinned_idx = view.pin_editor(Some((0, 4))).unwrap();
+        assert_eq!(p2_pinned_idx, 1);
+        assert!(view.open_editor_at_index(1)); // active = p2.rs (pinned, right of p.rs at 0)
+        let (right_pinned, keep_pinned) = view.tabs_to_close_right(Some((0, 0)));
+        assert_eq!(keep_pinned, Some((0, "file:///proj/p2.rs".to_string())));
+        assert!(!right_pinned.iter().any(|(_, u)| u == "file:///proj/p2.rs"));
+        assert!(view.close_tab_in_group(0, 1)); // remove p2.rs so remaining indices stay [p, a, b, c]
+
+        // Close saved skips pinned p.rs and dirty b.rs, closing a.rs and c.rs.
+        assert_eq!(view.close_saved_editors_in_group(0), 2);
+        let remaining: Vec<&str> = view.model.groups[0]
+            .tabs
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(remaining, vec!["p.rs", "b.rs"]);
+
+        // Toggle pin unpins p.rs.
+        assert!(view.tab_is_pinned(Some((0, 0))));
+        assert_eq!(view.toggle_pin_editor(Some((0, 0))), Some(0));
+        assert!(!view.tab_is_pinned(Some((0, 0))));
+
+        // Close to the right from p.rs removes b.rs.
+        assert_eq!(view.close_editors_to_the_right(Some((0, 0))), 1);
+        assert_eq!(view.model.groups[0].tabs.len(), 1);
+    }
+
+    #[test]
+    fn test_tab_trailing_icon_matrix_and_hover_rendering() {
+        use rustcode_platform::render::MouseMoveEvent;
+
+        // Unpinned clean
+        assert_eq!(tab_trailing_icon(false, false, false, false, false), "");
+        assert_eq!(tab_trailing_icon(true, false, false, false, false), "$(close)");
+        assert_eq!(tab_trailing_icon(false, false, false, true, false), "$(close)");
+        assert_eq!(tab_trailing_icon(true, false, false, true, true), "$(close)");
+
+        // Unpinned dirty
+        assert_eq!(tab_trailing_icon(false, true, false, false, false), "$(circle-filled)");
+        assert_eq!(tab_trailing_icon(true, true, false, false, false), "$(circle-filled)");
+        assert_eq!(tab_trailing_icon(false, true, false, true, false), "$(close)");
+        assert_eq!(tab_trailing_icon(true, true, false, true, true), "$(close)");
+
+        // Pinned clean
+        assert_eq!(tab_trailing_icon(false, false, true, false, false), "$(pinned)");
+        assert_eq!(tab_trailing_icon(true, false, true, true, false), "$(pinned)");
+        assert_eq!(tab_trailing_icon(false, false, true, true, true), "$(unpin)");
+
+        // Pinned dirty (preserves pinned-dirty at rest & tab-body hover; unpin on pin-button hover)
+        assert_eq!(tab_trailing_icon(false, true, true, false, false), "$(pinned-dirty)");
+        assert_eq!(tab_trailing_icon(true, true, true, true, false), "$(pinned-dirty)");
+        assert_eq!(tab_trailing_icon(false, true, true, true, true), "$(unpin)");
+
+        let mut view = EditorAreaView::default();
+        let bounds = Rect::from_xywh(0.0, 0.0, 900.0, 400.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+
+        view.open_file("file:///pinned_dirty.rs", "pinned_dirty.rs", "p", false);
+        view.open_file("file:///inactive.rs", "inactive.rs", "i", false);
+        view.open_file("file:///active.rs", "active.rs", "a", false);
+        assert_eq!(view.pin_tab_in_group(0, 0), Some(0));
+        view.model.groups[0].set_dirty(0, true);
+
+        let count_glyph = |scene: &Scene, ch: char| -> usize {
+            scene
+                .glyph_runs()
+                .into_iter()
+                .filter(|g| g.text.contains(ch))
+                .count()
+        };
+
+        // Unhovered: only active.rs draws close ('\u{ea76}'); pinned_dirty draws '\u{ebb2}'.
+        let mut s0 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s0);
+        assert_eq!(count_glyph(&s0, '\u{ea76}'), 1);
+        assert_eq!(count_glyph(&s0, '\u{ebb2}'), 1);
+        assert_eq!(count_glyph(&s0, '\u{ec9e}'), 0);
+
+        let rects = view.tab_rects_for_group(0, bounds, &font);
+        let (_, pinned_rect, pinned_close_x) = rects[0];
+        let (_, inactive_rect, _) = rects[1];
+
+        // Hover over inactive.rs body -> close button appears on both active and hovered tabs.
+        let r1 = view.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(inactive_rect.min_x() + 10.0, inactive_rect.min_y() + 15.0),
+            }),
+            bounds,
+        );
+        assert_eq!(r1, EventResult::Consumed);
+        assert_eq!(view.hovered_tab, Some((0, 1)));
+        assert_eq!(view.hovered_close_button, None);
+        let mut s1 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s1);
+        assert_eq!(count_glyph(&s1, '\u{ea76}'), 2);
+
+        // Hover over pinned_dirty.rs pin button -> shows unpin glyph ('\u{ec9e}').
+        let r2 = view.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(pinned_close_x + 4.0, pinned_rect.min_y() + 15.0),
+            }),
+            bounds,
+        );
+        assert_eq!(r2, EventResult::Consumed);
+        assert_eq!(view.hovered_tab, Some((0, 0)));
+        assert_eq!(view.hovered_close_button, Some((0, 0)));
+        let mut s2 = Scene::new();
+        view.render(bounds, &theme, &font, &mut s2);
+        assert_eq!(count_glyph(&s2, '\u{ec9e}'), 1);
+
+        // Out-of-bounds MouseMove clears both hover targets (prevents stuck hover).
+        let r3 = view.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent {
+                position: Point::new(-10.0, -10.0),
+            }),
+            bounds,
+        );
+        assert_eq!(r3, EventResult::Consumed);
+        assert!(!view.has_hover());
+        assert!(!view.clear_hover());
     }
 }
 

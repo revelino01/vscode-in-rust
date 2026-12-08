@@ -58,6 +58,110 @@ impl WorkbenchWindow {
         self.continue_closing();
     }
 
+    /// Close the active editor (prompting if dirty), or close the active group when it is an
+    /// empty split group (`Ctrl+W` / `workbench.action.closeActiveEditor`). Keeps the last group.
+    pub(super) fn close_active_editor_or_empty_group(&mut self) {
+        let group = self.view.editor_area.model.current_group_ref();
+        if let Some(tab) = group.active_tab() {
+            let target = (group.id, tab.uri.clone());
+            self.close_editors(vec![target], None);
+        } else if self.view.editor_area.close_active_empty_group() {
+            self.view.focused_region = FocusedRegion::Editor;
+            self.sync_closed_webview_panels();
+            self.sync_document_lifecycle();
+            self.view
+                .editor_area
+                .sync_breadcrumbs(Some(&self.view.workspace));
+        }
+    }
+
+    /// Close `target` (or the active editor when `None`), collapsing an empty split group when
+    /// `target` is `None` and no tab is open. A stale explicit `Some` target is a no-op so it
+    /// never closes an unrelated active editor or group.
+    pub(super) fn close_editor_at_target(&mut self, target: Option<(usize, usize)>) {
+        self.view.editor_area.clear_context_menu_tab();
+        if let Some((gid, idx)) = target {
+            if let Some(uri) = self
+                .view
+                .editor_area
+                .resolve_target_tab(Some((gid, idx)))
+                .and_then(|(g, i)| self.view.editor_area.tab_ref(g, i))
+                .map(|t| t.uri.clone())
+            {
+                self.close_editors(vec![(gid, uri)], None);
+            }
+            return;
+        }
+        self.close_active_editor_or_empty_group();
+    }
+
+    /// "Close Others": close every unpinned tab in the target (or active) tab's group except the
+    /// target tab itself, prompting for unsaved changes via `close_editors`.
+    pub(super) fn close_other_editors_in_group(&mut self, target: Option<(usize, usize)>) {
+        let (others, keep) = self.view.editor_area.tabs_to_close_other(target);
+        self.view.editor_area.clear_context_menu_tab();
+        if !others.is_empty() {
+            self.close_editors(others, keep);
+        }
+    }
+
+    /// "Close to the Right": close every unpinned tab strictly to the right of `target` (or the
+    /// active tab when `None`), prompting for unsaved changes via `close_editors`.
+    pub(super) fn close_editors_to_the_right_in_group(&mut self, target: Option<(usize, usize)>) {
+        let (right, keep) = self.view.editor_area.tabs_to_close_right(target);
+        self.view.editor_area.clear_context_menu_tab();
+        if !right.is_empty() {
+            self.close_editors(right, keep);
+        }
+    }
+
+    /// "Close Saved": close every unpinned unmodified tab in `group_id` (or the active group),
+    /// running standard tab cleanup and lifecycle sync.
+    pub(super) fn close_saved_editors_in_group(&mut self, group_id: Option<usize>) {
+        let saved = self.view.editor_area.tabs_to_close_saved(group_id);
+        self.view.editor_area.clear_context_menu_tab();
+        if !saved.is_empty() {
+            self.close_editors(saved, None);
+        }
+    }
+
+    /// "Close All in Group" / "Close Group": close every tab in `group_id` (or the active group)
+    /// via `close_editors`, or collapse the group when it is already empty.
+    pub(super) fn close_all_editors_in_group(&mut self, group_id: Option<usize>) {
+        let gid = group_id.unwrap_or_else(|| self.view.editor_area.model.active_group_id());
+        let tabs = self.view.editor_area.tabs_to_close_in_group(Some(gid));
+        self.view.editor_area.clear_context_menu_tab();
+        self.view.focused_region = FocusedRegion::Editor;
+        if tabs.is_empty() {
+            let _ = self.view.editor_area.close_all_editors_in_group(Some(gid));
+            self.sync_closed_webview_panels();
+            self.sync_document_lifecycle();
+            self.view
+                .editor_area
+                .sync_breadcrumbs(Some(&self.view.workspace));
+        } else {
+            self.close_editors(tabs, None);
+        }
+    }
+
+    /// "File: Save All": save every file with unsaved changes, asking where to save the
+    /// untitled ones, then return focus to the editor that was active.
+    pub(super) fn save_all_editors(&mut self) {
+        let model = &self.view.editor_area.model;
+        let active = model
+            .current_group_ref()
+            .active_tab()
+            .map(|tab| (model.active_group_id(), tab.uri.clone()));
+        for (group_id, uri) in self.unsaved_tabs() {
+            self.save_tab(group_id, &uri);
+        }
+        if let Some((group_id, uri)) = active {
+            // Save As may have renamed the editor; ignore if the old URI is no longer present.
+            self.focus_tab(group_id, &uri);
+        }
+        self.sync_document_lifecycle();
+    }
+
     /// "Close All Editors": one prompt covers every unsaved file.
     pub(super) fn close_all_editors(&mut self) {
         let mut unsaved = Vec::new();

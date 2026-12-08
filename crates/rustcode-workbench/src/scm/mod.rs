@@ -76,6 +76,30 @@ pub struct PendingDiscardConfirm {
     pub is_untracked: bool,
 }
 
+/// Resolved SCM change row from a pointer hit-test.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScmRowHit {
+    /// Repository-relative (or entry) path of the changed file.
+    pub path: PathBuf,
+    /// Canonical VS Code `scmResourceGroup` id: `"index"`, `"workingTree"`, `"untracked"`, or `"merge"`.
+    pub group: &'static str,
+    /// `true` when the row belongs to the Staged Changes (`"index"`) section.
+    pub is_staged: bool,
+    /// `true` when the row belongs to the Untracked (`"untracked"`) section.
+    pub is_untracked: bool,
+}
+
+/// Target hit by a right-click inside the Source Control view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScmContextHit {
+    /// A file row inside Merge Changes, Staged Changes, Changes, or Untracked.
+    Resource(ScmRowHit),
+    /// A section header (`MERGE CHANGES`, `STAGED CHANGES`, `CHANGES`, or `UNTRACKED`).
+    Group { group: &'static str },
+    /// A directory row rendered in [`ScmViewMode::Tree`].
+    Folder { dir: PathBuf, group: &'static str },
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScmAction {
     Commit { message: String },
@@ -223,6 +247,8 @@ pub struct ScmView {
     git_binary: String,
     input_state: RwLock<CommitInputState>,
     click_targets: RwLock<Vec<(Rect, ScmClickTarget)>>,
+    /// The file row, group header, or folder last right-clicked for SCM context-menu commands.
+    context_target: Option<ScmContextHit>,
     last_tree_rect: RwLock<Rect>,
     last_tree_content_height: RwLock<f32>,
 }
@@ -291,6 +317,7 @@ impl ScmView {
             git_binary: "git".to_string(),
             input_state: RwLock::new(CommitInputState::default()),
             click_targets: RwLock::new(Vec::new()),
+            context_target: None,
             last_tree_rect: RwLock::new(Rect::zero()),
             last_tree_content_height: RwLock::new(0.0),
         }
@@ -425,6 +452,7 @@ impl ScmView {
         self.repo_state = ScmRepoState::Repository;
         self.status_message = None;
         self.pending_discard_confirm = None;
+        self.context_target = None;
         self.scroll_top = 0.0;
         if let Err(err) = self.refresh_from_git() {
             self.status_message = Some(err.to_string());
@@ -438,6 +466,7 @@ impl ScmView {
         self.workspace_root = None;
         self.commit_input_focused = false;
         self.pending_discard_confirm = None;
+        self.context_target = None;
         self.ahead_behind = GitAheadBehind::default();
         self.remotes.clear();
         self.incoming_commits.clear();
@@ -455,6 +484,7 @@ impl ScmView {
         self.git_backend = None;
         self.commit_input_focused = false;
         self.pending_discard_confirm = None;
+        self.context_target = None;
         self.scroll_top = 0.0;
         if let Some(root) = workspace_root.or_else(|| self.workspace_root.clone()) {
             self.workspace_root = Some(root.clone());
@@ -750,14 +780,20 @@ impl ScmView {
         if !self.is_repo_active() {
             return Err(GitError::NotAGitRepository(self.repo.root.clone()));
         }
+        let target = self
+            .find_entry(path, Some("workingTree"))
+            .or_else(|| self.find_entry(path, Some("untracked")))
+            .or_else(|| self.find_entry(path, Some("merge")))
+            .map(|e| e.path)
+            .unwrap_or_else(|| self.normalize_repo_path(path));
         if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.stage(path)?;
+            backend.stage(&target)?;
             self.refresh_from_git()?;
         } else {
-            self.repo.stage_file(path);
+            self.repo.stage_file(&target);
         }
         self.status_message = None;
-        self.last_action = Some(ScmAction::StageFile(path.to_path_buf()));
+        self.last_action = Some(ScmAction::StageFile(target));
         Ok(())
     }
 
@@ -765,14 +801,18 @@ impl ScmView {
         if !self.is_repo_active() {
             return Err(GitError::NotAGitRepository(self.repo.root.clone()));
         }
+        let target = self
+            .find_entry(path, Some("index"))
+            .map(|e| e.path)
+            .unwrap_or_else(|| self.normalize_repo_path(path));
         if let Some(backend) = self.git_backend.as_ref().cloned() {
-            backend.unstage(path)?;
+            backend.unstage(&target)?;
             self.refresh_from_git()?;
         } else {
-            self.repo.unstage_file(path);
+            self.repo.unstage_file(&target);
         }
         self.status_message = None;
-        self.last_action = Some(ScmAction::UnstageFile(path.to_path_buf()));
+        self.last_action = Some(ScmAction::UnstageFile(target));
         Ok(())
     }
 
@@ -916,22 +956,300 @@ impl ScmView {
         if !self.is_repo_active() {
             return Err(GitError::NotAGitRepository(self.repo.root.clone()));
         }
-        let is_untracked = self.repo.untracked.iter().any(|e| e.path == path);
+        let tracked_entry = self.find_entry(path, Some("workingTree"));
+        let untracked_entry = self.find_entry(path, Some("untracked"));
+        let (target, is_untracked) = if let Some(entry) = tracked_entry {
+            (entry.path, false)
+        } else if let Some(entry) = untracked_entry {
+            (entry.path, true)
+        } else {
+            (self.normalize_repo_path(path), false)
+        };
         if let Some(backend) = self.git_backend.as_ref().cloned() {
             if is_untracked {
-                backend.discard_untracked(path)?;
+                backend.discard_untracked(&target)?;
             } else {
-                backend.discard_tracked(path)?;
+                backend.discard_tracked(&target)?;
             }
             self.refresh_from_git()?;
         } else if is_untracked {
-            self.repo.untracked.retain(|e| e.path != path);
+            self.repo.untracked.retain(|e| e.path != target);
         } else {
-            self.repo.discard_file(path);
+            self.repo.discard_file(&target);
         }
         self.status_message = None;
-        self.last_action = Some(ScmAction::DiscardChanges(path.to_path_buf()));
+        self.last_action = Some(ScmAction::DiscardChanges(target));
         Ok(())
+    }
+
+    /// Discard all unstaged tracked and untracked changes in the working tree.
+    /// Returns the list of repository-relative paths discarded.
+    pub fn discard_all(&mut self) -> Result<Vec<PathBuf>, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        let tracked: Vec<PathBuf> = self.repo.changes.iter().map(|e| e.path.clone()).collect();
+        let untracked: Vec<PathBuf> = self.repo.untracked.iter().map(|e| e.path.clone()).collect();
+        self.discard_path_sets(&tracked, &untracked)
+    }
+
+    /// Discard all changes belonging to a single VS Code `scmResourceGroup`
+    /// (`"workingTree"`, `"untracked"`, or `"merge"`). Staged (`"index"`) changes are left intact.
+    pub fn discard_all_in_group(&mut self, group: &str) -> Result<Vec<PathBuf>, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        match group {
+            "index" => Ok(Vec::new()),
+            "untracked" => {
+                let untracked: Vec<PathBuf> =
+                    self.repo.untracked.iter().map(|e| e.path.clone()).collect();
+                self.discard_path_sets(&[], &untracked)
+            }
+            "merge" => {
+                let tracked: Vec<PathBuf> = self
+                    .repo
+                    .changes
+                    .iter()
+                    .filter(|e| e.status == GitStatusKind::Conflicted)
+                    .map(|e| e.path.clone())
+                    .collect();
+                self.discard_path_sets(&tracked, &[])
+            }
+            "workingTree" => {
+                let tracked: Vec<PathBuf> = self
+                    .repo
+                    .changes
+                    .iter()
+                    .filter(|e| e.status != GitStatusKind::Conflicted)
+                    .map(|e| e.path.clone())
+                    .collect();
+                self.discard_path_sets(&tracked, &[])
+            }
+            _ => self.discard_all(),
+        }
+    }
+
+    fn discard_path_sets(
+        &mut self,
+        tracked: &[PathBuf],
+        untracked: &[PathBuf],
+    ) -> Result<Vec<PathBuf>, GitError> {
+        if tracked.is_empty() && untracked.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut discarded = Vec::with_capacity(tracked.len() + untracked.len());
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            for p in tracked {
+                if let Err(err) = backend.discard_tracked(p) {
+                    if !discarded.is_empty() {
+                        let _ = self.refresh_from_git();
+                    }
+                    return Err(err);
+                }
+                discarded.push(p.clone());
+            }
+            for p in untracked {
+                if let Err(err) = backend.discard_untracked(p) {
+                    if !discarded.is_empty() {
+                        let _ = self.refresh_from_git();
+                    }
+                    return Err(err);
+                }
+                discarded.push(p.clone());
+            }
+            self.refresh_from_git()?;
+        } else {
+            for p in tracked {
+                if self.repo.discard_file(p) {
+                    discarded.push(p.clone());
+                }
+            }
+            for p in untracked {
+                let before = self.repo.untracked.len();
+                self.repo.untracked.retain(|e| &e.path != p);
+                if self.repo.untracked.len() < before {
+                    discarded.push(p.clone());
+                }
+            }
+        }
+        self.pending_discard_confirm = None;
+        self.status_message = None;
+        if discarded.len() == 1 {
+            self.last_action = Some(ScmAction::DiscardChanges(discarded[0].clone()));
+        } else if !discarded.is_empty() {
+            self.last_action = Some(ScmAction::Refresh);
+        }
+        Ok(discarded)
+    }
+
+    /// Stage every file in a specific VS Code `scmResourceGroup`
+    /// (`"workingTree"`, `"untracked"`, or `"merge"`). Returns the number of staged entries.
+    pub fn stage_group(&mut self, group: &str) -> Result<usize, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        let paths: Vec<PathBuf> = match group {
+            "index" => return Ok(0),
+            "untracked" => self.repo.untracked.iter().map(|e| e.path.clone()).collect(),
+            "merge" => self
+                .repo
+                .changes
+                .iter()
+                .filter(|e| e.status == GitStatusKind::Conflicted)
+                .map(|e| e.path.clone())
+                .collect(),
+            "workingTree" => self
+                .repo
+                .changes
+                .iter()
+                .filter(|e| e.status != GitStatusKind::Conflicted)
+                .map(|e| e.path.clone())
+                .collect(),
+            _ => {
+                let count = self.repo.changes.len() + self.repo.untracked.len();
+                self.stage_all()?;
+                return Ok(count);
+            }
+        };
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let count = self.stage_path_list(&paths)?;
+        self.status_message = None;
+        self.last_action = Some(ScmAction::StageAll);
+        Ok(count)
+    }
+
+    /// Stage all unstaged and untracked files nested under `dir`.
+    pub fn stage_folder(&mut self, dir: &Path) -> Result<usize, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        let rel_dir = self.normalize_repo_path(dir);
+        let paths: Vec<PathBuf> = self
+            .repo
+            .changes
+            .iter()
+            .chain(self.repo.untracked.iter())
+            .filter(|e| path_in_folder(&e.path, &rel_dir))
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let count = self.stage_path_list(&paths)?;
+        self.status_message = None;
+        self.last_action = Some(ScmAction::StageAll);
+        Ok(count)
+    }
+
+    /// Stage files nested under `dir` filtered to a single VS Code `scmResourceGroup`
+    /// (`"workingTree"`, `"untracked"`, or `"merge"`). Staged (`"index"`) returns `Ok(0)`.
+    pub fn stage_folder_in_group(&mut self, dir: &Path, group: &str) -> Result<usize, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        let rel_dir = self.normalize_repo_path(dir);
+        let paths: Vec<PathBuf> = match group {
+            "index" => return Ok(0),
+            "untracked" => self
+                .repo
+                .untracked
+                .iter()
+                .filter(|e| path_in_folder(&e.path, &rel_dir))
+                .map(|e| e.path.clone())
+                .collect(),
+            "merge" => self
+                .repo
+                .changes
+                .iter()
+                .filter(|e| {
+                    e.status == GitStatusKind::Conflicted && path_in_folder(&e.path, &rel_dir)
+                })
+                .map(|e| e.path.clone())
+                .collect(),
+            "workingTree" => self
+                .repo
+                .changes
+                .iter()
+                .filter(|e| {
+                    e.status != GitStatusKind::Conflicted && path_in_folder(&e.path, &rel_dir)
+                })
+                .map(|e| e.path.clone())
+                .collect(),
+            _ => return self.stage_folder(dir),
+        };
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let count = self.stage_path_list(&paths)?;
+        self.status_message = None;
+        self.last_action = Some(ScmAction::StageAll);
+        Ok(count)
+    }
+
+    /// Unstage all staged files nested under `dir`.
+    pub fn unstage_folder(&mut self, dir: &Path) -> Result<usize, GitError> {
+        if !self.is_repo_active() {
+            return Err(GitError::NotAGitRepository(self.repo.root.clone()));
+        }
+        let rel_dir = self.normalize_repo_path(dir);
+        let paths: Vec<PathBuf> = self
+            .repo
+            .staged
+            .iter()
+            .filter(|e| path_in_folder(&e.path, &rel_dir))
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0;
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            for p in &paths {
+                if let Err(err) = backend.unstage(p) {
+                    if count > 0 {
+                        let _ = self.refresh_from_git();
+                    }
+                    return Err(err);
+                }
+                count += 1;
+            }
+            self.refresh_from_git()?;
+        } else {
+            for p in &paths {
+                if self.repo.unstage_file(p) {
+                    count += 1;
+                }
+            }
+        }
+        self.status_message = None;
+        self.last_action = Some(ScmAction::UnstageAll);
+        Ok(count)
+    }
+
+    fn stage_path_list(&mut self, paths: &[PathBuf]) -> Result<usize, GitError> {
+        let mut count = 0;
+        if let Some(backend) = self.git_backend.as_ref().cloned() {
+            for p in paths {
+                if let Err(err) = backend.stage(p) {
+                    if count > 0 {
+                        let _ = self.refresh_from_git();
+                    }
+                    return Err(err);
+                }
+                count += 1;
+            }
+            self.refresh_from_git()?;
+        } else {
+            for p in paths {
+                if self.repo.stage_file(p) {
+                    count += 1;
+                }
+            }
+        }
+        Ok(count)
     }
 
     // ── Full M6.3 Git Operations wired to `rustcode_protocols::git` ──────────
@@ -1449,6 +1767,14 @@ impl ScmView {
         let msg = self.commit_message.clone();
         let opts = self.commit_options.clone();
         self.commit_with_options(&msg, &opts)
+    }
+
+    /// Commit staged changes using `message`, or the current SCM commit input box when `None`.
+    pub fn commit(&mut self, message: Option<&str>) -> Result<String, String> {
+        match message {
+            Some(msg) => self.commit_with_message(msg),
+            None => self.execute_commit(),
+        }
     }
 
     /// Build Tree-view rows grouped by parent directory for a section's entries.
@@ -3800,21 +4126,358 @@ impl ScmView {
         (String::new(), modif)
     }
 
+    /// Returns `true` when the SCM commit message text input has keyboard focus.
+    pub fn is_input_focused(&self) -> bool {
+        self.commit_input_focused
+    }
+
+    /// Resolve a repository-relative entry path against `self.repo.root`.
+    pub fn resolve_entry_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() || path.has_root() {
+            path.to_path_buf()
+        } else {
+            self.repo.root.join(path)
+        }
+    }
+
+    fn normalize_repo_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() || path.has_root() {
+            if let Ok(stripped) = path.strip_prefix(&self.repo.root) {
+                return stripped.to_path_buf();
+            }
+        }
+        path.to_path_buf()
+    }
+
+    fn entry_matches_path(&self, entry_path: &Path, raw: &Path, normalized: &Path) -> bool {
+        if entry_path == raw || entry_path == normalized {
+            return true;
+        }
+        let entry_abs = self.resolve_entry_path(entry_path);
+        let raw_abs = self.resolve_entry_path(raw);
+        rustcode_platform::paths_equivalent(&entry_abs, &raw_abs)
+    }
+
+    fn find_entry(&self, path: &Path, group: Option<&str>) -> Option<GitStatusEntry> {
+        let norm = self.normalize_repo_path(path);
+        let matches = |e: &&GitStatusEntry| self.entry_matches_path(&e.path, path, &norm);
+        match group {
+            Some("index") => self.repo.staged.iter().find(matches).cloned(),
+            Some("workingTree") => self
+                .repo
+                .changes
+                .iter()
+                .filter(|e| e.status != GitStatusKind::Conflicted)
+                .find(matches)
+                .or_else(|| self.repo.changes.iter().find(matches))
+                .cloned(),
+            Some("merge") => self
+                .repo
+                .changes
+                .iter()
+                .filter(|e| e.status == GitStatusKind::Conflicted)
+                .find(matches)
+                .or_else(|| self.repo.changes.iter().find(matches))
+                .cloned(),
+            Some("untracked") => self.repo.untracked.iter().find(matches).cloned(),
+            _ => self
+                .repo
+                .changes
+                .iter()
+                .find(matches)
+                .or_else(|| self.repo.untracked.iter().find(matches))
+                .or_else(|| self.repo.staged.iter().find(matches))
+                .cloned(),
+        }
+    }
+
+    fn row_hit_from_target(&self, target: &ScmClickTarget) -> Option<ScmRowHit> {
+        match target {
+            ScmClickTarget::RowStaged(i) => self.repo.staged.get(*i).map(|e| ScmRowHit {
+                path: e.path.clone(),
+                group: "index",
+                is_staged: true,
+                is_untracked: false,
+            }),
+            ScmClickTarget::RowChanges(i) => self.repo.changes.get(*i).map(|e| ScmRowHit {
+                path: e.path.clone(),
+                group: "workingTree",
+                is_staged: false,
+                is_untracked: false,
+            }),
+            ScmClickTarget::RowUntracked(i) => self.repo.untracked.get(*i).map(|e| ScmRowHit {
+                path: e.path.clone(),
+                group: "untracked",
+                is_staged: false,
+                is_untracked: true,
+            }),
+            ScmClickTarget::RowMerge(i) => self.repo.changes.get(*i).map(|e| ScmRowHit {
+                path: e.path.clone(),
+                group: "merge",
+                is_staged: false,
+                is_untracked: false,
+            }),
+            _ => None,
+        }
+    }
+
+    fn context_hit_from_target(&self, target: &ScmClickTarget) -> Option<ScmContextHit> {
+        if let Some(row) = self.row_hit_from_target(target) {
+            return Some(ScmContextHit::Resource(row));
+        }
+        match target {
+            ScmClickTarget::ToggleStaged => Some(ScmContextHit::Group { group: "index" }),
+            ScmClickTarget::ToggleChanges => Some(ScmContextHit::Group {
+                group: "workingTree",
+            }),
+            ScmClickTarget::ToggleUntracked => Some(ScmContextHit::Group { group: "untracked" }),
+            ScmClickTarget::ToggleMergeChanges => Some(ScmContextHit::Group { group: "merge" }),
+            ScmClickTarget::ToggleTreeDir(key) => {
+                parse_tree_dir_key(key).map(|(dir, group)| ScmContextHit::Folder { dir, group })
+            }
+            _ => None,
+        }
+    }
+
+    /// Hit-test the rendered SCM change row at vertical coordinate `y` (respecting current scroll
+    /// offset, clip bounds, List/Tree mode, and font metrics from the last render).
+    pub fn hit_test_row(&self, y: f32) -> Option<ScmRowHit> {
+        self.click_targets
+            .read()
+            .iter()
+            .rev()
+            .find_map(|(rect, target)| {
+                if y >= rect.min_y() && y < rect.max_y() {
+                    self.row_hit_from_target(target)
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Hit-test the rendered SCM change row under `pos` (ignoring inline row action buttons so
+    /// right-clicking anywhere across the row hits that row).
+    pub fn hit_test_row_at(&self, pos: Point) -> Option<ScmRowHit> {
+        self.click_targets
+            .read()
+            .iter()
+            .rev()
+            .find_map(|(rect, target)| {
+                if rect.contains(pos) {
+                    self.row_hit_from_target(target)
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Hit-test a rendered SCM change row, group header, or tree-view folder row under `pos`.
+    pub fn hit_test_context_at(&self, pos: Point) -> Option<ScmContextHit> {
+        self.click_targets
+            .read()
+            .iter()
+            .rev()
+            .find_map(|(rect, target)| {
+                if rect.contains(pos) {
+                    self.context_hit_from_target(target)
+                } else {
+                    None
+                }
+            })
+    }
+
+    /// Capture the file row, group header, or folder under `pos` for the next SCM context menu.
+    pub fn set_context_target_at(&mut self, pos: Point) -> Option<ScmContextHit> {
+        let hit = self.hit_test_context_at(pos);
+        if hit.is_some() {
+            self.commit_input_focused = false;
+        }
+        self.context_target = hit.clone();
+        hit
+    }
+
+    /// Capture the change row under `pos` for `scm/resourceState/context` and return its VS Code
+    /// `scmResourceGroup` id (`"index"`, `"workingTree"`, `"untracked"`, or `"merge"`).
+    pub fn set_context_row_at(&mut self, pos: Point) -> Option<&'static str> {
+        let hit = self.hit_test_row_at(pos).map(ScmContextHit::Resource);
+        if hit.is_some() {
+            self.commit_input_focused = false;
+        }
+        self.context_target = hit;
+        match &self.context_target {
+            Some(ScmContextHit::Resource(row)) => Some(row.group),
+            _ => None,
+        }
+    }
+
+    pub fn context_target(&self) -> Option<&ScmContextHit> {
+        self.context_target.as_ref()
+    }
+
+    pub fn context_row(&self) -> Option<&ScmRowHit> {
+        match self.context_target.as_ref() {
+            Some(ScmContextHit::Resource(row)) => Some(row),
+            _ => None,
+        }
+    }
+
+    pub fn context_group(&self) -> Option<&'static str> {
+        match self.context_target.as_ref() {
+            Some(ScmContextHit::Resource(row)) => Some(row.group),
+            Some(ScmContextHit::Group { group }) | Some(ScmContextHit::Folder { group, .. }) => {
+                Some(*group)
+            }
+            None => None,
+        }
+    }
+
+    /// Resolved path of the last right-clicked SCM file row (for `git.openFile` in `window.rs`).
+    pub fn context_file_path(&self) -> Option<PathBuf> {
+        self.context_row()
+            .map(|row| self.resolve_entry_path(&row.path))
+    }
+
+    pub fn set_context_target(&mut self, target: Option<ScmContextHit>) {
+        self.context_target = target;
+    }
+
+    pub fn clear_context_target(&mut self) {
+        self.context_target = None;
+    }
+
+    /// Return `(title, original, modified)` diff info for `path` (staged or working tree).
+    pub fn diff_info(&self, path: &Path, staged: bool) -> Option<(String, String, String)> {
+        let entry = if staged {
+            self.find_entry(path, Some("index"))?
+        } else {
+            self.find_entry(path, Some("workingTree"))
+                .or_else(|| self.find_entry(path, Some("untracked")))
+                .or_else(|| self.find_entry(path, Some("merge")))?
+        };
+        let (orig, modif) = self.file_diff_contents(&entry);
+        let title = diff_title_for_entry(&entry);
+        Some((title, orig, modif))
+    }
+
+    /// Queue [`ScmAction::OpenDiff`] in `self.last_action` for `path`.
+    /// Returns `true` if a matching status entry was found.
+    pub fn open_change(&mut self, path: &Path, staged: Option<bool>) -> bool {
+        let entry = match staged {
+            Some(true) => self.find_entry(path, Some("index")),
+            Some(false) => self
+                .find_entry(path, Some("workingTree"))
+                .or_else(|| self.find_entry(path, Some("untracked")))
+                .or_else(|| self.find_entry(path, Some("merge"))),
+            None => self.find_entry(path, None),
+        };
+        let Some(entry) = entry else {
+            return false;
+        };
+        self.open_diff_for_entry(&entry);
+        true
+    }
+
+    /// Execute a Git command chosen from an SCM context menu or view title against the stored
+    /// path-backed [`ScmContextHit`], consuming `context_target` on handled commands so later
+    /// global actions cannot inherit a stale row/group/folder target.
+    ///
+    /// Returns `false` *without* clearing `context_target` for unhandled commands (including
+    /// `git.openFile`, which the window handles via [`Self::context_file_path`] and then clears).
+    pub fn run_context_command(&mut self, command: &str) -> bool {
+        if !matches!(
+            command,
+            "git.openChange"
+                | "git.stage"
+                | "git.unstage"
+                | "git.clean"
+                | "git.stageAll"
+                | "git.unstageAll"
+                | "git.cleanAll"
+                | "git.commit"
+                | "git.refresh"
+        ) {
+            return false;
+        }
+        let target = self.context_target.take();
+        let result: Result<(), GitError> = match command {
+            "git.openChange" => {
+                if let Some(ScmContextHit::Resource(row)) = &target {
+                    if let Some(entry) = self.find_entry(&row.path, Some(row.group)) {
+                        self.open_diff_for_entry(&entry);
+                    }
+                }
+                Ok(())
+            }
+            "git.stage" => match &target {
+                Some(ScmContextHit::Resource(row)) if !row.is_staged => self.stage_file(&row.path),
+                Some(ScmContextHit::Folder { dir, group }) if *group != "index" => {
+                    self.stage_folder_in_group(dir, group).map(|_| ())
+                }
+                _ => Ok(()),
+            },
+            "git.unstage" => match &target {
+                Some(ScmContextHit::Resource(row)) if row.is_staged => self.unstage_file(&row.path),
+                Some(ScmContextHit::Folder { dir, group }) if *group == "index" => {
+                    self.unstage_folder(dir).map(|_| ())
+                }
+                _ => Ok(()),
+            },
+            "git.clean" => {
+                // Single-file discard from UI always routes through the confirmation row first.
+                if let Some(ScmContextHit::Resource(row)) = target {
+                    if !row.is_staged {
+                        self.request_discard(row.path, row.is_untracked);
+                    }
+                }
+                Ok(())
+            }
+            "git.stageAll" => match &target {
+                Some(ScmContextHit::Folder { dir, group }) if *group != "index" => {
+                    self.stage_folder_in_group(dir, group).map(|_| ())
+                }
+                Some(ScmContextHit::Group { group }) if *group != "index" => {
+                    self.stage_group(group).map(|_| ())
+                }
+                _ => self.stage_all(),
+            },
+            "git.unstageAll" => match &target {
+                Some(ScmContextHit::Folder { dir, group }) if *group == "index" => {
+                    self.unstage_folder(dir).map(|_| ())
+                }
+                _ => self.unstage_all(),
+            },
+            "git.cleanAll" => match &target {
+                Some(ScmContextHit::Group { group }) => {
+                    self.discard_all_in_group(group).map(|_| ())
+                }
+                _ => self.discard_all().map(|_| ()),
+            },
+            "git.commit" => {
+                let _ = self.commit(None);
+                Ok(())
+            }
+            "git.refresh" => {
+                let res = if self.git_backend.is_some() {
+                    self.refresh_from_git()
+                } else {
+                    Ok(())
+                };
+                if res.is_ok() {
+                    self.last_action = Some(ScmAction::Refresh);
+                }
+                res
+            }
+            _ => unreachable!(),
+        };
+        if let Err(err) = result {
+            self.record_op_error(&err);
+        }
+        true
+    }
+
     fn open_diff_for_entry(&mut self, entry: &GitStatusEntry) {
         let (orig, modif) = self.file_diff_contents(entry);
-
-        let file_name = entry
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "diff".to_string());
-        let title = if entry.is_staged {
-            format!("{} (Index)", file_name)
-        } else if entry.status == GitStatusKind::Untracked {
-            format!("{} (Untracked)", file_name)
-        } else {
-            format!("{} (Working Tree)", file_name)
-        };
+        let title = diff_title_for_entry(entry);
 
         self.last_action = Some(ScmAction::OpenDiff {
             path: entry.path.clone(),
@@ -3823,6 +4486,50 @@ impl ScmView {
             modified: modif,
         });
     }
+}
+
+fn diff_title_for_entry(entry: &GitStatusEntry) -> String {
+    let file_name = entry
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "diff".to_string());
+    if entry.is_staged {
+        format!("{file_name} (Index)")
+    } else if entry.status == GitStatusKind::Untracked {
+        format!("{file_name} (Untracked)")
+    } else {
+        format!("{file_name} (Working Tree)")
+    }
+}
+
+fn parse_tree_dir_key(key: &str) -> Option<(PathBuf, &'static str)> {
+    let (prefix, dir) = key.split_once(':')?;
+    let group = match prefix {
+        "staged" => "index",
+        "changes" => "workingTree",
+        "untracked" => "untracked",
+        "merge" => "merge",
+        _ => return None,
+    };
+    Some((PathBuf::from(dir), group))
+}
+
+fn path_in_folder(entry_path: &Path, dir: &Path) -> bool {
+    let norm_dir = dir
+        .to_string_lossy()
+        .replace('\\', "/")
+        .trim_matches('/')
+        .to_string();
+    if norm_dir.is_empty() {
+        return true;
+    }
+    let norm_entry = entry_path.to_string_lossy().replace('\\', "/");
+    let norm_entry = norm_entry.trim_start_matches("./");
+    norm_entry == norm_dir
+        || norm_entry
+            .strip_prefix(&norm_dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 fn render_tree_dir_row(
@@ -4532,5 +5239,367 @@ mod tests {
         assert!(files.iter().any(|p| p.ends_with("app.rs")));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_scm_hit_test_row_and_context_across_groups_scroll_and_tree_mode() {
+        let mut repo = ScmRepository::empty(PathBuf::from("/repo"));
+        repo.current_branch.name = "main".to_string();
+        repo.staged.push(GitStatusEntry {
+            path: PathBuf::from("src/staged.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: true,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("src/conflict.rs"),
+            status: GitStatusKind::Conflicted,
+            is_staged: false,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("src/mod_a.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: false,
+        });
+        repo.untracked.push(GitStatusEntry {
+            path: PathBuf::from("new_file.rs"),
+            status: GitStatusKind::Untracked,
+            is_staged: false,
+        });
+
+        let mut scm = ScmView::new(repo);
+        let bounds = Rect::from_xywh(0.0, 0.0, 300.0, 640.0);
+        let font = FontMetrics::default_monospace();
+        let theme = WorkbenchThemeStyles::dark_default();
+        scm.render(bounds, &theme, &font, &mut Scene::new());
+
+        let center = |r: Rect| Point::new(r.min_x() + r.width() * 0.5, r.min_y() + r.height() * 0.5);
+
+        // Staged row -> group "index", is_staged = true
+        let staged_rect = scm
+            .target_rect(ScmClickTarget::RowStaged(0))
+            .expect("staged row rect");
+        let staged_hit = scm.hit_test_row(staged_rect.min_y() + 4.0).expect("staged hit");
+        assert_eq!(staged_hit.path, PathBuf::from("src/staged.rs"));
+        assert_eq!(staged_hit.group, "index");
+        assert!(staged_hit.is_staged);
+        assert!(!staged_hit.is_untracked);
+
+        // Right-clicking directly on an inline unstage button still resolves the row underneath
+        let unstage_btn = scm
+            .target_rect(ScmClickTarget::UnstageItem(0))
+            .expect("unstage button rect");
+        assert_eq!(scm.hit_test_row_at(center(unstage_btn)), Some(staged_hit));
+
+        // Merge row -> group "merge"
+        let merge_rect = scm
+            .target_rect(ScmClickTarget::RowMerge(0))
+            .expect("merge row rect");
+        let merge_hit = scm.hit_test_row_at(center(merge_rect)).expect("merge hit");
+        assert_eq!(merge_hit.path, PathBuf::from("src/conflict.rs"));
+        assert_eq!(merge_hit.group, "merge");
+        assert!(!merge_hit.is_staged);
+
+        // Working tree row -> group "workingTree"
+        let change_rect = scm
+            .target_rect(ScmClickTarget::RowChanges(1))
+            .expect("changes row rect");
+        let change_hit = scm.hit_test_row_at(center(change_rect)).expect("change hit");
+        assert_eq!(change_hit.path, PathBuf::from("src/mod_a.rs"));
+        assert_eq!(change_hit.group, "workingTree");
+        assert!(!change_hit.is_staged);
+        assert!(!change_hit.is_untracked);
+
+        // Untracked row -> group "untracked", is_untracked = true
+        let untracked_rect = scm
+            .target_rect(ScmClickTarget::RowUntracked(0))
+            .expect("untracked row rect");
+        let untracked_hit = scm
+            .hit_test_row_at(center(untracked_rect))
+            .expect("untracked hit");
+        assert_eq!(untracked_hit.path, PathBuf::from("new_file.rs"));
+        assert_eq!(untracked_hit.group, "untracked");
+        assert!(!untracked_hit.is_staged);
+        assert!(untracked_hit.is_untracked);
+
+        // Group header hits resolve ScmContextHit::Group
+        let staged_hdr = scm
+            .target_rect(ScmClickTarget::ToggleStaged)
+            .expect("staged header rect");
+        assert_eq!(
+            scm.hit_test_context_at(center(staged_hdr)),
+            Some(ScmContextHit::Group { group: "index" })
+        );
+        let changes_hdr = scm
+            .target_rect(ScmClickTarget::ToggleChanges)
+            .expect("changes header rect");
+        assert_eq!(
+            scm.hit_test_context_at(center(changes_hdr)),
+            Some(ScmContextHit::Group {
+                group: "workingTree"
+            })
+        );
+        let untracked_hdr = scm
+            .target_rect(ScmClickTarget::ToggleUntracked)
+            .expect("untracked header rect");
+        assert_eq!(
+            scm.hit_test_context_at(center(untracked_hdr)),
+            Some(ScmContextHit::Group { group: "untracked" })
+        );
+
+        // Hitting a row clears commit_input_focused; hitting the commit box returns None
+        scm.commit_input_focused = true;
+        let commit_rect = scm
+            .target_rect(ScmClickTarget::CommitInput)
+            .expect("commit input rect");
+        assert_eq!(scm.set_context_row_at(center(commit_rect)), None);
+        assert!(scm.commit_input_focused);
+        assert_eq!(scm.set_context_row_at(center(staged_rect)), Some("index"));
+        assert!(!scm.commit_input_focused);
+
+        // Tree mode directory hits resolve ScmContextHit::Folder with group
+        scm.view_mode = ScmViewMode::Tree;
+        scm.render(bounds, &theme, &font, &mut Scene::new());
+        let staged_dir = scm
+            .target_rect(ScmClickTarget::ToggleTreeDir("staged:src".to_string()))
+            .expect("staged tree dir rect");
+        assert_eq!(
+            scm.hit_test_context_at(center(staged_dir)),
+            Some(ScmContextHit::Folder {
+                dir: PathBuf::from("src"),
+                group: "index",
+            })
+        );
+        let changes_dir = scm
+            .target_rect(ScmClickTarget::ToggleTreeDir("changes:src".to_string()))
+            .expect("changes tree dir rect");
+        assert_eq!(
+            scm.hit_test_context_at(center(changes_dir)),
+            Some(ScmContextHit::Folder {
+                dir: PathBuf::from("src"),
+                group: "workingTree",
+            })
+        );
+
+        // Scroll offset updates hit-test positions accurately
+        scm.view_mode = ScmViewMode::List;
+        for i in 0..20 {
+            scm.repo.changes.push(GitStatusEntry {
+                path: PathBuf::from(format!("extra_{i}.rs")),
+                status: GitStatusKind::Modified,
+                is_staged: false,
+            });
+        }
+        let scroll_bounds = Rect::from_xywh(0.0, 0.0, 300.0, 500.0);
+        scm.scroll_top = 0.0;
+        scm.render(scroll_bounds, &theme, &font, &mut Scene::new());
+        let before_rect = scm
+            .target_rect(ScmClickTarget::RowChanges(1))
+            .expect("row 1 before scroll");
+        let probe_y = before_rect.min_y() + 4.0;
+        assert_eq!(
+            scm.hit_test_row(probe_y).expect("hit before scroll").path,
+            PathBuf::from("src/mod_a.rs")
+        );
+        scm.scroll_top = 44.0;
+        scm.render(scroll_bounds, &theme, &font, &mut Scene::new());
+        let after_rect = scm
+            .target_rect(ScmClickTarget::RowChanges(1))
+            .expect("row 1 after scroll");
+        assert!(after_rect.min_y() < before_rect.min_y());
+        assert_eq!(
+            scm.hit_test_row(after_rect.min_y() + 4.0)
+                .expect("hit shifted row 1")
+                .path,
+            PathBuf::from("src/mod_a.rs")
+        );
+        assert_eq!(
+            scm.hit_test_row(probe_y).expect("hit at fixed y after scroll").path,
+            PathBuf::from("extra_1.rs")
+        );
+    }
+
+    #[test]
+    fn test_scm_context_commands_path_backed_and_git_operations() {
+        let root = std::env::temp_dir().join("rc_scm_unit_repo");
+        let mut repo = ScmRepository::empty(root.clone());
+        repo.current_branch.name = "main".to_string();
+        repo.set_file_diff("a.rs", "old a", "new a");
+        repo.set_file_diff("b.rs", "old b", "new b");
+        repo.staged.push(GitStatusEntry {
+            path: PathBuf::from("a.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: true,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("b.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: false,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("src/c.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: false,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("src2/other.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: false,
+        });
+        repo.untracked.push(GitStatusEntry {
+            path: PathBuf::from("u.rs"),
+            status: GitStatusKind::Untracked,
+            is_staged: false,
+        });
+        repo.untracked.push(GitStatusEntry {
+            path: PathBuf::from("src/v.rs"),
+            status: GitStatusKind::Untracked,
+            is_staged: false,
+        });
+
+        let mut scm = ScmView::new(repo);
+
+        // diff_info and open_change produce accurate titles & contents
+        let (title, orig, modif) = scm.diff_info(Path::new("a.rs"), true).expect("staged diff");
+        assert_eq!(title, "a.rs (Index)");
+        assert_eq!(orig, "old a");
+        assert_eq!(modif, "new a");
+        assert!(scm.open_change(Path::new("b.rs"), Some(false)));
+        assert!(matches!(
+            scm.last_action.as_ref(),
+            Some(ScmAction::OpenDiff { path, title, .. })
+                if path.as_path() == Path::new("b.rs") && title == "b.rs (Working Tree)"
+        ));
+
+        // Path-backed context target survives row reordering before command execution
+        scm.set_context_target(Some(ScmContextHit::Resource(ScmRowHit {
+            path: PathBuf::from("b.rs"),
+            group: "workingTree",
+            is_staged: false,
+            is_untracked: false,
+        })));
+        scm.repo.changes.insert(
+            0,
+            GitStatusEntry {
+                path: PathBuf::from("z_inserted.rs"),
+                status: GitStatusKind::Modified,
+                is_staged: false,
+            },
+        );
+        assert!(scm.run_context_command("git.stage"));
+        assert!(
+            scm.context_target().is_none(),
+            "handled context command must consume context_target"
+        );
+        assert!(scm.repo.staged.iter().any(|e| e.path == Path::new("b.rs")));
+        assert!(scm
+            .repo
+            .changes
+            .iter()
+            .any(|e| e.path == Path::new("z_inserted.rs")));
+
+        // git.openFile returns false without clearing context_target so window.rs can open it
+        scm.set_context_target(Some(ScmContextHit::Resource(ScmRowHit {
+            path: PathBuf::from("b.rs"),
+            group: "index",
+            is_staged: true,
+            is_untracked: false,
+        })));
+        assert!(!scm.run_context_command("git.openFile"));
+        assert_eq!(scm.context_file_path(), Some(root.join("b.rs")));
+        scm.clear_context_target();
+
+        // Unstage via context command (only staged row)
+        scm.set_context_target(Some(ScmContextHit::Resource(ScmRowHit {
+            path: PathBuf::from("a.rs"),
+            group: "index",
+            is_staged: true,
+            is_untracked: false,
+        })));
+        assert!(scm.run_context_command("git.unstage"));
+        assert!(!scm.repo.staged.iter().any(|e| e.path == Path::new("a.rs")));
+        assert!(scm.repo.changes.iter().any(|e| e.path == Path::new("a.rs")));
+
+        // Single-file discard for untracked routes through confirmation with is_untracked = true
+        scm.set_context_target(Some(ScmContextHit::Resource(ScmRowHit {
+            path: PathBuf::from("u.rs"),
+            group: "untracked",
+            is_staged: false,
+            is_untracked: true,
+        })));
+        assert!(scm.run_context_command("git.clean"));
+        assert_eq!(
+            scm.pending_discard_confirm,
+            Some(PendingDiscardConfirm {
+                path: PathBuf::from("u.rs"),
+                is_untracked: true,
+            })
+        );
+        assert_eq!(
+            scm.confirm_pending_discard().unwrap(),
+            Some(PathBuf::from("u.rs"))
+        );
+        assert!(!scm.repo.untracked.iter().any(|e| e.path == Path::new("u.rs")));
+
+        // Group-scoped folder context command only stages entries in that group (not untracked)
+        scm.set_context_target(Some(ScmContextHit::Folder {
+            dir: PathBuf::from("src"),
+            group: "workingTree",
+        }));
+        assert!(scm.run_context_command("git.stageAll"));
+        assert!(scm.context_target().is_none());
+        assert!(scm.repo.staged.iter().any(|e| e.path == Path::new("src/c.rs")));
+        assert!(
+            scm.repo.untracked.iter().any(|e| e.path == Path::new("src/v.rs")),
+            "staging workingTree folder 'src' must not stage untracked files under 'src'"
+        );
+        assert!(!scm
+            .repo
+            .staged
+            .iter()
+            .any(|e| e.path == Path::new("src2/other.rs")));
+        assert_eq!(scm.unstage_folder(Path::new("src")).unwrap(), 1);
+
+        // Folder stage/unstage strictly respects directory boundaries (src != src2)
+        assert_eq!(scm.stage_folder(Path::new("src")).unwrap(), 2);
+        assert!(scm.repo.staged.iter().any(|e| e.path == Path::new("src/c.rs")));
+        assert!(scm.repo.staged.iter().any(|e| e.path == Path::new("src/v.rs")));
+        assert!(!scm
+            .repo
+            .staged
+            .iter()
+            .any(|e| e.path == Path::new("src2/other.rs")));
+        assert_eq!(scm.unstage_folder(Path::new("src")).unwrap(), 2);
+
+        // Group-scoped git.stageAll consumes target so a subsequent global git.stageAll stages all
+        scm.set_context_target(Some(ScmContextHit::Group { group: "untracked" }));
+        assert!(scm.run_context_command("git.stageAll"));
+        assert!(scm.repo.untracked.is_empty());
+        assert!(!scm.repo.changes.is_empty());
+        assert!(scm.context_target().is_none());
+        assert!(scm.run_context_command("git.stageAll"));
+        assert!(scm.repo.changes.is_empty());
+        assert!(scm.run_context_command("git.unstageAll"));
+        assert!(scm.repo.staged.is_empty());
+
+        // Absolute path normalization for stage_file / discard_file
+        scm.stage_file(&root.join("a.rs")).unwrap();
+        assert!(scm.repo.staged.iter().any(|e| e.path == Path::new("a.rs")));
+
+        // discard_all_in_group("index") never discards staged files
+        assert!(scm.discard_all_in_group("index").unwrap().is_empty());
+        assert!(scm.repo.staged.iter().any(|e| e.path == Path::new("a.rs")));
+
+        // discard_all clears remaining working-tree and untracked files
+        let discarded = scm.discard_all().unwrap();
+        assert!(!discarded.is_empty());
+        assert!(scm.repo.changes.is_empty());
+        assert!(scm.repo.untracked.is_empty());
+
+        // commit(None) uses commit_message input box
+        scm.commit_message = "commit from input box".to_string();
+        let hash = scm.commit(None).unwrap();
+        assert!(!hash.is_empty());
+        assert!(scm.repo.staged.is_empty());
+        assert!(scm.commit_message.is_empty());
     }
 }

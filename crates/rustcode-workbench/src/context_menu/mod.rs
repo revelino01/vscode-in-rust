@@ -187,6 +187,32 @@ pub fn evaluate_menu_when(context_keys: &ContextKeyService, when: Option<&str>) 
     ContextKeyExpr::parse(raw).is_ok_and(|expr| expr.evaluate(context_keys))
 }
 
+fn reveal_in_os_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "Reveal in Finder"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        "Open Containing Folder"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        "Reveal in File Explorer"
+    }
+}
+
+/// Target editor tab captured when opening `editor/title/context`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabContextTarget {
+    pub group_id: usize,
+    pub tab_index: usize,
+    pub uri: String,
+    pub path: Option<PathBuf>,
+    pub is_pinned: bool,
+    pub is_preview: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredMenuItem {
     pub command: String,
@@ -508,38 +534,138 @@ impl ContextMenuRegistry {
             None,
             "1_close@1",
         );
-        self.push_builtin(
-            "editor/title/context",
-            "workbench.action.splitEditor",
-            "Split Right",
-            None,
-            None,
-            "1_split@1",
-        );
-        self.push_builtin(
-            "editor/title/context",
-            "workbench.action.splitEditorDown",
-            "Split Down",
-            None,
-            None,
-            "1_split@2",
-        );
-        self.push_builtin(
-            "editor/title/context",
-            "workbench.action.closeActiveEditor",
-            "Close",
-            Some("Ctrl+W"),
-            None,
-            "2_close@1",
-        );
-        self.push_builtin(
-            "editor/title/context",
-            "workbench.action.closeOtherEditors",
-            "Close Others",
-            None,
-            None,
-            "2_close@2",
-        );
+        // Tab context menu (`editor/title/context`) in VS Code's canonical groups and order.
+        let reveal_label = reveal_in_os_label();
+        for (command, label, shortcut, when, group) in [
+            (
+                "workbench.action.closeActiveEditor",
+                "Close",
+                Some("Ctrl+W"),
+                None,
+                "1_close@10",
+            ),
+            (
+                "workbench.action.closeOtherEditors",
+                "Close Others",
+                None,
+                None,
+                "1_close@20",
+            ),
+            (
+                "workbench.action.closeEditorsToTheRight",
+                "Close to the Right",
+                None,
+                None,
+                "1_close@30",
+            ),
+            (
+                "workbench.action.closeUnmodifiedEditors",
+                "Close Saved",
+                Some("Ctrl+K U"),
+                None,
+                "1_close@40",
+            ),
+            (
+                "workbench.action.closeEditorsInGroup",
+                "Close All",
+                Some("Ctrl+K W"),
+                None,
+                "1_close@50",
+            ),
+            (
+                "copyFilePath",
+                "Copy Path",
+                Some("Shift+Alt+C"),
+                None,
+                "1_cutcopypaste@10",
+            ),
+            (
+                "copyRelativeFilePath",
+                "Copy Relative Path",
+                Some("Ctrl+K Ctrl+Shift+C"),
+                None,
+                "1_cutcopypaste@20",
+            ),
+            (
+                "revealFileInOS",
+                reveal_label,
+                Some("Shift+Alt+R"),
+                None,
+                "2_files@10",
+            ),
+            (
+                "revealInExplorer",
+                "Reveal in Explorer View",
+                None,
+                None,
+                "2_files@20",
+            ),
+            (
+                "workbench.action.keepEditor",
+                "Keep Open",
+                Some("Ctrl+K Enter"),
+                None,
+                "3_preview@10",
+            ),
+            (
+                "workbench.action.pinEditor",
+                "Pin",
+                Some("Ctrl+K Shift+Enter"),
+                Some("!activeEditorIsPinned"),
+                "3_preview@20",
+            ),
+            (
+                "workbench.action.unpinEditor",
+                "Unpin",
+                Some("Ctrl+K Shift+Enter"),
+                Some("activeEditorIsPinned"),
+                "3_preview@20",
+            ),
+            (
+                "workbench.action.splitEditorUp",
+                "Split Up",
+                None,
+                None,
+                "5_split@10",
+            ),
+            (
+                "workbench.action.splitEditorDown",
+                "Split Down",
+                None,
+                None,
+                "5_split@20",
+            ),
+            (
+                "workbench.action.splitEditorLeft",
+                "Split Left",
+                None,
+                None,
+                "5_split@30",
+            ),
+            (
+                "workbench.action.splitEditorRight",
+                "Split Right",
+                None,
+                None,
+                "5_split@40",
+            ),
+            (
+                "workbench.action.moveEditorToNewWindow",
+                "Move into New Window",
+                None,
+                None,
+                "6_window@10",
+            ),
+            (
+                "workbench.action.copyEditorToNewWindow",
+                "Copy into New Window",
+                Some("Ctrl+K O"),
+                None,
+                "6_window@20",
+            ),
+        ] {
+            self.push_builtin("editor/title/context", command, label, shortcut, when, group);
+        }
         self.push_builtin(
             "editor/title/run",
             "workbench.action.debug.start",
@@ -584,10 +710,18 @@ impl ContextMenuRegistry {
         );
         self.push_builtin(
             "explorer/context",
+            "revealFileInOS",
+            reveal_label,
+            Some("Shift+Alt+R"),
+            Some("explorerResourceSelected"),
+            "2_files@1",
+        );
+        self.push_builtin(
+            "explorer/context",
             "renameFile",
             "Rename",
             Some("F2"),
-            Some("explorerResourceSelected"),
+            Some("explorerResourceSelected && !explorerResourceIsRoot"),
             "2_workspace@1",
         );
         self.push_builtin(
@@ -595,7 +729,7 @@ impl ContextMenuRegistry {
             "deleteFile",
             "Delete",
             Some("Delete"),
-            Some("explorerResourceSelected"),
+            Some("explorerResourceSelected && !explorerResourceIsRoot"),
             "2_workspace@2",
         );
         self.push_builtin(
@@ -605,6 +739,22 @@ impl ContextMenuRegistry {
             None,
             None,
             "3_compare@1",
+        );
+        self.push_builtin(
+            "explorer/context",
+            "copyFilePath",
+            "Copy Path",
+            Some("Shift+Alt+C"),
+            Some("explorerResourceSelected"),
+            "6_copypath@1",
+        );
+        self.push_builtin(
+            "explorer/context",
+            "copyRelativeFilePath",
+            "Copy Relative Path",
+            Some("Ctrl+K Ctrl+Shift+C"),
+            Some("explorerResourceSelected"),
+            "6_copypath@2",
         );
 
         // SCM menu locations
@@ -618,7 +768,15 @@ impl ContextMenuRegistry {
             "git.stageAll",
             "Stage All Changes",
             None,
+            Some("scmResourceGroup != 'index'"),
+            "navigation@1",
+        );
+        self.push_builtin(
+            "scm/resourceGroup/context",
+            "git.unstageAll",
+            "Unstage All Changes",
             None,
+            Some("scmResourceGroup == 'index'"),
             "navigation@1",
         );
         self.push_builtin(
@@ -626,7 +784,7 @@ impl ContextMenuRegistry {
             "git.cleanAll",
             "Discard All Changes",
             None,
-            None,
+            Some("scmResourceGroup != 'index'"),
             "1_modification@1",
         );
 
@@ -640,10 +798,26 @@ impl ContextMenuRegistry {
         );
         self.push_builtin(
             "scm/resourceState/context",
+            "git.openFile",
+            "Open File",
+            None,
+            None,
+            "navigation@2",
+        );
+        self.push_builtin(
+            "scm/resourceState/context",
             "git.stage",
             "Stage Changes",
             None,
+            Some("scmResourceGroup != 'index'"),
+            "1_modification@1",
+        );
+        self.push_builtin(
+            "scm/resourceState/context",
+            "git.unstage",
+            "Unstage Changes",
             None,
+            Some("scmResourceGroup == 'index'"),
             "1_modification@1",
         );
         self.push_builtin(
@@ -651,7 +825,7 @@ impl ContextMenuRegistry {
             "git.clean",
             "Discard Changes",
             None,
-            None,
+            Some("scmResourceGroup != 'index'"),
             "1_modification@2",
         );
 
@@ -660,7 +834,15 @@ impl ContextMenuRegistry {
             "git.stageAll",
             "Stage Folder Changes",
             None,
+            Some("scmResourceGroup != 'index'"),
+            "1_modification@1",
+        );
+        self.push_builtin(
+            "scm/resourceFolder/context",
+            "git.unstageAll",
+            "Unstage Folder Changes",
             None,
+            Some("scmResourceGroup == 'index'"),
             "1_modification@1",
         );
 
@@ -1220,6 +1402,10 @@ pub struct WorkbenchContextMenu {
     pub selected_item: Option<usize>,
     pub last_selected_command: Option<String>,
     pub context_path: Option<PathBuf>,
+    /// Right-clicked editor tab captured when opening `editor/title/context`.
+    pub context_tab: Option<TabContextTarget>,
+    /// Canonical VS Code `scmResourceGroup` id (`"index"`, `"workingTree"`, `"untracked"`, `"merge"`).
+    pub context_scm_group: Option<String>,
     open_submenus: Vec<OpenSubmenuState>,
     last_font: RwLock<FontMetrics>,
 }
@@ -1245,6 +1431,8 @@ impl WorkbenchContextMenu {
             selected_item: None,
             last_selected_command: None,
             context_path: None,
+            context_tab: None,
+            context_scm_group: None,
             open_submenus: Vec::new(),
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
@@ -1258,6 +1446,7 @@ impl WorkbenchContextMenu {
         context_path: Option<PathBuf>,
     ) {
         if entries.is_empty() {
+            self.clear_context_targets();
             self.close();
             return;
         }
@@ -1267,6 +1456,8 @@ impl WorkbenchContextMenu {
         self.selected_item = entries.iter().position(MenuDisplayEntry::is_selectable);
         self.entries = entries;
         self.context_path = context_path;
+        self.context_tab = None;
+        self.context_scm_group = None;
         self.last_selected_command = None;
         self.open_submenus.clear();
     }
@@ -1276,6 +1467,29 @@ impl WorkbenchContextMenu {
         self.entries.clear();
         self.selected_item = None;
         self.open_submenus.clear();
+    }
+
+    /// Clear captured target metadata (used when dismissing a menu without picking an item).
+    pub fn clear_context_targets(&mut self) {
+        self.context_path = None;
+        self.context_tab = None;
+        self.context_scm_group = None;
+    }
+
+    pub fn set_context_tab(&mut self, target: Option<TabContextTarget>) {
+        self.context_tab = target;
+    }
+
+    pub fn take_context_tab(&mut self) -> Option<TabContextTarget> {
+        self.context_tab.take()
+    }
+
+    pub fn set_context_scm_group(&mut self, group: Option<String>) {
+        self.context_scm_group = group;
+    }
+
+    pub fn take_context_scm_group(&mut self) -> Option<String> {
+        self.context_scm_group.take()
     }
 
     pub fn take_selected_command(&mut self) -> Option<String> {
@@ -1674,6 +1888,7 @@ impl View for WorkbenchContextMenu {
         match event {
             InputEvent::KeyDown(k) => match k.key {
                 KeyCode::Escape => {
+                    self.clear_context_targets();
                     self.close();
                     EventResult::Consumed
                 }
@@ -1720,6 +1935,7 @@ impl View for WorkbenchContextMenu {
                             let _ = self.try_open_submenu_at(depth, sub_idx, true);
                         }
                         _ => {
+                            self.clear_context_targets();
                             self.close();
                         }
                     }
@@ -1772,6 +1988,7 @@ impl View for WorkbenchContextMenu {
                                     let _ = self.try_open_submenu_at(depth, idx, true);
                                 }
                                 _ => {
+                                    self.clear_context_targets();
                                     self.close();
                                 }
                             }
@@ -1779,6 +1996,7 @@ impl View for WorkbenchContextMenu {
                         }
                     }
                 }
+                self.clear_context_targets();
                 self.close();
                 EventResult::Consumed
             }
@@ -2170,5 +2388,172 @@ mod tests {
         let cached = menu.last_font.read().clone();
         assert_eq!(cached.font_family, "Segoe UI");
         assert!((cached.font_size - 11.0).abs() < f32::EPSILON);
+    }
+
+    fn resolved_commands(entries: &[MenuDisplayEntry]) -> Vec<&str> {
+        entries
+            .iter()
+            .filter_map(|e| match e {
+                MenuDisplayEntry::Item { command, .. } => Some(command.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_scm_context_menus_switch_by_resource_group() {
+        let reg = ContextMenuRegistry::new();
+
+        // Staged resource ("index") offers Unstage, never Stage or Discard
+        let staged_ctx = ContextKeyService::new();
+        staged_ctx.set_string("scmResourceGroup", "index");
+        let staged_items = reg.resolve_location(&MenuLocation::ScmResourceStateContext, &staged_ctx);
+        let staged_cmds = resolved_commands(&staged_items);
+        assert_eq!(staged_cmds, vec!["git.openChange", "git.openFile", "git.unstage"]);
+
+        // Working tree, untracked, and merge resources offer Stage & Discard, never Unstage
+        for group in ["workingTree", "untracked", "merge"] {
+            let ctx = ContextKeyService::new();
+            ctx.set_string("scmResourceGroup", group);
+            let items = reg.resolve_location(&MenuLocation::ScmResourceStateContext, &ctx);
+            let cmds = resolved_commands(&items);
+            assert_eq!(
+                cmds,
+                vec!["git.openChange", "git.openFile", "git.stage", "git.clean"],
+                "unexpected scm/resourceState/context commands for group '{group}'"
+            );
+        }
+
+        // Group header menus switch between Unstage All and Stage All / Discard All
+        let staged_grp = reg.resolve_location(&MenuLocation::ScmResourceGroupContext, &staged_ctx);
+        assert_eq!(resolved_commands(&staged_grp), vec!["git.unstageAll"]);
+
+        let wt_ctx = ContextKeyService::new();
+        wt_ctx.set_string("scmResourceGroup", "workingTree");
+        let wt_grp = reg.resolve_location(&MenuLocation::ScmResourceGroupContext, &wt_ctx);
+        assert_eq!(resolved_commands(&wt_grp), vec!["git.stageAll", "git.cleanAll"]);
+
+        // Folder menus switch between Unstage Folder and Stage Folder
+        let staged_dir = reg.resolve_location(&MenuLocation::ScmResourceFolderContext, &staged_ctx);
+        assert_eq!(resolved_commands(&staged_dir), vec!["git.unstageAll"]);
+        let wt_dir = reg.resolve_location(&MenuLocation::ScmResourceFolderContext, &wt_ctx);
+        assert_eq!(resolved_commands(&wt_dir), vec!["git.stageAll"]);
+    }
+
+    #[test]
+    fn test_tab_context_menu_vscode_parity_and_dynamic_pin_unpin() {
+        let reg = ContextMenuRegistry::new();
+
+        let unpinned_ctx = ContextKeyService::new();
+        unpinned_ctx.set_bool("activeEditorIsPinned", false);
+        let unpinned_entries =
+            reg.resolve_location(&MenuLocation::EditorTitleContext, &unpinned_ctx);
+        assert_eq!(
+            resolved_commands(&unpinned_entries),
+            vec![
+                "workbench.action.closeActiveEditor",
+                "workbench.action.closeOtherEditors",
+                "workbench.action.closeEditorsToTheRight",
+                "workbench.action.closeUnmodifiedEditors",
+                "workbench.action.closeEditorsInGroup",
+                "copyFilePath",
+                "copyRelativeFilePath",
+                "revealFileInOS",
+                "revealInExplorer",
+                "workbench.action.keepEditor",
+                "workbench.action.pinEditor",
+                "workbench.action.splitEditorUp",
+                "workbench.action.splitEditorDown",
+                "workbench.action.splitEditorLeft",
+                "workbench.action.splitEditorRight",
+                "workbench.action.moveEditorToNewWindow",
+                "workbench.action.copyEditorToNewWindow",
+            ]
+        );
+        // 6 distinct groups -> 5 auto-inserted separators
+        let sep_count = unpinned_entries
+            .iter()
+            .filter(|e| matches!(e, MenuDisplayEntry::Separator))
+            .count();
+        assert_eq!(sep_count, 5);
+
+        let pinned_ctx = ContextKeyService::new();
+        pinned_ctx.set_bool("activeEditorIsPinned", true);
+        let pinned_entries = reg.resolve_location(&MenuLocation::EditorTitleContext, &pinned_ctx);
+        let pinned_cmds = resolved_commands(&pinned_entries);
+        assert!(pinned_cmds.contains(&"workbench.action.unpinEditor"));
+        assert!(!pinned_cmds.contains(&"workbench.action.pinEditor"));
+        assert_eq!(pinned_cmds.len(), 17);
+    }
+
+    #[test]
+    fn test_context_menu_preserves_targets_on_select_and_clears_on_dismiss() {
+        let mut menu = WorkbenchContextMenu::new();
+        let bounds = Rect::from_xywh(0.0, 0.0, 800.0, 600.0);
+        let item = vec![MenuDisplayEntry::Item {
+            command: "copyFilePath".to_string(),
+            label: "Copy Path".to_string(),
+            shortcut: None,
+        }];
+        let target = TabContextTarget {
+            group_id: 1,
+            tab_index: 2,
+            uri: "file:///proj/a.rs".to_string(),
+            path: Some(PathBuf::from("/proj/a.rs")),
+            is_pinned: true,
+            is_preview: false,
+        };
+
+        // Selecting an item preserves targets so window dispatch can read them
+        menu.open(
+            MenuLocation::EditorTitleContext.as_id(),
+            Point::new(40.0, 40.0),
+            item.clone(),
+            target.path.clone(),
+        );
+        menu.set_context_tab(Some(target.clone()));
+        menu.set_context_scm_group(Some("index".to_string()));
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert!(!menu.is_open);
+        assert_eq!(menu.take_selected_command().as_deref(), Some("copyFilePath"));
+        assert_eq!(menu.take_context_tab(), Some(target.clone()));
+        assert_eq!(menu.take_context_scm_group().as_deref(), Some("index"));
+
+        // Pressing Escape clears targets
+        menu.open(
+            MenuLocation::EditorTitleContext.as_id(),
+            Point::new(40.0, 40.0),
+            item.clone(),
+            target.path.clone(),
+        );
+        menu.set_context_tab(Some(target.clone()));
+        menu.set_context_scm_group(Some("workingTree".to_string()));
+        menu.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(!menu.is_open);
+        assert!(menu.context_tab.is_none());
+        assert!(menu.context_scm_group.is_none());
+        assert!(menu.context_path.is_none());
+
+        // Clicking outside clears targets
+        menu.open(
+            MenuLocation::EditorTitleContext.as_id(),
+            Point::new(40.0, 40.0),
+            item,
+            target.path.clone(),
+        );
+        menu.set_context_tab(Some(target));
+        menu.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(Point::new(700.0, 500.0), MouseButton::Left)),
+            bounds,
+        );
+        assert!(!menu.is_open);
+        assert!(menu.context_tab.is_none());
+        assert!(menu.context_path.is_none());
     }
 }

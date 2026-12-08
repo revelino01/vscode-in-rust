@@ -2,13 +2,13 @@
 
 use crate::activitybar::{ActivityBarAction, ActivityBarMenuAction, ActivityBarView};
 use crate::context_menu::{
-    ContextMenuRegistry, MenuDisplayEntry, MenuLocation, WorkbenchContextMenu,
+    ContextMenuRegistry, MenuDisplayEntry, MenuLocation, TabContextTarget, WorkbenchContextMenu,
 };
 use crate::debug::views::{DebugHoverModel, DisassemblyView, MemoryHexView};
 use crate::debug::{
     DebugConsoleView, DebugSidebarView, DebugToolbarAction, DebugToolbarView, DebugViewAction,
 };
-use crate::editor_area::{EditorAreaAction, EditorAreaView};
+use crate::editor_area::{EditorAreaAction, EditorAreaView, EditorTab};
 use crate::explorer::{ExplorerAction, FileExplorerView};
 use crate::extensions_view::{ExtensionDetailAction, ExtensionsSidebarView, ExtensionsViewAction};
 use crate::hierarchy::{HierarchyAction, HierarchyView, PeekHierarchyWidget};
@@ -25,9 +25,11 @@ use crate::problems::{ProblemsAction, ProblemsPanel};
 use crate::quickinput::{CommandPaletteView, PaletteAction, QuickInputMode};
 use crate::refactor_preview::{RefactorPreviewAction, RefactorPreviewOverlay};
 use crate::scm::gutter_peek::GutterDiffPeekView;
-use crate::scm::{ScmAction, ScmRepoState, ScmView};
+use crate::scm::{ScmAction, ScmContextHit, ScmRepoState, ScmView};
 use crate::search::symbols::search_document_symbols;
-use crate::search::{SearchAction, SearchEditorView, SearchInputFocus, SearchView};
+use crate::search::{
+    SearchAction, SearchEditorFocus, SearchEditorView, SearchInputFocus, SearchView,
+};
 use crate::settings_ui::{SettingsFocus, SettingsUiView};
 use crate::statusbar::{StatusBar, StatusBarAction, StatusBarAlignment, StatusBarItem, StatusBarView};
 use crate::terminal_panel::{TerminalAction, TerminalPanelView};
@@ -51,8 +53,8 @@ use rustcode_platform::accessibility::{
 use rustcode_platform::configuration::ConfigurationService;
 use rustcode_platform::render::{
     measure_label_width, push_label_glyph_runs, CursorShape, Edges, EventResult, FontMetrics,
-    GlyphRun, InputEvent, KeyCode, MouseButton, Point, Quad, Rect, Rgba, Scene, View,
-    WorkbenchThemeStyles,
+    GlyphRun, InputEvent, KeyCode, MouseButton, MouseMoveEvent, Point, Quad, Rect, Rgba, Scene,
+    View, WorkbenchThemeStyles,
 };
 use rustcode_platform::Localizer;
 use std::collections::HashMap;
@@ -1049,6 +1051,194 @@ impl WorkbenchView {
             && self.extensions_view.search_focused
     }
 
+    fn focused_sidebar_view_id(&self) -> Option<&str> {
+        if self.focused_region != FocusedRegion::Sidebar {
+            return None;
+        }
+        let raw = if self.secondary_sidebar_focused {
+            if !self.layout.secondary_sidebar_visible {
+                return None;
+            }
+            self.layout.active_secondary_sidebar_view.as_str()
+        } else {
+            if !self.layout.sidebar_visible {
+                return None;
+            }
+            self.layout.active_sidebar_view.as_str()
+        };
+        let norm = ViewPlacementRegistry::normalize_view_id(raw);
+        if norm.is_empty() {
+            Some("explorer")
+        } else {
+            Some(norm)
+        }
+    }
+
+    fn is_view_input_focused(&self, norm_view_id: &str) -> bool {
+        match norm_view_id {
+            "explorer" | "" => self.explorer.is_input_active(),
+            "search" => self.search_view.is_text_input_focused(),
+            "scm" => self.scm_view.is_input_focused(),
+            "extensions" => self.extensions_view.search_focused,
+            "debug" => {
+                self.debug_sidebar.editing_variable.is_some()
+                    || self.debug_sidebar.watch.add_input_active
+                    || self.debug_sidebar.watch.editing_id.is_some()
+                    || self.debug_sidebar.breakpoints_state.condition_editor.is_some()
+                    || self.debug_sidebar.breakpoints_state.adding_function_bp
+            }
+            "debug_console" => self.debug_console.input_focused || self.debug_console.filter_focused,
+            "problems" => self.problems_panel.filter_focused,
+            "output" => self.output_panel.filter.focused,
+            "terminal" => {
+                self.terminal_panel.is_focused
+                    || self.terminal_panel.tabs_sidebar.inline_rename_id.is_some()
+                    || self.terminal_panel.find.open
+            }
+            "remote" => self.remote_explorer.pending_ssh_prompt.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Returns `true` whenever any text input, textarea, search/replace/filter box, SCM commit
+    /// input, Explorer inline rename/new-file/new-folder/filter input, command palette / quick
+    /// input, modal prompt overlay, debug variable/watch/breakpoint input, terminal input/rename/
+    /// find bar, or editor-hosted input has keyboard focus (`inputFocus`).
+    pub fn is_input_focused(&self) -> bool {
+        if self.prompt_overlay.is_open()
+            || self.is_command_palette_open
+            || self.focused_region == FocusedRegion::CommandPalette
+        {
+            return true;
+        }
+        match self.focused_region {
+            FocusedRegion::Sidebar => self
+                .focused_sidebar_view_id()
+                .is_some_and(|id| self.is_view_input_focused(id)),
+            FocusedRegion::Panel => {
+                if !self.layout.panel_visible {
+                    return false;
+                }
+                let norm = ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab);
+                self.is_view_input_focused(norm)
+            }
+            FocusedRegion::Editor => {
+                if self.editor_area.active_editor().is_some() {
+                    return true;
+                }
+                self.editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .is_some_and(|t| {
+                        self.search_editors
+                            .get(&t.uri)
+                            .is_some_and(|v| !matches!(v.focus, SearchEditorFocus::Results))
+                            || self
+                                .editor_area
+                                .settings_views
+                                .get(&t.uri)
+                                .is_some_and(|v| !matches!(v.focus, SettingsFocus::None))
+                            || self
+                                .editor_area
+                                .keybindings_views
+                                .get(&t.uri)
+                                .is_some_and(|v| v.editing_when || v.record_keys_mode)
+                            || self
+                                .editor_area
+                                .trust_views
+                                .get(&t.uri)
+                                .is_some_and(|v| v.input_focused)
+                            || self.editor_area.diff_editors.contains_key(&t.uri)
+                            || self
+                                .editor_area
+                                .merge_editors
+                                .get(&t.uri)
+                                .is_some_and(|v| v.result_focused)
+                            || self
+                                .editor_area
+                                .notebooks
+                                .get(&t.uri)
+                                .is_some_and(|v| v.editing_cell)
+                            || self
+                                .memory_views
+                                .get(&t.uri)
+                                .is_some_and(|v| v.address_input_focused)
+                            || self
+                                .simple_browsers
+                                .get(&t.uri)
+                                .is_some_and(|v| v.url_focused)
+                            || (terminal_id_from_editor_uri(&t.uri).is_some()
+                                && (self.terminal_panel.is_focused
+                                    || self.terminal_panel.tabs_sidebar.inline_rename_id.is_some()
+                                    || self.terminal_panel.find.open))
+                    })
+            }
+            FocusedRegion::CommandPalette => true,
+        }
+    }
+
+    /// Returns `true` only when the Explorer view is visible and focused (primary sidebar,
+    /// secondary sidebar, or panel), no modal overlay or context menu is open, and the Explorer
+    /// tree itself holds focus (not an inline rename, new-file/folder, delete-confirm, or filter).
+    pub fn is_files_explorer_focused(&self) -> bool {
+        if self.prompt_overlay.is_open()
+            || self.is_command_palette_open
+            || self.context_menu.is_open
+            || self.explorer.is_input_active()
+        {
+            return false;
+        }
+        match self.focused_region {
+            FocusedRegion::Sidebar => self.focused_sidebar_view_id() == Some("explorer"),
+            FocusedRegion::Panel => {
+                self.layout.panel_visible
+                    && ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab)
+                        == "explorer"
+            }
+            FocusedRegion::Editor | FocusedRegion::CommandPalette => false,
+        }
+    }
+
+    /// Returns `true` when the Explorer Folders section is visible (`foldersViewVisible`).
+    pub fn is_folders_view_visible(&self) -> bool {
+        if !self.explorer.show_folders {
+            return false;
+        }
+        let in_primary = self.layout.sidebar_visible
+            && matches!(
+                ViewPlacementRegistry::normalize_view_id(&self.layout.active_sidebar_view),
+                "explorer" | ""
+            );
+        let in_secondary = self.layout.secondary_sidebar_visible
+            && ViewPlacementRegistry::normalize_view_id(&self.layout.active_secondary_sidebar_view)
+                == "explorer";
+        let in_panel = self.layout.panel_visible
+            && ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab)
+                == "explorer";
+        in_primary || in_secondary || in_panel
+    }
+
+    /// Returns `true` when the selected Explorer path is a workspace root folder
+    /// (`explorerResourceIsRoot`).
+    pub fn is_explorer_resource_root(&self) -> bool {
+        let Some(selected) = self.explorer.model.selected_path.as_deref() else {
+            return false;
+        };
+        self.explorer.model.is_root_path(selected)
+            || self
+                .workspace
+                .folders()
+                .iter()
+                .any(|f| rustcode_platform::paths_equivalent(&f.path, selected))
+    }
+
+    /// Returns the VS Code `scmResourceGroup` id (`"index"`, `"workingTree"`, `"untracked"`, or
+    /// `"merge"`) of the most recently right-clicked SCM target, if any.
+    pub fn active_scm_resource_group(&self) -> Option<&'static str> {
+        self.scm_view.context_group()
+    }
+
     fn process_explorer_action(&mut self) {
         if let Some(action) = self.explorer.last_action.take() {
             match action {
@@ -1964,13 +2154,266 @@ impl WorkbenchView {
         self.context_menu.open("editor/title", pos, entries, None);
     }
 
+    fn scoped_menu_context(&self) -> ContextKeyService {
+        self.cached_context_keys
+            .as_ref()
+            .map(ContextKeyService::create_scoped)
+            .unwrap_or_default()
+    }
+
+    fn is_plain_filesystem_path(uri: &str) -> bool {
+        if uri.is_empty() || uri.contains("://") {
+            return false;
+        }
+        match uri.find(':') {
+            None => true,
+            Some(1) => uri.as_bytes()[0].is_ascii_alphabetic(),
+            Some(_) => false,
+        }
+    }
+
+    fn tab_context_target(
+        &self,
+        group_id: usize,
+        tab_index: usize,
+        tab: &EditorTab,
+    ) -> TabContextTarget {
+        let path = if rustcode_platform::is_file_uri(&tab.uri)
+            || Self::is_plain_filesystem_path(&tab.uri)
+        {
+            Some(rustcode_platform::file_uri_to_path(&tab.uri))
+        } else {
+            self.editor_area
+                .editor_for_group(group_id, &tab.uri)
+                .and_then(|e| e.document.as_ref())
+                .and_then(|d| d.read().path.clone())
+        };
+        TabContextTarget {
+            group_id,
+            tab_index,
+            uri: tab.uri.clone(),
+            path,
+            is_pinned: tab.is_pinned,
+            is_preview: tab.is_preview,
+        }
+    }
+
+    fn is_on_tab_bar_chrome(
+        &self,
+        group_id: usize,
+        group_rect: Rect,
+        ui_font: &FontMetrics,
+        pos: Point,
+    ) -> bool {
+        const TITLE_ACTIONS_W: f32 = 58.0;
+        const LOCK_BADGE_W: f32 = 22.0;
+        const TAB_ROW_HEIGHT: f32 = 35.0;
+        let Some(group) = self.editor_area.model.group_by_id(group_id) else {
+            return false;
+        };
+        if group.tabs.is_empty() {
+            return false;
+        }
+        if self
+            .editor_area
+            .lock_badge_rect_for_group(group_id, group_rect)
+            .is_some_and(|r| r.contains(pos))
+        {
+            return true;
+        }
+        if let Some((left_btn, right_btn)) = self
+            .editor_area
+            .tab_scroll_button_rects(group_id, group_rect, ui_font)
+        {
+            if left_btn.contains(pos) || right_btn.contains(pos) {
+                return true;
+            }
+            if !self.editor_area.wrap_tabs && pos.x >= left_btn.min_x() {
+                return true;
+            }
+        }
+        let reserved_w = if group.is_locked {
+            TITLE_ACTIONS_W + LOCK_BADGE_W
+        } else {
+            TITLE_ACTIONS_W
+        };
+        let strip_max_x = (group_rect.max_x() - reserved_w).max(group_rect.min_x());
+        if !self.editor_area.wrap_tabs {
+            return pos.x >= strip_max_x;
+        }
+        pos.y < group_rect.min_y() + TAB_ROW_HEIGHT && pos.x >= strip_max_x
+    }
+
+    /// Hit-test the visible editor tab under `pos` across all rendered editor groups using the
+    /// effective UI font metrics without modifying the active tab or group selection. Excludes
+    /// title action buttons, lock badge, overflow scroll buttons, and clipped tab overflow.
+    pub fn hit_test_tab_at(&self, editor_rect: Rect, pos: Point) -> Option<TabContextTarget> {
+        if !editor_rect.is_finite_positive() || !editor_rect.contains(pos) {
+            return None;
+        }
+        let ui_font = self.effective_ui_font_metrics(&self.last_editor_font.read());
+        let (group_id, group_rect) = self
+            .editor_area
+            .model
+            .compute_group_rects(editor_rect)
+            .into_iter()
+            .find(|(_, rect)| rect.contains(pos))?;
+        let tab_bar_h = self
+            .editor_area
+            .tab_bar_height_for_group(group_id, group_rect.width(), &ui_font);
+        if pos.y >= group_rect.min_y() + tab_bar_h {
+            return None;
+        }
+        if self.is_on_tab_bar_chrome(group_id, group_rect, &ui_font, pos) {
+            return None;
+        }
+        let tab_index = self
+            .editor_area
+            .tab_rects_for_group(group_id, group_rect, &ui_font)
+            .into_iter()
+            .find(|(_, rect, _)| rect.contains(pos))
+            .map(|(idx, _, _)| idx)?;
+        let tab = self
+            .editor_area
+            .model
+            .group_by_id(group_id)?
+            .tabs
+            .get(tab_index)?;
+        Some(self.tab_context_target(group_id, tab_index, tab))
+    }
+
+    fn open_explorer_context_menu_at(&mut self, container_rect: Rect, pos: Point) {
+        let path = self.explorer.entry_path_at_point(container_rect, pos);
+        if let Some(p) = &path {
+            self.explorer.model.selected_path = Some(p.clone());
+        }
+        self.open_context_menu_at(MenuLocation::ExplorerContext, pos, path);
+    }
+
+    fn open_scm_context_menu_at(&mut self, pos: Point) {
+        let Some(hit) = self.scm_view.set_context_target_at(pos) else {
+            return;
+        };
+        let ctx = self.scoped_menu_context();
+        match hit {
+            ScmContextHit::Resource(row) => {
+                ctx.set_string("scmResourceGroup", row.group);
+                let abs_path = self.scm_view.resolve_entry_path(&row.path);
+                let entries = self
+                    .context_menu_registry
+                    .resolve(MenuLocation::ScmResourceStateContext.as_id(), &ctx);
+                self.context_menu.open(
+                    MenuLocation::ScmResourceStateContext.as_id(),
+                    pos,
+                    entries,
+                    Some(abs_path),
+                );
+                self.context_menu
+                    .set_context_scm_group(Some(row.group.to_string()));
+            }
+            ScmContextHit::Group { group } => {
+                ctx.set_string("scmResourceGroup", group);
+                let entries = self
+                    .context_menu_registry
+                    .resolve(MenuLocation::ScmResourceGroupContext.as_id(), &ctx);
+                self.context_menu.open(
+                    MenuLocation::ScmResourceGroupContext.as_id(),
+                    pos,
+                    entries,
+                    None,
+                );
+                self.context_menu
+                    .set_context_scm_group(Some(group.to_string()));
+            }
+            ScmContextHit::Folder { dir, group } => {
+                ctx.set_string("scmResourceGroup", group);
+                let abs_dir = self.scm_view.resolve_entry_path(&dir);
+                let entries = self
+                    .context_menu_registry
+                    .resolve(MenuLocation::ScmResourceFolderContext.as_id(), &ctx);
+                self.context_menu.open(
+                    MenuLocation::ScmResourceFolderContext.as_id(),
+                    pos,
+                    entries,
+                    Some(abs_dir),
+                );
+                self.context_menu
+                    .set_context_scm_group(Some(group.to_string()));
+            }
+        }
+    }
+
+    fn open_tab_context_menu_at(&mut self, eff_editor_rect: Rect, pos: Point) {
+        self.scm_view.clear_context_target();
+        let ui_font = self.effective_ui_font_metrics(&self.last_editor_font.read());
+        let Some((gid, group_rect)) = self
+            .editor_area
+            .model
+            .compute_group_rects(eff_editor_rect)
+            .into_iter()
+            .find(|(_, rect)| rect.contains(pos))
+        else {
+            return;
+        };
+        if self.is_on_tab_bar_chrome(gid, group_rect, &ui_font, pos) {
+            return;
+        }
+        let target = self.hit_test_tab_at(eff_editor_rect, pos).or_else(|| {
+            let group = self.editor_area.model.group_by_id(gid)?;
+            let tab_index = group.active_tab_index?;
+            let tab = group.tabs.get(tab_index)?;
+            Some(self.tab_context_target(gid, tab_index, tab))
+        });
+        let Some(target) = target else {
+            return;
+        };
+        let ctx = self.scoped_menu_context();
+        ctx.set_bool("activeEditorIsPinned", target.is_pinned);
+        ctx.set_bool("activeEditorIsPreview", target.is_preview);
+        let entries = self
+            .context_menu_registry
+            .resolve(MenuLocation::EditorTitleContext.as_id(), &ctx);
+        let context_path = target.path.clone();
+        self.context_menu.open(
+            MenuLocation::EditorTitleContext.as_id(),
+            pos,
+            entries,
+            context_path,
+        );
+        self.context_menu.set_context_tab(Some(target));
+    }
+
+    fn clear_editor_tab_hover(&mut self, eff_editor_rect: Rect) -> EventResult {
+        if self.editor_area.is_minimap_or_sash_dragging()
+            || self.editor_area.active_tab_drag.is_some()
+            || self.editor_area.active_sash_drag.is_some()
+        {
+            return EventResult::Ignored;
+        }
+        let outside = Point::new(eff_editor_rect.min_x() - 10.0, eff_editor_rect.min_y() - 10.0);
+        self.editor_area.handle_event(
+            &InputEvent::MouseMove(MouseMoveEvent { position: outside }),
+            eff_editor_rect,
+        )
+    }
+
     fn open_context_menu_at(&mut self, location: MenuLocation, pos: Point, context_path: Option<PathBuf>) {
-        let ctx = self.cached_context_keys.clone().unwrap_or_default();
+        self.scm_view.clear_context_target();
+        let ctx = self.scoped_menu_context();
         if let Some(p) = &context_path {
+            let is_root = self.explorer.model.is_root_path(p)
+                || self
+                    .workspace
+                    .folders()
+                    .iter()
+                    .any(|f| rustcode_platform::paths_equivalent(&f.path, p));
             ctx.set_bool("explorerResourceSelected", true);
             ctx.set_bool("explorerResourceIsFolder", p.is_dir());
+            ctx.set_bool("explorerResourceIsRoot", is_root);
         } else {
             ctx.set_bool("explorerResourceSelected", false);
+            ctx.set_bool("explorerResourceIsFolder", false);
+            ctx.set_bool("explorerResourceIsRoot", false);
         }
         let entries = self.context_menu_registry.resolve(location.as_id(), &ctx);
         self.context_menu.open(location.as_id(), pos, entries, context_path);
@@ -3832,6 +4275,8 @@ impl View for WorkbenchView {
                     command: cmd,
                     context_path: ctx_path,
                 });
+            } else if !self.context_menu.is_open {
+                self.scm_view.clear_context_target();
             }
             if res == EventResult::Consumed {
                 return EventResult::Consumed;
@@ -3932,6 +4377,11 @@ impl View for WorkbenchView {
                     }
                 }
                 if res == EventResult::Consumed {
+                    if matches!(event, InputEvent::MouseMove(_)) {
+                        let (_, eff_editor_rect) =
+                            self.split_trust_banner_rect(regions.editor_area);
+                        let _ = self.clear_editor_tab_hover(eff_editor_rect);
+                    }
                     return EventResult::Consumed;
                 }
             } else if matches!(event, InputEvent::MouseMove(_)) {
@@ -3967,17 +4417,7 @@ impl View for WorkbenchView {
                         );
                         match norm {
                             "explorer" | "" => {
-                                let path = self
-                                    .explorer
-                                    .entry_path_at_point(regions.sidebar, mouse.position);
-                                if let Some(p) = &path {
-                                    self.explorer.model.selected_path = Some(p.clone());
-                                }
-                                self.open_context_menu_at(
-                                    MenuLocation::ExplorerContext,
-                                    mouse.position,
-                                    path,
-                                );
+                                self.open_explorer_context_menu_at(regions.sidebar, mouse.position);
                             }
                             "timeline" => {
                                 self.open_context_menu_at(
@@ -3987,11 +4427,7 @@ impl View for WorkbenchView {
                                 );
                             }
                             "scm" => {
-                                self.open_context_menu_at(
-                                    MenuLocation::ScmResourceStateContext,
-                                    mouse.position,
-                                    None,
-                                );
+                                self.open_scm_context_menu_at(mouse.position);
                             }
                             "debug" => {
                                 self.open_context_menu_at(
@@ -4024,16 +4460,27 @@ impl View for WorkbenchView {
                         let norm = ViewPlacementRegistry::normalize_view_id(
                             &self.layout.active_secondary_sidebar_view,
                         );
-                        let loc = match norm {
-                            "explorer" => MenuLocation::ExplorerContext,
-                            "timeline" => MenuLocation::TimelineItemContext,
-                            "scm" => MenuLocation::ScmResourceStateContext,
-                            "debug" => MenuLocation::DebugVariablesContext,
-                            "testing" => MenuLocation::TestingItemContext,
-                            "terminal" => MenuLocation::TerminalContext,
-                            _ => MenuLocation::ViewItemContext,
-                        };
-                        self.open_context_menu_at(loc, mouse.position, None);
+                        match norm {
+                            "explorer" | "" => {
+                                self.open_explorer_context_menu_at(
+                                    regions.secondary_sidebar,
+                                    mouse.position,
+                                );
+                            }
+                            "scm" => {
+                                self.open_scm_context_menu_at(mouse.position);
+                            }
+                            other => {
+                                let loc = match other {
+                                    "timeline" => MenuLocation::TimelineItemContext,
+                                    "debug" => MenuLocation::DebugVariablesContext,
+                                    "testing" => MenuLocation::TestingItemContext,
+                                    "terminal" => MenuLocation::TerminalContext,
+                                    _ => MenuLocation::ViewItemContext,
+                                };
+                                self.open_context_menu_at(loc, mouse.position, None);
+                            }
+                        }
                         return EventResult::Consumed;
                     } else if self.layout.panel_visible && regions.panel.contains(mouse.position) {
                         self.focused_region = FocusedRegion::Panel;
@@ -4045,32 +4492,45 @@ impl View for WorkbenchView {
                             regions.panel.width(),
                             tab_h,
                         );
-                        let loc = if tab_bar_rect.contains(mouse.position) {
-                            MenuLocation::PanelTitle
+                        if tab_bar_rect.contains(mouse.position) {
+                            self.open_context_menu_at(
+                                MenuLocation::PanelTitle,
+                                mouse.position,
+                                None,
+                            );
                         } else {
-                            match ViewPlacementRegistry::normalize_view_id(
+                            let norm = ViewPlacementRegistry::normalize_view_id(
                                 &self.layout.active_panel_tab,
-                            ) {
-                                "terminal" => MenuLocation::TerminalContext,
-                                "scm" => MenuLocation::ScmResourceStateContext,
-                                "debug" => MenuLocation::DebugVariablesContext,
-                                "testing" => MenuLocation::TestingItemContext,
-                                _ => MenuLocation::ViewItemContext,
+                            );
+                            match norm {
+                                "explorer" => {
+                                    let content_rect = Self::panel_content_rect(regions.panel);
+                                    self.open_explorer_context_menu_at(
+                                        content_rect,
+                                        mouse.position,
+                                    );
+                                }
+                                "scm" => {
+                                    self.open_scm_context_menu_at(mouse.position);
+                                }
+                                other => {
+                                    let loc = match other {
+                                        "terminal" => MenuLocation::TerminalContext,
+                                        "debug" => MenuLocation::DebugVariablesContext,
+                                        "testing" => MenuLocation::TestingItemContext,
+                                        _ => MenuLocation::ViewItemContext,
+                                    };
+                                    self.open_context_menu_at(loc, mouse.position, None);
+                                }
                             }
-                        };
-                        self.open_context_menu_at(loc, mouse.position, None);
+                        }
                         return EventResult::Consumed;
                     } else if regions.editor_area.contains(mouse.position) {
                         let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                         self.focused_region = FocusedRegion::Editor;
                         self.secondary_sidebar_focused = false;
                         if self.editor_area.tab_bar_contains(eff_editor_rect, mouse.position) {
-                            let _ = self.editor_area.handle_event(event, eff_editor_rect);
-                            self.open_context_menu_at(
-                                MenuLocation::EditorTitleContext,
-                                mouse.position,
-                                None,
-                            );
+                            self.open_tab_context_menu_at(eff_editor_rect, mouse.position);
                         } else {
                             let in_gutter = self
                                 .editor_area
@@ -4519,25 +4979,40 @@ impl View for WorkbenchView {
                 }
             }
             InputEvent::MouseMove(mouse) => {
+                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 if let Some(sash) = self.active_sash {
+                    let _ = self.clear_editor_tab_hover(eff_editor_rect);
                     self.update_sash_drag(sash, mouse.position, bounds);
                     return EventResult::Consumed;
                 }
                 if self.explorer.drag_state.is_some() {
+                    let _ = self.clear_editor_tab_hover(eff_editor_rect);
                     let _ = self.explorer.handle_event(event, regions.sidebar);
                     return EventResult::Consumed;
                 }
                 if self.search_view.is_dragging() {
-                    return self.search_view.handle_event(event, regions.sidebar);
+                    let hover_res = self.clear_editor_tab_hover(eff_editor_rect);
+                    let res = self.search_view.handle_event(event, regions.sidebar);
+                    return if res == EventResult::Consumed || hover_res == EventResult::Consumed {
+                        EventResult::Consumed
+                    } else {
+                        EventResult::Ignored
+                    };
                 }
                 if self.scm_view.is_dragging_input() {
+                    let _ = self.clear_editor_tab_hover(eff_editor_rect);
                     let _ = self.scm_view.handle_event(event, regions.sidebar);
                     return EventResult::Consumed;
                 }
                 if self.extensions_view.is_search_dragging() {
+                    let hover_res = self.clear_editor_tab_hover(eff_editor_rect);
                     let res = self.extensions_view.handle_event(event, regions.sidebar);
                     self.process_extensions_action();
-                    return res;
+                    return if res == EventResult::Consumed || hover_res == EventResult::Consumed {
+                        EventResult::Consumed
+                    } else {
+                        EventResult::Ignored
+                    };
                 }
                 if self.layout.sidebar_visible
                     && matches!(
@@ -4548,20 +5023,31 @@ impl View for WorkbenchView {
                 {
                     let res = self.search_view.handle_event(event, regions.sidebar);
                     if regions.sidebar.contains(mouse.position) {
-                        return res;
+                        let hover_res = self.clear_editor_tab_hover(eff_editor_rect);
+                        return if res == EventResult::Consumed || hover_res == EventResult::Consumed
+                        {
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        };
                     }
                 }
-                let (_, eff_editor_rect) = self.split_trust_banner_rect(regions.editor_area);
                 let dragging = self.editor_area.is_minimap_or_sash_dragging();
                 if !dragging && eff_editor_rect.contains(mouse.position) {
                     if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect) {
-                        return res;
+                        let hover_res = self.clear_editor_tab_hover(eff_editor_rect);
+                        return if res == EventResult::Consumed || hover_res == EventResult::Consumed
+                        {
+                            EventResult::Consumed
+                        } else {
+                            EventResult::Ignored
+                        };
                     }
                 }
                 if dragging || eff_editor_rect.contains(mouse.position) {
                     self.editor_area.handle_event(event, eff_editor_rect)
                 } else {
-                    EventResult::Ignored
+                    self.clear_editor_tab_hover(eff_editor_rect)
                 }
             }
             InputEvent::MouseUp(mouse) => {
@@ -6277,5 +6763,439 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_scm_right_click_targets_row_and_group_across_containers_without_polluting_keys() {
+        use crate::scm::ScmClickTarget;
+        use rustcode_platform::render::MouseEvent;
+        use rustcode_protocols::git::{GitStatusEntry, GitStatusKind, ScmRepository};
+
+        let root = std::env::temp_dir().join("rc_wb_scm_unit_repo");
+        let mut repo = ScmRepository::empty(root.clone());
+        repo.current_branch.name = "main".to_string();
+        repo.staged.push(GitStatusEntry {
+            path: PathBuf::from("staged.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: true,
+        });
+        repo.changes.push(GitStatusEntry {
+            path: PathBuf::from("dirty.rs"),
+            status: GitStatusKind::Modified,
+            is_staged: false,
+        });
+        repo.untracked.push(GitStatusEntry {
+            path: PathBuf::from("fresh.rs"),
+            status: GitStatusKind::Untracked,
+            is_staged: false,
+        });
+
+        let mut wb = WorkbenchView::new();
+        let global_ctx = ContextKeyService::new();
+        wb.cached_context_keys = Some(global_ctx.clone());
+        wb.scm_view = ScmView::new(repo);
+        wb.layout.set_sidebar_view("scm");
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let font = FontMetrics::default_monospace();
+        wb.render(bounds, &theme, &font, &mut Scene::new());
+
+        let center = |r: Rect| Point::new(r.min_x() + r.width() * 0.5, r.min_y() + r.height() * 0.5);
+        let menu_cmds = |wb: &WorkbenchView| -> Vec<String> {
+            wb.context_menu
+                .entries
+                .iter()
+                .filter_map(|e| match e {
+                    MenuDisplayEntry::Item { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // 1. Staged row -> Unstage Changes, never Stage/Discard, global ctx untouched
+        let staged_pt = center(
+            wb.scm_view
+                .target_rect(ScmClickTarget::RowStaged(0))
+                .expect("staged row"),
+        );
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(staged_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(wb.context_menu.is_open);
+        assert_eq!(wb.context_menu.location, "scm/resourceState/context");
+        assert_eq!(wb.context_menu.context_scm_group.as_deref(), Some("index"));
+        assert_eq!(wb.context_menu.context_path, Some(root.join("staged.rs")));
+        let staged_cmds = menu_cmds(&wb);
+        assert!(staged_cmds.iter().any(|c| c == "git.unstage"));
+        assert!(!staged_cmds.iter().any(|c| c == "git.stage"));
+        assert!(!staged_cmds.iter().any(|c| c == "git.clean"));
+        assert_eq!(global_ctx.get("scmResourceGroup"), None);
+        wb.context_menu.close();
+
+        // 2. Working tree row -> Stage & Discard, never Unstage
+        let dirty_pt = center(
+            wb.scm_view
+                .target_rect(ScmClickTarget::RowChanges(0))
+                .expect("changes row"),
+        );
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(dirty_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(wb.context_menu.is_open);
+        assert_eq!(
+            wb.context_menu.context_scm_group.as_deref(),
+            Some("workingTree")
+        );
+        assert_eq!(wb.context_menu.context_path, Some(root.join("dirty.rs")));
+        let dirty_cmds = menu_cmds(&wb);
+        assert!(dirty_cmds.iter().any(|c| c == "git.stage"));
+        assert!(dirty_cmds.iter().any(|c| c == "git.clean"));
+        assert!(!dirty_cmds.iter().any(|c| c == "git.unstage"));
+        wb.context_menu.close();
+
+        // 3. Staged section header -> scm/resourceGroup/context with Unstage All
+        let staged_hdr_pt = center(
+            wb.scm_view
+                .target_rect(ScmClickTarget::ToggleStaged)
+                .expect("staged header"),
+        );
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(staged_hdr_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(wb.context_menu.is_open);
+        assert_eq!(wb.context_menu.location, "scm/resourceGroup/context");
+        assert_eq!(menu_cmds(&wb), vec!["git.unstageAll".to_string()]);
+        wb.context_menu.close();
+
+        // 4. Right-clicking commit input does not open a resource context menu
+        let commit_pt = center(
+            wb.scm_view
+                .target_rect(ScmClickTarget::CommitInput)
+                .expect("commit input"),
+        );
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(commit_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(!wb.context_menu.is_open);
+
+        // 5. SCM placed in secondary sidebar uses the same row targeting
+        wb.layout.mutate(|l| {
+            l.sidebar_visible = false;
+            l.secondary_sidebar_visible = true;
+            l.active_secondary_sidebar_view = "scm".to_string();
+        });
+        wb.render(bounds, &theme, &font, &mut Scene::new());
+        let sec_staged_pt = center(
+            wb.scm_view
+                .target_rect(ScmClickTarget::RowStaged(0))
+                .expect("secondary sidebar staged row"),
+        );
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(sec_staged_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(wb.context_menu.is_open);
+        assert_eq!(wb.context_menu.location, "scm/resourceState/context");
+        assert_eq!(wb.context_menu.context_scm_group.as_deref(), Some("index"));
+        assert!(menu_cmds(&wb).iter().any(|c| c == "git.unstage"));
+
+        // 6. Dismissing the SCM context menu via Escape clears scm_view.context_target
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::KeyEvent;
+        assert!(wb.scm_view.context_target().is_some());
+        wb.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(!wb.context_menu.is_open);
+        assert!(wb.scm_view.context_target().is_none());
+    }
+
+    #[test]
+    fn test_tab_right_click_preserves_inactive_tab_target_and_dynamic_pin() {
+        use rustcode_platform::render::MouseEvent;
+
+        let mut wb = WorkbenchView::new();
+        let global_ctx = ContextKeyService::new();
+        global_ctx.set_bool("activeEditorIsPinned", false);
+        wb.cached_context_keys = Some(global_ctx.clone());
+        wb.ui_font_metrics = Some(FontMetrics::new("Segoe UI", 12.0));
+
+        let gid = wb.editor_area.model.active_group_id();
+        wb.editor_area
+            .open_file("file:///proj/a.rs", "a.rs", "fn a() {}\n", false);
+        wb.editor_area.pin_tab_in_group(gid, 0);
+        wb.editor_area
+            .open_file("file:///proj/b.rs", "b.rs", "fn b() {}\n", false);
+        assert_eq!(wb.editor_area.model.current_group_ref().active_tab_index, Some(1));
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let theme = WorkbenchThemeStyles::dark_default();
+        let mono_font = FontMetrics::default_monospace();
+        wb.render(bounds, &theme, &mono_font, &mut Scene::new());
+
+        let regions = wb.compute_regions(bounds);
+        let (_, eff_editor_rect) = wb.split_trust_banner_rect(regions.editor_area);
+        let ui_font = wb.effective_ui_font_metrics(&mono_font);
+        let tab_rects = wb
+            .editor_area
+            .tab_rects_for_group(gid, eff_editor_rect, &ui_font);
+        let (_, tab0_rect, _) = tab_rects[0];
+        let (_, tab1_rect, _) = tab_rects[1];
+
+        let menu_cmds = |wb: &WorkbenchView| -> Vec<String> {
+            wb.context_menu
+                .entries
+                .iter()
+                .filter_map(|e| match e {
+                    MenuDisplayEntry::Item { command, .. } => Some(command.clone()),
+                    _ => None,
+                })
+                .collect()
+        };
+
+        // Right-click inactive pinned tab 0: keeps tab 1 active, captures tab 0, shows Unpin
+        let pt0 = Point::new(tab0_rect.min_x() + 6.0, tab0_rect.min_y() + 10.0);
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(pt0, MouseButton::Right)),
+            bounds,
+        );
+        assert!(wb.context_menu.is_open);
+        assert_eq!(wb.context_menu.location, "editor/title/context");
+        assert_eq!(
+            wb.editor_area.model.current_group_ref().active_tab_index,
+            Some(1),
+            "right-clicking an inactive tab must not switch the active editor"
+        );
+        let target0 = wb
+            .context_menu
+            .context_tab
+            .as_ref()
+            .expect("captured tab target");
+        assert_eq!(target0.group_id, gid);
+        assert_eq!(target0.tab_index, 0);
+        assert_eq!(target0.uri, "file:///proj/a.rs");
+        assert!(target0.is_pinned);
+        assert!(target0.path.is_some());
+        let cmds0 = menu_cmds(&wb);
+        assert!(cmds0.iter().any(|c| c == "workbench.action.unpinEditor"));
+        assert!(!cmds0.iter().any(|c| c == "workbench.action.pinEditor"));
+        assert_eq!(
+            global_ctx.get("activeEditorIsPinned"),
+            Some(serde_json::json!(false)),
+            "scoped menu context must not mutate global activeEditorIsPinned"
+        );
+        wb.context_menu.close();
+
+        // Right-click active unpinned tab 1: captures tab 1, shows Pin
+        let pt1 = Point::new(tab1_rect.min_x() + 6.0, tab1_rect.min_y() + 10.0);
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(pt1, MouseButton::Right)),
+            bounds,
+        );
+        assert!(wb.context_menu.is_open);
+        let target1 = wb
+            .context_menu
+            .context_tab
+            .as_ref()
+            .expect("captured active tab target");
+        assert_eq!(target1.tab_index, 1);
+        assert!(!target1.is_pinned);
+        let cmds1 = menu_cmds(&wb);
+        assert!(cmds1.iter().any(|c| c == "workbench.action.pinEditor"));
+        assert!(!cmds1.iter().any(|c| c == "workbench.action.unpinEditor"));
+        wb.context_menu.close();
+
+        // Overflow tabs + locked group: hit_test_tab_at & right-click exclude title actions,
+        // lock badge, and horizontal scroll buttons (never hitting occluded tabs underneath).
+        for i in 0..16 {
+            wb.editor_area.open_file(
+                &format!("file:///proj/long_overflow_tab_name_{i}.rs"),
+                &format!("long_overflow_tab_name_{i}.rs"),
+                "",
+                false,
+            );
+        }
+        wb.editor_area.lock_group(gid);
+        wb.render(bounds, &theme, &mono_font, &mut Scene::new());
+
+        let title_action_pt = Point::new(eff_editor_rect.max_x() - 14.0, eff_editor_rect.min_y() + 12.0);
+        assert!(wb.hit_test_tab_at(eff_editor_rect, title_action_pt).is_none());
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(title_action_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(!wb.context_menu.is_open);
+
+        let lock_rect = wb
+            .editor_area
+            .lock_badge_rect_for_group(gid, eff_editor_rect)
+            .expect("lock badge rect");
+        let lock_pt = Point::new(lock_rect.min_x() + 4.0, lock_rect.min_y() + 8.0);
+        assert!(wb.hit_test_tab_at(eff_editor_rect, lock_pt).is_none());
+
+        let (left_btn, right_btn) = wb
+            .editor_area
+            .tab_scroll_button_rects(gid, eff_editor_rect, &ui_font)
+            .expect("overflow tab scroll buttons");
+        let left_pt = Point::new(left_btn.min_x() + 4.0, left_btn.min_y() + 8.0);
+        let right_pt = Point::new(right_btn.min_x() + 4.0, right_btn.min_y() + 8.0);
+        assert!(wb.hit_test_tab_at(eff_editor_rect, left_pt).is_none());
+        assert!(wb.hit_test_tab_at(eff_editor_rect, right_pt).is_none());
+        wb.handle_event(
+            &InputEvent::MouseDown(MouseEvent::new(left_pt, MouseButton::Right)),
+            bounds,
+        );
+        assert!(!wb.context_menu.is_open);
+    }
+
+    #[test]
+    fn test_focus_helpers_input_and_files_explorer_across_regions() {
+        use crate::explorer::ExplorerInputMode;
+
+        let mut wb = WorkbenchView::new();
+        wb.workspace
+            .add_folder(PathBuf::from("/workspace/root"), Some("root".to_string()));
+
+        // Explorer tree focused -> filesExplorerFocus true, inputFocus false, foldersViewVisible true
+        wb.focused_region = FocusedRegion::Sidebar;
+        wb.secondary_sidebar_focused = false;
+        wb.layout.mutate(|l| {
+            l.sidebar_visible = true;
+            l.active_sidebar_view = "explorer".to_string();
+        });
+        assert!(wb.is_files_explorer_focused());
+        assert!(!wb.is_input_focused());
+        assert!(wb.is_folders_view_visible());
+
+        // Workspace root vs child selection
+        wb.explorer.model.selected_path = Some(PathBuf::from("/workspace/root"));
+        assert!(wb.is_explorer_resource_root());
+        wb.explorer.model.selected_path = Some(PathBuf::from("/workspace/root/main.rs"));
+        assert!(!wb.is_explorer_resource_root());
+
+        // Hiding folders section flips foldersViewVisible
+        wb.explorer.show_folders = false;
+        assert!(!wb.is_folders_view_visible());
+        wb.explorer.show_folders = true;
+
+        // Inline Explorer input blocks filesExplorerFocus and raises inputFocus
+        wb.explorer.input_mode = ExplorerInputMode::NewFile {
+            target_dir: PathBuf::from("/workspace/root"),
+            buffer: "new.rs".to_string(),
+            error: None,
+        };
+        assert!(!wb.is_files_explorer_focused());
+        assert!(wb.is_input_focused());
+        wb.explorer.input_mode = ExplorerInputMode::None;
+
+        // Explorer filter bar also counts as inputFocus
+        wb.explorer.open_filter();
+        assert!(!wb.is_files_explorer_focused());
+        assert!(wb.is_input_focused());
+        wb.explorer.close_filter();
+
+        // Search sidebar inputs raise inputFocus and never filesExplorerFocus
+        wb.layout.set_sidebar_view("search");
+        for focus in [
+            SearchInputFocus::Query,
+            SearchInputFocus::Replace,
+            SearchInputFocus::Include,
+            SearchInputFocus::Exclude,
+        ] {
+            wb.search_view.focused_input = focus;
+            assert!(!wb.is_files_explorer_focused());
+            assert!(wb.is_input_focused());
+        }
+        wb.search_view.focused_input = SearchInputFocus::Results;
+        assert!(!wb.is_input_focused());
+
+        // SCM commit box
+        wb.layout.set_sidebar_view("scm");
+        wb.scm_view.commit_input_focused = true;
+        assert!(!wb.is_files_explorer_focused());
+        assert!(wb.is_input_focused());
+        wb.scm_view.commit_input_focused = false;
+        assert!(!wb.is_input_focused());
+
+        // Extensions search box
+        wb.layout.set_sidebar_view("extensions");
+        wb.extensions_view.search_focused = true;
+        assert!(wb.is_input_focused());
+        wb.extensions_view.search_focused = false;
+
+        // Debug inline editors (watch / variable / function breakpoint)
+        wb.layout.set_sidebar_view("debug");
+        assert!(!wb.is_input_focused());
+        wb.debug_sidebar.watch.add_input_active = true;
+        assert!(wb.is_input_focused());
+        wb.debug_sidebar.watch.add_input_active = false;
+        wb.debug_sidebar.editing_variable = Some((1, "count".to_string()));
+        assert!(wb.is_input_focused());
+        wb.debug_sidebar.editing_variable = None;
+        wb.debug_sidebar.breakpoints_state.adding_function_bp = true;
+        assert!(wb.is_input_focused());
+        wb.debug_sidebar.breakpoints_state.adding_function_bp = false;
+
+        // Secondary sidebar Explorer focus respects visibility
+        wb.secondary_sidebar_focused = true;
+        wb.layout.mutate(|l| {
+            l.secondary_sidebar_visible = true;
+            l.active_secondary_sidebar_view = "explorer".to_string();
+        });
+        assert!(wb.is_files_explorer_focused());
+        wb.layout.mutate(|l| l.secondary_sidebar_visible = false);
+        assert!(!wb.is_files_explorer_focused());
+        wb.secondary_sidebar_focused = false;
+
+        // Panel inputs (problems filter, output filter, debug console, terminal)
+        wb.focused_region = FocusedRegion::Panel;
+        wb.layout.mutate(|l| {
+            l.panel_visible = true;
+            l.active_panel_tab = "problems".to_string();
+        });
+        assert!(!wb.is_input_focused());
+        wb.problems_panel.filter_focused = true;
+        assert!(wb.is_input_focused());
+        wb.problems_panel.filter_focused = false;
+
+        wb.layout.mutate(|l| l.active_panel_tab = "output".to_string());
+        wb.output_panel.filter.focused = true;
+        assert!(wb.is_input_focused());
+        wb.output_panel.filter.focused = false;
+
+        wb.layout
+            .mutate(|l| l.active_panel_tab = "debug_console".to_string());
+        wb.debug_console.filter_focused = true;
+        assert!(wb.is_input_focused());
+        wb.debug_console.filter_focused = false;
+        wb.debug_console.input_focused = true;
+        assert!(wb.is_input_focused());
+        wb.debug_console.input_focused = false;
+
+        wb.layout
+            .mutate(|l| l.active_panel_tab = "terminal".to_string());
+        wb.terminal_panel.is_focused = false;
+        wb.terminal_panel.find.open = true;
+        assert!(wb.is_input_focused());
+        wb.terminal_panel.find.open = false;
+        wb.terminal_panel.tabs_sidebar.inline_rename_id = Some("term-1".to_string());
+        assert!(wb.is_input_focused());
+        wb.terminal_panel.tabs_sidebar.inline_rename_id = None;
+        assert!(!wb.is_input_focused());
+
+        // Command palette overrides filesExplorerFocus and raises inputFocus
+        wb.focused_region = FocusedRegion::Sidebar;
+        wb.layout.set_sidebar_view("explorer");
+        assert!(wb.is_files_explorer_focused());
+        wb.is_command_palette_open = true;
+        assert!(wb.is_input_focused());
+        assert!(!wb.is_files_explorer_focused());
+        wb.is_command_palette_open = false;
     }
 }

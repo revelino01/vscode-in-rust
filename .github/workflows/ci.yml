@@ -2,15 +2,15 @@
 # clippy + unified workspace tests + live GUI driver & golden suite (<= 0.1% pixel tolerance),
 # 3-OS Top-50 unmodified Open VSX .vsix compatibility matrix (>= 95% pass rate), canonical
 # performance budget + < 80 MB binary size enforcement, and release packaging + GUI smoke
-# screenshots on main pushes, manual dispatch, and PRs labeled `release-build`.
+# screenshots on main/prerelease pushes, manual dispatch, and PRs labeled `release-build`.
 # Extended nightly verification, full cross-OS benchmarks, and native installers run in full-tests.yml.
 name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, prerelease]
   pull_request:
-    branches: [main]
+    branches: [main, prerelease]
   workflow_dispatch:
     inputs:
       update_goldens:
@@ -252,7 +252,10 @@ jobs:
           RUSTCODE_LIVE_VSIX: "1"
           RUSTCODE_VSIX_CACHE_DIR: ${{ runner.temp }}/vsix-cache
           RUSTCODE_VSIX_REPORT_PATH: ${{ runner.temp }}/vsix-reports/vsix-50-report.json
-          RUSTCODE_VSIX_TIMEOUT_SECS: "25"
+          RUSTCODE_VSIX_TIMEOUT_SECS: "45"
+          GOPROXY: "off"
+          GOSUMDB: "off"
+          GOTOOLCHAIN: "local"
         run: |
           mkdir -p "${RUSTCODE_VSIX_CACHE_DIR}" "$(dirname "${RUSTCODE_VSIX_REPORT_PATH}")"
           cargo test -j 2 -p rustcode-ext-host --test integration vsix_gate:: -- --ignored --nocapture

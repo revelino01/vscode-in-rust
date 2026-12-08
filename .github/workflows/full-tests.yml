@@ -291,6 +291,10 @@ jobs:
         run: node scripts/gui-test.js --syntax-check
 
       - name: Run live GUI E2E and golden suite
+        # GitHub-hosted VM runners lack dedicated hardware GPUs; mirror ci.yml so
+        # software-rendered frame timing uses the documented 500 ms CI ceiling.
+        env:
+          RUSTCODE_SOFTWARE_RENDERER: "1"
         run: node scripts/gui-test.js
 
       - name: Upload GUI reports and screenshots

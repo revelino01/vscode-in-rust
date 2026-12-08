@@ -690,6 +690,11 @@ fn bench_open_1mb_file(tmp_root: &Path, report: &mut BudgetReport) {
 }
 
 fn bench_workspace_search_100k(tmp_root: &Path, report: &mut BudgetReport) {
+    // Prevent macOS Spotlight (`mdworker`) from concurrently indexing the freshly
+    // generated 100K-file temporary benchmark fixture during timed search runs.
+    #[cfg(target_os = "macos")]
+    let _ = fs::write(tmp_root.join(".metadata_never_index"), b"");
+
     let total_files = parse_env_usize("RUSTCODE_PERF_SEARCH_FILES", 100_000);
     let tree_root = tmp_root.join("search_tree");
     fs::create_dir_all(&tree_root).expect("create search_tree root");

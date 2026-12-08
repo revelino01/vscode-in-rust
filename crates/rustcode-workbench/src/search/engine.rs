@@ -11,12 +11,16 @@ use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher as NucleoMatcher, Utf32Str};
 use rustcode_platform::configuration::ConfigurationService;
 use serde_json::Value;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+#[cfg(any(windows, unix))]
+use std::sync::Condvar;
+use std::sync::Mutex;
 
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
@@ -1752,6 +1756,7 @@ fn build_workspace_walker(
     let mut builder = WalkBuilder::new(root);
     builder
         .hidden(!include_hidden)
+        .ignore(use_gitignore)
         .git_ignore(use_gitignore)
         .git_global(false)
         .git_exclude(use_gitignore)
@@ -1761,6 +1766,39 @@ fn build_workspace_walker(
         builder.overrides(overrides);
     }
     builder
+}
+
+fn normalize_rel_path_for_glob(rel: &Path) -> Cow<'_, Path> {
+    #[cfg(windows)]
+    {
+        let lossy = rel.to_string_lossy();
+        if lossy.contains('\\') {
+            return Cow::Owned(PathBuf::from(lossy.replace('\\', "/")));
+        }
+    }
+    Cow::Borrowed(rel)
+}
+
+fn should_include_relative_path(
+    rel: &Path,
+    file_exclude_overrides: Option<&Override>,
+    include_overrides: Option<&Override>,
+) -> bool {
+    if file_exclude_overrides.is_none() && include_overrides.is_none() {
+        return true;
+    }
+    let norm = normalize_rel_path_for_glob(rel);
+    if let Some(exc) = file_exclude_overrides {
+        if exc.matched(norm.as_ref(), false).is_ignore() {
+            return false;
+        }
+    }
+    if let Some(inc) = include_overrides {
+        if !inc.matched(norm.as_ref(), false).is_whitelist() {
+            return false;
+        }
+    }
+    true
 }
 
 fn should_include_workspace_path(
@@ -1773,18 +1811,7 @@ fn should_include_workspace_path(
         return true;
     }
     let rel = path.strip_prefix(folder_root).unwrap_or(path);
-    let rel_norm = rel.to_string_lossy().replace('\\', "/");
-    if let Some(exc) = file_exclude_overrides {
-        if exc.matched(Path::new(&rel_norm), false).is_ignore() {
-            return false;
-        }
-    }
-    if let Some(inc) = include_overrides {
-        if !inc.matched(Path::new(&rel_norm), false).is_whitelist() {
-            return false;
-        }
-    }
-    true
+    should_include_relative_path(rel, file_exclude_overrides, include_overrides)
 }
 
 fn collect_matching_workspace_files(
@@ -1821,121 +1848,266 @@ fn collect_matching_workspace_files(
     Ok(files)
 }
 
-struct FolderSearchVisitorBuilder<'s> {
-    folder: &'s WorkspaceFolder,
-    matcher: &'s grep_regex::RegexMatcher,
-    multiline: bool,
-    context_before: usize,
-    context_after: usize,
-    file_exclude_overrides: Option<&'s Override>,
-    include_overrides: Option<&'s Override>,
-    dirty_disk_paths: &'s [PathBuf],
-    budget: usize,
-    approx_matches: Arc<AtomicUsize>,
-    cancelled: Option<&'s AtomicBool>,
-    collected: Arc<Mutex<Vec<FileSearchResult>>>,
-}
+/// Fixed per-worker read buffer for single-syscall reads of small source files.
+const SMALL_FILE_BUF_LEN: usize = 64 * 1024;
 
-impl<'s> ParallelVisitorBuilder<'s> for FolderSearchVisitorBuilder<'s> {
-    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
-        Box::new(FolderSearchVisitor {
-            folder: self.folder,
-            matcher: self.matcher,
-            multiline: self.multiline,
-            context_before: self.context_before,
-            context_after: self.context_after,
-            file_exclude_overrides: self.file_exclude_overrides,
-            include_overrides: self.include_overrides,
-            dirty_disk_paths: self.dirty_disk_paths,
-            budget: self.budget,
-            approx_matches: Arc::clone(&self.approx_matches),
-            cancelled: self.cancelled,
-            collected: Arc::clone(&self.collected),
-            searcher: SearcherBuilder::new()
-                .binary_detection(BinaryDetection::quit(b'\x00'))
-                .line_number(true)
-                .multi_line(self.multiline)
-                .build(),
-            local_results: Vec::new(),
-        })
+fn search_worker_threads() -> usize {
+    let cpus = std::thread::available_parallelism().map_or(4, |n| n.get());
+    #[cfg(windows)]
+    {
+        // Windows NTFS file-open/read operations spend significant wall time waiting in
+        // kernel/minifilter I/O paths; modest oversubscription keeps all cores utilized.
+        cpus.saturating_mul(3).clamp(4, 16)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // On macOS APFS each worker traverses disjoint directories via `openat`; 2x threads
+        // overlaps per-file syscall latency on low-core runners without root-vnode contention.
+        cpus.saturating_mul(2).clamp(4, 12)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        cpus.clamp(2, 12)
     }
 }
 
-struct FolderSearchVisitor<'s> {
+#[inline]
+fn has_text_bom(data: &[u8]) -> bool {
+    data.first().is_some_and(|&b| b >= 0xEF)
+        && (data.starts_with(b"\xEF\xBB\xBF")
+            || data.starts_with(b"\xFF\xFE")
+            || data.starts_with(b"\xFE\xFF"))
+}
+
+#[derive(Clone, Copy)]
+enum AsciiAnchor {
+    Single(u8),
+    Pair(u8, u8),
+}
+
+/// Zero-false-negative SIMD literal prefilter applied to complete, non-BOM byte slices
+/// before invoking `grep-searcher` / `RegexMatcher`.
+enum LiteralPrefilter {
+    None,
+    Exact {
+        finder: memchr::memmem::Finder<'static>,
+        /// Minimum file byte length across both UTF-8 and UTF-16 (with 2-byte BOM).
+        /// For 3-byte UTF-8 chars (e.g. `"日本語"`, 9 UTF-8 bytes), UTF-16 + BOM is only
+        /// `2 + 3 * 2 = 8` bytes, so using UTF-8 length alone would drop valid UTF-16 matches.
+        min_file_bytes: usize,
+    },
+    AsciiCaseInsensitive {
+        needle_lower: Vec<u8>,
+        anchor: AsciiAnchor,
+        anchor_idx: usize,
+        has_special_fold: bool,
+    },
+}
+
+fn ascii_anchor_rarity(lower: u8) -> u8 {
+    match lower {
+        // Letters with non-ASCII Unicode case-fold interactions (`k`<->U+212A, `s`<->U+017F,
+        // `i` conservatively excluded for dotted/dotless I) are not used as unconditional anchors.
+        b'i' | b'k' | b's' => 0,
+        b'z' | b'q' | b'x' | b'j' => 175,
+        b'v' | b'w' | b'y' | b'b' => 160,
+        b'g' | b'h' | b'm' | b'p' | b'f' => 145,
+        b'c' | b'u' | b'd' | b'l' => 125,
+        b'r' | b'n' | b'o' | b't' | b'a' | b'e' => 105,
+        b'2'..=b'9' => 225,
+        b'0' => 215,
+        b'1' => 205,
+        b'_' | b'.' | b'-' | b'/' | b':' => 190,
+        b' ' | b'\t' | b'(' | b')' | b'{' | b'}' | b',' | b';' => 80,
+        _ => 245,
+    }
+}
+
+impl LiteralPrefilter {
+    fn from_query(query: &SearchQuery, multiline: bool) -> Self {
+        if query.is_regex || multiline || query.query.is_empty() {
+            return Self::None;
+        }
+        let case_insensitive = if query.smart_case && !query.match_case {
+            !query.query.chars().any(char::is_uppercase)
+        } else {
+            !query.match_case
+        };
+        if !case_insensitive {
+            let min_file_bytes = if query.query.is_ascii() {
+                query.query.len()
+            } else {
+                query
+                    .query
+                    .len()
+                    .min(2 + query.query.encode_utf16().count() * 2)
+            };
+            return Self::Exact {
+                finder: memchr::memmem::Finder::new(query.query.as_bytes()).into_owned(),
+                min_file_bytes,
+            };
+        }
+        if !query.query.is_ascii() {
+            return Self::None;
+        }
+        let needle_lower: Vec<u8> = query
+            .query
+            .bytes()
+            .map(|b| b.to_ascii_lowercase())
+            .collect();
+        let has_special_fold = needle_lower
+            .iter()
+            .any(|&b| matches!(b, b'i' | b'k' | b's'));
+        let mut best: Option<(u8, usize, AsciiAnchor)> = None;
+        for (idx, &b) in needle_lower.iter().enumerate() {
+            let rank = ascii_anchor_rarity(b);
+            if rank == 0 {
+                continue;
+            }
+            let anchor = if b.is_ascii_alphabetic() {
+                AsciiAnchor::Pair(b, b.to_ascii_uppercase())
+            } else {
+                AsciiAnchor::Single(b)
+            };
+            if best.is_none_or(|(best_rank, _, _)| rank > best_rank) {
+                best = Some((rank, idx, anchor));
+            }
+        }
+        match best {
+            Some((_, anchor_idx, anchor)) => Self::AsciiCaseInsensitive {
+                needle_lower,
+                anchor,
+                anchor_idx,
+                has_special_fold,
+            },
+            None => Self::None,
+        }
+    }
+
+    /// Lower bound on UTF-8 (and UTF-16 BOM) file byte length required for any match.
+    #[inline]
+    fn min_match_bytes(&self) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Exact { min_file_bytes, .. } => *min_file_bytes,
+            // Every ASCII char expands to >= 1 byte in UTF-8 (including U+212A = 3 bytes,
+            // U+017F = 2 bytes) and 2 bytes per code unit (+2 byte BOM) in UTF-16.
+            Self::AsciiCaseInsensitive { needle_lower, .. } => needle_lower.len(),
+        }
+    }
+
+    /// Returns `false` only when `data` (assumed to have no UTF-8/UTF-16 BOM) is mathematically
+    /// guaranteed to contain zero matches.
+    #[inline]
+    fn may_match(&self, data: &[u8]) -> bool {
+        match self {
+            Self::None => true,
+            Self::Exact { finder, .. } => {
+                data.len() >= finder.needle().len() && finder.find(data).is_some()
+            }
+            Self::AsciiCaseInsensitive {
+                needle_lower,
+                anchor,
+                anchor_idx,
+                has_special_fold,
+            } => {
+                let n = needle_lower.len();
+                if data.len() < n {
+                    return false;
+                }
+                let anchor_idx = *anchor_idx;
+                let tail = n - 1 - anchor_idx;
+                let search_end = data.len() - tail;
+                let mut pos = anchor_idx;
+                while pos < search_end {
+                    let rel = match *anchor {
+                        AsciiAnchor::Single(b) => memchr::memchr(b, &data[pos..search_end]),
+                        AsciiAnchor::Pair(lo, hi) => {
+                            memchr::memchr2(lo, hi, &data[pos..search_end])
+                        }
+                    };
+                    let Some(off) = rel else {
+                        return false;
+                    };
+                    let hit = pos + off;
+                    let start = hit - anchor_idx;
+                    if data[start..start + n].eq_ignore_ascii_case(needle_lower) {
+                        return true;
+                    }
+                    // If the query contains `i`/`k`/`s` and the file has non-ASCII UTF-8 bytes,
+                    // delegate to `grep-regex` so Unicode case folds (`K`, `ſ`) are never missed.
+                    if *has_special_fold && !data.is_ascii() {
+                        return true;
+                    }
+                    pos = hit + 1;
+                }
+                false
+            }
+        }
+    }
+}
+
+struct FastSearchContext<'s> {
     folder: &'s WorkspaceFolder,
     matcher: &'s grep_regex::RegexMatcher,
+    prefilter: &'s LiteralPrefilter,
     multiline: bool,
+    #[cfg(any(windows, unix))]
+    include_hidden: bool,
     context_before: usize,
     context_after: usize,
     file_exclude_overrides: Option<&'s Override>,
     include_overrides: Option<&'s Override>,
     dirty_disk_paths: &'s [PathBuf],
     budget: usize,
-    approx_matches: Arc<AtomicUsize>,
+    approx_matches: AtomicUsize,
     cancelled: Option<&'s AtomicBool>,
-    collected: Arc<Mutex<Vec<FileSearchResult>>>,
-    searcher: grep_searcher::Searcher,
-    local_results: Vec<FileSearchResult>,
 }
 
-impl ParallelVisitor for FolderSearchVisitor<'_> {
-    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
-        if self.cancelled.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return WalkState::Quit;
-        }
-        let current_total = self.approx_matches.load(Ordering::Relaxed);
-        if current_total >= self.budget {
-            return WalkState::Quit;
-        }
-        let Ok(entry) = entry else {
-            return WalkState::Continue;
-        };
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            return WalkState::Continue;
-        }
-        let path = entry.into_path();
-        if self
-            .dirty_disk_paths
-            .iter()
-            .any(|dirty| rustcode_platform::paths_equivalent(dirty, &path))
-        {
-            return WalkState::Continue;
-        }
-        if !should_include_workspace_path(
-            &self.folder.path,
-            &path,
-            self.file_exclude_overrides,
-            self.include_overrides,
-        ) {
-            return WalkState::Continue;
-        }
+impl FastSearchContext<'_> {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.is_some_and(|c| c.load(Ordering::Relaxed))
+    }
 
-        let remaining = self.budget.saturating_sub(current_total);
-        let mut file_matches = Vec::new();
-        let multiline = self.multiline;
-        let search_res = self.searcher.search_path(
-            self.matcher,
-            &path,
-            UTF8(|line_number, block| {
-                let keep_going = extract_matches_from_block(
-                    line_number as usize,
-                    block,
-                    self.matcher,
-                    multiline,
-                    remaining,
-                    &mut file_matches,
-                );
-                Ok(keep_going)
-            }),
-        );
+    #[inline]
+    fn remaining_budget(&self) -> usize {
+        self.budget
+            .saturating_sub(self.approx_matches.load(Ordering::Relaxed))
+    }
 
-        // Skip unreadable or invalid-UTF-8 files cleanly without aborting the workspace search.
-        if search_res.is_err() || file_matches.is_empty() {
-            return WalkState::Continue;
+    #[inline]
+    fn should_stop(&self) -> bool {
+        self.is_cancelled() || self.approx_matches.load(Ordering::Relaxed) >= self.budget
+    }
+
+    #[inline]
+    fn is_dirty_disk_path(&self, full_path: &Path) -> bool {
+        !self.dirty_disk_paths.is_empty()
+            && self
+                .dirty_disk_paths
+                .iter()
+                .any(|dirty| rustcode_platform::paths_equivalent(dirty, full_path))
+    }
+
+    #[inline]
+    fn has_path_filters(&self) -> bool {
+        self.file_exclude_overrides.is_some() || self.include_overrides.is_some()
+    }
+
+    fn record_file_matches(
+        &self,
+        file_path: PathBuf,
+        relative_path: PathBuf,
+        mut file_matches: Vec<TextSearchMatch>,
+        context_populated: bool,
+        local_results: &mut Vec<FileSearchResult>,
+    ) {
+        if file_matches.is_empty() {
+            return;
         }
-
-        if self.context_before > 0 || self.context_after > 0 {
-            if let Ok(content) = fs::read_to_string(&path) {
+        if !context_populated && (self.context_before > 0 || self.context_after > 0) {
+            if let Ok(content) = fs::read_to_string(&file_path) {
                 populate_context_lines_from_text(
                     &content,
                     &mut file_matches,
@@ -1944,25 +2116,279 @@ impl ParallelVisitor for FolderSearchVisitor<'_> {
                 );
             }
         }
-
         self.approx_matches
             .fetch_add(file_matches.len(), Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let relative_path = self
-            .folder
-            .relative_path(&path)
-            .unwrap_or_else(|| PathBuf::from(&file_name));
-
-        self.local_results.push(FileSearchResult {
+        local_results.push(FileSearchResult {
             folder_name: self.folder.name.clone(),
             folder_path: self.folder.path.clone(),
-            file_path: path,
+            file_path,
             relative_path,
             matches: file_matches,
         });
+    }
+}
+
+struct FileSearchScratch {
+    fast_searcher: grep_searcher::Searcher,
+    bom_searcher: grep_searcher::Searcher,
+    read_buf: Vec<u8>,
+}
+
+impl FileSearchScratch {
+    fn new(multiline: bool) -> Self {
+        let fast_searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .multi_line(multiline)
+            .bom_sniffing(false)
+            .build();
+        let bom_searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(b'\x00'))
+            .line_number(true)
+            .multi_line(multiline)
+            .bom_sniffing(true)
+            .build();
+        Self {
+            fast_searcher,
+            bom_searcher,
+            read_buf: vec![0u8; SMALL_FILE_BUF_LEN],
+        }
+    }
+
+    /// Search a file handle streaming via `bom_searcher` (used for files `>= 64 KiB`).
+    fn search_large_file(
+        &mut self,
+        ctx: &FastSearchContext<'_>,
+        file: &fs::File,
+        remaining: usize,
+        out: &mut Vec<TextSearchMatch>,
+    ) -> Result<bool, ()> {
+        let multiline = ctx.multiline;
+        self.bom_searcher
+            .search_file(
+                ctx.matcher,
+                file,
+                UTF8(|line_number, block| {
+                    let keep_going = extract_matches_from_block(
+                        line_number as usize,
+                        block,
+                        ctx.matcher,
+                        multiline,
+                        remaining,
+                        out,
+                    );
+                    Ok(keep_going)
+                }),
+            )
+            .map(|()| false)
+            .map_err(|_| ())
+    }
+
+    /// Open and search `path` using a single-syscall read into the reused 64 KiB buffer
+    /// (avoiding `encoding_rs_io::BomPeeker`'s 3-byte probe read and extra EOF reads when
+    /// `known_size` is provided).
+    fn search_path_fast(
+        &mut self,
+        ctx: &FastSearchContext<'_>,
+        path: &Path,
+        known_size: Option<u64>,
+        remaining: usize,
+        out: &mut Vec<TextSearchMatch>,
+    ) -> Result<bool, ()> {
+        if let Some(size) = known_size {
+            if size == 0 || size < ctx.prefilter.min_match_bytes() as u64 {
+                return Ok(true);
+            }
+        }
+        let mut file = fs::File::open(path).map_err(|_| ())?;
+        if known_size.is_some_and(|s| s >= SMALL_FILE_BUF_LEN as u64) {
+            return self.search_large_file(ctx, &file, remaining, out);
+        }
+
+        let mut total = 0usize;
+        let expected = known_size.map(|s| s as usize);
+        loop {
+            match file.read(&mut self.read_buf[total..]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    total += n;
+                    if total == SMALL_FILE_BUF_LEN {
+                        file.seek(SeekFrom::Start(0)).map_err(|_| ())?;
+                        return self.search_large_file(ctx, &file, remaining, out);
+                    }
+                    if expected == Some(total) {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return Err(()),
+            }
+        }
+        drop(file);
+        search_complete_slice_inner(
+            &mut self.fast_searcher,
+            &mut self.bom_searcher,
+            ctx,
+            &self.read_buf[..total],
+            remaining,
+            out,
+        )
+    }
+}
+
+/// Search a complete in-memory file slice. Returns `Ok(true)` if context lines (when requested)
+/// were already populated from `data`, `Ok(false)` if the caller should read UTF-8 text from disk,
+/// or `Err(())` if the slice produced a sink/UTF-8 error.
+fn search_complete_slice_inner(
+    fast_searcher: &mut grep_searcher::Searcher,
+    bom_searcher: &mut grep_searcher::Searcher,
+    ctx: &FastSearchContext<'_>,
+    data: &[u8],
+    remaining: usize,
+    out: &mut Vec<TextSearchMatch>,
+) -> Result<bool, ()> {
+    if data.is_empty() {
+        return Ok(true);
+    }
+    let multiline = ctx.multiline;
+    if has_text_bom(data) {
+        bom_searcher
+            .search_slice(
+                ctx.matcher,
+                data,
+                UTF8(|line_number, block| {
+                    let keep_going = extract_matches_from_block(
+                        line_number as usize,
+                        block,
+                        ctx.matcher,
+                        multiline,
+                        remaining,
+                        out,
+                    );
+                    Ok(keep_going)
+                }),
+            )
+            .map(|()| false)
+            .map_err(|_| ())
+    } else {
+        if !ctx.prefilter.may_match(data) {
+            return Ok(true);
+        }
+        fast_searcher
+            .search_slice(
+                ctx.matcher,
+                data,
+                UTF8(|line_number, block| {
+                    let keep_going = extract_matches_from_block(
+                        line_number as usize,
+                        block,
+                        ctx.matcher,
+                        multiline,
+                        remaining,
+                        out,
+                    );
+                    Ok(keep_going)
+                }),
+            )
+            .map_err(|_| ())?;
+        if !out.is_empty() && (ctx.context_before > 0 || ctx.context_after > 0) {
+            if let Ok(text) = std::str::from_utf8(data) {
+                populate_context_lines_from_text(
+                    text,
+                    out,
+                    ctx.context_before,
+                    ctx.context_after,
+                );
+                return Ok(true);
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+}
+
+struct FolderSearchVisitorBuilder<'s> {
+    ctx: &'s FastSearchContext<'s>,
+    collected: &'s Mutex<Vec<FileSearchResult>>,
+}
+
+impl<'s> ParallelVisitorBuilder<'s> for FolderSearchVisitorBuilder<'s> {
+    fn build(&mut self) -> Box<dyn ParallelVisitor + 's> {
+        Box::new(FolderSearchVisitor {
+            ctx: self.ctx,
+            collected: self.collected,
+            scratch: FileSearchScratch::new(self.ctx.multiline),
+            local_results: Vec::new(),
+        })
+    }
+}
+
+struct FolderSearchVisitor<'s> {
+    ctx: &'s FastSearchContext<'s>,
+    collected: &'s Mutex<Vec<FileSearchResult>>,
+    scratch: FileSearchScratch,
+    local_results: Vec<FileSearchResult>,
+}
+
+impl ParallelVisitor for FolderSearchVisitor<'_> {
+    fn visit(&mut self, entry: Result<DirEntry, ignore::Error>) -> WalkState {
+        if self.ctx.is_cancelled() {
+            return WalkState::Quit;
+        }
+        let remaining = self.ctx.remaining_budget();
+        if remaining == 0 {
+            return WalkState::Quit;
+        }
+        let Ok(entry) = entry else {
+            return WalkState::Continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            return WalkState::Continue;
+        }
+        // On Windows `ignore::DirEntry::metadata()` reads cached `WIN32_FIND_DATAW` (0 syscalls).
+        #[cfg(windows)]
+        let known_size = entry.metadata().ok().map(|m| m.len());
+        #[cfg(not(windows))]
+        let known_size = None;
+
+        let path = entry.into_path();
+        if self.ctx.is_dirty_disk_path(&path) {
+            return WalkState::Continue;
+        }
+        if !should_include_workspace_path(
+            &self.ctx.folder.path,
+            &path,
+            self.ctx.file_exclude_overrides,
+            self.ctx.include_overrides,
+        ) {
+            return WalkState::Continue;
+        }
+
+        let mut file_matches = Vec::new();
+        let Ok(context_populated) =
+            self.scratch
+                .search_path_fast(self.ctx, &path, known_size, remaining, &mut file_matches)
+        else {
+            // Skip unreadable or invalid-UTF-8 files cleanly without aborting the workspace search.
+            return WalkState::Continue;
+        };
+
+        if file_matches.is_empty() {
+            return WalkState::Continue;
+        }
+
+        let relative_path = self.ctx.folder.relative_path(&path).unwrap_or_else(|| {
+            path.file_name()
+                .map(PathBuf::from)
+                .unwrap_or_default()
+        });
+        self.ctx.record_file_matches(
+            path,
+            relative_path,
+            file_matches,
+            context_populated,
+            &mut self.local_results,
+        );
 
         WalkState::Continue
     }
@@ -1971,11 +2397,1024 @@ impl ParallelVisitor for FolderSearchVisitor<'_> {
 impl Drop for FolderSearchVisitor<'_> {
     fn drop(&mut self) {
         if !self.local_results.is_empty() {
-            if let Ok(mut guard) = self.collected.lock() {
-                guard.append(&mut self.local_results);
+            let mut guard = self.collected.lock().unwrap_or_else(|e| e.into_inner());
+            guard.append(&mut self.local_results);
+        }
+    }
+}
+
+#[cfg(any(windows, unix))]
+struct DirQueueState<D> {
+    queue: Vec<D>,
+    active: usize,
+    done: bool,
+}
+
+#[cfg(any(windows, unix))]
+struct DirQueue<D> {
+    state: Mutex<DirQueueState<D>>,
+    cvar: Condvar,
+}
+
+#[cfg(any(windows, unix))]
+impl<D> DirQueue<D> {
+    fn new(root: D) -> Self {
+        Self {
+            state: Mutex::new(DirQueueState {
+                queue: vec![root],
+                active: 0,
+                done: false,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+
+    fn pop(&self, ctx: &FastSearchContext<'_>) -> Option<(D, ActiveDirGuard<'_, D>)> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if ctx.should_stop() {
+                state.queue.clear();
+                state.done = true;
+                self.cvar.notify_all();
+                return None;
+            }
+            if let Some(dir) = state.queue.pop() {
+                state.active += 1;
+                return Some((dir, ActiveDirGuard { queue: self }));
+            }
+            if state.active == 0 || state.done {
+                state.done = true;
+                self.cvar.notify_all();
+                return None;
+            }
+            state = self.cvar.wait(state).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn push_batch(&self, items: &mut Vec<D>, ctx: &FastSearchContext<'_>) {
+        if items.is_empty() || ctx.should_stop() {
+            items.clear();
+            return;
+        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.done {
+            items.clear();
+            return;
+        }
+        let count = items.len();
+        state.queue.append(items);
+        if count == 1 {
+            self.cvar.notify_one();
+        } else {
+            self.cvar.notify_all();
+        }
+    }
+}
+
+#[cfg(any(windows, unix))]
+struct ActiveDirGuard<'a, D> {
+    queue: &'a DirQueue<D>,
+}
+
+#[cfg(any(windows, unix))]
+impl<D> Drop for ActiveDirGuard<'_, D> {
+    fn drop(&mut self) {
+        let mut state = self.queue.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active = state.active.saturating_sub(1);
+        if state.queue.is_empty() && state.active == 0 {
+            state.done = true;
+            self.queue.cvar.notify_all();
+        }
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn is_dir_excluded_by_override(rel_dir: &Path, walk_exclude_overrides: Option<&Override>) -> bool {
+    let Some(exc) = walk_exclude_overrides else {
+        return false;
+    };
+    let norm = normalize_rel_path_for_glob(rel_dir);
+    exc.matched(norm.as_ref(), true).is_ignore()
+}
+
+#[cfg(any(windows, test))]
+const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+#[cfg(any(windows, test))]
+const WIN_IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+#[cfg(any(windows, test))]
+const WIN_IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+
+/// Returns `true` only for Windows symlink or junction/mount-point reparse points, matching
+/// `std`/`ignore` `follow_links(false)` semantics so non-symlink reparse points (OneDrive
+/// Files On-Demand, NTFS dedup, ProjFS / Dev Drive overlays) remain searchable.
+#[cfg(any(windows, test))]
+#[inline]
+fn is_windows_symlink_or_mount_reparse(attrs: u32, reparse_tag: u32) -> bool {
+    (attrs & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && matches!(
+            reparse_tag,
+            WIN_IO_REPARSE_TAG_SYMLINK | WIN_IO_REPARSE_TAG_MOUNT_POINT
+        )
+}
+
+/// Directory-sharded parallel search for Windows using `FindFirstFileExW`
+/// (`FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH`), reused `\\?\` UTF-16 path buffers
+/// (zero per-file heap allocation or UTF-8/UTF-16 conversion on non-matching files), and
+/// single-`ReadFile` reads driven by the exact file size from `WIN32_FIND_DATAW`.
+#[cfg(windows)]
+fn walk_and_search_folder_fast(
+    ctx: &FastSearchContext<'_>,
+    walk_exclude_overrides: Option<&Override>,
+    collected: &Mutex<Vec<FileSearchResult>>,
+) {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+        FindNextFileW, ReadFile, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
+        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
+    };
+
+    const _: () = assert!(WIN_FILE_ATTRIBUTE_REPARSE_POINT == FILE_ATTRIBUTE_REPARSE_POINT);
+
+    struct WinFindHandle(HANDLE);
+    impl Drop for WinFindHandle {
+        fn drop(&mut self) {
+            // SAFETY: Handle was returned by `FindFirstFileExW` and is valid.
+            unsafe {
+                FindClose(self.0);
             }
         }
     }
+
+    struct WinFileHandle(HANDLE);
+    impl Drop for WinFileHandle {
+        fn drop(&mut self) {
+            // SAFETY: Handle was returned by `CreateFileW` and is valid.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    struct WinDirWork {
+        io_prefix: Vec<u16>,
+        rel_path: PathBuf,
+    }
+
+    let io_root = fs::canonicalize(&ctx.folder.path).unwrap_or_else(|_| ctx.folder.path.clone());
+    let mut root_prefix: Vec<u16> = io_root.as_os_str().encode_wide().collect();
+    if root_prefix.last() != Some(&(b'\\' as u16)) {
+        root_prefix.push(b'\\' as u16);
+    }
+
+    let queue = DirQueue::new(WinDirWork {
+        io_prefix: root_prefix,
+        rel_path: PathBuf::new(),
+    });
+    let num_threads = search_worker_threads();
+    let min_match_bytes = ctx.prefilter.min_match_bytes() as u64;
+    let has_filters = ctx.has_path_filters();
+    let has_dirty = !ctx.dirty_disk_paths.is_empty();
+
+    std::thread::scope(|scope| {
+        for _ in 0..num_threads {
+            let queue_ref = &queue;
+            scope.spawn(move || {
+                let mut scratch = FileSearchScratch::new(ctx.multiline);
+                let mut local_results = Vec::new();
+                let mut local_subdirs = Vec::new();
+                let mut io_path: Vec<u16> = Vec::with_capacity(512);
+                let mut find_data = WIN32_FIND_DATAW::default();
+
+                while let Some((dir, _guard)) = queue_ref.pop(ctx) {
+                    io_path.clear();
+                    io_path.extend_from_slice(&dir.io_prefix);
+                    let dir_prefix_len = io_path.len();
+                    io_path.push(b'*' as u16);
+                    io_path.push(0);
+
+                    // SAFETY: `io_path` is NUL-terminated UTF-16 and `find_data` is writable.
+                    let raw_find = unsafe {
+                        FindFirstFileExW(
+                            io_path.as_ptr(),
+                            FindExInfoBasic,
+                            (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+                            FindExSearchNameMatch,
+                            std::ptr::null(),
+                            FIND_FIRST_EX_LARGE_FETCH,
+                        )
+                    };
+                    if raw_find == INVALID_HANDLE_VALUE {
+                        continue;
+                    }
+                    let _find_guard = WinFindHandle(raw_find);
+                    let is_root_dir = dir.rel_path.as_os_str().is_empty();
+
+                    loop {
+                        if ctx.should_stop() {
+                            break;
+                        }
+                        let name_len = find_data
+                            .cFileName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(find_data.cFileName.len());
+                        let name = &find_data.cFileName[..name_len];
+                        let is_dot = name.is_empty()
+                            || (name_len == 1 && name[0] == b'.' as u16)
+                            || (name_len == 2
+                                && name[0] == b'.' as u16
+                                && name[1] == b'.' as u16);
+
+                        if !is_dot {
+                            let attrs = find_data.dwFileAttributes;
+                            let is_hidden =
+                                (attrs & FILE_ATTRIBUTE_HIDDEN) != 0 || name[0] == b'.' as u16;
+                            let is_symlink_reparse =
+                                is_windows_symlink_or_mount_reparse(attrs, find_data.dwReserved0);
+
+                            if (ctx.include_hidden || !is_hidden) && !is_symlink_reparse {
+                                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                                    let sub_name = OsString::from_wide(name);
+                                    let sub_rel = dir.rel_path.join(sub_name);
+                                    if !is_dir_excluded_by_override(
+                                        &sub_rel,
+                                        walk_exclude_overrides,
+                                    ) {
+                                        let mut sub_io =
+                                            Vec::with_capacity(dir_prefix_len + name_len + 1);
+                                        sub_io.extend_from_slice(&dir.io_prefix);
+                                        sub_io.extend_from_slice(name);
+                                        sub_io.push(b'\\' as u16);
+                                        local_subdirs.push(WinDirWork {
+                                            io_prefix: sub_io,
+                                            rel_path: sub_rel,
+                                        });
+                                        if is_root_dir && local_subdirs.len() >= 16 {
+                                            queue_ref.push_batch(&mut local_subdirs, ctx);
+                                        }
+                                    }
+                                } else {
+                                    if is_root_dir && !local_subdirs.is_empty() {
+                                        queue_ref.push_batch(&mut local_subdirs, ctx);
+                                    }
+                                    let file_size = (u64::from(find_data.nFileSizeHigh) << 32)
+                                        | u64::from(find_data.nFileSizeLow);
+                                    if file_size > 0 && file_size >= min_match_bytes {
+                                        let mut cached_rel: Option<PathBuf> = None;
+                                        let mut cached_full: Option<PathBuf> = None;
+                                        let mut skip = false;
+
+                                        if has_filters || has_dirty {
+                                            let rel =
+                                                dir.rel_path.join(OsString::from_wide(name));
+                                            if has_filters
+                                                && !should_include_relative_path(
+                                                    &rel,
+                                                    ctx.file_exclude_overrides,
+                                                    ctx.include_overrides,
+                                                )
+                                            {
+                                                skip = true;
+                                            } else if has_dirty {
+                                                let full = ctx.folder.path.join(&rel);
+                                                if ctx.is_dirty_disk_path(&full) {
+                                                    skip = true;
+                                                } else {
+                                                    cached_full = Some(full);
+                                                }
+                                            }
+                                            if !skip {
+                                                cached_rel = Some(rel);
+                                            }
+                                        }
+
+                                        let remaining = if skip {
+                                            0
+                                        } else {
+                                            ctx.remaining_budget()
+                                        };
+                                        if !skip && remaining > 0 {
+                                            io_path.truncate(dir_prefix_len);
+                                            io_path.extend_from_slice(name);
+                                            io_path.push(0);
+
+                                            let mut file_matches = Vec::new();
+                                            let outcome = if file_size < SMALL_FILE_BUF_LEN as u64
+                                            {
+                                                // SAFETY: `io_path` is NUL-terminated UTF-16.
+                                                let handle = unsafe {
+                                                    CreateFileW(
+                                                        io_path.as_ptr(),
+                                                        FILE_READ_DATA | SYNCHRONIZE,
+                                                        FILE_SHARE_READ
+                                                            | FILE_SHARE_WRITE
+                                                            | FILE_SHARE_DELETE,
+                                                        std::ptr::null(),
+                                                        OPEN_EXISTING,
+                                                        FILE_ATTRIBUTE_NORMAL
+                                                            | FILE_FLAG_SEQUENTIAL_SCAN,
+                                                        std::ptr::null_mut(),
+                                                    )
+                                                };
+                                                if handle == INVALID_HANDLE_VALUE {
+                                                    Err(())
+                                                } else {
+                                                    let file_guard = WinFileHandle(handle);
+                                                    let expected = file_size as usize;
+                                                    let mut total = 0usize;
+                                                    let mut read_ok = true;
+                                                    while total < SMALL_FILE_BUF_LEN {
+                                                        let mut read_n: u32 = 0;
+                                                        let cap =
+                                                            (SMALL_FILE_BUF_LEN - total) as u32;
+                                                        // SAFETY: `read_buf[total..]` has `cap` writable bytes.
+                                                        let ok = unsafe {
+                                                            ReadFile(
+                                                                file_guard.0,
+                                                                scratch
+                                                                    .read_buf
+                                                                    .as_mut_ptr()
+                                                                    .add(total),
+                                                                cap,
+                                                                &mut read_n,
+                                                                std::ptr::null_mut(),
+                                                            )
+                                                        };
+                                                        if ok == 0 {
+                                                            read_ok = false;
+                                                            break;
+                                                        }
+                                                        if read_n == 0 {
+                                                            break;
+                                                        }
+                                                        total += read_n as usize;
+                                                        if total == expected {
+                                                            break;
+                                                        }
+                                                    }
+                                                    drop(file_guard);
+                                                    if !read_ok {
+                                                        Err(())
+                                                    } else if total == SMALL_FILE_BUF_LEN {
+                                                        // File grew concurrently past 64 KiB; stream it.
+                                                        let verbatim = PathBuf::from(
+                                                            OsString::from_wide(
+                                                                &io_path[..io_path.len() - 1],
+                                                            ),
+                                                        );
+                                                        fs::File::open(&verbatim)
+                                                            .map_err(|_| ())
+                                                            .and_then(|f| {
+                                                                scratch.search_large_file(
+                                                                    ctx,
+                                                                    &f,
+                                                                    remaining,
+                                                                    &mut file_matches,
+                                                                )
+                                                            })
+                                                    } else {
+                                                        search_complete_slice_inner(
+                                                            &mut scratch.fast_searcher,
+                                                            &mut scratch.bom_searcher,
+                                                            ctx,
+                                                            &scratch.read_buf[..total],
+                                                            remaining,
+                                                            &mut file_matches,
+                                                        )
+                                                    }
+                                                }
+                                            } else {
+                                                let verbatim = PathBuf::from(OsString::from_wide(
+                                                    &io_path[..io_path.len() - 1],
+                                                ));
+                                                fs::File::open(&verbatim)
+                                                    .map_err(|_| ())
+                                                    .and_then(|f| {
+                                                        scratch.search_large_file(
+                                                            ctx,
+                                                            &f,
+                                                            remaining,
+                                                            &mut file_matches,
+                                                        )
+                                                    })
+                                            };
+
+                                            if let Ok(ctx_done) = outcome {
+                                                if !file_matches.is_empty() {
+                                                    let rel = cached_rel.unwrap_or_else(|| {
+                                                        dir.rel_path
+                                                            .join(OsString::from_wide(name))
+                                                    });
+                                                    let full = cached_full.unwrap_or_else(|| {
+                                                        ctx.folder.path.join(&rel)
+                                                    });
+                                                    ctx.record_file_matches(
+                                                        full,
+                                                        rel,
+                                                        file_matches,
+                                                        ctx_done,
+                                                        &mut local_results,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // SAFETY: `_find_guard.0` is valid and `find_data` is writable.
+                        if unsafe { FindNextFileW(_find_guard.0, &mut find_data) } == 0 {
+                            break;
+                        }
+                    }
+
+                    queue_ref.push_batch(&mut local_subdirs, ctx);
+                }
+
+                if !local_results.is_empty() {
+                    let mut guard = collected.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.append(&mut local_results);
+                }
+            });
+        }
+    });
+}
+
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_NAME: u32 = 0x0000_0001;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VREG: u32 = 1;
+#[cfg(any(target_os = "macos", test))]
+const DARWIN_VDIR: u32 = 2;
+
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, PartialEq, Eq)]
+struct BulkDirEntry<'a> {
+    next_offset: usize,
+    name: &'a [u8],
+    name_with_nul: &'a [u8],
+    obj_type: u32,
+    file_size: Option<u64>,
+}
+
+/// Safe parser for a single 4-byte-packed Darwin `getattrlistbulk(2)` entry requesting
+/// `ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE` and `ATTR_FILE_DATALENGTH`.
+/// Uses byte-slice `from_ne_bytes` so 64-bit `off_t` values on 4-byte boundaries never trigger
+/// unaligned pointer dereferences on `aarch64-apple-darwin` or `x86_64-apple-darwin`.
+#[cfg(any(target_os = "macos", test))]
+fn parse_getattrlistbulk_entry(buf: &[u8], entry_off: usize) -> Option<BulkDirEntry<'_>> {
+    let len_end = entry_off.checked_add(4)?;
+    let len_bytes: [u8; 4] = buf.get(entry_off..len_end)?.try_into().ok()?;
+    let entry_len = u32::from_ne_bytes(len_bytes) as usize;
+    // Header is 4-byte length + 20-byte `attribute_set_t`.
+    if entry_len < 24 {
+        return None;
+    }
+    let entry_end = entry_off.checked_add(entry_len)?;
+    if entry_end > buf.len() {
+        return None;
+    }
+    let commonattr = u32::from_ne_bytes(buf[entry_off + 4..entry_off + 8].try_into().ok()?);
+    let fileattr = u32::from_ne_bytes(buf[entry_off + 16..entry_off + 20].try_into().ok()?);
+    let mut cursor = entry_off + 24;
+
+    let mut name: &[u8] = &[];
+    let mut name_with_nul: &[u8] = &[];
+    if (commonattr & DARWIN_ATTR_CMN_NAME) != 0 {
+        if cursor + 8 > entry_end {
+            return None;
+        }
+        let data_offset = i32::from_ne_bytes(buf[cursor..cursor + 4].try_into().ok()?);
+        let attr_length = u32::from_ne_bytes(buf[cursor + 4..cursor + 8].try_into().ok()?) as usize;
+        let name_start = cursor.checked_add_signed(data_offset as isize)?;
+        let name_end = name_start.checked_add(attr_length)?;
+        if name_start < entry_off || name_end > entry_end {
+            return None;
+        }
+        let raw_name = &buf[name_start..name_end];
+        let nul_pos = memchr::memchr(0, raw_name)?;
+        name = &raw_name[..nul_pos];
+        name_with_nul = &raw_name[..=nul_pos];
+        cursor += 8;
+    }
+
+    let mut obj_type = 0u32;
+    if (commonattr & DARWIN_ATTR_CMN_OBJTYPE) != 0 {
+        if cursor + 4 > entry_end {
+            return None;
+        }
+        obj_type = u32::from_ne_bytes(buf[cursor..cursor + 4].try_into().ok()?);
+        cursor += 4;
+    }
+
+    let mut file_size = None;
+    if (fileattr & DARWIN_ATTR_FILE_DATALENGTH) != 0 {
+        if cursor + 8 > entry_end {
+            return None;
+        }
+        let raw_size = i64::from_ne_bytes(buf[cursor..cursor + 8].try_into().ok()?);
+        if raw_size >= 0 {
+            file_size = Some(raw_size as u64);
+        }
+    }
+
+    Some(BulkDirEntry {
+        next_offset: entry_end,
+        name,
+        name_with_nul,
+        obj_type,
+        file_size,
+    })
+}
+
+/// Directory-sharded parallel search for Unix using `openat(dirfd, name, O_RDONLY | O_CLOEXEC)`
+/// (eliminating ancestor path resolution / vnode lock contention and per-file `PathBuf`
+/// allocations). On macOS, `getattrlistbulk` fetches `(name, obj_type, file_size)` in bulk
+/// so small files complete with a single `read()` syscall instead of three.
+#[cfg(unix)]
+fn walk_and_search_folder_fast(
+    ctx: &FastSearchContext<'_>,
+    walk_exclude_overrides: Option<&Override>,
+    collected: &Mutex<Vec<FileSearchResult>>,
+) {
+    use std::ffi::{CStr, CString, OsStr};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    struct UnixDirWork {
+        io_path: PathBuf,
+        rel_path: PathBuf,
+    }
+
+    struct DirStreamGuard(*mut libc::DIR);
+    impl Drop for DirStreamGuard {
+        fn drop(&mut self) {
+            // SAFETY: Pointer was returned by `fdopendir` and is non-null.
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+
+    struct UnixWorkerState {
+        scratch: FileSearchScratch,
+        local_subdirs: Vec<UnixDirWork>,
+        local_results: Vec<FileSearchResult>,
+    }
+
+    struct UnixFileEntry<'a> {
+        name_ptr: *const libc::c_char,
+        name: &'a [u8],
+        known_size: Option<u64>,
+    }
+
+    fn open_and_search_at(
+        dir_fd: libc::c_int,
+        entry: UnixFileEntry<'_>,
+        dir: &UnixDirWork,
+        ctx: &FastSearchContext<'_>,
+        worker: &mut UnixWorkerState,
+    ) {
+        if entry
+            .known_size
+            .is_some_and(|size| size == 0 || size < ctx.prefilter.min_match_bytes() as u64)
+        {
+            return;
+        }
+        let has_filters = ctx.has_path_filters();
+        let has_dirty = !ctx.dirty_disk_paths.is_empty();
+        let mut cached_rel: Option<PathBuf> = None;
+        let mut cached_full: Option<PathBuf> = None;
+        if has_filters || has_dirty {
+            let rel = dir.rel_path.join(OsStr::from_bytes(entry.name));
+            if has_filters
+                && !should_include_relative_path(
+                    &rel,
+                    ctx.file_exclude_overrides,
+                    ctx.include_overrides,
+                )
+            {
+                return;
+            }
+            if has_dirty {
+                let full = ctx.folder.path.join(&rel);
+                if ctx.is_dirty_disk_path(&full) {
+                    return;
+                }
+                cached_full = Some(full);
+            }
+            cached_rel = Some(rel);
+        }
+
+        let remaining = ctx.remaining_budget();
+        if remaining == 0 {
+            return;
+        }
+
+        let raw_fd = loop {
+            // SAFETY: `dir_fd` is an open directory fd and `entry.name_ptr` is NUL-terminated.
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd,
+                    entry.name_ptr,
+                    libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                return;
+            }
+        };
+        // SAFETY: `raw_fd >= 0` is a freshly opened owned file descriptor.
+        let owned_fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+        let mut file_matches = Vec::new();
+        let scratch = &mut worker.scratch;
+
+        let outcome = if entry
+            .known_size
+            .is_some_and(|s| s >= SMALL_FILE_BUF_LEN as u64)
+        {
+            let file = fs::File::from(owned_fd);
+            scratch.search_large_file(ctx, &file, remaining, &mut file_matches)
+        } else {
+            let expected = entry.known_size.map(|s| s as usize);
+            let mut total = 0usize;
+            let mut read_ok = true;
+            while total < SMALL_FILE_BUF_LEN {
+                // SAFETY: `read_buf[total..]` has `SMALL_FILE_BUF_LEN - total` writable bytes.
+                let n = unsafe {
+                    libc::read(
+                        owned_fd.as_raw_fd(),
+                        scratch.read_buf.as_mut_ptr().add(total).cast(),
+                        SMALL_FILE_BUF_LEN - total,
+                    )
+                };
+                if n < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    read_ok = false;
+                    break;
+                }
+                if n == 0 {
+                    break;
+                }
+                total += n as usize;
+                if expected == Some(total) {
+                    break;
+                }
+            }
+            if !read_ok {
+                Err(())
+            } else if total == SMALL_FILE_BUF_LEN {
+                // SAFETY: `owned_fd` is a valid regular file fd; rewind before streaming.
+                let rewound = unsafe { libc::lseek(owned_fd.as_raw_fd(), 0, libc::SEEK_SET) };
+                if rewound < 0 {
+                    Err(())
+                } else {
+                    let file = fs::File::from(owned_fd);
+                    scratch.search_large_file(ctx, &file, remaining, &mut file_matches)
+                }
+            } else {
+                drop(owned_fd);
+                search_complete_slice_inner(
+                    &mut scratch.fast_searcher,
+                    &mut scratch.bom_searcher,
+                    ctx,
+                    &scratch.read_buf[..total],
+                    remaining,
+                    &mut file_matches,
+                )
+            }
+        };
+
+        if let Ok(ctx_done) = outcome {
+            if !file_matches.is_empty() {
+                let rel = cached_rel
+                    .unwrap_or_else(|| dir.rel_path.join(OsStr::from_bytes(entry.name)));
+                let full = cached_full.unwrap_or_else(|| ctx.folder.path.join(&rel));
+                ctx.record_file_matches(
+                    full,
+                    rel,
+                    file_matches,
+                    ctx_done,
+                    &mut worker.local_results,
+                );
+            }
+        }
+    }
+
+    fn scan_unix_dir_readdir(
+        dir_fd: OwnedFd,
+        dir: &UnixDirWork,
+        queue: &DirQueue<UnixDirWork>,
+        ctx: &FastSearchContext<'_>,
+        walk_exclude_overrides: Option<&Override>,
+        worker: &mut UnixWorkerState,
+    ) {
+        use std::os::fd::IntoRawFd;
+
+        let raw_dir_fd = dir_fd.into_raw_fd();
+        // SAFETY: `raw_dir_fd` is an open directory descriptor; ownership transfers on success.
+        let dirp = unsafe { libc::fdopendir(raw_dir_fd) };
+        if dirp.is_null() {
+            // SAFETY: `fdopendir` failed, so we still own `raw_dir_fd`.
+            unsafe {
+                libc::close(raw_dir_fd);
+            }
+            return;
+        }
+        let _dir_guard = DirStreamGuard(dirp);
+        let is_root_dir = dir.rel_path.as_os_str().is_empty();
+
+        loop {
+            if ctx.should_stop() {
+                break;
+            }
+            // SAFETY: `dirp` is a live `DIR*` exclusively owned by this worker thread.
+            let dent = unsafe { libc::readdir(dirp) };
+            if dent.is_null() {
+                break;
+            }
+            // SAFETY: `d_name` is a NUL-terminated string inside the valid `dirent`.
+            let name_cstr = unsafe { CStr::from_ptr((*dent).d_name.as_ptr()) };
+            let name_bytes = name_cstr.to_bytes();
+            if name_bytes.is_empty() || name_bytes == b"." || name_bytes == b".." {
+                continue;
+            }
+            if !ctx.include_hidden && name_bytes[0] == b'.' {
+                continue;
+            }
+            // SAFETY: `dent` is non-null and valid until the next `readdir` call.
+            let d_type = unsafe { (*dent).d_type };
+            let (is_reg, is_dir, known_size) = if d_type == libc::DT_REG {
+                (true, false, None)
+            } else if d_type == libc::DT_DIR {
+                (false, true, None)
+            } else if d_type == libc::DT_UNKNOWN {
+                let mut st = std::mem::MaybeUninit::<libc::stat>::zeroed();
+                // SAFETY: `raw_dir_fd` is open and `name_cstr` is NUL-terminated.
+                let rc = unsafe {
+                    libc::fstatat(
+                        raw_dir_fd,
+                        name_cstr.as_ptr(),
+                        st.as_mut_ptr(),
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    continue;
+                }
+                // SAFETY: `fstatat` succeeded and populated `st`.
+                let st = unsafe { st.assume_init() };
+                let mode_type = st.st_mode & libc::S_IFMT;
+                let size = if st.st_size >= 0 {
+                    Some(st.st_size as u64)
+                } else {
+                    None
+                };
+                (mode_type == libc::S_IFREG, mode_type == libc::S_IFDIR, size)
+            } else {
+                continue;
+            };
+
+            if is_dir {
+                let name_os = OsStr::from_bytes(name_bytes);
+                let sub_rel = dir.rel_path.join(name_os);
+                if !is_dir_excluded_by_override(&sub_rel, walk_exclude_overrides) {
+                    worker.local_subdirs.push(UnixDirWork {
+                        io_path: dir.io_path.join(name_os),
+                        rel_path: sub_rel,
+                    });
+                    if is_root_dir && worker.local_subdirs.len() >= 16 {
+                        queue.push_batch(&mut worker.local_subdirs, ctx);
+                    }
+                }
+            } else if is_reg {
+                if is_root_dir && !worker.local_subdirs.is_empty() {
+                    queue.push_batch(&mut worker.local_subdirs, ctx);
+                }
+                open_and_search_at(
+                    raw_dir_fd,
+                    UnixFileEntry {
+                        name_ptr: name_cstr.as_ptr(),
+                        name: name_bytes,
+                        known_size,
+                    },
+                    dir,
+                    ctx,
+                    worker,
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn scan_macos_dir_bulk(
+        dir_fd: libc::c_int,
+        dir: &UnixDirWork,
+        attr_buf: &mut [u32],
+        queue: &DirQueue<UnixDirWork>,
+        ctx: &FastSearchContext<'_>,
+        walk_exclude_overrides: Option<&Override>,
+        worker: &mut UnixWorkerState,
+    ) -> Result<(), ()> {
+        debug_assert_eq!(DARWIN_ATTR_CMN_NAME, libc::ATTR_CMN_NAME);
+        debug_assert_eq!(DARWIN_ATTR_CMN_OBJTYPE, libc::ATTR_CMN_OBJTYPE);
+        debug_assert_eq!(DARWIN_ATTR_FILE_DATALENGTH, libc::ATTR_FILE_DATALENGTH);
+
+        let mut attr_list = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: libc::ATTR_CMN_RETURNED_ATTRS
+                | libc::ATTR_CMN_NAME
+                | libc::ATTR_CMN_OBJTYPE,
+            volattr: 0,
+            dirattr: 0,
+            fileattr: libc::ATTR_FILE_DATALENGTH,
+            forkattr: 0,
+        };
+        let buf_bytes_len = std::mem::size_of_val(attr_buf);
+        let is_root_dir = dir.rel_path.as_os_str().is_empty();
+        let mut saw_any_batch = false;
+
+        loop {
+            if ctx.should_stop() {
+                return Ok(());
+            }
+            // SAFETY: `dir_fd` is an open directory fd; `attr_buf` is 4-byte aligned and writable.
+            let count = unsafe {
+                libc::getattrlistbulk(
+                    dir_fd,
+                    (&mut attr_list as *mut libc::attrlist).cast(),
+                    attr_buf.as_mut_ptr().cast(),
+                    buf_bytes_len,
+                    0,
+                )
+            };
+            if count < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return if saw_any_batch { Ok(()) } else { Err(()) };
+            }
+            if count == 0 {
+                return Ok(());
+            }
+            saw_any_batch = true;
+
+            // SAFETY: `attr_buf` contains initialized `u32` words spanning `buf_bytes_len` bytes.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(attr_buf.as_ptr().cast::<u8>(), buf_bytes_len) };
+            let mut offset = 0usize;
+            for _ in 0..count {
+                if ctx.should_stop() {
+                    return Ok(());
+                }
+                let Some(entry) = parse_getattrlistbulk_entry(bytes, offset) else {
+                    break;
+                };
+                offset = entry.next_offset;
+                if entry.name.is_empty() || entry.name == b"." || entry.name == b".." {
+                    continue;
+                }
+                if !ctx.include_hidden && entry.name[0] == b'.' {
+                    continue;
+                }
+                if entry.obj_type == DARWIN_VDIR {
+                    let name_os = OsStr::from_bytes(entry.name);
+                    let sub_rel = dir.rel_path.join(name_os);
+                    if !is_dir_excluded_by_override(&sub_rel, walk_exclude_overrides) {
+                        worker.local_subdirs.push(UnixDirWork {
+                            io_path: dir.io_path.join(name_os),
+                            rel_path: sub_rel,
+                        });
+                        if is_root_dir && worker.local_subdirs.len() >= 16 {
+                            queue.push_batch(&mut worker.local_subdirs, ctx);
+                        }
+                    }
+                } else if entry.obj_type == DARWIN_VREG {
+                    if is_root_dir && !worker.local_subdirs.is_empty() {
+                        queue.push_batch(&mut worker.local_subdirs, ctx);
+                    }
+                    open_and_search_at(
+                        dir_fd,
+                        UnixFileEntry {
+                            name_ptr: entry.name_with_nul.as_ptr().cast::<libc::c_char>(),
+                            name: entry.name,
+                            known_size: entry.file_size,
+                        },
+                        dir,
+                        ctx,
+                        worker,
+                    );
+                }
+            }
+        }
+    }
+
+    let queue = DirQueue::new(UnixDirWork {
+        io_path: ctx.folder.path.clone(),
+        rel_path: PathBuf::new(),
+    });
+    let num_threads = search_worker_threads();
+
+    std::thread::scope(|scope| {
+        for _ in 0..num_threads {
+            let queue_ref = &queue;
+            scope.spawn(move || {
+                let mut worker = UnixWorkerState {
+                    scratch: FileSearchScratch::new(ctx.multiline),
+                    local_subdirs: Vec::new(),
+                    local_results: Vec::new(),
+                };
+                #[cfg(target_os = "macos")]
+                let mut attr_buf = vec![0u32; 8 * 1024];
+
+                while let Some((dir, _guard)) = queue_ref.pop(ctx) {
+                    let Ok(dir_cstr) = CString::new(dir.io_path.as_os_str().as_bytes()) else {
+                        continue;
+                    };
+                    let raw_dir_fd = loop {
+                        // SAFETY: `dir_cstr` is a NUL-terminated path string.
+                        let fd = unsafe {
+                            libc::open(
+                                dir_cstr.as_ptr(),
+                                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                            )
+                        };
+                        if fd >= 0 {
+                            break fd;
+                        }
+                        if std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                            break -1;
+                        }
+                    };
+                    if raw_dir_fd < 0 {
+                        continue;
+                    }
+                    // SAFETY: `raw_dir_fd >= 0` is a freshly opened directory descriptor.
+                    let dir_fd = unsafe { OwnedFd::from_raw_fd(raw_dir_fd) };
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        if scan_macos_dir_bulk(
+                            dir_fd.as_raw_fd(),
+                            &dir,
+                            &mut attr_buf,
+                            queue_ref,
+                            ctx,
+                            walk_exclude_overrides,
+                            &mut worker,
+                        )
+                        .is_err()
+                        {
+                            // SAFETY: Rewind directory before falling back to `fdopendir`/`readdir`.
+                            let _ = unsafe { libc::lseek(dir_fd.as_raw_fd(), 0, libc::SEEK_SET) };
+                            scan_unix_dir_readdir(
+                                dir_fd,
+                                &dir,
+                                queue_ref,
+                                ctx,
+                                walk_exclude_overrides,
+                                &mut worker,
+                            );
+                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        scan_unix_dir_readdir(
+                            dir_fd,
+                            &dir,
+                            queue_ref,
+                            ctx,
+                            walk_exclude_overrides,
+                            &mut worker,
+                        );
+                    }
+
+                    queue_ref.push_batch(&mut worker.local_subdirs, ctx);
+                }
+
+                if !worker.local_results.is_empty() {
+                    let mut guard = collected.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.append(&mut worker.local_results);
+                }
+            });
+        }
+    });
 }
 
 fn walk_and_search_folder(
@@ -1995,35 +3434,52 @@ fn walk_and_search_folder(
         build_exclude_overrides(&folder.path, &query.files_to_exclude)?;
     let include_overrides = build_include_overrides(&folder.path, &query.files_to_include)?;
 
-    let walk_parallel = build_workspace_walker(
-        &folder.path,
-        query.include_hidden,
-        query.use_gitignore,
-        walk_exclude_overrides,
-    )
-    .build_parallel();
-
-    let collected = Arc::new(Mutex::new(Vec::new()));
-    let mut builder = FolderSearchVisitorBuilder {
+    let multiline = query_is_multiline(query);
+    let prefilter = LiteralPrefilter::from_query(query, multiline);
+    let ctx = FastSearchContext {
         folder,
         matcher,
-        multiline: query_is_multiline(query),
+        prefilter: &prefilter,
+        multiline,
+        #[cfg(any(windows, unix))]
+        include_hidden: query.include_hidden,
         context_before: query.context_lines_before,
         context_after: query.context_lines_after,
         file_exclude_overrides: file_exclude_overrides.as_ref(),
         include_overrides: include_overrides.as_ref(),
         dirty_disk_paths,
         budget,
-        approx_matches: Arc::new(AtomicUsize::new(0)),
+        approx_matches: AtomicUsize::new(0),
         cancelled,
-        collected: Arc::clone(&collected),
     };
-    walk_parallel.visit(&mut builder);
+    let collected = Mutex::new(Vec::new());
 
-    let mut folder_results = match collected.lock() {
-        Ok(mut guard) => std::mem::take(&mut *guard),
-        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
-    };
+    #[cfg(any(windows, unix))]
+    let use_fast_dir_walk = !query.use_gitignore && folder.path.is_dir();
+    #[cfg(not(any(windows, unix)))]
+    let use_fast_dir_walk = false;
+
+    if use_fast_dir_walk {
+        #[cfg(any(windows, unix))]
+        walk_and_search_folder_fast(&ctx, walk_exclude_overrides.as_ref(), &collected);
+    } else {
+        let walk_parallel = build_workspace_walker(
+            &folder.path,
+            query.include_hidden,
+            query.use_gitignore,
+            walk_exclude_overrides,
+        )
+        .threads(search_worker_threads())
+        .build_parallel();
+
+        let mut builder = FolderSearchVisitorBuilder {
+            ctx: &ctx,
+            collected: &collected,
+        };
+        walk_parallel.visit(&mut builder);
+    }
+
+    let mut folder_results = collected.into_inner().unwrap_or_else(|e| e.into_inner());
     folder_results.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
 
     for mut file_res in folder_results {
@@ -2831,5 +4287,338 @@ mod tests {
         .unwrap();
         assert!(replaced_re);
         assert_eq!(updated_re, "beta::alpha\nkeep\nalpha\nbeta\n");
+    }
+
+    #[test]
+    fn test_fast_walker_and_gitignore_parity_binary_bom_unicode_large_and_limits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::create_dir_all(root.join("shard_00/sub")).unwrap();
+        fs::create_dir_all(root.join("shard_01")).unwrap();
+        fs::create_dir_all(root.join("excluded_dir")).unwrap();
+        fs::create_dir_all(root.join(".hidden_dir")).unwrap();
+
+        // Standard matches, multiple lines, case variations
+        fs::write(
+            root.join("shard_00/a.rs"),
+            "line 1 ok\nlet x = \"RUSTCODE_PERF_NEEDLE_100K\";\nlet y = \"rustcode_perf_needle_100k\";\nline 4\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("shard_00/sub/deep.rs"),
+            "pub fn f() { /* Needle_Hit_100K */ }\n",
+        )
+        .unwrap();
+        // Empty file and file shorter than needle
+        fs::write(root.join("shard_00/empty.rs"), b"").unwrap();
+        fs::write(root.join("shard_00/tiny.rs"), b"short\n").unwrap();
+        // Binary file with NUL byte must be skipped even when containing the literal
+        fs::write(
+            root.join("shard_01/bin.dat"),
+            b"prefix\x00RUSTCODE_PERF_NEEDLE_100K\n",
+        )
+        .unwrap();
+        // Invalid UTF-8 on matching line must be skipped without aborting search
+        fs::write(
+            root.join("shard_01/bad_utf8.rs"),
+            b"\x80\x81 bad RUSTCODE_PERF_NEEDLE_100K\n",
+        )
+        .unwrap();
+        // UTF-8 BOM file
+        fs::write(
+            root.join("shard_01/bom_utf8.rs"),
+            b"\xEF\xBB\xBFRUSTCODE_PERF_NEEDLE_100K\n",
+        )
+        .unwrap();
+        // UTF-16 LE BOM file
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for unit in "RUSTCODE_PERF_NEEDLE_100K\n".encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(root.join("shard_01/bom_utf16.rs"), &utf16).unwrap();
+        // Unicode simple case folding (`ſ` U+017F <-> `s`, `K` U+212A <-> `k`)
+        fs::write(
+            root.join("shard_01/unicode_fold.rs"),
+            "ru\u{017F}tcode_perf_needle_100\u{212A}\n",
+        )
+        .unwrap();
+        // Large file (> 64 KiB SMALL_FILE_BUF_LEN) with match near the end
+        let mut large = "filler line without any target text here\n".repeat(2000);
+        assert!(large.len() > SMALL_FILE_BUF_LEN);
+        large.push_str("tail RUSTCODE_PERF_NEEDLE_100K end\n");
+        fs::write(root.join("shard_01/large.rs"), &large).unwrap();
+        // Excluded & hidden files
+        fs::write(
+            root.join("excluded_dir/skip.rs"),
+            "RUSTCODE_PERF_NEEDLE_100K\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join(".hidden_dir/secret.rs"),
+            "RUSTCODE_PERF_NEEDLE_100K\n",
+        )
+        .unwrap();
+        fs::write(root.join(".dotfile.rs"), "RUSTCODE_PERF_NEEDLE_100K\n").unwrap();
+        // `.gitignore` file (only honored when `use_gitignore == true`)
+        fs::write(root.join(".gitignore"), "git_ignored.rs\n").unwrap();
+        fs::write(
+            root.join("shard_01/git_ignored.rs"),
+            "RUSTCODE_PERF_NEEDLE_100K\n",
+        )
+        .unwrap();
+
+        let folders = vec![WorkspaceFolder::new(
+            root.to_path_buf(),
+            Some("TestWs".to_string()),
+            0,
+        )];
+
+        // 1. Literal case-insensitive vs regex parity when `use_gitignore == false` (fast walker)
+        let q_fast_lit = SearchQuery {
+            query: "RUSTCODE_PERF_NEEDLE_100K".to_string(),
+            use_gitignore: false,
+            files_to_exclude: vec!["excluded_dir".to_string()],
+            context_lines_before: 1,
+            context_lines_after: 1,
+            ..Default::default()
+        };
+        let q_fast_re = SearchQuery {
+            is_regex: true,
+            ..q_fast_lit.clone()
+        };
+        let res_lit = try_search_text(&folders, &q_fast_lit).unwrap();
+        let res_re = try_search_text(&folders, &q_fast_re).unwrap();
+        assert_eq!(res_lit.file_results, res_re.file_results);
+        assert_eq!(res_lit.total_matches, res_re.total_matches);
+
+        let matched_rels: Vec<String> = res_lit
+            .file_results
+            .iter()
+            .map(|f| f.relative_path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert_eq!(
+            matched_rels,
+            vec![
+                "shard_00/a.rs",
+                "shard_01/bom_utf16.rs",
+                "shard_01/bom_utf8.rs",
+                "shard_01/git_ignored.rs",
+                "shard_01/large.rs",
+                "shard_01/unicode_fold.rs",
+            ]
+        );
+        // Verify exact line numbers, offsets, and context lines on shard_00/a.rs
+        let a_res = &res_lit.file_results[0];
+        assert_eq!(a_res.file_path, root.join("shard_00").join("a.rs"));
+        assert_eq!(a_res.matches.len(), 2);
+        assert_eq!(a_res.matches[0].line_number, 2);
+        assert_eq!(a_res.matches[0].start_col, 9);
+        assert_eq!(a_res.matches[0].end_col, 34);
+        assert_eq!(
+            a_res.matches[0].context_before,
+            vec![(1, "line 1 ok".to_string())]
+        );
+        assert_eq!(a_res.matches[1].line_number, 3);
+        assert_eq!(
+            a_res.matches[1].context_after,
+            vec![(4, "line 4".to_string())]
+        );
+        // Verify line number in >64 KiB streaming file
+        let large_res = res_lit
+            .file_results
+            .iter()
+            .find(|f| f.relative_path.ends_with("large.rs"))
+            .unwrap();
+        assert_eq!(large_res.matches.len(), 1);
+        assert_eq!(large_res.matches[0].line_number, 2001);
+        assert_eq!(large_res.matches[0].start_col, 5);
+
+        // 2. `use_gitignore == true` excludes `git_ignored.rs` and matches regex parity
+        let q_gi = SearchQuery {
+            use_gitignore: true,
+            ..q_fast_lit.clone()
+        };
+        let res_gi = try_search_text(&folders, &q_gi).unwrap();
+        let gi_rels: Vec<String> = res_gi
+            .file_results
+            .iter()
+            .map(|f| f.relative_path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(!gi_rels.contains(&"shard_01/git_ignored.rs".to_string()));
+        assert_eq!(gi_rels.len(), 5);
+
+        // 3. `include_hidden == true` on fast walker surfaces `.dotfile.rs` and `.hidden_dir/secret.rs`
+        let q_hidden = SearchQuery {
+            include_hidden: true,
+            ..q_fast_lit.clone()
+        };
+        let res_hidden = try_search_text(&folders, &q_hidden).unwrap();
+        let hidden_rels: Vec<String> = res_hidden
+            .file_results
+            .iter()
+            .map(|f| f.relative_path.to_string_lossy().replace('\\', "/"))
+            .collect();
+        assert!(hidden_rels.contains(&".dotfile.rs".to_string()));
+        assert!(hidden_rels.contains(&".hidden_dir/secret.rs".to_string()));
+
+        // 4. Case-sensitive literal query skips lowercase and Unicode-folded entries
+        let q_exact = SearchQuery {
+            match_case: true,
+            context_lines_before: 0,
+            context_lines_after: 0,
+            ..q_fast_lit.clone()
+        };
+        let res_exact = try_search_text(&folders, &q_exact).unwrap();
+        assert_eq!(res_exact.file_results[0].matches.len(), 1);
+        assert!(res_exact
+            .file_results
+            .iter()
+            .all(|f| !f.relative_path.ends_with("unicode_fold.rs")));
+
+        // 5. `max_results` truncation and cancellation on fast walker
+        let q_limited = SearchQuery {
+            max_results: 2,
+            ..q_fast_lit.clone()
+        };
+        let res_limited = try_search_text(&folders, &q_limited).unwrap();
+        assert_eq!(res_limited.total_matches, 2);
+
+        let cancelled = AtomicBool::new(true);
+        let res_cancel =
+            try_search_text_cancellable(&folders, &q_fast_lit, Some(&cancelled)).unwrap();
+        assert_eq!(res_cancel.total_matches, 0);
+
+        // 6. Include glob on fast walker
+        let q_inc = SearchQuery {
+            query: "needle_hit_100k".to_string(),
+            use_gitignore: false,
+            files_to_include: vec!["**/sub/*.rs".to_string()],
+            ..Default::default()
+        };
+        let res_inc = try_search_text(&folders, &q_inc).unwrap();
+        assert_eq!(res_inc.total_matches, 1);
+        assert_eq!(
+            res_inc.file_results[0]
+                .relative_path
+                .to_string_lossy()
+                .replace('\\', "/"),
+            "shard_00/sub/deep.rs"
+        );
+    }
+
+    #[test]
+    fn test_literal_prefilter_anchor_and_darwin_bulk_entry_parser() {
+        // Query composed exclusively of special-fold letters (`i`/`k`/`s`) safely disables anchor.
+        let q_special = SearchQuery {
+            query: "kiss".to_string(),
+            match_case: false,
+            ..Default::default()
+        };
+        let pf_special = LiteralPrefilter::from_query(&q_special, false);
+        assert!(matches!(pf_special, LiteralPrefilter::None));
+        assert!(pf_special.may_match(b"\xE2\x84\xAAi\xC5\xBFs"));
+
+        // Verify Darwin `getattrlistbulk` 4-byte-packed entry parsing (including unaligned i64 size).
+        let mut buf = Vec::new();
+        // Entry 1: regular file "a.rs\0" with 4-byte-aligned (non-8-byte-aligned) off_t = 42 at +36.
+        let file_name = b"a.rs\0";
+        let file_entry_len: u32 = 44 + 8; // 52 bytes (padded to 4-byte boundary)
+        buf.extend_from_slice(&file_entry_len.to_ne_bytes());
+        buf.extend_from_slice(
+            &(DARWIN_ATTR_CMN_NAME | DARWIN_ATTR_CMN_OBJTYPE).to_ne_bytes(),
+        );
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // volattr
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // dirattr
+        buf.extend_from_slice(&DARWIN_ATTR_FILE_DATALENGTH.to_ne_bytes()); // fileattr
+        buf.extend_from_slice(&0u32.to_ne_bytes()); // forkattr
+        // attrreference_t at offset 24 pointing to offset 44 => relative offset +20
+        buf.extend_from_slice(&20i32.to_ne_bytes());
+        buf.extend_from_slice(&(file_name.len() as u32).to_ne_bytes());
+        buf.extend_from_slice(&DARWIN_VREG.to_ne_bytes()); // offset 32
+        buf.extend_from_slice(&42i64.to_ne_bytes()); // offset 36 (mod 8 == 4!)
+        buf.extend_from_slice(file_name); // offset 44..49
+        buf.extend_from_slice(&[0u8; 3]); // pad to 52
+
+        // Entry 2: directory "sub\0" with NO ATTR_FILE_DATALENGTH bit set.
+        let dir_name = b"sub\0";
+        let dir_entry_len: u32 = 36 + 4;
+        buf.extend_from_slice(&dir_entry_len.to_ne_bytes());
+        buf.extend_from_slice(
+            &(DARWIN_ATTR_CMN_NAME | DARWIN_ATTR_CMN_OBJTYPE).to_ne_bytes(),
+        );
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&12i32.to_ne_bytes()); // 24 + 12 = 36
+        buf.extend_from_slice(&(dir_name.len() as u32).to_ne_bytes());
+        buf.extend_from_slice(&DARWIN_VDIR.to_ne_bytes());
+        buf.extend_from_slice(dir_name);
+
+        let e1 = parse_getattrlistbulk_entry(&buf, 0).unwrap();
+        assert_eq!(e1.name, b"a.rs");
+        assert_eq!(e1.name_with_nul, b"a.rs\0");
+        assert_eq!(e1.obj_type, DARWIN_VREG);
+        assert_eq!(e1.file_size, Some(42));
+        assert_eq!(e1.next_offset, 52);
+
+        let e2 = parse_getattrlistbulk_entry(&buf, e1.next_offset).unwrap();
+        assert_eq!(e2.name, b"sub");
+        assert_eq!(e2.obj_type, DARWIN_VDIR);
+        assert_eq!(e2.file_size, None);
+        assert_eq!(e2.next_offset, buf.len());
+
+        // Malformed entry length returns None safely.
+        assert!(parse_getattrlistbulk_entry(&[0u8; 24], 0).is_none());
+
+        // Non-ASCII 3-byte UTF-8 exact literal ("日本語": 9 UTF-8 bytes vs 8-byte UTF-16 LE + BOM)
+        // must not skip matching UTF-16 files via `min_match_bytes()`.
+        let q_cjk = SearchQuery {
+            query: "日本語".to_string(),
+            match_case: true,
+            use_gitignore: false,
+            ..Default::default()
+        };
+        let pf_cjk = LiteralPrefilter::from_query(&q_cjk, false);
+        assert_eq!(pf_cjk.min_match_bytes(), 8);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cjk_utf16 = vec![0xFFu8, 0xFEu8];
+        for unit in "日本語".encode_utf16() {
+            cjk_utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(cjk_utf16.len(), 8);
+        fs::write(tmp.path().join("cjk_utf16.txt"), &cjk_utf16).unwrap();
+        let folders = vec![WorkspaceFolder::new(tmp.path().to_path_buf(), None, 0)];
+        let res_fast = try_search_text(&folders, &q_cjk).unwrap();
+        assert_eq!(res_fast.total_matches, 1);
+        let q_cjk_gi = SearchQuery {
+            use_gitignore: true,
+            ..q_cjk
+        };
+        let res_gi = try_search_text(&folders, &q_cjk_gi).unwrap();
+        assert_eq!(res_gi.total_matches, 1);
+
+        // Windows reparse-point classification skips symlinks/mount points only, not cloud/dedup.
+        assert!(is_windows_symlink_or_mount_reparse(
+            WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+            WIN_IO_REPARSE_TAG_SYMLINK
+        ));
+        assert!(is_windows_symlink_or_mount_reparse(
+            WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+            WIN_IO_REPARSE_TAG_MOUNT_POINT
+        ));
+        assert!(!is_windows_symlink_or_mount_reparse(
+            WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+            0x9000_001A // IO_REPARSE_TAG_CLOUD (OneDrive Files On-Demand)
+        ));
+        assert!(!is_windows_symlink_or_mount_reparse(
+            WIN_FILE_ATTRIBUTE_REPARSE_POINT,
+            0x8000_0013 // IO_REPARSE_TAG_DEDUP
+        ));
+        assert!(!is_windows_symlink_or_mount_reparse(
+            0,
+            WIN_IO_REPARSE_TAG_SYMLINK
+        ));
     }
 }

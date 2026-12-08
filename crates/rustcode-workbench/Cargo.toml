@@ -19,6 +19,7 @@ grep-matcher = "0.1"
 grep-regex = "0.1"
 grep-searcher = "0.1"
 ignore = "0.4"
+memchr = "2"
 nucleo-matcher = "0.3"
 parking_lot = { workspace = true }
 regex = { workspace = true }
@@ -28,4 +29,18 @@ tokio = { workspace = true, features = ["full"] }
 uuid = { workspace = true }
 wry = { version = "0.50", optional = true }
 raw-window-handle = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 

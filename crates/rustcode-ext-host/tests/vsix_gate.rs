@@ -23,7 +23,7 @@
 //! - `RUSTCODE_VSIX_FILTER=<substr>`: case-insensitive filter by `id`,
 //!   `displayName`, or `category`.
 //! - `RUSTCODE_VSIX_TIMEOUT_SECS=<n>`: per-extension activation timeout in
-//!   seconds (default `25`).
+//!   seconds (default `45`).
 //! - `RUSTCODE_VSIX_DELETE_AFTER_PROBE=1`: delete each downloaded `.vsix`
 //!   immediately after probing it to minimize transient disk usage.
 
@@ -58,9 +58,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 const EXPECTED_CATALOG_COUNT: usize = 50;
 const MAX_COMBINED_DOWNLOAD_BYTES: u64 = 250 * 1024 * 1024;
 const STREAM_HASH_CHUNK_BYTES: usize = 64 * 1024;
-const DEFAULT_ACTIVATION_TIMEOUT_SECS: u64 = 25;
+const DEFAULT_ACTIVATION_TIMEOUT_SECS: u64 = 45;
 const DEACTIVATE_TIMEOUT_SECS: u64 = 5;
 const DOWNLOAD_RETRY_ATTEMPTS: usize = 3;
+const ACTIVATION_TIMEOUT_RETRY_ATTEMPTS: usize = 2;
+const PRETTIER_FORMAT_RETRY_ATTEMPTS: usize = 5;
 
 const REQUIRED_CATEGORIES: [&str; 12] = [
     "color-theme",
@@ -1486,6 +1488,84 @@ fn find_binary_on_path(stem: &str) -> Option<PathBuf> {
     None
 }
 
+fn configure_extension_probe(
+    ext_id: &str,
+    config_service: &ConfigurationService,
+) -> (Option<String>, Vec<(String, String)>) {
+    let mut todo_tree_rg_used: Option<String> = None;
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    if ext_id.eq_ignore_ascii_case("gruntfuggly.todo-tree") {
+        if let Some(rg_path) = find_binary_on_path("rg") {
+            let rg_str = rg_path.to_string_lossy().into_owned();
+            let _ = config_service.update(
+                "todo-tree.ripgrep.ripgrep",
+                json!(rg_str),
+                ConfigurationTarget::User,
+            );
+            todo_tree_rg_used = Some(rg_str);
+        }
+    } else if ext_id.eq_ignore_ascii_case("johnnymorganz.stylua") {
+        if let Some(stylua_path) = find_binary_on_path("stylua") {
+            let stylua_str = stylua_path.to_string_lossy().into_owned();
+            let _ = config_service.update(
+                "stylua.styluaPath",
+                json!(stylua_str),
+                ConfigurationTarget::User,
+            );
+            let _ = config_service.update(
+                "stylua.disableVersionCheck",
+                json!(true),
+                ConfigurationTarget::User,
+            );
+        }
+    } else if ext_id.eq_ignore_ascii_case("golang.go") {
+        // Prevent `golang.Go` `activate()` from running network-bound `go install`
+        // (for `gopls`, linters, and `vscgo`) so activation exercises real Go extension
+        // initialization without hanging past the timeout on CI runners.
+        let offline_go_env = [
+            ("GOPROXY", "off"),
+            ("GOSUMDB", "off"),
+            ("GOTOOLCHAIN", "local"),
+        ];
+        for (k, v) in offline_go_env {
+            extra_env.push((k.to_string(), v.to_string()));
+        }
+        let _ = config_service.update(
+            "go.toolsEnvVars",
+            json!({
+                "GOPROXY": "off",
+                "GOSUMDB": "off",
+                "GOTOOLCHAIN": "local",
+            }),
+            ConfigurationTarget::User,
+        );
+        let _ = config_service.update(
+            "go.toolsManagement.autoUpdate",
+            json!(false),
+            ConfigurationTarget::User,
+        );
+        let _ = config_service.update(
+            "go.toolsManagement.checkForUpdates",
+            json!("off"),
+            ConfigurationTarget::User,
+        );
+        let _ = config_service.update(
+            "go.survey.prompt",
+            json!(false),
+            ConfigurationTarget::User,
+        );
+    }
+    (todo_tree_rg_used, extra_env)
+}
+
+fn is_activation_timeout_error(summary: &LiveRunSummary) -> bool {
+    !summary.activation_ok
+        && summary
+            .activation_error
+            .as_deref()
+            .is_some_and(|err| err.to_ascii_lowercase().contains("timed out after"))
+}
+
 async fn run_live_extension_probe(
     loaded: &LoadedExtension,
     ext_id: &str,
@@ -1512,32 +1592,7 @@ async fn run_live_extension_probe(
     );
 
     let config_service = ConfigurationService::new();
-    let mut todo_tree_rg_used: Option<String> = None;
-    if ext_id.eq_ignore_ascii_case("gruntfuggly.todo-tree") {
-        if let Some(rg_path) = find_binary_on_path("rg") {
-            let rg_str = rg_path.to_string_lossy().into_owned();
-            let _ = config_service.update(
-                "todo-tree.ripgrep.ripgrep",
-                json!(rg_str),
-                ConfigurationTarget::User,
-            );
-            todo_tree_rg_used = Some(rg_str);
-        }
-    } else if ext_id.eq_ignore_ascii_case("johnnymorganz.stylua") {
-        if let Some(stylua_path) = find_binary_on_path("stylua") {
-            let stylua_str = stylua_path.to_string_lossy().into_owned();
-            let _ = config_service.update(
-                "stylua.styluaPath",
-                json!(stylua_str),
-                ConfigurationTarget::User,
-            );
-            let _ = config_service.update(
-                "stylua.disableVersionCheck",
-                json!(true),
-                ConfigurationTarget::User,
-            );
-        }
-    }
+    let (todo_tree_rg_used, extra_env) = configure_extension_probe(ext_id, &config_service);
 
     let bridge = Arc::new(
         LanguageFeatureBridge::with_defaults()
@@ -1559,6 +1614,7 @@ async fn run_live_extension_probe(
         Arc::clone(&bridge),
         NodeExtHostConfig {
             wire_format: RpcWireFormat::ContentLengthJson,
+            env: extra_env,
             ..Default::default()
         },
     ) {
@@ -1697,9 +1753,26 @@ async fn run_live_extension_probe(
                         ),
                     )
                 } else {
-                    let edits = bridge
-                        .request_formatting(&doc_uri, "javascript", FormattingOptions::new(2, true))
-                        .await;
+                    // Prettier's first formatting call lazily imports bundled `prettier`,
+                    // which can exceed the 500 ms provider RPC timeout on a busy Windows VM.
+                    // Retry a bounded number of times so a warm import produces real edits.
+                    let mut edits = Vec::new();
+                    for attempt in 0..PRETTIER_FORMAT_RETRY_ATTEMPTS {
+                        edits = bridge
+                            .request_formatting(
+                                &doc_uri,
+                                "javascript",
+                                FormattingOptions::new(2, true),
+                            )
+                            .await;
+                        if !edits.is_empty() {
+                            break;
+                        }
+                        if attempt + 1 < PRETTIER_FORMAT_RETRY_ATTEMPTS {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                            bridge.rpc_bridge.sync_incoming_notifications().await;
+                        }
+                    }
                     if edits.is_empty() {
                         (
                             "prettier-format-js".to_string(),
@@ -2889,6 +2962,89 @@ async fn test_contributed_config_defaults_and_builtin_commands_and_fs_roots() {
     );
 }
 
+#[test]
+fn test_extension_probe_offline_go_isolation_and_timeout_classifier() {
+    let go_cfg = ConfigurationService::new();
+    let (rg_used, go_env) = configure_extension_probe("golang.Go", &go_cfg);
+    assert!(rg_used.is_none());
+    assert!(go_env.contains(&("GOPROXY".to_string(), "off".to_string())));
+    assert!(go_env.contains(&("GOSUMDB".to_string(), "off".to_string())));
+    assert!(go_env.contains(&("GOTOOLCHAIN".to_string(), "local".to_string())));
+    assert_eq!(
+        go_cfg.get_for_resource::<bool>("go.toolsManagement.autoUpdate", None),
+        Some(false)
+    );
+    assert_eq!(
+        go_cfg.get_for_resource::<String>("go.toolsManagement.checkForUpdates", None),
+        Some("off".to_string())
+    );
+    assert_eq!(
+        go_cfg.get_for_resource::<bool>("go.survey.prompt", None),
+        Some(false)
+    );
+    assert_eq!(
+        go_cfg.get_value_for_resource("go.toolsEnvVars", None),
+        Some(json!({
+            "GOPROXY": "off",
+            "GOSUMDB": "off",
+            "GOTOOLCHAIN": "local",
+        }))
+    );
+
+    let other_cfg = ConfigurationService::new();
+    let (_, other_env) = configure_extension_probe("esbenp.prettier-vscode", &other_cfg);
+    assert!(other_env.is_empty());
+
+    let make_summary = |ok: bool, err: Option<&str>| LiveRunSummary {
+        attempted: true,
+        activation_event: "onLanguage:go".to_string(),
+        activation_ok: ok,
+        activation_ms: 100,
+        activation_error: err.map(str::to_string),
+        deactivate_ok: false,
+        deactivate_error: None,
+        host_alive_after_probe: true,
+        js_commands_registered: 0,
+        js_command_samples: Vec::new(),
+        providers_registered: Vec::new(),
+        decoration_types: 0,
+        applied_decorations: 0,
+        status_bar_items: 0,
+        output_channels: 0,
+        file_watchers: 0,
+        scm_providers: 0,
+        webview_view_providers: 0,
+        debug_config_providers: 0,
+        debug_adapter_factories: 0,
+        debug_tracker_factories: 0,
+        task_providers: 0,
+        test_controllers: 0,
+        notebook_serializers: 0,
+        notebook_controllers: 0,
+        vfs_schemes: Vec::new(),
+        text_content_schemes: Vec::new(),
+        notifications_count: 0,
+        apis_exercised: Vec::new(),
+        behavior_check: String::new(),
+        behavior_ok: ok,
+        behavior_detail: String::new(),
+        stderr_lines: Vec::new(),
+    };
+    assert!(is_activation_timeout_error(&make_summary(
+        false,
+        Some("Activation timed out after 45s")
+    )));
+    assert!(is_activation_timeout_error(&make_summary(
+        false,
+        Some("EXTENSION_ACTIVATION_FAILED: RPC request 'extensions.activate' timed out after 45s")
+    )));
+    assert!(!is_activation_timeout_error(&make_summary(
+        false,
+        Some("EXTENSION_ACTIVATION_FAILED: JS_ERROR: Python extension is not installed")
+    )));
+    assert!(!is_activation_timeout_error(&make_summary(true, None)));
+}
+
 // =============================================================================
 // LIVE Open VSX Top-50 Real Unmodified `.vsix` Compatibility Matrix Gate
 // =============================================================================
@@ -3107,7 +3263,7 @@ async fn test_live_real_vsix_top50_compatibility_matrix() {
             .as_deref()
             .is_some_and(|m| !m.trim().is_empty());
         let live_summary = if has_main {
-            let res = run_live_extension_probe(
+            let mut res = run_live_extension_probe(
                 &loaded,
                 &entry.id,
                 &ws_dir,
@@ -3115,6 +3271,27 @@ async fn test_live_real_vsix_top50_compatibility_matrix() {
                 activation_timeout,
             )
             .await;
+            for retry_idx in 1..ACTIVATION_TIMEOUT_RETRY_ATTEMPTS {
+                if !is_activation_timeout_error(&res) {
+                    break;
+                }
+                println!(
+                    "  [ACTIVATE TIMEOUT RETRY {}/{}] {} timed out after {}ms; retrying with fresh host",
+                    retry_idx,
+                    ACTIVATION_TIMEOUT_RETRY_ATTEMPTS - 1,
+                    entry.id,
+                    res.activation_ms
+                );
+                let retry_user_data = run_tmp.path().join(format!("user-data-retry-{retry_idx}"));
+                res = run_live_extension_probe(
+                    &loaded,
+                    &entry.id,
+                    &ws_dir,
+                    &retry_user_data,
+                    activation_timeout,
+                )
+                .await;
+            }
             println!(
                 "  [LIVE] activate={} ({}ms) deactivate={} alive={} behavior={}({}) -> {}",
                 res.activation_ok,

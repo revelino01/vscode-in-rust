@@ -238,6 +238,444 @@ impl EditorView {
         true
     }
 
+    /// Strict word range (classifier == 2) touching `pos`, returning `None` on whitespace or
+    /// punctuation. UTF-16 column safe.
+    fn strict_word_range_at(&self, pos: Position) -> Option<(Position, Position)> {
+        let buf = self.buffer.read();
+        let line_content = buf.get_line_content(pos.line)?;
+        let byte_col = utf16_col_to_byte_offset(&line_content, pos.column);
+        let is_word = |c: char| self.classify_word_char(c) == 2;
+        let on_word = line_content[byte_col..].chars().next().is_some_and(is_word);
+        let before_word = byte_col > 0
+            && line_content[..byte_col]
+                .chars()
+                .next_back()
+                .is_some_and(is_word);
+        if !on_word && !before_word {
+            return None;
+        }
+        let mut word_start = byte_col;
+        while let Some((prev_idx, ch)) = line_content[..word_start].char_indices().next_back() {
+            if is_word(ch) {
+                word_start = prev_idx;
+            } else {
+                break;
+            }
+        }
+        let mut word_end = byte_col;
+        while let Some(ch) = line_content[word_end..].chars().next() {
+            if is_word(ch) {
+                word_end += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if word_end <= word_start {
+            return None;
+        }
+        let start_col = crate::model::byte_offset_to_utf16_col(&line_content, word_start);
+        let end_col = crate::model::byte_offset_to_utf16_col(&line_content, word_end);
+        Some((Position::new(pos.line, start_col), Position::new(pos.line, end_col)))
+    }
+
+    /// All highlighted occurrences of the word under the primary cursor (whole-word) or of the
+    /// primary non-empty selection (exact match), in ascending document order.
+    fn word_highlight_ranges(&self) -> Vec<(Position, Position)> {
+        let primary = self.cursor_state.primary().clone();
+        let (start, end, whole_word) = if primary.is_empty() {
+            let Some((s, e)) = self.strict_word_range_at(primary.active) else {
+                return Vec::new();
+            };
+            (s, e, true)
+        } else {
+            (primary.start(), primary.end(), false)
+        };
+        if start == end {
+            return Vec::new();
+        }
+        let is_word = |c: char| self.classify_word_char(c) == 2;
+        let buf = self.buffer.read();
+        let text = buf.to_string();
+        let from = buf.position_to_offset(start.line, start.column);
+        let to = buf.position_to_offset(end.line, end.column);
+        let Some(needle) = text.get(from..to).filter(|n| !n.trim().is_empty()) else {
+            return Vec::new();
+        };
+        text.match_indices(needle)
+            .filter(|&(i, m)| {
+                if !whole_word {
+                    return true;
+                }
+                let prev_word = text[..i].chars().next_back().is_some_and(is_word);
+                let next_word = text[i + m.len()..].chars().next().is_some_and(is_word);
+                !prev_word && !next_word
+            })
+            .map(|(i, m)| {
+                let (sl, sc) = buf.offset_to_position(i);
+                let (el, ec) = buf.offset_to_position(i + m.len());
+                (Position::new(sl, sc), Position::new(el, ec))
+            })
+            .collect()
+    }
+
+    /// Whether the primary cursor/selection currently produces any word highlights.
+    /// Computed in O(line_len) without cloning the buffer so keybinding evaluation stays cheap.
+    pub fn has_word_highlights(&self) -> bool {
+        let primary = self.cursor_state.primary();
+        if primary.is_empty() {
+            return self.strict_word_range_at(primary.active).is_some();
+        }
+        let s = primary.start();
+        let e = primary.end();
+        let buf = self.buffer.read();
+        for line in s.line..=e.line {
+            let Some(content) = buf.get_line_content(line) else {
+                continue;
+            };
+            let start_b = if line == s.line {
+                utf16_col_to_byte_offset(&content, s.column)
+            } else {
+                0
+            };
+            let end_b = if line == e.line {
+                utf16_col_to_byte_offset(&content, e.column)
+            } else {
+                content.len()
+            };
+            if start_b < end_b && content[start_b..end_b].chars().any(|c| !c.is_whitespace()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `editor.action.changeAll` (`Ctrl+F2`): select every whole-word occurrence of the word under
+    /// the cursor (or every occurrence of the active selection), keeping the active occurrence
+    /// primary.
+    pub fn change_all_occurrences(&mut self) -> bool {
+        let before = self.cursor_state.selections.clone();
+        let primary = self.cursor_state.primary().clone();
+        let anchor_pos = if primary.is_empty() {
+            self.strict_word_range_at(primary.active).map(|(s, _)| s)
+        } else {
+            Some(primary.start())
+        };
+        let ranges = self.word_highlight_ranges();
+        if ranges.is_empty() {
+            return false;
+        }
+        let mut found: Vec<Selection> = ranges
+            .into_iter()
+            .map(|(s, e)| Selection::new(s, e))
+            .collect();
+        if let Some(target_start) = anchor_pos {
+            if let Some(idx) = found.iter().position(|s| s.start() == target_start) {
+                found.swap(0, idx);
+            }
+        }
+        self.push_selection_history(before);
+        self.cursor_state.selections = found;
+        true
+    }
+
+    /// `editor.action.wordHighlight.next` / `prev` (`F7` / `Shift+F7`): jump to the next or
+    /// previous occurrence of the current word/selection, wrapping around the document.
+    pub fn goto_word_highlight(&mut self, forward: bool) -> bool {
+        let ranges = self.word_highlight_ranges();
+        if ranges.len() < 2 {
+            return false;
+        }
+        let before = self.cursor_state.selections.clone();
+        let primary = self.cursor_state.primary().clone();
+        let was_non_empty = !primary.is_empty();
+        let cur = primary.start();
+        let target = if let Some(idx) = ranges.iter().position(|&(s, e)| s <= cur && cur <= e) {
+            let next_idx = if forward {
+                (idx + 1) % ranges.len()
+            } else {
+                (idx + ranges.len() - 1) % ranges.len()
+            };
+            ranges[next_idx]
+        } else if forward {
+            ranges
+                .iter()
+                .copied()
+                .find(|&(s, _)| s > cur)
+                .unwrap_or(ranges[0])
+        } else {
+            ranges
+                .iter()
+                .rev()
+                .copied()
+                .find(|&(s, _)| s < cur)
+                .unwrap_or(ranges[ranges.len() - 1])
+        };
+        self.push_selection_history(before);
+        self.cursor_state.clear_secondary_cursors();
+        self.jump_to_position_and_unfold(target.0);
+        if was_non_empty {
+            *self.cursor_state.primary_mut() = Selection::new(target.0, target.1);
+        }
+        true
+    }
+
+    /// `editor.action.addSelectionToPreviousFindMatch`: mirror of
+    /// [`Self::add_selection_to_next_find_match`] scanning backwards and wrapping to the end.
+    pub fn add_selection_to_previous_find_match(&mut self) -> bool {
+        if self.cursor_state.selections.len() == 1 && self.cursor_state.primary().is_empty() {
+            let Some((start, end)) = self.strict_word_range_at(self.primary_position()) else {
+                return false;
+            };
+            let before = self.cursor_state.selections.clone();
+            self.push_selection_history(before);
+            *self.cursor_state.primary_mut() = Selection::new(start, end);
+            return true;
+        }
+
+        let primary = self.cursor_state.primary().clone();
+        if primary.is_empty() {
+            return false;
+        }
+        let buf = self.buffer.read();
+        let p_s = primary.start();
+        let p_e = primary.end();
+        let p_start_off = buf.position_to_offset(p_s.line, p_s.column);
+        let p_end_off = buf.position_to_offset(p_e.line, p_e.column);
+        let needle = buf.get_range(p_start_off, p_end_off);
+        if needle.is_empty() {
+            return false;
+        }
+        let existing_ranges: Vec<(usize, usize)> = self
+            .cursor_state
+            .selections
+            .iter()
+            .map(|sel| {
+                let s = sel.start();
+                let e = sel.end();
+                let so = buf.position_to_offset(s.line, s.column);
+                let eo = buf.position_to_offset(e.line, e.column);
+                if so <= eo { (so, eo) } else { (eo, so) }
+            })
+            .collect();
+        let search_before = existing_ranges
+            .iter()
+            .map(|&(so, _)| so)
+            .min()
+            .unwrap_or(p_start_off);
+        let text = buf.to_string();
+        let find_prev = |from_byte: usize, to_byte: usize| -> Option<(usize, usize)> {
+            let start = buf.floor_char_boundary(from_byte.min(text.len()));
+            let end = buf.floor_char_boundary(to_byte.min(text.len()));
+            if start >= end {
+                return None;
+            }
+            for (rel, m) in text[start..end].rmatch_indices(&needle) {
+                let m_start = start + rel;
+                let m_end = m_start + m.len();
+                let overlaps = existing_ranges
+                    .iter()
+                    .any(|&(es, ee)| m_start < ee && es < m_end);
+                if !overlaps {
+                    return Some((m_start, m_end));
+                }
+            }
+            None
+        };
+        let found = find_prev(0, search_before).or_else(|| find_prev(search_before, text.len()));
+        if let Some((m_start, m_end)) = found {
+            let (s_line, s_col) = buf.offset_to_position(m_start);
+            let (e_line, e_col) = buf.offset_to_position(m_end);
+            drop(buf);
+            let before = self.cursor_state.selections.clone();
+            self.push_selection_history(before);
+            self.cursor_state.add_selection(Selection::new(
+                Position::new(s_line, s_col),
+                Position::new(e_line, e_col),
+            ));
+            let u1 = self.folding_model.unfold_containing(s_line);
+            let u2 = self.folding_model.unfold_containing(e_line);
+            if u1 || u2 {
+                self.bump_folding_layout_epoch();
+            }
+            self.cursor_state.normalize_and_merge();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `editor.action.duplicateSelection`: duplicates each non-empty selection inline right after
+    /// itself (keeping the copy selected), or duplicates the line down for empty cursors.
+    pub fn duplicate_selection(&mut self) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        if self.cursor_state.selections.iter().all(Selection::is_empty) {
+            return self.duplicate_lines_down();
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        self.cursor_state.normalize_and_merge();
+
+        struct DupItem {
+            orig_idx: usize,
+            insert_at: usize,
+            inserted: String,
+            anchor_rel: usize,
+            active_rel: usize,
+        }
+
+        let eol = self.end_of_line().as_str().to_string();
+        let mut items: Vec<DupItem> = {
+            let buf = self.buffer.read();
+            self.cursor_state
+                .selections
+                .iter()
+                .enumerate()
+                .filter_map(|(orig_idx, sel)| {
+                    if sel.is_empty() {
+                        let line = sel.active.line;
+                        let line_text = buf.get_line_content(line)?;
+                        let (line_start, _) = buf.get_line_offsets(line)?;
+                        let line_end = line_start + line_text.len();
+                        let col_byte = utf16_col_to_byte_offset(&line_text, sel.active.column);
+                        let inserted = format!("{eol}{line_text}");
+                        let rel = eol.len() + col_byte;
+                        Some(DupItem {
+                            orig_idx,
+                            insert_at: line_end,
+                            inserted,
+                            anchor_rel: rel,
+                            active_rel: rel,
+                        })
+                    } else {
+                        let s = sel.start();
+                        let e = sel.end();
+                        let s_off = buf.position_to_offset(s.line, s.column);
+                        let e_off = buf.position_to_offset(e.line, e.column);
+                        let (so, eo) = if s_off <= e_off { (s_off, e_off) } else { (e_off, s_off) };
+                        let copied = buf.get_range(so, eo);
+                        let len = copied.len();
+                        let (anchor_rel, active_rel) = if sel.anchor > sel.active {
+                            (len, 0)
+                        } else {
+                            (0, len)
+                        };
+                        Some(DupItem {
+                            orig_idx,
+                            insert_at: eo,
+                            inserted: copied,
+                            anchor_rel,
+                            active_rel,
+                        })
+                    }
+                })
+                .collect()
+        };
+        if items.is_empty() {
+            return false;
+        }
+        items.sort_by_key(|it| (it.insert_at, it.orig_idx));
+
+        // Combine any edits sharing the exact same `insert_at` so `apply_offset_edits` receives
+        // strictly distinct offsets and post-edit byte positions remain exact.
+        let mut edits: Vec<(usize, usize, String)> = Vec::with_capacity(items.len());
+        let mut new_byte_ranges: Vec<(usize, usize, usize)> = Vec::with_capacity(items.len());
+        let mut cum_delta = 0usize;
+        for item in items {
+            let base = item.insert_at + cum_delta;
+            new_byte_ranges.push((
+                item.orig_idx,
+                base + item.anchor_rel,
+                base + item.active_rel,
+            ));
+            cum_delta += item.inserted.len();
+            if let Some(last) = edits.last_mut().filter(|e| e.0 == item.insert_at) {
+                last.2.push_str(&item.inserted);
+            } else {
+                edits.push((item.insert_at, item.insert_at, item.inserted));
+            }
+        }
+        if !self.apply_offset_edits(edits) {
+            return false;
+        }
+        new_byte_ranges.sort_by_key(|&(orig_idx, _, _)| orig_idx);
+        let new_sels: Vec<Selection> = {
+            let buf = self.buffer.read();
+            new_byte_ranges
+                .into_iter()
+                .map(|(_, a_off, act_off)| {
+                    let (al, ac) = buf.offset_to_position(a_off);
+                    let (cl, cc) = buf.offset_to_position(act_off);
+                    Selection::new(Position::new(al, ac), Position::new(cl, cc))
+                })
+                .collect()
+        };
+        self.cursor_state.selections = new_sels;
+        true
+    }
+
+    /// `workbench.action.editor.nextChange` / `previousChange` (`Alt+F3` / `Shift+Alt+F3`): jump
+    /// to the first line of the next or previous contiguous Git gutter change hunk, wrapping.
+    pub fn goto_git_change(&mut self, forward: bool) -> bool {
+        if self.git_diff_lines.is_empty() {
+            return false;
+        }
+        let mut hunk_starts: Vec<usize> = Vec::new();
+        let mut prev_line: Option<usize> = None;
+        for &line in self.git_diff_lines.keys() {
+            if prev_line.is_none_or(|p| line > p + 1) {
+                hunk_starts.push(line);
+            }
+            prev_line = Some(line);
+        }
+        if hunk_starts.is_empty() {
+            return false;
+        }
+        let cur_line = self.primary_position().line;
+        let target = if forward {
+            hunk_starts
+                .iter()
+                .copied()
+                .find(|&l| l > cur_line)
+                .unwrap_or(hunk_starts[0])
+        } else {
+            hunk_starts
+                .iter()
+                .rev()
+                .copied()
+                .find(|&l| l < cur_line)
+                .unwrap_or(hunk_starts[hunk_starts.len() - 1])
+        };
+        self.jump_to_position_and_unfold(Position::new(target, 0));
+        true
+    }
+
+    /// Replace `start_byte..end_byte` as a single undoable edit and move the primary cursor to
+    /// the end of the inserted text.
+    pub fn replace_byte_range(
+        &mut self,
+        start_byte: usize,
+        end_byte: usize,
+        replacement: &str,
+    ) -> bool {
+        if self.is_read_only || start_byte > end_byte {
+            return false;
+        }
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        let end_after = start_byte + replacement.len();
+        if !self.apply_offset_edits(vec![(start_byte, end_byte, replacement.to_string())]) {
+            return false;
+        }
+        let (line, col) = self.buffer.read().offset_to_position(end_after);
+        self.cursor_state.clear_secondary_cursors();
+        *self.cursor_state.primary_mut() = Selection::cursor(Position::new(line, col));
+        true
+    }
+
     /// Smallest syntactic range strictly containing `selection`: word, bracket contents,
     /// brackets, line, then the whole document.
     fn expanded_selection(&self, selection: &Selection) -> Selection {
@@ -2099,5 +2537,133 @@ mod tests {
         view.select_column(Position::new(0, 1), Position::new(2, 3));
         assert_eq!(view.cursor_state.selections.len(), 3);
         assert_eq!(view.cursor_state.primary().active, Position::new(2, 3));
+    }
+
+    #[test]
+    fn test_add_selection_to_previous_find_match_walks_backward_and_wraps() {
+        let mut view = editor("foo bar foo baz foo");
+        view.set_primary_position(Position::new(0, 9)); // inside middle "foo"
+        assert!(view.add_selection_to_previous_find_match());
+        assert_eq!(view.cursor_state.selections.len(), 1);
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 8));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 11));
+
+        // Adds first "foo" (0..3)
+        assert!(view.add_selection_to_previous_find_match());
+        assert_eq!(view.cursor_state.selections.len(), 2);
+        assert!(view
+            .cursor_state
+            .selections
+            .iter()
+            .any(|s| s.start() == Position::new(0, 0) && s.end() == Position::new(0, 3)));
+
+        // Wraps to last "foo" (16..19)
+        assert!(view.add_selection_to_previous_find_match());
+        assert_eq!(view.cursor_state.selections.len(), 3);
+        assert!(view
+            .cursor_state
+            .selections
+            .iter()
+            .any(|s| s.start() == Position::new(0, 16) && s.end() == Position::new(0, 19)));
+
+        // No more un-selected matches
+        assert!(!view.add_selection_to_previous_find_match());
+    }
+
+    #[test]
+    fn test_duplicate_selection_inline_and_empty_line() {
+        let mut view = editor("alpha beta");
+        select(&mut view, (0, 0), (0, 5));
+        assert!(view.duplicate_selection());
+        assert_eq!(view.text(), "alphaalpha beta");
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 5));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 10));
+
+        // Multi-cursor inline duplication
+        let mut multi = editor("a b c");
+        multi.cursor_state.selections = vec![
+            Selection::new(Position::new(0, 0), Position::new(0, 1)),
+            Selection::new(Position::new(0, 4), Position::new(0, 5)),
+        ];
+        assert!(multi.duplicate_selection());
+        assert_eq!(multi.text(), "aa b cc");
+
+        // Empty cursor falls back to duplicate line down
+        let mut empty = editor("one\ntwo");
+        empty.set_primary_position(Position::new(0, 1));
+        assert!(empty.duplicate_selection());
+        assert_eq!(empty.text(), "one\none\ntwo");
+    }
+
+    #[test]
+    fn test_change_all_occurrences_respects_word_boundaries() {
+        let mut view = editor("foo foobar foo barfoo foo");
+        view.set_primary_position(Position::new(0, 1));
+        assert!(view.change_all_occurrences());
+        assert_eq!(view.cursor_state.selections.len(), 3);
+    }
+
+    #[test]
+    fn test_goto_word_highlight_cycles_forward_and_backward() {
+        let mut view = editor("val x = val + value + val");
+        view.set_primary_position(Position::new(0, 0));
+        assert!(view.has_word_highlights());
+        assert!(view.goto_word_highlight(true));
+        assert_eq!(view.primary_position(), Position::new(0, 8));
+        assert!(view.goto_word_highlight(true));
+        assert_eq!(view.primary_position(), Position::new(0, 22));
+        assert!(view.goto_word_highlight(true));
+        assert_eq!(view.primary_position(), Position::new(0, 0));
+        assert!(view.goto_word_highlight(false));
+        assert_eq!(view.primary_position(), Position::new(0, 22));
+
+        // O(line_len) has_word_highlights edge cases: whitespace/punctuation vs selection
+        let mut ws = editor("   +  hello");
+        ws.set_primary_position(Position::new(0, 1));
+        assert!(!ws.has_word_highlights());
+        select(&mut ws, (0, 0), (0, 3));
+        assert!(!ws.has_word_highlights());
+        select(&mut ws, (0, 3), (0, 4));
+        assert!(ws.has_word_highlights());
+        ws.set_primary_position(Position::new(0, 7));
+        assert!(ws.has_word_highlights());
+    }
+
+    #[test]
+    fn test_goto_git_change_jumps_between_hunk_starts() {
+        let mut view = editor("0\n1\n2\n3\n4\n5\n6");
+        let mut map = BTreeMap::new();
+        map.insert(1, GitGutterChangeKind::Modified);
+        map.insert(2, GitGutterChangeKind::Modified);
+        map.insert(5, GitGutterChangeKind::Added);
+        view.set_git_diff_lines(map);
+        view.set_primary_position(Position::new(0, 0));
+        assert!(view.goto_git_change(true));
+        assert_eq!(view.primary_position().line, 1);
+        assert!(view.goto_git_change(true));
+        assert_eq!(view.primary_position().line, 5);
+        assert!(view.goto_git_change(true));
+        assert_eq!(view.primary_position().line, 1);
+        assert!(view.goto_git_change(false));
+        assert_eq!(view.primary_position().line, 5);
+    }
+
+    #[test]
+    fn test_select_all_and_tab_focus_mode() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::KeyEvent;
+
+        let mut view = editor("hello\nworld");
+        view.select_all();
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(1, 5));
+        assert!(!view.tab_focus_mode);
+        assert!(view.toggle_tab_focus_mode());
+        let res = view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            Rect::from_xywh(0.0, 0.0, 400.0, 200.0),
+        );
+        assert_eq!(res, EventResult::Ignored);
+        assert_eq!(view.text(), "hello\nworld");
     }
 }

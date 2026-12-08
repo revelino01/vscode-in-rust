@@ -4,6 +4,7 @@
 mod window_ext;
 
 use crate::debug::{DebugToolbarAction, DebugViewAction};
+#[cfg(test)]
 use crate::editor_area::SplitDirection;
 use crate::explorer::{ContributedViewDescriptor, ExplorerAction};
 use crate::extensions_view::{
@@ -157,6 +158,13 @@ enum PendingLspResult {
         uri: String,
         actions: Vec<CodeAction>,
     },
+    FilteredCodeActions {
+        uri: String,
+        kind_prefix: String,
+        auto_apply_first: bool,
+        empty_message: &'static str,
+        actions: Vec<CodeAction>,
+    },
     PrepareRename {
         uri: String,
         position: Position,
@@ -209,6 +217,7 @@ mod commands;
 mod git_jobs;
 mod marketplace_jobs;
 mod notebooks;
+mod parity_commands;
 mod phase4_editor;
 mod phase5_workbench;
 mod phase6_dev_git;
@@ -274,6 +283,22 @@ pub struct WorkbenchWindow {
     pending_keybinding_command: Option<String>,
     /// Set by F5; the runtime loop starts the debug session (it is async).
     pub pending_debug_start: bool,
+    /// When set alongside `pending_debug_start`, launch with DAP `"noDebug": true` (`Ctrl+F5`).
+    pub pending_debug_no_debug: bool,
+    /// Accessibility mode toggled by `editor.action.toggleTabFocusMode` (`Ctrl+M`).
+    pub tab_focus_mode: bool,
+    /// Most recent editor edit position for `workbench.action.navigateToLastEditLocation`.
+    last_edit_location: Option<crate::navigation::NavLocation>,
+    /// Right-clicked tab target captured during `ContextMenuCommand` dispatch.
+    active_tab_context_target: Option<crate::context_menu::TabContextTarget>,
+    /// Right-clicked resource path captured during `ContextMenuCommand` dispatch.
+    active_context_path: Option<PathBuf>,
+    /// Active context menu location id during `ContextMenuCommand` dispatch.
+    active_context_menu_location: Option<String>,
+    /// True while `workbench.action.closeFolder` is waiting on the unsaved-editors confirmation.
+    pending_close_folder: bool,
+    /// Captured SCM context target waiting on user confirmation for `git.cleanAll`.
+    pending_git_clean_all_target: Option<Option<crate::scm::ScmContextHit>>,
     notebook_runs: notebooks::NotebookRunState,
     remote_views: remote_views::RemoteViewState,
     pub json_validation: JsonValidationRegistry,
@@ -631,6 +656,19 @@ enum PendingLocalPrompt {
     TaskInputString { input_id: String },
     TaskInputPick { input_id: String },
     SimpleBrowserUrlInput,
+    DebugConditionalBreakpointInput { uri: String, line: u32 },
+    DebugLogpointInput { uri: String, line: u32 },
+    DebugFunctionBreakpointInput,
+    DebugSetVariablePick,
+    DebugSetVariableInput { variables_reference: u32, name: String },
+    DebugAddWatchInput,
+    DebugRemoveWatchPick,
+    TaskShowRunningPick,
+    NewFileEntriesPick,
+    UserDataSyncPick,
+    EditSessionsPick,
+    ManageTrustedDomainsPick,
+    AddTrustedDomainInput,
 }
 
 impl Default for WorkbenchWindow {
@@ -712,6 +750,14 @@ impl WorkbenchWindow {
             user_keybindings_path: None,
             pending_keybinding_command: None,
             pending_debug_start: false,
+            pending_debug_no_debug: false,
+            tab_focus_mode: false,
+            last_edit_location: None,
+            active_tab_context_target: None,
+            active_context_path: None,
+            active_context_menu_location: None,
+            pending_close_folder: false,
+            pending_git_clean_all_target: None,
             notebook_runs: Default::default(),
             remote_views: Default::default(),
             json_validation: JsonValidationRegistry::new(),
@@ -945,6 +991,7 @@ impl WorkbenchWindow {
             .iter()
             .chain(phase5_workbench::PHASE5_COMMAND_IDS.iter())
             .chain(phase6_dev_git::PHASE6_COMMAND_IDS.iter())
+            .chain(parity_commands::PARITY_COMMAND_IDS.iter())
             .chain(LIVE_WIRING_COMMAND_IDS.iter());
         for &cmd_id in all_ids {
             if self.commands.has_command(cmd_id) {
@@ -1385,13 +1432,28 @@ impl WorkbenchWindow {
             NotificationUiAction::SelectAction {
                 ref id,
                 ref action_title,
+            } if id == parity_commands::GIT_CLEAN_ALL_CONFIRM_ID => {
+                self.view.notifications.dismiss_local(id);
+                self.confirm_git_clean_all(action_title == "Discard All Changes");
+            }
+            NotificationUiAction::Dismiss { ref id }
+                if id == parity_commands::GIT_CLEAN_ALL_CONFIRM_ID =>
+            {
+                self.view.notifications.dismiss_local(id);
+                self.confirm_git_clean_all(false);
+            }
+            NotificationUiAction::SelectAction {
+                ref id,
+                ref action_title,
             } if id.starts_with(CONFIRM_DIALOG_PREFIX) => {
                 self.view.notifications.dismiss_local(id);
                 self.answer_confirm_prompt(id, Some(action_title));
+                self.maybe_finish_pending_close_folder();
             }
             NotificationUiAction::Dismiss { ref id } if id.starts_with(CONFIRM_DIALOG_PREFIX) => {
                 self.view.notifications.dismiss_local(id);
                 self.answer_confirm_prompt(id, None);
+                self.maybe_finish_pending_close_folder();
             }
             NotificationUiAction::SelectAction { id, .. } | NotificationUiAction::Dismiss { id }
                 if id.starts_with("progress:") =>
@@ -2863,9 +2925,11 @@ impl WorkbenchWindow {
             .config
             .get::<bool>("editor.smoothScrolling")
             .unwrap_or(false);
+        let tab_focus_mode = self.tab_focus_mode;
         self.view.editor_area.for_each_editor_mut(|_, ed| {
             ed.set_inline_blame_enabled(inline_enabled);
             ed.smooth_scrolling = smooth_scrolling;
+            ed.set_tab_focus_mode(tab_focus_mode);
         });
         self.sync_auto_save_config();
         self.sync_phase4_editor_settings();
@@ -3186,7 +3250,36 @@ impl WorkbenchWindow {
             self.view.layout.sidebar_visible
                 && self.view.layout.active_sidebar_view.ends_with("search"),
         );
+        // `sync_live_context_keys()` ends by calling `publish_input_and_explorer_context_keys()`.
         self.sync_live_context_keys();
+    }
+
+    /// Publish input-focus, Explorer-focus, word-highlight, and Tab-focus context keys after
+    /// `sync_live_context_keys()` so plain keys like `Delete` and `F2` never hijack text inputs.
+    /// Every positive context key referenced by `resources/default-keymaps/*.json` is quoted here.
+    pub(super) fn publish_input_and_explorer_context_keys(&mut self) {
+        let keys = &self.context_keys;
+        let active_editor = self.view.editor_area.active_editor();
+        let find_open = self.view.focused_region == FocusedRegion::Editor
+            && active_editor.is_some_and(|e| e.find_replace.is_visible);
+        let overlay_input = self.view.is_command_palette_open
+            || self.view.is_prompt_open()
+            || self.view.notifications.has_modal();
+        let input_focus = overlay_input || find_open || self.view.is_input_focused();
+        let files_explorer_focus = !overlay_input && self.view.is_files_explorer_focused();
+        let folders_view_visible = self.view.is_folders_view_visible();
+        let explorer_resource_is_root = self.view.is_explorer_resource_root();
+        let has_word_highlights =
+            active_editor.is_some_and(rustcode_editor::EditorView::has_word_highlights);
+
+        keys.set_bool("inputFocus", input_focus);
+        keys.set_bool("filesExplorerFocus", files_explorer_focus);
+        keys.set_bool("foldersViewVisible", folders_view_visible);
+        keys.set_bool("explorerResourceIsRoot", explorer_resource_is_root);
+        keys.set_bool("hasWordHighlights", has_word_highlights);
+        keys.set_bool("editorTabMovesFocus", self.tab_focus_mode);
+        self.view.cached_context_keys = Some(self.context_keys.clone());
+        self.view.explorer.context_keys = self.context_keys.clone();
     }
 
     pub fn sync_output_channels(&mut self) {
@@ -4276,6 +4369,12 @@ impl WorkbenchWindow {
                     changed_docs.push((uri, lang_id, line_count));
                 }
                 Some((_, prev_ver)) if prev_ver != version_id => {
+                    let pos = editor.primary_position();
+                    self.last_edit_location = Some(crate::navigation::NavLocation {
+                        uri: uri.clone(),
+                        line: pos.line,
+                        column: pos.column,
+                    });
                     self.tracked_documents
                         .insert(uri.clone(), (lang_id.clone(), version_id));
                     self.notify_document_edited_for_autosave(&uri);
@@ -5178,6 +5277,7 @@ impl WorkbenchWindow {
     /// Open a folder the user picked. The desktop app does it through
     /// `pending_open_folder_request`: another window may have the folder open already.
     pub fn request_open_folder(&mut self, root: &Path) {
+        self.unclear_recent_workspace(root);
         if self.confirm_dirty_close {
             self.pending_open_folder_request = Some(root.to_path_buf());
         } else {
@@ -5187,6 +5287,7 @@ impl WorkbenchWindow {
 
     pub fn open_workspace(&mut self, root: &Path) {
         let root_buf = rustcode_platform::strip_windows_verbatim_prefix(root.to_path_buf());
+        self.unclear_recent_workspace(&root_buf);
         self.view.workspace = crate::workspace::Workspace::from_folder(root_buf.clone());
         self.view
             .explorer
@@ -6320,7 +6421,38 @@ impl WorkbenchWindow {
     }
 
     pub async fn start_debug_session(&mut self, config_index: Option<usize>) -> Result<(), String> {
-        self.start_debug_session_full(config_index).await
+        let no_debug = std::mem::take(&mut self.pending_debug_no_debug);
+        let target_idx = config_index
+            .or(self.view.debug_sidebar.active_launch_config_index)
+            .unwrap_or(0);
+        let prev_no_debug = if no_debug {
+            self.view
+                .debug_sidebar
+                .launch_configurations
+                .get_mut(target_idx)
+                .map(|cfg| {
+                    let prev = cfg
+                        .extra
+                        .insert("noDebug".to_string(), serde_json::json!(true));
+                    (target_idx, prev)
+                })
+        } else {
+            None
+        };
+        let result = self.start_debug_session_full(config_index).await;
+        if let Some((idx, prev)) = prev_no_debug {
+            if let Some(cfg) = self.view.debug_sidebar.launch_configurations.get_mut(idx) {
+                match prev {
+                    Some(val) => {
+                        cfg.extra.insert("noDebug".to_string(), val);
+                    }
+                    None => {
+                        cfg.extra.remove("noDebug");
+                    }
+                }
+            }
+        }
+        result
     }
 
     #[allow(dead_code)]
@@ -7864,6 +7996,31 @@ impl WorkbenchWindow {
                         );
                     }
                 }
+                PendingLspResult::FilteredCodeActions {
+                    uri,
+                    kind_prefix,
+                    auto_apply_first,
+                    empty_message,
+                    actions,
+                } => {
+                    let active_matches = self
+                        .view
+                        .editor_area
+                        .model
+                        .current_group_ref()
+                        .active_tab()
+                        .map(|t| t.uri == uri)
+                        .unwrap_or(false);
+                    if !active_matches {
+                        continue;
+                    }
+                    self.present_filtered_code_actions(
+                        actions,
+                        &kind_prefix,
+                        auto_apply_first,
+                        empty_message,
+                    );
+                }
                 PendingLspResult::PrepareRename {
                     uri,
                     position,
@@ -8421,7 +8578,22 @@ impl WorkbenchWindow {
 
         // 2. Route event to workbench view hierarchy
         self.sync_terminal_pty_mode();
+        if let Some(ed) = self.view.editor_area.active_editor_mut() {
+            ed.set_tab_focus_mode(self.tab_focus_mode);
+        }
         let mut res = self.view.handle_event(event, bounds);
+        if res == EventResult::Ignored && self.tab_focus_mode {
+            if let InputEvent::KeyDown(key_ev) = event {
+                if key_ev.key == rustcode_platform::render::KeyCode::Tab
+                    && !key_ev.modifiers.ctrl
+                    && !key_ev.modifiers.alt
+                    && !key_ev.modifiers.meta
+                {
+                    self.focus_adjacent_part(!key_ev.modifiers.shift);
+                    res = EventResult::Consumed;
+                }
+            }
+        }
         let _ = self.flush_pending_settings_writes();
 
         // Preserve sidebar visibility if a sidebar view command was just drained on the same click
@@ -8976,11 +9148,23 @@ impl WorkbenchWindow {
                 command,
                 context_path,
             } => {
-                if let Some(p) = context_path {
-                    self.view.explorer.model.selected_path = Some(p);
+                let location = self.view.context_menu.location.clone();
+                let context_tab = self.view.context_menu.take_context_tab();
+                if location == "explorer/context" {
+                    if let Some(p) = &context_path {
+                        self.view.explorer.model.selected_path = Some(p.clone());
+                    }
                 }
+                self.active_tab_context_target = context_tab;
+                self.active_context_path = context_path;
+                self.active_context_menu_location = Some(location);
                 self.execute_command_from_dispatch(&command);
                 self.handle_builtin_command_effects(&command);
+                self.active_tab_context_target = None;
+                self.active_context_path = None;
+                self.active_context_menu_location = None;
+                self.view.editor_area.clear_context_menu_tab();
+                self.view.scm_view.clear_context_target();
                 self.sync_focus_context_keys();
             }
             WorkbenchAction::OpenDiff {
@@ -9970,31 +10154,42 @@ impl WorkbenchWindow {
                 self.view.editor_area.sync_dirty_states();
             }
             "workbench.action.closeActiveEditor" => {
-                let group = self.view.editor_area.model.current_group_ref();
-                if let Some(tab) = group.active_tab() {
-                    let target = (group.id, tab.uri.clone());
-                    self.close_editors(vec![target], None);
+                if self.active_tab_context_target.is_some() {
+                    if let Some(target) = self.context_tab_pair() {
+                        self.close_editor_at_target(Some(target));
+                    }
+                } else {
+                    self.close_active_editor_or_empty_group();
                 }
             }
             "workbench.action.splitEditor" => {
-                self.view
-                    .editor_area
-                    .split_active_group(SplitDirection::Horizontal);
-                self.view.focused_region = FocusedRegion::Editor;
+                if self.active_context_menu_location.as_deref() == Some("explorer/context") {
+                    if let Some(path) = self
+                        .active_context_path
+                        .clone()
+                        .or_else(|| self.view.explorer.model.selected_path.clone())
+                        .filter(|p| p.is_file())
+                    {
+                        self.view.editor_area.split_right();
+                        self.open_path(&path, false);
+                        self.view.focused_region = FocusedRegion::Editor;
+                        self.view
+                            .editor_area
+                            .sync_breadcrumbs(Some(&self.view.workspace));
+                        self.wire_clipboard_on_open_editors();
+                        return;
+                    }
+                }
+                self.split_target_or_active_in_direction(crate::editor_area::GroupDirection::Right);
                 self.view
                     .editor_area
                     .sync_breadcrumbs(Some(&self.view.workspace));
-                self.wire_clipboard_on_open_editors();
             }
             "workbench.action.splitEditorDown" => {
-                self.view
-                    .editor_area
-                    .split_active_group(SplitDirection::Vertical);
-                self.view.focused_region = FocusedRegion::Editor;
+                self.split_target_or_active_in_direction(crate::editor_area::GroupDirection::Down);
                 self.view
                     .editor_area
                     .sync_breadcrumbs(Some(&self.view.workspace));
-                self.wire_clipboard_on_open_editors();
             }
             "workbench.action.focusPreviousGroup" => {
                 self.view.editor_area.focus_previous_group();
@@ -10018,25 +10213,15 @@ impl WorkbenchWindow {
                     .sync_breadcrumbs(Some(&self.view.workspace));
             }
             "workbench.action.focusSecondEditorGroup" => {
-                self.view.editor_area.focus_second_editor_group();
-                self.view.focused_region = FocusedRegion::Editor;
+                // VS Code creates the second group when there is only one.
+                self.focus_editor_group_at(1);
                 self.view
                     .editor_area
                     .sync_breadcrumbs(Some(&self.view.workspace));
             }
             "workbench.action.closeEditorsInGroup" => {
-                let group = self.view.editor_area.model.current_group_ref();
-                let tabs: Vec<(usize, String)> = group
-                    .tabs
-                    .iter()
-                    .map(|t| (group.id, t.uri.clone()))
-                    .collect();
-                if tabs.is_empty() {
-                    // An empty split group is removed.
-                    self.view.editor_area.close_editors_in_active_group();
-                }
-                self.view.focused_region = FocusedRegion::Editor;
-                self.close_editors(tabs, None);
+                let group_id = self.active_tab_context_target.as_ref().map(|t| t.group_id);
+                self.close_all_editors_in_group(group_id);
             }
             "undo" | "editor.action.undo" => {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
@@ -10253,17 +10438,11 @@ impl WorkbenchWindow {
                 self.pending_new_window_request = true;
             }
             "workbench.action.closeOtherEditors" => {
-                let group = self.view.editor_area.model.current_group_ref();
-                if let Some(active) = group.active_tab() {
-                    let keep = (group.id, active.uri.clone());
-                    let others: Vec<(usize, String)> = group
-                        .tabs
-                        .iter()
-                        .filter(|t| t.uri != keep.1)
-                        .map(|t| (group.id, t.uri.clone()))
-                        .collect();
-                    self.close_editors(others, Some(keep));
+                let target = self.context_tab_pair();
+                if self.active_tab_context_target.is_some() && target.is_none() {
+                    return;
                 }
+                self.close_other_editors_in_group(target);
             }
             "explorer.view.toggleOpenEditors" => {
                 self.view.explorer.show_open_editors = !self.view.explorer.show_open_editors;
@@ -12439,13 +12618,17 @@ impl WorkbenchWindow {
                         self.submit_ssh_auth_response(choice);
                     }
                     other => {
-                        self.handle_phase6_local_prompt(
-                            other,
-                            PromptUiAction::SubmitQuickPick {
-                                id: String::new(),
-                                value,
-                            },
-                        );
+                        if let Some(remaining) =
+                            self.handle_parity_local_quick_pick(other, &value)
+                        {
+                            self.handle_phase6_local_prompt(
+                                Some(remaining),
+                                PromptUiAction::SubmitQuickPick {
+                                    id: String::new(),
+                                    value,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -12584,13 +12767,17 @@ impl WorkbenchWindow {
                         }
                     }
                     other => {
-                        self.handle_phase6_local_prompt(
-                            other,
-                            PromptUiAction::SubmitInputBox {
-                                id: String::new(),
-                                value,
-                            },
-                        );
+                        if let Some(remaining) =
+                            self.handle_parity_local_input_box(other, &value)
+                        {
+                            self.handle_phase6_local_prompt(
+                                Some(remaining),
+                                PromptUiAction::SubmitInputBox {
+                                    id: String::new(),
+                                    value,
+                                },
+                            );
+                        }
                     }
                 }
             }
@@ -16262,7 +16449,11 @@ mod tests {
         ));
         window.dispatch_event(&ctrl_eq, bounds);
         assert_eq!(window.view.layout.zoom_level, 1.0);
+        // VS Code: Ctrl+0 focuses the Primary Side Bar; Ctrl+Numpad0 resets zoom.
         window.dispatch_event(&ctrl_0, bounds);
+        assert_eq!(window.view.focused_region, FocusedRegion::Sidebar);
+        assert_eq!(window.view.layout.zoom_level, 1.0);
+        window.dispatch_event_with_scan_code(&ctrl_0, Some("Numpad0"), bounds);
         assert_eq!(window.view.layout.zoom_level, 0.0);
 
         // Zen Mode chord Ctrl+K Z

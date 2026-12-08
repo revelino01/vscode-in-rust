@@ -262,7 +262,7 @@ impl WorkbenchWindow {
             ("f7", "workbench.action.compareEditor.nextChange", Some("isInDiffEditor")),
             ("shift+f7", "workbench.action.compareEditor.previousChange", Some("isInDiffEditor")),
             ("alt+f12", "editor.action.peekDefinition", Some("editorTextFocus")),
-            ("shift+f12", "editor.action.referenceSearch.trigger", Some("editorTextFocus")),
+            ("shift+f12", "editor.action.goToReferences", Some("editorTextFocus")),
             ("ctrl+k ctrl+x", "editor.action.trimTrailingWhitespace", Some("editorTextFocus")),
             ("ctrl+k ctrl+f", "editor.action.formatSelection", Some("editorTextFocus && editorHasSelection")),
         ];

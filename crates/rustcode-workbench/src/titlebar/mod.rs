@@ -662,7 +662,7 @@ impl TitleBarView {
                             sep(),
                             cmd("Zoom In", "workbench.action.zoomIn", "Ctrl+="),
                             cmd("Zoom Out", "workbench.action.zoomOut", "Ctrl+-"),
-                            cmd("Reset Zoom", "workbench.action.zoomReset", "Ctrl+0"),
+                            cmd("Reset Zoom", "workbench.action.zoomReset", "Ctrl+Numpad0"),
                         ],
                     ),
                     sub(

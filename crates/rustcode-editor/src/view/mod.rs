@@ -406,6 +406,9 @@ pub struct EditorView {
     pub is_read_only: bool,
     pub word_separators: String,
     pub overtype_mode: bool,
+    /// `editor.action.toggleTabFocusMode` (`Ctrl+M`): Tab moves focus out of the editor
+    /// instead of inserting indentation.
+    pub tab_focus_mode: bool,
     pub auto_indent_on_paste: bool,
     pub format_on_type_enabled: bool,
     pub format_on_type_trigger_chars: Vec<char>,
@@ -557,6 +560,7 @@ impl EditorView {
             is_read_only: false,
             word_separators: DEFAULT_WORD_SEPARATORS.to_string(),
             overtype_mode: false,
+            tab_focus_mode: false,
             auto_indent_on_paste: true,
             format_on_type_enabled: false,
             format_on_type_trigger_chars: vec![';', '}', '\n'],
@@ -665,6 +669,15 @@ impl EditorView {
     pub fn toggle_overtype_mode(&mut self) -> bool {
         self.overtype_mode = !self.overtype_mode;
         self.overtype_mode
+    }
+
+    pub fn set_tab_focus_mode(&mut self, enabled: bool) {
+        self.tab_focus_mode = enabled;
+    }
+
+    pub fn toggle_tab_focus_mode(&mut self) -> bool {
+        self.tab_focus_mode = !self.tab_focus_mode;
+        self.tab_focus_mode
     }
 
     pub fn set_render_whitespace(&mut self, mode: RenderWhitespace) {
@@ -5323,6 +5336,19 @@ impl EditorView {
         if let Some(write_fn) = &self.clipboard_write {
             (write_fn)(text);
         }
+    }
+
+    /// `editor.action.selectAll`: one selection over the whole document.
+    pub fn select_all(&mut self) {
+        let buf = self.buffer.read();
+        let last_line = buf.line_count().saturating_sub(1);
+        let last_col = buf
+            .get_line_content(last_line)
+            .map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
+        drop(buf);
+        self.cursor_state.clear_secondary_cursors();
+        self.cursor_state.primary_mut().anchor = Position::new(0, 0);
+        self.cursor_state.primary_mut().active = Position::new(last_line, last_col);
     }
 
     pub fn copy(&mut self) -> Option<String> {
@@ -11862,14 +11888,7 @@ impl EditorView {
                         self.redo();
                         return EventResult::Consumed;
                     } else if key.key == KeyCode::Char('a') && !key.modifiers.shift {
-                        // Select all
-                        let buf = self.buffer.read();
-                        let line_count = buf.line_count();
-                        let last_line = line_count.saturating_sub(1);
-                        let last_col = buf.get_line_content(last_line).map_or(0, |l| l.chars().map(|c| c.len_utf16()).sum());
-                        self.cursor_state.clear_secondary_cursors();
-                        self.cursor_state.primary_mut().anchor = Position::new(0, 0);
-                        self.cursor_state.primary_mut().active = Position::new(last_line, last_col);
+                        self.select_all();
                         return EventResult::Consumed;
                     }
                 }
@@ -12055,6 +12074,9 @@ impl EditorView {
                         EventResult::Consumed
                     }
                     KeyCode::Tab if !key.modifiers.ctrl && !key.modifiers.alt && !key.modifiers.meta => {
+                        if self.tab_focus_mode {
+                            return EventResult::Ignored;
+                        }
                         if let Some(choice_idx) = self
                             .snippet_session
                             .as_ref()

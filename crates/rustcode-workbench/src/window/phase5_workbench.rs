@@ -164,7 +164,7 @@ impl WorkbenchWindow {
             ("ctrl+k z", "workbench.action.toggleZenMode", None),
             ("ctrl+k shift+enter", "workbench.action.pinEditor", Some("editorIsOpen")),
             ("ctrl+k ctrl+shift+\\", "workbench.action.splitEditorInGroup", Some("editorIsOpen")),
-            ("ctrl+k o", "workbench.action.moveEditorToNewWindow", Some("editorIsOpen")),
+            ("ctrl+k o", "workbench.action.copyEditorToNewWindow", Some("editorIsOpen")),
             ("ctrl+f", "explorer.openFilter", Some("explorerViewletFocus")),
             ("ctrl+q", "workbench.action.quickOpenView", None),
             ("alt+f2", "editor.action.accessibleView", None),
@@ -366,11 +366,13 @@ impl WorkbenchWindow {
         let mut ids = Vec::with_capacity(
             super::phase4_editor::PHASE4_COMMAND_IDS.len()
                 + PHASE5_COMMAND_IDS.len()
-                + super::phase6_dev_git::PHASE6_COMMAND_IDS.len(),
+                + super::phase6_dev_git::PHASE6_COMMAND_IDS.len()
+                + super::parity_commands::PARITY_COMMAND_IDS.len(),
         );
         ids.extend_from_slice(super::phase4_editor::PHASE4_COMMAND_IDS);
         ids.extend_from_slice(PHASE5_COMMAND_IDS);
         ids.extend_from_slice(super::phase6_dev_git::PHASE6_COMMAND_IDS);
+        ids.extend_from_slice(super::parity_commands::PARITY_COMMAND_IDS);
         ids
     }
 
@@ -426,9 +428,8 @@ impl WorkbenchWindow {
         };
         self.view.title_bar.sync_dynamic_state(&state);
 
-        if let Ok(recent) = self.storage_backend.recent_workspaces() {
-            self.view.title_bar.set_recent_workspaces(&recent);
-        }
+        let recent = self.visible_recent_workspaces();
+        self.view.title_bar.set_recent_workspaces(&recent);
 
         // Update displayed shortcut labels from live KeybindingService so user rebindings show up.
         fn sync_shortcuts(
@@ -577,18 +578,39 @@ impl WorkbenchWindow {
         keep_in_main: bool,
     ) -> Option<AuxiliaryWindowId> {
         let group_id = self.view.editor_area.model.active_group_id();
-        let tab = self
+        let uri = self
             .view
             .editor_area
             .model
             .current_group_ref()
             .active_tab()?
+            .uri
+            .clone();
+        self.move_editor_tab_to_new_window(group_id, &uri, keep_in_main)
+    }
+
+    /// Detach (or copy when `keep_in_main` is `true`) the specified `(group_id, uri)` tab into
+    /// an auxiliary floating window without requiring it to be the active tab.
+    pub(super) fn move_editor_tab_to_new_window(
+        &mut self,
+        group_id: usize,
+        uri: &str,
+        keep_in_main: bool,
+    ) -> Option<AuxiliaryWindowId> {
+        let tab = self
+            .view
+            .editor_area
+            .model
+            .group_by_id(group_id)?
+            .tabs
+            .iter()
+            .find(|t| t.uri == uri)?
             .clone();
         let is_file = rustcode_platform::is_file_uri(&tab.uri);
         let (pos, snapshot) = self
             .view
             .editor_area
-            .active_editor()
+            .any_editor_for_uri(&tab.uri)
             .map(|ed| {
                 let p = ed.primary_position();
                 let (doc_dirty, lang_id, eol, encoding) = ed
@@ -1989,8 +2011,56 @@ impl WorkbenchWindow {
     ) -> KeyDispatchResult {
         self.sync_live_context_keys();
         let scan_code = self.pending_hardware_scan_code.as_deref();
+        let normalized_scan = scan_code.map(|raw| {
+            raw.trim()
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or_else(|| raw.trim())
+        });
+        let numpad_key = normalized_scan.and_then(|sc| {
+            if sc.eq_ignore_ascii_case("Numpad0") {
+                Some("numpad0")
+            } else if sc.eq_ignore_ascii_case("Numpad1") {
+                Some("numpad1")
+            } else if sc.eq_ignore_ascii_case("Numpad2") {
+                Some("numpad2")
+            } else if sc.eq_ignore_ascii_case("Numpad3") {
+                Some("numpad3")
+            } else if sc.eq_ignore_ascii_case("Numpad4") {
+                Some("numpad4")
+            } else if sc.eq_ignore_ascii_case("Numpad5") {
+                Some("numpad5")
+            } else if sc.eq_ignore_ascii_case("Numpad6") {
+                Some("numpad6")
+            } else if sc.eq_ignore_ascii_case("Numpad7") {
+                Some("numpad7")
+            } else if sc.eq_ignore_ascii_case("Numpad8") {
+                Some("numpad8")
+            } else if sc.eq_ignore_ascii_case("Numpad9") {
+                Some("numpad9")
+            } else if sc.eq_ignore_ascii_case("NumpadAdd") {
+                Some("numpad_add")
+            } else if sc.eq_ignore_ascii_case("NumpadSubtract") {
+                Some("numpad_subtract")
+            } else if sc.eq_ignore_ascii_case("NumpadMultiply") {
+                Some("numpad_multiply")
+            } else if sc.eq_ignore_ascii_case("NumpadDivide") {
+                Some("numpad_divide")
+            } else if sc.eq_ignore_ascii_case("NumpadDecimal") {
+                Some("numpad_decimal")
+            } else {
+                None
+            }
+        });
+        let effective_combo = match numpad_key {
+            Some(key) => KeyCombo {
+                modifiers: combo.modifiers,
+                key: key.to_string(),
+            },
+            None => combo.clone(),
+        };
         self.keybindings
-            .handle_key_with_scan_code(combo, scan_code, &self.context_keys)
+            .handle_key_with_scan_code(&effective_combo, scan_code, &self.context_keys)
     }
 
     // ── REAL Live Non-Hardcoded Context Keys ────────────────────────────────
@@ -2023,7 +2093,7 @@ impl WorkbenchWindow {
 
         // Focus keys
         let in_editor = self.view.focused_region == FocusedRegion::Editor;
-        let find_focused = active_editor.is_some_and(|e| e.find_replace.is_visible);
+        let find_focused = in_editor && active_editor.is_some_and(|e| e.find_replace.is_visible);
         let editor_text_focus = in_editor && !find_focused;
         keys.set_bool(
             "editorFocus",
@@ -2219,9 +2289,9 @@ impl WorkbenchWindow {
         keys.set_bool("viewContainer.workbench.view.extensions.enabled", true);
         keys.set_bool("viewContainer.workbench.view.debug.enabled", true);
 
-        // Propagate fresh context keys to WorkbenchView & Explorer (for `viewsWelcome` `when`)
-        self.view.cached_context_keys = Some(self.context_keys.clone());
-        self.view.explorer.context_keys = self.context_keys.clone();
+        // Publish accurate input/explorer/word-highlight/tab-focus context keys last so
+        // `filesExplorerFocus` (respecting secondary sidebar & inline inputs) is never clobbered.
+        self.publish_input_and_explorer_context_keys();
     }
 
     // ── Phase 5 Command Dispatch ────────────────────────────────────────────
@@ -2277,10 +2347,14 @@ impl WorkbenchWindow {
 
             // M5.1 Auxiliary / Floating Editor Windows
             "workbench.action.moveEditorToNewWindow" => {
-                self.move_active_editor_to_new_window(false);
+                if let Some((gid, _, uri)) = self.resolved_context_or_active_tab() {
+                    self.move_editor_tab_to_new_window(gid, &uri, false);
+                }
             }
             "workbench.action.copyEditorToNewWindow" => {
-                self.move_active_editor_to_new_window(true);
+                if let Some((gid, _, uri)) = self.resolved_context_or_active_tab() {
+                    self.move_editor_tab_to_new_window(gid, &uri, true);
+                }
             }
             "workbench.action.moveAllEditorsToMainWindow" => {
                 self.reattach_all_auxiliary_windows();
@@ -2288,15 +2362,15 @@ impl WorkbenchWindow {
 
             // M5.1 Tabs, Group Locking, Split-in-Group, Breadcrumbs
             "workbench.action.pinEditor" => {
-                let gid = self.view.editor_area.model.active_group_id();
-                if let Some(idx) = self.view.editor_area.model.current_group_ref().active_tab_index {
-                    self.view.editor_area.pin_tab_in_group(gid, idx);
+                let target = self.context_tab_pair();
+                if self.active_tab_context_target.is_none() || target.is_some() {
+                    self.view.editor_area.pin_editor(target);
                 }
             }
             "workbench.action.unpinEditor" => {
-                let gid = self.view.editor_area.model.active_group_id();
-                if let Some(idx) = self.view.editor_area.model.current_group_ref().active_tab_index {
-                    self.view.editor_area.unpin_tab_in_group(gid, idx);
+                let target = self.context_tab_pair();
+                if self.active_tab_context_target.is_none() || target.is_some() {
+                    self.view.editor_area.unpin_editor(target);
                 }
             }
             "workbench.action.lockEditorGroup" => {
@@ -2469,17 +2543,16 @@ impl WorkbenchWindow {
             }
             other if other.starts_with("workbench.action.openRecent:") => {
                 if let Ok(idx) = other["workbench.action.openRecent:".len()..].parse::<usize>() {
-                    if let Ok(recent) = self.storage_backend.recent_workspaces() {
-                        if let Some(target) = recent.get(idx).cloned() {
-                            if target
-                                .extension()
-                                .and_then(|e| e.to_str())
-                                .is_some_and(|e| e.eq_ignore_ascii_case("code-workspace"))
-                            {
-                                let _ = self.open_workspace_file(&target);
-                            } else {
-                                self.request_open_folder(&target);
-                            }
+                    let recent = self.visible_recent_workspaces();
+                    if let Some(target) = recent.get(idx).cloned() {
+                        if target
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("code-workspace"))
+                        {
+                            let _ = self.open_workspace_file(&target);
+                        } else {
+                            self.request_open_folder(&target);
                         }
                     }
                 }

@@ -19,7 +19,7 @@ const COMMAND_CENTER_ENTRIES: [(&str, &str); 8] = [
     ("Start Debugging", "workbench.action.debug.start"),
     ("Run Task", "workbench.action.tasks.runTask"),
 ];
-const RECENT_EDITORS_PICK: &str = "builtin:recentEditors";
+pub(super) const RECENT_EDITORS_PICK: &str = "builtin:recentEditors";
 const OPEN_RECENT_PICK: &str = "builtin:openRecent";
 pub(super) const COLOR_THEME_PICK: &str = "builtin:selectColorTheme";
 const ICON_THEME_PICK: &str = "builtin:selectIconTheme";
@@ -84,7 +84,8 @@ pub(super) fn command_title(command_id: &str) -> Option<&'static str> {
         _ => {
             return super::phase4_editor::phase4_command_title(command_id)
                 .or_else(|| super::phase5_workbench::phase5_command_title(command_id))
-                .or_else(|| super::phase6_dev_git::phase6_command_title(command_id));
+                .or_else(|| super::phase6_dev_git::phase6_command_title(command_id))
+                .or_else(|| super::parity_commands::parity_command_title(command_id));
         }
     })
 }
@@ -164,7 +165,7 @@ impl WorkbenchWindow {
         false
     }
 
-    fn open_navigation_location(&mut self, location: &NavLocation) {
+    pub(super) fn open_navigation_location(&mut self, location: &NavLocation) {
         if self.activate_uri(&location.uri) {
             if let Some(editor) = self.view.editor_area.active_editor_mut() {
                 editor.jump_to_position_and_unfold(Position::new(location.line, location.column));
@@ -212,9 +213,10 @@ impl WorkbenchWindow {
         self.sync_focus_context_keys();
     }
 
-    fn edit_active(&mut self, edit: impl FnOnce(&mut EditorView) -> bool) {
+    pub(super) fn edit_active(&mut self, edit: impl FnOnce(&mut EditorView) -> bool) {
         let changed = self.view.editor_area.active_editor_mut().is_some_and(edit);
         if changed {
+            self.record_active_edit_location();
             self.view.editor_area.sync_dirty_states();
             self.sync_document_lifecycle();
         }
@@ -411,25 +413,13 @@ impl WorkbenchWindow {
             "workbench.action.nextEditor" => self.cycle_editor(true),
             "workbench.action.previousEditor" => self.cycle_editor(false),
             "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup" => {
-                self.observe_navigation();
-                let items: Vec<Value> = self
-                    .navigation
-                    .recently_used()
-                    .iter()
-                    .skip(1)
-                    .map(|uri| {
-                        let label = uri.rsplit('/').next().unwrap_or(uri);
-                        json!({ "label": label, "description": uri, "uri": uri })
-                    })
-                    .collect();
-                if !items.is_empty() {
-                    self.show_pick(RECENT_EDITORS_PICK, "Recently Used Editors", items);
-                }
+                self.open_mru_editor_picker_in_group(false);
             }
             "search.action.openInEditor" => self.open_search_results_editor(),
             "workbench.action.quickOpenWithModes" => self.open_command_center(),
             "workbench.action.closeUnmodifiedEditors" => {
-                self.view.editor_area.close_saved_editors();
+                let group_id = self.active_tab_context_target.as_ref().map(|t| t.group_id);
+                self.close_saved_editors_in_group(group_id);
                 self.sync_document_lifecycle();
             }
             "workbench.action.toggleEnablePreview" => {
@@ -449,7 +439,7 @@ impl WorkbenchWindow {
                 }
             }
             "workbench.action.showWelcomePage" => {
-                let recent = self.storage_backend.recent_workspaces().unwrap_or_default();
+                let recent = self.visible_recent_workspaces();
                 self.view.editor_area.open_welcome(recent);
                 let resolved_theme = self.theme.resolved_theme_for_config(&self.config);
                 if let Some(welcome) = self
@@ -469,9 +459,7 @@ impl WorkbenchWindow {
             }
             "workbench.action.openRecent" => {
                 let items: Vec<Value> = self
-                    .storage_backend
-                    .recent_workspaces()
-                    .unwrap_or_default()
+                    .visible_recent_workspaces()
                     .iter()
                     .map(|path| {
                         let label = path
@@ -576,6 +564,7 @@ impl WorkbenchWindow {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
                 } else {
                     // `start_debug_session` is async; the runtime loop drives it.
+                    self.pending_debug_no_debug = false;
                     self.pending_debug_start = true;
                 }
             }
@@ -583,6 +572,7 @@ impl WorkbenchWindow {
                 if self.view.debug_sidebar.session.is_active {
                     self.handle_debug_toolbar_action(&DebugToolbarAction::Continue);
                 } else {
+                    self.pending_debug_no_debug = false;
                     self.pending_debug_start = true;
                 }
             }
@@ -607,7 +597,8 @@ impl WorkbenchWindow {
             _ => {
                 return self.handle_phase4_editor_command(command_id)
                     || self.handle_phase5_command(command_id)
-                    || self.handle_phase6_command(command_id);
+                    || self.handle_phase6_command(command_id)
+                    || self.handle_parity_command(command_id);
             }
         }
         true

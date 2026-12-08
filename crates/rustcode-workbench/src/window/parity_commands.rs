@@ -2931,15 +2931,16 @@ mod tests {
         let mut win = make_window();
         win.open_file("file:///1.rs", "1.rs", "one", false);
         win.open_file("file:///2.rs", "2.rs", "two", true);
-        win.open_file("file:///3.rs", "3.rs", "three", false);
-        win.open_file("file:///4.rs", "4.rs", "four", false);
-
-        // Open by 1-based index and un-preview via keepEditor
-        win.handle_builtin_command_effects("workbench.action.openEditorAtIndex2");
-        assert_eq!(
-            win.view.editor_area.model.current_group_ref().active_tab().unwrap().uri,
-            "file:///2.rs"
+        assert!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .is_preview
         );
+        // Un-preview via keepEditor so opening subsequent tabs does not replace 2.rs.
         win.handle_builtin_command_effects("workbench.action.keepEditor");
         assert!(
             !win.view
@@ -2949,6 +2950,15 @@ mod tests {
                 .active_tab()
                 .unwrap()
                 .is_preview
+        );
+        win.open_file("file:///3.rs", "3.rs", "three", false);
+        win.open_file("file:///4.rs", "4.rs", "four", false);
+
+        // Open by 1-based index
+        win.handle_builtin_command_effects("workbench.action.openEditorAtIndex2");
+        assert_eq!(
+            win.view.editor_area.model.current_group_ref().active_tab().unwrap().uri,
+            "file:///2.rs"
         );
 
         // Pin tab 1, jump to tab 2, closeOtherEditors keeps tab 1 (pinned) and tab 2 (active)

@@ -1241,16 +1241,15 @@ fn test_e2e_split_editor_grid_side_by_side_stacked_focus_and_close() {
         false,
     );
 
-    // 1. Ctrl+\ splits active editor horizontally (side-by-side)
-    let ctrl_backslash = InputEvent::KeyDown(KeyEvent::new(
-        KeyCode::Char('\\'),
-        Modifiers {
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-        },
-    ));
+    let primary_mod = Modifiers {
+        ctrl: !cfg!(target_os = "macos"),
+        shift: false,
+        alt: false,
+        meta: cfg!(target_os = "macos"),
+    };
+
+    // 1. Ctrl+\ (Cmd+\ on macOS) splits active editor horizontally (side-by-side)
+    let ctrl_backslash = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('\\'), primary_mod));
     assert_eq!(
         window.dispatch_event(&ctrl_backslash, bounds),
         EventResult::Consumed
@@ -1328,16 +1327,8 @@ fn test_e2e_split_editor_grid_side_by_side_stacked_focus_and_close() {
         0.0
     );
 
-    // 3. Ctrl+K Ctrl+\ creates a vertical (stacked) split -> 3 groups
-    let ctrl_k = InputEvent::KeyDown(KeyEvent::new(
-        KeyCode::Char('k'),
-        Modifiers {
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-        },
-    ));
+    // 3. Ctrl+K Ctrl+\ (Cmd+K Cmd+\ on macOS) creates a vertical (stacked) split -> 3 groups
+    let ctrl_k = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('k'), primary_mod));
     window.dispatch_event(&ctrl_k, bounds);
     assert_eq!(
         window.dispatch_event(&ctrl_backslash, bounds),
@@ -1358,42 +1349,21 @@ fn test_e2e_split_editor_grid_side_by_side_stacked_focus_and_close() {
     let scene = window.render(&mut surface);
     assert!(scene.contains_text("b.rs"));
 
-    // 4. Spatial focus switching via Ctrl+1, Ctrl+2, Ctrl+K Ctrl+Arrow{Left,Right,Up,Down}, and
-    //    mouse click. Layout is `[0 | (gid1 / gid2)]` (gid2 is stacked below gid1).
-    let ctrl_1 = InputEvent::KeyDown(KeyEvent::new(
-        KeyCode::Char('1'),
-        Modifiers {
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-        },
-    ));
+    // 4. Spatial focus switching via Ctrl+1/2 (Cmd+1/2 on macOS),
+    //    Ctrl+K Ctrl+Arrow{Left,Right,Up,Down} (Cmd+K Cmd+Arrow on macOS), and mouse click.
+    //    Layout is `[0 | (gid1 / gid2)]` (gid2 is stacked below gid1).
+    let ctrl_1 = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('1'), primary_mod));
     assert_eq!(window.dispatch_event(&ctrl_1, bounds), EventResult::Consumed);
     assert_eq!(window.view.editor_area.model.active_group_id(), 0);
 
-    let ctrl_2 = InputEvent::KeyDown(KeyEvent::new(
-        KeyCode::Char('2'),
-        Modifiers {
-            ctrl: true,
-            shift: false,
-            alt: false,
-            meta: false,
-        },
-    ));
+    let ctrl_2 = InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('2'), primary_mod));
     assert_eq!(window.dispatch_event(&ctrl_2, bounds), EventResult::Consumed);
     assert_eq!(window.view.editor_area.model.active_group_id(), gid1);
 
-    let ctrl_mod = Modifiers {
-        ctrl: true,
-        shift: false,
-        alt: false,
-        meta: false,
-    };
-    let ctrl_right = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, ctrl_mod));
-    let ctrl_left = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, ctrl_mod));
-    let ctrl_down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, ctrl_mod));
-    let ctrl_up = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, ctrl_mod));
+    let ctrl_right = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, primary_mod));
+    let ctrl_left = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowLeft, primary_mod));
+    let ctrl_down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, primary_mod));
+    let ctrl_up = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, primary_mod));
 
     // Nothing sits to the right of gid1, so Ctrl+K Ctrl+Right stays on gid1.
     window.dispatch_event(&ctrl_k, bounds);

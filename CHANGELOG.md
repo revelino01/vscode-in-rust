@@ -6,6 +6,28 @@ All notable changes to RustCode are documented here. The format follows
 
 ## [Unreleased]
 
+## [2.1.0] - 2026-12-09
+
+Minor release delivering extensive VS Code 1.149 keymap and workbench UX parity improvements, in-memory Git selected-range staging and reversion, an Accessible Diff Viewer, and a stat-validated per-directory search content cache.
+
+### Added
+
+- **VS Code Parity Commands, Accessible Diff Viewer & Selection Anchors:** Added 21+ editor and workbench commands (`toggleMaximizeEditorGroup`, `evenEditorWidths`, `closeAllGroups`, `toggleEditorGroupLayout`, `moveActiveEditorGroup{Left,Right,Up,Down}`, `splitEditorOrthogonal`, `keybindingsReference`, `next/previousSelectionMatchFindAction`, `showContextMenu`, `inPlaceReplace.{up,down}`, `toggleFoldRecursively`, `foldAllExcept`/`unfoldAllExcept`, `revealDefinitionAside`, `search.toggleQueryDetails`, `focusOpenEditorsView`, and full selection-anchor commands with visual anchor highlight and tooltip); added the Accessible Diff Viewer overlay (`F7`/`Shift+F7`/`Esc`) with live `accessibleDiffViewerVisible` context key and screen-reader announcements.
+- **Editor Tabs, MRU Picker & Settings:** Added `workbench.editor.labelFormat` (`default`/`short`/`medium`/`long`) with muted folder disambiguation hints on duplicate tab filenames, `workbench.statusBar.visible`, `security.workspace.trust.banner` (`always`/`untilDismissed`/`never`) with persisted `workbench.banner.restrictedMode.dismissed` state, `Ctrl+Tab`/`Ctrl+Shift+Tab` MRU editor picker accepting on modifier release, and editor-group index creation, spatial focus, empty-group close, and tab hover state.
+- **Stat-Validated Per-Directory Search Content Cache:** Added a racy-safe, stat-validated per-directory search content cache (`GetFileInformationByHandleEx` 128-bit file ID + change time on Windows, `O_NOFOLLOW` + 2s racy margin on Unix/macOS) to accelerate 100K-file workspace search.
+
+### Changed
+
+- **VS Code 1.149 Keymaps & Terminal Passthrough:** Expanded `scripts/generate-keymaps.js` to discover all registered commands and preserve VS Code dump precedence across Windows, Linux, and macOS; aligned `DEFAULT_COMMANDS_TO_SKIP_SHELL` to VS Code 1.149's exact 182 entries with config-revision-cached `terminal.integrated.{commandsToSkipShell,sendKeybindingsToShell,allowChords}` passthrough and chord-prefix filtering.
+- **Workbench Chrome, Explorer, Status Bar & Restricted Mode:** Unified sidebar header fonts, sizes, separators, and section styling across views; moved the Restricted Mode banner to full window width directly below the title bar; updated Explorer defaults (Open Editors hidden, Outline and Timeline collapsed, codicon chevrons, drawn checkboxes, uppercase section headers) and breadcrumbs (single-root prefix omitted, `breadcrumbs.toggleToOn` on `Ctrl+Shift+.`); aligned right-aligned status bar item priority ordering, Git sync labels/tooltips, and `F6`/`Shift+F6` focus cycling (`Editor` → `Panel` → `SecondarySidebar` → `StatusBar` → `ActivityBar` → `PrimarySidebar`) with VS Code.
+- **Workspace Metadata:** Bumped all 9 workspace crates, `ext-host-js`, `Cargo.lock`, and Linux Flatpak metadata from `2.0.0` to `2.1.0`.
+
+### Fixed
+
+- **Git Selected-Range Operations & Change Navigation:** Implemented linear-space Myers `apply_selected_line_changes` and in-memory index staging (`git hash-object` + `git update-index --cacheinfo`) matching VS Code's `intersectDiffWithRange` on equal- and unequal-length hunks without touching disk or reverting unsaved buffers; fixed `git.revertSelectedRanges` index-first baseline, save/selection/scroll restoration, and no-changes toast; matched VS Code's read-only remote rule (`no_push` / empty push URL) and `Alt+F5`/`Shift+Alt+F5` change navigation across normal and diff editors.
+- **Workbench UI, Hit-Testing & Rendering:** Synced hit-test fonts for title bar, context menus, tab drop targets, and Git gutter and cleared stale menu hover state; wrapped and clipped notification toasts cleanly; clipped Welcome page content above its opaque footer with vertical scrolling; centered Extensions sidebar badges/buttons and deferred icon prefetch during search debounce; targeted SCM right-click rows and expanded tab context menus; wired unhandled menu commands and `inputFocus` gating; fixed terminal single-pane rename via QuickInput, `Ctrl+K Shift+Enter` pin/unpin toggle, Escape widget precedence, and O(1) last-edit location tracking.
+- **Keystroke Hot Path & CI Stability:** Removed redundant context-key/status-bar syncs and allocations on the keystroke hot path, skipped hidden/collapsed outline parsing, stabilized VSIX/prerelease CI checks, and refreshed cross-OS tests and Windows command-palette golden baseline.
+
 ## [2.0.0] - 2026-12-06
 
 Major general-availability release completing **1:1 VS Code Parity & Original Extension Compatibility** (Phases 1–9, `M1.1`–`M9.2` in [rustcode-implementation-plan.md](rustcode-implementation-plan.md), incorporating the post-1.0 Phase 13 native GUI work). Verified across Linux, macOS, and Windows (11/11 GitHub Actions CI jobs green in run `47587143076`, 24/24 release performance budgets passing at `scale = 1.0`, `28.17 MB` release binary, `48/50` / `96.0%` live Top-50 Open VSX `.vsix` compatibility).

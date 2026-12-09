@@ -276,6 +276,10 @@ pub struct ActivityBarView {
     pub last_menu_action: Option<ActivityBarMenuAction>,
     /// Signed-in accounts shown in the Accounts popup menu.
     pub accounts: Vec<ActivityBarAccountInfo>,
+    /// Whether the Activity Bar currently holds keyboard focus (e.g. via `F6` part cycling).
+    pub is_focused: bool,
+    /// Index of the keyboard-focused Activity Bar view entry.
+    pub focused_item_index: Option<usize>,
     last_font: RwLock<FontMetrics>,
 }
 
@@ -296,7 +300,26 @@ impl ActivityBarView {
             active_popup: None,
             last_menu_action: None,
             accounts: Vec::new(),
+            is_focused: false,
+            focused_item_index: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
+        }
+    }
+
+    /// Update keyboard focus state (`F6` / `Shift+F6`), syncing the focused slot to the active item.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.is_focused = focused;
+        if focused {
+            let count = self.model.items.len();
+            if count == 0 {
+                self.focused_item_index = None;
+            } else {
+                let default_idx = self.model.active_item_index.min(count - 1);
+                self.focused_item_index =
+                    Some(self.focused_item_index.unwrap_or(default_idx).min(count - 1));
+            }
+        } else {
+            self.focused_item_index = None;
         }
     }
 
@@ -954,6 +977,24 @@ impl View for ActivityBarView {
                 }
             }
 
+            if self.is_focused
+                && self
+                    .focused_item_index
+                    .unwrap_or(self.model.active_item_index)
+                    == idx
+            {
+                let focus_rect = Rect::from_xywh(
+                    slot.min_x() + 1.0,
+                    slot.min_y() + 1.0,
+                    (slot.width() - 2.0).max(1.0),
+                    (slot.height() - 2.0).max(1.0),
+                );
+                scene.push_finite_quad(
+                    Quad::new(focus_rect)
+                        .with_border_edges(theme.activity_bar_active_border, Edges::all(1.0)),
+                );
+            }
+
             let text_color = if is_active {
                 theme.activity_bar_fg
             } else {
@@ -1019,44 +1060,86 @@ impl View for ActivityBarView {
         if self.location == ActivityBarLocation::Hidden {
             return EventResult::Ignored;
         }
-        if let InputEvent::MouseDown(mouse) = event {
-            if !bounds.contains(mouse.position) {
-                return EventResult::Ignored;
-            }
-            if let Some((_, _, action)) = self
-                .global_entry_rects(bounds)
-                .into_iter()
-                .find(|(rect, _, _)| rect.contains(mouse.position))
-            {
-                match action {
-                    ActivityBarAction::Manage => self.toggle_popup(ActivityBarPopupKind::Manage),
-                    ActivityBarAction::Accounts => {
-                        self.toggle_popup(ActivityBarPopupKind::Accounts)
+        match event {
+            InputEvent::MouseDown(mouse) => {
+                if !bounds.contains(mouse.position) {
+                    return EventResult::Ignored;
+                }
+                if let Some((_, _, action)) = self
+                    .global_entry_rects(bounds)
+                    .into_iter()
+                    .find(|(rect, _, _)| rect.contains(mouse.position))
+                {
+                    match action {
+                        ActivityBarAction::Manage => self.toggle_popup(ActivityBarPopupKind::Manage),
+                        ActivityBarAction::Accounts => {
+                            self.toggle_popup(ActivityBarPopupKind::Accounts)
+                        }
+                        _ => {}
                     }
-                    _ => {}
+                    self.last_action = Some(action);
+                    return EventResult::Consumed;
                 }
-                self.last_action = Some(action);
-                return EventResult::Consumed;
-            }
-            if let Some((idx, _)) = self
-                .item_rects(bounds)
-                .into_iter()
-                .find(|(_, rect)| rect.contains(mouse.position))
-            {
-                self.close_popup();
-                if idx == self.model.active_item_index {
-                    self.last_action = Some(ActivityBarAction::ToggleSidebar);
+                if let Some((idx, _)) = self
+                    .item_rects(bounds)
+                    .into_iter()
+                    .find(|(_, rect)| rect.contains(mouse.position))
+                {
+                    self.close_popup();
+                    self.focused_item_index = self.is_focused.then_some(idx);
+                    if idx == self.model.active_item_index {
+                        self.last_action = Some(ActivityBarAction::ToggleSidebar);
+                    } else {
+                        self.model.active_item_index = idx;
+                        let v_id = self.model.items[idx].view_container_id.clone();
+                        self.last_action = Some(ActivityBarAction::SelectView(v_id));
+                    }
+                    EventResult::Consumed
                 } else {
-                    self.model.active_item_index = idx;
-                    let v_id = self.model.items[idx].view_container_id.clone();
-                    self.last_action = Some(ActivityBarAction::SelectView(v_id));
+                    EventResult::Ignored
                 }
-                EventResult::Consumed
-            } else {
-                EventResult::Ignored
             }
-        } else {
-            EventResult::Ignored
+            InputEvent::KeyDown(key) if self.is_focused => {
+                let count = self.model.items.len();
+                if count == 0 {
+                    return EventResult::Ignored;
+                }
+                let cur = self
+                    .focused_item_index
+                    .unwrap_or(self.model.active_item_index)
+                    .min(count - 1);
+                match key.key {
+                    KeyCode::ArrowDown | KeyCode::ArrowRight => {
+                        self.focused_item_index = Some((cur + 1) % count);
+                        EventResult::Consumed
+                    }
+                    KeyCode::ArrowUp | KeyCode::ArrowLeft => {
+                        self.focused_item_index = Some((cur + count - 1) % count);
+                        EventResult::Consumed
+                    }
+                    KeyCode::Home => {
+                        self.focused_item_index = Some(0);
+                        EventResult::Consumed
+                    }
+                    KeyCode::End => {
+                        self.focused_item_index = Some(count - 1);
+                        EventResult::Consumed
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        self.close_popup();
+                        if cur == self.model.active_item_index {
+                            self.last_action = Some(ActivityBarAction::ToggleSidebar);
+                        } else {
+                            self.model.active_item_index = cur;
+                            let v_id = self.model.items[cur].view_container_id.clone();
+                            self.last_action = Some(ActivityBarAction::SelectView(v_id));
+                        }
+                        EventResult::Consumed
+                    }
+                    _ => EventResult::Ignored,
+                }
+            }
+            _ => EventResult::Ignored,
         }
     }
 }

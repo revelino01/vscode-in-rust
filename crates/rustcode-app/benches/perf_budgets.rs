@@ -735,8 +735,13 @@ fn bench_workspace_search_100k(tmp_root: &Path, report: &mut BudgetReport) {
         ..Default::default()
     };
 
-    // Warm up OS page cache + worker pool
+    // Warm up OS page cache, worker pool, and the stat-validated per-directory content cache
+    // (`use_gitignore: false`). Record and print the uncached first pass so cold vs warm latency
+    // remains visible in CI logs without changing the enforced budget threshold.
+    let cold_start = Instant::now();
     let warm = try_search_text(std::slice::from_ref(&folder), &query).expect("warmup workspace search");
+    let cold_elapsed = cold_start.elapsed();
+    println!("Workspace search cold first pass ({total_files} files): {cold_elapsed:?}");
     if total_files > 0 {
         assert!(warm.total_matches > 0, "expected search matches in fixture");
     }
@@ -753,7 +758,7 @@ fn bench_workspace_search_100k(tmp_root: &Path, report: &mut BudgetReport) {
         samples.push(elapsed);
     }
 
-    let stats = BenchmarkStats::new("Workspace search (100K-file tree)", samples);
+    let stats = BenchmarkStats::new("Workspace search (100K-file tree, warm cache)", samples);
     stats.print();
     report.record_duration_ms(
         format!("Workspace search ({total_files} files p95)"),

@@ -153,6 +153,16 @@ impl SettingSchema {
         }
     }
 
+    pub fn with_default(mut self, default: Value) -> Self {
+        self.default = Some(default);
+        self
+    }
+
+    pub fn with_items_type(mut self, items_type: SettingType) -> Self {
+        self.items_type = Some(Box::new(items_type));
+        self
+    }
+
     pub fn with_enum(mut self, values: Vec<Value>) -> Self {
         self.enum_values = Some(values);
         self
@@ -460,6 +470,8 @@ impl ConfigurationSchemaRegistry {
                 json!("bottom"),
                 json!("hidden"),
             ]),
+            SettingSchema::new("workbench.statusBar.visible", SettingType::Boolean)
+                .with_default(json!(true)),
             SettingSchema::new("workbench.colorTheme", SettingType::String),
             SettingSchema::new("workbench.colorCustomizations", SettingType::Object),
             SettingSchema::new("editor.tokenColorCustomizations", SettingType::Object),
@@ -479,6 +491,13 @@ impl ConfigurationSchemaRegistry {
             ]),
             SettingSchema::new("terminal.integrated.fontSize", SettingType::Number)
                 .with_range(Some(6.0), Some(100.0)),
+            SettingSchema::new("terminal.integrated.commandsToSkipShell", SettingType::Array)
+                .with_items_type(SettingType::String)
+                .with_default(json!([])),
+            SettingSchema::new("terminal.integrated.sendKeybindingsToShell", SettingType::Boolean)
+                .with_default(json!(false)),
+            SettingSchema::new("terminal.integrated.allowChords", SettingType::Boolean)
+                .with_default(json!(true)),
             SettingSchema::new("terminal.integrated.shell.linux", SettingType::String)
                 .with_restricted(true)
                 .with_markdown_deprecation(

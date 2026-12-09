@@ -2530,9 +2530,19 @@ const UNIX_TO_WIN_EPOCH_100NS: u64 = 116_444_736_000_000_000;
 #[cfg(any(windows, test))]
 const WINDOWS_RACY_MARGIN_100NS: u64 = 50 * 10_000;
 
+/// Additional margin applied when both Windows `LastWriteTime` and `ChangeTime` fall on exact
+/// whole seconds (`2 s` total), guarding coarse-granularity network/legacy filesystems.
+#[cfg(any(windows, test))]
+const WINDOWS_COARSE_RACY_EXTRA_100NS: u64 = 1_950 * 10_000;
+
 /// Racy-git safety margin for macOS APFS (`10 ms`).
 #[cfg(any(target_os = "macos", test))]
 const MACOS_RACY_MARGIN_NS: i128 = 10_000_000;
+
+/// Additional margin applied when both macOS `mtime` and `ctime` have zero sub-second nanoseconds
+/// (`2 s` total), guarding 1-second HFS+ and 2-second FAT/exFAT volumes.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_COARSE_RACY_EXTRA_NS: i128 = 1_990_000_000;
 
 /// Live filesystem metadata stamp validated on every directory walk before trusting cached bytes.
 /// Query results are NEVER cached; every search re-walks directories on disk and runs the full
@@ -2544,7 +2554,9 @@ enum FileStatStamp {
     Windows {
         file_size: u64,
         last_write_100ns: u64,
+        change_100ns: u64,
         creation_100ns: u64,
+        file_id: [u8; 16],
         attrs: u32,
     },
     #[cfg(any(target_os = "macos", test))]
@@ -2557,12 +2569,6 @@ enum FileStatStamp {
         chg_sec: i64,
         chg_nsec: i64,
     },
-}
-
-#[cfg(any(windows, test))]
-#[inline]
-fn filetime_to_u64(low: u32, high: u32) -> u64 {
-    (u64::from(high) << 32) | u64::from(low)
 }
 
 #[cfg(any(windows, test))]
@@ -2586,17 +2592,32 @@ fn windows_settled_cutoff(now: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
-/// Enforces racy-git safety at BOTH store-time and read-time on Windows: files whose modification
-/// or creation timestamp is unset (`0`), within the safety margin of `now`, or future-dated are
-/// neither trusted from cache nor inserted into cache.
+/// Enforces racy-git safety at BOTH store-time and read-time on Windows: requires non-zero
+/// `LastWriteTime`, non-zero unforgeable `ChangeTime`, and a non-zero 128-bit `FileId` (so
+/// FAT32/virtual filesystems without `ChangeTime` or persistent IDs fail closed), and rejects
+/// timestamps within the safety margin of `now` or future-dated. Exact whole-second stamps
+/// (`LastWriteTime` and `ChangeTime` both divisible by `10_000_000`) use a 2-second margin.
 #[cfg(any(windows, test))]
 #[inline]
 fn is_windows_stamp_settled(
     last_write_100ns: u64,
+    change_100ns: u64,
     creation_100ns: u64,
+    file_id: [u8; 16],
     cutoff_100ns: u64,
 ) -> bool {
-    last_write_100ns > 0 && last_write_100ns < cutoff_100ns && creation_100ns < cutoff_100ns
+    if last_write_100ns == 0 || change_100ns == 0 || file_id == [0u8; 16] {
+        return false;
+    }
+    let effective_cutoff =
+        if last_write_100ns.is_multiple_of(10_000_000) && change_100ns.is_multiple_of(10_000_000) {
+            cutoff_100ns.saturating_sub(WINDOWS_COARSE_RACY_EXTRA_100NS)
+        } else {
+            cutoff_100ns
+        };
+    last_write_100ns < effective_cutoff
+        && change_100ns < effective_cutoff
+        && creation_100ns < effective_cutoff
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -2629,6 +2650,8 @@ fn timespec_to_unix_ns(sec: i64, nsec: i64) -> Option<i128> {
 
 /// Enforces racy-git safety at BOTH store-time and read-time on macOS: rejects unset cutoff,
 /// invalid `tv_nsec`, timestamps inside the safety margin, and future-dated `mtime`/`ctime`.
+/// When both `mod_nsec` and `chg_nsec` are `0` (characteristic of 1-second HFS+ / 2-second FAT),
+/// requires a 2-second margin instead of 10 ms.
 #[cfg(any(target_os = "macos", test))]
 #[inline]
 fn is_macos_stamp_settled(
@@ -2641,13 +2664,21 @@ fn is_macos_stamp_settled(
     let Some(cutoff) = cutoff_ns else {
         return false;
     };
+    let effective_cutoff = if mod_nsec == 0 && chg_nsec == 0 {
+        let Some(c) = cutoff.checked_sub(MACOS_COARSE_RACY_EXTRA_NS) else {
+            return false;
+        };
+        c
+    } else {
+        cutoff
+    };
     let (Some(mod_ns), Some(chg_ns)) = (
         timespec_to_unix_ns(mod_sec, mod_nsec),
         timespec_to_unix_ns(chg_sec, chg_nsec),
     ) else {
         return false;
     };
-    mod_ns < cutoff && chg_ns < cutoff
+    mod_ns < effective_cutoff && chg_ns < effective_cutoff
 }
 
 #[cfg(any(windows, target_os = "macos", test))]
@@ -3209,6 +3240,13 @@ impl DirContentCache {
         }
     }
 
+    fn clear(&self) {
+        let mut inner = self.inner.lock();
+        inner.entries.clear();
+        inner.lru.clear();
+        inner.total_bytes = 0;
+    }
+
     #[cfg(test)]
     fn total_bytes(&self) -> usize {
         self.inner.lock().total_bytes
@@ -3224,6 +3262,108 @@ impl DirContentCache {
 fn global_dir_content_cache() -> &'static DirContentCache {
     static CACHE: OnceLock<DirContentCache> = OnceLock::new();
     CACHE.get_or_init(|| DirContentCache::new(CONTENT_CACHE_MAX_BYTES))
+}
+
+/// Clear the process-wide stat-validated per-directory search content cache (for workspace
+/// teardown, tests, or cold-cache benchmarking). No-op on platforms without the cache.
+pub fn clear_content_cache() {
+    #[cfg(any(windows, target_os = "macos", test))]
+    global_dir_content_cache().clear();
+}
+
+#[cfg(any(windows, test))]
+const WIN_FILE_ID_EXTD_HEADER_LEN: usize = 88;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+struct WinBulkDirEntry<'a> {
+    next_offset: Option<usize>,
+    name_le: &'a [u8],
+    creation_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    end_of_file: i64,
+    attrs: u32,
+    reparse_tag: u32,
+    file_id: [u8; 16],
+}
+
+/// Safe parser for a single `FILE_ID_EXTD_DIR_INFO` record returned by
+/// `GetFileInformationByHandleEx(..., FileIdExtdDirectory[Restart]Info, ...)`.
+/// Fails closed (`None`) on truncated records, odd UTF-16 byte lengths, or overlapping
+/// `NextEntryOffset` jumps.
+#[cfg(any(windows, test))]
+fn parse_win_file_id_extd_dir_entry(buf: &[u8], entry_off: usize) -> Option<WinBulkDirEntry<'_>> {
+    let header_end = entry_off.checked_add(WIN_FILE_ID_EXTD_HEADER_LEN)?;
+    if header_end > buf.len() {
+        return None;
+    }
+    let next_rel = u32::from_le_bytes(buf[entry_off..entry_off + 4].try_into().ok()?) as usize;
+    let creation_time = i64::from_le_bytes(buf[entry_off + 8..entry_off + 16].try_into().ok()?);
+    let last_write_time = i64::from_le_bytes(buf[entry_off + 24..entry_off + 32].try_into().ok()?);
+    let change_time = i64::from_le_bytes(buf[entry_off + 32..entry_off + 40].try_into().ok()?);
+    let end_of_file = i64::from_le_bytes(buf[entry_off + 40..entry_off + 48].try_into().ok()?);
+    let attrs = u32::from_le_bytes(buf[entry_off + 56..entry_off + 60].try_into().ok()?);
+    let file_name_len =
+        u32::from_le_bytes(buf[entry_off + 60..entry_off + 64].try_into().ok()?) as usize;
+    let reparse_tag = u32::from_le_bytes(buf[entry_off + 68..entry_off + 72].try_into().ok()?);
+    let file_id: [u8; 16] = buf[entry_off + 72..entry_off + 88].try_into().ok()?;
+
+    if !file_name_len.is_multiple_of(2) {
+        return None;
+    }
+    let name_end = header_end.checked_add(file_name_len)?;
+    if name_end > buf.len() {
+        return None;
+    }
+    let min_record_len = WIN_FILE_ID_EXTD_HEADER_LEN.checked_add(file_name_len)?;
+    let next_offset = if next_rel == 0 {
+        None
+    } else {
+        if next_rel < min_record_len {
+            return None;
+        }
+        let next = entry_off.checked_add(next_rel)?;
+        if next > buf.len() {
+            return None;
+        }
+        Some(next)
+    };
+
+    Some(WinBulkDirEntry {
+        next_offset,
+        name_le: &buf[header_end..name_end],
+        creation_time,
+        last_write_time,
+        change_time,
+        end_of_file,
+        attrs,
+        reparse_tag,
+        file_id,
+    })
+}
+
+#[cfg(windows)]
+#[inline]
+fn is_dot_utf16le(name_le: &[u8]) -> bool {
+    name_le.is_empty() || name_le == [b'.', 0] || name_le == [b'.', 0, b'.', 0]
+}
+
+#[cfg(windows)]
+#[inline]
+fn starts_with_dot_utf16le(name_le: &[u8]) -> bool {
+    name_le.len() >= 2 && name_le[0] == b'.' && name_le[1] == 0
+}
+
+#[cfg(windows)]
+#[inline]
+fn decode_wide_le(name_le: &[u8], out: &mut Vec<u16>) {
+    let (chunks, _) = name_le.as_chunks::<2>();
+    out.clear();
+    out.reserve(chunks.len());
+    for &pair in chunks {
+        out.push(u16::from_le_bytes(pair));
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -3256,10 +3396,13 @@ fn encode_wide_le(units: &[u16], out: &mut Vec<u8>) {
     }
 }
 
-/// Directory-sharded parallel search for Windows using `FindFirstFileExW`
-/// (`FindExInfoBasic | FIND_FIRST_EX_LARGE_FETCH`), reused `\\?\` UTF-16 path buffers,
-/// stat-validated per-directory small-file content caching (always walked live on disk with
-/// racy-git safety), and single-`ReadFile` reads driven by `WIN32_FIND_DATAW`.
+/// Directory-sharded parallel search for Windows using `GetFileInformationByHandleEx`
+/// (`FileIdExtdDirectory[Restart]Info`) to fetch `(name, attrs, ReparsePointTag, EndOfFile,
+/// CreationTime, LastWriteTime, ChangeTime, FileId)` in bulk 64 KiB slabs, validating the
+/// process-wide small-file content cache with unforgeable `ChangeTime` + 128-bit `FileId`
+/// (with racy-git safety) so same-tick atomic renames and `SetFileTime` preserves cannot serve
+/// stale bytes. Falls back cleanly (uncached, fail-closed) to `FindFirstFileExW` on legacy or
+/// virtual filesystems that do not implement `FileIdExtdDirectoryInfo`.
 #[cfg(windows)]
 fn walk_and_search_folder_fast(
     ctx: &FastSearchContext<'_>,
@@ -3268,16 +3411,31 @@ fn walk_and_search_folder_fast(
 ) {
     use std::ffi::OsString;
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows_sys::Win32::Storage::FileSystem::{
-        CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-        FindNextFileW, ReadFile, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
-        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-        FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        FIND_FIRST_EX_LARGE_FETCH, OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
+        CreateFileW, FileIdExtdDirectoryInfo, FileIdExtdDirectoryRestartInfo, FindClose,
+        FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        GetFileInformationByHandleEx, ReadFile, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_SEQUENTIAL_SCAN, FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_DATA,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+        OPEN_EXISTING, SYNCHRONIZE, WIN32_FIND_DATAW,
     };
 
     const _: () = assert!(WIN_FILE_ATTRIBUTE_REPARSE_POINT == FILE_ATTRIBUTE_REPARSE_POINT);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, NextEntryOffset) == 0);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, CreationTime) == 8);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, LastWriteTime) == 24);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, ChangeTime) == 32);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, EndOfFile) == 40);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileAttributes) == 56);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileNameLength) == 60);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, ReparsePointTag) == 68);
+    const _: () = assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileId) == 72);
+    const _: () =
+        assert!(std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName) == WIN_FILE_ID_EXTD_HEADER_LEN);
 
     struct WinFindHandle(HANDLE);
     impl Drop for WinFindHandle {
@@ -3304,16 +3462,688 @@ fn walk_and_search_folder_fast(
         rel_path: PathBuf,
     }
 
-    let io_root = fs::canonicalize(&ctx.folder.path).unwrap_or_else(|_| ctx.folder.path.clone());
+    struct WinWorkerState {
+        scratch: FileSearchScratch,
+        local_results: Vec<FileSearchResult>,
+        local_subdirs: Vec<WinDirWork>,
+        io_path: Vec<u16>,
+        dir_key_buf: Vec<u8>,
+        name_u16_buf: Vec<u16>,
+        dir_buf: Vec<u64>,
+        seen: DirSeenTracker,
+        find_data: WIN32_FIND_DATAW,
+    }
+
+    /// Reads and searches a regular file at `worker.io_path[..dir_prefix_len] + name`.
+    /// Returns `(outcome, Some(total))` when a complete `< 64 KiB` read matched `file_size`
+    /// and `outcome.is_ok()`, pointing at `worker.scratch.read_buf[..total]`.
+    fn open_and_search_win_file(
+        dir_prefix_len: usize,
+        name: &[u16],
+        file_size: u64,
+        remaining: usize,
+        ctx: &FastSearchContext<'_>,
+        worker: &mut WinWorkerState,
+        file_matches: &mut Vec<TextSearchMatch>,
+    ) -> (Result<bool, ()>, Option<usize>) {
+        worker.io_path.truncate(dir_prefix_len);
+        worker.io_path.extend_from_slice(name);
+        worker.io_path.push(0);
+
+        if file_size < SMALL_FILE_BUF_LEN as u64 {
+            // SAFETY: `worker.io_path` is NUL-terminated UTF-16.
+            let handle = unsafe {
+                CreateFileW(
+                    worker.io_path.as_ptr(),
+                    FILE_READ_DATA | SYNCHRONIZE,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return (Err(()), None);
+            }
+            let file_guard = WinFileHandle(handle);
+            let expected = file_size as usize;
+            let mut total = 0usize;
+            let mut read_ok = true;
+            while total < SMALL_FILE_BUF_LEN {
+                let mut read_n: u32 = 0;
+                let cap = (SMALL_FILE_BUF_LEN - total) as u32;
+                // SAFETY: `read_buf[total..]` has `cap` writable bytes.
+                let ok = unsafe {
+                    ReadFile(
+                        file_guard.0,
+                        worker.scratch.read_buf.as_mut_ptr().add(total),
+                        cap,
+                        &mut read_n,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 {
+                    read_ok = false;
+                    break;
+                }
+                if read_n == 0 {
+                    break;
+                }
+                total += read_n as usize;
+                if total == expected {
+                    break;
+                }
+            }
+            drop(file_guard);
+            if !read_ok {
+                (Err(()), None)
+            } else if total == SMALL_FILE_BUF_LEN {
+                // File grew concurrently past 64 KiB; stream it.
+                let verbatim = PathBuf::from(OsString::from_wide(
+                    &worker.io_path[..worker.io_path.len() - 1],
+                ));
+                let res = fs::File::open(&verbatim).map_err(|_| ()).and_then(|f| {
+                    worker
+                        .scratch
+                        .search_large_file(ctx, &f, remaining, file_matches)
+                });
+                (res, None)
+            } else {
+                let slice_outcome = search_complete_slice_inner(
+                    &mut worker.scratch.fast_searcher,
+                    &mut worker.scratch.bom_searcher,
+                    ctx,
+                    &worker.scratch.read_buf[..total],
+                    remaining,
+                    file_matches,
+                );
+                let cached_len = (slice_outcome.is_ok() && total as u64 == file_size)
+                    .then_some(total);
+                (slice_outcome, cached_len)
+            }
+        } else {
+            let verbatim = PathBuf::from(OsString::from_wide(
+                &worker.io_path[..worker.io_path.len() - 1],
+            ));
+            let res = fs::File::open(&verbatim).map_err(|_| ()).and_then(|f| {
+                worker
+                    .scratch
+                    .search_large_file(ctx, &f, remaining, file_matches)
+            });
+            (res, None)
+        }
+    }
+
+    #[inline]
+    fn win_entry_settled_stamp(
+        entry: &WinBulkDirEntry<'_>,
+        file_size: u64,
+        win_cutoff: u64,
+    ) -> Option<FileStatStamp> {
+        if file_size == 0 || file_size >= SMALL_FILE_BUF_LEN as u64 {
+            return None;
+        }
+        let last_write_100ns = u64::try_from(entry.last_write_time).ok()?;
+        let change_100ns = u64::try_from(entry.change_time).ok()?;
+        let creation_100ns = u64::try_from(entry.creation_time).ok()?;
+        is_windows_stamp_settled(
+            last_write_100ns,
+            change_100ns,
+            creation_100ns,
+            entry.file_id,
+            win_cutoff,
+        )
+        .then_some(FileStatStamp::Windows {
+            file_size,
+            last_write_100ns,
+            change_100ns,
+            creation_100ns,
+            file_id: entry.file_id,
+            attrs: entry.attrs,
+        })
+    }
+
+    /// Scans `dir` using `GetFileInformationByHandleEx(FileIdExtdDirectory[Restart]Info)`.
+    /// Returns `Err(())` only if no entries were consumed before an unsupported/error status,
+    /// allowing the caller to fall back cleanly to uncached `FindFirstFileExW`.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_win_dir_extd(
+        dir_handle: HANDLE,
+        dir: &WinDirWork,
+        dir_prefix_len: usize,
+        can_cache: bool,
+        win_cutoff: u64,
+        cache: &DirContentCache,
+        queue: &DirQueue<WinDirWork>,
+        ctx: &FastSearchContext<'_>,
+        walk_exclude_overrides: Option<&Override>,
+        worker: &mut WinWorkerState,
+    ) -> Result<(), ()> {
+        let is_root_dir = dir.rel_path.as_os_str().is_empty();
+        let min_match_bytes = ctx.prefilter.min_match_bytes() as u64;
+        let has_filters = ctx.has_path_filters();
+        let has_dirty = !ctx.dirty_disk_paths.is_empty();
+        let existing = if can_cache {
+            cache.get(&worker.dir_key_buf)
+        } else {
+            None
+        };
+        let mut reconciler =
+            DirSlabReconciler::new(cache.max_bytes(), existing.as_deref(), &mut worker.seen);
+        let mut saw_any_entry = false;
+        let mut had_parse_error = false;
+        let mut reached_eof = false;
+        let mut first_call = true;
+        let buf_bytes_len = std::mem::size_of_val(worker.dir_buf.as_slice());
+
+        loop {
+            if ctx.should_stop() {
+                break;
+            }
+            let info_class = if first_call {
+                first_call = false;
+                FileIdExtdDirectoryRestartInfo
+            } else {
+                FileIdExtdDirectoryInfo
+            };
+            // SAFETY: `dir_handle` is a valid directory handle; `dir_buf` is 8-byte aligned.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    dir_handle,
+                    info_class,
+                    worker.dir_buf.as_mut_ptr().cast(),
+                    buf_bytes_len as u32,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: Immediately retrieves last Win32 error for the failed call above.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NO_MORE_FILES {
+                    reached_eof = true;
+                    break;
+                }
+                if !saw_any_entry {
+                    worker.seen.hits.clear();
+                    return Err(());
+                }
+                break;
+            }
+
+            let mut offset = 0usize;
+            loop {
+                if ctx.should_stop() {
+                    break;
+                }
+                // Parse header metadata from `dir_buf` in a tight scope so `worker` can be
+                // mutably borrowed below for cache-miss I/O without aliasing `dir_buf`.
+                let (
+                    next_offset,
+                    name_range,
+                    attrs,
+                    is_hidden,
+                    is_symlink_reparse,
+                    file_size,
+                    win_stamp,
+                ) = {
+                    // SAFETY: `dir_buf` contains initialized `u64` words spanning `buf_bytes_len`.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            worker.dir_buf.as_ptr().cast::<u8>(),
+                            buf_bytes_len,
+                        )
+                    };
+                    let Some(entry) = parse_win_file_id_extd_dir_entry(bytes, offset) else {
+                        if !saw_any_entry {
+                            worker.seen.hits.clear();
+                            return Err(());
+                        }
+                        had_parse_error = true;
+                        break;
+                    };
+                    saw_any_entry = true;
+                    if is_dot_utf16le(entry.name_le) {
+                        match entry.next_offset {
+                            Some(next) => {
+                                offset = next;
+                                continue;
+                            }
+                            None => break,
+                        }
+                    }
+                    let attrs = entry.attrs;
+                    let is_hidden =
+                        (attrs & FILE_ATTRIBUTE_HIDDEN) != 0 || starts_with_dot_utf16le(entry.name_le);
+                    let is_symlink_reparse =
+                        is_windows_symlink_or_mount_reparse(attrs, entry.reparse_tag);
+                    let file_size = u64::try_from(entry.end_of_file).unwrap_or(0);
+                    let win_stamp = if can_cache
+                        && !is_symlink_reparse
+                        && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
+                    {
+                        win_entry_settled_stamp(&entry, file_size, win_cutoff)
+                    } else {
+                        None
+                    };
+                    let name_start = offset + WIN_FILE_ID_EXTD_HEADER_LEN;
+                    let name_end = name_start + entry.name_le.len();
+                    (
+                        entry.next_offset,
+                        name_start..name_end,
+                        attrs,
+                        is_hidden,
+                        is_symlink_reparse,
+                        file_size,
+                        win_stamp,
+                    )
+                };
+
+                if !is_symlink_reparse {
+                    if !ctx.include_hidden && is_hidden {
+                        // Preserve already-cached unchanged hidden files so alternating
+                        // `include_hidden` does not evict and rebuild the entire directory slab.
+                        if (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 {
+                            if let (Some(stamp), Some(prev)) = (win_stamp, existing.as_deref()) {
+                                // SAFETY: `name_range` was bounds-checked against `buf_bytes_len`.
+                                let name_le = unsafe {
+                                    &std::slice::from_raw_parts(
+                                        worker.dir_buf.as_ptr().cast::<u8>(),
+                                        buf_bytes_len,
+                                    )[name_range]
+                                };
+                                if let Some((idx, _)) = prev.lookup(name_le, stamp) {
+                                    reconciler.record_hit(idx, Some(prev), &mut worker.seen);
+                                }
+                            }
+                        }
+                    } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        // SAFETY: `name_range` was bounds-checked against `buf_bytes_len`.
+                        let name_le = unsafe {
+                            &std::slice::from_raw_parts(
+                                worker.dir_buf.as_ptr().cast::<u8>(),
+                                buf_bytes_len,
+                            )[name_range]
+                        };
+                        decode_wide_le(name_le, &mut worker.name_u16_buf);
+                        let sub_name = OsString::from_wide(&worker.name_u16_buf);
+                        let sub_rel = dir.rel_path.join(sub_name);
+                        if !is_dir_excluded_by_override(&sub_rel, walk_exclude_overrides) {
+                            let mut sub_io = Vec::with_capacity(
+                                dir_prefix_len + worker.name_u16_buf.len() + 1,
+                            );
+                            sub_io.extend_from_slice(&dir.io_prefix);
+                            sub_io.extend_from_slice(&worker.name_u16_buf);
+                            sub_io.push(b'\\' as u16);
+                            worker.local_subdirs.push(WinDirWork {
+                                io_prefix: sub_io,
+                                rel_path: sub_rel,
+                            });
+                            if is_root_dir && worker.local_subdirs.len() >= 16 {
+                                queue.push_batch(&mut worker.local_subdirs, ctx);
+                            }
+                        }
+                    } else if file_size > 0 {
+                        if is_root_dir && !worker.local_subdirs.is_empty() {
+                            queue.push_batch(&mut worker.local_subdirs, ctx);
+                        }
+                        let cached_hit = if let (Some(stamp), Some(prev)) =
+                            (win_stamp, existing.as_deref())
+                        {
+                            // SAFETY: `name_range` was bounds-checked against `buf_bytes_len`.
+                            let name_le = unsafe {
+                                &std::slice::from_raw_parts(
+                                    worker.dir_buf.as_ptr().cast::<u8>(),
+                                    buf_bytes_len,
+                                )[name_range.clone()]
+                            };
+                            prev.lookup(name_le, stamp).map(|(idx, meta)| {
+                                reconciler.record_hit(idx, Some(prev), &mut worker.seen);
+                                (meta.is_binary, idx)
+                            })
+                        } else {
+                            None
+                        };
+
+                        let need_search = file_size >= min_match_bytes
+                            && !matches!(cached_hit, Some((true, _)));
+
+                        if need_search {
+                            let mut name_decoded = false;
+                            let mut cached_rel: Option<PathBuf> = None;
+                            let mut cached_full: Option<PathBuf> = None;
+                            let mut skip = false;
+
+                            if has_filters || has_dirty {
+                                // SAFETY: `name_range` was bounds-checked against `buf_bytes_len`.
+                                let name_le = unsafe {
+                                    &std::slice::from_raw_parts(
+                                        worker.dir_buf.as_ptr().cast::<u8>(),
+                                        buf_bytes_len,
+                                    )[name_range.clone()]
+                                };
+                                decode_wide_le(name_le, &mut worker.name_u16_buf);
+                                name_decoded = true;
+                                let rel = dir
+                                    .rel_path
+                                    .join(OsString::from_wide(&worker.name_u16_buf));
+                                if has_filters
+                                    && !should_include_relative_path(
+                                        &rel,
+                                        ctx.file_exclude_overrides,
+                                        ctx.include_overrides,
+                                    )
+                                {
+                                    skip = true;
+                                } else if has_dirty {
+                                    let full = ctx.folder.path.join(&rel);
+                                    if ctx.is_dirty_disk_path(&full) {
+                                        skip = true;
+                                    } else {
+                                        cached_full = Some(full);
+                                    }
+                                }
+                                if !skip {
+                                    cached_rel = Some(rel);
+                                }
+                            }
+
+                            if !skip {
+                                let remaining = ctx.remaining_budget();
+                                if remaining == 0 {
+                                    reconciler.finish(
+                                        &worker.dir_key_buf,
+                                        cache,
+                                        existing.as_deref(),
+                                        &mut worker.seen,
+                                        false,
+                                    );
+                                    return Ok(());
+                                }
+                                let mut file_matches = Vec::new();
+                                let outcome = if let (Some((_, idx)), Some(prev)) =
+                                    (cached_hit, existing.as_deref())
+                                {
+                                    let data = prev.data_slice(&prev.entries[idx as usize]);
+                                    search_complete_slice_inner(
+                                        &mut worker.scratch.fast_searcher,
+                                        &mut worker.scratch.bom_searcher,
+                                        ctx,
+                                        data,
+                                        remaining,
+                                        &mut file_matches,
+                                    )
+                                } else {
+                                    if !name_decoded {
+                                        // SAFETY: `name_range` was bounds-checked against `buf_bytes_len`.
+                                        let name_le = unsafe {
+                                            &std::slice::from_raw_parts(
+                                                worker.dir_buf.as_ptr().cast::<u8>(),
+                                                buf_bytes_len,
+                                            )[name_range.clone()]
+                                        };
+                                        decode_wide_le(name_le, &mut worker.name_u16_buf);
+                                        name_decoded = true;
+                                    }
+                                    let name_tmp = std::mem::take(&mut worker.name_u16_buf);
+                                    let (res, cached_len) = open_and_search_win_file(
+                                        dir_prefix_len,
+                                        &name_tmp,
+                                        file_size,
+                                        remaining,
+                                        ctx,
+                                        worker,
+                                        &mut file_matches,
+                                    );
+                                    worker.name_u16_buf = name_tmp;
+                                    if let (Some(stamp), Some(total)) = (win_stamp, cached_len) {
+                                        // SAFETY: `name_range` was bounds-checked against `buf_bytes_len`.
+                                        let name_le = unsafe {
+                                            &std::slice::from_raw_parts(
+                                                worker.dir_buf.as_ptr().cast::<u8>(),
+                                                buf_bytes_len,
+                                            )[name_range.clone()]
+                                        };
+                                        reconciler.record_fresh(
+                                            name_le,
+                                            stamp,
+                                            &worker.scratch.read_buf[..total],
+                                            existing.as_deref(),
+                                            &worker.seen,
+                                        );
+                                    }
+                                    res
+                                };
+
+                                if let Ok(ctx_done) = outcome {
+                                    if !file_matches.is_empty() {
+                                        let rel = cached_rel.unwrap_or_else(|| {
+                                            if !name_decoded {
+                                                // SAFETY: `name_range` was bounds-checked.
+                                                let name_le = unsafe {
+                                                    &std::slice::from_raw_parts(
+                                                        worker.dir_buf.as_ptr().cast::<u8>(),
+                                                        buf_bytes_len,
+                                                    )[name_range.clone()]
+                                                };
+                                                decode_wide_le(name_le, &mut worker.name_u16_buf);
+                                            }
+                                            dir.rel_path
+                                                .join(OsString::from_wide(&worker.name_u16_buf))
+                                        });
+                                        let full =
+                                            cached_full.unwrap_or_else(|| ctx.folder.path.join(&rel));
+                                        ctx.record_file_matches(
+                                            full,
+                                            rel,
+                                            file_matches,
+                                            ctx_done,
+                                            &mut worker.local_results,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match next_offset {
+                    Some(next) => offset = next,
+                    None => break,
+                }
+            }
+        }
+
+        if can_cache {
+            reconciler.finish(
+                &worker.dir_key_buf,
+                cache,
+                existing.as_deref(),
+                &mut worker.seen,
+                reached_eof && !had_parse_error && !ctx.should_stop(),
+            );
+        } else {
+            worker.seen.hits.clear();
+        }
+        Ok(())
+    }
+
+    /// Uncached, fail-closed `FindFirstFileExW` fallback for filesystems lacking
+    /// `FileIdExtdDirectoryInfo` (`ChangeTime` + `FileId`).
+    fn scan_win_dir_find_fallback(
+        dir: &WinDirWork,
+        dir_prefix_len: usize,
+        queue: &DirQueue<WinDirWork>,
+        ctx: &FastSearchContext<'_>,
+        walk_exclude_overrides: Option<&Override>,
+        worker: &mut WinWorkerState,
+    ) {
+        worker.io_path.truncate(dir_prefix_len);
+        worker.io_path.push(b'*' as u16);
+        worker.io_path.push(0);
+
+        // SAFETY: `worker.io_path` is NUL-terminated UTF-16 and `find_data` is writable.
+        let raw_find = unsafe {
+            FindFirstFileExW(
+                worker.io_path.as_ptr(),
+                FindExInfoBasic,
+                (&mut worker.find_data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+        if raw_find == INVALID_HANDLE_VALUE {
+            return;
+        }
+        let _find_guard = WinFindHandle(raw_find);
+        let is_root_dir = dir.rel_path.as_os_str().is_empty();
+        let min_match_bytes = ctx.prefilter.min_match_bytes() as u64;
+        let has_filters = ctx.has_path_filters();
+        let has_dirty = !ctx.dirty_disk_paths.is_empty();
+
+        loop {
+            if ctx.should_stop() {
+                break;
+            }
+            let name_len = worker
+                .find_data
+                .cFileName
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(worker.find_data.cFileName.len());
+            worker.name_u16_buf.clear();
+            worker
+                .name_u16_buf
+                .extend_from_slice(&worker.find_data.cFileName[..name_len]);
+            let is_dot = name_len == 0
+                || (name_len == 1 && worker.name_u16_buf[0] == b'.' as u16)
+                || (name_len == 2
+                    && worker.name_u16_buf[0] == b'.' as u16
+                    && worker.name_u16_buf[1] == b'.' as u16);
+
+            if !is_dot {
+                let attrs = worker.find_data.dwFileAttributes;
+                let is_hidden = (attrs & FILE_ATTRIBUTE_HIDDEN) != 0
+                    || worker.name_u16_buf[0] == b'.' as u16;
+                let is_symlink_reparse =
+                    is_windows_symlink_or_mount_reparse(attrs, worker.find_data.dwReserved0);
+
+                if (ctx.include_hidden || !is_hidden) && !is_symlink_reparse {
+                    if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                        let sub_name = OsString::from_wide(&worker.name_u16_buf);
+                        let sub_rel = dir.rel_path.join(sub_name);
+                        if !is_dir_excluded_by_override(&sub_rel, walk_exclude_overrides) {
+                            let mut sub_io = Vec::with_capacity(dir_prefix_len + name_len + 1);
+                            sub_io.extend_from_slice(&dir.io_prefix);
+                            sub_io.extend_from_slice(&worker.name_u16_buf);
+                            sub_io.push(b'\\' as u16);
+                            worker.local_subdirs.push(WinDirWork {
+                                io_prefix: sub_io,
+                                rel_path: sub_rel,
+                            });
+                            if is_root_dir && worker.local_subdirs.len() >= 16 {
+                                queue.push_batch(&mut worker.local_subdirs, ctx);
+                            }
+                        }
+                    } else {
+                        if is_root_dir && !worker.local_subdirs.is_empty() {
+                            queue.push_batch(&mut worker.local_subdirs, ctx);
+                        }
+                        let file_size = (u64::from(worker.find_data.nFileSizeHigh) << 32)
+                            | u64::from(worker.find_data.nFileSizeLow);
+                        if file_size > 0 && file_size >= min_match_bytes {
+                            let mut cached_rel: Option<PathBuf> = None;
+                            let mut cached_full: Option<PathBuf> = None;
+                            let mut skip = false;
+
+                            if has_filters || has_dirty {
+                                let rel =
+                                    dir.rel_path.join(OsString::from_wide(&worker.name_u16_buf));
+                                if has_filters
+                                    && !should_include_relative_path(
+                                        &rel,
+                                        ctx.file_exclude_overrides,
+                                        ctx.include_overrides,
+                                    )
+                                {
+                                    skip = true;
+                                } else if has_dirty {
+                                    let full = ctx.folder.path.join(&rel);
+                                    if ctx.is_dirty_disk_path(&full) {
+                                        skip = true;
+                                    } else {
+                                        cached_full = Some(full);
+                                    }
+                                }
+                                if !skip {
+                                    cached_rel = Some(rel);
+                                }
+                            }
+
+                            if !skip {
+                                let remaining = ctx.remaining_budget();
+                                if remaining == 0 {
+                                    break;
+                                }
+                                let mut file_matches = Vec::new();
+                                let name_tmp = std::mem::take(&mut worker.name_u16_buf);
+                                let (outcome, _) = open_and_search_win_file(
+                                    dir_prefix_len,
+                                    &name_tmp,
+                                    file_size,
+                                    remaining,
+                                    ctx,
+                                    worker,
+                                    &mut file_matches,
+                                );
+                                worker.name_u16_buf = name_tmp;
+                                if let Ok(ctx_done) = outcome {
+                                    if !file_matches.is_empty() {
+                                        let rel = cached_rel.unwrap_or_else(|| {
+                                            dir.rel_path
+                                                .join(OsString::from_wide(&worker.name_u16_buf))
+                                        });
+                                        let full = cached_full
+                                            .unwrap_or_else(|| ctx.folder.path.join(&rel));
+                                        ctx.record_file_matches(
+                                            full,
+                                            rel,
+                                            file_matches,
+                                            ctx_done,
+                                            &mut worker.local_results,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // SAFETY: `_find_guard.0` is valid and `find_data` is writable.
+            if unsafe { FindNextFileW(_find_guard.0, &mut worker.find_data) } == 0 {
+                break;
+            }
+        }
+    }
+
+    let (io_root, can_cache_root) = match fs::canonicalize(&ctx.folder.path) {
+        Ok(canon) => (canon, true),
+        Err(_) => (ctx.folder.path.clone(), false),
+    };
     let mut root_prefix: Vec<u16> = io_root.as_os_str().encode_wide().collect();
     if root_prefix.last() != Some(&(b'\\' as u16)) {
         root_prefix.push(b'\\' as u16);
     }
 
     let cache = global_dir_content_cache();
-    let mut root_key_bytes = Vec::new();
-    encode_wide_le(&root_prefix, &mut root_key_bytes);
-    let is_warm = cache.has_any_with_prefix(&root_key_bytes);
+    let is_warm = if can_cache_root {
+        let mut root_key_bytes = Vec::new();
+        encode_wide_le(&root_prefix, &mut root_key_bytes);
+        cache.has_any_with_prefix(&root_key_bytes)
+    } else {
+        false
+    };
     let win_cutoff = windows_settled_cutoff(SystemTime::now());
 
     let queue = DirQueue::new(WinDirWork {
@@ -3321,364 +4151,87 @@ fn walk_and_search_folder_fast(
         rel_path: PathBuf::new(),
     });
     let num_threads = dir_search_worker_threads(is_warm);
-    let min_match_bytes = ctx.prefilter.min_match_bytes() as u64;
-    let has_filters = ctx.has_path_filters();
-    let has_dirty = !ctx.dirty_disk_paths.is_empty();
 
     std::thread::scope(|scope| {
         for _ in 0..num_threads {
             let queue_ref = &queue;
             scope.spawn(move || {
-                let mut scratch = FileSearchScratch::new(ctx.multiline);
-                let mut local_results = Vec::new();
-                let mut local_subdirs = Vec::new();
-                let mut io_path: Vec<u16> = Vec::with_capacity(512);
-                let mut dir_key_buf: Vec<u8> = Vec::with_capacity(512);
-                let mut name_bytes_buf: Vec<u8> = Vec::with_capacity(128);
-                let mut seen = DirSeenTracker::default();
-                let mut find_data = WIN32_FIND_DATAW::default();
+                let mut worker = WinWorkerState {
+                    scratch: FileSearchScratch::new(ctx.multiline),
+                    local_results: Vec::new(),
+                    local_subdirs: Vec::new(),
+                    io_path: Vec::with_capacity(512),
+                    dir_key_buf: Vec::with_capacity(512),
+                    name_u16_buf: Vec::with_capacity(128),
+                    // 64 KiB (8-byte aligned) holds ~550 `FILE_ID_EXTD_DIR_INFO` entries per call.
+                    dir_buf: vec![0u64; 8 * 1024],
+                    seen: DirSeenTracker::default(),
+                    find_data: WIN32_FIND_DATAW::default(),
+                };
 
                 while let Some((dir, _guard)) = queue_ref.pop(ctx) {
-                    encode_wide_le(&dir.io_prefix, &mut dir_key_buf);
-                    io_path.clear();
-                    io_path.extend_from_slice(&dir.io_prefix);
-                    let dir_prefix_len = io_path.len();
-                    io_path.push(b'*' as u16);
-                    io_path.push(0);
+                    if can_cache_root {
+                        encode_wide_le(&dir.io_prefix, &mut worker.dir_key_buf);
+                    }
+                    worker.io_path.clear();
+                    worker.io_path.extend_from_slice(&dir.io_prefix);
+                    let dir_prefix_len = worker.io_path.len();
+                    worker.io_path.push(0);
 
-                    // SAFETY: `io_path` is NUL-terminated UTF-16 and `find_data` is writable.
-                    let raw_find = unsafe {
-                        FindFirstFileExW(
-                            io_path.as_ptr(),
-                            FindExInfoBasic,
-                            (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
-                            FindExSearchNameMatch,
+                    // SAFETY: `worker.io_path` is NUL-terminated UTF-16 directory path.
+                    let raw_dir = unsafe {
+                        CreateFileW(
+                            worker.io_path.as_ptr(),
+                            FILE_LIST_DIRECTORY | SYNCHRONIZE,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                             std::ptr::null(),
-                            FIND_FIRST_EX_LARGE_FETCH,
+                            OPEN_EXISTING,
+                            FILE_FLAG_BACKUP_SEMANTICS,
+                            std::ptr::null_mut(),
                         )
                     };
-                    if raw_find == INVALID_HANDLE_VALUE {
-                        cache.remove(&dir_key_buf);
+                    if raw_dir == INVALID_HANDLE_VALUE {
+                        if can_cache_root {
+                            cache.remove(&worker.dir_key_buf);
+                        }
                         continue;
                     }
-                    let _find_guard = WinFindHandle(raw_find);
-                    let is_root_dir = dir.rel_path.as_os_str().is_empty();
-                    let existing = cache.get(&dir_key_buf);
-                    let mut reconciler =
-                        DirSlabReconciler::new(cache.max_bytes(), existing.as_deref(), &mut seen);
-                    let mut reached_eof = false;
+                    let dir_guard = WinFileHandle(raw_dir);
 
-                    loop {
-                        if ctx.should_stop() {
-                            break;
+                    if scan_win_dir_extd(
+                        dir_guard.0,
+                        &dir,
+                        dir_prefix_len,
+                        can_cache_root,
+                        win_cutoff,
+                        cache,
+                        queue_ref,
+                        ctx,
+                        walk_exclude_overrides,
+                        &mut worker,
+                    )
+                    .is_err()
+                    {
+                        drop(dir_guard);
+                        if can_cache_root {
+                            cache.remove(&worker.dir_key_buf);
                         }
-                        let name_len = find_data
-                            .cFileName
-                            .iter()
-                            .position(|&c| c == 0)
-                            .unwrap_or(find_data.cFileName.len());
-                        let name = &find_data.cFileName[..name_len];
-                        let is_dot = name.is_empty()
-                            || (name_len == 1 && name[0] == b'.' as u16)
-                            || (name_len == 2
-                                && name[0] == b'.' as u16
-                                && name[1] == b'.' as u16);
-
-                        if !is_dot {
-                            let attrs = find_data.dwFileAttributes;
-                            let is_hidden =
-                                (attrs & FILE_ATTRIBUTE_HIDDEN) != 0 || name[0] == b'.' as u16;
-                            let is_symlink_reparse =
-                                is_windows_symlink_or_mount_reparse(attrs, find_data.dwReserved0);
-
-                            if (ctx.include_hidden || !is_hidden) && !is_symlink_reparse {
-                                if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                                    let sub_name = OsString::from_wide(name);
-                                    let sub_rel = dir.rel_path.join(sub_name);
-                                    if !is_dir_excluded_by_override(
-                                        &sub_rel,
-                                        walk_exclude_overrides,
-                                    ) {
-                                        let mut sub_io =
-                                            Vec::with_capacity(dir_prefix_len + name_len + 1);
-                                        sub_io.extend_from_slice(&dir.io_prefix);
-                                        sub_io.extend_from_slice(name);
-                                        sub_io.push(b'\\' as u16);
-                                        local_subdirs.push(WinDirWork {
-                                            io_prefix: sub_io,
-                                            rel_path: sub_rel,
-                                        });
-                                        if is_root_dir && local_subdirs.len() >= 16 {
-                                            queue_ref.push_batch(&mut local_subdirs, ctx);
-                                        }
-                                    }
-                                } else {
-                                    if is_root_dir && !local_subdirs.is_empty() {
-                                        queue_ref.push_batch(&mut local_subdirs, ctx);
-                                    }
-                                    let file_size = (u64::from(find_data.nFileSizeHigh) << 32)
-                                        | u64::from(find_data.nFileSizeLow);
-                                    if file_size > 0 {
-                                        let win_stamp = if file_size < SMALL_FILE_BUF_LEN as u64 {
-                                            let last_write_100ns = filetime_to_u64(
-                                                find_data.ftLastWriteTime.dwLowDateTime,
-                                                find_data.ftLastWriteTime.dwHighDateTime,
-                                            );
-                                            let creation_100ns = filetime_to_u64(
-                                                find_data.ftCreationTime.dwLowDateTime,
-                                                find_data.ftCreationTime.dwHighDateTime,
-                                            );
-                                            if is_windows_stamp_settled(
-                                                last_write_100ns,
-                                                creation_100ns,
-                                                win_cutoff,
-                                            ) {
-                                                encode_wide_le(name, &mut name_bytes_buf);
-                                                Some(FileStatStamp::Windows {
-                                                    file_size,
-                                                    last_write_100ns,
-                                                    creation_100ns,
-                                                    attrs,
-                                                })
-                                            } else {
-                                                None
-                                            }
-                                        } else {
-                                            None
-                                        };
-
-                                        let cached_hit = if let (Some(stamp), Some(prev)) =
-                                            (win_stamp, existing.as_deref())
-                                        {
-                                            prev.lookup(&name_bytes_buf, stamp).map(|(idx, meta)| {
-                                                reconciler.record_hit(idx, Some(prev), &mut seen);
-                                                (meta.is_binary, idx)
-                                            })
-                                        } else {
-                                            None
-                                        };
-
-                                        let need_search = file_size >= min_match_bytes
-                                            && !matches!(cached_hit, Some((true, _)));
-
-                                        if need_search {
-                                            let mut cached_rel: Option<PathBuf> = None;
-                                            let mut cached_full: Option<PathBuf> = None;
-                                            let mut skip = false;
-
-                                            if has_filters || has_dirty {
-                                                let rel =
-                                                    dir.rel_path.join(OsString::from_wide(name));
-                                                if has_filters
-                                                    && !should_include_relative_path(
-                                                        &rel,
-                                                        ctx.file_exclude_overrides,
-                                                        ctx.include_overrides,
-                                                    )
-                                                {
-                                                    skip = true;
-                                                } else if has_dirty {
-                                                    let full = ctx.folder.path.join(&rel);
-                                                    if ctx.is_dirty_disk_path(&full) {
-                                                        skip = true;
-                                                    } else {
-                                                        cached_full = Some(full);
-                                                    }
-                                                }
-                                                if !skip {
-                                                    cached_rel = Some(rel);
-                                                }
-                                            }
-
-                                            if !skip {
-                                                let remaining = ctx.remaining_budget();
-                                                if remaining == 0 {
-                                                    break;
-                                                }
-                                                let mut file_matches = Vec::new();
-                                                let outcome = if let (Some((_, idx)), Some(prev)) =
-                                                    (cached_hit, existing.as_deref())
-                                                {
-                                                    let data =
-                                                        prev.data_slice(&prev.entries[idx as usize]);
-                                                    search_complete_slice_inner(
-                                                        &mut scratch.fast_searcher,
-                                                        &mut scratch.bom_searcher,
-                                                        ctx,
-                                                        data,
-                                                        remaining,
-                                                        &mut file_matches,
-                                                    )
-                                                } else {
-                                                    io_path.truncate(dir_prefix_len);
-                                                    io_path.extend_from_slice(name);
-                                                    io_path.push(0);
-
-                                                    if file_size < SMALL_FILE_BUF_LEN as u64 {
-                                                        // SAFETY: `io_path` is NUL-terminated UTF-16.
-                                                        let handle = unsafe {
-                                                            CreateFileW(
-                                                                io_path.as_ptr(),
-                                                                FILE_READ_DATA | SYNCHRONIZE,
-                                                                FILE_SHARE_READ
-                                                                    | FILE_SHARE_WRITE
-                                                                    | FILE_SHARE_DELETE,
-                                                                std::ptr::null(),
-                                                                OPEN_EXISTING,
-                                                                FILE_ATTRIBUTE_NORMAL
-                                                                    | FILE_FLAG_SEQUENTIAL_SCAN,
-                                                                std::ptr::null_mut(),
-                                                            )
-                                                        };
-                                                        if handle == INVALID_HANDLE_VALUE {
-                                                            Err(())
-                                                        } else {
-                                                            let file_guard = WinFileHandle(handle);
-                                                            let expected = file_size as usize;
-                                                            let mut total = 0usize;
-                                                            let mut read_ok = true;
-                                                            while total < SMALL_FILE_BUF_LEN {
-                                                                let mut read_n: u32 = 0;
-                                                                let cap = (SMALL_FILE_BUF_LEN
-                                                                    - total)
-                                                                    as u32;
-                                                                // SAFETY: `read_buf[total..]` has `cap` writable bytes.
-                                                                let ok = unsafe {
-                                                                    ReadFile(
-                                                                        file_guard.0,
-                                                                        scratch
-                                                                            .read_buf
-                                                                            .as_mut_ptr()
-                                                                            .add(total),
-                                                                        cap,
-                                                                        &mut read_n,
-                                                                        std::ptr::null_mut(),
-                                                                    )
-                                                                };
-                                                                if ok == 0 {
-                                                                    read_ok = false;
-                                                                    break;
-                                                                }
-                                                                if read_n == 0 {
-                                                                    break;
-                                                                }
-                                                                total += read_n as usize;
-                                                                if total == expected {
-                                                                    break;
-                                                                }
-                                                            }
-                                                            drop(file_guard);
-                                                            if !read_ok {
-                                                                Err(())
-                                                            } else if total == SMALL_FILE_BUF_LEN {
-                                                                // File grew concurrently past 64 KiB; stream it.
-                                                                let verbatim = PathBuf::from(
-                                                                    OsString::from_wide(
-                                                                        &io_path
-                                                                            [..io_path.len() - 1],
-                                                                    ),
-                                                                );
-                                                                fs::File::open(&verbatim)
-                                                                    .map_err(|_| ())
-                                                                    .and_then(|f| {
-                                                                        scratch.search_large_file(
-                                                                            ctx,
-                                                                            &f,
-                                                                            remaining,
-                                                                            &mut file_matches,
-                                                                        )
-                                                                    })
-                                                            } else {
-                                                                let slice_outcome =
-                                                                    search_complete_slice_inner(
-                                                                        &mut scratch.fast_searcher,
-                                                                        &mut scratch.bom_searcher,
-                                                                        ctx,
-                                                                        &scratch.read_buf[..total],
-                                                                        remaining,
-                                                                        &mut file_matches,
-                                                                    );
-                                                                if slice_outcome.is_ok()
-                                                                    && total as u64 == file_size
-                                                                {
-                                                                    if let Some(stamp) = win_stamp {
-                                                                        reconciler.record_fresh(
-                                                                            &name_bytes_buf,
-                                                                            stamp,
-                                                                            &scratch.read_buf
-                                                                                [..total],
-                                                                            existing.as_deref(),
-                                                                            &seen,
-                                                                        );
-                                                                    }
-                                                                }
-                                                                slice_outcome
-                                                            }
-                                                        }
-                                                    } else {
-                                                        let verbatim = PathBuf::from(
-                                                            OsString::from_wide(
-                                                                &io_path[..io_path.len() - 1],
-                                                            ),
-                                                        );
-                                                        fs::File::open(&verbatim)
-                                                            .map_err(|_| ())
-                                                            .and_then(|f| {
-                                                                scratch.search_large_file(
-                                                                    ctx,
-                                                                    &f,
-                                                                    remaining,
-                                                                    &mut file_matches,
-                                                                )
-                                                            })
-                                                    }
-                                                };
-
-                                                if let Ok(ctx_done) = outcome {
-                                                    if !file_matches.is_empty() {
-                                                        let rel = cached_rel.unwrap_or_else(|| {
-                                                            dir.rel_path
-                                                                .join(OsString::from_wide(name))
-                                                        });
-                                                        let full = cached_full.unwrap_or_else(|| {
-                                                            ctx.folder.path.join(&rel)
-                                                        });
-                                                        ctx.record_file_matches(
-                                                            full,
-                                                            rel,
-                                                            file_matches,
-                                                            ctx_done,
-                                                            &mut local_results,
-                                                        );
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        // SAFETY: `_find_guard.0` is valid and `find_data` is writable.
-                        if unsafe { FindNextFileW(_find_guard.0, &mut find_data) } == 0 {
-                            reached_eof = true;
-                            break;
-                        }
+                        scan_win_dir_find_fallback(
+                            &dir,
+                            dir_prefix_len,
+                            queue_ref,
+                            ctx,
+                            walk_exclude_overrides,
+                            &mut worker,
+                        );
                     }
 
-                    reconciler.finish(
-                        &dir_key_buf,
-                        cache,
-                        existing.as_deref(),
-                        &mut seen,
-                        reached_eof && !ctx.should_stop(),
-                    );
-                    queue_ref.push_batch(&mut local_subdirs, ctx);
+                    queue_ref.push_batch(&mut worker.local_subdirs, ctx);
                 }
 
-                if !local_results.is_empty() {
+                if !worker.local_results.is_empty() {
                     let mut guard = collected.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.append(&mut local_results);
+                    guard.append(&mut worker.local_results);
                 }
             });
         }
@@ -4382,6 +4935,30 @@ fn walk_and_search_folder_fast(
                     continue;
                 }
                 if !ctx.include_hidden && entry.name[0] == b'.' {
+                    if entry.obj_type == DARWIN_VREG {
+                        if let Some(prev) = existing.as_deref() {
+                            if entry
+                                .file_size
+                                .is_some_and(|s| s > 0 && s < SMALL_FILE_BUF_LEN as u64)
+                            {
+                                if let (Some((ms, mn)), Some((cs, cn))) =
+                                    (entry.mod_time, entry.chg_time)
+                                {
+                                    if is_macos_stamp_settled(ms, mn, cs, cn, worker.macos_cutoff) {
+                                        if let Some(stamp) = entry.stat_stamp() {
+                                            if let Some((idx, _)) = prev.lookup(entry.name, stamp) {
+                                                reconciler.record_hit(
+                                                    idx,
+                                                    Some(prev),
+                                                    &mut worker.seen,
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     continue;
                 }
                 if entry.obj_type == DARWIN_VDIR {
@@ -4529,14 +5106,14 @@ fn walk_and_search_folder_fast(
                     let Ok(dir_cstr) = CString::new(dir.io_path.as_os_str().as_bytes()) else {
                         continue;
                     };
+                    let is_root_dir = dir.rel_path.as_os_str().is_empty();
+                    let open_flags = libc::O_RDONLY
+                        | libc::O_DIRECTORY
+                        | libc::O_CLOEXEC
+                        | if is_root_dir { 0 } else { libc::O_NOFOLLOW };
                     let raw_dir_fd = loop {
                         // SAFETY: `dir_cstr` is a NUL-terminated path string.
-                        let fd = unsafe {
-                            libc::open(
-                                dir_cstr.as_ptr(),
-                                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
-                            )
-                        };
+                        let fd = unsafe { libc::open(dir_cstr.as_ptr(), open_flags) };
                         if fd >= 0 {
                             break fd;
                         }
@@ -5923,10 +6500,13 @@ mod tests {
             CONTENT_CACHE_MAX_BYTES
         );
 
+        let test_fid = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let make_stamp = |size: u64, ver: u64| FileStatStamp::Windows {
             file_size: size,
             last_write_100ns: 133_000_000_000_000_000 + ver,
+            change_100ns: 133_000_000_000_000_000 + ver,
             creation_100ns: 133_000_000_000_000_000,
+            file_id: test_fid,
             attrs: 0x20,
         };
         let build_one = |name: &[u8], payload: &[u8], ver: u64| -> Arc<CachedDirSlab> {
@@ -6040,25 +6620,161 @@ mod tests {
         rec_empty.finish(key, &rec_cache, Some(&slab3), &mut seen, true);
         assert!(rec_cache.get(key).is_none());
 
-        // Windows racy-git cutoff boundary checks.
+        // `clear()` drops all cached entries and resets `total_bytes` to zero.
+        rec_cache.insert(key, sample);
+        assert_eq!(rec_cache.len(), 1);
+        assert!(rec_cache.total_bytes() > 0);
+        rec_cache.clear();
+        assert_eq!(rec_cache.len(), 0);
+        assert_eq!(rec_cache.total_bytes(), 0);
+
+        // Windows racy-git cutoff boundary checks (incl. ChangeTime, FileId, and coarse 2s margin).
         let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
         let win_cutoff = windows_settled_cutoff(now);
-        assert_eq!(filetime_to_u64(0x5678_9ABC, 0x0123_4567), 0x0123_4567_5678_9ABC);
-        assert!(is_windows_stamp_settled(win_cutoff - 1, win_cutoff - 1, win_cutoff));
-        assert!(!is_windows_stamp_settled(win_cutoff, win_cutoff - 1, win_cutoff)); // at margin
-        assert!(!is_windows_stamp_settled(win_cutoff + WINDOWS_RACY_MARGIN_100NS + 1, win_cutoff - 1, win_cutoff)); // future
-        assert!(!is_windows_stamp_settled(0, win_cutoff - 1, win_cutoff)); // unset mtime
-        assert!(!is_windows_stamp_settled(win_cutoff - 10, win_cutoff, win_cutoff)); // racy creation
+        let zero_fid = [0u8; 16];
+        assert!(is_windows_stamp_settled(
+            win_cutoff - 1,
+            win_cutoff - 1,
+            win_cutoff - 1,
+            test_fid,
+            win_cutoff
+        ));
+        assert!(!is_windows_stamp_settled(
+            win_cutoff,
+            win_cutoff - 1,
+            win_cutoff - 1,
+            test_fid,
+            win_cutoff
+        )); // at mtime margin
+        assert!(!is_windows_stamp_settled(
+            win_cutoff - 1,
+            win_cutoff,
+            win_cutoff - 1,
+            test_fid,
+            win_cutoff
+        )); // at ChangeTime margin
+        assert!(!is_windows_stamp_settled(
+            win_cutoff + WINDOWS_RACY_MARGIN_100NS + 1,
+            win_cutoff - 1,
+            win_cutoff - 1,
+            test_fid,
+            win_cutoff
+        )); // future mtime
+        assert!(!is_windows_stamp_settled(
+            0,
+            win_cutoff - 1,
+            win_cutoff - 1,
+            test_fid,
+            win_cutoff
+        )); // unset mtime
+        assert!(!is_windows_stamp_settled(
+            win_cutoff - 1,
+            0,
+            win_cutoff - 1,
+            test_fid,
+            win_cutoff
+        )); // unset ChangeTime (FAT32 fail-closed)
+        assert!(!is_windows_stamp_settled(
+            win_cutoff - 1,
+            win_cutoff - 1,
+            win_cutoff - 1,
+            zero_fid,
+            win_cutoff
+        )); // zero FileId (virtual FS fail-closed)
+        assert!(!is_windows_stamp_settled(
+            win_cutoff - 10,
+            win_cutoff - 10,
+            win_cutoff,
+            test_fid,
+            win_cutoff
+        )); // racy creation
+        let whole_sec_1s_ago = system_time_to_windows_100ns(now).unwrap() - 10_000_000;
+        let whole_sec_3s_ago = system_time_to_windows_100ns(now).unwrap() - 30_000_000;
+        assert!(!is_windows_stamp_settled(
+            whole_sec_1s_ago,
+            whole_sec_1s_ago,
+            whole_sec_3s_ago,
+            test_fid,
+            win_cutoff
+        )); // coarse whole-second stamp inside 2s window
+        assert!(is_windows_stamp_settled(
+            whole_sec_3s_ago,
+            whole_sec_3s_ago,
+            whole_sec_3s_ago,
+            test_fid,
+            win_cutoff
+        )); // coarse whole-second stamp settled past 2s window
         let pre_epoch = UNIX_EPOCH - Duration::from_secs(1);
         assert_eq!(windows_settled_cutoff(pre_epoch), 0);
-        assert!(!is_windows_stamp_settled(1, 0, windows_settled_cutoff(pre_epoch)));
+        assert!(!is_windows_stamp_settled(
+            1,
+            1,
+            0,
+            test_fid,
+            windows_settled_cutoff(pre_epoch)
+        ));
 
-        // macOS racy-git cutoff boundary checks.
+        // Windows `FILE_ID_EXTD_DIR_INFO` byte parser checks (2 chained records + malformed bounds).
+        let mut win_buf = Vec::new();
+        let name1_le: Vec<u8> = "a.rs"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let rec1_len = (WIN_FILE_ID_EXTD_HEADER_LEN + name1_le.len()).next_multiple_of(8);
+        win_buf.resize(rec1_len, 0);
+        win_buf[0..4].copy_from_slice(&(rec1_len as u32).to_le_bytes());
+        win_buf[8..16].copy_from_slice(&100i64.to_le_bytes()); // CreationTime
+        win_buf[24..32].copy_from_slice(&200i64.to_le_bytes()); // LastWriteTime
+        win_buf[32..40].copy_from_slice(&300i64.to_le_bytes()); // ChangeTime
+        win_buf[40..48].copy_from_slice(&42i64.to_le_bytes()); // EndOfFile
+        win_buf[56..60].copy_from_slice(&0x20u32.to_le_bytes()); // FileAttributes
+        win_buf[60..64].copy_from_slice(&(name1_le.len() as u32).to_le_bytes());
+        win_buf[68..72].copy_from_slice(&WIN_IO_REPARSE_TAG_SYMLINK.to_le_bytes());
+        win_buf[72..88].copy_from_slice(&test_fid);
+        win_buf[88..88 + name1_le.len()].copy_from_slice(&name1_le);
+
+        let name2_le: Vec<u8> = "b.txt"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let rec2_off = win_buf.len();
+        win_buf.resize(rec2_off + WIN_FILE_ID_EXTD_HEADER_LEN + name2_le.len(), 0);
+        win_buf[rec2_off + 60..rec2_off + 64]
+            .copy_from_slice(&(name2_le.len() as u32).to_le_bytes());
+        win_buf[rec2_off + 88..rec2_off + 88 + name2_le.len()].copy_from_slice(&name2_le);
+
+        let e1 = parse_win_file_id_extd_dir_entry(&win_buf, 0).unwrap();
+        assert_eq!(e1.next_offset, Some(rec2_off));
+        assert_eq!(e1.name_le, name1_le.as_slice());
+        assert_eq!(e1.creation_time, 100);
+        assert_eq!(e1.last_write_time, 200);
+        assert_eq!(e1.change_time, 300);
+        assert_eq!(e1.end_of_file, 42);
+        assert_eq!(e1.attrs, 0x20);
+        assert_eq!(e1.reparse_tag, WIN_IO_REPARSE_TAG_SYMLINK);
+        assert_eq!(e1.file_id, test_fid);
+        let e2 = parse_win_file_id_extd_dir_entry(&win_buf, rec2_off).unwrap();
+        assert_eq!(e2.next_offset, None);
+        assert_eq!(e2.name_le, name2_le.as_slice());
+        assert!(parse_win_file_id_extd_dir_entry(&win_buf[..80], 0).is_none());
+        let mut bad_odd = win_buf.clone();
+        bad_odd[60..64].copy_from_slice(&3u32.to_le_bytes());
+        assert!(parse_win_file_id_extd_dir_entry(&bad_odd, 0).is_none());
+        let mut bad_overlap = win_buf.clone();
+        bad_overlap[0..4].copy_from_slice(&88u32.to_le_bytes());
+        assert!(parse_win_file_id_extd_dir_entry(&bad_overlap, 0).is_none());
+        let mut bad_oob = win_buf.clone();
+        bad_oob[0..4].copy_from_slice(&9999u32.to_le_bytes());
+        assert!(parse_win_file_id_extd_dir_entry(&bad_oob, 0).is_none());
+
+        // macOS racy-git cutoff boundary checks (incl. coarse 2s margin for HFS+/FAT32).
         let mac_cutoff = macos_settled_cutoff(now);
         let old_sec = 1_699_999_999;
         assert!(is_macos_stamp_settled(old_sec, 989_999_999, old_sec, 0, mac_cutoff));
         assert!(!is_macos_stamp_settled(old_sec, 990_000_000, old_sec, 0, mac_cutoff)); // at 10ms margin
         assert!(!is_macos_stamp_settled(old_sec, 0, old_sec, 990_000_000, mac_cutoff)); // racy ctime
+        assert!(!is_macos_stamp_settled(old_sec, 0, old_sec, 0, mac_cutoff)); // coarse whole-sec inside 2s
+        assert!(is_macos_stamp_settled(old_sec - 2, 0, old_sec - 2, 0, mac_cutoff)); // coarse settled past 2s
         assert!(!is_macos_stamp_settled(1_700_000_005, 0, old_sec, 0, mac_cutoff)); // future mtime
         assert!(!is_macos_stamp_settled(old_sec, -1, old_sec, 0, mac_cutoff)); // invalid nsec
         assert!(!is_macos_stamp_settled(old_sec, 1_000_000_000, old_sec, 0, mac_cutoff)); // invalid nsec
@@ -6271,5 +6987,124 @@ mod tests {
         assert_eq!(try_search_text(&folders, &q_fast("AlphaWord")).unwrap().total_matches, 0);
         assert_eq!(try_search_text(&folders, &q_fast("large_v1")).unwrap().total_matches, 0);
         assert_eq!(try_search_text(&folders, &q_fast("large_v2")).unwrap().total_matches, 1);
+
+        // 6. Same-size atomic rename with identical mtime must invalidate via FileId / ChangeTime.
+        let rename_dst = root.join("rename_target.rs");
+        let rename_src = root.join("rename_source.rs");
+        fs::write(&rename_dst, "rename_old_val\n").unwrap();
+        fs::write(&rename_src, "rename_new_val\n").unwrap();
+        let shared_mtime = fs::metadata(&rename_dst).unwrap().modified().unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&rename_src)
+            .unwrap()
+            .set_modified(shared_mtime)
+            .unwrap();
+        std::thread::sleep(SETTLE_SLEEP);
+        assert_eq!(
+            try_search_text(&folders, &q_fast("rename_old_val")).unwrap().total_matches,
+            1
+        );
+        fs::rename(&rename_src, &rename_dst).unwrap();
+        assert_eq!(
+            try_search_text(&folders, &q_fast("rename_old_val")).unwrap().total_matches,
+            0
+        );
+        assert_eq!(
+            try_search_text(&folders, &q_fast("rename_new_val")).unwrap().total_matches,
+            1
+        );
+        std::thread::sleep(SETTLE_SLEEP);
+        assert_eq!(
+            try_search_text(&folders, &q_fast("rename_old_val")).unwrap().total_matches,
+            0
+        );
+        assert_eq!(
+            try_search_text(&folders, &q_fast("rename_new_val")).unwrap().total_matches,
+            1
+        );
+
+        // 7. Same-size in-place overwrite that restores original mtime must invalidate via ChangeTime.
+        let mtime_path = root.join("preserved_mtime.rs");
+        fs::write(&mtime_path, "mtime_before_x\n").unwrap();
+        let orig_mtime = fs::metadata(&mtime_path).unwrap().modified().unwrap();
+        std::thread::sleep(SETTLE_SLEEP);
+        assert_eq!(
+            try_search_text(&folders, &q_fast("mtime_before_x")).unwrap().total_matches,
+            1
+        );
+        fs::write(&mtime_path, "mtime_after__y\n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&mtime_path)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert_eq!(
+            try_search_text(&folders, &q_fast("mtime_before_x")).unwrap().total_matches,
+            0
+        );
+        assert_eq!(
+            try_search_text(&folders, &q_fast("mtime_after__y")).unwrap().total_matches,
+            1
+        );
+        std::thread::sleep(SETTLE_SLEEP);
+        assert_eq!(
+            try_search_text(&folders, &q_fast("mtime_before_x")).unwrap().total_matches,
+            0
+        );
+        assert_eq!(
+            try_search_text(&folders, &q_fast("mtime_after__y")).unwrap().total_matches,
+            1
+        );
+
+        // 8. Alternating `include_hidden` never leaks hidden files and preserves the cached slab.
+        let hidden_path = root.join(".hidden_cache_probe");
+        fs::write(&hidden_path, "secret_hidden_needle\n").unwrap();
+        std::thread::sleep(SETTLE_SLEEP);
+        let q_hidden = SearchQuery {
+            query: "secret_hidden_needle".to_string(),
+            use_gitignore: false,
+            include_hidden: true,
+            ..Default::default()
+        };
+        assert_eq!(try_search_text(&folders, &q_hidden).unwrap().total_matches, 1);
+        #[cfg(any(windows, target_os = "macos"))]
+        let slab_with_hidden = {
+            let canon = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+            let mut key = Vec::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                let mut wide: Vec<u16> = canon.as_os_str().encode_wide().collect();
+                if wide.last() != Some(&(b'\\' as u16)) {
+                    wide.push(b'\\' as u16);
+                }
+                encode_wide_le(&wide, &mut key);
+            }
+            #[cfg(target_os = "macos")]
+            encode_unix_dir_key(&canon, &mut key);
+            (key.clone(), global_dir_content_cache().get(&key).unwrap())
+        };
+        assert_eq!(
+            try_search_text(&folders, &q_fast("secret_hidden_needle"))
+                .unwrap()
+                .total_matches,
+            0
+        );
+        #[cfg(any(windows, target_os = "macos"))]
+        let hidden_dir_key = {
+            let (key, prev_slab) = slab_with_hidden;
+            let after_slab = global_dir_content_cache().get(&key).unwrap();
+            assert!(Arc::ptr_eq(&prev_slab, &after_slab));
+            key
+        };
+        assert_eq!(try_search_text(&folders, &q_hidden).unwrap().total_matches, 1);
+
+        // 9. Explicit cache clear evicts this directory's slab without breaking subsequent searches.
+        clear_content_cache();
+        #[cfg(any(windows, target_os = "macos"))]
+        assert!(global_dir_content_cache().get(&hidden_dir_key).is_none());
+        assert_eq!(try_search_text(&folders, &q_hidden).unwrap().total_matches, 1);
     }
 }

@@ -417,6 +417,128 @@ impl FoldingModel {
         count
     }
 
+    /// Toggle collapse state recursively for the region at or enclosing `line`.
+    /// If collapsed, unfolds it and all nested descendants; if unfolded, folds it and
+    /// all nested descendants. Returns the number of regions whose state changed.
+    pub fn toggle_fold_recursively(&mut self, line: usize) -> usize {
+        self.toggle_fold_recursively_at_lines(&[line])
+    }
+
+    /// Toggle collapse state recursively across multiple cursor `lines`.
+    /// Duplicate targets and targets strictly inside another selected target are
+    /// deduplicated so every selected region flips consistently.
+    /// Returns the number of regions whose state changed.
+    pub fn toggle_fold_recursively_at_lines(&mut self, lines: &[usize]) -> usize {
+        let mut raw_targets: Vec<(usize, usize, bool)> = Vec::new();
+        for &line in lines {
+            let target_start = if self.is_collapsed(line) {
+                Some(line)
+            } else {
+                self.find_enclosing_collapsed_fold(line)
+                    .or_else(|| self.find_enclosing_fold(line))
+            };
+            if let Some(start) = target_start {
+                if let Some(range) = self.range_at(start) {
+                    raw_targets.push((range.start_line, range.end_line, self.is_collapsed(start)));
+                }
+            }
+        }
+        if raw_targets.is_empty() {
+            return 0;
+        }
+        raw_targets.sort_unstable_by_key(|&(start, end, _)| (start, std::cmp::Reverse(end)));
+        raw_targets.dedup_by_key(|t| t.0);
+
+        let mut top_targets: Vec<(usize, usize, bool)> = Vec::with_capacity(raw_targets.len());
+        for (start, end, was_collapsed) in raw_targets {
+            let covered_by_outer = top_targets
+                .iter()
+                .any(|&(os, oe, _)| start > os && end <= oe);
+            if !covered_by_outer {
+                top_targets.push((start, end, was_collapsed));
+            }
+        }
+
+        let mut changed = 0usize;
+        for (start, _, was_collapsed) in top_targets {
+            if was_collapsed {
+                changed += self.unfold_recursively(start);
+            } else {
+                changed += self.fold_recursively(start);
+            }
+        }
+        changed
+    }
+
+    /// Fold every foldable region EXCEPT regions intersecting or enclosing any
+    /// `(start_line, end_line)` in `line_ranges` (including all ancestor regions so
+    /// active cursor lines remain visible). Returns the number of newly collapsed regions.
+    pub fn fold_all_except(&mut self, line_ranges: &[(usize, usize)]) -> usize {
+        let mut excluded_starts = BTreeSet::new();
+        for r in &self.ranges {
+            if line_ranges.iter().any(|&(a, b)| {
+                let (s, e) = if a <= b { (a, b) } else { (b, a) };
+                r.start_line <= e && r.end_line >= s
+            }) {
+                excluded_starts.insert(r.start_line);
+            }
+        }
+        let mut count = 0usize;
+        for r in &self.ranges {
+            if !excluded_starts.contains(&r.start_line) && self.collapsed.insert(r.start_line) {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Unfold every collapsed region EXCEPT regions intersecting or enclosing any
+    /// `(start_line, end_line)` in `line_ranges` (and any nested folds hidden strictly
+    /// inside an excluded region that is itself collapsed). Returns the number of
+    /// unfolded regions.
+    pub fn unfold_all_except(&mut self, line_ranges: &[(usize, usize)]) -> usize {
+        if self.collapsed.is_empty() {
+            return 0;
+        }
+        let mut excluded_starts = BTreeSet::new();
+        for r in &self.ranges {
+            if line_ranges.iter().any(|&(a, b)| {
+                let (s, e) = if a <= b { (a, b) } else { (b, a) };
+                r.start_line <= e && r.end_line >= s
+            }) {
+                excluded_starts.insert(r.start_line);
+            }
+        }
+        let excluded_collapsed_spans: Vec<(usize, usize)> = excluded_starts
+            .iter()
+            .filter(|start| self.collapsed.contains(start))
+            .filter_map(|&start| self.range_at(start).map(|r| (r.start_line, r.end_line)))
+            .collect();
+
+        let to_unfold: Vec<usize> = self
+            .collapsed
+            .iter()
+            .copied()
+            .filter(|&start| {
+                if excluded_starts.contains(&start) {
+                    return false;
+                }
+                let hidden_in_excluded = self.range_at(start).is_some_and(|r| {
+                    excluded_collapsed_spans
+                        .iter()
+                        .any(|&(cs, ce)| r.start_line > cs && r.end_line <= ce)
+                });
+                !hidden_in_excluded
+            })
+            .collect();
+
+        let count = to_unfold.len();
+        for start in to_unfold {
+            self.collapsed.remove(&start);
+        }
+        count
+    }
+
     /// Computes 1-based nesting depth (`1..`) for each range in `self.ranges`.
     /// Level 1 = outermost top-level ranges; level 2 = direct children of level 1; etc.
     pub fn range_levels(&self) -> Vec<(usize, usize)> {
@@ -1915,5 +2037,100 @@ mod l1 {
         assert_eq!(restored.ranges().len(), 2);
         assert!(restored.is_collapsed(0));
         assert_eq!(restored.range_at(0).unwrap().kind, FoldingRangeKind::Imports);
+    }
+
+    #[test]
+    fn test_toggle_fold_recursively_single_and_multi_cursor() {
+        let mut model = FoldingModel::new();
+        model.add_range(FoldingRange::new(0, 8, FoldingRangeKind::Brace));
+        model.add_range(FoldingRange::new(1, 3, FoldingRangeKind::Brace));
+        model.add_range(FoldingRange::new(4, 6, FoldingRangeKind::Brace));
+        model.add_range(FoldingRange::new(10, 12, FoldingRangeKind::Brace));
+
+        // Cursor inside outer (line 7, outside inner blocks) folds outer + both nested children.
+        assert_eq!(model.toggle_fold_recursively(7), 3);
+        assert!(model.is_collapsed(0));
+        assert!(model.is_collapsed(1));
+        assert!(model.is_collapsed(4));
+        assert!(!model.is_collapsed(10));
+
+        // Calling again on outer header unfolds outer + both nested children.
+        assert_eq!(model.toggle_fold_recursively(0), 3);
+        assert!(!model.is_collapsed(0));
+        assert!(!model.is_collapsed(1));
+        assert!(!model.is_collapsed(4));
+
+        // Duplicate cursors in same region + nested child cursor deduplicate cleanly.
+        assert_eq!(model.toggle_fold_recursively_at_lines(&[0, 2, 7, 11]), 4);
+        assert!(model.is_collapsed(0));
+        assert!(model.is_collapsed(1));
+        assert!(model.is_collapsed(4));
+        assert!(model.is_collapsed(10));
+
+        // Mixed state: unfold line 10, keep line 0 collapsed -> each flips independently.
+        model.unfold(10);
+        assert_eq!(model.toggle_fold_recursively_at_lines(&[0, 10]), 4);
+        assert!(!model.is_collapsed(0));
+        assert!(!model.is_collapsed(1));
+        assert!(!model.is_collapsed(4));
+        assert!(model.is_collapsed(10));
+
+        // Line outside any foldable region is a no-op.
+        assert_eq!(model.toggle_fold_recursively(9), 0);
+    }
+
+    #[test]
+    fn test_fold_and_unfold_all_except() {
+        let mut model = FoldingModel::new();
+        model.add_range(FoldingRange::new(0, 7, FoldingRangeKind::Brace)); // outer
+        model.add_range(FoldingRange::new(1, 3, FoldingRangeKind::Brace)); // inner a
+        model.add_range(FoldingRange::new(4, 6, FoldingRangeKind::Brace)); // inner b
+        model.add_range(FoldingRange::new(9, 12, FoldingRangeKind::Brace)); // other
+
+        // Cursor at line 2 keeps outer (ancestor) and inner a unfolded; folds inner b and other.
+        assert_eq!(model.fold_all_except(&[(2, 2)]), 2);
+        assert!(!model.is_collapsed(0));
+        assert!(!model.is_collapsed(1));
+        assert!(model.is_collapsed(4));
+        assert!(model.is_collapsed(9));
+
+        // Unfold all except inner b (cursor on line 4): keeps inner b folded, unfolds other.
+        model.fold(1);
+        assert_eq!(model.unfold_all_except(&[(4, 4)]), 2);
+        assert!(!model.is_collapsed(0));
+        assert!(!model.is_collapsed(1));
+        assert!(model.is_collapsed(4));
+        assert!(!model.is_collapsed(9));
+
+        // When outer is collapsed and cursor is on outer header (line 0), nested folds hidden
+        // inside outer stay collapsed while unrelated regions unfold.
+        model.fold_all();
+        assert_eq!(model.unfold_all_except(&[(0, 0)]), 1);
+        assert!(model.is_collapsed(0));
+        assert!(model.is_collapsed(1));
+        assert!(model.is_collapsed(4));
+        assert!(!model.is_collapsed(9));
+
+        // Multi-cursor: keep inner a and other unfolded while folding inner b.
+        model.unfold_all();
+        assert_eq!(model.fold_all_except(&[(2, 2), (10, 10)]), 1);
+        assert!(!model.is_collapsed(0));
+        assert!(!model.is_collapsed(1));
+        assert!(model.is_collapsed(4));
+        assert!(!model.is_collapsed(9));
+
+        // Multi-line selection spanning outer excludes outer + both children; folds only other.
+        model.unfold_all();
+        assert_eq!(model.fold_all_except(&[(0, 7)]), 1);
+        assert!(!model.is_collapsed(0));
+        assert!(!model.is_collapsed(1));
+        assert!(!model.is_collapsed(4));
+        assert!(model.is_collapsed(9));
+
+        // Cursor outside all regions folds / unfolds everything.
+        model.unfold_all();
+        assert_eq!(model.fold_all_except(&[(8, 8)]), 4);
+        assert_eq!(model.unfold_all_except(&[(8, 8)]), 4);
+        assert!(!model.has_collapsed());
     }
 }

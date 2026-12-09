@@ -67,6 +67,8 @@ pub enum FocusedRegion {
     Editor,
     Sidebar,
     Panel,
+    StatusBar,
+    ActivityBar,
     CommandPalette,
 }
 
@@ -293,6 +295,68 @@ impl WorkbenchView {
     /// Update the polite live-region announcement text exposed to screen readers.
     pub fn announce_live(&mut self, message: impl Into<String>) {
         self.live_announcement = Some(message.into());
+    }
+
+    pub fn sync_chrome_focus(&mut self) {
+        self.status_bar
+            .set_focused(self.focused_region == FocusedRegion::StatusBar);
+        self.activity_bar
+            .set_focused(self.focused_region == FocusedRegion::ActivityBar);
+    }
+
+    fn process_activity_bar_actions(&mut self) {
+        if let Some(ActivityBarMenuAction::ExecuteCommand(cmd)) =
+            self.activity_bar.take_menu_action()
+        {
+            self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
+        } else if let Some(action) = self.activity_bar.last_action.take() {
+            match action {
+                ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
+                ActivityBarAction::SelectView(v) => {
+                    self.layout.set_sidebar_view(&v);
+                    self.secondary_sidebar_focused = false;
+                    if v == "search" || v == "workbench.view.search" {
+                        self.focused_region = FocusedRegion::Sidebar;
+                        self.sync_chrome_focus();
+                        self.search_view.focused_input = SearchInputFocus::Query;
+                        self.search_view.select_all_in_focused_input();
+                    } else if v == "extensions" || v == "workbench.view.extensions" {
+                        self.focused_region = FocusedRegion::Sidebar;
+                        self.sync_chrome_focus();
+                        self.extensions_view.focus_search(true);
+                    }
+                }
+                // Manage & Accounts popups are toggled directly by `ActivityBarView::handle_event`.
+                ActivityBarAction::Manage | ActivityBarAction::Accounts => {}
+            }
+        }
+    }
+
+    fn process_status_bar_actions(&mut self) {
+        if let Some(action) = self.status_bar.last_action.take() {
+            match action {
+                StatusBarAction::ExecuteCommand(cmd) => {
+                    if cmd == "workbench.action.problems.focus" {
+                        self.layout.mutate(|l| {
+                            l.panel_visible = true;
+                            l.set_panel_tab("problems");
+                        });
+                        self.focused_region = FocusedRegion::Panel;
+                        self.secondary_sidebar_focused = false;
+                        self.sync_chrome_focus();
+                    } else if cmd == "workbench.view.scm" {
+                        self.layout.mutate(|l| {
+                            l.sidebar_visible = true;
+                            l.set_sidebar_view("scm");
+                        });
+                        self.focused_region = FocusedRegion::Sidebar;
+                        self.secondary_sidebar_focused = false;
+                        self.sync_chrome_focus();
+                    }
+                    self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
+                }
+            }
+        }
     }
 
     /// Whether an editable text widget currently holds focus so OS IME should be allowed.
@@ -1174,6 +1238,7 @@ impl WorkbenchView {
                                     || self.terminal_panel.find.open))
                     })
             }
+            FocusedRegion::StatusBar | FocusedRegion::ActivityBar => false,
             FocusedRegion::CommandPalette => true,
         }
     }
@@ -1196,7 +1261,10 @@ impl WorkbenchView {
                     && ViewPlacementRegistry::normalize_view_id(&self.layout.active_panel_tab)
                         == "explorer"
             }
-            FocusedRegion::Editor | FocusedRegion::CommandPalette => false,
+            FocusedRegion::Editor
+            | FocusedRegion::StatusBar
+            | FocusedRegion::ActivityBar
+            | FocusedRegion::CommandPalette => false,
         }
     }
 
@@ -2779,13 +2847,15 @@ impl WorkbenchView {
         );
 
         // 1. Activity bar
-        if self.layout.activity_bar_visible {
+        if self.layout.is_activity_bar_effectively_visible() {
+            let act_focused = self.focused_region == FocusedRegion::ActivityBar;
             let mut act_node = AccessibleNode::new(
                 "workbench.activityBar",
                 AccessibleRole::Toolbar,
                 "Activity Bar",
                 regions.activity_bar,
-            );
+            )
+            .with_focused(act_focused);
             let slot_h = 48.0;
             for (idx, item) in self.activity_bar.model.items.iter().enumerate() {
                 let slot_rect = Rect::from_xywh(
@@ -3271,12 +3341,14 @@ impl WorkbenchView {
 
         // 5. Status bar
         if self.layout.status_bar_visible {
+            let sb_focused = self.focused_region == FocusedRegion::StatusBar;
             let mut sb_node = AccessibleNode::new(
                 "workbench.statusBar",
                 AccessibleRole::StatusBar,
                 "Status Bar",
                 regions.status_bar,
-            );
+            )
+            .with_focused(sb_focused);
             let merged_view = self.merged_status_bar().map(|merged| {
                 let mut view = StatusBarView::new(merged);
                 view.localizer = self.localizer.clone();
@@ -3899,7 +3971,11 @@ impl View for WorkbenchView {
                 status_theme.statusbar_bg = theme.chrome.status_no_folder_bg;
             }
             if let Some(merged) = self.merged_status_bar() {
-                StatusBarView::new(merged).render(regions.status_bar, &status_theme, ui_font, scene);
+                let mut view = StatusBarView::new(merged);
+                view.localizer = self.localizer.clone();
+                view.is_focused = self.focused_region == FocusedRegion::StatusBar;
+                view.focused_item_index = self.status_bar.focused_item_index;
+                view.render(regions.status_bar, &status_theme, ui_font, scene);
             } else {
                 self.status_bar
                     .render(regions.status_bar, &status_theme, ui_font, scene);
@@ -4012,6 +4088,12 @@ impl View for WorkbenchView {
                 FocusedRegion::Sidebar if self.layout.sidebar_visible => Some(regions.sidebar),
                 FocusedRegion::Editor => Some(regions.editor_area),
                 FocusedRegion::Panel if self.layout.panel_visible => Some(regions.panel),
+                FocusedRegion::StatusBar if self.layout.status_bar_visible => {
+                    Some(regions.status_bar)
+                }
+                FocusedRegion::ActivityBar if self.layout.is_activity_bar_effectively_visible() => {
+                    Some(regions.activity_bar)
+                }
                 FocusedRegion::CommandPalette if self.is_command_palette_open => {
                     Some(regions.command_palette)
                 }
@@ -4589,33 +4671,12 @@ impl View for WorkbenchView {
                         regions.activity_bar,
                         bounds,
                     );
-                    if let Some(ActivityBarMenuAction::ExecuteCommand(cmd)) =
-                        self.activity_bar.take_menu_action()
-                    {
-                        self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
-                    } else if let Some(action) = self.activity_bar.last_action.clone() {
-                        match action {
-                            ActivityBarAction::ToggleSidebar => self.toggle_sidebar(),
-                            ActivityBarAction::SelectView(v) => {
-                                self.layout.set_sidebar_view(&v);
-                                self.secondary_sidebar_focused = false;
-                                if v == "search" || v == "workbench.view.search" {
-                                    self.focused_region = FocusedRegion::Sidebar;
-                                    self.search_view.focused_input = SearchInputFocus::Query;
-                                    self.search_view.select_all_in_focused_input();
-                                } else if v == "extensions" || v == "workbench.view.extensions" {
-                                    self.focused_region = FocusedRegion::Sidebar;
-                                    self.extensions_view.focus_search(true);
-                                }
-                            }
-                            // Manage & Accounts popups are toggled directly by `ActivityBarView::handle_event`.
-                            ActivityBarAction::Manage | ActivityBarAction::Accounts => {}
-                        }
-                    }
+                    self.process_activity_bar_actions();
                     res
                 } else if self.layout.sidebar_visible && regions.sidebar.contains(mouse.position) {
                     self.focused_region = FocusedRegion::Sidebar;
                     self.secondary_sidebar_focused = false;
+                    self.sync_chrome_focus();
                     let view_id = self.layout.active_sidebar_view.clone();
                     self.handle_placed_view_event(&view_id, event, regions.sidebar, true)
                 } else if self.layout.status_bar_visible && regions.status_bar.contains(mouse.position) {
@@ -4625,32 +4686,12 @@ impl View for WorkbenchView {
                         regions.status_bar,
                         bounds,
                     );
-                    if let Some(action) = self.status_bar.last_action.take() {
-                        match action {
-                            StatusBarAction::ExecuteCommand(cmd) => {
-                                if cmd == "workbench.action.problems.focus" {
-                                    self.layout.mutate(|l| {
-                                        l.panel_visible = true;
-                                        l.set_panel_tab("problems");
-                                    });
-                                    self.focused_region = FocusedRegion::Panel;
-                                    self.secondary_sidebar_focused = false;
-                                } else if cmd == "workbench.view.scm" {
-                                    self.layout.mutate(|l| {
-                                        l.sidebar_visible = true;
-                                        l.set_sidebar_view("scm");
-                                    });
-                                    self.focused_region = FocusedRegion::Sidebar;
-                                    self.secondary_sidebar_focused = false;
-                                }
-                                self.last_action = Some(WorkbenchAction::ExecuteCommand(cmd));
-                            }
-                        }
-                    }
+                    self.process_status_bar_actions();
                     res
                 } else if self.layout.panel_visible && regions.panel.contains(mouse.position) {
                     self.focused_region = FocusedRegion::Panel;
                     self.secondary_sidebar_focused = false;
+                    self.sync_chrome_focus();
                     let tab_h = 26.0f32;
                     let tab_bar_rect = Rect::from_xywh(
                         regions.panel.min_x(),
@@ -4705,6 +4746,7 @@ impl View for WorkbenchView {
                 {
                     self.focused_region = FocusedRegion::Sidebar;
                     self.secondary_sidebar_focused = true;
+                    self.sync_chrome_focus();
                     let sr = regions.secondary_sidebar;
                     let hdr_h = 26.0f32.min(sr.height());
                     let header_rect = Rect::from_xywh(sr.min_x(), sr.min_y(), sr.width(), hdr_h);
@@ -4802,6 +4844,7 @@ impl View for WorkbenchView {
                     }
                     self.focused_region = FocusedRegion::Editor;
                     self.secondary_sidebar_focused = false;
+                    self.sync_chrome_focus();
                     if let Some(res) = self.try_route_special_editor_tab(event, eff_editor_rect) {
                         return res;
                     }
@@ -4939,6 +4982,34 @@ impl View for WorkbenchView {
                         let content_rect = Self::panel_content_rect(regions.panel);
                         let active_tab = self.layout.active_panel_tab.clone();
                         self.handle_placed_view_event(&active_tab, event, content_rect, false)
+                    }
+                    FocusedRegion::StatusBar => {
+                        if !self.layout.status_bar_visible {
+                            return EventResult::Ignored;
+                        }
+                        self.status_bar.set_focused(true);
+                        self.status_bar.last_action = None;
+                        let res = self.status_bar.handle_event_with_overlay(
+                            event,
+                            regions.status_bar,
+                            bounds,
+                        );
+                        self.process_status_bar_actions();
+                        res
+                    }
+                    FocusedRegion::ActivityBar => {
+                        if !self.layout.is_activity_bar_effectively_visible() {
+                            return EventResult::Ignored;
+                        }
+                        self.activity_bar.set_focused(true);
+                        self.activity_bar.last_action = None;
+                        let res = self.activity_bar.handle_event_with_overlay(
+                            event,
+                            regions.activity_bar,
+                            bounds,
+                        );
+                        self.process_activity_bar_actions();
+                        res
                     }
                     _ => EventResult::Ignored,
                 }

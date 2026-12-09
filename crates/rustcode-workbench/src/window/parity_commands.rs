@@ -7,11 +7,12 @@
 use super::*;
 use crate::debug::DebugExtendedAction;
 use crate::editor_area::{EditorLayoutPreset, GroupDirection, MoveEditorTarget};
+use crate::layout::ViewLocation;
 use crate::navigation::NavLocation;
 use crate::quickinput::QuickInputMode;
 use rustcode_editor::EditorView;
 use rustcode_platform::keybindings::Modifiers;
-use rustcode_platform::render::{KeyCode, KeyEvent};
+use rustcode_platform::render::{KeyCode, KeyEvent, Point};
 use rustcode_platform::storage::MementoScope;
 use rustcode_protocols::dap::SourceBreakpoint;
 use rustcode_protocols::lsp::{expand_emmet_css, expand_emmet_html};
@@ -20,6 +21,15 @@ use std::collections::BTreeSet;
 
 const DOCUMENTATION_URL: &str = "https://code.visualstudio.com/docs";
 const TIPS_AND_TRICKS_URL: &str = "https://code.visualstudio.com/docs/getstarted/tips-and-tricks";
+#[cfg(target_os = "macos")]
+const KEYBINDINGS_REFERENCE_URL: &str =
+    "https://code.visualstudio.com/shortcuts/keyboard-shortcuts-macos.pdf";
+#[cfg(all(unix, not(target_os = "macos")))]
+const KEYBINDINGS_REFERENCE_URL: &str =
+    "https://code.visualstudio.com/shortcuts/keyboard-shortcuts-linux.pdf";
+#[cfg(windows)]
+const KEYBINDINGS_REFERENCE_URL: &str =
+    "https://code.visualstudio.com/shortcuts/keyboard-shortcuts-windows.pdf";
 const CLEARED_RECENT_EXT_ID: &str = "workbench";
 const CLEARED_RECENT_KEY: &str = "clearedRecentWorkspaces";
 const PROCESS_EXPLORER_URI: &str = "rustcode://process-explorer";
@@ -70,7 +80,15 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "workbench.action.moveEditorToAboveGroup" => "View: Move Editor into Group Above",
         "workbench.action.moveEditorToBelowGroup" => "View: Move Editor into Group Below",
         "workbench.action.closeGroup" => "View: Close Editor Group",
+        "workbench.action.closeAllGroups" => "View: Close All Editor Groups",
         "workbench.action.closeEditorsToTheRight" => "View: Close Editors to the Right in Group",
+        "workbench.action.toggleMaximizeEditorGroup" => "View: Toggle Maximize Editor Group",
+        "workbench.action.evenEditorWidths" => "View: Reset Editor Group Sizes",
+        "workbench.action.toggleEditorGroupLayout" => "View: Toggle Editor Group Layout",
+        "workbench.action.moveActiveEditorGroupLeft" => "View: Move Editor Group Left",
+        "workbench.action.moveActiveEditorGroupRight" => "View: Move Editor Group Right",
+        "workbench.action.moveActiveEditorGroupUp" => "View: Move Editor Group Up",
+        "workbench.action.moveActiveEditorGroupDown" => "View: Move Editor Group Down",
         "workbench.action.keepEditor" => "View: Keep Editor",
         "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup" => {
             "View: Quick Open Least Recently Used Editor in Group"
@@ -88,6 +106,7 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "workbench.action.splitEditorRight" => "View: Split Editor Right",
         "workbench.action.splitEditorLeft" => "View: Split Editor Left",
         "workbench.action.splitEditorUp" => "View: Split Editor Up",
+        "workbench.action.splitEditorOrthogonal" => "View: Split Editor Orthogonal",
         "workbench.action.editorLayoutSingle" => "View: Single Column Editor Layout",
         "workbench.action.editorLayoutTwoColumns" => "View: Two Columns Editor Layout",
         "workbench.action.editorLayoutThreeColumns" => "View: Three Columns Editor Layout",
@@ -102,6 +121,12 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.addSelectionToPreviousFindMatch" => {
             "Add Selection To Previous Find Match"
         }
+        "editor.action.nextSelectionMatchFindAction" => "Find Next Selection",
+        "editor.action.previousSelectionMatchFindAction" => "Find Previous Selection",
+        "editor.action.showContextMenu" => "Show Editor Context Menu",
+        "editor.action.inPlaceReplace.up" => "Replace with Previous Value",
+        "editor.action.inPlaceReplace.down" => "Replace with Next Value",
+        "editor.action.setSelectionAnchor" => "Set Selection Anchor",
         "editor.action.changeAll" => "Change All Occurrences",
         "editor.action.refactor" => "Refactor...",
         "editor.action.organizeImports" => "Organize Imports",
@@ -109,8 +134,12 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "editor.action.wordHighlight.prev" => "Go to Previous Symbol Highlight",
         "editor.action.toggleTabFocusMode" => "Toggle Tab Key Moves Focus",
         "editor.toggleFold" => "Toggle Fold",
+        "editor.toggleFoldRecursively" => "Toggle Fold Recursively",
+        "editor.foldAllExcept" => "Fold All Regions Except Selected",
+        "editor.unfoldAllExcept" => "Unfold All Regions Except Selected",
         "editor.action.showHover" => "Show or Focus Hover",
         "editor.action.revealDeclaration" => "Go to Declaration",
+        "editor.action.revealDefinitionAside" => "Open Definition to the Side",
         "editor.emmet.action.expandAbbreviation" => "Emmet: Expand Abbreviation",
         "workbench.action.editor.nextChange" => "Go to Next Change",
         "workbench.action.editor.previousChange" => "Go to Previous Change",
@@ -132,6 +161,8 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         }
         "workbench.files.action.refreshFilesExplorer" => "File: Refresh Explorer",
         "workbench.files.action.collapseExplorerFolders" => "File: Collapse Folders in Explorer",
+        "workbench.files.action.focusOpenEditorsView" => "File: Focus on Open Editors View",
+        "workbench.action.search.toggleQueryDetails" => "Search: Toggle Query Details",
         "workbench.action.closePanel" => "View: Hide Panel",
         "workbench.actions.view.problems" => "View: Toggle Problems",
         "workbench.debug.action.toggleRepl" => "View: Toggle Debug Console",
@@ -145,6 +176,7 @@ pub(super) fn parity_command_title(command_id: &str) -> Option<&'static str> {
         "update.showCurrentReleaseNotes" => "Show Release Notes",
         "workbench.action.openDocumentationUrl" => "Help: Documentation",
         "workbench.action.openTipsAndTricksUrl" => "Help: Tips and Tricks",
+        "workbench.action.keybindingsReference" => "Help: Keyboard Shortcuts Reference",
         "workbench.action.showAboutDialog" => "Help: About",
         "workbench.action.openProcessExplorer" => "Developer: Open Process Explorer",
         "workbench.action.toggleDevTools" => "Developer: Toggle Developer Tools",
@@ -237,7 +269,15 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "workbench.action.moveEditorToAboveGroup",
     "workbench.action.moveEditorToBelowGroup",
     "workbench.action.closeGroup",
+    "workbench.action.closeAllGroups",
     "workbench.action.closeEditorsToTheRight",
+    "workbench.action.toggleMaximizeEditorGroup",
+    "workbench.action.evenEditorWidths",
+    "workbench.action.toggleEditorGroupLayout",
+    "workbench.action.moveActiveEditorGroupLeft",
+    "workbench.action.moveActiveEditorGroupRight",
+    "workbench.action.moveActiveEditorGroupUp",
+    "workbench.action.moveActiveEditorGroupDown",
     "workbench.action.keepEditor",
     "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup",
     "workbench.action.quickOpenNavigateNextInEditorPicker",
@@ -248,6 +288,7 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "workbench.action.splitEditorRight",
     "workbench.action.splitEditorLeft",
     "workbench.action.splitEditorUp",
+    "workbench.action.splitEditorOrthogonal",
     "workbench.action.editorLayoutSingle",
     "workbench.action.editorLayoutTwoColumns",
     "workbench.action.editorLayoutThreeColumns",
@@ -259,6 +300,12 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.selectAll",
     "editor.action.duplicateSelection",
     "editor.action.addSelectionToPreviousFindMatch",
+    "editor.action.nextSelectionMatchFindAction",
+    "editor.action.previousSelectionMatchFindAction",
+    "editor.action.showContextMenu",
+    "editor.action.inPlaceReplace.up",
+    "editor.action.inPlaceReplace.down",
+    "editor.action.setSelectionAnchor",
     "editor.action.changeAll",
     "editor.action.refactor",
     "editor.action.organizeImports",
@@ -266,8 +313,12 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "editor.action.wordHighlight.prev",
     "editor.action.toggleTabFocusMode",
     "editor.toggleFold",
+    "editor.toggleFoldRecursively",
+    "editor.foldAllExcept",
+    "editor.unfoldAllExcept",
     "editor.action.showHover",
     "editor.action.revealDeclaration",
+    "editor.action.revealDefinitionAside",
     "editor.emmet.action.expandAbbreviation",
     "workbench.action.editor.nextChange",
     "workbench.action.editor.previousChange",
@@ -288,6 +339,8 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "workbench.files.action.showActiveFileInExplorer",
     "workbench.files.action.refreshFilesExplorer",
     "workbench.files.action.collapseExplorerFolders",
+    "workbench.files.action.focusOpenEditorsView",
+    "workbench.action.search.toggleQueryDetails",
     "workbench.action.closePanel",
     "workbench.actions.view.problems",
     "workbench.debug.action.toggleRepl",
@@ -302,6 +355,7 @@ pub(super) const PARITY_COMMAND_IDS: &[&str] = &[
     "update.showCurrentReleaseNotes",
     "workbench.action.openDocumentationUrl",
     "workbench.action.openTipsAndTricksUrl",
+    "workbench.action.keybindingsReference",
     "workbench.action.showAboutDialog",
     "workbench.action.openProcessExplorer",
     "workbench.action.toggleDevTools",
@@ -355,8 +409,10 @@ enum ClipboardCommand {
 enum WorkbenchPart {
     Editor,
     Panel,
-    PrimarySidebar,
     SecondarySidebar,
+    StatusBar,
+    ActivityBar,
+    PrimarySidebar,
 }
 
 fn ordinal_group_index(command_id: &str) -> Option<usize> {
@@ -687,6 +743,32 @@ impl WorkbenchWindow {
                 let group_id = self.active_tab_context_target.as_ref().map(|t| t.group_id);
                 self.close_all_editors_in_group(group_id);
             }
+            "workbench.action.closeAllGroups" => {
+                self.close_all_groups();
+            }
+            "workbench.action.toggleMaximizeEditorGroup" => {
+                self.view.editor_area.toggle_maximize_editor_group();
+                self.view.focused_region = FocusedRegion::Editor;
+                self.view.secondary_sidebar_focused = false;
+            }
+            "workbench.action.evenEditorWidths" => {
+                self.view.editor_area.even_editor_widths();
+            }
+            "workbench.action.toggleEditorGroupLayout" => {
+                self.view.editor_area.toggle_editor_group_layout();
+            }
+            "workbench.action.moveActiveEditorGroupLeft" => {
+                self.move_active_editor_group_in_direction(GroupDirection::Left);
+            }
+            "workbench.action.moveActiveEditorGroupRight" => {
+                self.move_active_editor_group_in_direction(GroupDirection::Right);
+            }
+            "workbench.action.moveActiveEditorGroupUp" => {
+                self.move_active_editor_group_in_direction(GroupDirection::Up);
+            }
+            "workbench.action.moveActiveEditorGroupDown" => {
+                self.move_active_editor_group_in_direction(GroupDirection::Down);
+            }
             "workbench.action.closeEditorsToTheRight" => {
                 let target = self.context_tab_pair();
                 if self.active_tab_context_target.is_none() || target.is_some() {
@@ -724,6 +806,10 @@ impl WorkbenchWindow {
             "workbench.action.splitEditorUp" => {
                 self.split_target_or_active_in_direction(GroupDirection::Up);
             }
+            "workbench.action.splitEditorOrthogonal" => {
+                let dir = self.orthogonal_split_direction();
+                self.split_target_or_active_in_direction(dir);
+            }
             "workbench.action.editorLayoutSingle" => {
                 self.apply_layout_preset(EditorLayoutPreset::Single);
             }
@@ -757,6 +843,39 @@ impl WorkbenchWindow {
             "editor.action.addSelectionToPreviousFindMatch" => {
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.add_selection_to_previous_find_match();
+                }
+            }
+            "editor.action.nextSelectionMatchFindAction" => {
+                if let Some(editor) = self.view.editor_area.active_editor_mut() {
+                    editor.next_selection_match_find();
+                }
+            }
+            "editor.action.previousSelectionMatchFindAction" => {
+                if let Some(editor) = self.view.editor_area.active_editor_mut() {
+                    editor.previous_selection_match_find();
+                }
+            }
+            "editor.action.showContextMenu" => {
+                self.show_editor_context_menu_at_caret();
+            }
+            "editor.action.inPlaceReplace.up" => {
+                self.edit_active(EditorView::in_place_replace_up);
+            }
+            "editor.action.inPlaceReplace.down" => {
+                self.edit_active(EditorView::in_place_replace_down);
+            }
+            "editor.action.setSelectionAnchor" => {
+                if let Some(anchor) = self
+                    .view
+                    .editor_area
+                    .active_editor_mut()
+                    .map(EditorView::set_selection_anchor)
+                {
+                    self.view.announce_live(format!(
+                        "Selection anchor set at Ln {}, Col {}",
+                        anchor.line + 1,
+                        anchor.column + 1
+                    ));
                 }
             }
             "editor.action.changeAll" => {
@@ -809,6 +928,21 @@ impl WorkbenchWindow {
                     }
                 }
             }
+            "editor.toggleFoldRecursively" => {
+                if let Some(editor) = self.view.editor_area.active_editor_mut() {
+                    editor.toggle_fold_recursively_at_cursor();
+                }
+            }
+            "editor.foldAllExcept" => {
+                if let Some(editor) = self.view.editor_area.active_editor_mut() {
+                    editor.fold_all_except();
+                }
+            }
+            "editor.unfoldAllExcept" => {
+                if let Some(editor) = self.view.editor_area.active_editor_mut() {
+                    editor.unfold_all_except();
+                }
+            }
             "editor.action.showHover" => {
                 let position = self
                     .view
@@ -829,6 +963,16 @@ impl WorkbenchWindow {
                     .map(EditorView::primary_position)
                 {
                     self.trigger_go_to_declaration_at(position);
+                }
+            }
+            "editor.action.revealDefinitionAside" => {
+                if let Some(position) = self
+                    .view
+                    .editor_area
+                    .active_editor()
+                    .map(EditorView::primary_position)
+                {
+                    self.trigger_go_to_definition_aside_at(position);
                 }
             }
             "editor.emmet.action.expandAbbreviation" => {
@@ -890,6 +1034,12 @@ impl WorkbenchWindow {
             "workbench.files.action.collapseExplorerFolders" => {
                 self.view.explorer.collapse_folders();
             }
+            "workbench.files.action.focusOpenEditorsView" => {
+                self.focus_open_editors_view();
+            }
+            "workbench.action.search.toggleQueryDetails" => {
+                self.toggle_search_query_details();
+            }
             "workbench.action.closePanel" => {
                 self.view.layout.mutate(|l| l.panel_visible = false);
                 if self.view.focused_region == FocusedRegion::Panel {
@@ -901,7 +1051,13 @@ impl WorkbenchWindow {
             "workbench.action.toggleStatusbarVisibility" => {
                 let visible = !self.view.layout.status_bar_visible;
                 self.view.layout.mutate(|l| l.status_bar_visible = visible);
+                if !visible && self.view.focused_region == FocusedRegion::StatusBar {
+                    self.view.focused_region = FocusedRegion::Editor;
+                    self.view.sync_chrome_focus();
+                }
                 self.persist_user_setting("workbench.statusBar.visible", json!(visible));
+                self.sync_title_bar_menus();
+                self.sync_focus_context_keys();
             }
             "breadcrumbs.toggle" => self.toggle_bool_setting("breadcrumbs.enabled", true),
             "editor.action.toggleStickyScroll" => {
@@ -957,6 +1113,9 @@ impl WorkbenchWindow {
             }
             "workbench.action.openTipsAndTricksUrl" => {
                 self.open_external_url(TIPS_AND_TRICKS_URL);
+            }
+            "workbench.action.keybindingsReference" => {
+                self.open_external_url(KEYBINDINGS_REFERENCE_URL);
             }
             "workbench.action.showAboutDialog" => {
                 let detail = format!(
@@ -1092,19 +1251,7 @@ impl WorkbenchWindow {
                 self.view.terminal_panel.clear_active();
             }
             "workbench.action.terminal.rename" => {
-                let active = self
-                    .view
-                    .terminal_panel
-                    .manager
-                    .active_terminal()
-                    .map(|t| (t.id.clone(), t.title.clone()));
-                if let Some((id, title)) = active {
-                    self.show_terminal_panel();
-                    self.view
-                        .terminal_panel
-                        .tabs_sidebar
-                        .begin_rename(id, title);
-                }
+                self.prompt_rename_active_terminal();
             }
             "workbench.action.terminal.runSelectedText" => self.run_selection_in_terminal(),
             "workbench.action.terminal.runActiveFile" => self.run_active_file_in_terminal(),
@@ -1134,10 +1281,34 @@ impl WorkbenchWindow {
             "timeline.openDiff" => self.open_timeline_compare_with_current(),
             _ => return false,
         }
+        self.view.sync_chrome_focus();
         self.view
             .editor_area
             .sync_breadcrumbs(Some(&self.view.workspace));
         true
+    }
+
+    /// Sync parity workbench settings from `ConfigurationService` at startup and on live reload.
+    pub(super) fn sync_parity_configuration(&mut self) {
+        let status_bar_visible = self
+            .config
+            .get::<bool>("workbench.statusBar.visible")
+            .unwrap_or(true);
+        self.view.layout.mutate(|l| {
+            if !l.zen_mode {
+                l.status_bar_visible = status_bar_visible;
+            } else if let Some(snap) = l.zen_snapshot.as_mut() {
+                snap.status_bar_visible = status_bar_visible;
+            }
+        });
+        if !self.view.layout.status_bar_visible
+            && self.view.focused_region == FocusedRegion::StatusBar
+        {
+            self.view.focused_region = FocusedRegion::Editor;
+            self.view.sync_chrome_focus();
+            self.sync_focus_context_keys();
+        }
+        self.sync_title_bar_menus();
     }
 
     /// Handle local quick-pick submissions created by parity commands.
@@ -1353,20 +1524,33 @@ impl WorkbenchWindow {
 
     /// Cycle keyboard focus across visible top-level workbench parts (`F6` / `Shift+F6`, and
     /// `Tab` / `Shift+Tab` while `tab_focus_mode` is enabled).
+    ///
+    /// Matches VS Code `navigationActions.ts` `findVisibleNeighbour`:
+    /// Editor -> Panel -> Secondary Side Bar -> Status Bar -> Activity Bar -> Primary Side Bar
+    /// (and exact reverse for `Shift+F6`), skipping hidden parts.
     pub(super) fn focus_adjacent_part(&mut self, forward: bool) {
+        let activity_bar_visible = self.view.layout.is_activity_bar_effectively_visible();
         let mut parts = vec![WorkbenchPart::Editor];
         if self.view.layout.panel_visible {
             parts.push(WorkbenchPart::Panel);
         }
-        if self.view.layout.sidebar_visible {
-            parts.push(WorkbenchPart::PrimarySidebar);
-        }
         if self.view.layout.secondary_sidebar_visible {
             parts.push(WorkbenchPart::SecondarySidebar);
+        }
+        if self.view.layout.status_bar_visible {
+            parts.push(WorkbenchPart::StatusBar);
+        }
+        if activity_bar_visible {
+            parts.push(WorkbenchPart::ActivityBar);
+        }
+        if self.view.layout.sidebar_visible {
+            parts.push(WorkbenchPart::PrimarySidebar);
         }
         if parts.len() <= 1 {
             self.view.focused_region = FocusedRegion::Editor;
             self.view.secondary_sidebar_focused = false;
+            self.view.sync_chrome_focus();
+            self.sync_focus_context_keys();
             return;
         }
         let current = match self.view.focused_region {
@@ -1377,6 +1561,10 @@ impl WorkbenchWindow {
             {
                 WorkbenchPart::SecondarySidebar
             }
+            FocusedRegion::StatusBar if self.view.layout.status_bar_visible => {
+                WorkbenchPart::StatusBar
+            }
+            FocusedRegion::ActivityBar if activity_bar_visible => WorkbenchPart::ActivityBar,
             FocusedRegion::Sidebar if self.view.layout.sidebar_visible => {
                 WorkbenchPart::PrimarySidebar
             }
@@ -1397,15 +1585,24 @@ impl WorkbenchWindow {
                 self.view.focused_region = FocusedRegion::Panel;
                 self.view.secondary_sidebar_focused = false;
             }
-            WorkbenchPart::PrimarySidebar => {
-                self.view.focused_region = FocusedRegion::Sidebar;
-                self.view.secondary_sidebar_focused = false;
-            }
             WorkbenchPart::SecondarySidebar => {
                 self.view.focused_region = FocusedRegion::Sidebar;
                 self.view.secondary_sidebar_focused = true;
             }
+            WorkbenchPart::StatusBar => {
+                self.view.focused_region = FocusedRegion::StatusBar;
+                self.view.secondary_sidebar_focused = false;
+            }
+            WorkbenchPart::ActivityBar => {
+                self.view.focused_region = FocusedRegion::ActivityBar;
+                self.view.secondary_sidebar_focused = false;
+            }
+            WorkbenchPart::PrimarySidebar => {
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view.secondary_sidebar_focused = false;
+            }
         }
+        self.view.sync_chrome_focus();
         self.sync_focus_context_keys();
     }
 
@@ -1501,6 +1698,153 @@ impl WorkbenchWindow {
             self.view.secondary_sidebar_focused = false;
             self.wire_clipboard_on_open_editors();
         }
+    }
+
+    fn move_active_editor_group_in_direction(&mut self, direction: GroupDirection) {
+        if self.view.editor_area.move_active_editor_group(direction) {
+            self.view.focused_region = FocusedRegion::Editor;
+            self.view.secondary_sidebar_focused = false;
+        }
+    }
+
+    fn side_by_side_direction(&self) -> GroupDirection {
+        let configured = self
+            .config
+            .get::<String>("workbench.editor.openSideBySideDirection")
+            .unwrap_or_else(|| "right".to_string());
+        if configured.eq_ignore_ascii_case("down") {
+            GroupDirection::Down
+        } else {
+            GroupDirection::Right
+        }
+    }
+
+    fn orthogonal_split_direction(&self) -> GroupDirection {
+        match self.side_by_side_direction() {
+            GroupDirection::Down => GroupDirection::Right,
+            _ => GroupDirection::Down,
+        }
+    }
+
+    fn reveal_placed_view(&mut self, view_id: &str) {
+        let location = self.view.layout.view_placements.location_of(view_id);
+        match location {
+            ViewLocation::PrimarySidebar => {
+                let sidebar_id = match view_id {
+                    "explorer" => "workbench.view.explorer",
+                    other => other,
+                }
+                .to_string();
+                self.view.layout.mutate(|l| {
+                    l.sidebar_visible = true;
+                    l.active_sidebar_view = sidebar_id;
+                });
+                match view_id {
+                    "explorer" => self.view.activity_bar.set_active_index(0),
+                    "search" => self.view.activity_bar.set_active_index(1),
+                    _ => {}
+                }
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view.secondary_sidebar_focused = false;
+            }
+            ViewLocation::SecondarySidebar => {
+                let id = view_id.to_string();
+                self.view.layout.mutate(|l| {
+                    l.secondary_sidebar_visible = true;
+                    l.active_secondary_sidebar_view = id;
+                });
+                self.view.focused_region = FocusedRegion::Sidebar;
+                self.view.secondary_sidebar_focused = true;
+            }
+            ViewLocation::Panel => {
+                let id = view_id.to_string();
+                self.view.layout.mutate(|l| {
+                    l.panel_visible = true;
+                    l.set_panel_tab(&id);
+                });
+                self.view.focused_region = FocusedRegion::Panel;
+                self.view.secondary_sidebar_focused = false;
+            }
+        }
+        self.view.sync_chrome_focus();
+    }
+
+    fn toggle_search_query_details(&mut self) {
+        self.reveal_placed_view("search");
+        self.view.search_view.toggle_query_details();
+        self.sync_focus_context_keys();
+    }
+
+    fn focus_open_editors_view(&mut self) {
+        self.reveal_placed_view("explorer");
+        *self.view.explorer.open_editors.write() = self.view.editor_area.open_editor_entries();
+        self.view.explorer.focus_open_editors();
+        self.sync_focus_context_keys();
+    }
+
+    fn show_editor_context_menu_at_caret(&mut self) {
+        let content_rect = self.view.editor_area.active_editor_content_rect();
+        let eff_font = self.view.effective_font_metrics(&self.font_metrics);
+        let Some(anchor) = self.view.editor_area.active_editor_mut().map(|ed| {
+            ed.context_menu.close();
+            content_rect
+                .and_then(|rect| ed.primary_cursor_screen_position(rect, &eff_font))
+                .or_else(|| ed.last_primary_cursor_screen_position())
+                .or_else(|| content_rect.map(|r| Point::new(r.min_x() + 8.0, r.min_y() + 8.0)))
+                .unwrap_or_else(|| Point::new(8.0, 8.0))
+        }) else {
+            return;
+        };
+        self.sync_when_context_keys();
+        self.view.scm_view.clear_context_target();
+        let ctx = self.context_keys.clone();
+        let location = crate::context_menu::MenuLocation::EditorContext.as_id();
+        let entries = self.view.context_menu_registry.resolve(location, &ctx);
+        self.view.context_menu.open(location, anchor, entries, None);
+    }
+
+    fn trigger_go_to_definition_aside_at(&self, pos: Position) {
+        let Some((uri, lang_id)) = self.active_editor_uri_and_lang() else {
+            return;
+        };
+        let Some(bridge) = self.language_bridge.clone() else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let queue = Arc::clone(&self.pending_lsp_results);
+        let wake = self.wake_callback.clone();
+        handle.spawn(async move {
+            let locations = bridge
+                .request_definition(
+                    &uri,
+                    &lang_id,
+                    LspPosition::new(pos.line as u32, pos.column as u32),
+                )
+                .await;
+            if !locations.is_empty() {
+                queue
+                    .lock()
+                    .push(PendingLspResult::DefinitionAside { locations });
+                if let Some(cb) = wake {
+                    cb();
+                }
+            }
+        });
+    }
+
+    /// Navigate to the first definition target inside an adjacent side editor group
+    /// (`editor.action.revealDefinitionAside` / `Ctrl+K F12`).
+    pub(super) fn navigate_to_definition_aside(&mut self, locations: &[LspLocation]) -> bool {
+        if locations.is_empty() {
+            return false;
+        }
+        let dir = self.side_by_side_direction();
+        self.view.editor_area.focus_or_split_side_group(dir);
+        let navigated = self.navigate_to_definition_locations(locations);
+        self.wire_clipboard_on_open_editors();
+        navigated
     }
 
     // ── Paths, Workspace & Inspector Tabs ─────────────────────────────────
@@ -3022,17 +3366,114 @@ mod tests {
         win.view.layout.mutate(|l| {
             l.sidebar_visible = true;
             l.panel_visible = true;
+            l.secondary_sidebar_visible = true;
+            l.status_bar_visible = true;
+            l.activity_bar_visible = true;
+            l.activity_bar_location = crate::layout::ActivityBarLocation::Default;
+        });
+        win.view.focused_region = FocusedRegion::Editor;
+        win.view.secondary_sidebar_focused = false;
+        win.view.sync_chrome_focus();
+
+        // Forward (F6): Editor -> Panel -> Secondary Side Bar -> Status Bar -> Activity Bar -> Primary Side Bar -> Editor
+        let expected_forward = [
+            (FocusedRegion::Panel, false),
+            (FocusedRegion::Sidebar, true),
+            (FocusedRegion::StatusBar, false),
+            (FocusedRegion::ActivityBar, false),
+            (FocusedRegion::Sidebar, false),
+            (FocusedRegion::Editor, false),
+        ];
+        for (region, secondary) in expected_forward {
+            win.handle_builtin_command_effects("workbench.action.focusNextPart");
+            assert_eq!(win.view.focused_region, region);
+            assert_eq!(win.view.secondary_sidebar_focused, secondary);
+            assert_eq!(
+                win.view.status_bar.is_focused,
+                region == FocusedRegion::StatusBar
+            );
+            assert_eq!(
+                win.view.activity_bar.is_focused,
+                region == FocusedRegion::ActivityBar
+            );
+            if matches!(region, FocusedRegion::StatusBar | FocusedRegion::ActivityBar) {
+                assert_eq!(win.context_keys.get("editorTextFocus"), Some(json!(false)));
+            }
+        }
+
+        // Reverse (Shift+F6): Editor -> Primary Side Bar -> Activity Bar -> Status Bar -> Secondary Side Bar -> Panel -> Editor
+        let expected_reverse = [
+            (FocusedRegion::Sidebar, false),
+            (FocusedRegion::ActivityBar, false),
+            (FocusedRegion::StatusBar, false),
+            (FocusedRegion::Sidebar, true),
+            (FocusedRegion::Panel, false),
+            (FocusedRegion::Editor, false),
+        ];
+        for (region, secondary) in expected_reverse {
+            win.handle_builtin_command_effects("workbench.action.focusPreviousPart");
+            assert_eq!(win.view.focused_region, region);
+            assert_eq!(win.view.secondary_sidebar_focused, secondary);
+        }
+
+        // Hidden parts (including compact Activity Bar when primary sidebar is hidden) are skipped
+        win.view.layout.mutate(|l| {
+            l.panel_visible = true;
             l.secondary_sidebar_visible = false;
+            l.status_bar_visible = false;
+            l.sidebar_visible = false;
+            l.set_activity_bar_location(crate::layout::ActivityBarLocation::Top);
         });
         win.view.focused_region = FocusedRegion::Editor;
         win.handle_builtin_command_effects("workbench.action.focusNextPart");
         assert_eq!(win.view.focused_region, FocusedRegion::Panel);
         win.handle_builtin_command_effects("workbench.action.focusNextPart");
-        assert_eq!(win.view.focused_region, FocusedRegion::Sidebar);
-        win.handle_builtin_command_effects("workbench.action.focusNextPart");
         assert_eq!(win.view.focused_region, FocusedRegion::Editor);
-        win.handle_builtin_command_effects("workbench.action.focusPreviousPart");
-        assert_eq!(win.view.focused_region, FocusedRegion::Sidebar);
+
+        // StatusBar and ActivityBar genuinely handle keyboard navigation while focused
+        win.view.layout.mutate(|l| {
+            l.panel_visible = false;
+            l.status_bar_visible = true;
+            l.sidebar_visible = true;
+            l.set_activity_bar_location(crate::layout::ActivityBarLocation::Default);
+        });
+        win.view.status_bar.model.set_item(crate::statusbar::StatusBarItem {
+            id: "test.left".to_string(),
+            text: "Left".to_string(),
+            tooltip: None,
+            command: Some("test.cmdLeft".to_string()),
+            alignment: crate::statusbar::StatusBarAlignment::Left,
+            priority: 100,
+        });
+        win.view.status_bar.model.set_item(crate::statusbar::StatusBarItem {
+            id: "test.right".to_string(),
+            text: "Right".to_string(),
+            tooltip: None,
+            command: Some("test.cmdRight".to_string()),
+            alignment: crate::statusbar::StatusBarAlignment::Right,
+            priority: 100,
+        });
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        win.view.focused_region = FocusedRegion::Editor;
+        win.handle_builtin_command_effects("workbench.action.focusNextPart");
+        assert_eq!(win.view.focused_region, FocusedRegion::StatusBar);
+        let initial_sb_idx = win.view.status_bar.focused_item_index.unwrap();
+        let right = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none()));
+        assert_eq!(
+            win.view.handle_event(&right, bounds),
+            rustcode_platform::render::EventResult::Consumed
+        );
+        assert_ne!(win.view.status_bar.focused_item_index, Some(initial_sb_idx));
+
+        win.handle_builtin_command_effects("workbench.action.focusNextPart");
+        assert_eq!(win.view.focused_region, FocusedRegion::ActivityBar);
+        let initial_ab_idx = win.view.activity_bar.focused_item_index.unwrap();
+        let down = InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none()));
+        assert_eq!(
+            win.view.handle_event(&down, bounds),
+            rustcode_platform::render::EventResult::Consumed
+        );
+        assert_ne!(win.view.activity_bar.focused_item_index, Some(initial_ab_idx));
     }
 
     #[test]
@@ -3413,5 +3854,622 @@ mod tests {
         });
         assert!(!win.pending_close_folder);
         assert!(win.view.workspace.folders().is_empty());
+    }
+
+    #[test]
+    fn editor_group_maximize_even_widths_toggle_layout_and_move() {
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 600.0);
+        let mut win = make_window();
+        win.open_file("file:///a.rs", "a.rs", "a", false);
+
+        // Single group: maximize & toggle layout are clean no-ops.
+        win.handle_builtin_command_effects("workbench.action.toggleMaximizeEditorGroup");
+        assert!(!win.view.editor_area.is_group_maximized());
+        win.handle_builtin_command_effects("workbench.action.toggleEditorGroupLayout");
+        assert_eq!(win.view.editor_area.model.groups.len(), 1);
+
+        // Split into 2 columns with custom sash ratio (0.25), maximize & restore exact ratio.
+        let g1 = win.view.editor_area.model.active_group_id();
+        win.handle_builtin_command_effects("workbench.action.splitEditorRight");
+        let g2 = win.view.editor_area.model.active_group_id();
+        assert_ne!(g1, g2);
+        assert!(win
+            .view
+            .editor_area
+            .model
+            .update_sash_ratio(&[], Point::new(250.0, 300.0), bounds));
+        let before_rects = win.view.editor_area.model.compute_group_rects(bounds);
+
+        win.handle_builtin_command_effects("workbench.action.toggleMaximizeEditorGroup");
+        assert_eq!(win.view.editor_area.maximized_group_id(), Some(g2));
+        assert_eq!(
+            win.view.editor_area.model.compute_group_rects(bounds),
+            vec![(g2, bounds)]
+        );
+        assert!(win.view.editor_area.model.compute_sashes(bounds).is_empty());
+
+        win.handle_builtin_command_effects("workbench.action.toggleMaximizeEditorGroup");
+        assert!(!win.view.editor_area.is_group_maximized());
+        assert_eq!(
+            win.view.editor_area.model.compute_group_rects(bounds),
+            before_rects
+        );
+
+        // Focusing another group automatically unmaximizes.
+        win.handle_builtin_command_effects("workbench.action.toggleMaximizeEditorGroup");
+        assert!(win.view.editor_area.is_group_maximized());
+        win.handle_builtin_command_effects("workbench.action.focusLeftGroup");
+        assert!(!win.view.editor_area.is_group_maximized());
+        assert_eq!(win.view.editor_area.model.active_group_id(), g1);
+
+        // Split a 3rd column asymmetrically and verify evenEditorWidths balances 1/3, 1/3, 1/3.
+        win.handle_builtin_command_effects("workbench.action.focusRightGroup");
+        win.handle_builtin_command_effects("workbench.action.splitEditorRight");
+        let g3 = win.view.editor_area.model.active_group_id();
+        assert!(win
+            .view
+            .editor_area
+            .model
+            .update_sash_ratio(&[], Point::new(700.0, 300.0), bounds));
+        win.handle_builtin_command_effects("workbench.action.evenEditorWidths");
+        let equal_rects = win.view.editor_area.model.compute_group_rects(bounds);
+        assert_eq!(equal_rects.len(), 3);
+        let widths: Vec<f32> = equal_rects.iter().map(|(_, r)| r.width()).collect();
+        assert!((widths[0] - widths[1]).abs() < 3.0, "widths={widths:?}");
+        assert!((widths[1] - widths[2]).abs() < 3.0, "widths={widths:?}");
+
+        // Move active group (g3) left across [g1, g2, g3] -> [g1, g3, g2] -> [g3, g1, g2]
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g1, g2, g3]
+        );
+        win.handle_builtin_command_effects("workbench.action.moveActiveEditorGroupLeft");
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g1, g3, g2]
+        );
+        assert_eq!(win.view.editor_area.model.active_group_id(), g3);
+        win.handle_builtin_command_effects("workbench.action.moveActiveEditorGroupLeft");
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g3, g1, g2]
+        );
+        // At left edge -> no-op
+        win.handle_builtin_command_effects("workbench.action.moveActiveEditorGroupLeft");
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g3, g1, g2]
+        );
+        // Move right -> [g1, g3, g2]
+        win.handle_builtin_command_effects("workbench.action.moveActiveEditorGroupRight");
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g1, g3, g2]
+        );
+
+        // toggleEditorGroupLayout flips horizontal <-> vertical and is an involution.
+        let orig_grid = win.view.editor_area.model.grid.clone();
+        win.handle_builtin_command_effects("workbench.action.toggleEditorGroupLayout");
+        assert!(matches!(
+            win.view.editor_area.model.grid,
+            crate::editor_area::EditorGridNode::Split {
+                direction: crate::editor_area::SplitDirection::Vertical,
+                ..
+            }
+        ));
+        // Move up/down now swaps vertically!
+        win.handle_builtin_command_effects("workbench.action.moveActiveEditorGroupUp");
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g3, g1, g2]
+        );
+        win.handle_builtin_command_effects("workbench.action.moveActiveEditorGroupDown");
+        assert_eq!(
+            win.view.editor_area.model.group_ids_in_grid_order(),
+            vec![g1, g3, g2]
+        );
+        win.handle_builtin_command_effects("workbench.action.toggleEditorGroupLayout");
+        assert_eq!(win.view.editor_area.model.grid, orig_grid);
+    }
+
+    #[test]
+    fn close_all_groups_collapses_empty_splits_and_prompts_on_dirty_tabs() {
+        let mut win = make_window();
+        // 3 completely empty groups collapse down to 1.
+        win.handle_builtin_command_effects("workbench.action.editorLayoutThreeColumns");
+        assert_eq!(win.view.editor_area.model.groups.len(), 3);
+        win.handle_builtin_command_effects("workbench.action.closeAllGroups");
+        assert_eq!(win.view.editor_area.model.groups.len(), 1);
+
+        // Dirty tab across multi-group layout triggers save-all prompt; Cancel keeps groups.
+        win.confirm_dirty_close = true;
+        win.open_file("file:///dirty.rs", "dirty.rs", "old", false);
+        win.edit_active(|ed| ed.replace_byte_range(0, 3, "new"));
+        win.handle_builtin_command_effects("workbench.action.focusSecondEditorGroup");
+        win.open_file("file:///clean.rs", "clean.rs", "ok", false);
+        win.handle_builtin_command_effects("workbench.action.focusThirdEditorGroup");
+        assert_eq!(win.view.editor_area.model.groups.len(), 3);
+
+        win.handle_builtin_command_effects("workbench.action.closeAllGroups");
+        assert!(win.view.notifications.has_modal());
+        let save_all_id = format!("{CONFIRM_DIALOG_PREFIX}saveAll");
+        win.handle_notification_action(NotificationUiAction::SelectAction {
+            id: save_all_id.clone(),
+            action_title: "Cancel".to_string(),
+        });
+        assert_eq!(win.view.editor_area.model.groups.len(), 3);
+
+        // Don't Save closes all tabs AND collapses all extra groups (including the empty 3rd group).
+        win.handle_builtin_command_effects("workbench.action.closeAllGroups");
+        win.handle_notification_action(NotificationUiAction::SelectAction {
+            id: save_all_id,
+            action_title: "Don't Save".to_string(),
+        });
+        assert_eq!(win.view.editor_area.model.groups.len(), 1);
+        assert!(win.view.editor_area.model.groups[0].tabs.is_empty());
+    }
+
+    #[test]
+    fn split_editor_orthogonal_keybindings_reference_and_reveal_definition_aside() {
+        let mut win = make_window();
+        win.open_file("file:///main.rs", "main.rs", "fn main() {}\nfn target() {}\n", false);
+
+        // Default openSideBySideDirection = "right" -> orthogonal splits Down (Vertical).
+        win.handle_builtin_command_effects("workbench.action.splitEditorOrthogonal");
+        assert_eq!(win.view.editor_area.model.groups.len(), 2);
+        assert!(matches!(
+            win.view.editor_area.model.grid,
+            crate::editor_area::EditorGridNode::Split {
+                direction: crate::editor_area::SplitDirection::Vertical,
+                ..
+            }
+        ));
+
+        // Setting openSideBySideDirection = "down" -> orthogonal splits Right (Horizontal).
+        win.confirm_dirty_close = false;
+        win.handle_builtin_command_effects("workbench.action.closeAllGroups");
+        win.open_file("file:///main.rs", "main.rs", "fn main() {}\nfn target() {}\n", false);
+        win.config
+            .update(
+                "workbench.editor.openSideBySideDirection",
+                json!("down"),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.handle_builtin_command_effects("workbench.action.splitEditorOrthogonal");
+        assert!(matches!(
+            win.view.editor_area.model.grid,
+            crate::editor_area::EditorGridNode::Split {
+                direction: crate::editor_area::SplitDirection::Horizontal,
+                ..
+            }
+        ));
+
+        // Reset direction to right, collapse, and verify revealDefinitionAside splits right.
+        win.config
+            .update(
+                "workbench.editor.openSideBySideDirection",
+                json!("right"),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.handle_builtin_command_effects("workbench.action.closeAllGroups");
+        win.open_file("file:///main.rs", "main.rs", "fn main() {}\nfn target() {}\n", false);
+        let origin_gid = win.view.editor_area.model.active_group_id();
+        let loc = LspLocation {
+            uri: "file:///main.rs".to_string(),
+            range: LspRange::new(LspPosition::new(1, 3), LspPosition::new(1, 9)),
+        };
+        assert!(win.navigate_to_definition_aside(std::slice::from_ref(&loc)));
+        assert_eq!(win.view.editor_area.model.groups.len(), 2);
+        let side_gid = win.view.editor_area.model.active_group_id();
+        assert_ne!(side_gid, origin_gid);
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().primary_position(),
+            Position::new(1, 3)
+        );
+
+        // Locking side_gid forces revealDefinitionAside from origin_gid to split a fresh group.
+        win.view.editor_area.lock_group(side_gid);
+        win.view.editor_area.focus_group(origin_gid);
+        assert!(win.navigate_to_definition_aside(&[loc]));
+        assert_eq!(win.view.editor_area.model.groups.len(), 3);
+        assert_ne!(win.view.editor_area.model.active_group_id(), side_gid);
+
+        // keybindingsReference opens safely via external-URL notification in headless mode.
+        win.handle_builtin_command_effects("workbench.action.keybindingsReference");
+        assert!(win
+            .view
+            .notifications
+            .history()
+            .iter()
+            .any(|e| e.notification.message.contains(KEYBINDINGS_REFERENCE_URL)));
+    }
+
+    #[test]
+    fn search_toggle_query_details_and_focus_open_editors_view() {
+        let mut win = make_window();
+        win.open_file("file:///one.rs", "one.rs", "1", false);
+        win.open_file("file:///two.rs", "two.rs", "2", false);
+        win.view.layout.mutate(|l| l.sidebar_visible = false);
+
+        // Toggle query details expands Include/Exclude & focuses Include input.
+        assert!(!win.view.search_view.is_details_expanded);
+        win.handle_builtin_command_effects("workbench.action.search.toggleQueryDetails");
+        assert!(win.view.layout.sidebar_visible);
+        assert_eq!(win.view.layout.active_sidebar_view, "search");
+        assert!(win.view.search_view.is_details_expanded);
+        assert_eq!(win.view.search_view.focused_input, SearchInputFocus::Include);
+
+        // Toggling again collapses details and restores focus to Query input.
+        win.handle_builtin_command_effects("workbench.action.search.toggleQueryDetails");
+        assert!(!win.view.search_view.is_details_expanded);
+        assert_eq!(win.view.search_view.focused_input, SearchInputFocus::Query);
+
+        // focusOpenEditorsView shows Explorer, expands Open Editors, populates & focuses rows.
+        win.view.layout.mutate(|l| l.sidebar_visible = false);
+        win.view.explorer.show_open_editors = false;
+        win.view.explorer.open_editors_collapsed = true;
+        win.handle_builtin_command_effects("workbench.files.action.focusOpenEditorsView");
+        assert!(win.view.layout.sidebar_visible);
+        assert_eq!(win.view.focused_region, FocusedRegion::Sidebar);
+        assert!(win.view.explorer.show_open_editors);
+        assert!(!win.view.explorer.open_editors_collapsed);
+        assert!(win.view.explorer.open_editors_focused);
+        assert_eq!(win.view.explorer.open_editors.read().len(), 2);
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 280.0, 500.0);
+        let home = InputEvent::KeyDown(KeyEvent::new(KeyCode::Home, Modifiers::none()));
+        let enter = InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none()));
+        let _ = win.view.explorer.handle_event(&home, bounds);
+        assert_eq!(win.view.explorer.selected_open_editor_index, Some(0));
+        let _ = win.view.explorer.handle_event(&enter, bounds);
+        assert_eq!(
+            win.view.explorer.last_action,
+            Some(crate::explorer::ExplorerAction::ActivateEditor(
+                "file:///one.rs".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn pin_and_unpin_toggle_via_active_editor_is_pinned_context_key() {
+        let kb = KeybindingService::new();
+        kb.load_keybindings_json(
+            r#"[
+                {"key":"ctrl+k shift+enter","command":"workbench.action.pinEditor","when":"!activeEditorIsPinned"},
+                {"key":"ctrl+k shift+enter","command":"workbench.action.unpinEditor","when":"activeEditorIsPinned"}
+            ]"#,
+        )
+        .unwrap();
+        let mut win = WorkbenchWindow::new(
+            ThemeService::new(),
+            kb,
+            CommandRegistry::new(),
+            ContextKeyService::new(),
+        );
+        win.open_file("file:///pinned.rs", "pinned.rs", "fn p() {}", false);
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let ctrl_k = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Char('k'),
+            Modifiers {
+                ctrl: true,
+                ..Modifiers::none()
+            },
+        ));
+        let shift_enter = InputEvent::KeyDown(KeyEvent::new(
+            KeyCode::Enter,
+            Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+        ));
+
+        // First chord pins the tab.
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&shift_enter, bounds);
+        assert!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .is_pinned
+        );
+
+        // Second chord toggles it back to unpinned via activeEditorIsPinned.
+        win.dispatch_event(&ctrl_k, bounds);
+        win.dispatch_event(&shift_enter, bounds);
+        assert!(
+            !win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .is_pinned
+        );
+    }
+
+    #[test]
+    fn status_bar_visible_setting_applies_at_startup_reload_toggle_and_zen_mode() {
+        let cfg = rustcode_platform::configuration::ConfigurationService::new();
+        cfg.update(
+            "workbench.statusBar.visible",
+            json!(false),
+            rustcode_platform::configuration::ConfigurationTarget::User,
+        )
+        .unwrap();
+        let mut win = WorkbenchWindow::default().with_config(cfg);
+        assert!(!win.view.layout.status_bar_visible);
+
+        // Live setting update shows the status bar.
+        win.config
+            .update(
+                "workbench.statusBar.visible",
+                json!(true),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert!(win.view.layout.status_bar_visible);
+
+        // Hiding status bar while it holds F6 focus moves focus back to Editor.
+        win.view.focused_region = FocusedRegion::StatusBar;
+        win.view.sync_chrome_focus();
+        win.config
+            .update(
+                "workbench.statusBar.visible",
+                json!(false),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert!(!win.view.layout.status_bar_visible);
+        assert_eq!(win.view.focused_region, FocusedRegion::Editor);
+        assert!(!win.view.status_bar.is_focused);
+
+        // Toggle command flips visibility & persists setting.
+        win.handle_builtin_command_effects("workbench.action.toggleStatusbarVisibility");
+        assert!(win.view.layout.status_bar_visible);
+        assert_eq!(win.config.get::<bool>("workbench.statusBar.visible"), Some(true));
+
+        // Changing setting during Zen Mode does not prematurely un-hide; updates restored snapshot.
+        win.view.layout.mutate(|l| l.toggle_zen_mode());
+        assert!(!win.view.layout.status_bar_visible);
+        win.config
+            .update(
+                "workbench.statusBar.visible",
+                json!(false),
+                rustcode_platform::configuration::ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.sync_configuration();
+        assert!(!win.view.layout.status_bar_visible);
+        win.view.layout.mutate(|l| l.toggle_zen_mode());
+        assert!(!win.view.layout.status_bar_visible);
+    }
+
+    #[test]
+    fn editor_selection_match_in_place_replace_folding_anchor_and_context_menu() {
+        let mut win = make_window();
+        win.open_file(
+            "file:///ops.rs",
+            "ops.rs",
+            "let flag = true;\nlet other = flag;\nfn outer() {\n    fn inner() {\n        let x = 1;\n    }\n}\nfn sibling() {\n    let y = 2;\n}\n",
+            false,
+        );
+
+        // nextSelectionMatchFindAction & previousSelectionMatchFindAction
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 5));
+        win.handle_builtin_command_effects("editor.action.nextSelectionMatchFindAction");
+        let after_next = win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .cursor_state
+            .primary()
+            .start();
+        assert_eq!(after_next.line, 1);
+        win.handle_builtin_command_effects("editor.action.previousSelectionMatchFindAction");
+        let after_prev = win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .cursor_state
+            .primary()
+            .start();
+        assert_eq!(after_prev.line, 0);
+
+        // inPlaceReplace.up / down edit buffer and record last_edit_location
+        win.last_edit_location = None;
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 12));
+        win.handle_builtin_command_effects("editor.action.inPlaceReplace.up");
+        assert!(win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .text()
+            .starts_with("let flag = false;"));
+        assert!(win.last_edit_location.is_some());
+        win.handle_builtin_command_effects("editor.action.inPlaceReplace.down");
+        assert!(win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .text()
+            .starts_with("let flag = true;"));
+
+        // setSelectionAnchor
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(1, 4));
+        win.handle_builtin_command_effects("editor.action.setSelectionAnchor");
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().selection_anchor(),
+            Some(Position::new(1, 4))
+        );
+
+        // toggleFoldRecursively, foldAllExcept, unfoldAllExcept
+        {
+            let ed = win.view.editor_area.active_editor_mut().unwrap();
+            ed.recompute_folding();
+            ed.set_primary_position(Position::new(2, 0));
+        }
+        win.handle_builtin_command_effects("editor.toggleFoldRecursively");
+        assert!(win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(2));
+        assert!(win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(3));
+        win.handle_builtin_command_effects("editor.toggleFoldRecursively");
+        assert!(!win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(2));
+        assert!(!win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(3));
+
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(4, 8));
+        win.handle_builtin_command_effects("editor.foldAllExcept");
+        assert!(!win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(2));
+        assert!(win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(7));
+        win.handle_builtin_command_effects("editor.unfoldAllExcept");
+        assert!(!win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .folding_model
+            .is_collapsed(7));
+
+        // showContextMenu opens editor/context right at the primary cursor caret (not (0, 0))
+        let bounds = Rect::from_xywh(0.0, 0.0, 1000.0, 700.0);
+        let theme = rustcode_platform::render::WorkbenchThemeStyles::dark_default();
+        let font = win.font_metrics.clone();
+        let mut scene = rustcode_platform::render::Scene::new();
+        win.view.render(bounds, &theme, &font, &mut scene);
+
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(0, 4));
+        win.handle_builtin_command_effects("editor.action.showContextMenu");
+        assert!(win.view.context_menu.is_open);
+        assert_eq!(win.view.context_menu.location, "editor/context");
+        assert!(!win.view.context_menu.entries.is_empty());
+        let first_anchor = win.view.context_menu.anchor;
+        assert!(first_anchor.x > 0.0 && first_anchor.y > 0.0);
+
+        win.view
+            .editor_area
+            .active_editor_mut()
+            .unwrap()
+            .set_primary_position(Position::new(5, 4));
+        win.handle_builtin_command_effects("editor.action.showContextMenu");
+        assert!(win.view.context_menu.anchor.y > first_anchor.y);
+    }
+
+    #[test]
+    fn command_palette_sidebar_query_ranks_sidebar_command_first() {
+        let mut win = make_window();
+        let _d1 = win
+            .commands
+            .register("workbench.action.toggleSidebar", |_| Ok(json!(null)));
+        let _d2 = win
+            .commands
+            .register("workbench.action.toggleSidebarVisibility", |_| Ok(json!(null)));
+        let _d3 = win
+            .commands
+            .register("workbench.action.focusSideBar", |_| Ok(json!(null)));
+        assert_eq!(
+            parity_command_title("editor.action.revealDefinitionAside"),
+            Some("Open Definition to the Side")
+        );
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1024.0, 768.0);
+        win.handle_builtin_command_effects("workbench.action.showCommands");
+        assert!(win.view.is_command_palette_open);
+        for c in "sidebar".chars() {
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(c), Modifiers::none())),
+                bounds,
+            );
+        }
+        let palette = win.view.command_palette.as_ref().unwrap();
+        assert!(palette
+            .model
+            .results()
+            .iter()
+            .any(|r| r.command_id == "workbench.action.toggleSidebar"));
+        assert!(palette
+            .model
+            .results()
+            .iter()
+            .any(|r| r.command_id == "workbench.action.toggleSidebarVisibility"));
+        assert!(!palette
+            .model
+            .results()
+            .iter()
+            .any(|r| r.command_id == "editor.action.revealDefinitionAside"));
+        let top_cmd = palette.model.selected_item().unwrap().command_id.as_str();
+        assert!(
+            matches!(
+                top_cmd,
+                "workbench.action.toggleSidebar"
+                    | "workbench.action.toggleSidebarVisibility"
+                    | "workbench.action.focusSideBar"
+            ),
+            "expected sidebar command at top of 'sidebar' results, got '{top_cmd}'"
+        );
     }
 }

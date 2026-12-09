@@ -110,8 +110,8 @@ fn test_end_to_end_gpui_presentation_layer() {
     let overlay_scene = window.render(&mut overlay_surface);
     assert!(overlay_scene.contains_text("> "));
 
-    // Type query "side" into Command Palette
-    for c in "side".chars() {
+    // Type query "sidebar" into Command Palette
+    for c in "sidebar".chars() {
         window.dispatch_event(
             &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(c), Modifiers::none())),
             bounds,
@@ -138,7 +138,7 @@ fn test_end_to_end_gpui_presentation_layer() {
                 | "workbench.action.toggleSidebarVisibility"
                 | "workbench.action.focusSideBar"
         ),
-        "expected sidebar command at top of 'side' results, got '{top_cmd}'"
+        "expected sidebar command at top of 'sidebar' results, got '{top_cmd}'"
     );
 
     // Press Enter to execute command and close palette

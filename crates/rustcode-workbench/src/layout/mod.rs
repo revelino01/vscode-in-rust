@@ -593,6 +593,21 @@ impl WorkbenchLayout {
         self.activity_bar_visible = location != ActivityBarLocation::Hidden;
     }
 
+    /// Whether the Activity Bar is effectively visible on screen.
+    ///
+    /// Compact (`Top` / `Bottom`) placement is embedded inside the Primary Sidebar header/footer,
+    /// so it is only visible when `sidebar_visible` is also `true`.
+    pub fn is_activity_bar_effectively_visible(&self) -> bool {
+        if !self.activity_bar_visible {
+            return false;
+        }
+        match self.activity_bar_location {
+            ActivityBarLocation::Default => true,
+            ActivityBarLocation::Top | ActivityBarLocation::Bottom => self.sidebar_visible,
+            ActivityBarLocation::Hidden => false,
+        }
+    }
+
     /// Move any built-in or extension-contributed view container to `target`, activating it in
     /// the destination region and selecting a fallback view in the source region if needed.
     pub fn move_view_to_location(&mut self, view_id: &str, target: ViewLocation) -> bool {
@@ -1785,5 +1800,30 @@ mod tests {
         assert!(left.min_x().is_finite() && left.width().is_finite());
         assert!(center.is_finite_positive());
         assert!(right.min_x().is_finite() && right.width().is_finite());
+    }
+
+    #[test]
+    fn activity_bar_effective_visibility_honors_compact_sidebar_and_hidden() {
+        let mut layout = WorkbenchLayout::new();
+        layout.sidebar_visible = false;
+        assert!(layout.is_activity_bar_effectively_visible());
+
+        layout.set_activity_bar_location(ActivityBarLocation::Top);
+        assert!(!layout.is_activity_bar_effectively_visible());
+        layout.sidebar_visible = true;
+        assert!(layout.is_activity_bar_effectively_visible());
+
+        layout.set_activity_bar_location(ActivityBarLocation::Bottom);
+        layout.sidebar_visible = false;
+        assert!(!layout.is_activity_bar_effectively_visible());
+        layout.sidebar_visible = true;
+        assert!(layout.is_activity_bar_effectively_visible());
+
+        layout.set_activity_bar_location(ActivityBarLocation::Hidden);
+        assert!(!layout.is_activity_bar_effectively_visible());
+
+        layout.set_activity_bar_location(ActivityBarLocation::Default);
+        layout.activity_bar_visible = false;
+        assert!(!layout.is_activity_bar_effectively_visible());
     }
 }

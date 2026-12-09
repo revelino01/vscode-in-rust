@@ -218,7 +218,7 @@ impl TerminalTabsSidebarState {
         if !self.enabled {
             return false;
         }
-        if self.inline_rename_id.is_some() || self.appearance_picker_id.is_some() {
+        if self.appearance_picker_id.is_some() {
             return true;
         }
         match self.hide_condition {

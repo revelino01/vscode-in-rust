@@ -42,10 +42,15 @@ const VALID_ALLOWED_CATEGORIES = new Set([
 
 const allowed = read(path.join(fixtures, 'allowed-differences.json'));
 const whenDifferences = read(path.join(fixtures, 'when-differences.json'));
-const workbench = fs.readFileSync(
+const windowDir = path.join(REPO_ROOT, 'crates', 'rustcode-workbench', 'src', 'window');
+const stripRustTests = (src) => src.split(/^\s*#\[cfg\(test\)\]\s*\r?\n\s*mod\s+tests\b/m)[0];
+const workbench = [
   path.join(REPO_ROOT, 'crates', 'rustcode-workbench', 'src', 'window.rs'),
-  'utf8',
-);
+  ...fs.readdirSync(windowDir)
+    .filter((name) => name.endsWith('.rs'))
+    .sort()
+    .map((name) => path.join(windowDir, name)),
+].map((file) => stripRustTests(fs.readFileSync(file, 'utf8'))).join('\n');
 // Used by VS Code only as an alternative; RustCode has no such profiles.
 const neverPublished = new Set(['terminalWebExtensionContributedProfile']);
 

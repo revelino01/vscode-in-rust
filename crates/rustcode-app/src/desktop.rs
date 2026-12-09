@@ -3684,7 +3684,13 @@ impl DesktopApp {
                 aux_win.damage.mark_damaged();
             }
             WindowEvent::ModifiersChanged(mods) => {
+                let prev = aux_win.modifiers;
                 aux_win.modifiers = translate_winit_modifiers(mods.state());
+                if prev != aux_win.modifiers
+                    && aux_win.host_window.on_modifiers_changed(aux_win.modifiers)
+                {
+                    aux_win.damage.mark_damaged();
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let scan_code = winit_physical_key_to_scan_code(event.physical_key);
@@ -4196,7 +4202,12 @@ impl ApplicationHandler<DesktopWakeEvent> for DesktopApp {
                 mark_schedule_dirty = true;
             }
             WindowEvent::ModifiersChanged(mods) => {
+                let prev = win.modifiers;
                 win.modifiers = translate_winit_modifiers(mods.state());
+                if prev != win.modifiers && win.window.on_modifiers_changed(win.modifiers) {
+                    after_user_action(win);
+                    mark_schedule_dirty = true;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let _ = flush_coalesced_input(win);

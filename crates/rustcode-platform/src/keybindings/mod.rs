@@ -1020,21 +1020,19 @@ impl KeybindingService {
     ) -> KeyDispatchResult {
         let mut pending = self.pending_chords.write();
         let compiled = self.compiled.read();
-
-        let input = PendingKeyInput {
-            combo: key.clone(),
-            scan_code: scan_code.map(ToString::to_string),
-        };
-        let mut seq = pending.clone();
-        seq.push(input.clone());
+        let seq_len = pending.len() + 1;
 
         for rule in compiled.iter().rev() {
-            if rule.chords.len() < seq.len() {
+            if rule.chords.len() < seq_len {
                 continue;
             }
-            let prefix_matches = rule.chords.iter().zip(seq.iter()).all(|(binding_combo, ev)| {
-                binding_combo.matches_input(&ev.combo, ev.scan_code.as_deref())
-            });
+            let prefix_matches = pending
+                .iter()
+                .zip(rule.chords.iter())
+                .all(|(ev, binding_combo)| {
+                    binding_combo.matches_input(&ev.combo, ev.scan_code.as_deref())
+                })
+                && rule.chords[pending.len()].matches_input(key, scan_code);
             if !prefix_matches {
                 continue;
             }
@@ -1043,8 +1041,11 @@ impl KeybindingService {
                     continue;
                 }
             }
-            if rule.chords.len() > seq.len() {
-                pending.push(input);
+            if rule.chords.len() > seq_len {
+                pending.push(PendingKeyInput {
+                    combo: key.clone(),
+                    scan_code: scan_code.map(ToString::to_string),
+                });
                 return KeyDispatchResult::MoreChords {
                     pending: pending.iter().map(|p| p.combo.clone()).collect(),
                 };

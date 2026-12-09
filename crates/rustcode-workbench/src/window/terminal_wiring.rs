@@ -3,13 +3,13 @@
 //! session persistence (`TerminalSessionStore`), OSC 633 shell integration forwarding to
 //! `ExtHostTerminalManager`, `EnvironmentVariableCollection` reconciliation, and `Insert` key.
 
-use super::WorkbenchWindow;
+use super::{PendingLocalPrompt, WorkbenchWindow};
 use crate::terminal_panel::{
     TerminalPanelEvent, TerminalSettingsSnapshot, TerminalTabsHideCondition,
 };
 use crate::workbench_view::FocusedRegion;
 use rustcode_editor::Position;
-use rustcode_platform::keybindings::Modifiers;
+use rustcode_platform::keybindings::{KeyCombo, Modifiers};
 use rustcode_terminal::{
     ShellIntegrationEvent, TerminalKey, TerminalKeyModifiers, TerminalSessionStore,
 };
@@ -31,7 +31,219 @@ pub fn editor_uri_for_terminal(terminal_id: &str) -> String {
     format!("{TERMINAL_EDITOR_URI_PREFIX}{terminal_id}")
 }
 
-#[derive(Default)]
+/// Default workbench and terminal command IDs that bypass the integrated terminal shell
+/// when `terminalFocus` is active, matching VS Code 1.149 `DEFAULT_COMMANDS_TO_SKIP_SHELL`
+/// (`src/vs/workbench/contrib/terminal/common/terminal.ts`).
+///
+/// Strictly sorted in ASCII lexicographical order so default lookups run in O(log N) via
+/// `binary_search` with zero heap allocations.
+pub const DEFAULT_COMMANDS_TO_SKIP_SHELL: &[&str] = &[
+    "editor.action.accessibilityHelp",
+    "editor.action.accessibleView",
+    "notifications.clearAll",
+    "notifications.focusFirstToast",
+    "notifications.focusLastToast",
+    "notifications.focusList",
+    "notifications.hideList",
+    "notifications.showList",
+    "notifications.toggleList",
+    "workbench.action.clearCommandHistory",
+    "workbench.action.closePanel",
+    "workbench.action.closeQuickOpen",
+    "workbench.action.closeSidebar",
+    "workbench.action.closeWindow",
+    "workbench.action.debug.continue",
+    "workbench.action.debug.disconnect",
+    "workbench.action.debug.pause",
+    "workbench.action.debug.restart",
+    "workbench.action.debug.run",
+    "workbench.action.debug.start",
+    "workbench.action.debug.stepInto",
+    "workbench.action.debug.stepOut",
+    "workbench.action.debug.stepOver",
+    "workbench.action.debug.stop",
+    "workbench.action.findInFiles",
+    "workbench.action.focusAboveGroup",
+    "workbench.action.focusActiveEditorGroup",
+    "workbench.action.focusBelowGroup",
+    "workbench.action.focusEighthEditorGroup",
+    "workbench.action.focusFifthEditorGroup",
+    "workbench.action.focusFirstEditorGroup",
+    "workbench.action.focusFourthEditorGroup",
+    "workbench.action.focusLastEditorGroup",
+    "workbench.action.focusLeftGroup",
+    "workbench.action.focusNextGroup",
+    "workbench.action.focusNextPart",
+    "workbench.action.focusPanel",
+    "workbench.action.focusPreviousGroup",
+    "workbench.action.focusPreviousPart",
+    "workbench.action.focusRightGroup",
+    "workbench.action.focusSecondEditorGroup",
+    "workbench.action.focusSeventhEditorGroup",
+    "workbench.action.focusSideBar",
+    "workbench.action.focusSixthEditorGroup",
+    "workbench.action.focusThirdEditorGroup",
+    "workbench.action.lastEditorInGroup",
+    "workbench.action.navigateBack",
+    "workbench.action.navigateDown",
+    "workbench.action.navigateForward",
+    "workbench.action.navigateLeft",
+    "workbench.action.navigateRight",
+    "workbench.action.navigateUp",
+    "workbench.action.newWindow",
+    "workbench.action.nextEditor",
+    "workbench.action.nextEditorInGroup",
+    "workbench.action.nextPanelView",
+    "workbench.action.nextSideBarView",
+    "workbench.action.openEditorAtIndex1",
+    "workbench.action.openEditorAtIndex2",
+    "workbench.action.openEditorAtIndex3",
+    "workbench.action.openEditorAtIndex4",
+    "workbench.action.openEditorAtIndex5",
+    "workbench.action.openEditorAtIndex6",
+    "workbench.action.openEditorAtIndex7",
+    "workbench.action.openEditorAtIndex8",
+    "workbench.action.openEditorAtIndex9",
+    "workbench.action.openGlobalKeybindings",
+    "workbench.action.openNextRecentlyUsedEditor",
+    "workbench.action.openNextRecentlyUsedEditorInGroup",
+    "workbench.action.openPreviousRecentlyUsedEditor",
+    "workbench.action.openPreviousRecentlyUsedEditorInGroup",
+    "workbench.action.openSettings",
+    "workbench.action.openSettings2",
+    "workbench.action.output.toggleOutput",
+    "workbench.action.positionPanelBottom",
+    "workbench.action.positionPanelLeft",
+    "workbench.action.positionPanelRight",
+    "workbench.action.positionPanelTop",
+    "workbench.action.previousEditor",
+    "workbench.action.previousEditorInGroup",
+    "workbench.action.previousPanelView",
+    "workbench.action.previousSideBarView",
+    "workbench.action.quickOpen",
+    "workbench.action.quickOpenLeastRecentlyUsedEditor",
+    "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup",
+    "workbench.action.quickOpenNavigateNextInEditorPicker",
+    "workbench.action.quickOpenNavigateNextInTerminalPicker",
+    "workbench.action.quickOpenNavigateNextInViewPicker",
+    "workbench.action.quickOpenNavigatePreviousInEditorPicker",
+    "workbench.action.quickOpenNavigatePreviousInTerminalPicker",
+    "workbench.action.quickOpenNavigatePreviousInViewPicker",
+    "workbench.action.quickOpenPreviousEditor",
+    "workbench.action.quickOpenPreviousRecentlyUsedEditor",
+    "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
+    "workbench.action.quit",
+    "workbench.action.reloadWindow",
+    "workbench.action.reopenClosedEditor",
+    "workbench.action.replaceInFiles",
+    "workbench.action.showCommands",
+    "workbench.action.tasks.build",
+    "workbench.action.tasks.reRunTask",
+    "workbench.action.tasks.restartTask",
+    "workbench.action.tasks.runTask",
+    "workbench.action.tasks.showTasks",
+    "workbench.action.tasks.terminate",
+    "workbench.action.tasks.test",
+    "workbench.action.terminal.chat.start",
+    "workbench.action.terminal.clear",
+    "workbench.action.terminal.clearSelection",
+    "workbench.action.terminal.copyLastCommand",
+    "workbench.action.terminal.copySelection",
+    "workbench.action.terminal.copySelectionAsHtml",
+    "workbench.action.terminal.createTerminalEditor",
+    "workbench.action.terminal.findNext",
+    "workbench.action.terminal.findPrevious",
+    "workbench.action.terminal.focus",
+    "workbench.action.terminal.focusAccessibleBuffer",
+    "workbench.action.terminal.focusAtIndex1",
+    "workbench.action.terminal.focusAtIndex2",
+    "workbench.action.terminal.focusAtIndex3",
+    "workbench.action.terminal.focusAtIndex4",
+    "workbench.action.terminal.focusAtIndex5",
+    "workbench.action.terminal.focusAtIndex6",
+    "workbench.action.terminal.focusAtIndex7",
+    "workbench.action.terminal.focusAtIndex8",
+    "workbench.action.terminal.focusAtIndex9",
+    "workbench.action.terminal.focusFind",
+    "workbench.action.terminal.focusNext",
+    "workbench.action.terminal.focusNextPane",
+    "workbench.action.terminal.focusPrevious",
+    "workbench.action.terminal.focusPreviousPane",
+    "workbench.action.terminal.focusTabs",
+    "workbench.action.terminal.goToRecentDirectory",
+    "workbench.action.terminal.hideFind",
+    "workbench.action.terminal.kill",
+    "workbench.action.terminal.killActiveTab",
+    "workbench.action.terminal.killAll",
+    "workbench.action.terminal.killEditor",
+    "workbench.action.terminal.moveIntoNewWindow",
+    "workbench.action.terminal.moveToEditor",
+    "workbench.action.terminal.moveToTerminalPanel",
+    "workbench.action.terminal.new",
+    "workbench.action.terminal.newInActiveWorkspace",
+    "workbench.action.terminal.newLocal",
+    "workbench.action.terminal.newWithCwd",
+    "workbench.action.terminal.openDetectedLink",
+    "workbench.action.terminal.paste",
+    "workbench.action.terminal.pasteSelection",
+    "workbench.action.terminal.relaunch",
+    "workbench.action.terminal.rename",
+    "workbench.action.terminal.renameWithArg",
+    "workbench.action.terminal.resizePaneDown",
+    "workbench.action.terminal.resizePaneLeft",
+    "workbench.action.terminal.resizePaneRight",
+    "workbench.action.terminal.resizePaneUp",
+    "workbench.action.terminal.runActiveFile",
+    "workbench.action.terminal.runRecentCommand",
+    "workbench.action.terminal.runSelectedText",
+    "workbench.action.terminal.scrollDown",
+    "workbench.action.terminal.scrollDownPage",
+    "workbench.action.terminal.scrollToBottom",
+    "workbench.action.terminal.scrollToNextCommand",
+    "workbench.action.terminal.scrollToPreviousCommand",
+    "workbench.action.terminal.scrollToTop",
+    "workbench.action.terminal.scrollUp",
+    "workbench.action.terminal.scrollUpPage",
+    "workbench.action.terminal.selectAll",
+    "workbench.action.terminal.selectDefaultProfile",
+    "workbench.action.terminal.selectToNextCommand",
+    "workbench.action.terminal.selectToNextLine",
+    "workbench.action.terminal.selectToPreviousCommand",
+    "workbench.action.terminal.selectToPreviousLine",
+    "workbench.action.terminal.sendSequence",
+    "workbench.action.terminal.showQuickFixes",
+    "workbench.action.terminal.sizeToContentWidth",
+    "workbench.action.terminal.split",
+    "workbench.action.terminal.splitInActiveWorkspace",
+    "workbench.action.terminal.switchTerminal",
+    "workbench.action.terminal.toggleFindCaseSensitive",
+    "workbench.action.terminal.toggleFindRegex",
+    "workbench.action.terminal.toggleFindWholeWord",
+    "workbench.action.terminal.toggleTabsVisibility",
+    "workbench.action.terminal.toggleTerminal",
+    "workbench.action.toggleAuxiliaryBar",
+    "workbench.action.toggleDevTools",
+    "workbench.action.toggleFullScreen",
+    "workbench.action.toggleMaximizedPanel",
+    "workbench.action.togglePanel",
+    "workbench.action.toggleZenMode",
+    "workbench.action.zoomIn",
+    "workbench.action.zoomOut",
+    "workbench.action.zoomReset",
+    "workbench.actions.view.problems",
+    "workbench.debug.action.toggleRepl",
+    "workbench.view.debug",
+    "workbench.view.explorer",
+    "workbench.view.extensions",
+    "workbench.view.scm",
+    "workbench.view.search",
+];
+
+/// Returns `true` when `command_id` belongs to [`DEFAULT_COMMANDS_TO_SKIP_SHELL`].
+pub fn is_default_command_to_skip_shell(command_id: &str) -> bool {
+    DEFAULT_COMMANDS_TO_SKIP_SHELL.binary_search(&command_id).is_ok()
+}
+
 pub(super) struct TerminalWiringState {
     /// Cached latest shell integration `(cwd, active_command_line)` per local terminal ID.
     shell_integration_ctx: HashMap<String, (Option<String>, String)>,
@@ -39,6 +251,44 @@ pub(super) struct TerminalWiringState {
     known_editor_terminals: HashSet<String>,
     /// Last applied theme palette cache key so redundant rebuilds are skipped.
     last_palette_key: Option<(String, rustcode_platform::ThemeKind, u64)>,
+    /// Config revision for which the cached skip-shell overrides were parsed.
+    skip_shell_config_revision: Option<u64>,
+    /// Commands added via `terminal.integrated.commandsToSkipShell` (`"cmd"` or `"+cmd"`).
+    skip_shell_additions: HashSet<String>,
+    /// Commands removed via `terminal.integrated.commandsToSkipShell` (`"-cmd"`).
+    skip_shell_removals: HashSet<String>,
+    /// Cached `terminal.integrated.sendKeybindingsToShell` (default `false`).
+    send_keybindings_to_shell: bool,
+    /// Cached `terminal.integrated.allowChords` (default `true`).
+    allow_chords: bool,
+}
+
+impl Default for TerminalWiringState {
+    fn default() -> Self {
+        Self {
+            shell_integration_ctx: HashMap::new(),
+            known_editor_terminals: HashSet::new(),
+            last_palette_key: None,
+            skip_shell_config_revision: None,
+            skip_shell_additions: HashSet::new(),
+            skip_shell_removals: HashSet::new(),
+            send_keybindings_to_shell: false,
+            allow_chords: true,
+        }
+    }
+}
+
+impl TerminalWiringState {
+    fn should_skip_shell(&self, command_id: &str) -> bool {
+        if self.send_keybindings_to_shell {
+            return false;
+        }
+        if !self.skip_shell_removals.is_empty() && self.skip_shell_removals.contains(command_id) {
+            return false;
+        }
+        (!self.skip_shell_additions.is_empty() && self.skip_shell_additions.contains(command_id))
+            || is_default_command_to_skip_shell(command_id)
+    }
 }
 
 fn is_safe_external_url(raw: &str) -> bool {
@@ -183,6 +433,183 @@ impl WorkbenchWindow {
             profiles_json: self.config.get_value(profiles_key),
         };
         self.view.terminal_panel.apply_settings(&snap);
+        self.refresh_terminal_skip_shell_cache();
+    }
+
+    /// Refresh cached `terminal.integrated.commandsToSkipShell`, `sendKeybindingsToShell`, and
+    /// `allowChords` whenever the configuration revision advances (zero work on cache hit).
+    pub(super) fn refresh_terminal_skip_shell_cache(&mut self) {
+        let rev = self.config.revision();
+        if self.terminal_wiring.skip_shell_config_revision == Some(rev) {
+            return;
+        }
+        self.terminal_wiring.skip_shell_config_revision = Some(rev);
+        self.terminal_wiring.skip_shell_additions.clear();
+        self.terminal_wiring.skip_shell_removals.clear();
+        self.terminal_wiring.send_keybindings_to_shell = self
+            .config
+            .get::<bool>("terminal.integrated.sendKeybindingsToShell")
+            .unwrap_or(false);
+        self.terminal_wiring.allow_chords = self
+            .config
+            .get::<bool>("terminal.integrated.allowChords")
+            .unwrap_or(true);
+        if let Some(serde_json::Value::Array(entries)) =
+            self.config.get_value("terminal.integrated.commandsToSkipShell")
+        {
+            for entry in entries {
+                let Some(raw) = entry.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                    continue;
+                };
+                if let Some(removed) = raw.strip_prefix('-').map(str::trim).filter(|s| !s.is_empty())
+                {
+                    self.terminal_wiring.skip_shell_additions.remove(removed);
+                    self.terminal_wiring
+                        .skip_shell_removals
+                        .insert(removed.to_string());
+                } else {
+                    let added = raw.strip_prefix('+').map(str::trim).unwrap_or(raw);
+                    if !added.is_empty() {
+                        self.terminal_wiring.skip_shell_removals.remove(added);
+                        self.terminal_wiring
+                            .skip_shell_additions
+                            .insert(added.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` when focus is inside either the bottom-panel terminal or an editor-hosted
+    /// terminal (`terminal-editor://<id>`).
+    pub(super) fn is_terminal_focused(&self) -> bool {
+        let in_panel_terminal = self.view.focused_region == FocusedRegion::Panel
+            && self.view.layout.panel_visible
+            && self.view.layout.active_panel_tab == "terminal";
+        if in_panel_terminal {
+            return true;
+        }
+        self.view.focused_region == FocusedRegion::Editor
+            && self
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .is_some_and(|t| terminal_id_from_editor_uri(&t.uri).is_some())
+    }
+
+    /// Returns `true` if `command_id` should intercept a keybinding while the terminal has focus.
+    pub(super) fn terminal_should_skip_shell(&mut self, command_id: &str) -> bool {
+        self.refresh_terminal_skip_shell_cache();
+        self.terminal_wiring.should_skip_shell(command_id)
+    }
+
+    /// Returns `true` if `terminal.integrated.sendKeybindingsToShell` is enabled.
+    pub(super) fn terminal_send_keybindings_to_shell(&mut self) -> bool {
+        self.refresh_terminal_skip_shell_cache();
+        self.terminal_wiring.send_keybindings_to_shell
+    }
+
+    /// Returns `true` if `pending` is the prefix of at least one currently active, enabled
+    /// keybinding whose command skips the terminal shell (and `allowChords` is enabled).
+    pub(super) fn terminal_chord_prefix_has_skip_shell_candidate(
+        &mut self,
+        pending: &[KeyCombo],
+    ) -> bool {
+        self.refresh_terminal_skip_shell_cache();
+        if self.terminal_wiring.send_keybindings_to_shell || !self.terminal_wiring.allow_chords {
+            return false;
+        }
+        let last_scan = self.pending_hardware_scan_code.as_deref();
+        for (binding, _) in self.keybindings.active_keybindings() {
+            let seq = binding.chord.sequence();
+            if seq.len() <= pending.len() {
+                continue;
+            }
+            let prefix_matches = seq.iter().zip(pending.iter()).enumerate().all(|(i, (b, p))| {
+                let scan = if i + 1 == pending.len() {
+                    last_scan
+                } else {
+                    None
+                };
+                b.matches_input(p, scan)
+            });
+            if !prefix_matches {
+                continue;
+            }
+            if binding
+                .when
+                .as_ref()
+                .is_some_and(|w| !w.evaluate(&self.context_keys))
+            {
+                continue;
+            }
+            if self.terminal_wiring.should_skip_shell(&binding.command)
+                && self.is_command_enabled(&binding.command)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Open a visible QuickInput input box (`local:terminal.rename`) prefilled with the active
+    /// terminal's display title, matching VS Code's `workbench.action.terminal.rename`.
+    /// Submitting an empty string resets the terminal title back to its default shell title.
+    pub(super) fn prompt_rename_active_terminal(&mut self) {
+        let editor_term_id = (self.view.focused_region == FocusedRegion::Editor)
+            .then(|| {
+                self.view
+                    .editor_area
+                    .model
+                    .current_group_ref()
+                    .active_tab()
+                    .and_then(|t| terminal_id_from_editor_uri(&t.uri))
+                    .map(str::to_string)
+            })
+            .flatten();
+
+        let (target, show_panel) = if let Some(tid) = editor_term_id {
+            let info = self
+                .view
+                .terminal_panel
+                .manager
+                .terminal(&tid)
+                .map(|t| (t.id.clone(), t.display_title().to_string()));
+            (info, false)
+        } else {
+            let info = self
+                .view
+                .terminal_panel
+                .manager
+                .active_terminal()
+                .map(|t| (t.id.clone(), t.display_title().to_string()));
+            (info, true)
+        };
+
+        let Some((terminal_id, title)) = target else {
+            return;
+        };
+        // Clear any stale inline sidebar rename so it cannot interfere after the prompt closes.
+        self.view.terminal_panel.tabs_sidebar.cancel_rename();
+        if show_panel {
+            self.view.layout.mutate(|l| {
+                l.panel_visible = true;
+                l.set_panel_tab("terminal");
+            });
+            self.view.focused_region = FocusedRegion::Panel;
+            self.view.secondary_sidebar_focused = false;
+        }
+        self.pending_local_prompt = Some(PendingLocalPrompt::TerminalRenameInput { terminal_id });
+        self.view.prompt_overlay.open_local_input_box(
+            "local:terminal.rename",
+            Some("Rename Terminal".to_string()),
+            Some("Enter terminal name".to_string()),
+            Some("Leave empty to reset to default".to_string()),
+            Some(title),
+        );
+        self.sync_focus_context_keys();
     }
 
     /// Synchronize the active workbench theme's ANSI 16-color palette into `TerminalPanelView`.

@@ -24,12 +24,15 @@ pub(super) struct PendingCloses {
     tabs: VecDeque<(usize, String)>,
     /// Tab to bring back to the front once done.
     keep_active: Option<(usize, String)>,
+    /// Collapse any remaining extra empty editor groups once `tabs` drains without cancellation.
+    collapse_empty_groups: bool,
 }
 
 /// What goes on once the prompt about several files is answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AfterSaveAll {
     CloseAllEditors,
+    CloseAllGroups,
     CloseWindow,
     Quit,
 }
@@ -54,6 +57,7 @@ impl WorkbenchWindow {
         self.pending_closes = PendingCloses {
             tabs: tabs.into(),
             keep_active,
+            collapse_empty_groups: false,
         };
         self.continue_closing();
     }
@@ -179,6 +183,25 @@ impl WorkbenchWindow {
         }
     }
 
+    /// "Close All Editor Groups" (`workbench.action.closeAllGroups`): prompts once for any
+    /// unsaved files across all groups, then closes all editors and collapses all extra groups
+    /// down to a single empty group.
+    pub(super) fn close_all_groups(&mut self) {
+        let mut unsaved = Vec::new();
+        if self.confirm_dirty_close {
+            for (group_id, uri) in self.unsaved_tabs() {
+                if !(self.auto_saves(&uri, false) && self.save_tab(group_id, &uri)) {
+                    unsaved.push((group_id, uri));
+                }
+            }
+        }
+        if unsaved.is_empty() {
+            self.close_every_tab_and_groups();
+        } else {
+            self.show_save_all_prompt(unsaved, AfterSaveAll::CloseAllGroups);
+        }
+    }
+
     /// Whether the window may close now. Otherwise a prompt is up, and answering it asks
     /// the app to close again through `pending_window_close_request`, or through
     /// `pending_quit_request` when `quitting`.
@@ -271,7 +294,10 @@ impl WorkbenchWindow {
             Some("Save" | "Save All") => {
                 // A window stays open at the first file that is not saved. "Close All"
                 // tries them all, then asks again about each one still unsaved.
-                let closing_editors = prompt.then == AfterSaveAll::CloseAllEditors;
+                let closing_editors = matches!(
+                    prompt.then,
+                    AfterSaveAll::CloseAllEditors | AfterSaveAll::CloseAllGroups
+                );
                 for (group_id, uri) in &prompt.unsaved {
                     if !self.save_tab(*group_id, uri) && !closing_editors {
                         return;
@@ -287,6 +313,7 @@ impl WorkbenchWindow {
         }
         match prompt.then {
             AfterSaveAll::CloseAllEditors => self.close_every_tab(),
+            AfterSaveAll::CloseAllGroups => self.close_every_tab_and_groups(),
             AfterSaveAll::CloseWindow => self.pending_window_close_request = true,
             AfterSaveAll::Quit => self.pending_quit_request = true,
         }
@@ -307,6 +334,39 @@ impl WorkbenchWindow {
         }
     }
 
+    fn close_every_tab_and_groups(&mut self) {
+        let tabs: Vec<(usize, String)> = self
+            .view
+            .editor_area
+            .model
+            .groups
+            .iter()
+            .flat_map(|g| g.tabs.iter().map(|t| (g.id, t.uri.clone())))
+            .collect();
+        self.view.editor_area.clear_context_menu_tab();
+        self.view.focused_region = FocusedRegion::Editor;
+        self.view.secondary_sidebar_focused = false;
+        if tabs.is_empty() {
+            self.view.editor_area.collapse_extra_empty_groups();
+            self.sync_closed_webview_panels();
+            self.sync_document_lifecycle();
+            self.view
+                .editor_area
+                .sync_breadcrumbs(Some(&self.view.workspace));
+        } else {
+            self.save_all_prompt = None;
+            self.view
+                .notifications
+                .dismiss_local(&prompt_id(SAVE_ALL_PROMPT));
+            self.pending_closes = PendingCloses {
+                tabs: tabs.into(),
+                keep_active: None,
+                collapse_empty_groups: true,
+            };
+            self.continue_closing();
+        }
+    }
+
     fn continue_closing(&mut self) {
         while let Some((group_id, uri)) = self.pending_closes.tabs.front().cloned() {
             let must_ask = self.confirm_dirty_close
@@ -319,6 +379,10 @@ impl WorkbenchWindow {
             self.pending_closes.tabs.pop_front();
         }
         if self.pending_closes.tabs.is_empty() {
+            if self.pending_closes.collapse_empty_groups {
+                self.pending_closes.collapse_empty_groups = false;
+                self.view.editor_area.collapse_extra_empty_groups();
+            }
             if let Some((group_id, uri)) = self.pending_closes.keep_active.take() {
                 self.focus_tab(group_id, &uri);
             }

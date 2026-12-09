@@ -2326,6 +2326,521 @@ impl EditorView {
         self.jump_to_position_and_unfold(position);
         true
     }
+
+    /// `editor.action.nextSelectionMatchFindAction` (`Ctrl+F3`):
+    /// uses the primary selection (or selects/seeds the word under an empty cursor),
+    /// seeds `find_replace.query`, and moves the selection to the next occurrence,
+    /// wrapping around document boundaries.
+    pub fn next_selection_match_find(&mut self) -> bool {
+        self.selection_match_find(true)
+    }
+
+    /// `editor.action.previousSelectionMatchFindAction` (`Ctrl+Shift+F3`):
+    /// backward counterpart to [`Self::next_selection_match_find`].
+    pub fn previous_selection_match_find(&mut self) -> bool {
+        self.selection_match_find(false)
+    }
+
+    fn selection_match_find(&mut self, forward: bool) -> bool {
+        let before = self.cursor_state.selections.clone();
+        let primary = self.cursor_state.primary().clone();
+        let was_empty = primary.is_empty();
+        let (sel_start, sel_end) = if was_empty {
+            let Some((ws, we)) = self.strict_word_range_at(primary.active) else {
+                return false;
+            };
+            (ws, we)
+        } else {
+            (primary.start(), primary.end())
+        };
+
+        let (s_off, e_off, needle) = {
+            let buf = self.buffer.read();
+            let so = buf.position_to_offset(sel_start.line, sel_start.column);
+            let eo = buf.position_to_offset(sel_end.line, sel_end.column);
+            let (lo, hi) = if so <= eo { (so, eo) } else { (eo, so) };
+            (lo, hi, buf.get_range(lo, hi))
+        };
+        if needle.is_empty() {
+            return false;
+        }
+
+        let seeded_query = if self.find_replace.is_regex {
+            if needle.contains('\n') {
+                needle
+                    .replace("\r\n", "\n")
+                    .split('\n')
+                    .map(regex::escape)
+                    .collect::<Vec<_>>()
+                    .join(r"\r?\n")
+            } else {
+                regex::escape(&needle)
+            }
+        } else {
+            needle
+        };
+
+        if !self.find_replace.is_visible {
+            self.find_replace.find_in_selection = false;
+            self.find_replace.selection_scope = None;
+        }
+        self.find_replace.query = seeded_query;
+        self.find_replace
+            .find_input
+            .select_all(&self.find_replace.query);
+        self.find_replace.search_origin_offset = s_off;
+        {
+            let buf = self.buffer.read();
+            self.find_replace.compute_matches(&buf);
+        }
+
+        if self.find_replace.matches.is_empty() {
+            if was_empty {
+                self.push_selection_history(before);
+                self.cursor_state.clear_secondary_cursors();
+                *self.cursor_state.primary_mut() = Selection::new(sel_start, sel_end);
+                self.reveal_range(Range::new(sel_start, sel_end), 0);
+                return true;
+            }
+            return false;
+        }
+
+        let target_idx = if forward {
+            self.find_replace
+                .matches
+                .iter()
+                .position(|m| m.start_offset >= e_off)
+                .unwrap_or(0)
+        } else {
+            self.find_replace
+                .matches
+                .iter()
+                .rposition(|m| m.end_offset <= s_off)
+                .unwrap_or(self.find_replace.matches.len() - 1)
+        };
+
+        self.push_selection_history(before);
+        self.find_replace.current_match = Some(target_idx);
+        self.find_replace.search_origin_offset = self.find_replace.matches[target_idx].start_offset;
+        let target_range = self.find_replace.matches[target_idx].range;
+        self.jump_to_find_match(target_idx);
+        self.reveal_range(target_range, 0);
+        true
+    }
+
+    /// `editor.action.inPlaceReplace.up` (`Ctrl+Shift+,`): replaces the token under the
+    /// primary cursor/selection with the next value (`up = true`, matching VS Code's
+    /// `navigateValueSet(..., true)`). Undoable and re-selects the replaced text.
+    pub fn in_place_replace_up(&mut self) -> bool {
+        self.in_place_replace(true)
+    }
+
+    /// `editor.action.inPlaceReplace.down` (`Ctrl+Shift+.`): replaces the token under the
+    /// primary cursor/selection with the previous value (`up = false`, matching VS Code's
+    /// `navigateValueSet(..., false)`). Undoable and re-selects the replaced text.
+    pub fn in_place_replace_down(&mut self) -> bool {
+        self.in_place_replace(false)
+    }
+
+    /// Replace the token under the primary cursor or current selection using built-in
+    /// smart value sets (preserving lowercase / Title / UPPER casing), CSS units, or
+    /// integer increment (`up = true`) / decrement (`up = false`).
+    pub fn in_place_replace(&mut self, up: bool) -> bool {
+        if self.is_read_only {
+            return false;
+        }
+        let Some((start_off, end_off, replacement)) = self.resolve_in_place_replacement(up) else {
+            return false;
+        };
+        self.preferred_visual_col = None;
+        self.auto_closed_offsets.clear();
+        self.undo_stack.push_undo_stop();
+        let new_end_off = start_off + replacement.len();
+        if !self.apply_offset_edits(vec![(start_off, end_off, replacement)]) {
+            return false;
+        }
+        let (start_pos, end_pos) = {
+            let buf = self.buffer.read();
+            let (sl, sc) = buf.offset_to_position(start_off.min(buf.len()));
+            let (el, ec) = buf.offset_to_position(new_end_off.min(buf.len()));
+            (Position::new(sl, sc), Position::new(el, ec))
+        };
+        self.cursor_state.clear_secondary_cursors();
+        *self.cursor_state.primary_mut() = Selection::new(start_pos, end_pos);
+        if let Some(Some(snap)) = self.cursor_undo_snapshots.last_mut() {
+            snap.post_sels = self.cursor_state.selections.clone();
+        }
+        self.reveal_range(Range::new(start_pos, end_pos), 0);
+        true
+    }
+
+    fn resolve_in_place_replacement(&self, up: bool) -> Option<(usize, usize, String)> {
+        let primary = self.cursor_state.primary().clone();
+        if !primary.is_empty() {
+            let s = primary.start();
+            let e = primary.end();
+            let (lo, hi, selected) = {
+                let buf = self.buffer.read();
+                let so = buf.position_to_offset(s.line, s.column);
+                let eo = buf.position_to_offset(e.line, e.column);
+                let (lo, hi) = if so <= eo { (so, eo) } else { (eo, so) };
+                (lo, hi, buf.get_range(lo, hi))
+            };
+            if let Some(rep) = navigate_in_place_token(&selected, up) {
+                return Some((lo, hi, rep));
+            }
+            if let Some((digits_len, next_num)) = navigate_signed_css_number(&selected, up) {
+                return Some((lo, lo + digits_len, next_num));
+            }
+            // Fall back to the enclosing word only when the selection lies within one word.
+            if s.line == e.line {
+                if let Some((ws, we)) = self.strict_word_range_at(s) {
+                    if ws <= s && e <= we {
+                        return self.resolve_in_place_word_at(primary.active, ws, we, up);
+                    }
+                }
+            }
+            return None;
+        }
+        let pos = primary.active;
+        let (ws, we) = self.strict_word_range_at(pos)?;
+        self.resolve_in_place_word_at(pos, ws, we, up)
+    }
+
+    fn resolve_in_place_word_at(
+        &self,
+        cursor: Position,
+        ws: Position,
+        we: Position,
+        up: bool,
+    ) -> Option<(usize, usize, String)> {
+        let buf = self.buffer.read();
+        let (line_start_off, _) = buf.get_line_offsets(ws.line)?;
+        let line_content = buf.get_line_content(ws.line)?;
+        let w_start = utf16_col_to_byte_offset(&line_content, ws.column);
+        let w_end = utf16_col_to_byte_offset(&line_content, we.column);
+        let cursor_byte = utf16_col_to_byte_offset(&line_content, cursor.column);
+        let word = line_content.get(w_start..w_end)?;
+
+        if !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit()) {
+            let span_start = unary_minus_span_start(&line_content, w_start);
+            let num_str = &line_content[span_start..w_end];
+            if let Some(rep) = navigate_integer(num_str, up) {
+                return Some((line_start_off + span_start, line_start_off + w_end, rep));
+            }
+        }
+        if let Some(rep) = navigate_value_set(word, up) {
+            return Some((line_start_off + w_start, line_start_off + w_end, rep));
+        }
+        if let Some((digits_len, unit)) = split_digits_and_css_unit(word) {
+            if cursor_byte > w_start + digits_len {
+                if let Some(next_unit) = navigate_css_unit(unit, up) {
+                    return Some((
+                        line_start_off + w_start + digits_len,
+                        line_start_off + w_end,
+                        next_unit,
+                    ));
+                }
+            } else {
+                let span_start = unary_minus_span_start(&line_content, w_start);
+                let num_str = &line_content[span_start..w_start + digits_len];
+                if let Some(next_num) = navigate_integer(num_str, up) {
+                    return Some((
+                        line_start_off + span_start,
+                        line_start_off + w_start + digits_len,
+                        next_num,
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    /// `editor.action.setSelectionAnchor` (`Ctrl+K Ctrl+B`): record the primary cursor's
+    /// active position as the selection anchor, returning the clamped position.
+    pub fn set_selection_anchor(&mut self) -> Position {
+        let buf = self.buffer.read();
+        let pos = clamp_position_to_buffer(&buf, self.primary_position());
+        let off = buf.align_crlf_start(buf.position_to_offset(pos.line, pos.column));
+        self.selection_anchor_offset = Some(off);
+        let (line, col) = buf.offset_to_position(off);
+        Position::new(line, col)
+    }
+
+    /// Current selection anchor position (clamped to current buffer bounds), if set.
+    pub fn selection_anchor(&self) -> Option<Position> {
+        let off = self.selection_anchor_offset?;
+        let buf = self.buffer.read();
+        let safe = buf.align_crlf_start(buf.floor_char_boundary(off.min(buf.len())));
+        let (line, col) = buf.offset_to_position(safe);
+        Some(Position::new(line, col))
+    }
+
+    /// Returns `true` when a selection anchor is currently active.
+    pub fn has_selection_anchor(&self) -> bool {
+        self.selection_anchor_offset.is_some()
+    }
+
+    /// `editor.action.cancelSelectionAnchor`: clear the active selection anchor.
+    /// Returns `true` if an anchor was set.
+    pub fn cancel_selection_anchor(&mut self) -> bool {
+        self.selection_anchor_offset.take().is_some()
+    }
+
+    /// `editor.action.selectFromAnchorToCursor`: select from the stored anchor to the
+    /// primary cursor's active position (preserving direction). Returns `false` if no
+    /// anchor is set.
+    pub fn select_from_anchor_to_cursor(&mut self) -> bool {
+        let Some(anchor) = self.selection_anchor() else {
+            return false;
+        };
+        let active = {
+            let buf = self.buffer.read();
+            clamp_position_to_buffer(&buf, self.primary_position())
+        };
+        let before = self.cursor_state.selections.clone();
+        self.push_selection_history(before);
+        self.cursor_state.clear_secondary_cursors();
+        *self.cursor_state.primary_mut() = Selection::new(anchor, active);
+        self.reveal_range(Range::new(anchor.min(active), anchor.max(active)), 0);
+        true
+    }
+
+    /// `editor.action.goToSelectionAnchor`: move the primary cursor to the stored anchor,
+    /// unfolding any collapsed range containing it. Returns `false` if no anchor is set.
+    pub fn go_to_selection_anchor(&mut self) -> bool {
+        let Some(anchor) = self.selection_anchor() else {
+            return false;
+        };
+        let before = self.cursor_state.selections.clone();
+        self.push_selection_history(before);
+        self.jump_to_position_and_unfold(anchor);
+        true
+    }
+}
+
+const CSS_UNIT_VALUE_SET: &[&str] = &["px", "em", "rem", "vh", "vw", "pt", "cm", "mm", "%"];
+
+const IN_PLACE_VALUE_SETS: &[&[&str]] = &[
+    &["true", "false"],
+    &["yes", "no"],
+    &["on", "off"],
+    &["public", "protected", "private"],
+    &["let", "const", "var"],
+    &["string", "number", "boolean"],
+    &["up", "down"],
+    &["left", "right"],
+    &["top", "bottom"],
+    &["width", "height"],
+    &["min", "max"],
+    &[
+        "monday",
+        "tuesday",
+        "wednesday",
+        "thursday",
+        "friday",
+        "saturday",
+        "sunday",
+    ],
+    &["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+    &[
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
+    ],
+    &[
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ],
+    CSS_UNIT_VALUE_SET,
+];
+
+fn apply_token_case(original: &str, lowercase_replacement: &str) -> Option<String> {
+    if !original.is_ascii() {
+        return None;
+    }
+    let mut alpha_count = 0usize;
+    let mut upper_count = 0usize;
+    let mut first_is_upper = false;
+    for (idx, b) in original.bytes().enumerate() {
+        if b.is_ascii_alphabetic() {
+            alpha_count += 1;
+            if b.is_ascii_uppercase() {
+                upper_count += 1;
+                if idx == 0 {
+                    first_is_upper = true;
+                }
+            }
+        }
+    }
+    if alpha_count == 0 || upper_count == 0 {
+        return Some(lowercase_replacement.to_string());
+    }
+    if upper_count == alpha_count {
+        return Some(lowercase_replacement.to_ascii_uppercase());
+    }
+    if first_is_upper && upper_count == 1 {
+        let mut chars = lowercase_replacement.chars();
+        let first = chars.next()?;
+        let mut out = String::with_capacity(lowercase_replacement.len());
+        out.push(first.to_ascii_uppercase());
+        out.push_str(chars.as_str());
+        return Some(out);
+    }
+    None
+}
+
+fn cycle_in_set(set: &[&str], token: &str, up: bool) -> Option<String> {
+    if !token.is_ascii() || set.len() < 2 {
+        return None;
+    }
+    let idx = set.iter().position(|item| item.eq_ignore_ascii_case(token))?;
+    let next_idx = if up {
+        (idx + 1) % set.len()
+    } else {
+        (idx + set.len() - 1) % set.len()
+    };
+    let next = set[next_idx];
+    let cased = apply_token_case(token, next)?;
+    (cased != token).then_some(cased)
+}
+
+fn navigate_value_set(token: &str, up: bool) -> Option<String> {
+    for set in IN_PLACE_VALUE_SETS {
+        if let Some(rep) = cycle_in_set(set, token, up) {
+            return Some(rep);
+        }
+    }
+    None
+}
+
+fn navigate_css_unit(unit: &str, up: bool) -> Option<String> {
+    cycle_in_set(CSS_UNIT_VALUE_SET, unit, up)
+}
+
+fn navigate_integer(token: &str, up: bool) -> Option<String> {
+    if token.is_empty() {
+        return None;
+    }
+    let digits = token.strip_prefix('-').unwrap_or(token);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let value: i128 = token.parse().ok()?;
+    let next = if up {
+        value.checked_add(1)?
+    } else {
+        value.checked_sub(1)?
+    };
+    Some(next.to_string())
+}
+
+fn navigate_in_place_token(token: &str, up: bool) -> Option<String> {
+    if token.is_empty() || token.contains('\n') || token.contains('\r') {
+        return None;
+    }
+    navigate_value_set(token, up).or_else(|| navigate_integer(token, up))
+}
+
+fn split_digits_and_css_unit(token: &str) -> Option<(usize, &str)> {
+    let bytes = token.as_bytes();
+    let mut digits_len = 0usize;
+    while digits_len < bytes.len() && bytes[digits_len].is_ascii_digit() {
+        digits_len += 1;
+    }
+    if digits_len == 0 || digits_len == bytes.len() {
+        return None;
+    }
+    let unit = &token[digits_len..];
+    CSS_UNIT_VALUE_SET
+        .iter()
+        .any(|u| u.eq_ignore_ascii_case(unit))
+        .then_some((digits_len, unit))
+}
+
+fn navigate_signed_css_number(token: &str, up: bool) -> Option<(usize, String)> {
+    let sign_len = usize::from(token.starts_with('-'));
+    let (digits_len, _) = split_digits_and_css_unit(&token[sign_len..])?;
+    let total_num_len = sign_len + digits_len;
+    let next = navigate_integer(&token[..total_num_len], up)?;
+    Some((total_num_len, next))
+}
+
+fn is_unary_minus_preceder(ch: char) -> bool {
+    ch.is_whitespace()
+        || matches!(
+            ch,
+            '(' | '['
+                | '{'
+                | ','
+                | ';'
+                | ':'
+                | '='
+                | '+'
+                | '-'
+                | '*'
+                | '/'
+                | '%'
+                | '<'
+                | '>'
+                | '!'
+                | '&'
+                | '|'
+                | '?'
+                | '~'
+                | '^'
+        )
+}
+
+fn unary_minus_span_start(line_content: &str, word_start: usize) -> usize {
+    if word_start > 0 && line_content.as_bytes()[word_start - 1] == b'-' {
+        let preceded_by_unary_ctx = match line_content[..word_start - 1].chars().next_back() {
+            None => true,
+            Some(ch) => is_unary_minus_preceder(ch),
+        };
+        if preceded_by_unary_ctx {
+            return word_start - 1;
+        }
+    }
+    word_start
+}
+
+#[inline]
+pub(super) fn adjust_anchor_offset_for_byte_edits(
+    anchor: &mut Option<usize>,
+    applied_byte_edits: &[(usize, usize, String)],
+    buf: &PieceTable,
+) {
+    let Some(mut off) = *anchor else {
+        return;
+    };
+    for (start, del_len, new_text) in applied_byte_edits {
+        let start = *start;
+        let del_len = *del_len;
+        let ins_len = new_text.len();
+        let end = start.saturating_add(del_len);
+        if off > end || (off == end && del_len > 0) {
+            off = off.saturating_sub(del_len).saturating_add(ins_len);
+        } else if off >= start && del_len > 0 {
+            off = start;
+        }
+    }
+    *anchor = Some(buf.align_crlf_start(buf.floor_char_boundary(off.min(buf.len()))));
+}
+
+#[inline]
+pub(super) fn clamp_anchor_offset(anchor: &mut Option<usize>, buf: &PieceTable) {
+    if let Some(off) = *anchor {
+        *anchor = Some(buf.align_crlf_start(buf.floor_char_boundary(off.min(buf.len()))));
+    }
 }
 
 fn split_identifier_words(input: &str) -> Vec<String> {
@@ -2665,5 +3180,323 @@ mod tests {
         );
         assert_eq!(res, EventResult::Ignored);
         assert_eq!(view.text(), "hello\nworld");
+    }
+
+    #[test]
+    fn test_selection_match_find_seeds_word_advances_and_wraps() {
+        let mut view = editor("alpha beta alpha gamma alpha");
+        // Empty cursor inside first "alpha" seeds query and jumps to second "alpha".
+        view.set_primary_position(Position::new(0, 2));
+        assert!(view.next_selection_match_find());
+        assert_eq!(view.find_replace.query, "alpha");
+        assert!(!view.find_replace.is_visible);
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 11));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 16));
+
+        // Non-empty selection advances to third "alpha", then wraps back to first.
+        assert!(view.next_selection_match_find());
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 23));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 28));
+        assert!(view.next_selection_match_find());
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 5));
+
+        // Previous wraps backwards from first to third, then moves to second.
+        assert!(view.previous_selection_match_find());
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 23));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 28));
+        assert!(view.previous_selection_match_find());
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 11));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 16));
+
+        // Subsequent find_next / find_prev reuses seeded search state.
+        assert!(view.find_next());
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 23));
+    }
+
+    #[test]
+    fn test_selection_match_find_single_occurrence_multiline_and_whitespace() {
+        // Single occurrence wraps and selects the word under cursor.
+        let mut single = editor("unique word");
+        single.set_primary_position(Position::new(0, 3));
+        assert!(single.next_selection_match_find());
+        assert_eq!(single.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(single.cursor_state.primary().end(), Position::new(0, 6));
+
+        // Multi-line selection navigates and wraps cleanly.
+        let mut multi = editor("foo\nbar\nbaz\nfoo\nbar");
+        select(&mut multi, (0, 0), (1, 3));
+        assert!(multi.next_selection_match_find());
+        assert_eq!(multi.cursor_state.primary().start(), Position::new(3, 0));
+        assert_eq!(multi.cursor_state.primary().end(), Position::new(4, 3));
+        assert!(multi.previous_selection_match_find());
+        assert_eq!(multi.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(multi.cursor_state.primary().end(), Position::new(1, 3));
+
+        // Regex mode escapes metacharacters from selected code.
+        let mut re_view = editor("fn(a+b) and fn(a+b)");
+        re_view.find_replace.is_regex = true;
+        select(&mut re_view, (0, 0), (0, 7));
+        assert!(re_view.next_selection_match_find());
+        assert!(re_view.find_replace.error.is_none());
+        assert_eq!(re_view.cursor_state.primary().start(), Position::new(0, 12));
+        assert_eq!(re_view.cursor_state.primary().end(), Position::new(0, 19));
+
+        // Empty document and whitespace-only cursor positions return false without panicking.
+        let mut empty = editor("");
+        assert!(!empty.next_selection_match_find());
+        assert!(!empty.previous_selection_match_find());
+
+        let mut ws = editor("   \n   ");
+        ws.set_primary_position(Position::new(0, 1));
+        assert!(!ws.next_selection_match_find());
+        assert!(!ws.previous_selection_match_find());
+        assert_eq!(ws.primary_position(), Position::new(0, 1));
+
+        // Off-screen match scrolls into view.
+        let mut lines = String::new();
+        for i in 0..60 {
+            if i == 0 || i == 55 {
+                lines.push_str("needle\n");
+            } else {
+                lines.push_str("filler\n");
+            }
+        }
+        let mut scrolled = editor(&lines);
+        scrolled.set_primary_position(Position::new(0, 2));
+        assert!(scrolled.next_selection_match_find());
+        assert_eq!(scrolled.cursor_state.primary().start().line, 55);
+        assert!(scrolled.scroll_top > 0.0);
+    }
+
+    #[test]
+    fn test_in_place_replace_value_sets_case_direction_and_undo() {
+        // Value set direction: up = next value, down = previous value (VS Code navigateValueSet).
+        let mut view = editor("public let flag = True; // January Jan Monday");
+        view.set_primary_position(Position::new(0, 2)); // "public"
+        assert!(view.in_place_replace_up());
+        assert!(view.text().starts_with("protected "));
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 9));
+
+        assert!(view.in_place_replace_up());
+        assert!(view.text().starts_with("private "));
+        assert!(view.in_place_replace_down());
+        assert!(view.text().starts_with("protected "));
+
+        // Undo reverts replacement cleanly and redo restores it with selection.
+        assert!(view.undo());
+        assert!(view.text().starts_with("private "));
+        assert!(view.undo());
+        assert!(view.text().starts_with("protected "));
+        assert!(view.undo());
+        assert!(view.text().starts_with("public "));
+        assert!(view.redo());
+        assert!(view.text().starts_with("protected "));
+        assert_eq!(view.cursor_state.primary().start(), Position::new(0, 0));
+        assert_eq!(view.cursor_state.primary().end(), Position::new(0, 9));
+
+        // Title and UPPER case preservation + month/day/boolean cycling.
+        let mut title = editor("True FALSE January Jan Monday");
+        title.set_primary_position(Position::new(0, 1));
+        assert!(title.in_place_replace_up());
+        assert!(title.text().starts_with("False "));
+
+        title.set_primary_position(Position::new(0, 7));
+        assert!(title.in_place_replace_down());
+        assert!(title.text().starts_with("False TRUE "));
+
+        title.set_primary_position(Position::new(0, 13)); // "January"
+        assert!(title.in_place_replace_down());
+        assert!(title.text().contains("December "));
+
+        let jan_col = title.text().find("Jan").unwrap();
+        title.set_primary_position(Position::new(0, jan_col + 1));
+        assert!(title.in_place_replace_up());
+        assert!(title.text().contains("Feb "));
+
+        let mon_col = title.text().find("Monday").unwrap();
+        title.set_primary_position(Position::new(0, mon_col + 1));
+        assert!(title.in_place_replace_down());
+        assert!(title.text().ends_with("Sunday"));
+    }
+
+    #[test]
+    fn test_in_place_replace_numbers_css_units_and_guards() {
+        let mut nums = editor("let a = 0; let b = -5; width: 10px;");
+        nums.set_primary_position(Position::new(0, 8)); // "0"
+        assert!(nums.in_place_replace_down());
+        assert!(nums.text().starts_with("let a = -1;"));
+        assert!(nums.in_place_replace_up());
+        assert!(nums.text().starts_with("let a = 0;"));
+        assert!(nums.in_place_replace_up());
+        assert!(nums.text().starts_with("let a = 1;"));
+
+        // Unary minus on "-5"
+        let five_col = nums.text().find('5').unwrap();
+        nums.set_primary_position(Position::new(0, five_col));
+        assert!(nums.in_place_replace_up());
+        assert!(nums.text().contains("let b = -4;"));
+
+        // CSS value: cursor on digits increments number; cursor on unit cycles unit.
+        let ten_col = nums.text().find("10px").unwrap();
+        nums.set_primary_position(Position::new(0, ten_col + 1));
+        assert!(nums.in_place_replace_up());
+        assert!(nums.text().contains("width: 11px;"));
+
+        let px_col = nums.text().find("px").unwrap();
+        nums.set_primary_position(Position::new(0, px_col + 1));
+        assert!(nums.in_place_replace_up());
+        assert!(nums.text().contains("width: 11em;"));
+
+        // Unknown token, whitespace, and read-only return false without touching buffer.
+        let mut unknown = editor("foobar   true");
+        unknown.set_primary_position(Position::new(0, 2));
+        assert!(!unknown.in_place_replace_up());
+        unknown.set_primary_position(Position::new(0, 7));
+        assert!(!unknown.in_place_replace_down());
+        unknown.is_read_only = true;
+        unknown.set_primary_position(Position::new(0, 10));
+        assert!(!unknown.in_place_replace_up());
+        assert_eq!(unknown.text(), "foobar   true");
+    }
+
+    #[test]
+    fn test_editor_view_folding_recursive_toggle_and_all_except() {
+        let src = "\
+fn outer() {
+    if a {
+        x();
+    }
+    if b {
+        y();
+    }
+}
+fn other() {
+    z();
+}";
+        let mut view = editor(src);
+        {
+            let buf = view.buffer.read();
+            view.folding_model.compute_from_buffer(&buf, Some("rust"));
+        }
+
+        // Toggle fold recursively on outer folds outer + both inner blocks, then unfolds all 3.
+        view.set_primary_position(Position::new(0, 0));
+        assert_eq!(view.toggle_fold_recursively_at_cursor(), 3);
+        assert!(view.folding_model.is_collapsed(0));
+        assert!(view.folding_model.is_collapsed(1));
+        assert!(view.folding_model.is_collapsed(4));
+        assert!(!view.folding_model.is_collapsed(8));
+
+        assert_eq!(view.toggle_fold_recursively_at_cursor(), 3);
+        assert!(!view.folding_model.has_collapsed());
+
+        // fold_all_except keeps cursor line (line 2 inside `if a`) and its ancestor (`outer`) open.
+        view.set_primary_position(Position::new(2, 8));
+        assert_eq!(view.fold_all_except(), 2);
+        assert!(!view.folding_model.is_collapsed(0));
+        assert!(!view.folding_model.is_collapsed(1));
+        assert!(view.folding_model.is_collapsed(4));
+        assert!(view.folding_model.is_collapsed(8));
+        assert!(!view.folding_model.is_line_hidden(2));
+
+        // unfold_all_except keeps collapsed region at cursor (`if b`) folded, unfolds `other`.
+        view.set_primary_position(Position::new(4, 4));
+        assert_eq!(view.unfold_all_except(), 1);
+        assert!(view.folding_model.is_collapsed(4));
+        assert!(!view.folding_model.is_collapsed(8));
+    }
+
+    #[test]
+    fn test_selection_anchor_tracks_edits_clamps_and_cancels() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::KeyEvent;
+
+        let mut view = editor("hello world\nsecond line");
+        assert!(!view.has_selection_anchor());
+        assert_eq!(view.selection_anchor(), None);
+
+        view.set_primary_position(Position::new(0, 6)); // before "world"
+        assert_eq!(view.set_selection_anchor(), Position::new(0, 6));
+        assert!(view.has_selection_anchor());
+
+        // Inserting strictly before anchor shifts anchor right.
+        view.set_primary_position(Position::new(0, 0));
+        view.insert_text("XX");
+        assert_eq!(view.selection_anchor(), Some(Position::new(0, 8)));
+
+        // Inserting at anchor keeps anchor on the left edge (extends selection forward).
+        view.set_primary_position(Position::new(0, 8));
+        view.insert_text("NEW ");
+        assert_eq!(view.selection_anchor(), Some(Position::new(0, 8)));
+        assert!(view.select_from_anchor_to_cursor());
+        assert_eq!(view.cursor_state.primary().anchor, Position::new(0, 8));
+        assert_eq!(view.cursor_state.primary().active, Position::new(0, 12));
+
+        // Deleting a span covering the anchor clamps it to the deletion start.
+        assert!(view.replace_byte_range(4, 15, ""));
+        assert_eq!(view.selection_anchor(), Some(Position::new(0, 4)));
+
+        // Reversing selection when cursor is before anchor preserves direction.
+        view.set_primary_position(Position::new(0, 1));
+        assert!(view.select_from_anchor_to_cursor());
+        assert_eq!(view.cursor_state.primary().anchor, Position::new(0, 4));
+        assert_eq!(view.cursor_state.primary().active, Position::new(0, 1));
+
+        // Navigating to anchor moves cursor there.
+        view.set_primary_position(Position::new(1, 5));
+        assert!(view.go_to_selection_anchor());
+        assert_eq!(view.primary_position(), Position::new(0, 4));
+
+        // Shrinking via undo clamps an anchor placed past the post-undo EOF safely.
+        view.set_primary_position(Position::new(1, 11));
+        view.insert_text(" trailing text");
+        let eof_anchor = view.set_selection_anchor();
+        assert_eq!(eof_anchor, Position::new(1, 25));
+        assert!(view.undo());
+        assert_eq!(view.selection_anchor(), Some(Position::new(1, 11)));
+
+        // Escape cancels active anchor.
+        let res = view.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            Rect::from_xywh(0.0, 0.0, 400.0, 200.0),
+        );
+        assert_eq!(res, EventResult::Consumed);
+        assert!(!view.has_selection_anchor());
+        assert!(!view.cancel_selection_anchor());
+    }
+
+    #[test]
+    fn test_primary_cursor_screen_position_tracks_caret_and_clamps() {
+        let mut view = editor("short\nsecond line here\nthird");
+        let bounds = Rect::from_xywh(100.0, 50.0, 500.0, 300.0);
+        let font = FontMetrics::default_monospace();
+
+        view.set_primary_position(Position::new(0, 0));
+        let p0 = view.primary_cursor_screen_position(bounds, &font).unwrap();
+        assert!(p0.x > bounds.min_x());
+        assert_eq!(p0.y, bounds.min_y() + font.line_height);
+
+        // Moves right with column and down with line, even when unfocused or find widget open.
+        view.is_focused = false;
+        view.find_replace.is_visible = true;
+        view.set_primary_position(Position::new(1, 6));
+        let p1 = view.primary_cursor_screen_position(bounds, &font).unwrap();
+        assert!(p1.x > p0.x);
+        assert!((p1.y - (bounds.min_y() + 2.0 * font.line_height)).abs() < 0.01);
+
+        // Cached variant reads last_render_bounds.
+        assert!(view.last_primary_cursor_screen_position().is_none());
+        *view.last_render_bounds.lock() = Some((bounds, font.clone()));
+        assert_eq!(view.last_primary_cursor_screen_position(), Some(p1));
+
+        // Zero-sized bounds returns None; tiny height clamps y inside bounds.
+        assert!(view
+            .primary_cursor_screen_position(Rect::zero(), &font)
+            .is_none());
+        let tiny = Rect::from_xywh(10.0, 20.0, 100.0, 4.0);
+        let ptiny = view.primary_cursor_screen_position(tiny, &font).unwrap();
+        assert!(ptiny.y <= tiny.max_y());
     }
 }

@@ -61,7 +61,7 @@
   {"key":"f1","command":"workbench.action.showCommands"},
   {"key":"ctrl+shift+p","command":"workbench.action.showCommands"},
   {"key":"ctrl+\\","command":"workbench.action.splitEditor"},
-  {"key":"ctrl+k ctrl+\\","command":"workbench.action.splitEditorDown"},
+  {"key":"ctrl+k ctrl+\\","command":"workbench.action.splitEditorOrthogonal"},
   {"key":"ctrl+shift+b","command":"workbench.action.tasks.build","when":"taskCommandsRegistered"},
   {"key":"ctrl+down","command":"workbench.action.terminal.focus","when":"accessibilityModeEnabled && accessibleViewOnLastLine && terminalHasBeenCreated && accessibleViewCurrentProviderId == 'terminal' || accessibilityModeEnabled && accessibleViewOnLastLine && terminalProcessSupported && accessibleViewCurrentProviderId == 'terminal'"},
   {"key":"ctrl+shift+`","command":"workbench.action.terminal.new","when":"terminalProcessSupported || terminalWebExtensionContributedProfile"},

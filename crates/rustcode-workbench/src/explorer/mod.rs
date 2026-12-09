@@ -1629,6 +1629,10 @@ pub struct FileExplorerView {
     pub open_editors: RwLock<Vec<OpenEditorEntry>>,
     pub show_open_editors: bool,
     pub open_editors_collapsed: bool,
+    /// Whether keyboard focus is currently placed inside the Open Editors section (`Ctrl+K E`).
+    pub open_editors_focused: bool,
+    /// Selected row index inside the Open Editors section while `open_editors_focused` is active.
+    pub selected_open_editor_index: Option<usize>,
     pub show_folders: bool,
     pub show_outline: bool,
     pub show_timeline: bool,
@@ -1682,6 +1686,8 @@ impl FileExplorerView {
             open_editors: RwLock::new(Vec::new()),
             show_open_editors: true,
             open_editors_collapsed: false,
+            open_editors_focused: false,
+            selected_open_editor_index: None,
             show_folders: true,
             show_outline: false,
             show_timeline: true,
@@ -1690,6 +1696,20 @@ impl FileExplorerView {
 
     pub fn take_extended_action(&mut self) -> Option<ExplorerExtendedAction> {
         self.last_extended_action.take()
+    }
+
+    /// Show, expand, and focus the Open Editors section (`workbench.files.action.focusOpenEditorsView`).
+    pub fn focus_open_editors(&mut self) {
+        self.show_open_editors = true;
+        self.open_editors_collapsed = false;
+        self.open_editors_focused = true;
+        let entries = self.open_editors.read();
+        if entries.is_empty() {
+            self.selected_open_editor_index = None;
+        } else {
+            let active = entries.iter().position(|e| e.active).unwrap_or(0);
+            self.selected_open_editor_index = Some(active);
+        }
     }
 
     pub fn set_trash_backend(&mut self, backend: Arc<dyn TrashBackend>) {
@@ -1811,6 +1831,7 @@ impl FileExplorerView {
                 }
             }
         }
+        self.open_editors_focused = false;
         true
     }
 
@@ -3513,9 +3534,19 @@ impl View for FileExplorerView {
                 false,
             );
         }
-        for (entry, rect) in &layout.open_rows {
-            if entry.active {
-                scene.push_finite_quad(Quad::new(*rect).with_background(theme.list_hover_bg));
+        for (row_idx, (entry, rect)) in layout.open_rows.iter().enumerate() {
+            let is_focused_row = self.open_editors_focused
+                && self.selected_open_editor_index == Some(row_idx);
+            if entry.active || is_focused_row {
+                let mut q = Quad::new(*rect).with_background(if is_focused_row {
+                    theme.list_active_selection_bg
+                } else {
+                    theme.list_hover_bg
+                });
+                if is_focused_row {
+                    q = q.with_border_edges(theme.activity_bar_active_border, Edges::all(1.0));
+                }
+                scene.push_finite_quad(q);
             }
             let mark = if entry.dirty {
                 "circle-filled"
@@ -4260,14 +4291,20 @@ impl View for FileExplorerView {
                 }
                 if layout.open_header_rect.contains(mouse.position) {
                     self.open_editors_collapsed = !self.open_editors_collapsed;
+                    if self.open_editors_collapsed {
+                        self.open_editors_focused = false;
+                    }
                     return EventResult::Consumed;
                 }
-                if let Some((entry, rect)) = layout
+                if let Some((row_idx, (entry, rect))) = layout
                     .open_rows
                     .iter()
-                    .find(|(_, r)| r.contains(mouse.position))
+                    .enumerate()
+                    .find(|(_, (_, r))| r.contains(mouse.position))
                 {
                     let uri = entry.uri.clone();
+                    self.open_editors_focused = true;
+                    self.selected_open_editor_index = Some(row_idx);
                     self.last_action = Some(if mouse.position.x < rect.min_x() + 26.0 {
                         ExplorerAction::CloseEditor(uri)
                     } else {
@@ -4275,6 +4312,7 @@ impl View for FileExplorerView {
                     });
                     return EventResult::Consumed;
                 }
+                self.open_editors_focused = false;
                 if layout.refresh_rect.contains(mouse.position) {
                     self.last_action = None;
                     self.model.refresh_from_disk();
@@ -4771,6 +4809,51 @@ impl View for FileExplorerView {
                     if let Some((view_id, node_id)) = target {
                         self.toggle_contributed_checkbox(&view_id, &node_id);
                         return EventResult::Consumed;
+                    }
+                }
+
+                // Open Editors section keyboard navigation (`Ctrl+K E` focus)
+                if self.open_editors_focused && self.show_open_editors && !self.open_editors_collapsed
+                {
+                    let entries = self.open_editors.read().clone();
+                    match key.key {
+                        KeyCode::Escape => {
+                            self.open_editors_focused = false;
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowDown if !entries.is_empty() => {
+                            let next = self
+                                .selected_open_editor_index
+                                .map_or(0, |i| (i + 1).min(entries.len() - 1));
+                            self.selected_open_editor_index = Some(next);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::ArrowUp if !entries.is_empty() => {
+                            let prev = self
+                                .selected_open_editor_index
+                                .map_or(0, |i| i.saturating_sub(1));
+                            self.selected_open_editor_index = Some(prev);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Home if !entries.is_empty() => {
+                            self.selected_open_editor_index = Some(0);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::End if !entries.is_empty() => {
+                            self.selected_open_editor_index = Some(entries.len() - 1);
+                            return EventResult::Consumed;
+                        }
+                        KeyCode::Enter if !entries.is_empty() => {
+                            let idx = self
+                                .selected_open_editor_index
+                                .unwrap_or(0)
+                                .min(entries.len() - 1);
+                            self.last_action = Some(ExplorerAction::ActivateEditor(
+                                entries[idx].uri.clone(),
+                            ));
+                            return EventResult::Consumed;
+                        }
+                        _ => {}
                     }
                 }
 

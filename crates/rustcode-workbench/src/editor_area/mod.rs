@@ -531,6 +531,7 @@ pub struct EditorArea {
     pub active_group: usize,
     pub grid: EditorGridNode,
     next_group_id: usize,
+    maximized_group: Option<usize>,
 }
 
 impl Default for EditorArea {
@@ -546,6 +547,7 @@ impl EditorArea {
             active_group: 0,
             grid: EditorGridNode::Leaf(0),
             next_group_id: 1,
+            maximized_group: None,
         }
     }
 
@@ -594,6 +596,7 @@ impl EditorArea {
             new_group.record_active_mru();
         }
 
+        self.maximized_group = None;
         Self::split_leaf_with_order(&mut self.grid, active_id, new_id, direction, insert_before);
         self.groups.push(new_group);
         self.active_group = self.groups.len() - 1;
@@ -632,6 +635,9 @@ impl EditorArea {
         let (next_grid, surviving_id) = Self::remove_leaf(&self.grid, group_id);
         self.grid = next_grid;
         self.groups.retain(|g| g.id != group_id);
+        if self.groups.len() <= 1 || self.maximized_group == Some(group_id) {
+            self.maximized_group = None;
+        }
 
         if let Some(target_id) = surviving_id {
             if let Some(idx) = self.group_index_by_id(target_id) {
@@ -747,12 +753,16 @@ impl EditorArea {
         ) {
             return None;
         }
+        self.maximized_group = None;
         self.groups.push(new_group);
         Some(new_id)
     }
 
     pub fn focus_group(&mut self, group_id: usize) -> bool {
         if let Some(idx) = self.group_index_by_id(group_id) {
+            if self.maximized_group.is_some_and(|m| m != group_id) {
+                self.maximized_group = None;
+            }
             self.active_group = idx;
             true
         } else {
@@ -761,7 +771,10 @@ impl EditorArea {
     }
 
     pub fn focus_group_index(&mut self, idx: usize) -> bool {
-        if idx < self.groups.len() {
+        if let Some(group_id) = self.groups.get(idx).map(|g| g.id) {
+            if self.maximized_group.is_some_and(|m| m != group_id) {
+                self.maximized_group = None;
+            }
             self.active_group = idx;
             true
         } else {
@@ -957,7 +970,162 @@ impl EditorArea {
             self.close_group(group_id);
         }
         let _ = self.build_empty_layout_from_single(first, preset);
+        self.maximized_group = None;
         self.focus_group(first)
+    }
+
+    /// ID of the currently maximized editor group, when multiple groups exist.
+    pub fn maximized_group_id(&self) -> Option<usize> {
+        let id = self.maximized_group?;
+        (self.groups.len() > 1 && self.group_by_id(id).is_some()).then_some(id)
+    }
+
+    /// Whether an editor group is currently maximized over its sibling groups.
+    pub fn is_group_maximized(&self) -> bool {
+        self.maximized_group_id().is_some()
+    }
+
+    /// Toggle maximize on the active editor group (`workbench.action.toggleMaximizeEditorGroup`).
+    /// Preserves the exact underlying split tree and ratios for restoration.
+    /// Returns `true` when the active group is now maximized, `false` when restored or single-group.
+    pub fn toggle_maximize_editor_group(&mut self) -> bool {
+        if self.groups.len() <= 1 {
+            self.maximized_group = None;
+            return false;
+        }
+        let active_id = self.active_group_id();
+        if self.maximized_group == Some(active_id) {
+            self.maximized_group = None;
+            false
+        } else {
+            self.maximized_group = Some(active_id);
+            true
+        }
+    }
+
+    /// Restore the split layout if a group is currently maximized.
+    pub fn unmaximize_editor_group(&mut self) -> bool {
+        self.maximized_group.take().is_some()
+    }
+
+    /// Equalize split sizes/weights across every contiguous horizontal and vertical split chain
+    /// (`workbench.action.evenEditorWidths`). Unmaximizes first if maximized.
+    pub fn even_editor_widths(&mut self) -> bool {
+        fn track_count(node: &EditorGridNode, dir: SplitDirection) -> usize {
+            match node {
+                EditorGridNode::Leaf(_) => 1,
+                EditorGridNode::Split {
+                    direction,
+                    first,
+                    second,
+                    ..
+                } if *direction == dir => track_count(first, dir) + track_count(second, dir),
+                EditorGridNode::Split { .. } => 1,
+            }
+        }
+        fn equalize(node: &mut EditorGridNode) -> bool {
+            match node {
+                EditorGridNode::Leaf(_) => false,
+                EditorGridNode::Split {
+                    direction,
+                    ratio,
+                    first,
+                    second,
+                } => {
+                    let first_tracks = track_count(first, *direction);
+                    let second_tracks = track_count(second, *direction);
+                    let target = first_tracks as f32 / (first_tracks + second_tracks) as f32;
+                    let mut changed = (*ratio - target).abs() > 1e-5;
+                    *ratio = target;
+                    changed |= equalize(first);
+                    changed |= equalize(second);
+                    changed
+                }
+            }
+        }
+        let was_max = self.maximized_group.take().is_some();
+        let changed = equalize(&mut self.grid);
+        was_max || changed
+    }
+
+    /// Flip horizontal and vertical split orientations across the editor grid
+    /// (`workbench.action.toggleEditorGroupLayout`). Unmaximizes first if maximized.
+    pub fn toggle_editor_group_layout(&mut self) -> bool {
+        fn flip(node: &mut EditorGridNode) -> bool {
+            match node {
+                EditorGridNode::Leaf(_) => false,
+                EditorGridNode::Split {
+                    direction,
+                    first,
+                    second,
+                    ..
+                } => {
+                    *direction = match *direction {
+                        SplitDirection::Horizontal => SplitDirection::Vertical,
+                        SplitDirection::Vertical => SplitDirection::Horizontal,
+                    };
+                    flip(first);
+                    flip(second);
+                    true
+                }
+            }
+        }
+        if self.groups.len() <= 1 {
+            self.maximized_group = None;
+            return false;
+        }
+        self.maximized_group = None;
+        flip(&mut self.grid)
+    }
+
+    /// Swap the active editor group with its immediate spatial neighbor in `direction`
+    /// (`workbench.action.moveActiveEditorGroupLeft/Right/Up/Down`), keeping it focused.
+    pub fn move_active_editor_group_with_bounds(
+        &mut self,
+        direction: GroupDirection,
+        bounds: Rect,
+    ) -> bool {
+        if self.groups.len() <= 1 {
+            return false;
+        }
+        let active_id = self.active_group_id();
+        let Some(target_id) = self.neighbor_group_for_source(active_id, direction, bounds) else {
+            return false;
+        };
+        self.maximized_group = None;
+        self.swap_group_positions(active_id, target_id);
+        true
+    }
+
+    pub fn move_active_editor_group(&mut self, direction: GroupDirection) -> bool {
+        self.move_active_editor_group_with_bounds(direction, normalized_grid_bounds())
+    }
+
+    /// Close all empty editor groups while keeping at least one group open.
+    /// Returns the number of groups closed.
+    pub fn collapse_extra_empty_groups(&mut self) -> usize {
+        let mut closed = 0;
+        loop {
+            if self.groups.len() <= 1 {
+                self.maximized_group = None;
+                break;
+            }
+            let active_id = self.active_group_id();
+            let candidate = self
+                .groups
+                .iter()
+                .find(|g| g.id != active_id && g.tabs.is_empty())
+                .or_else(|| self.groups.iter().find(|g| g.tabs.is_empty()))
+                .map(|g| g.id);
+            let Some(gid) = candidate else {
+                break;
+            };
+            if !self.close_group(gid) {
+                break;
+            }
+            closed += 1;
+        }
+        closed
     }
 
     fn build_empty_layout_from_single(
@@ -1198,7 +1366,7 @@ impl EditorArea {
         } else {
             normalized_grid_bounds()
         };
-        let rects = self.compute_group_rects(eff_bounds);
+        let rects = self.compute_unmaximized_group_rects(eff_bounds);
         let source = rects.iter().find(|(id, _)| *id == source_group)?.1;
         let overlap = |a0: f32, a1: f32, b0: f32, b1: f32| (a1.min(b1) - a0.max(b0)).max(0.0);
         rects
@@ -1455,13 +1623,24 @@ impl EditorArea {
         if !bounds.is_finite_positive() {
             return Vec::new();
         }
+        if let Some(max_id) = self.maximized_group_id() {
+            return vec![(max_id, bounds)];
+        }
+        self.compute_unmaximized_group_rects(bounds)
+    }
+
+    /// Compute group rectangles from the underlying split tree, ignoring any active maximize state.
+    pub fn compute_unmaximized_group_rects(&self, bounds: Rect) -> Vec<(usize, Rect)> {
+        if !bounds.is_finite_positive() {
+            return Vec::new();
+        }
         let mut rects = Vec::new();
         Self::collect_group_rects(&self.grid, bounds, &mut rects);
         rects
     }
 
     pub fn compute_sashes(&self, bounds: Rect) -> Vec<EditorSash> {
-        if !bounds.is_finite_positive() {
+        if !bounds.is_finite_positive() || self.maximized_group_id().is_some() {
             return Vec::new();
         }
         let mut sashes = Vec::new();
@@ -4409,6 +4588,130 @@ impl EditorAreaView {
 
     pub fn focus_down_group(&mut self) -> bool {
         self.focus_group_in_direction(GroupDirection::Down)
+    }
+
+    pub fn is_group_maximized(&self) -> bool {
+        self.model.is_group_maximized()
+    }
+
+    pub fn maximized_group_id(&self) -> Option<usize> {
+        self.model.maximized_group_id()
+    }
+
+    /// Toggle maximize on the active editor group (`workbench.action.toggleMaximizeEditorGroup`).
+    pub fn toggle_maximize_editor_group(&mut self) -> bool {
+        let maximized = self.model.toggle_maximize_editor_group();
+        self.active_sash_drag = None;
+        self.clear_hover();
+        self.sync_editor_focus();
+        self.sync_breadcrumbs(None);
+        maximized
+    }
+
+    /// Equalize widths/heights of all split editor groups (`workbench.action.evenEditorWidths`),
+    /// also resetting any active split-in-group ratios to `0.5`.
+    pub fn even_editor_widths(&mut self) -> bool {
+        let mut changed = self.model.even_editor_widths();
+        for split in self.split_in_group.values_mut() {
+            if (split.ratio - 0.5).abs() > 1e-5 {
+                split.ratio = 0.5;
+                changed = true;
+            }
+        }
+        if changed {
+            self.active_sash_drag = None;
+            self.clear_hover();
+        }
+        changed
+    }
+
+    /// Flip horizontal/vertical split orientation across the editor grid
+    /// (`workbench.action.toggleEditorGroupLayout`).
+    pub fn toggle_editor_group_layout(&mut self) -> bool {
+        let changed = self.model.toggle_editor_group_layout();
+        if changed {
+            self.active_sash_drag = None;
+            self.clear_hover();
+        }
+        changed
+    }
+
+    /// Swap the active editor group with its spatial neighbor in `direction`
+    /// (`workbench.action.moveActiveEditorGroupLeft/Right/Up/Down`).
+    pub fn move_active_editor_group(&mut self, direction: GroupDirection) -> bool {
+        let bounds = *self.last_bounds.read();
+        let moved = self
+            .model
+            .move_active_editor_group_with_bounds(direction, bounds);
+        if moved {
+            self.active_sash_drag = None;
+            self.clear_hover();
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+        }
+        moved
+    }
+
+    /// Collapse all empty split groups down to a single remaining group.
+    pub fn collapse_extra_empty_groups(&mut self) -> usize {
+        let closed = self.model.collapse_extra_empty_groups();
+        if closed > 0 {
+            self.active_sash_drag = None;
+            self.clear_hover();
+            self.clear_context_menu_tab();
+            self.retain_open_resources();
+            self.sync_editor_focus();
+            self.sync_breadcrumbs(None);
+        }
+        closed
+    }
+
+    /// Return the last rendered editor content rectangle for the active group (excluding tab bar
+    /// and breadcrumbs), if positive bounds have been recorded.
+    pub fn active_editor_content_rect(&self) -> Option<Rect> {
+        let bounds = *self.last_bounds.read();
+        if !bounds.is_finite_positive() {
+            return None;
+        }
+        let active_gid = self.model.active_group_id();
+        let (_, group_rect) = self
+            .model
+            .compute_group_rects(bounds)
+            .into_iter()
+            .find(|(id, _)| *id == active_gid)?;
+        let content = self.content_rect_for_group(active_gid, group_rect);
+        content.is_finite_positive().then_some(content)
+    }
+
+    /// Focus an unlocked adjacent group in `direction`, or split a new empty group there and
+    /// focus it (matching VS Code's `SIDE_GROUP` open target for Go to Definition to the Side).
+    pub fn focus_or_split_side_group(&mut self, direction: GroupDirection) -> usize {
+        let active_gid = self.model.active_group_id();
+        let bounds = *self.last_bounds.read();
+        if let Some(neighbor) = self.model.neighbor_group_in_direction(direction, bounds) {
+            if !self.model.is_group_locked(neighbor) {
+                self.focus_group(neighbor);
+                return neighbor;
+            }
+        }
+        let (split_dir, insert_before) = match direction {
+            GroupDirection::Left => (SplitDirection::Horizontal, true),
+            GroupDirection::Right => (SplitDirection::Horizontal, false),
+            GroupDirection::Up => (SplitDirection::Vertical, true),
+            GroupDirection::Down => (SplitDirection::Vertical, false),
+        };
+        if let Some(new_gid) = self
+            .model
+            .split_group_empty(active_gid, split_dir, insert_before)
+        {
+            self.ensure_group_breadcrumbs(new_gid);
+            self.active_sash_drag = None;
+            self.clear_hover();
+            self.focus_group(new_gid);
+            new_gid
+        } else {
+            active_gid
+        }
     }
 
     pub fn open_editor_at_index(&mut self, index: usize) -> bool {

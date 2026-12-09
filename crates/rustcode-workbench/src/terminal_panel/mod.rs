@@ -586,6 +586,9 @@ impl TerminalPanelView {
         if let Some(hide) = settings.tabs_hide_condition {
             self.tabs_sidebar.hide_condition = hide;
         }
+        if !self.tabs_sidebar_visible() {
+            self.tabs_sidebar.cancel_rename();
+        }
         if let Some(cos) = settings.copy_on_selection {
             self.copy_on_selection = cos;
         }
@@ -717,6 +720,7 @@ impl TerminalPanelView {
     pub fn toggle_tabs_sidebar(&mut self) -> bool {
         if self.tabs_sidebar_visible() {
             self.tabs_sidebar.enabled = false;
+            self.tabs_sidebar.cancel_rename();
         } else {
             self.tabs_sidebar.enabled = true;
             self.tabs_sidebar.hide_condition = TerminalTabsHideCondition::Never;
@@ -730,6 +734,12 @@ impl TerminalPanelView {
         let editor_count = self.manager.editor_terminals().len();
         self.tabs_sidebar
             .should_show(tab_count, pane_count, editor_count)
+    }
+
+    /// Returns `true` when the right-side Terminal Tabs sidebar is both visible under
+    /// `terminal.integrated.tabs.enabled`/`hideCondition` AND wide enough to be rendered.
+    pub fn tabs_sidebar_rendered(&self, bounds: Rect) -> bool {
+        self.tabs_sidebar_visible() && bounds.width() >= 340.0
     }
 
     /// Split active terminal vertically (top-to-bottom).
@@ -2424,8 +2434,7 @@ impl TerminalPanelView {
         }
 
         // Right-side Terminal Tabs sidebar (VS Code `hideCondition` default: hidden when single terminal).
-        let (pane_area_rect, sidebar_rect) =
-            if self.tabs_sidebar_visible() && body_rect.width() >= 340.0 {
+        let (pane_area_rect, sidebar_rect) = if self.tabs_sidebar_rendered(body_rect) {
                 let sw = self
                     .tabs_sidebar
                     .width
@@ -3810,13 +3819,15 @@ impl View for TerminalPanelView {
                                 }
                             }
                             TerminalClickTarget::SidebarBeginRename(tid) => {
-                                if let Some(title) = self
-                                    .manager
-                                    .terminal(&tid)
-                                    .map(|t| t.display_title().to_string())
-                                {
-                                    self.tabs_sidebar.begin_rename(tid, title);
-                                    self.is_focused = true;
+                                if self.tabs_sidebar_visible() && layout.sidebar_rect.is_some() {
+                                    if let Some(title) = self
+                                        .manager
+                                        .terminal(&tid)
+                                        .map(|t| t.display_title().to_string())
+                                    {
+                                        self.tabs_sidebar.begin_rename(tid, title);
+                                        self.is_focused = true;
+                                    }
                                 }
                             }
                             TerminalClickTarget::SidebarToggleAppearance(tid) => {
@@ -4138,27 +4149,33 @@ impl View for TerminalPanelView {
                 }
                 self.cursor_blink_visible = true;
 
-                // 1. Inline rename inside right-side Terminal Tabs sidebar
-                if let Some(rename_id) = self.tabs_sidebar.inline_rename_id.clone() {
-                    match key.key {
-                        KeyCode::Escape => {
-                            self.tabs_sidebar.cancel_rename();
-                        }
-                        KeyCode::Enter => {
-                            let buf = self.tabs_sidebar.inline_rename_buffer.clone();
-                            self.tabs_sidebar.cancel_rename();
-                            self.rename_terminal(&rename_id, Some(buf));
-                        }
-                        KeyCode::Backspace => {
-                            self.tabs_sidebar.inline_rename_buffer.pop();
-                        }
-                        _ => {
-                            if let Some(ch) = key_event_to_char(key) {
-                                self.tabs_sidebar.inline_rename_buffer.push(ch);
+                // 1. Inline rename inside right-side Terminal Tabs sidebar — only active when
+                // the sidebar is genuinely rendered (`tabs_sidebar_rendered(bounds)`), so a
+                // hidden rename buffer can never steal shell keys.
+                if self.tabs_sidebar.inline_rename_id.is_some() {
+                    if !self.tabs_sidebar_rendered(bounds) {
+                        self.tabs_sidebar.cancel_rename();
+                    } else if let Some(rename_id) = self.tabs_sidebar.inline_rename_id.clone() {
+                        match key.key {
+                            KeyCode::Escape => {
+                                self.tabs_sidebar.cancel_rename();
+                            }
+                            KeyCode::Enter => {
+                                let buf = self.tabs_sidebar.inline_rename_buffer.clone();
+                                self.tabs_sidebar.cancel_rename();
+                                self.rename_terminal(&rename_id, Some(buf));
+                            }
+                            KeyCode::Backspace => {
+                                self.tabs_sidebar.inline_rename_buffer.pop();
+                            }
+                            _ => {
+                                if let Some(ch) = key_event_to_char(key) {
+                                    self.tabs_sidebar.inline_rename_buffer.push(ch);
+                                }
                             }
                         }
+                        return EventResult::Consumed;
                     }
-                    return EventResult::Consumed;
                 }
 
                 // 2. Find in Terminal bar (`Ctrl+F`)
@@ -5785,5 +5802,68 @@ mod tests {
             Some("/workspace/src/main.rs")
         );
         assert_eq!(normalize_file_uri_to_path("https://example.com"), None);
+    }
+
+    #[test]
+    fn inline_rename_ignored_and_cancelled_when_tabs_sidebar_hidden() {
+        let mut panel = TerminalPanelView::empty();
+        let (tid, pty) = panel.create_extension_pty_terminal("ext-1", "bash", Some(24), Some(80));
+        panel.manager.set_active_terminal(&tid);
+        panel.is_focused = true;
+        let wide_bounds = Rect::from_xywh(0.0, 0.0, 900.0, 260.0);
+        let narrow_bounds = Rect::from_xywh(0.0, 0.0, 300.0, 260.0);
+
+        // Single terminal (default hideCondition = SingleTerminal): sidebar stays hidden even
+        // when begin_rename is called directly, and typed keys cancel rename and reach the PTY.
+        panel.tabs_sidebar.begin_rename(tid.clone(), "bash".to_string());
+        assert!(!panel.tabs_sidebar_visible());
+        assert!(!panel.tabs_sidebar_rendered(wide_bounds));
+        panel.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('x'), Modifiers::none())),
+            wide_bounds,
+        );
+        assert!(panel.tabs_sidebar.inline_rename_id.is_none());
+        assert_eq!(pty.drain_input().concat(), "x");
+        assert_eq!(panel.manager.terminal(&tid).unwrap().display_title(), "bash");
+
+        // Multi-terminal in a narrow panel (< 340 px): sidebar is not rendered, so inline rename
+        // must cancel and let keys pass through to the active PTY.
+        let _second = panel.create_extension_pty_terminal("ext-2", "zsh", Some(24), Some(80));
+        panel.manager.set_active_terminal(&tid);
+        assert!(panel.tabs_sidebar_visible());
+        assert!(!panel.tabs_sidebar_rendered(narrow_bounds));
+        panel.tabs_sidebar.begin_rename(tid.clone(), "bash".to_string());
+        panel.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('y'), Modifiers::none())),
+            narrow_bounds,
+        );
+        assert!(panel.tabs_sidebar.inline_rename_id.is_none());
+        assert_eq!(pty.drain_input().concat(), "y");
+
+        // Multi-terminal in a wide panel (>= 340 px): inline rename works normally.
+        assert!(panel.tabs_sidebar_rendered(wide_bounds));
+        panel.tabs_sidebar.begin_rename(tid.clone(), String::new());
+        for ch in "srv".chars() {
+            panel.handle_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                wide_bounds,
+            );
+        }
+        panel.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            wide_bounds,
+        );
+        assert!(pty.drain_input().is_empty());
+        assert_eq!(panel.manager.terminal(&tid).unwrap().display_title(), "srv");
+
+        // Toggling the sidebar off while an inline rename is open cancels it immediately.
+        panel.tabs_sidebar.begin_rename(tid.clone(), "srv".to_string());
+        assert!(!panel.toggle_tabs_sidebar());
+        assert!(panel.tabs_sidebar.inline_rename_id.is_none());
+        panel.handle_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('z'), Modifiers::none())),
+            wide_bounds,
+        );
+        assert_eq!(pty.drain_input().concat(), "z");
     }
 }

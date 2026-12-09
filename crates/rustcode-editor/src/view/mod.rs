@@ -460,6 +460,8 @@ pub struct EditorView {
     pending_quick_fix: Option<Position>,
     column_select_anchor: Option<(usize, usize)>,
     column_select_focus: Option<(usize, usize)>,
+    /// UTF-8 byte offset of the selection anchor (`editor.action.setSelectionAnchor`).
+    selection_anchor_offset: Option<usize>,
     pub workspace_folder: Option<std::path::PathBuf>,
     pub workspace_name: Option<String>,
     visual_layout_cache: Mutex<Option<CachedVisualLayout>>,
@@ -611,6 +613,7 @@ impl EditorView {
             pending_quick_fix: None,
             column_select_anchor: None,
             column_select_focus: None,
+            selection_anchor_offset: None,
             workspace_folder: None,
             workspace_name: None,
             visual_layout_cache: Mutex::new(None),
@@ -1374,14 +1377,15 @@ impl EditorView {
         )
     }
 
-    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
-        if !self.is_focused || !bounds.is_finite_positive() || !font.is_finite() {
+    fn primary_caret_rect_inner(
+        &self,
+        bounds: Rect,
+        font: &FontMetrics,
+        include_ime_preedit: bool,
+    ) -> Option<Rect> {
+        if !bounds.is_finite_positive() || !font.is_finite() || font.line_height <= 0.0 {
             return None;
         }
-        if self.find_replace.is_visible {
-            return self.find_replace.ime_cursor_area(bounds, font);
-        }
-
         let buf = self.buffer.read();
         let gutter_w = self.gutter_width(font);
         let max_wrap_cols = self.effective_wrap_columns(bounds, gutter_w, font);
@@ -1420,14 +1424,17 @@ impl EditorView {
         } else {
             self.scroll_left.clamp(0.0, 1_000_000.0)
         };
-        let preedit_w = self
-            .ime_composition
-            .as_ref()
-            .filter(|c| !c.text.is_empty())
-            .map_or(0.0, |c| {
-                let (_, sel_end) = c.selection_range();
-                font.line_prefix_width(&c.text, sel_end, self.tab_size)
-            });
+        let preedit_w = if include_ime_preedit {
+            self.ime_composition
+                .as_ref()
+                .filter(|c| !c.text.is_empty())
+                .map_or(0.0, |c| {
+                    let (_, sel_end) = c.selection_range();
+                    font.line_prefix_width(&c.text, sel_end, self.tab_size)
+                })
+        } else {
+            0.0
+        };
 
         let (code_min_x, _) = self.code_horizontal_span(bounds, gutter_w);
         let text_area_x = code_min_x + 8.0;
@@ -1444,6 +1451,42 @@ impl EditorView {
             font.char_width.max(2.0),
             font.line_height.max(1.0),
         ))
+    }
+
+    /// Logical screen-space bounding rectangle of the primary cursor caret within `bounds`.
+    /// Works even when the editor is temporarily unfocused (e.g. triggered via Command Palette)
+    /// or while the Find & Replace widget is open.
+    pub fn primary_cursor_rect(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        self.primary_caret_rect_inner(bounds, font, false)
+    }
+
+    /// Anchor point (bottom-left of the primary cursor caret, clamped inside `bounds`) for
+    /// positioning keyboard-invoked overlays such as `editor.action.showContextMenu` (`Shift+F10`).
+    pub fn primary_cursor_screen_position(
+        &self,
+        bounds: Rect,
+        font: &FontMetrics,
+    ) -> Option<Point> {
+        self.primary_cursor_rect(bounds, font)
+            .map(|r| Point::new(r.min_x(), r.max_y().min(bounds.max_y())))
+    }
+
+    /// Cached variant of [`Self::primary_cursor_screen_position`] using the most recent render
+    /// bounds and font metrics.
+    pub fn last_primary_cursor_screen_position(&self) -> Option<Point> {
+        let guard = self.last_render_bounds.lock();
+        let (bounds, font) = guard.as_ref()?;
+        self.primary_cursor_screen_position(*bounds, font)
+    }
+
+    pub fn ime_cursor_area(&self, bounds: Rect, font: &FontMetrics) -> Option<Rect> {
+        if !self.is_focused || !bounds.is_finite_positive() || !font.is_finite() {
+            return None;
+        }
+        if self.find_replace.is_visible {
+            return self.find_replace.ime_cursor_area(bounds, font);
+        }
+        self.primary_caret_rect_inner(bounds, font, true)
     }
 
     pub fn last_ime_cursor_area(&self) -> Option<Rect> {
@@ -3124,6 +3167,7 @@ impl EditorView {
             let lang = self.detected_language_id();
             let (fold_shifts, max_line) = {
                 let buf = self.buffer.read();
+                commands::clamp_anchor_offset(&mut self.selection_anchor_offset, &buf);
                 let new_line_count = buf.line_count();
                 let delta = new_line_count as isize - old_line_count as isize;
                 self.folding_model
@@ -3348,6 +3392,11 @@ impl EditorView {
 
         {
             let buf = self.buffer.read();
+            commands::adjust_anchor_offset_for_byte_edits(
+                &mut self.selection_anchor_offset,
+                &applied_byte_edits,
+                &buf,
+            );
             let new_line_count = buf.line_count();
             let old_end_excl = old_max_affected_line.saturating_add(1).min(old_line_count);
             let new_end_excl = (old_end_excl as isize
@@ -4374,6 +4423,67 @@ impl EditorView {
         count
     }
 
+    fn selection_line_ranges(&self) -> Vec<(usize, usize)> {
+        self.cursor_state
+            .selections
+            .iter()
+            .map(|sel| {
+                let start = sel.start();
+                let end = sel.end();
+                let end_line = if end.line > start.line && end.column == 0 {
+                    end.line - 1
+                } else {
+                    end.line
+                };
+                (start.line, end_line)
+            })
+            .collect()
+    }
+
+    /// `editor.toggleFoldRecursively`: toggle collapse state of the region(s) at/enclosing
+    /// each cursor and all nested descendants. Returns the number of regions changed.
+    pub fn toggle_fold_recursively_at_cursor(&mut self) -> usize {
+        let lines: Vec<usize> = self
+            .cursor_state
+            .selections
+            .iter()
+            .map(|s| s.active.line)
+            .collect();
+        let count = self.folding_model.toggle_fold_recursively_at_lines(&lines);
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    /// `editor.foldAllExcept`: fold every foldable region in the document except regions
+    /// enclosing or intersecting the current cursor(s)/selection(s) and their ancestors.
+    /// Returns the number of newly collapsed regions.
+    pub fn fold_all_except(&mut self) -> usize {
+        let ranges = self.selection_line_ranges();
+        let count = self.folding_model.fold_all_except(&ranges);
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+            self.clamp_cursors_to_visible();
+            self.clamp_scroll_top();
+        }
+        count
+    }
+
+    /// `editor.unfoldAllExcept`: unfold every collapsed region in the document except regions
+    /// enclosing or intersecting the current cursor(s)/selection(s) (and nested folds hidden
+    /// inside an excluded collapsed region). Returns the number of unfolded regions.
+    pub fn unfold_all_except(&mut self) -> usize {
+        let ranges = self.selection_line_ranges();
+        let count = self.folding_model.unfold_all_except(&ranges);
+        if count > 0 {
+            self.bump_folding_layout_epoch();
+        }
+        count
+    }
+
     /// Create and collapse a manual folding range spanning the current primary selection.
     pub fn create_manual_fold_from_selection(&mut self) -> bool {
         let (start_line, end_line) = self.selected_line_range();
@@ -4524,6 +4634,7 @@ impl EditorView {
                 let lang = self.detected_language_id();
                 self.folding_model.recompute(&buf, lang.as_deref());
             }
+            commands::clamp_anchor_offset(&mut self.selection_anchor_offset, &buf);
             drop(buf);
 
             if let Some(eol) = restored_eol {
@@ -4638,6 +4749,7 @@ impl EditorView {
                 let lang = self.detected_language_id();
                 self.folding_model.recompute(&buf, lang.as_deref());
             }
+            commands::clamp_anchor_offset(&mut self.selection_anchor_offset, &buf);
             drop(buf);
 
             if let Some(eol) = restored_eol {
@@ -4753,6 +4865,11 @@ impl EditorView {
             if !self.is_large_file() {
                 self.folding_model.recompute(&buf, lang.as_deref());
             }
+            commands::adjust_anchor_offset_for_byte_edits(
+                &mut self.selection_anchor_offset,
+                &applied_byte_edits,
+                &buf,
+            );
             pos
         };
         self.cursor_state.clear_secondary_cursors();
@@ -5051,6 +5168,11 @@ impl EditorView {
             if !self.is_large_file() {
                 self.folding_model.recompute(&buf, lang.as_deref());
             }
+            commands::adjust_anchor_offset_for_byte_edits(
+                &mut self.selection_anchor_offset,
+                &applied_byte_edits,
+                &buf,
+            );
             pos
         };
         self.cursor_state.clear_secondary_cursors();
@@ -12146,6 +12268,8 @@ impl EditorView {
                             EventResult::Consumed
                         } else if self.cursor_state.has_multiple_cursors() {
                             self.cursor_state.clear_secondary_cursors();
+                            EventResult::Consumed
+                        } else if self.selection_anchor_offset.take().is_some() {
                             EventResult::Consumed
                         } else {
                             EventResult::Ignored

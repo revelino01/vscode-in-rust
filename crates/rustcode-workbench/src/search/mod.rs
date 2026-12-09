@@ -761,6 +761,22 @@ impl SearchView {
         self.rebuild_effective_excludes();
     }
 
+    /// Toggle visibility of the "files to include" / "files to exclude" query details inputs
+    /// (`workbench.action.search.toggleQueryDetails` / `Ctrl+Shift+J`).
+    /// Returns the new expanded state.
+    pub fn toggle_query_details(&mut self) -> bool {
+        self.is_details_expanded = !self.is_details_expanded;
+        if self.is_details_expanded {
+            self.focused_input = SearchInputFocus::Include;
+        } else if matches!(
+            self.focused_input,
+            SearchInputFocus::Include | SearchInputFocus::Exclude
+        ) {
+            self.focused_input = SearchInputFocus::Query;
+        }
+        self.is_details_expanded
+    }
+
     /// Dismiss a file from the current search results.
     pub fn dismiss_file(&mut self, path: &Path) {
         self.dismissed_files.insert(path.to_path_buf());
@@ -1749,7 +1765,7 @@ impl View for SearchView {
                         EventResult::Consumed
                     }
                     SearchClickTarget::ToggleDetails => {
-                        self.is_details_expanded = !self.is_details_expanded;
+                        self.toggle_query_details();
                         EventResult::Consumed
                     }
                     SearchClickTarget::QueryInput => {

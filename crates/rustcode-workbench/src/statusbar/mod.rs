@@ -393,6 +393,10 @@ pub struct StatusBarView {
     pub context_menu: Option<StatusBarContextMenu>,
     /// Optional extra extension-contributed languages included in the Language Mode picker.
     pub extra_languages: Vec<LanguageModeEntry>,
+    /// Whether the Status Bar currently holds keyboard focus (e.g. via `F6` part cycling).
+    pub is_focused: bool,
+    /// Index of the keyboard-focused item within visual left-to-right `ordered_visible_items()`.
+    pub focused_item_index: Option<usize>,
     last_font: RwLock<FontMetrics>,
 }
 
@@ -412,8 +416,33 @@ impl StatusBarView {
             last_picker_result: None,
             context_menu: None,
             extra_languages: Vec::new(),
+            is_focused: false,
+            focused_item_index: None,
             last_font: RwLock::new(FontMetrics::default_monospace()),
         }
+    }
+
+    /// Update keyboard focus state (`F6` / `Shift+F6`), initializing or clearing the focused item.
+    pub fn set_focused(&mut self, focused: bool) {
+        self.is_focused = focused;
+        if focused {
+            let count = self.ordered_visible_items().len();
+            if count == 0 {
+                self.focused_item_index = None;
+            } else {
+                let idx = self.focused_item_index.unwrap_or(0).min(count - 1);
+                self.focused_item_index = Some(idx);
+            }
+        } else {
+            self.focused_item_index = None;
+        }
+    }
+
+    /// Visible items ordered visually left-to-right (left-aligned, then right-aligned).
+    pub fn ordered_visible_items(&self) -> Vec<StatusBarItem> {
+        let mut out: Vec<StatusBarItem> = self.model.left_items().into_iter().cloned().collect();
+        out.extend(self.model.right_items().into_iter().rev().cloned());
+        out
     }
 
     pub fn take_picker_result(&mut self) -> Option<StatusBarPickerResult> {
@@ -717,6 +746,15 @@ impl View for StatusBarView {
         scene.push_quad(Quad::new(bounds).with_background(theme.statusbar_bg));
         theme.push_contrast_edges(scene, bounds, Edges::new(1.0, 0.0, 0.0, 0.0));
 
+        let focused_id = if self.is_focused {
+            let ordered = self.ordered_visible_items();
+            self.focused_item_index
+                .and_then(|idx| ordered.get(idx))
+                .or_else(|| ordered.first())
+                .map(|item| item.id.clone())
+        } else {
+            None
+        };
         let item_font_size = font.font_size * 0.9;
         let rects = self.item_rects(bounds, font);
         for (item, rect) in rects {
@@ -727,6 +765,18 @@ impl View for StatusBarView {
                     Quad::new(rect).with_background(theme.chrome.status_remote_bg),
                 );
                 color = theme.chrome.status_remote_fg;
+            }
+            if focused_id.as_deref() == Some(item.id.as_str()) {
+                let focus_rect = Rect::from_xywh(
+                    (rect.min_x() - 3.0).max(bounds.min_x()),
+                    bounds.min_y() + 1.0,
+                    (rect.width() + 6.0).min(bounds.width()),
+                    (bounds.height() - 2.0).max(1.0),
+                );
+                scene.push_finite_quad(
+                    Quad::new(focus_rect)
+                        .with_border_edges(theme.statusbar_fg, Edges::all(1.0)),
+                );
             }
             let _ = push_label_glyph_runs(
                 scene,
@@ -744,29 +794,64 @@ impl View for StatusBarView {
     }
 
     fn handle_event(&mut self, event: &InputEvent, bounds: Rect) -> EventResult {
-        if let InputEvent::MouseDown(mouse) = event {
-            if !bounds.contains(mouse.position) {
-                return EventResult::Ignored;
-            }
-            if mouse.button == MouseButton::Right {
-                self.open_context_menu(mouse.position);
-                return EventResult::Consumed;
-            }
-            let font = self.last_font.read().clone();
-            let rects = self.item_rects(bounds, &font);
+        match event {
+            InputEvent::MouseDown(mouse) => {
+                if !bounds.contains(mouse.position) {
+                    return EventResult::Ignored;
+                }
+                if mouse.button == MouseButton::Right {
+                    self.open_context_menu(mouse.position);
+                    return EventResult::Consumed;
+                }
+                let font = self.last_font.read().clone();
+                let rects = self.item_rects(bounds, &font);
 
-            for (item, rect) in rects {
-                if rect.contains(mouse.position) {
-                    if let Some(cmd) = item.command {
-                        let _ = self.open_picker_for_command(&cmd);
-                        self.last_action = Some(StatusBarAction::ExecuteCommand(cmd));
-                        return EventResult::Consumed;
+                for (item, rect) in rects {
+                    if rect.contains(mouse.position) {
+                        if let Some(cmd) = item.command {
+                            let _ = self.open_picker_for_command(&cmd);
+                            self.last_action = Some(StatusBarAction::ExecuteCommand(cmd));
+                            return EventResult::Consumed;
+                        }
                     }
                 }
+                EventResult::Ignored
             }
-            EventResult::Ignored
-        } else {
-            EventResult::Ignored
+            InputEvent::KeyDown(key) if self.is_focused => {
+                let items = self.ordered_visible_items();
+                if items.is_empty() {
+                    return EventResult::Ignored;
+                }
+                let count = items.len();
+                let cur = self.focused_item_index.unwrap_or(0).min(count - 1);
+                match key.key {
+                    KeyCode::ArrowRight => {
+                        self.focused_item_index = Some((cur + 1) % count);
+                        EventResult::Consumed
+                    }
+                    KeyCode::ArrowLeft => {
+                        self.focused_item_index = Some((cur + count - 1) % count);
+                        EventResult::Consumed
+                    }
+                    KeyCode::Home => {
+                        self.focused_item_index = Some(0);
+                        EventResult::Consumed
+                    }
+                    KeyCode::End => {
+                        self.focused_item_index = Some(count - 1);
+                        EventResult::Consumed
+                    }
+                    KeyCode::Enter | KeyCode::Char(' ') => {
+                        if let Some(cmd) = items[cur].command.clone() {
+                            let _ = self.open_picker_for_command(&cmd);
+                            self.last_action = Some(StatusBarAction::ExecuteCommand(cmd));
+                        }
+                        EventResult::Consumed
+                    }
+                    _ => EventResult::Ignored,
+                }
+            }
+            _ => EventResult::Ignored,
         }
     }
 }

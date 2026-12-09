@@ -525,6 +525,14 @@ pub fn default_settings_schema() -> Vec<SettingsItem> {
             Value::from("left"),
         ),
         SettingsItem::new(
+            "workbench.statusBar.visible",
+            "Workbench",
+            "Status Bar: Visible",
+            "Controls the visibility of the status bar at the bottom of the workbench.",
+            SettingsValueType::Bool,
+            Value::from(true),
+        ),
+        SettingsItem::new(
             "files.autoSave",
             "Files",
             "Auto Save",
@@ -964,7 +972,10 @@ impl SettingsUiState {
                     "workbench.colorTheme" | "workbench.iconTheme"
                 )
             }
-            "workbench.layout" => item.key == "workbench.sideBar.location",
+            "workbench.layout" => matches!(
+                item.key.as_str(),
+                "workbench.sideBar.location" | "workbench.statusBar.visible"
+            ),
             other if other.starts_with("ext:") => {
                 let target = &other[4..];
                 item.category.eq_ignore_ascii_case(target)
@@ -3446,7 +3457,7 @@ mod tests {
                 .iter()
                 .map(|i| i.key.as_str())
                 .collect::<Vec<_>>(),
-            vec!["workbench.sideBar.location"]
+            vec!["workbench.sideBar.location", "workbench.statusBar.visible"]
         );
 
         // "all" / "" returns all items

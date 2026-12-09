@@ -1232,11 +1232,40 @@ impl WorkbenchWindow {
         self.view.explorer.refresh_local_history();
     }
 
+    /// Returns `true` when the Outline symbol view is actively rendered (standalone view in a
+    /// visible primary sidebar / secondary sidebar / panel, or expanded inside a visible Explorer).
+    fn is_outline_visible(&self) -> bool {
+        let layout = &self.view.layout;
+        let norm = crate::layout::views::ViewPlacementRegistry::normalize_view_id;
+        let standalone_visible = (layout.secondary_sidebar_visible
+            && norm(&layout.active_secondary_sidebar_view) == "outline")
+            || (layout.sidebar_visible && norm(&layout.active_sidebar_view) == "outline")
+            || (layout.panel_visible && norm(&layout.active_panel_tab) == "outline");
+        if standalone_visible {
+            return true;
+        }
+        if !self.view.explorer.show_outline || self.view.explorer.outline.collapsed {
+            return false;
+        }
+        (layout.sidebar_visible && matches!(norm(&layout.active_sidebar_view), "explorer" | ""))
+            || (layout.secondary_sidebar_visible
+                && norm(&layout.active_secondary_sidebar_view) == "explorer")
+            || (layout.panel_visible && norm(&layout.active_panel_tab) == "explorer")
+    }
+
     /// Sync Explorer's `OutlineSectionState` from the active editor's symbols and cursor line.
     ///
-    /// Caches `(uri, doc_version_id, language_id, buffer_len)` so cursor moves and idle ticks
-    /// NEVER copy the full buffer or re-parse symbols, and skips `is_large_file()` editors.
+    /// Skips buffer cloning and symbol parsing when the Outline view is hidden or collapsed
+    /// (clearing any stale cached entries once so expanding re-syncs immediately), caches
+    /// `(uri, doc_version_id, language_id, buffer_len)` so cursor moves and idle ticks NEVER copy
+    /// the full buffer or re-parse symbols, and skips `is_large_file()` editors.
     pub(super) fn sync_active_editor_outline(&mut self) {
+        if !self.is_outline_visible() {
+            if self.outline_sync_cache.take().is_some() {
+                self.view.explorer.outline.clear();
+            }
+            return;
+        }
         let Some(tab) = self
             .view
             .editor_area
@@ -2052,15 +2081,19 @@ impl WorkbenchWindow {
                 None
             }
         });
+        let owned_combo;
         let effective_combo = match numpad_key {
-            Some(key) => KeyCombo {
-                modifiers: combo.modifiers,
-                key: key.to_string(),
-            },
-            None => combo.clone(),
+            Some(key) => {
+                owned_combo = KeyCombo {
+                    modifiers: combo.modifiers,
+                    key: key.to_string(),
+                };
+                &owned_combo
+            }
+            None => combo,
         };
         self.keybindings
-            .handle_key_with_scan_code(&effective_combo, scan_code, &self.context_keys)
+            .handle_key_with_scan_code(effective_combo, scan_code, &self.context_keys)
     }
 
     // ── REAL Live Non-Hardcoded Context Keys ────────────────────────────────
@@ -2804,7 +2837,8 @@ mod tests {
         assert!(win.remove_folder_from_workspace(&f3));
         assert_eq!(win.view.workspace.folders().len(), 2);
 
-        // Open file -> Explorer Outline populated, save records Local History snapshot, diagnostics bubble
+        // Open file -> Explorer Outline populated when visible, save records Local History snapshot, diagnostics bubble
+        win.view.explorer.show_outline = true;
         assert!(win.open_path(&src_file, false));
         win.sync_active_editor_outline();
         assert!(!win.view.explorer.outline.symbols.is_empty());
@@ -2951,13 +2985,14 @@ mod tests {
     #[test]
     fn test_phase5_status_bar_selection_outline_cache_and_large_file_guards() {
         let mut win = WorkbenchWindow::default();
+        win.view.explorer.show_outline = true;
         win.open_file(
             "file:///workspace/perf.rs",
             "perf.rs",
             "fn alpha() {}\nfn beta() {}\n",
             false,
         );
-        // Outline parsed once on open and cached
+        // Outline parsed once on open and cached when visible
         assert!(win.outline_sync_cache.is_some());
         assert!(!win.view.explorer.outline.symbols.is_empty());
 
@@ -3016,6 +3051,65 @@ mod tests {
             "large file must skip outline symbol parsing"
         );
         win.sync_live_status_bar_items();
+    }
+
+    #[test]
+    fn outline_sync_skips_hidden_or_collapsed_and_refreshes_on_expand() {
+        let mut win = WorkbenchWindow::default();
+        assert!(!win.view.explorer.show_outline);
+        win.open_file(
+            "file:///workspace/lazy_outline.rs",
+            "lazy_outline.rs",
+            "fn initial_symbol() {}\n",
+            false,
+        );
+        // Hidden by default: no buffer parse or cache entry populated.
+        assert!(win.outline_sync_cache.is_none());
+        assert!(win.view.explorer.outline.symbols.is_empty());
+
+        // Edit while hidden still skips parsing.
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.insert_text("fn edited_while_hidden() {}\n");
+        }
+        win.sync_active_editor_outline();
+        assert!(win.outline_sync_cache.is_none());
+        assert!(win.view.explorer.outline.symbols.is_empty());
+
+        // Toggling Explorer Outline visible immediately parses the latest symbols.
+        assert!(win.handle_phase5_command("explorer.view.toggleOutline"));
+        assert!(win.view.explorer.show_outline);
+        assert!(win.outline_sync_cache.is_some());
+        assert!(win
+            .view
+            .explorer
+            .outline
+            .symbols
+            .iter()
+            .any(|s| s.name == "edited_while_hidden"));
+
+        // Collapsing clears stale symbols and skips parsing during edits.
+        win.view.explorer.outline.collapsed = true;
+        win.sync_active_editor_outline();
+        assert!(win.outline_sync_cache.is_none());
+        assert!(win.view.explorer.outline.symbols.is_empty());
+        if let Some(ed) = win.view.editor_area.active_editor_mut() {
+            ed.insert_text("fn added_while_collapsed() {}\n");
+        }
+        win.sync_active_editor_outline();
+        assert!(win.outline_sync_cache.is_none());
+        assert!(win.view.explorer.outline.symbols.is_empty());
+
+        // Re-expanding immediately syncs the new symbol.
+        win.view.explorer.outline.collapsed = false;
+        win.sync_active_editor_outline();
+        assert!(win.outline_sync_cache.is_some());
+        assert!(win
+            .view
+            .explorer
+            .outline
+            .symbols
+            .iter()
+            .any(|s| s.name == "added_while_collapsed"));
     }
 
     #[test]

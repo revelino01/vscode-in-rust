@@ -963,28 +963,79 @@ impl ContextKeyService {
     }
 
     pub fn set<V: Into<Value>>(&self, key: &str, value: V) {
-        self.keys.write().insert(key.to_string(), value.into());
+        let value = value.into();
+        if self.keys.read().get(key) == Some(&value) {
+            return;
+        }
+        let mut guard = self.keys.write();
+        if let Some(slot) = guard.get_mut(key) {
+            if *slot != value {
+                *slot = value;
+            }
+        } else {
+            guard.insert(key.to_string(), value);
+        }
     }
 
     pub fn set_bool(&self, key: &str, value: bool) {
-        self.keys.write().insert(key.to_string(), Value::Bool(value));
+        if matches!(self.keys.read().get(key), Some(Value::Bool(existing)) if *existing == value) {
+            return;
+        }
+        let mut guard = self.keys.write();
+        if let Some(slot) = guard.get_mut(key) {
+            *slot = Value::Bool(value);
+        } else {
+            guard.insert(key.to_string(), Value::Bool(value));
+        }
     }
 
     pub fn set_string(&self, key: &str, value: &str) {
-        self.keys
-            .write()
-            .insert(key.to_string(), Value::String(value.to_string()));
+        if matches!(self.keys.read().get(key), Some(Value::String(existing)) if existing == value) {
+            return;
+        }
+        let mut guard = self.keys.write();
+        if let Some(slot) = guard.get_mut(key) {
+            match slot {
+                Value::String(existing) => {
+                    existing.clear();
+                    existing.push_str(value);
+                }
+                other => *other = Value::String(value.to_string()),
+            }
+        } else {
+            guard.insert(key.to_string(), Value::String(value.to_string()));
+        }
     }
 
     pub fn set_i64(&self, key: &str, value: i64) {
-        self.keys
-            .write()
-            .insert(key.to_string(), Value::Number(serde_json::Number::from(value)));
+        if matches!(
+            self.keys.read().get(key),
+            Some(Value::Number(existing)) if existing.as_i64() == Some(value)
+        ) {
+            return;
+        }
+        let num = Value::Number(serde_json::Number::from(value));
+        let mut guard = self.keys.write();
+        if let Some(slot) = guard.get_mut(key) {
+            *slot = num;
+        } else {
+            guard.insert(key.to_string(), num);
+        }
     }
 
     pub fn set_f64(&self, key: &str, value: f64) {
         if let Some(num) = serde_json::Number::from_f64(value) {
-            self.keys.write().insert(key.to_string(), Value::Number(num));
+            if matches!(self.keys.read().get(key), Some(Value::Number(existing)) if *existing == num)
+            {
+                return;
+            }
+            let val = Value::Number(num);
+            let mut guard = self.keys.write();
+            if let Some(slot) = guard.get_mut(key) {
+                *slot = val;
+            } else {
+                guard.insert(key.to_string(), val);
+            }
         }
     }
 
@@ -1018,6 +1069,9 @@ impl ContextKeyService {
     }
 
     pub fn remove(&self, key: &str) {
+        if !self.keys.read().contains_key(key) {
+            return;
+        }
         self.keys.write().remove(key);
     }
 
@@ -1402,5 +1456,59 @@ mod tests {
             ContextKeyExpr::parse("ch =~ /[^]/"),
             Err(ContextKeyError::InvalidSyntax(_))
         ));
+    }
+
+    #[test]
+    fn context_key_setters_skip_unchanged_and_preserve_scoped_shadowing() {
+        let parent = ContextKeyService::new();
+        parent.set_bool("flag", true);
+        parent.set_string("lang", "rust");
+        parent.set_i64("count", 3);
+        parent.set_f64("ratio", 1.5);
+
+        // Idempotent updates under an active read guard prove unchanged writes never take a
+        // write lock (would deadlock under `parking_lot::RwLock` if they did).
+        {
+            let _reader = parent.keys.read();
+            parent.set_bool("flag", true);
+            parent.set_string("lang", "rust");
+            parent.set_i64("count", 3);
+            parent.set_f64("ratio", 1.5);
+            parent.set("flag", Value::Bool(true));
+            parent.remove("absent");
+        }
+
+        // Changing values and types updates cleanly in place.
+        parent.set_bool("flag", false);
+        parent.set_string("lang", "typescript");
+        parent.set_i64("count", 7);
+        parent.set_f64("count", 7.0);
+        assert_eq!(parent.get_bool("flag"), Some(false));
+        assert_eq!(parent.get_string("lang").as_deref(), Some("typescript"));
+        assert_eq!(parent.get("count").and_then(|v| v.as_f64()), Some(7.0));
+        parent.set_i64("count", 7);
+        assert_eq!(parent.get("count").and_then(|v| v.as_i64()), Some(7));
+
+        // Scoped child setting the same value as parent must still store an own key so later
+        // parent mutations do not bleed through.
+        let child = parent.create_scoped();
+        assert!(!child.has_own("flag"));
+        child.set_bool("flag", false);
+        child.set_string("lang", "typescript");
+        child.set_i64("count", 7);
+        assert!(child.has_own("flag"));
+        assert!(child.has_own("lang"));
+        assert!(child.has_own("count"));
+
+        parent.set_bool("flag", true);
+        parent.set_string("lang", "python");
+        parent.set_i64("count", 99);
+        assert_eq!(child.get_bool("flag"), Some(false));
+        assert_eq!(child.get_string("lang").as_deref(), Some("typescript"));
+        assert_eq!(child.get("count").and_then(|v| v.as_i64()), Some(7));
+
+        child.remove("flag");
+        assert!(!child.has_own("flag"));
+        assert_eq!(child.get_bool("flag"), Some(true));
     }
 }

@@ -126,6 +126,9 @@ enum PendingLspResult {
     Definition {
         locations: Vec<LspLocation>,
     },
+    DefinitionAside {
+        locations: Vec<LspLocation>,
+    },
     Completions {
         uri: String,
         position: Position,
@@ -228,7 +231,8 @@ pub(crate) mod webviews;
 pub use notebooks::{NotebookRun, PendingNotebookDebugCell};
 pub use tasks_testing::DispatchedTestRequest;
 pub use terminal_wiring::{
-    editor_uri_for_terminal, terminal_id_from_editor_uri, TERMINAL_EDITOR_URI_PREFIX,
+    editor_uri_for_terminal, is_default_command_to_skip_shell, terminal_id_from_editor_uri,
+    DEFAULT_COMMANDS_TO_SKIP_SHELL, TERMINAL_EDITOR_URI_PREFIX,
 };
 use marketplace_jobs::MarketplaceJobs;
 use crate::notifications::{CONFIRM_DIALOG_PREFIX, TRUST_PROMPT_ID};
@@ -289,6 +293,9 @@ pub struct WorkbenchWindow {
     pub tab_focus_mode: bool,
     /// Most recent editor edit position for `workbench.action.navigateToLastEditLocation`.
     last_edit_location: Option<crate::navigation::NavLocation>,
+    /// True when the MRU editor picker (`RECENT_EDITORS_PICK`) was opened/cycled with `Ctrl` held
+    /// so releasing `Ctrl` automatically accepts the highlighted editor (VS Code quick-navigate).
+    editor_picker_quick_navigate: bool,
     /// Right-clicked tab target captured during `ContextMenuCommand` dispatch.
     active_tab_context_target: Option<crate::context_menu::TabContextTarget>,
     /// Right-clicked resource path captured during `ContextMenuCommand` dispatch.
@@ -669,6 +676,7 @@ enum PendingLocalPrompt {
     EditSessionsPick,
     ManageTrustedDomainsPick,
     AddTrustedDomainInput,
+    TerminalRenameInput { terminal_id: String },
 }
 
 impl Default for WorkbenchWindow {
@@ -753,6 +761,7 @@ impl WorkbenchWindow {
             pending_debug_no_debug: false,
             tab_focus_mode: false,
             last_edit_location: None,
+            editor_picker_quick_navigate: false,
             active_tab_context_target: None,
             active_context_path: None,
             active_context_menu_location: None,
@@ -2934,6 +2943,7 @@ impl WorkbenchWindow {
         self.sync_auto_save_config();
         self.sync_phase4_editor_settings();
         self.sync_phase5_configuration();
+        self.sync_parity_configuration();
         self.sync_font_and_zoom_config();
         self.sync_terminal_settings();
         self.sync_terminal_theme_palette();
@@ -3154,6 +3164,8 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("sideBarFocus", false);
                 self.context_keys.set_bool("panelFocus", false);
                 self.context_keys.set_bool("terminalFocus", false);
+                self.context_keys.set_bool("statusBarFocused", false);
+                self.context_keys.set_bool("activityBarFocus", false);
                 self.context_keys.set_bool("inCommandPalette", false);
                 self.context_keys
                     .set_bool("notebookEditorFocused", notebook_active);
@@ -3163,6 +3175,8 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("sideBarFocus", true);
                 self.context_keys.set_bool("panelFocus", false);
                 self.context_keys.set_bool("terminalFocus", false);
+                self.context_keys.set_bool("statusBarFocused", false);
+                self.context_keys.set_bool("activityBarFocus", false);
                 self.context_keys.set_bool("inCommandPalette", false);
                 self.context_keys.set_bool("notebookEditorFocused", false);
             }
@@ -3172,6 +3186,28 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("sideBarFocus", false);
                 self.context_keys.set_bool("panelFocus", panel_open);
                 self.context_keys.set_bool("terminalFocus", in_terminal);
+                self.context_keys.set_bool("statusBarFocused", false);
+                self.context_keys.set_bool("activityBarFocus", false);
+                self.context_keys.set_bool("inCommandPalette", false);
+                self.context_keys.set_bool("notebookEditorFocused", false);
+            }
+            FocusedRegion::StatusBar => {
+                self.context_keys.set_bool("editorTextFocus", false);
+                self.context_keys.set_bool("sideBarFocus", false);
+                self.context_keys.set_bool("panelFocus", false);
+                self.context_keys.set_bool("terminalFocus", false);
+                self.context_keys.set_bool("statusBarFocused", true);
+                self.context_keys.set_bool("activityBarFocus", false);
+                self.context_keys.set_bool("inCommandPalette", false);
+                self.context_keys.set_bool("notebookEditorFocused", false);
+            }
+            FocusedRegion::ActivityBar => {
+                self.context_keys.set_bool("editorTextFocus", false);
+                self.context_keys.set_bool("sideBarFocus", false);
+                self.context_keys.set_bool("panelFocus", false);
+                self.context_keys.set_bool("terminalFocus", false);
+                self.context_keys.set_bool("statusBarFocused", false);
+                self.context_keys.set_bool("activityBarFocus", true);
                 self.context_keys.set_bool("inCommandPalette", false);
                 self.context_keys.set_bool("notebookEditorFocused", false);
             }
@@ -3180,6 +3216,8 @@ impl WorkbenchWindow {
                 self.context_keys.set_bool("sideBarFocus", false);
                 self.context_keys.set_bool("panelFocus", false);
                 self.context_keys.set_bool("terminalFocus", false);
+                self.context_keys.set_bool("statusBarFocused", false);
+                self.context_keys.set_bool("activityBarFocus", false);
                 self.context_keys.set_bool("inCommandPalette", true);
                 self.context_keys.set_bool("notebookEditorFocused", false);
             }
@@ -3271,6 +3309,16 @@ impl WorkbenchWindow {
         let explorer_resource_is_root = self.view.is_explorer_resource_root();
         let has_word_highlights =
             active_editor.is_some_and(rustcode_editor::EditorView::has_word_highlights);
+        let in_quick_open = self.view.is_command_palette_open || self.view.is_prompt_open();
+        let in_editors_picker = self.is_editors_picker_open();
+        let in_editor_terminal = self.view.focused_region == FocusedRegion::Editor
+            && self
+                .view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .is_some_and(|t| terminal_id_from_editor_uri(&t.uri).is_some());
 
         keys.set_bool("inputFocus", input_focus);
         keys.set_bool("filesExplorerFocus", files_explorer_focus);
@@ -3278,8 +3326,139 @@ impl WorkbenchWindow {
         keys.set_bool("explorerResourceIsRoot", explorer_resource_is_root);
         keys.set_bool("hasWordHighlights", has_word_highlights);
         keys.set_bool("editorTabMovesFocus", self.tab_focus_mode);
+        keys.set_bool("inQuickOpen", in_quick_open);
+        keys.set_bool("inEditorsPicker", in_editors_picker);
+        keys.set_bool(
+            "workbench.view.search.active",
+            self.view.layout.sidebar_visible
+                && self.view.layout.active_sidebar_view.ends_with("search"),
+        );
+        if in_editor_terminal {
+            keys.set_bool("terminalFocus", true);
+            keys.set_bool("editorTextFocus", false);
+        }
         self.view.cached_context_keys = Some(self.context_keys.clone());
         self.view.explorer.context_keys = self.context_keys.clone();
+    }
+
+    pub(super) fn is_recent_editors_picker_open(&self) -> bool {
+        self.view.prompt_overlay.is_open()
+            && self
+                .view
+                .prompt_overlay
+                .active_prompt()
+                .is_some_and(|p| p.id == commands::RECENT_EDITORS_PICK)
+    }
+
+    pub(super) fn is_editors_picker_open(&self) -> bool {
+        self.is_recent_editors_picker_open()
+            || (self.view.is_command_palette_open
+                && self
+                    .view
+                    .command_palette
+                    .as_ref()
+                    .is_some_and(|p| p.model.mode == crate::quickinput::QuickInputMode::OpenEditors))
+    }
+
+    fn active_editor_buffer_stamp(&self) -> Option<(usize, u64)> {
+        let ed = self.view.editor_area.active_editor()?;
+        Some((Arc::as_ptr(&ed.buffer) as usize, ed.buffer.read().revision()))
+    }
+
+    fn set_last_edit_location_in_place(&mut self, uri: &str, pos: Position) {
+        if let Some(prev) = self.last_edit_location.as_mut() {
+            if prev.uri != uri {
+                prev.uri.clear();
+                prev.uri.push_str(uri);
+            }
+            prev.line = pos.line;
+            prev.column = pos.column;
+        } else {
+            self.last_edit_location = Some(crate::navigation::NavLocation {
+                uri: uri.to_string(),
+                line: pos.line,
+                column: pos.column,
+            });
+        }
+    }
+
+    fn record_active_edit_location_fast(&mut self) {
+        let Some(ed) = self.view.editor_area.active_editor() else {
+            return;
+        };
+        let pos = ed.primary_position();
+        let Some(tab) = self
+            .view
+            .editor_area
+            .model
+            .current_group_ref()
+            .active_tab()
+        else {
+            return;
+        };
+        if let Some(prev) = self.last_edit_location.as_mut() {
+            if prev.uri != tab.uri {
+                prev.uri.clear();
+                prev.uri.push_str(&tab.uri);
+            }
+            prev.line = pos.line;
+            prev.column = pos.column;
+        } else {
+            self.last_edit_location = Some(crate::navigation::NavLocation {
+                uri: tab.uri.clone(),
+                line: pos.line,
+                column: pos.column,
+            });
+        }
+    }
+
+    fn accept_quick_navigate_editor_picker(&mut self, bounds: Rect) -> bool {
+        if !self.editor_picker_quick_navigate {
+            return false;
+        }
+        self.editor_picker_quick_navigate = false;
+        if !self.is_recent_editors_picker_open() {
+            return false;
+        }
+        let enter = InputEvent::KeyDown(rustcode_platform::render::KeyEvent::new(
+            rustcode_platform::render::KeyCode::Enter,
+            rustcode_platform::keybindings::Modifiers::none(),
+        ));
+        let effective_bounds = if bounds.is_finite_positive() {
+            bounds
+        } else {
+            Rect::from_xywh(0.0, 0.0, 800.0, 600.0)
+        };
+        let _ = self
+            .view
+            .prompt_overlay
+            .handle_event(&enter, effective_bounds);
+        if let Some(PromptUiAction::SubmitQuickPick { id, value }) =
+            self.view.prompt_overlay.last_action.take()
+        {
+            if id == commands::RECENT_EDITORS_PICK {
+                self.handle_workbench_pick(&id, &value);
+            }
+        }
+        self.sync_focus_context_keys();
+        self.sync_live_context_keys();
+        self.sync_all();
+        self.sync_live_status_bar_items();
+        true
+    }
+
+    /// Notify the workbench of updated OS modifier key state (e.g. `winit` `ModifiersChanged`).
+    /// Releasing `Ctrl` while the `Ctrl+Tab` MRU editor picker is in quick-navigate mode accepts
+    /// the highlighted editor, matching VS Code across Windows, Linux, and macOS.
+    pub fn on_modifiers_changed(
+        &mut self,
+        modifiers: rustcode_platform::keybindings::Modifiers,
+    ) -> bool {
+        if self.editor_picker_quick_navigate && !modifiers.ctrl {
+            return self
+                .accept_quick_navigate_editor_picker(Rect::from_xywh(0.0, 0.0, 800.0, 600.0));
+        }
+        false
     }
 
     pub fn sync_output_channels(&mut self) {
@@ -4370,11 +4549,7 @@ impl WorkbenchWindow {
                 }
                 Some((_, prev_ver)) if prev_ver != version_id => {
                     let pos = editor.primary_position();
-                    self.last_edit_location = Some(crate::navigation::NavLocation {
-                        uri: uri.clone(),
-                        line: pos.line,
-                        column: pos.column,
-                    });
+                    self.set_last_edit_location_in_place(&uri, pos);
                     self.tracked_documents
                         .insert(uri.clone(), (lang_id.clone(), version_id));
                     self.notify_document_edited_for_autosave(&uri);
@@ -7905,6 +8080,9 @@ impl WorkbenchWindow {
                 PendingLspResult::Definition { locations } => {
                     self.navigate_to_definition_locations(&locations);
                 }
+                PendingLspResult::DefinitionAside { locations } => {
+                    self.navigate_to_definition_aside(&locations);
+                }
                 PendingLspResult::Completions {
                     uri,
                     position,
@@ -8484,11 +8662,22 @@ impl WorkbenchWindow {
 
         self.sync_focus_context_keys();
 
-        // 1. If key down, check Zen Mode double-Esc & keybindings evaluation first
-        // (unless modal overlay, popup menu, statusbar picker, or explorer inline input is open)
-        if !self.view.is_command_palette_open
-            && !self.view.is_prompt_open()
-            && !self.view.notifications.has_modal()
+        if self.editor_picker_quick_navigate && !self.is_recent_editors_picker_open() {
+            self.editor_picker_quick_navigate = false;
+            self.sync_live_context_keys();
+        }
+
+        // Release of `Ctrl` while in `Ctrl+Tab` quick-navigate mode accepts the highlighted editor.
+        if let InputEvent::KeyUp(key_ev) = event {
+            if self.editor_picker_quick_navigate
+                && !key_ev.modifiers.ctrl
+                && self.accept_quick_navigate_editor_picker(bounds)
+            {
+                return EventResult::Consumed;
+            }
+        }
+
+        let no_blocking_popup = !self.view.notifications.has_modal()
             && !self.view.is_explorer_input_active()
             && !self.view.context_menu.is_open
             && !self.view.activity_bar.is_popup_open()
@@ -8496,8 +8685,52 @@ impl WorkbenchWindow {
             && !self.view.peek_hierarchy.is_open
             && !self.view.gutter_diff_peek.is_open
             && !self.view.title_bar.is_dropdown_open()
-            && !self.view.editor_area.is_breadcrumb_picker_open()
-        {
+            && !self.view.editor_area.is_breadcrumb_picker_open();
+
+        // While the Quick Open editor picker (`Ctrl+Tab` / `showAllEditors`) is open, allow
+        // picker-navigation keybindings (`quickOpenNavigateNext/PreviousInEditorPicker` and
+        // `closeQuickOpen`) to resolve without letting arbitrary workbench shortcuts hijack typing.
+        if no_blocking_popup && self.is_editors_picker_open() {
+            if let InputEvent::KeyDown(key_ev) = event {
+                if key_ev.modifiers.ctrl || key_ev.modifiers.meta || key_ev.modifiers.alt {
+                    match self.resolve_keybinding_with_scan_code(&key_ev.to_key_combo()) {
+                        rustcode_platform::keybindings::KeyDispatchResult::Command {
+                            command: cmd_id,
+                            ..
+                        } if matches!(
+                            cmd_id.as_str(),
+                            "workbench.action.quickOpenNavigateNextInEditorPicker"
+                                | "workbench.action.quickOpenNavigatePreviousInEditorPicker"
+                                | "workbench.action.closeQuickOpen"
+                        ) =>
+                        {
+                            if self.is_command_enabled(&cmd_id) {
+                                self.execute_command_from_dispatch(&cmd_id);
+                                self.handle_builtin_command_effects(&cmd_id);
+                                if cmd_id == "workbench.action.closeQuickOpen" {
+                                    self.editor_picker_quick_navigate = false;
+                                } else if key_ev.modifiers.ctrl
+                                    && self.is_recent_editors_picker_open()
+                                {
+                                    self.editor_picker_quick_navigate = true;
+                                }
+                                self.sync_all();
+                                self.sync_live_status_bar_items();
+                            }
+                            return EventResult::Consumed;
+                        }
+                        rustcode_platform::keybindings::KeyDispatchResult::MoreChords { .. } => {
+                            self.keybindings.clear_pending_chords();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // 1. If key down, check Zen Mode double-Esc & keybindings evaluation first
+        // (unless modal overlay, popup menu, statusbar picker, or explorer inline input is open)
+        if !self.view.is_command_palette_open && !self.view.is_prompt_open() && no_blocking_popup {
             if let InputEvent::KeyDown(key_ev) = event {
                 if self.view.layout.zen_mode
                     && key_ev.key == rustcode_platform::render::KeyCode::Escape
@@ -8544,31 +8777,55 @@ impl WorkbenchWindow {
                         || (!key_ev.modifiers.ctrl
                             && !key_ev.modifiers.alt
                             && !key_ev.modifiers.meta));
-                if !suppress_for_ext_search {
-                    self.sync_when_context_keys();
+                let terminal_focused = self.is_terminal_focused();
+                let skip_keybindings_for_shell =
+                    terminal_focused && self.terminal_send_keybindings_to_shell();
+                if !suppress_for_ext_search && !skip_keybindings_for_shell {
                     match self.resolve_keybinding_with_scan_code(&key_ev.to_key_combo()) {
                         rustcode_platform::keybindings::KeyDispatchResult::Command {
                             command: cmd_id,
                             args,
                         } => {
-                            if self.is_command_enabled(&cmd_id) {
-                                if let Some(arg_val) = args {
-                                    let arg_vec = match arg_val {
-                                        serde_json::Value::Array(arr) => arr,
-                                        other => vec![other],
-                                    };
-                                    self.execute_ext_or_builtin_command(&cmd_id, arg_vec);
-                                } else {
-                                    self.execute_command_from_dispatch(&cmd_id);
-                                    self.handle_builtin_command_effects(&cmd_id);
+                            if !terminal_focused || self.terminal_should_skip_shell(&cmd_id) {
+                                if self.is_command_enabled(&cmd_id) {
+                                    if let Some(arg_val) = args {
+                                        let arg_vec = match arg_val {
+                                            serde_json::Value::Array(arr) => arr,
+                                            other => vec![other],
+                                        };
+                                        self.execute_ext_or_builtin_command(&cmd_id, arg_vec);
+                                    } else {
+                                        self.execute_command_from_dispatch(&cmd_id);
+                                        self.handle_builtin_command_effects(&cmd_id);
+                                    }
+                                    if key_ev.modifiers.ctrl
+                                        && matches!(
+                                            cmd_id.as_str(),
+                                            "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup"
+                                                | "workbench.action.quickOpenLeastRecentlyUsedEditorInGroup"
+                                                | "workbench.action.quickOpenNavigateNextInEditorPicker"
+                                                | "workbench.action.quickOpenNavigatePreviousInEditorPicker"
+                                        )
+                                        && self.is_recent_editors_picker_open()
+                                    {
+                                        self.editor_picker_quick_navigate = true;
+                                        self.sync_live_context_keys();
+                                    }
+                                    self.sync_all();
+                                    self.sync_live_status_bar_items();
                                 }
-                                self.sync_all();
-                                self.sync_live_status_bar_items();
+                                return EventResult::Consumed;
                             }
-                            return EventResult::Consumed;
                         }
-                        rustcode_platform::keybindings::KeyDispatchResult::MoreChords { .. } => {
-                            return EventResult::Consumed;
+                        rustcode_platform::keybindings::KeyDispatchResult::MoreChords {
+                            pending,
+                        } => {
+                            if !terminal_focused
+                                || self.terminal_chord_prefix_has_skip_shell_candidate(&pending)
+                            {
+                                return EventResult::Consumed;
+                            }
+                            self.keybindings.clear_pending_chords();
                         }
                         rustcode_platform::keybindings::KeyDispatchResult::NoMatch => {}
                     }
@@ -8581,7 +8838,27 @@ impl WorkbenchWindow {
         if let Some(ed) = self.view.editor_area.active_editor_mut() {
             ed.set_tab_focus_mode(self.tab_focus_mode);
         }
+        let before_edit_stamp = if self.view.focused_region == FocusedRegion::Editor
+            && !matches!(
+                event,
+                InputEvent::MouseMove(_) | InputEvent::ScrollWheel(_) | InputEvent::KeyUp(_)
+            ) {
+            self.active_editor_buffer_stamp()
+        } else {
+            None
+        };
         let mut res = self.view.handle_event(event, bounds);
+        if let Some((before_ptr, before_rev)) = before_edit_stamp {
+            if let Some((after_ptr, after_rev)) = self.active_editor_buffer_stamp() {
+                if before_ptr == after_ptr && after_rev != before_rev {
+                    self.record_active_edit_location_fast();
+                }
+            }
+        }
+        if self.editor_picker_quick_navigate && !self.is_recent_editors_picker_open() {
+            self.editor_picker_quick_navigate = false;
+            self.sync_live_context_keys();
+        }
         if res == EventResult::Ignored && self.tab_focus_mode {
             if let InputEvent::KeyDown(key_ev) = event {
                 if key_ev.key == rustcode_platform::render::KeyCode::Tab
@@ -9028,7 +9305,6 @@ impl WorkbenchWindow {
         if !is_high_freq_nav {
             self.sync_window_title();
             self.sync_active_editor_outline();
-            self.sync_live_status_bar_items();
         }
 
         res
@@ -9368,6 +9644,9 @@ impl WorkbenchWindow {
                     PromptUiAction::SubmitQuickPick { id, value }
                         if id.starts_with("builtin:") =>
                     {
+                        if id == commands::RECENT_EDITORS_PICK {
+                            self.editor_picker_quick_navigate = false;
+                        }
                         self.handle_workbench_pick(id, value);
                         return;
                     }
@@ -9382,6 +9661,9 @@ impl WorkbenchWindow {
                         return;
                     }
                     PromptUiAction::Cancel { id } if id.starts_with("builtin:") => {
+                        if id == commands::RECENT_EDITORS_PICK {
+                            self.editor_picker_quick_navigate = false;
+                        }
                         return;
                     }
                     _ => {}
@@ -10224,15 +10506,31 @@ impl WorkbenchWindow {
                 self.close_all_editors_in_group(group_id);
             }
             "undo" | "editor.action.undo" => {
+                let before = self.active_editor_buffer_stamp();
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.undo();
+                }
+                if let (Some((bp, br)), Some((ap, ar))) =
+                    (before, self.active_editor_buffer_stamp())
+                {
+                    if bp == ap && ar != br {
+                        self.record_active_edit_location_fast();
+                    }
                 }
                 self.view.editor_area.sync_dirty_states();
                 self.sync_document_lifecycle();
             }
             "redo" | "editor.action.redo" => {
+                let before = self.active_editor_buffer_stamp();
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.redo();
+                }
+                if let (Some((bp, br)), Some((ap, ar))) =
+                    (before, self.active_editor_buffer_stamp())
+                {
+                    if bp == ap && ar != br {
+                        self.record_active_edit_location_fast();
+                    }
                 }
                 self.view.editor_area.sync_dirty_states();
                 self.sync_document_lifecycle();
@@ -10251,8 +10549,16 @@ impl WorkbenchWindow {
                 }
             }
             "editor.action.commentLine" => {
+                let before = self.active_editor_buffer_stamp();
                 if let Some(editor) = self.view.editor_area.active_editor_mut() {
                     editor.toggle_line_comment();
+                }
+                if let (Some((bp, br)), Some((ap, ar))) =
+                    (before, self.active_editor_buffer_stamp())
+                {
+                    if bp == ap && ar != br {
+                        self.record_active_edit_location_fast();
+                    }
                 }
                 self.view.editor_area.sync_dirty_states();
                 self.sync_document_lifecycle();
@@ -12765,6 +13071,14 @@ impl WorkbenchWindow {
                                 None => {}
                             }
                         }
+                    }
+                    Some(PendingLocalPrompt::TerminalRenameInput { terminal_id }) => {
+                        let new_title = (!trimmed.is_empty()).then(|| trimmed.to_string());
+                        self.view
+                            .terminal_panel
+                            .rename_terminal(&terminal_id, new_title);
+                        self.drain_terminal_panel_events();
+                        self.sync_editor_terminal_tabs();
                     }
                     other => {
                         if let Some(remaining) =
@@ -17184,5 +17498,595 @@ mod tests {
         win.handle_builtin_command_effects("workbench.action.terminal.split");
         assert!(win.view.terminal_panel.manager.active_terminal().unwrap().has_pty());
         assert_eq!(factory.0.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn terminal_default_commands_to_skip_shell_is_sorted_and_excludes_shell_ctrl_keys() {
+        for pair in DEFAULT_COMMANDS_TO_SKIP_SHELL.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "DEFAULT_COMMANDS_TO_SKIP_SHELL not strictly sorted: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+        for must_pass_to_shell in [
+            "undo",
+            "redo",
+            "workbench.action.files.save",
+            "workbench.action.files.saveAs",
+            "workbench.action.files.newUntitledFile",
+            "workbench.action.files.openFile",
+            "workbench.action.openRecent",
+            "workbench.action.showAllSymbols",
+            "workbench.action.closeActiveEditor",
+            "workbench.action.toggleSidebarVisibility",
+            "workbench.action.gotoLine",
+            "workbench.action.splitEditor",
+            "actions.find",
+            "editor.action.startFindReplaceAction",
+            "editor.action.toggleTabFocusMode",
+            "workbench.action.quickOpenView",
+        ] {
+            assert!(
+                !is_default_command_to_skip_shell(must_pass_to_shell),
+                "{must_pass_to_shell} should pass through to the shell by default"
+            );
+        }
+        for must_skip_shell in [
+            "workbench.action.quickOpen",
+            "workbench.action.showCommands",
+            "workbench.action.togglePanel",
+            "workbench.action.terminal.toggleTerminal",
+            "workbench.action.terminal.new",
+            "workbench.action.terminal.split",
+            "workbench.action.terminal.copySelection",
+            "workbench.action.terminal.paste",
+            "workbench.action.focusNextPart",
+            "workbench.action.focusPreviousPart",
+            "workbench.action.debug.start",
+            "workbench.action.quickOpenPreviousRecentlyUsedEditorInGroup",
+            "workbench.action.quickOpenNavigateNextInEditorPicker",
+            "workbench.action.quickOpenNavigatePreviousInEditorPicker",
+        ] {
+            assert!(
+                is_default_command_to_skip_shell(must_skip_shell),
+                "{must_skip_shell} should skip the shell by default"
+            );
+        }
+    }
+
+    #[test]
+    fn terminal_keybinding_passthrough_and_commands_to_skip_shell_overrides() {
+        use rustcode_platform::configuration::ConfigurationTarget;
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let mut win = WorkbenchWindow::default();
+        win.keybindings
+            .load_keybindings_json(include_str!("../../../resources/default-keymaps/windows.json"))
+            .unwrap();
+        // Register unguarded user bindings to verify `commandsToSkipShell` itself guards the
+        // terminal even when a binding omits `!terminalFocus`.
+        win.keybindings
+            .load_user_keybindings_json(
+                r#"[
+                  {"key":"ctrl+z","command":"undo"},
+                  {"key":"ctrl+y","command":"redo"},
+                  {"key":"ctrl+s","command":"workbench.action.files.save"},
+                  {"key":"ctrl+w","command":"workbench.action.closeActiveEditor"},
+                  {"key":"ctrl+b","command":"workbench.action.toggleSidebarVisibility"},
+                  {"key":"ctrl+g","command":"workbench.action.gotoLine"},
+                  {"key":"ctrl+e x","command":"undo"}
+                ]"#,
+            )
+            .unwrap();
+
+        // Open an editor and type so undo/close/sidebar changes are observable.
+        win.open_file("file:///notes.txt", "notes.txt", "hello", false);
+        win.view.focused_region = FocusedRegion::Editor;
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('!'), Modifiers::none())),
+            bounds,
+        );
+        let edited_text = win.view.editor_area.active_editor().unwrap().text();
+        let initial_sidebar = win.view.layout.sidebar_visible;
+
+        // Focus a pseudoterminal inside the panel.
+        let (tid, pty) = win
+            .view
+            .terminal_panel
+            .create_extension_pty_terminal("ext-pass", "bash", Some(24), Some(80));
+        win.view.terminal_panel.manager.set_active_terminal(&tid);
+        win.view.terminal_panel.is_focused = true;
+        win.view.layout.mutate(|l| {
+            l.panel_visible = true;
+            l.set_panel_tab("terminal");
+        });
+        win.view.focused_region = FocusedRegion::Panel;
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        for (ch, expected_byte) in [
+            ('z', "\x1a"),
+            ('y', "\x19"),
+            ('s', "\x13"),
+            ('w', "\x17"),
+            ('b', "\x02"),
+            ('g', "\x07"),
+        ] {
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), ctrl)),
+                bounds,
+            );
+            assert_eq!(
+                pty.drain_input().concat(),
+                expected_byte,
+                "Ctrl+{ch} should pass through to the shell"
+            );
+        }
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            edited_text
+        );
+        assert_eq!(
+            win.view.editor_area.model.current_group_ref().tabs.len(),
+            1
+        );
+        assert_eq!(win.view.layout.sidebar_visible, initial_sidebar);
+        assert!(!win.view.is_command_palette_open);
+
+        // Chord prefix whose only matching binding is non-skip-shell (`ctrl+e x` -> `undo`)
+        // must clear pending chords and pass Ctrl+E (`0x05`) straight to the shell.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('e'), ctrl)),
+            bounds,
+        );
+        assert!(win.keybindings.pending_chord_sequence().is_empty());
+        assert_eq!(pty.drain_input().concat(), "\x05");
+
+        // Skip-shell default `Ctrl+P` (`workbench.action.quickOpen`) intercepts and opens Quick Open.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('p'), ctrl)),
+            bounds,
+        );
+        assert!(win.view.is_command_palette_open);
+        assert!(pty.drain_input().is_empty());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        win.view.focused_region = FocusedRegion::Panel;
+        win.view.terminal_panel.is_focused = true;
+
+        // User override: remove quickOpen (`-cmd`), add toggleSidebarVisibility (`+cmd`).
+        win.config
+            .update(
+                "terminal.integrated.commandsToSkipShell",
+                serde_json::json!([
+                    "-workbench.action.quickOpen",
+                    "+workbench.action.toggleSidebarVisibility"
+                ]),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('p'), ctrl)),
+            bounds,
+        );
+        assert!(!win.view.is_command_palette_open);
+        assert_eq!(pty.drain_input().concat(), "\x10");
+
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('b'), ctrl)),
+            bounds,
+        );
+        assert_eq!(win.view.layout.sidebar_visible, !initial_sidebar);
+        assert!(pty.drain_input().is_empty());
+
+        // Later entry overrides earlier removal in order.
+        win.config
+            .update(
+                "terminal.integrated.commandsToSkipShell",
+                serde_json::json!([
+                    "-workbench.action.quickOpen",
+                    "workbench.action.quickOpen"
+                ]),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        assert!(win.terminal_should_skip_shell("workbench.action.quickOpen"));
+
+        // `allowChords: false` lets `Ctrl+K` reach the shell even when skip-shell chords exist.
+        win.config
+            .update(
+                "terminal.integrated.allowChords",
+                serde_json::json!(false),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('k'), ctrl)),
+            bounds,
+        );
+        assert!(win.keybindings.pending_chord_sequence().is_empty());
+        assert_eq!(pty.drain_input().concat(), "\x0b");
+
+        // `sendKeybindingsToShell: true` passes even default skip-shell commands (`Ctrl+J`) to PTY.
+        win.config
+            .update(
+                "terminal.integrated.sendKeybindingsToShell",
+                serde_json::json!(true),
+                ConfigurationTarget::User,
+            )
+            .unwrap();
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('j'), ctrl)),
+            bounds,
+        );
+        assert!(win.view.layout.panel_visible);
+        assert_eq!(pty.drain_input().concat(), "\x0a");
+    }
+
+    #[test]
+    fn terminal_rename_prompt_renames_single_terminal_and_handles_cancel_and_reset() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let mut win = WorkbenchWindow::default();
+        win.view.terminal_panel = crate::terminal_panel::TerminalPanelView::empty();
+        let (tid, _pty) = win
+            .view
+            .terminal_panel
+            .create_extension_pty_terminal("ext-ren", "bash", Some(24), Some(80));
+        win.view.terminal_panel.manager.set_active_terminal(&tid);
+        assert!(!win.view.terminal_panel.tabs_sidebar_visible());
+
+        // Opens a visible QuickInput input box instead of an invisible inline sidebar rename.
+        win.handle_builtin_command_effects("workbench.action.terminal.rename");
+        assert!(win.view.is_prompt_open());
+        assert!(win.view.terminal_panel.tabs_sidebar.inline_rename_id.is_none());
+
+        // Clear prefilled "bash" and submit "build".
+        for _ in 0..4 {
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Backspace, Modifiers::none())),
+                bounds,
+            );
+        }
+        for ch in "build".chars() {
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char(ch), Modifiers::none())),
+                bounds,
+            );
+        }
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert!(!win.view.is_prompt_open());
+        assert_eq!(
+            win.view
+                .terminal_panel
+                .manager
+                .terminal(&tid)
+                .unwrap()
+                .display_title(),
+            "build"
+        );
+
+        // Escape cancels without changing the terminal name.
+        win.prompt_rename_active_terminal();
+        assert!(win.view.is_prompt_open());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('X'), Modifiers::none())),
+            bounds,
+        );
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(!win.view.is_prompt_open());
+        assert_eq!(
+            win.view
+                .terminal_panel
+                .manager
+                .terminal(&tid)
+                .unwrap()
+                .display_title(),
+            "build"
+        );
+
+        // Submitting empty input resets back to default shell title.
+        win.prompt_rename_active_terminal();
+        for _ in 0..5 {
+            win.dispatch_event(
+                &InputEvent::KeyDown(KeyEvent::new(KeyCode::Backspace, Modifiers::none())),
+                bounds,
+            );
+        }
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert!(!win.view.is_prompt_open());
+        let term = win.view.terminal_panel.manager.terminal(&tid).unwrap();
+        assert!(term.custom_title.is_none());
+        assert_eq!(term.display_title(), "bash");
+    }
+
+    #[test]
+    fn editor_picker_ctrl_tab_navigates_and_accepts_on_ctrl_release() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let mut win = WorkbenchWindow::default();
+        win.keybindings
+            .load_keybindings_json(include_str!("../../../resources/default-keymaps/windows.json"))
+            .unwrap();
+
+        win.open_file("file:///a.rs", "a.rs", "fn a() {}", false);
+        win.open_file("file:///b.rs", "b.rs", "fn b() {}", false);
+        win.open_file("file:///c.rs", "c.rs", "fn c() {}", false);
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///c.rs"
+        );
+
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::none()
+        };
+        let ctrl_shift = Modifiers {
+            ctrl: true,
+            shift: true,
+            ..Modifiers::none()
+        };
+
+        // 1. Ctrl+Tab opens MRU picker highlighting b.rs (previous); releasing Tab while holding
+        //    Ctrl keeps the picker open and publishes inQuickOpen + inEditorsPicker.
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(win.is_recent_editors_picker_open());
+        assert_eq!(
+            win.context_keys.get("inQuickOpen"),
+            Some(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            win.context_keys.get("inEditorsPicker"),
+            Some(serde_json::Value::Bool(true))
+        );
+        win.dispatch_event(&InputEvent::KeyUp(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(win.is_recent_editors_picker_open());
+
+        // 2. Pressing Ctrl+Tab again moves to a.rs; Ctrl+Shift+Tab moves back to b.rs.
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(win.is_recent_editors_picker_open());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl_shift)),
+            bounds,
+        );
+        assert!(win.is_recent_editors_picker_open());
+
+        // 3. Releasing Ctrl via `on_modifiers_changed` (winit ModifiersChanged) accepts b.rs.
+        assert!(win.on_modifiers_changed(Modifiers::none()));
+        assert!(!win.is_recent_editors_picker_open());
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///b.rs"
+        );
+        assert_eq!(
+            win.context_keys.get("inEditorsPicker"),
+            Some(serde_json::Value::Bool(false))
+        );
+
+        // 4. Open again (MRU candidates now [c.rs, a.rs]), cycle to a.rs, accept via KeyUp(!ctrl).
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        win.dispatch_event(
+            &InputEvent::KeyUp(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            bounds,
+        );
+        assert!(!win.is_recent_editors_picker_open());
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///a.rs"
+        );
+
+        // 5. Escape cancels cleanly; subsequent Ctrl release does not switch editors.
+        win.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(win.is_recent_editors_picker_open());
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert!(!win.is_recent_editors_picker_open());
+        assert!(!win.on_modifiers_changed(Modifiers::none()));
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///a.rs"
+        );
+
+        // 6. macOS also uses Ctrl+Tab / Ctrl+Shift+Tab for the MRU editor picker.
+        let mut mac = WorkbenchWindow::default();
+        mac.keybindings
+            .load_keybindings_json(include_str!("../../../resources/default-keymaps/linux.json"))
+            .unwrap();
+        mac.keybindings
+            .load_keybindings_json(include_str!("../../../resources/default-keymaps/macos.json"))
+            .unwrap();
+        mac.open_file("file:///m1.rs", "m1.rs", "", false);
+        mac.open_file("file:///m2.rs", "m2.rs", "", false);
+        mac.open_file("file:///m3.rs", "m3.rs", "", false);
+        mac.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(mac.is_recent_editors_picker_open());
+        mac.dispatch_event(&InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, ctrl)), bounds);
+        assert!(mac.on_modifiers_changed(Modifiers::none()));
+        assert_eq!(
+            mac.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///m1.rs"
+        );
+    }
+
+    #[test]
+    fn last_edit_location_tracks_interactive_edits_and_ignores_navigation() {
+        use rustcode_platform::keybindings::Modifiers;
+        use rustcode_platform::render::{KeyCode, KeyEvent};
+
+        let bounds = Rect::from_xywh(0.0, 0.0, 1280.0, 800.0);
+        let mut win = WorkbenchWindow::default();
+        win.open_file("file:///first.rs", "first.rs", "hello\nworld", false);
+        win.view.focused_region = FocusedRegion::Editor;
+        win.last_edit_location = None;
+
+        // Non-mutating keys (Backspace at (0,0), arrows, Home/End, ImePreedit) must not record.
+        for ev in [
+            InputEvent::KeyDown(KeyEvent::new(KeyCode::Backspace, Modifiers::none())),
+            InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowDown, Modifiers::none())),
+            InputEvent::KeyDown(KeyEvent::new(KeyCode::Home, Modifiers::none())),
+            InputEvent::ImePreedit {
+                text: "ni".to_string(),
+                cursor: Some((2, 2)),
+            },
+            InputEvent::ImePreedit {
+                text: String::new(),
+                cursor: None,
+            },
+        ] {
+            win.dispatch_event(&ev, bounds);
+        }
+        assert!(win.last_edit_location.is_none());
+
+        // Typing records exact post-edit location on line 1.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Char('X'), Modifiers::none())),
+            bounds,
+        );
+        let loc = win.last_edit_location.clone().expect("typing recorded");
+        assert_eq!(loc.uri, "file:///first.rs");
+        assert_eq!((loc.line, loc.column), (1, 1));
+
+        // Dismiss any quick-suggest popup triggered by typing an identifier char in a `.rs` file
+        // (Escape is non-mutating and must leave last_edit_location at (1, 1)), then press Enter.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Escape, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(
+            win.last_edit_location.as_ref().map(|l| (l.line, l.column)),
+            Some((1, 1))
+        );
+
+        // Enter records new line.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Enter, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(
+            win.view.editor_area.active_editor().unwrap().text(),
+            "hello\nX\nworld"
+        );
+        let loc = win.last_edit_location.clone().unwrap();
+        assert_eq!((loc.line, loc.column), (2, 0));
+
+        // Backspace updates location when it mutates the buffer.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Backspace, Modifiers::none())),
+            bounds,
+        );
+        let loc = win.last_edit_location.clone().unwrap();
+        assert_eq!((loc.line, loc.column), (1, 1));
+
+        // Move right (non-mutating: last_edit_location stays (1, 1)), then Delete at (1, 2)
+        // updates last_edit_location to the distinct column (1, 2).
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowRight, Modifiers::none())),
+            bounds,
+        );
+        assert_eq!(
+            win.last_edit_location.as_ref().map(|l| (l.line, l.column)),
+            Some((1, 1))
+        );
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Delete, Modifiers::none())),
+            bounds,
+        );
+        let loc = win.last_edit_location.clone().unwrap();
+        assert_eq!((loc.line, loc.column), (1, 2));
+
+        // Tab indent updates location.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::Tab, Modifiers::none())),
+            bounds,
+        );
+        let after_tab = win.last_edit_location.clone().unwrap();
+        assert!(after_tab.column > 2);
+
+        // IME commit updates location.
+        win.dispatch_event(&InputEvent::ImeCommit("ab".to_string()), bounds);
+        let after_ime = win.last_edit_location.clone().unwrap();
+        assert_eq!(after_ime.line, 1);
+        assert_eq!(after_ime.column, after_tab.column + 2);
+
+        // Move away to line 0 and open another tab; navigateToLastEditLocation returns to it.
+        win.dispatch_event(
+            &InputEvent::KeyDown(KeyEvent::new(KeyCode::ArrowUp, Modifiers::none())),
+            bounds,
+        );
+        win.open_file("file:///other.rs", "other.rs", "other", false);
+        assert_eq!(win.last_edit_location.as_ref().unwrap().uri, "file:///first.rs");
+        win.handle_builtin_command_effects("workbench.action.navigateToLastEditLocation");
+        assert_eq!(
+            win.view
+                .editor_area
+                .model
+                .current_group_ref()
+                .active_tab()
+                .unwrap()
+                .uri,
+            "file:///first.rs"
+        );
+        let jumped = win
+            .view
+            .editor_area
+            .active_editor()
+            .unwrap()
+            .primary_position();
+        assert_eq!((jumped.line, jumped.column), (after_ime.line, after_ime.column));
     }
 }
